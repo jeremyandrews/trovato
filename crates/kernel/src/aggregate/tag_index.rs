@@ -185,7 +185,6 @@ pub(super) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
 ///
 /// A statement's failure.
 pub(crate) async fn refresh(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    use crate::models::tenant::DEFAULT_TENANT_ID;
     if ids.is_empty() {
         return Ok(());
     }
@@ -200,13 +199,10 @@ pub(crate) async fn refresh(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
     for (id, item_type, fields, tenant) in &items {
         let defs = match definitions.entry((*tenant, item_type.clone())) {
             Entry::Occupied(found) => found.into_mut(),
-            Entry::Vacant(slot) => {
-                let site = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
-                slot.insert(
-                    crate::content::file_refs::load_field_definitions_on(conn, item_type, site)
-                        .await?,
-                )
-            }
+            Entry::Vacant(slot) => slot.insert(
+                crate::content::file_refs::load_field_definitions_on(conn, item_type, *tenant)
+                    .await?,
+            ),
         };
         wanted.push((*id, tags_in(fields, defs)));
     }

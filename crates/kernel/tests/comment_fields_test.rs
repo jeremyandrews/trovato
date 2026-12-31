@@ -1077,14 +1077,19 @@ struct Secret {
 /// Two comments with a line of text only a role may see and write, on an item
 /// everybody reads.
 async fn secret(app: &TestApp) -> Secret {
+    secret_in(app, "mood").await
+}
+
+/// [`secret`], in the field `field`.
+async fn secret_in(app: &TestApp, field: &str) -> Secret {
     use trovato_kernel::content::field_limits::{FieldLimits, permission};
-    let comments = comment_type(app, &[text("mood", "Mood")]).await;
+    let comments = comment_type(app, &[text(field, "Mood")]).await;
     app.state
         .content_types()
         .set_field_limits(
             &comments,
             &[(
-                "mood".to_string(),
+                field.to_string(),
                 FieldLimits {
                     view: true,
                     edit: true,
@@ -1096,23 +1101,17 @@ async fn secret(app: &TestApp) -> Secret {
     let host_name = host_type(app, Some(&comments)).await;
     let host = host_of(app, &host_name, "bg11p10 secret").await;
     let mut held = COMMENTER.to_vec();
-    let grants = ["view", "edit"].map(|op| permission(op, &comments, "mood"));
+    let grants = ["view", "edit"].map(|op| permission(op, &comments, field));
     held.extend(grants.iter().map(String::as_str));
     let reader = account(app, "bg11p10-see", &held).await;
     let outsider = account(app, "bg11p10-not", COMMENTER).await;
     let word = format!("aaa{}", suffix());
     for value in [word.clone(), format!("zzz{}", suffix())] {
-        let answer = say(
-            app,
-            &reader.1,
-            host,
-            &[("body", "I feel"), ("mood", &value)],
-        )
-        .await;
+        let answer = say(app, &reader.1, host, &[("body", "I feel"), (field, &value)]).await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
     }
     let kept = stored(app, host).await;
-    assert_eq!(kept[0].2["mood"], json!(word), "{kept:?}");
+    assert_eq!(kept[0].2[field], json!(word), "{kept:?}");
     Secret {
         comments,
         host_name,
@@ -1315,6 +1314,183 @@ fn a_gather_tells_nothing_of_a_limited_field() {
                 total("qqqq").await,
                 "a guess tells nothing"
             );
+        }
+    });
+}
+
+/// Whatever the comments hold in a field the viewer may not see, a gather gives
+/// them the same rows in the same order, with the same total and the same
+/// values to choose from: the two comments change values, and nothing they read
+/// changes, while who may see the field reads something else. The field is named
+/// as a filter, an order and a join name it, with `fields.` before it and, for
+/// the operators that take it so, without.
+#[test]
+fn a_gather_answers_the_same_whatever_a_limited_field_holds() {
+    run_test(async {
+        let app = shared_app().await;
+        let mood = format!("mood_{}", suffix());
+        let s = secret_in(app, &mood).await;
+        let (one, two) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+        // As a list of one, which a tag operator reads too.
+        let hold = async |first: &str, second: &str| {
+            for (id, value) in [(s.comment, first), (s.other, second)] {
+                sqlx::query(
+                    "UPDATE item SET fields = jsonb_set(fields, ARRAY[$3], jsonb_build_array($2::text)) \
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(value)
+                .bind(&mood)
+                .execute(&app.db)
+                .await
+                .unwrap();
+                app.state.items().invalidate(id);
+            }
+        };
+        hold(&one, &two).await;
+
+        let on_host = json!({ "field": "host_id", "operator": "equals", "value": s.host });
+        let newest = json!([{ "field": "created", "direction": "desc" }]);
+        let mut cases: Vec<(String, Value, String)> = Vec::new();
+        let filter = |field: &str, operator: Value, value: Value, exposed: bool| json!({ "field": field, "operator": operator, "value": value, "exposed": exposed });
+        for typed in [true, false] {
+            let mut listed = json!({
+                "base_table": "item", "kinds": ["comment"], "filters": [on_host],
+                "sorts": newest,
+                "fields": [{ "field_name": "id" }]
+            });
+            if typed {
+                listed["item_type"] = json!(s.comments);
+            }
+            let mut case = |what: &str, change: Value, asked: &str| {
+                let mut definition = listed.clone();
+                for (key, value) in change.as_object().unwrap() {
+                    definition[key] = value.clone();
+                }
+                cases.push((
+                    format!("{what}, typed {typed}"),
+                    definition,
+                    asked.to_string(),
+                ));
+            };
+            for (field, operator) in [
+                (format!("fields.{mood}"), json!("contains")),
+                (format!("fields.{mood}"), json!("has_tag")),
+                (mood.clone(), json!("has_tag")),
+                (mood.clone(), json!("has_any_tag")),
+                (mood.clone(), json!("has_tag_or_descendants")),
+            ] {
+                let what = format!("{field} {operator}");
+                let own = filter(&field, operator.clone(), json!(one), false);
+                case(
+                    &format!("own {what}"),
+                    json!({ "filters": [on_host, own] }),
+                    "",
+                );
+                let grouped =
+                    json!({ "filter_groups": [{ "conjunction": "or", "filters": [own] }] });
+                case(&format!("grouped {what}"), grouped, "");
+                let asked = filter(&field, operator, Value::Null, true);
+                case(
+                    &format!("asked {what}"),
+                    json!({ "filters": [on_host, asked] }),
+                    &format!("?{field}={one}"),
+                );
+            }
+            // (A listing of every type has no order by all the fields where any
+            // type hides one, another test's included.)
+            for field in [format!("fields.{mood}"), "fields".to_string()] {
+                if field == "fields" && !typed {
+                    continue;
+                }
+                let sorts = json!([{ "field": field, "direction": "asc" }]);
+                case(
+                    &format!("ordered by {field}"),
+                    json!({ "sorts": sorts }),
+                    "",
+                );
+            }
+        }
+        let path = format!("fields.{mood}");
+        let related = |relation: Value, more: Value| {
+            let mut definition = json!({
+                "base_table": "item", "item_type": s.host_name, "sorts": newest,
+                "filters": [{ "field": "id", "operator": "equals", "value": s.host }],
+                "relationships": [{ "name": "_n", "target_table": "item", "join_type": "inner",
+                                    "local_field": "id", "foreign_field": "host_id" }],
+                "fields": [{ "field_name": "id" }, { "field_name": "comment_count" },
+                           { "field_name": "id", "table_alias": "_n", "label": "said" }]
+            });
+            for (key, value) in relation.as_object().unwrap() {
+                definition["relationships"][0][key] = value.clone();
+            }
+            for (key, value) in more.as_object().unwrap() {
+                definition[key] = value.clone();
+            }
+            definition
+        };
+        let chosen = json!({ "field": path, "operator": "contains", "value": one });
+        let mut of_said = chosen.clone();
+        of_said["table_alias"] = json!("_n");
+        cases.push((
+            "joined, chosen".to_string(),
+            related(json!({}), json!({ "filters": [of_said] })),
+            String::new(),
+        ));
+        cases.push((
+            "joined, ordered".to_string(),
+            related(
+                json!({}),
+                json!({ "sorts": [{ "field": path, "table_alias": "_n",
+                                    "direction": "asc" }] }),
+            ),
+            String::new(),
+        ));
+        for join_type in ["inner", "left", "right"] {
+            cases.push((
+                format!("{join_type} joined on a condition"),
+                related(
+                    json!({ "join_type": join_type, "conditions": [chosen] }),
+                    json!({}),
+                ),
+                String::new(),
+            ));
+        }
+
+        let mut told = Vec::new();
+        for (what, definition, asked) in &cases {
+            let id = gather(app, definition.clone()).await;
+            told.push((what, format!("/api/v1/query/{id}/execute{asked}")));
+        }
+        let read = async |cookies: &str| {
+            let mut answers = Vec::new();
+            for (_, uri) in &told {
+                let answer = get(app, cookies, uri).await;
+                assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.html);
+                let answer: Value = serde_json::from_str(&answer.html).unwrap();
+                assert!(answer["data"].is_array(), "{answer}");
+                answers.push(json!([answer["data"], answer["total"]]));
+            }
+            answers
+        };
+        let viewers = [s.reader.1.as_str(), &s.outsider.1, ""];
+        let mut before = Vec::new();
+        for cookies in viewers {
+            before.push(read(cookies).await);
+        }
+        hold(&two, &one).await;
+        for (viewer, cookies) in viewers.into_iter().enumerate() {
+            let after = read(cookies).await;
+            for (n, (what, _)) in told.iter().enumerate() {
+                let same = before[viewer][n] == after[n];
+                assert_eq!(
+                    same,
+                    viewer > 0,
+                    "{what}, viewer {viewer}: {} then {}",
+                    before[viewer][n],
+                    after[n]
+                );
+            }
         }
     });
 }
@@ -1559,7 +1735,8 @@ fn a_comment_type_survives_an_export_and_an_import() {
             .await
             .expect("export again");
         let read = async |pool: &sqlx::PgPool, name: &str| -> (String, Value) {
-            sqlx::query_as("SELECT kind, settings FROM item_type WHERE type = $1")
+            sqlx::query_as("SELECT kind, settings FROM item_type_of($1, $2)")
+                .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
                 .bind(name)
                 .fetch_one(pool)
                 .await

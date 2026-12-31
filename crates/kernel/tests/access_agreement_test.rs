@@ -342,7 +342,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                     }
                 }
                 for t in &types {
-                    if let Err(e) = ItemType::delete(&db, t).await {
+                    if let Err(e) = common::remove_type(&db, t).await {
                         failed.push(format!("delete item type {t}: {e:#}"));
                     }
                 }

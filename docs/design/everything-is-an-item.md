@@ -1737,7 +1737,8 @@ every kind is an item.
 10. **Comment fields and forms (BG11k).** **Built (BG11p10):**
     `crates/kernel/src/content/comment_fields.rs`,
     `crates/kernel/src/routes/comment_fields.rs`, tests
-    `crates/kernel/tests/comment_fields_test.rs`. How it works is in
+    `crates/kernel/tests/comment_fields_test.rs` and
+    `crates/kernel/tests/comment_types_per_site_test.rs`. How it works is in
     [Design-Content-Model.md](Design-Content-Model.md#comment-items). Decided on
     the way:
     - A content type names one comment type. A comment keeps the type it was
@@ -1749,9 +1750,10 @@ every kind is an item.
       leaves such a form to the browser.
     - A field an older comment never had is not asked of its edit, though it is
       required.
-    - The fields of a joined row are not decided one by one, so a gather that
-      reads fields through a join of `item` finds no comment of a type with a
-      field its viewer may not see.
+    - A gather that chooses comments by a field its viewer may not see, or reads
+      it through a join of `item`, finds no comment of the type that hides it.
+    - A content type names a comment type of its own site. Only the main site
+      makes one; a site changes those it has.
     - Files and media are not offered on a comment type.
     Scope: comment forms built by `FormBuilder` from the comment type (form
     ids kept); the field UI for comment types; `settings.comment_type` on

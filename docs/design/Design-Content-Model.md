@@ -150,13 +150,19 @@ A site may give comments fields of its own
 (`crate::content::comment_fields`):
 
 - A comment type is an item type of kind `comment`. `comment` is the one the
-  kernel ships; an administrator makes others at
+  kernel ships; an administrator of the main site makes others at
   **Structure > Content types**, and gives any of them fields and rules on the
   screens a content type has.
+- As with every item type, each site has its own. A site's owner changes the
+  comment types the site has, for that site alone, and puts `comment` back as
+  shipped there. A type a site writes itself is a content type, so its owner
+  makes no comment type: a new site gets a copy of each the main site made, and
+  `trovato site adopt-template` gives one to an older site.
 - `item_type.settings.comment_type` of a content type names the type of the
-  comments on its items, `comment` when it is absent. A name that is no comment
-  type is refused when the content type is saved, in the admin and by config
-  import. Changing it is for new comments: an older one keeps its type and its
+  comments on its items, `comment` when it is absent. It is a type of the same
+  site: any other name is refused when the content type is saved, in the admin
+  and by config import, a content type a site adopts brings the comment type it
+  names, and a comment type that a content type names is not deleted. Changing it is for new comments: an older one keeps its type and its
   fields, so one thread may hold comments of two types. A reply takes the type
   its host names now, not its parent's.
 - The subject and the body keep their place, names and messages. The fields the
@@ -169,9 +175,11 @@ A site may give comments fields of its own
   `status` and the like), and a media, file or page builder field is not offered.
 - A required field added later is not asked of the comments made before it: an
   edit that leaves it empty is saved.
-- A gather over comments drops a filter or a sort on a field its viewer may not
-  see. One that joins `item` and reads fields through the join finds no comment
-  of a type with such a field.
+- A gather over comments drops an exposed filter or a sort on a field its viewer
+  may not see. One that chooses comments by such a field itself, in a filter a
+  visitor cannot change or in a relationship, or that reads one through a join
+  of `item`, finds no comment of the type that hides it: the rows, their order
+  and their number are the same whatever the field holds.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

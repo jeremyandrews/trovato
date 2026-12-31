@@ -1875,6 +1875,7 @@ impl ItemService {
         let (refs, _, media, kind) = self
             .checked_file_references(
                 &input.item_type,
+                None,
                 Some(fields),
                 None,
                 Titles {
@@ -2284,6 +2285,7 @@ impl ItemService {
         let (refs, locked, media, kind) = self
             .checked_file_references(
                 item_type,
+                None,
                 Some(fields),
                 previous,
                 titles,
@@ -2476,15 +2478,12 @@ impl ItemService {
     ) -> Result<()> {
         // On the transaction's own connection: the item row is locked, and a
         // second connection from the pool could wait on a saturated one.
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-                 OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
-        )
-        .bind(to)
-        .bind(crate::tenant_scope::site_host_tenant())
-        .fetch_one(&mut **tx)
-        .await
-        .context("failed to check item type existence")?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($1, $2))")
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(to)
+            .fetch_one(&mut **tx)
+            .await
+            .context("failed to check item type existence")?;
         if !known {
             anyhow::bail!("content type '{to}' does not exist");
         }
@@ -4985,6 +4984,7 @@ impl ItemService {
                 let (refs, locked, media, _) = self
                     .checked_file_references(
                         &existing.item_type,
+                        Some(id),
                         Some(fields),
                         Some(stored),
                         titles,
@@ -5018,7 +5018,8 @@ impl ItemService {
             None if input.title.is_some() || input.status.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
                 let (definitions, type_rules, _, _) =
-                    file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
+                    file_refs::load_type_checks(&mut conn, &existing.item_type, Some(existing.id))
+                        .await?;
                 drop(conn);
                 let locked = crate::content::item_checks::check_title_change(
                     definitions,
@@ -5358,8 +5359,9 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values are put in their canonical shape
-    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// values are put in their canonical shape (`item`: the stored item the write
+    /// changes, whose site's type judges it;
+    /// [`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
     /// Link without its empty members) and pass the one judgement of a write
     /// ([`crate::content::item_checks::check_item`]: constraints, shape,
     /// cardinality, categories, plugin kinds): `Err` carrying
@@ -5379,6 +5381,7 @@ impl ItemService {
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
+        item: Option<Uuid>,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
@@ -5399,7 +5402,7 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let (definitions, type_rules, media, kind) =
-            file_refs::load_type_checks(&mut conn, item_type).await?;
+            file_refs::load_type_checks(&mut conn, item_type, item).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that

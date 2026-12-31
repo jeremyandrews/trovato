@@ -218,7 +218,7 @@ pub struct GatherService {
     /// Which fields of each item type are read from the copy column and
     /// its indexes, and whether the type's GIN is ready (B207), as
     /// `field_index::served` last reported.
-    served: std::sync::RwLock<HashMap<String, (HashSet<String>, bool)>>,
+    served: std::sync::RwLock<HashMap<String, super::field_index::ServedFields>>,
     /// Serializes this server's query writes with its reloads. A write holds it
     /// from its database write until `queries` is updated; a reload holds it
     /// from reading the rows until it has applied them. Without it a reload
@@ -765,12 +765,35 @@ impl GatherService {
     /// The fields of `item_type` Gather reads from the copy column, and
     /// whether the type's GIN over the whole copy is ready (B207). Empty
     /// until the first [`Self::refresh_served`].
+    ///
+    /// Only the fields the request's site has of the kind they are copied as: a
+    /// site's own type of the name may say a number where the copy holds the
+    /// text, which would answer nothing.
     pub fn served(&self, item_type: &str) -> (HashSet<String>, bool) {
-        self.served
+        self.served_as(item_type, &self.field_kinds(Some(item_type)))
+    }
+
+    /// [`Self::served`] for a caller that has read the site's `kinds`
+    /// ([`Self::field_kinds`]) already.
+    fn served_as(
+        &self,
+        item_type: &str,
+        kinds: &HashMap<String, FieldKind>,
+    ) -> (HashSet<String>, bool) {
+        let Some((copied, type_gin)) = self
+            .served
             .read()
             .ok()
             .and_then(|map| map.get(item_type).cloned())
-            .unwrap_or_default()
+        else {
+            return (HashSet::new(), false);
+        };
+        let fields = copied
+            .into_iter()
+            .filter(|(field, kind)| kinds.get(field) == Some(kind))
+            .map(|(field, _)| field)
+            .collect();
+        (fields, type_gin)
     }
 
     /// Reload which fields are served from `item_field_index`: after the
@@ -787,26 +810,27 @@ impl GatherService {
         }
     }
 
-    /// Whether `item_type.field` is served from the copy column with an index.
-    fn field_served(&self, item_type: &str, field: &str) -> bool {
-        self.served
-            .read()
-            .is_ok_and(|map| map.get(item_type).is_some_and(|(f, _)| f.contains(field)))
+    /// Whether `item_type.field`, as the request's site has it, is served as
+    /// `kind` from the copy column with an index ([`Self::served`]).
+    fn field_served(&self, item_type: &str, field: &str, kind: FieldKind) -> bool {
+        let copied = self.served.read().is_ok_and(|map| {
+            map.get(item_type)
+                .is_some_and(|(fields, _)| fields.get(field) == Some(&kind))
+        });
+        copied && self.field_kinds(Some(item_type)).get(field) == Some(&kind)
     }
 
     /// Whether the list field `field` of `item_type` contains `placeholder`,
     /// on the field's index when it is served (B207).
     fn item_list_contains(&self, item_type: &str, field: &str, placeholder: &str) -> String {
-        let served = self.field_served(item_type, field)
-            && self.field_kinds(Some(item_type)).get(field) == Some(&FieldKind::List);
+        let served = self.field_served(item_type, field, FieldKind::List);
         super::field_sql::list_contains("item", field, served, placeholder)
     }
 
     /// The SQL reader of `field` of `kind` on `item`, from the copy when the
     /// field is served (B207).
     fn item_reader(&self, item_type: &str, field: &str, kind: FieldKind) -> String {
-        let served = self.field_served(item_type, field)
-            && self.field_kinds(Some(item_type)).get(field) == Some(&kind);
+        let served = self.field_served(item_type, field, kind);
         field_sql::read("item", field, kind, served)
     }
 
@@ -1221,8 +1245,7 @@ impl GatherService {
         }
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
-        let indexed = self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
-            && self.field_served(item_type, jsonb_key);
+        let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
         let rows = access.rows();
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
@@ -1371,9 +1394,7 @@ impl GatherService {
         // has it. Each question stops at its first match and is answered from
         // an index, the option's or a scope field's, whichever the planner
         // finds cheaper; the alternative reads every item in scope.
-        if self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
-            && self.field_served(item_type, jsonb_key)
-        {
+        if self.field_served(item_type, jsonb_key, FieldKind::Text) {
             let options = self
                 .fetch_distinct_values(source_field, item_type, access)
                 .await?;
@@ -1469,8 +1490,7 @@ impl GatherService {
                 binds.push(id.clone());
                 placeholders.push(format!("${}", binds.len()));
             }
-            let served = self.field_served(item_type, key)
-                && self.field_kinds(Some(item_type)).get(key.as_str()) == Some(&FieldKind::List);
+            let served = self.field_served(item_type, key, FieldKind::List);
             match super::field_sql::list_overlaps("item", key, served, &placeholders) {
                 Some(any) => sql.push_str(&format!(" AND {any}")),
                 None => sql.push_str(" AND FALSE"),
@@ -2093,33 +2113,33 @@ impl GatherService {
                 resolved_definition.sorts.retain(|s| !denied(&s.field));
             }
         }
-        // A listing of comments need not name their type: a field one comment type
-        // keeps from the viewer steers the rows of none.
-        if record_ctx.is_none()
-            && !plain_rows
-            && resolved_definition.item_type.is_none()
-            && resolved_definition
-                .kinds
-                .iter()
-                .any(|k| k == crate::content::kind::COMMENT_KIND)
-        {
-            let hidden: HashSet<String> = self
+        // As above for a listing of comments, by every name an operator or an
+        // order reads a field by. One that names no type may hold comments of a
+        // type that keeps the field from the viewer beside others that do not:
+        // the builder leaves those out once a filter chooses by it
+        // (`GatherQueryBuilder::add_comment_field_rule`), so only the order,
+        // which is the gather's and not the visitor's, is dropped here.
+        if record_ctx.is_none() && !plain_rows && lists_comments(&resolved_definition) {
+            let hidden: Vec<String> = self
                 .hidden_comment_fields(&viewer)
-                .await
-                .into_values()
-                .flatten()
+                .await?
+                .into_iter()
+                .filter(|(name, _)| {
+                    let only = resolved_definition.item_type.as_ref();
+                    only.is_none_or(|only| only == name)
+                })
+                .flat_map(|(_, fields)| fields)
                 .collect();
-            let denied = |field: &str| {
-                field
-                    .strip_prefix("fields.")
-                    .is_some_and(|path| hidden.contains(access::governing_field(path)))
-            };
-            if !hidden.is_empty() {
-                resolved_definition
-                    .filters
-                    .retain(|f| !(f.exposed && denied(&f.field)));
-                resolved_definition.sorts.retain(|s| !denied(&s.field));
+            if resolved_definition.item_type.is_some() {
+                resolved_definition.filters.retain(|f| {
+                    !(f.exposed
+                        && f.table_alias.is_none()
+                        && access::Reads::of_filter(f).any_of(&hidden))
+                });
             }
+            resolved_definition.sorts.retain(|s| {
+                s.table_alias.is_some() || !access::Reads::of(&s.field).any_of(&hidden)
+            });
         }
         // An owned vocabulary's terms are not for a viewer who may not read it
         // (B189): no rows and no total, the same answer as a missing one.
@@ -3036,7 +3056,7 @@ impl GatherService {
             _ => std::collections::BTreeMap::new(),
         };
         let (served, type_gin) = match (record_ctx, builder_def.item_type.as_deref()) {
-            (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
+            (None, Some(t)) if builder_def.base_table == "item" => self.served_as(t, &field_kinds),
             _ => (HashSet::new(), false),
         };
 
@@ -3090,18 +3110,18 @@ impl GatherService {
         // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
-        // The fields of a joined item are decided by no pass over the rows.
-        let joins_items = builder_def
-            .relationships
-            .iter()
-            .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
-        let hidden_comment_types = match &context.viewer {
-            Some(viewer) if joins_items => self
-                .hidden_comment_fields(viewer)
-                .await
-                .into_keys()
-                .collect(),
-            _ => Vec::new(),
+        // The fields of a joined item are decided by no pass over the rows, and
+        // which comments a listing chooses by a field tells what it holds.
+        let reaches_comments = lists_comments(&builder_def)
+            || builder_def
+                .relationships
+                .iter()
+                .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
+        let hidden_comment_fields = match &context.viewer {
+            Some(viewer) if reaches_comments && !plain_rows => {
+                self.hidden_comment_fields(viewer).await?
+            }
+            _ => Default::default(),
         };
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
@@ -3115,7 +3135,7 @@ impl GatherService {
             .with_language(context.language.clone())
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
-            .with_hidden_comment_types(hidden_comment_types)
+            .with_hidden_comment_fields(hidden_comment_fields)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3624,15 +3644,20 @@ impl GatherService {
 
     /// The fields of each comment type that `viewer` may not see; a comment type
     /// with none is not in it.
+    ///
+    /// # Errors
+    ///
+    /// When a comment type cannot be read: what it hides is not known then, and
+    /// no row is told.
     async fn hidden_comment_fields(
         &self,
         viewer: &UserContext,
-    ) -> std::collections::BTreeMap<String, Vec<String>> {
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
         let mut hidden = std::collections::BTreeMap::new();
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
-            return hidden;
+            return Ok(hidden);
         };
-        for comment_type in types.comment_types() {
+        for comment_type in types.comment_types().await? {
             let names: Vec<String> = comment_type
                 .fields
                 .into_iter()
@@ -3649,7 +3674,7 @@ impl GatherService {
                 hidden.insert(comment_type.machine_name, of_type);
             }
         }
-        hidden
+        Ok(hidden)
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -5728,6 +5753,15 @@ fn route_pattern_matches(pattern: &str, path: &str) -> bool {
                 pat == actual
             }
         })
+}
+
+/// Whether `definition` lists comment items, beside others or not.
+fn lists_comments(definition: &QueryDefinition) -> bool {
+    definition.base_table == "item"
+        && definition
+            .kinds
+            .iter()
+            .any(|k| k == crate::content::kind::COMMENT_KIND)
 }
 
 /// Whether `table` is on the gather denylist.

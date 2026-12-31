@@ -27,7 +27,10 @@ plugin host calls (B298c).
 | `roles` | Its group roles (below) |
 
 Saving a group type whose item type does not exist creates a plain item type
-of that name. A group type cannot list another group type as content: groups
+of that name. A group type saved on the main site is seen by every site, so each
+site gets its own copy of that item type and of the content types the group type
+lists, unless it has one; it is refused when a site wrote an item type of the
+group type's name itself. A group type cannot list another group type as content: groups
 do not nest. A content type cannot be dropped from a group type while items of
 that type are still in its groups.
 
@@ -407,7 +410,7 @@ which reads as itself and may change no membership:
 
 Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
 (the join policy or the membership's state, or, saving a group type, a name
-taken: a network type's or, for a site's new type, a network item type's)
+taken: a network type's or, for a site's new type, a shipped item type's)
 and `-114` the group is full.
 `tap_group_relationship` now carries an `action` as well as the `event`:
 `create`, `add`, `remove`, `join`, `leave`, `request`, `approve`, `reject`,
@@ -481,8 +484,8 @@ join, count, list or reason about another site's group or grouped item.
   network type's name, and the network cannot take a name a site owns (a
   trigger holds this under concurrency). Every site sees a network type, so
   a network type may not hold any site's groups as its content. A site's
-  own type gets the site's own item type, and a new site type whose name a
-  network item type already uses is refused with the same name clash item
+  own type gets the site's own item type, and a new site type whose name an
+  item type the site reads from the catalogue already uses is refused with the same name clash item
   types give. Deleting a site deletes its own types.
 - **Relationships on the group's site.** A group is an item, so it is its
   site's. Every write locks the group under the request's site filter

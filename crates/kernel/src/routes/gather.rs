@@ -1569,6 +1569,7 @@ fn render_gather_with_theme(
 // -------------------------------------------------------------------------
 
 /// Pre-fetched data needed by exposed-filter widgets during rendering.
+#[derive(Default)]
 struct WidgetPreloadData {
     /// Tags (with depth) for `CategorySelect` widgets, keyed by the filter's
     /// field and the category ([`option_key`]): two filters on one vocabulary
@@ -1709,7 +1710,14 @@ async fn preload_widget_data(
         if item_type.is_empty() {
             // Comment types too, which are in no list of content types.
             let types = state.content_types();
-            for t in types.list().into_iter().chain(types.comment_types()) {
+            let comment_types = types.comment_types().await.map_err(|e| {
+                tracing::error!(error = %e, "failed to read the comment types for a gather's options");
+            });
+            // Unread, they may hide any field: no list is offered then.
+            let Ok(comment_types) = comment_types else {
+                return Default::default();
+            };
+            for t in types.list().into_iter().chain(comment_types) {
                 let names: Vec<String> = asked
                     .iter()
                     .filter(|name| t.fields.iter().any(|f| &f.field_name == *name))

@@ -2458,16 +2458,12 @@ async fn validate_removed_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
-    let site = crate::tenant_scope::site_host_tenant();
+    let site = crate::tenant_scope::write_tenant();
     for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
         let Some(item_type) = pe.entity.as_item_type() else {
             continue;
         };
-        let stored = match site {
-            Some(site) => ItemType::find_own(pool, site, &item_type.type_name).await,
-            None => ItemType::find_network(pool, &item_type.type_name).await,
-        };
-        let stored = match stored {
+        let stored = match ItemType::find_by_type(pool, &item_type.type_name).await {
             Ok(Some(stored)) => stored,
             Ok(None) => continue,
             Err(e) => {
@@ -2561,7 +2557,10 @@ async fn validate_comment_types(
             continue;
         };
         if t.kind == COMMENT_KIND
-            && let Some(problem) = comment_type_problem(t)
+            && let Some(problem) = match comment_type_problem(t) {
+                Some(problem) => Some(problem),
+                None => comment_type_of_no_site(pool, t).await,
+            }
         {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -2580,9 +2579,9 @@ async fn validate_comment_types(
         }
         let kind = match incoming.get(named) {
             Some(t) => Ok(Some(t.kind.clone())),
-            None => ItemType::find_visible(pool, named)
+            None => ItemType::find_by_type(pool, named)
                 .await
-                .map(|found| found.map(|(_, row)| row.kind)),
+                .map(|found| found.map(|row| row.kind)),
         };
         let error = match kind {
             Ok(Some(kind)) if kind == COMMENT_KIND => continue,
@@ -2597,6 +2596,22 @@ async fn validate_comment_types(
             filename: pe.filename.clone(),
             error,
         });
+    }
+}
+
+/// Why the request's site cannot be given the comment type `item_type`: a site
+/// writes content types itself, and has the comment types it was given, which it
+/// changes. The main site makes new ones.
+async fn comment_type_of_no_site(pool: &PgPool, item_type: &ItemType) -> Option<String> {
+    crate::tenant_scope::site_host_tenant()?;
+    match ItemType::exists(pool, &item_type.type_name).await {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "this site has no comment type of that name, and only the main site makes one; an \
+             operator gives the site a copy with `trovato site adopt-template <site> item_type {}`",
+            item_type.type_name
+        )),
+        Err(e) => Some(format!("failed to look for the comment type: {e:#}")),
     }
 }
 
@@ -2669,7 +2684,7 @@ async fn translated_fields_problems(
         let (count, first) = values_held(
             &mut conn,
             &item_type.type_name,
-            None,
+            crate::tenant_scope::write_tenant(),
             &field.field_name,
             (Part::of(&before), Part::of(field)),
             HELD_NAMED,
@@ -2874,14 +2889,10 @@ async fn validate_item_field_values(
         .collect();
     if !missing.is_empty() {
         match sqlx::query_as::<_, (String, serde_json::Value, Option<String>)>(
-            "SELECT type, COALESCE(settings, '{}'::jsonb), title_label FROM item_type \
-             WHERE type = ANY($1) \
-             UNION ALL SELECT type, COALESCE(settings, '{}'::jsonb), title_label \
-             FROM site_item_type WHERE tenant_id = $2 AND type = ANY($1)",
+            "SELECT type, settings, title_label FROM item_types_of($2) WHERE type = ANY($1)",
         )
         .bind(&missing)
-        // Under `--site`, the site's own types too (`NULL` matches none).
-        .bind(crate::tenant_scope::site_host_tenant())
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(pool)
         .await
         {
@@ -4085,11 +4096,13 @@ async fn order_media_items_first<'a>(
     pool: &sqlx::PgPool,
     entities: &'a [ParsedEntity],
 ) -> Vec<&'a ParsedEntity> {
-    let media_types: Vec<String> = sqlx::query_scalar("SELECT type FROM item_type WHERE kind = $1")
-        .bind(crate::content::kind::MEDIA_KIND)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+    let media_types: Vec<String> =
+        sqlx::query_scalar("SELECT type FROM item_types_of($1) WHERE kind = $2")
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(crate::content::kind::MEDIA_KIND)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
     let is_media = |pe: &ParsedEntity| matches!(&pe.entity, ConfigEntity::Item(item) if media_types.contains(&item.item_type));
     let (media, rest): (Vec<&ParsedEntity>, Vec<&ParsedEntity>) =
         entities.iter().partition(|pe| is_media(pe));

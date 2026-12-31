@@ -306,7 +306,8 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    run_query(db, &scoped.sql, params).await
+    let of_site = read_types(&scoped.sql)?;
+    run_query(db, &of_site, params).await
 }
 
 /// A structured `select`: the kernel built the statement from validated
@@ -434,7 +435,8 @@ async fn do_execute_raw(
         .site
         .filter(|_| !scoped.stamped.is_empty())
         .map(|site| (site, scoped.stamped.as_slice()));
-    run_execute_checked(db, &scoped.sql, params, stamped).await
+    let of_site = read_types(&scoped.sql)?;
+    run_execute_checked(db, &of_site, params, stamped).await
 }
 
 /// The structured write counterpart of `do_query_structured`.
@@ -569,6 +571,10 @@ fn enforce_table(
 /// unscoped. Outside a `host` mode request, and on the network host, the
 /// statement is returned byte for byte.
 fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
+    let refuse = |reason: sql_scope::ScopeRefusal| {
+        warn!(sql = sql, reason = %reason, "plugin raw SQL refused: it cannot be scoped to the site");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    };
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(ScopedRaw {
             sql: std::borrow::Cow::Borrowed(sql),
@@ -576,22 +582,32 @@ fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
             site: None,
         });
     };
-    match sql_scope::scope(sql, site) {
-        Ok(sql_scope::Scoped::Unchanged) => Ok(ScopedRaw {
+    match sql_scope::scope(sql, site).map_err(refuse)? {
+        sql_scope::Scoped::Unchanged => Ok(ScopedRaw {
             sql: std::borrow::Cow::Borrowed(sql),
             stamped: Vec::new(),
             site: Some(site),
         }),
-        Ok(sql_scope::Scoped::Rewritten {
+        sql_scope::Scoped::Rewritten {
             sql: scoped,
             stamped,
-        }) => Ok(ScopedRaw {
+        } => Ok(ScopedRaw {
             sql: std::borrow::Cow::Owned(scoped),
             stamped,
             site: Some(site),
         }),
+    }
+}
+
+/// `sql`, judged already, with the item types it reads the request's site's
+/// ([`sql_scope::read_types_of`]). The last thing done to it: a plugin may not
+/// call the function the kernel puts there, which answers for any site.
+fn read_types(sql: &str) -> std::result::Result<std::borrow::Cow<'_, str>, i32> {
+    match sql_scope::read_types_of(sql, crate::tenant_scope::write_tenant()) {
+        Ok(Some(of_site)) => Ok(std::borrow::Cow::Owned(of_site)),
+        Ok(None) => Ok(std::borrow::Cow::Borrowed(sql)),
         Err(reason) => {
-            warn!(sql = sql, reason = %reason, "plugin raw SQL refused on a site host: it cannot be scoped to the site");
+            warn!(sql = sql, reason = %reason, "plugin raw SQL refused: its item types cannot be the site's");
             Err(host_errors::ERR_TABLE_NOT_DECLARED)
         }
     }
@@ -681,7 +697,9 @@ fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::R
         query.columns.join(", ")
     };
 
-    let mut sql = format!("SELECT {columns} FROM {}", query.table);
+    let from = sql_scope::types_table(&query.table, crate::tenant_scope::write_tenant())
+        .unwrap_or_else(|| query.table.clone());
+    let mut sql = format!("SELECT {columns} FROM {from}");
     let mut params: Vec<serde_json::Value> = Vec::new();
 
     // WHERE clause

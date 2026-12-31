@@ -19,8 +19,9 @@ use super::types::{
 use crate::content::translation::{self, Parts};
 use crate::tap::UserContext;
 use sea_query::{
-    Alias, Asterisk, Cond, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query,
-    SelectStatement, SimpleExpr, extension::postgres::PgExpr,
+    Alias, Asterisk, Cond, Expr, ExprTrait, Func, Iden, IntoIden, IntoTableRef, Order,
+    PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, TableRef,
+    extension::postgres::PgExpr,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,7 +50,7 @@ const KEYS_ALIAS: &str = "gather_keys";
 
 /// The columns of an item everybody who may open it is shown: a listing chosen or
 /// ordered by one of these tells nothing of a field.
-const PLAIN_ITEM_COLUMNS: [&str; 21] = [
+pub(crate) const PLAIN_ITEM_COLUMNS: [&str; 21] = [
     "id",
     "type",
     "kind",
@@ -142,9 +143,9 @@ pub struct GatherQueryBuilder {
     /// ([`Self::with_site_rule`]).
     site_rule: Option<crate::access::sql::SiteRule>,
 
-    /// The comment types with a field the viewer may not see
-    /// ([`Self::with_hidden_comment_types`]).
-    hidden_comment_types: Vec<String>,
+    /// The fields the viewer may not see, by comment type
+    /// ([`Self::with_hidden_comment_fields`]).
+    hidden_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl GatherQueryBuilder {
@@ -171,7 +172,7 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
-            hidden_comment_types: Vec::new(),
+            hidden_comment_fields: Default::default(),
         }
     }
 
@@ -196,17 +197,21 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
-            hidden_comment_types: Vec::new(),
+            hidden_comment_fields: Default::default(),
         }
     }
 
-    /// Name the comment types with a field the viewer may not see: a comment
-    /// of one is not reached through a relationship the gather reads fields
-    /// by. The fields of a joined row are not decided one by one, as a base
-    /// row's are, so what is in them, and which rows a filter on them finds,
-    /// is not told at all.
-    pub(crate) fn with_hidden_comment_types(mut self, types: Vec<String>) -> Self {
-        self.hidden_comment_types = types;
+    /// Name the fields the viewer may not see, by comment type: a comment of
+    /// such a type is not listed where the gather chooses its rows by one of
+    /// them, and not reached through a relationship the gather reads one by.
+    /// The fields of a joined row are not decided one by one, as a base row's
+    /// are, so what is in them, and which rows a filter on them finds, is not
+    /// told at all.
+    pub(crate) fn with_hidden_comment_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.hidden_comment_fields = fields;
         self
     }
 
@@ -393,6 +398,27 @@ impl GatherQueryBuilder {
         sql
     }
 
+    /// The base table to select from.
+    fn base(&self) -> TableRef {
+        self.table(&self.definition.base_table)
+    }
+
+    /// The table `name` to read rows of: for the item types, those the site
+    /// reads ([`crate::models::item_type`]), which no plain read of the table
+    /// answers.
+    fn table(&self, name: &str) -> TableRef {
+        if name != "item_type" {
+            return Alias::new(name).into_table_ref();
+        }
+        let site = self
+            .join_tenant_id
+            .unwrap_or_else(crate::tenant_scope::write_tenant);
+        TableRef::FunctionCall(
+            Func::cust(Alias::new("item_types_of")).arg(site),
+            Alias::new(name).into_iden(),
+        )
+    }
+
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {
@@ -408,7 +434,7 @@ impl GatherQueryBuilder {
         self.add_select_fields(&mut query);
 
         // FROM base table
-        query.from(Alias::new(&self.definition.base_table));
+        query.from(self.base());
 
         // Translation overlay: LEFT JOIN the translations when language is set
         self.add_translation_join(&mut query);
@@ -466,7 +492,7 @@ impl GatherQueryBuilder {
         query.expr(Expr::col(Asterisk).count());
 
         // FROM base table
-        query.from(Alias::new(&self.definition.base_table));
+        query.from(self.base());
 
         // Translation overlay does not affect COUNT — the JOIN does not
         // change the number of rows (it's a LEFT JOIN matched on item_id
@@ -704,6 +730,7 @@ impl GatherQueryBuilder {
         query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
             &self.definition.kinds,
         )));
+        self.add_comment_field_rule(query);
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
@@ -1134,7 +1161,7 @@ impl GatherQueryBuilder {
             if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
-                    Alias::new(&rel.target_table),
+                    self.table(&rel.target_table),
                     Alias::new(&rel.name),
                     on_condition,
                 );
@@ -1148,7 +1175,7 @@ impl GatherQueryBuilder {
                 }
                 query.join_as(
                     join_type,
-                    Alias::new(&rel.target_table),
+                    self.table(&rel.target_table),
                     Alias::new(&rel.name),
                     on,
                 );
@@ -1192,51 +1219,112 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
-    /// That `rel` reaches no comment with a field the viewer may not see
-    /// ([`Self::with_hidden_comment_types`]), when the gather reads more of it
-    /// than the columns every reader of an item is shown.
-    fn no_hidden_comment(&self, rel: &QueryRelationship) -> Option<SimpleExpr> {
-        if self.hidden_comment_types.is_empty()
-            || !rel.target_table.eq_ignore_ascii_case("item")
-            || !self.reads_fields_through(rel)
-        {
-            return None;
-        }
-        let column = |name: &str| Expr::col((Alias::new(&rel.name), Alias::new(name)));
-        Some(
-            column("kind")
-                .ne(crate::content::kind::COMMENT_CODE)
-                .or(column("type").is_not_in(self.hidden_comment_types.iter().cloned())),
-        )
+    /// The comment types that hide from the viewer a field one of `read` reads.
+    fn comment_types_hiding<'a>(
+        &self,
+        read: impl Iterator<Item = super::access::Reads<'a>>,
+    ) -> Vec<String> {
+        let read: Vec<_> = read.collect();
+        self.hidden_comment_fields
+            .iter()
+            .filter(|(_, fields)| read.iter().any(|r| r.any_of(fields)))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
-    /// Whether the gather names anything of `rel`'s rows but the columns every
-    /// reader of an item is shown ([`PLAIN_ITEM_COLUMNS`]). A name that is not
-    /// known counts.
-    fn reads_fields_through(&self, rel: &QueryRelationship) -> bool {
+    /// That a row of `table` is no comment of `types`; `None` for no types.
+    fn no_comment_of(table: &str, types: Vec<String>) -> Option<SimpleExpr> {
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        (!types.is_empty()).then(|| {
+            column("kind")
+                .ne(crate::content::kind::COMMENT_CODE)
+                .or(column("type").is_not_in(types))
+        })
+    }
+
+    /// Leave out the comments whose type hides from the viewer a field this
+    /// gather chooses its rows by, in a filter of its own, an order or a
+    /// relationship: which rows are listed and how many would tell what the
+    /// field holds.
+    fn add_comment_field_rule(&self, query: &mut SelectStatement) {
+        if self.hidden_comment_fields.is_empty() {
+            return;
+        }
+        use super::access::Reads;
         let def = &self.definition;
-        let reads = |name: &str| !PLAIN_ITEM_COLUMNS.contains(&name);
-        let of_rel = |alias: Option<&str>| alias == Some(rel.name.as_str());
-        reads(&rel.foreign_field)
-            || def
-                .fields
-                .iter()
-                .any(|f| of_rel(f.table_alias.as_deref()) && reads(&f.field_name))
-            || def
-                .all_filters()
-                .into_iter()
-                .any(|f| of_rel(f.table_alias.as_deref()) && reads(&f.field))
-            || def
-                .sorts
-                .iter()
-                .any(|s| of_rel(s.table_alias.as_deref()) && reads(&s.field))
-            || def.relationships.iter().any(|other| {
-                (of_rel(other.local_table.as_deref()) && reads(&other.local_field))
-                    || other.conditions.iter().any(|c| {
-                        let alias = c.table_alias.as_deref().unwrap_or(&other.name);
-                        of_rel(Some(alias)) && reads(&c.field)
-                    })
+        let on_base = |alias: Option<&str>| {
+            alias.is_none_or(|a| !def.relationships.iter().any(|rel| rel.name == a))
+        };
+        let filters = def
+            .all_filters()
+            .into_iter()
+            // One that is not answered is not in the statement.
+            .filter(|f| {
+                on_base(f.table_alias.as_deref()) && self.build_scoped_condition(f, None).is_some()
             })
+            .map(Reads::of_filter);
+        let sorts = def
+            .sorts
+            .iter()
+            .filter(|s| on_base(s.table_alias.as_deref()))
+            .map(|s| Reads::of(&s.field));
+        let relationships = def.relationships.iter().flat_map(|rel| {
+            let local = on_base(rel.local_table.as_deref()).then(|| Reads::of(&rel.local_field));
+            let conditions = rel
+                .conditions
+                .iter()
+                .filter(|c| c.table_alias.as_deref().is_some_and(|a| on_base(Some(a))))
+                .map(Reads::of_filter);
+            local.into_iter().chain(conditions)
+        });
+        let types = self.comment_types_hiding(filters.chain(sorts).chain(relationships));
+        if let Some(rule) = Self::no_comment_of(&def.base_table, types) {
+            query.and_where(rule);
+        }
+    }
+
+    /// That `rel` reaches no comment whose type hides from the viewer a field
+    /// the gather reads through it ([`Self::with_hidden_comment_fields`]).
+    fn no_hidden_comment(&self, rel: &QueryRelationship) -> Option<SimpleExpr> {
+        if self.hidden_comment_fields.is_empty() || !rel.target_table.eq_ignore_ascii_case("item") {
+            return None;
+        }
+        use super::access::Reads;
+        let def = &self.definition;
+        let of_rel = |alias: Option<&str>| alias == Some(rel.name.as_str());
+        let columns = def
+            .fields
+            .iter()
+            .filter(|f| of_rel(f.table_alias.as_deref()))
+            .map(|f| f.field_name.as_str());
+        let sorts = def
+            .sorts
+            .iter()
+            .filter(|s| of_rel(s.table_alias.as_deref()))
+            .map(|s| s.field.as_str());
+        let locals = def
+            .relationships
+            .iter()
+            .filter(|other| of_rel(other.local_table.as_deref()))
+            .map(|other| other.local_field.as_str());
+        let conditions = def.relationships.iter().flat_map(|other| {
+            other
+                .conditions
+                .iter()
+                .filter(|c| of_rel(Some(c.table_alias.as_deref().unwrap_or(&other.name))))
+        });
+        let filters = def
+            .all_filters()
+            .into_iter()
+            .filter(|f| of_rel(f.table_alias.as_deref()))
+            .chain(conditions)
+            .map(Reads::of_filter);
+        let names = std::iter::once(rel.foreign_field.as_str())
+            .chain(columns)
+            .chain(sorts)
+            .chain(locals)
+            .map(Reads::of);
+        Self::no_comment_of(&rel.name, self.comment_types_hiding(names.chain(filters)))
     }
 
     /// The registered row scope and the `conditions` of `rel`, as predicates
@@ -1287,7 +1375,7 @@ impl GatherQueryBuilder {
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
-        sub.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        sub.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
         sub.and_where(
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
                 Alias::new(
@@ -1426,7 +1514,7 @@ impl GatherQueryBuilder {
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
             key.clone(),
         );
-        keys.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        keys.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
         for predicate in self.relationship_predicates(rel) {
             keys.and_where(predicate);
         }
@@ -1841,14 +1929,7 @@ impl GatherQueryBuilder {
                 let tsquery = terms.join(" & ");
                 // Use parameterized query to prevent SQL injection
                 let table = &self.definition.base_table;
-                let query = "to_tsquery('english', $1)";
-                let mut sql = format!("{table}.search_vector @@ {query}");
-                // On a site's own host, not by a field its owner limited.
-                if table == "item"
-                    && let Some(limit) = crate::search::site_limits::listing_condition(table, query)
-                {
-                    sql = format!("({sql} AND {limit})");
-                }
+                let sql = format!("{table}.search_vector @@ to_tsquery('english', $1)");
                 Some(Expr::cust_with_values(sql, [tsquery]))
             }
             // Category operators - these need special handling with subqueries

@@ -579,6 +579,57 @@ pub(crate) fn governing_field(path: &str) -> &str {
     }
 }
 
+/// What a filter, a sort or a selected column of a gather reads of an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads<'a> {
+    /// A column everybody who may open the item is shown.
+    Plain,
+    /// The field of this name.
+    Field(&'a str),
+    /// Every field, or a name that is not known.
+    Anything,
+}
+
+impl<'a> Reads<'a> {
+    /// What the name `field` reads.
+    pub(crate) fn of(field: &'a str) -> Self {
+        match field.strip_prefix("fields.") {
+            _ if names_all_words(field) => Self::Anything,
+            Some(path) => Self::Field(governing_field(path)),
+            None if super::query_builder::PLAIN_ITEM_COLUMNS.contains(&field) => Self::Plain,
+            None => Self::Anything,
+        }
+    }
+
+    /// What `filter` reads. A tag or a plugin's operator reads the field of the
+    /// name it gives, with `fields.` before it or not. A search or a ranked
+    /// filter reads none by its name: it answers from what was made of the
+    /// fields, which holds no comment.
+    pub(crate) fn of_filter(filter: &'a super::types::QueryFilter) -> Self {
+        use super::types::FilterOperator::{
+            Custom, Exists, HasAllTags, HasAnyTag, HasTag, HasTagOrDescendants, NotExists,
+        };
+        match &filter.operator {
+            HasTag | HasAnyTag | HasAllTags | HasTagOrDescendants | Custom(_) => {
+                let path = filter.field.strip_prefix("fields.");
+                Self::Field(governing_field(path.unwrap_or(&filter.field)))
+            }
+            Exists | NotExists => Self::Plain,
+            operator if !operator.is_column_comparison() => Self::Plain,
+            _ => Self::of(&filter.field),
+        }
+    }
+
+    /// Whether it reads one of `fields`.
+    pub(crate) fn any_of(self, fields: &[String]) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Field(name) => fields.iter().any(|f| f == name),
+            Self::Anything => !fields.is_empty(),
+        }
+    }
+}
+
 /// Whether `name`, a field a gather names, is the words of every field of a
 /// translation at once. No one decision is about them, so none is asked for:
 /// a definition that names them is refused.
@@ -936,6 +987,35 @@ mod tests {
         };
         assert_eq!(rule.link_sql(), Some(("item.kind = 7", false)));
         assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
+    }
+
+    /// A tag's and a plugin's operator read the field of the name they are given,
+    /// a plain column's name included; a comparison reads the column.
+    #[test]
+    fn a_filter_reads_the_field_its_operator_reads() {
+        let reads = |field: &str, operator: serde_json::Value| -> Vec<bool> {
+            let filter: crate::gather::types::QueryFilter = serde_json::from_value(
+                serde_json::json!({ "field": field, "operator": operator, "value": "x" }),
+            )
+            .unwrap();
+            ["mood", "title"]
+                .map(|hidden| Reads::of_filter(&filter).any_of(&[hidden.to_string()]))
+                .to_vec()
+        };
+        let custom = || serde_json::json!({ "custom": "jsonb_array_contains" });
+        for operator in [serde_json::json!("has_tag"), custom()] {
+            assert_eq!(reads("mood", operator.clone()), [true, false]);
+            assert_eq!(reads("fields.mood", operator.clone()), [true, false]);
+            assert_eq!(reads("title", operator), [false, true]);
+        }
+        let equals = || serde_json::json!("equals");
+        assert_eq!(reads("title", equals()), [false, false]);
+        assert_eq!(reads("fields.mood.deeper", equals()), [true, false]);
+        assert_eq!(reads("fields._words.mood.x", equals()), [true, false]);
+        for whole in ["fields", "fields._words", "no_such_column"] {
+            assert_eq!(reads(whole, equals()), [true, true], "{whole}");
+        }
+        assert!(!Reads::Anything.any_of(&[]));
     }
 
     /// The SQL rule admits no translation, so whoever reads a listing of them,
