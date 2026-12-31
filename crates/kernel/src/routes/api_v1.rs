@@ -357,7 +357,7 @@ async fn autocomplete_terms(
         ),
     };
     let editable = |name: &str| {
-        may_view.get(name).copied().unwrap_or(true) && may_edit.get(name).copied().unwrap_or(true)
+        may_view.get(name).copied().unwrap_or(false) && may_edit.get(name).copied().unwrap_or(false)
     };
     if !editable(&field.field_name) {
         return Vec::new();

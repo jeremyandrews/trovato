@@ -422,6 +422,9 @@ pub(super) async fn build(
         if let Some(posted) = posted {
             make_room(&mut item, &content_type, posted);
         }
+        let modes =
+            super::item::field_modes_for(state, user, PROFILE_TYPE, &content_type, Some(&item))
+                .await;
         let builder = super::item_form::field_builder(
             state,
             session,
@@ -429,6 +432,7 @@ pub(super) async fn build(
             &content_type,
             Some(&item),
             posted,
+            modes,
         )
         .await?;
         let mut elements = builder.elements(Some(&item), FIRST);

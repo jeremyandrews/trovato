@@ -538,8 +538,8 @@ pub(crate) async fn field_modes_for(
         .into_iter()
         .map(|name| {
             let mode = FieldMode::from_decisions(
-                may_view.get(&name).copied().unwrap_or(true),
-                may_edit.get(&name).copied().unwrap_or(true),
+                may_view.get(&name).copied().unwrap_or(false),
+                may_edit.get(&name).copied().unwrap_or(false),
                 creating,
             );
             (name, mode)
@@ -892,7 +892,14 @@ async fn view_item(
     // content type, matching the prior output shape.
     let mut reverse_references: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
-    for ct in state.content_types().list_all().await {
+    // What names this item is a field of the referring one: none while every
+    // field is hidden.
+    let types = if state.items().hides_every_field(&user) {
+        Vec::new()
+    } else {
+        state.content_types().list_all().await
+    };
+    for ct in types {
         for field_def in &ct.fields {
             if !matches!(
                 field_def.field_type,
@@ -1659,7 +1666,7 @@ async fn add_item_form(
 
 /// The item form page, inside the site theme: the form built through the
 /// pipeline, showing `posted` and `errors` when a submission failed (422),
-/// or `posted` under `preview_html` when it asked for a preview.
+/// or `posted` under `preview` when it asked for a preview.
 #[allow(clippy::too_many_arguments)]
 async fn item_form_page(
     state: &AppState,
@@ -1669,7 +1676,7 @@ async fn item_form_page(
     item: Option<&crate::models::Item>,
     posted: Option<&crate::content::submission::PostedForm>,
     errors: &[crate::form::ValidationError],
-    preview_html: Option<String>,
+    preview: Option<super::item_form::Preview>,
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
@@ -1706,7 +1713,7 @@ async fn item_form_page(
         &action,
         extra,
         posted,
-        preview_html.is_some(),
+        preview.as_ref(),
     )
     .await
     .map_err(|e| AppError::internal_ctx(e, "build item form"))?;
@@ -1721,8 +1728,8 @@ async fn item_form_page(
     let mut context = tera::Context::new();
     context.insert("title", &heading);
     context.insert("form_html", &form_html);
-    if let Some(preview_html) = &preview_html {
-        context.insert("preview_html", preview_html);
+    if let Some(preview) = &preview {
+        context.insert("preview_html", &preview.html);
     }
     if let Some(item) = item
         && let Some(lock) = take_edit_lock(state, user, item.id).await
@@ -1838,6 +1845,7 @@ async fn submitted_fields(
                 state,
                 user,
                 content_type,
+                item,
                 &title,
                 &fields,
                 "/item",
