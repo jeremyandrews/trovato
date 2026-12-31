@@ -599,7 +599,7 @@ async fn add_raw_menu_link(app: &TestApp, path: &str, title: &str) {
     .id;
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(link)
             .execute(&db)
             .await

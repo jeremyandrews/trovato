@@ -56,6 +56,18 @@ BEGIN
     VALUES (rev, target, who, title, 1, pg_temp.body(t), at);
   UPDATE item SET current_revision_id = rev, changed = at, fields = pg_temp.body(t) WHERE id = target;
 END $$;
+CREATE FUNCTION pg_temp.main_link(stage uuid, path text, t text, at bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE link uuid := gen_random_uuid(); rev uuid := gen_random_uuid(); nobody uuid := '00000000-0000-0000-0000-000000000000';
+  site uuid := '0193a5a0-0001-7000-8000-000000000001'; page uuid := menu_link_target('0193a5a0-0001-7000-8000-000000000001', path); f jsonb;
+BEGIN
+  PERFORM keep_menu(site, 'main');
+  f := CASE WHEN page IS NULL THEN jsonb_build_object('link', jsonb_build_object('uri', path))
+            ELSE jsonb_build_object('link', jsonb_build_object('target_item', page), '_path', path) END;
+  INSERT INTO item (id, type, title, author_id, status, created, changed, fields, stage_id, item_group_id, tenant_id, menu_name)
+    VALUES (link, 'menu_link', t, nobody, 1, at, at, f, stage, link, site, 'main');
+  INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) VALUES (rev, link, nobody, t, 1, f, at);
+  UPDATE item SET current_revision_id = rev WHERE id = link;
+END $$;
 SQL
 )
 
@@ -111,15 +123,13 @@ BEGIN
   winter := pg_temp.item(live, 'Winter sale', 'tom', 'Everything half price until March.', now_s - 86400);
   INSERT INTO url_alias (id, source, alias, language, stage_id, created)
     VALUES (gen_random_uuid(), '/item/' || winter, '/winter-sale', 'en', live, now_s - 86400);
-  INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed)
-    VALUES (gen_random_uuid(), 'main', '/winter-sale', 'Winter sale', live, now_s - 86400, now_s - 86400);
+  PERFORM pg_temp.main_link(live, '/winter-sale', 'Winter sale', now_s - 86400);
 
   -- Spring campaign: a new page with its alias and menu link.
   landing := pg_temp.item(spring, 'Spring sale landing page', 'maria', 'Spring sale: a third off all garden tools.', now_s - 3600);
   INSERT INTO url_alias (id, source, alias, language, stage_id, created)
     VALUES (gen_random_uuid(), '/item/' || landing, '/spring-sale', 'en', spring, now_s - 3600);
-  INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed)
-    VALUES (gen_random_uuid(), 'main', '/item/' || landing, 'Spring sale', spring, now_s - 3600, now_s - 3600);
+  PERFORM pg_temp.main_link(spring, '/item/' || landing, 'Spring sale', now_s - 3600);
   -- An edit of Opening hours, then Tom edits it on Live.
   PERFORM pg_temp.pending(spring, hours, 'maria', 'Open 9 to 7, Monday to Saturday, all spring.', now_s - 3000);
   PERFORM pg_temp.live_edit(hours, 'tom', 'Open 9 to 5, Monday to Friday. Closed on public holidays.', now_s - 1800);

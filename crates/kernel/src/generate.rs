@@ -28,9 +28,9 @@
 //!   default) the marker is the one a site generated before the option holds;
 //! - `--menu-links` menu link items in the `main` menu, ten to a branch: one at
 //!   the top and nine under it. Of every four, three lead to a post and one to a
-//!   path; one in twenty is disabled. Pages draw their menus from the
-//!   `menu_link` table, so none of them shows yet. With `--menu-links 0` (the
-//!   default) the marker is the one a site generated before the option holds;
+//!   path; one in twenty is disabled. Pages draw
+//!   them. With `--menu-links 0` (the default) the marker is the one a site
+//!   generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.
@@ -927,10 +927,10 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
         );
     }
     // A migrated database starts with the anonymous user, the service accounts, the default site
-    // and the Live stage tag, and the tiles of its standard menus (items of kind 6), and nothing else
-    // any of these tables hold.
+    // and the Live stage tag, the tiles of its standard menus and the links of its
+    // first menu (items of kinds 6 and 7), and nothing else any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM item WHERE kind <> 6) \
+        "SELECT EXISTS (SELECT 1 FROM item WHERE kind NOT IN (6, 7)) \
          OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL) \
          OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
          OR EXISTS (SELECT 1 FROM file_managed) \

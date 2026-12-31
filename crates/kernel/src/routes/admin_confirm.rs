@@ -60,7 +60,7 @@ enum Words {
 
 /// An action waiting for the person to confirm it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Pending {
+pub(crate) struct Pending {
     /// Where the confirmed form posts: the original path, without the marker.
     action: String,
     /// The fields as they were submitted, minus the token and the question.

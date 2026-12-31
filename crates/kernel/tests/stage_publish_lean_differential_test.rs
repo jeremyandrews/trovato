@@ -468,6 +468,7 @@ fn build(rows: &Rows, records: &Records) -> PublishSnapshot {
         .iter()
         .enumerate()
         .map(|(n, (path, parent, tenant))| StagedMenuLink {
+            page: None,
             id: row_id(STAGED_LINK, n),
             path: path.clone(),
             parent: *parent,
@@ -495,6 +496,7 @@ fn build(rows: &Rows, records: &Records) -> PublishSnapshot {
             }
         }
         live.menu_links.push(LiveMenuLink {
+            page: None,
             id,
             path: path.clone(),
             tenant: *tenant,

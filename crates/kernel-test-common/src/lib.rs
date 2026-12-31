@@ -22,6 +22,7 @@ pub mod background_flood;
 pub mod comments;
 pub mod db_probe;
 pub mod import_fixture;
+pub mod menu_links;
 pub mod migrated_db;
 pub mod own_site;
 pub mod perf;
@@ -210,7 +211,8 @@ pub fn defer_menu_cleanup(db: &PgPool, name: &str) {
     defer_cleanup(move || async move {
         let _ = sqlx::query(
             "DELETE FROM menu m WHERE m.name = $1 AND m.tenant_id = $2 AND NOT EXISTS \
-             (SELECT 1 FROM menu_link l WHERE l.tenant_id = m.tenant_id AND l.menu_name = m.name)",
+             (SELECT 1 FROM item l WHERE l.kind = 7 AND l.tenant_id = m.tenant_id \
+                            AND l.menu_name = m.name)",
         )
         .bind(name)
         .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)

@@ -101,6 +101,7 @@ PLUGINS=(
   test_mail_slot_faulty
   test_site_tables
   test_text_translate
+  test_human_check
   trovato_message_twilio
   test_message_send
   trovato_categories

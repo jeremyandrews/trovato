@@ -70,7 +70,7 @@ fn items_per_chunk(languages: usize) -> usize {
 
 /// Where each chunk starts, and when the walk that found out ran.
 #[derive(Debug, Serialize, Deserialize)]
-struct BoundaryList {
+pub(crate) struct BoundaryList {
     built: i64,
     starts: Vec<ChunkStart>,
 }

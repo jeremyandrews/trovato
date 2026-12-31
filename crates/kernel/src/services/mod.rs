@@ -30,6 +30,7 @@ pub mod email;
 pub mod email_templates;
 pub mod file_scan;
 pub mod geo;
+pub mod human_check;
 pub mod image_set;
 pub mod image_style;
 pub mod install;
