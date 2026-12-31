@@ -35,7 +35,7 @@
     // A form that asks for the fields its comment type adds is posted by the
     // browser: the server reads each of them by its kind, and shows the form
     // again with what is wrong beside each.
-    if (form.hasAttribute('data-comment-fields')) {
+    if (form.getAttribute('data-comment-fields') !== null) {
         return;
     }
 

@@ -20,7 +20,7 @@ const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'comment-post.js'), 'u
 
 // A comment form holding `subject` and `body`; returns how to submit it and
 // what the script sent.
-function load({ subject = '', body = '' } = {}) {
+function load({ subject = '', body = '', added = false } = {}) {
   const sent = [];
   const listeners = [];
   const fields = {
@@ -35,7 +35,10 @@ function load({ subject = '', body = '' } = {}) {
       if (type === 'submit') listeners.push(fn);
     },
     querySelector: (selector) => fields[selector] || null,
-    getAttribute: (name) => (name === 'action' ? '/api/v1/item/1/comments' : null),
+    getAttribute: (name) => {
+      if (name === 'data-comment-fields') return added ? '' : null;
+      return name === 'action' ? '/api/v1/item/1/comments' : null;
+    },
     reset() {},
     submit() {},
   };
@@ -55,6 +58,7 @@ function load({ subject = '', body = '' } = {}) {
   context.window.Trovato = context.Trovato;
   vm.createContext(context);
   vm.runInContext(SOURCE, context);
+  if (added) return { listeners };
   assert.equal(listeners.length, 1, 'the script binds one submit handler to the form');
 
   // Submit with the Post button, returning whether the script took it over.
@@ -92,4 +96,9 @@ test('neither is left to the form, which comes back saying why', () => {
   const { submit, sent } = load({ subject: ' ', body: ' \n ' });
   assert.equal(submit(), false, 'the browser posts the form itself');
   assert.equal(sent.length, 0);
+});
+
+test('a form with the fields a comment type adds is left to the browser', () => {
+  const { listeners } = load({ body: 'A body', added: true });
+  assert.equal(listeners.length, 0, 'the script binds nothing to it');
 });

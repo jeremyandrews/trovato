@@ -245,7 +245,7 @@ Type 6 and post it: the form comes back with what you typed and says, beside the
 field, "Rating must be at most 5." Type 4 and the thread shows the rating under
 the comment.
 
-![A conference's comment form refusing a rating of 6](images/part-06/comment-rating-refused.png)
+![A comment form refusing a rating of 6](images/part-06/comment-rating-refused.png)
 
 Comments made before the change have no rating. They stay in the thread and
 their authors can still edit them. To go back, choose **Comment** again: the
