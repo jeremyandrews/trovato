@@ -2633,6 +2633,31 @@ async fn blocked(db: &PgPool, pid: i32) {
     .await;
 }
 
+/// The account a test signs in with goes under the lock of the guard that
+/// keeps the last administrator: removed between the two counts of another
+/// test's deletion, on a database with no other administrator, it made that
+/// deletion a refused one.
+#[test]
+fn a_tests_administrator_is_not_removed_while_an_account_is_deleted() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p14_adm").await;
+        let mut guard = db.pool().begin().await.unwrap();
+        trovato_kernel::models::role::AdminGuard::begin(&mut guard)
+            .await
+            .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *guard)
+            .await
+            .unwrap();
+        let pool = db.pool().clone();
+        let run = tokio::spawn(async move { common::remove_account(&pool, "nobody").await });
+        let waited = waits_for(db.pool(), &run, holder).await;
+        guard.commit().await.unwrap();
+        run.await.unwrap().unwrap();
+        assert!(waited, "removed beside a deletion under way");
+    });
+}
+
 /// What writes a profile, or hangs a row on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Writes {
