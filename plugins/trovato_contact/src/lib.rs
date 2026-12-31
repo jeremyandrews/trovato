@@ -58,6 +58,20 @@ const MAX_SUBJECT: usize = 200;
 /// way to fill somebody's mailbox one request at a time.
 const MAX_MESSAGE: usize = 10_000;
 
+/// The plugin's validation messages, each a whole sentence: the kernel shows
+/// them in the page's language through the site's catalog, the sentence being
+/// the msgid, and `scripts/extract-pot.pl` reads them from here.
+mod s {
+    /// The name is over [`super::MAX_NAME`] characters.
+    pub const NAME_TOO_LONG: &str = "Your name is longer than 100 characters.";
+    /// The address is not shaped like one.
+    pub const EMAIL_INVALID: &str = "That email address does not look right.";
+    /// The subject is over [`super::MAX_SUBJECT`] characters.
+    pub const SUBJECT_TOO_LONG: &str = "Your subject is longer than 200 characters.";
+    /// The message is over [`super::MAX_MESSAGE`] characters.
+    pub const MESSAGE_TOO_LONG: &str = "Your message is longer than 10000 characters.";
+}
+
 /// Prefix on the mail subject, so the owner can filter contact mail from the rest.
 const SUBJECT_PREFIX: &str = "[contact]";
 
@@ -158,28 +172,16 @@ impl Submission {
     fn errors(&self) -> Vec<(&'static str, String)> {
         let mut errors = Vec::new();
         if self.name.chars().count() > MAX_NAME {
-            errors.push((
-                "name",
-                format!("Your name is longer than {MAX_NAME} characters."),
-            ));
+            errors.push(("name", s::NAME_TOO_LONG.to_string()));
         }
         if !self.email.trim().is_empty() && !looks_like_email(self.email.trim()) {
-            errors.push((
-                "email",
-                "That email address does not look right.".to_string(),
-            ));
+            errors.push(("email", s::EMAIL_INVALID.to_string()));
         }
         if self.subject.chars().count() > MAX_SUBJECT {
-            errors.push((
-                "subject",
-                format!("Your subject is longer than {MAX_SUBJECT} characters."),
-            ));
+            errors.push(("subject", s::SUBJECT_TOO_LONG.to_string()));
         }
         if self.message.chars().count() > MAX_MESSAGE {
-            errors.push((
-                "message",
-                format!("Your message is longer than {MAX_MESSAGE} characters."),
-            ));
+            errors.push(("message", s::MESSAGE_TOO_LONG.to_string()));
         }
         errors
     }
@@ -470,6 +472,21 @@ mod tests {
                 .unwrap()
                 .contains("longer than")
         );
+    }
+
+    /// Each length message names the limit its check enforces.
+    #[test]
+    fn the_length_messages_name_their_limits() {
+        for (message, limit) in [
+            (s::NAME_TOO_LONG, MAX_NAME),
+            (s::SUBJECT_TOO_LONG, MAX_SUBJECT),
+            (s::MESSAGE_TOO_LONG, MAX_MESSAGE),
+        ] {
+            assert!(
+                message.contains(&format!(" {limit} characters.")),
+                "{message:?} must name {limit}"
+            );
+        }
     }
 
     #[test]
