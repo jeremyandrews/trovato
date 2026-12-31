@@ -252,21 +252,20 @@ fn a_slug_key_and_a_positional_key_never_share_an_id() {
         let cookies = admin(app, "b246menukey").await;
         let spaced = "2 B246 Menu";
         for menu in ["2", spaced] {
-            sqlx::query(
-                "INSERT INTO menu_link (id, menu_name, path, title, weight, hidden, plugin, \
-                 stage_id, created, changed) \
-                 VALUES ($1, $2, '/b246-menu-key', 'B246 key', 0, false, 'core', $3, 0, 0)",
+            common::menu_links::put(
+                &app.db,
+                &[common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    menu,
+                    "/b246-menu-key",
+                    "B246 key",
+                )],
             )
-            .bind(Uuid::now_v7())
-            .bind(menu)
-            .bind(LIVE_STAGE_ID)
-            .execute(&app.db)
-            .await
-            .unwrap();
+            .await;
         }
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM menu_link WHERE path = '/b246-menu-key'")
+            let _ = sqlx::query(common::menu_links::sql("DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = '/b246-menu-key')"))
                 .execute(&pool)
                 .await;
         });

@@ -665,16 +665,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "menu_link",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "message_outbox",
         kind: TableKind::Both,
         export: ExportKey::NotExported,
@@ -1305,7 +1295,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "locale_string",
     "mail_outbox",
     "menu",
-    "menu_link",
     "message_outbox",
     "not_found_log",
     "oauth_client",
@@ -1770,14 +1759,14 @@ mod tests {
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
-        // beside `menu_link`; `write_probe` and `trovato_release` (B552) are
+        // too, and `menu_link` went with BG15 part 20; `write_probe` and `trovato_release` (B552) are
         // operator tables; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
         // `item_translation` is a view since BG167. S4 added `template_origin`
         // (site) and `catalogue_definition` (operator).
-        assert_eq!(count(TableKind::Site), 91);
+        assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 21);
         assert_eq!(count(TableKind::Fixture), 10);

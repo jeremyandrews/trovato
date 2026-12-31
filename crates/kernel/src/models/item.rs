@@ -735,7 +735,7 @@ impl Item {
     pub(crate) async fn create_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         item_id: Uuid,
-        input: CreateItem,
+        mut input: CreateItem,
         alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
@@ -745,6 +745,9 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         place: Option<Place<'_>>,
     ) -> Result<()> {
+        if let (Some(Place::Menu(_)), Some(fields)) = (&place, &mut input.fields) {
+            super::menu_link_store::keep_own_keys(None, fields);
+        }
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
         let (host, thread, menu, category) = match place {
@@ -1074,7 +1077,12 @@ impl Item {
         // field map only when the input replaces it.
         let item_type = current.item_type;
         let (fields, replaced) = match input.fields {
-            Some(fields) => (fields, Some(current.fields)),
+            Some(mut fields) => {
+                if current.kind == crate::content::kind::MENU_LINK_CODE {
+                    super::menu_link_store::keep_own_keys(Some(&current.fields), &mut fields);
+                }
+                (fields, Some(current.fields))
+            }
             None => (current.fields, None),
         };
         let title = input.title.unwrap_or(current.title);
@@ -1387,7 +1395,8 @@ impl Item {
         .context("failed to load item aliases")?;
         paths.push(source.clone());
 
-        crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
+        crate::models::MenuLink::delete_to_in(tx, &[id], &paths, crate::tenant_scope::tenant())
+            .await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
         // Its translations go by the cascade. Read once the item is locked:

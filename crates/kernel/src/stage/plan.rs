@@ -118,7 +118,7 @@ pub struct StagedMenuLink {
     pub id: Uuid,
     /// The path it links to.
     pub path: String,
-    /// Its parent link (`menu_link.parent_id`), if any.
+    /// Its parent link (the `parent` field of the link item), if any.
     #[serde(default)]
     pub parent: Option<Uuid>,
     /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
@@ -130,7 +130,7 @@ pub struct StagedMenuLink {
 /// A menu link above one the stage holds that is not on the stage itself: a
 /// staged link's parent on Live, that link's own parent, and so on up. The
 /// database keeps every parent on Live or on the link's own stage (the
-/// `menu_link_parent` trigger), so `live` is false only for data from before
+/// `item_menu_link_stage` trigger), so `live` is false only for data from before
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentLink {

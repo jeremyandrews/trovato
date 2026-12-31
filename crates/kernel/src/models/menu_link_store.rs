@@ -1,0 +1,934 @@
+//! How a [`MenuLink`] is stored (BG15 part 20): an item of kind `menu_link`
+//! ([`crate::content::menu_link_kind`]) under the link's id.
+//!
+//! The link's text is the item's title, a hidden link is an item that is not
+//! published, and its place is in the item's fields: `link`, `parent` and
+//! `weight`. Three keys the type does not declare, which no form shows and no
+//! write of the item changes ([`keep_own_keys`]), hold the rest:
+//!
+//! - [`WRITTEN`]: how a link to a page was written, `/about` or `/item/{id}`.
+//!   It is drawn so for as long as it leads to that page, and by the page's
+//!   address after that. A link to a page without it is drawn by the page's
+//!   address.
+//! - [`UNDER`]: the link of another menu it is under, from before links were
+//!   items. Such a link is drawn at the top of its own menu, and goes when that
+//!   one is hidden or closed to the viewer.
+//! - [`OWNER`]: the plugin that owns it, when that is not the core.
+//!
+//! [`links!`] gives every reader the rows the `menu_link` table had, with the
+//! same names. It names no site: every statement keeps its own filter on
+//! `tenant_id`. `20270102081034_incompatible_menu_links_into_items.sql` made the
+//! items of the links there were; `menu_move_test` holds the two together.
+//!
+//! Every write locks the menus it touches first ([`crate::content::menu_tree`]).
+
+use std::collections::{BTreeSet, HashMap};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::menu_link::{MenuLink, ParentProblem};
+use super::stage::LIVE_STAGE_ID;
+use crate::content::item_write::{self, ItemRow, WriteStage};
+use crate::content::menu_link_kind::{LINK, MENU_LINK_TYPE, PARENT, WEIGHT};
+use crate::content::menu_tree;
+
+/// The key holding how a link to a page was written.
+pub(crate) const WRITTEN: &str = "_path";
+/// The key holding the link of another menu this one is under.
+pub(crate) const UNDER: &str = "_under";
+/// The key holding the plugin that owns the link.
+pub(crate) const OWNER: &str = "_plugin";
+/// The keys only this module writes.
+pub(crate) const OWN_KEYS: [&str; 3] = [WRITTEN, UNDER, OWNER];
+
+/// The longest path and plugin name a link has.
+const PATH_MAX: usize = 512;
+const PLUGIN_MAX: usize = 64;
+
+/// The menu links as rows of the columns the `menu_link` table had, to select
+/// from: `path` is the address a link is drawn with, `written_path` the one it
+/// was written with, `target_id` the item it leads to, and `fields` the item's.
+macro_rules! links {
+    () => {
+        "(SELECT l.id, l.menu_name, \
+           CASE WHEN l.target_id IS NULL THEN COALESCE(l.uri, l.own_path, '') \
+                WHEN l.own_path = '/item/' || l.target_id \
+                  OR EXISTS (SELECT 1 FROM url_alias a \
+                             WHERE a.tenant_id = l.tenant_id AND a.alias = l.own_path \
+                               AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001' \
+                               AND a.source = '/item/' || l.target_id) THEN l.own_path \
+                ELSE COALESCE((SELECT a.alias FROM url_alias a \
+                               WHERE a.source = '/item/' || l.target_id \
+                                 AND a.tenant_id = l.tenant_id \
+                                 AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001' \
+                               ORDER BY (a.language = (SELECT g.id FROM language g WHERE g.is_default)) DESC, \
+                                        a.created DESC, a.id DESC LIMIT 1), \
+                              '/item/' || l.target_id) END AS path, \
+           l.title, l.parent_id, l.weight, l.hidden, l.plugin, l.stage_id, l.created, l.changed, \
+           l.tenant_id, COALESCE(l.own_path, l.uri, '/item/' || l.target_id, '') AS written_path, \
+           l.target_id, l.fields \
+         FROM (SELECT i.id, i.menu_name, i.title, i.stage_id, i.created, i.changed, i.tenant_id, \
+                 i.fields, i.status <> 1 AS hidden, i.fields->>'_path' AS own_path, \
+                 i.fields->'link'->>'uri' AS uri, \
+                 COALESCE(i.fields->>'_plugin', 'core') AS plugin, \
+                 CASE WHEN i.fields->'link'->>'target_item' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                      THEN (i.fields->'link'->>'target_item')::uuid END AS target_id, \
+                 CASE WHEN COALESCE(i.fields->>'parent', i.fields->>'_under') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                      THEN COALESCE(i.fields->>'parent', i.fields->>'_under')::uuid END AS parent_id, \
+                 COALESCE(LEAST(GREATEST(trunc(trovato_field_numeric(COALESCE(i.fields->'weight'->'value', i.fields->'weight'))), \
+                                         -2147483648), 2147483647), 0)::int AS weight \
+               FROM item i WHERE i.kind = 7) l)"
+    };
+}
+pub(crate) use links;
+
+/// [`links!`], for a statement of a test or a tool of the workspace.
+pub const LINK_ROWS: &str = links!();
+
+/// The links that may lead to the path `$1` or to the item `$2`, by the indexes
+/// of both, whatever their site.
+macro_rules! leading_to {
+    () => {
+        "(SELECT i.id FROM item i \
+           WHERE i.kind = 7 \
+           AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
+               IN (md5($1), md5($2::uuid::text)) \
+          UNION SELECT r.source_id FROM item_reference r \
+           WHERE r.target_id = $2 AND r.field = 'link')"
+    };
+}
+
+/// A link of the menu, on its stage, has the path already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a link with this path is already in this menu")]
+pub struct PathTaken;
+
+/// The id is an item's that is no menu link, or a link's of another site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("menu link '{0}' is stored on another site or the network")]
+pub(crate) struct HeldElsewhere(pub(crate) Uuid);
+
+/// A link as it is stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct StoredLink {
+    #[sqlx(flatten)]
+    pub(crate) link: MenuLink,
+    pub(crate) tenant_id: Uuid,
+    fields: Value,
+}
+
+/// Where a link leads: what its `link` field and its [`WRITTEN`] key hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeadsTo {
+    /// The item it leads to.
+    pub(crate) target: Option<Uuid>,
+    /// The path it was written with. A link with neither leads nowhere.
+    pub(crate) written: Option<String>,
+}
+
+/// How much of a write is checked with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    /// Everything a person's write must keep.
+    All,
+    /// None: what a publish deleted is put back as it was.
+    Restoring,
+    /// A path that is taken: the tree of a whole set of links is judged when all
+    /// of them are stored ([`settle_menus`]), and their references are written
+    /// then ([`write_references`]).
+    OfASet,
+}
+
+/// A write of a link of `tenant`, run in that site's scope whatever the
+/// caller's is.
+async fn on_site<F: Future>(tenant: Uuid, write: F) -> F::Output {
+    let site = crate::tenant_scope::Scope {
+        tenant,
+        network_host: crate::tenant_scope::current().is_some_and(|s| s.network_host),
+    };
+    // Boxed: the caller's future is deep already.
+    crate::tenant_scope::scope(site, Box::pin(write)).await
+}
+
+/// Give each of the menus `names` of `tenant` its record when it has none, and
+/// lock them until the transaction ends, in name order: the first statements of
+/// every writer of links.
+pub(crate) async fn hold_menus(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    names: &[&str],
+) -> Result<()> {
+    let names: BTreeSet<&str> = names.iter().copied().collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT keep_menu($1, n.name) FROM unnest($2::text[]) WITH ORDINALITY AS n(name, at) ORDER BY n.at")
+        .bind(tenant)
+        .bind(&names)
+        .execute(&mut *conn)
+        .await
+        .context("failed to give a link's menu its record")?;
+    on_site(tenant, menu_tree::lock_menus(conn, &names)).await
+}
+
+/// The link `id`, of `tenant` or of any site, held until the transaction ends:
+/// its menu, with `beside` (menus the write needs too), then its row.
+pub(crate) async fn lock(
+    conn: &mut PgConnection,
+    id: Uuid,
+    tenant: Option<Uuid>,
+    beside: &[&str],
+) -> Result<Option<StoredLink>> {
+    loop {
+        let found: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT tenant_id, menu_name FROM item \
+             WHERE id = $1 AND kind = 7 AND ($2::uuid IS NULL OR tenant_id = $2)",
+        )
+        .bind(id)
+        .bind(tenant)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to look up a menu link")?;
+        let Some((site, menu)) = found else {
+            return Ok(None);
+        };
+        let mut menus = beside.to_vec();
+        menus.push(&menu);
+        hold_menus(&mut *conn, site, &menus).await?;
+        let stored: Option<StoredLink> = sqlx::query_as(concat!(
+            "SELECT * FROM ",
+            links!(),
+            " menu_link WHERE id = $1 AND tenant_id = $2 FOR UPDATE"
+        ))
+        .bind(id)
+        .bind(site)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to hold a menu link")?;
+        match stored {
+            // It went to another menu before this one was held.
+            Some(stored) if stored.link.menu_name != menu => {}
+            stored => return Ok(stored),
+        }
+    }
+}
+
+/// The items of `tenant` that `paths` lead to, by path: what
+/// `menu_link_target` answers, in one statement.
+pub(crate) async fn targets_of(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    paths: &[&str],
+) -> Result<HashMap<String, Uuid>> {
+    let found: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT f.path, f.target FROM (SELECT DISTINCT p.path, menu_link_target($1, p.path) AS target \
+         FROM unnest($2::text[]) AS p(path)) f WHERE f.target IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(paths)
+    .fetch_all(conn)
+    .await
+    .context("failed to read which pages the links lead to")?;
+    Ok(found.into_iter().collect())
+}
+
+/// Where a link written `path` leads.
+async fn leads_to(conn: &mut PgConnection, tenant: Uuid, path: &str) -> Result<LeadsTo> {
+    Ok(LeadsTo {
+        target: targets_of(conn, tenant, &[path]).await?.remove(path),
+        written: Some(path.to_string()),
+    })
+}
+
+impl LeadsTo {
+    /// Put it in `fields`.
+    fn put(&self, fields: &mut Value) {
+        let (link, written) = match (self.target, &self.written) {
+            (Some(target), written) => (json!({ "target_item": target }), written.as_deref()),
+            (None, written) => (
+                json!({ "uri": written.as_deref().unwrap_or_default() }),
+                None,
+            ),
+        };
+        fields[LINK] = link;
+        set_or_remove(fields, WRITTEN, written.map(|w| json!(w)));
+    }
+}
+
+fn set_or_remove(fields: &mut Value, key: &str, value: Option<Value>) {
+    match (value, fields.as_object_mut()) {
+        (Some(value), Some(fields)) => drop(fields.insert(key.to_string(), value)),
+        (None, Some(fields)) => drop(fields.remove(key)),
+        (_, None) => {}
+    }
+}
+
+/// Put `parent` in the `fields` of a link of `menu`: a link of the same menu in
+/// [`PARENT`], one of another menu of its site in [`UNDER`].
+async fn put_parent(
+    conn: &mut PgConnection,
+    fields: &mut Value,
+    link: (Uuid, Uuid, &str),
+    parent: Option<Uuid>,
+) -> Result<()> {
+    let (id, tenant, menu) = link;
+    let mut keys = (None, None);
+    if let Some(parent) = parent {
+        let of: Option<String> = sqlx::query_scalar(
+            "SELECT menu_name FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2",
+        )
+        .bind(parent)
+        .bind(tenant)
+        .fetch_optional(conn)
+        .await
+        .context("failed to look up a link's parent")?;
+        match of {
+            Some(of) if of == menu => keys.0 = Some(json!(parent)),
+            Some(_) => keys.1 = Some(json!(parent)),
+            None => bail!("menu link {id}: its parent {parent} is no menu link of its site"),
+        }
+    }
+    set_or_remove(fields, PARENT, keys.0);
+    set_or_remove(fields, UNDER, keys.1);
+    Ok(())
+}
+
+/// Whether the menu `menu` of `tenant` has a link on `stage`, other than `id`,
+/// that is drawn with `path`, which leads to `target`.
+async fn path_is_taken(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    link: &MenuLink,
+    target: Option<Uuid>,
+) -> Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM ",
+        links!(),
+        " m WHERE m.id IN ",
+        leading_to!(),
+        " AND m.id <> $3 AND m.tenant_id = $4 AND m.menu_name = $5 AND m.stage_id = $6 \
+         AND m.path = $1)"
+    ))
+    .bind(&link.path)
+    .bind(target)
+    .bind(link.id)
+    .bind(tenant)
+    .bind(&link.menu_name)
+    .bind(link.stage_id)
+    .fetch_one(conn)
+    .await
+    .context("failed to look for a link with this path")
+}
+
+/// Refuse the links `ids`, gone to another stage, when one of them is drawn with
+/// the path of another link of its menu there.
+pub(crate) async fn refuse_taken_paths(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let taken: bool = sqlx::query_scalar(concat!(
+        "WITH gone AS MATERIALIZED (SELECT id, tenant_id, menu_name, stage_id, path FROM ",
+        links!(),
+        " l WHERE id = ANY($1)), \
+         there AS MATERIALIZED (SELECT id, tenant_id, menu_name, stage_id, path FROM ",
+        links!(),
+        " l WHERE (tenant_id, menu_name) IN (SELECT tenant_id, menu_name FROM gone)) \
+         SELECT EXISTS (SELECT 1 FROM gone g JOIN there t USING (tenant_id, menu_name, stage_id, path) \
+                        WHERE t.id <> g.id)"
+    ))
+    .bind(ids)
+    .fetch_one(conn)
+    .await
+    .context("failed to look for links with these paths")?;
+    if taken {
+        return Err(PathTaken.into());
+    }
+    Ok(())
+}
+
+/// Refuse a link that is under itself, by links of any menu: `parent` leads up
+/// to `id`. What is in one menu is refused by [`menu_tree`] too.
+async fn refuse_loop(conn: &mut PgConnection, id: Uuid, parent: Uuid, tenant: Uuid) -> Result<()> {
+    let looped: bool = sqlx::query_scalar(
+        "WITH RECURSIVE above(id) AS ( \
+             SELECT $2::uuid \
+             UNION SELECT menu_link_above(i.fields) FROM above a \
+             JOIN item i ON i.id = a.id AND i.kind = 7 AND i.tenant_id = $3 \
+             WHERE a.id <> $1 AND menu_link_above(i.fields) IS NOT NULL) \
+         SELECT EXISTS (SELECT 1 FROM above WHERE id = $1)",
+    )
+    .bind(id)
+    .bind(parent)
+    .bind(tenant)
+    .fetch_one(conn)
+    .await
+    .context("failed to read the links above")?;
+    if looped {
+        return Err(ParentProblem::Loop.into());
+    }
+    Ok(())
+}
+
+/// Refuse what the table's columns could not hold.
+fn refuse_too_long(link: &MenuLink) -> Result<()> {
+    if link.path.chars().count() > PATH_MAX {
+        bail!(
+            "menu link {}: its path is longer than {PATH_MAX} characters",
+            link.id
+        );
+    }
+    if link.plugin.chars().count() > PLUGIN_MAX {
+        bail!(
+            "menu link {}: its plugin is longer than {PLUGIN_MAX} characters",
+            link.id
+        );
+    }
+    Ok(())
+}
+
+/// Store the new link `link` of `tenant`, whose menu the caller holds
+/// ([`hold_menus`]). It leads where its path does, or, when `leads` says so, where
+/// it did.
+///
+/// # Errors
+///
+/// [`PathTaken`], [`HeldElsewhere`], a refusal of [`menu_tree`], or a statement's
+/// failure.
+pub(crate) async fn insert(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    link: &MenuLink,
+    leads: Option<LeadsTo>,
+    checks: Checks,
+) -> Result<()> {
+    refuse_too_long(link)?;
+    let held: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1)")
+        .bind(link.id)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to look for the link's id")?;
+    if held {
+        return Err(HeldElsewhere(link.id).into());
+    }
+    let leads = match leads {
+        Some(leads) => leads,
+        None => leads_to(&mut *conn, tenant, &link.path).await?,
+    };
+    if checks != Checks::Restoring && path_is_taken(&mut *conn, tenant, link, leads.target).await? {
+        return Err(PathTaken.into());
+    }
+    let mut fields = json!({ WEIGHT: link.weight });
+    leads.put(&mut fields);
+    put_parent(
+        &mut *conn,
+        &mut fields,
+        (link.id, tenant, &link.menu_name),
+        link.parent_id,
+    )
+    .await?;
+    put_owner(&mut fields, &link.plugin);
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                           stage_id, language, item_group_id, tenant_id, menu_name) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                 COALESCE((SELECT id FROM language WHERE is_default), 'en'), $1, $10, $11)",
+    )
+    .bind(link.id)
+    .bind(MENU_LINK_TYPE)
+    .bind(&link.title)
+    .bind(Uuid::nil())
+    .bind(i16::from(!link.hidden))
+    .bind(link.created)
+    .bind(link.changed)
+    .bind(&fields)
+    .bind(link.stage_id)
+    .bind(tenant)
+    .bind(&link.menu_name)
+    .execute(&mut *conn)
+    .await
+    .context("failed to store a menu link")?;
+    revise(&mut *conn, link.id, revision, Some("Initial revision")).await?;
+    if checks != Checks::OfASet {
+        let menu = (checks == Checks::All).then_some(link.menu_name.as_str());
+        on_site(
+            tenant,
+            item_write::apply_row_effects(
+                conn,
+                None,
+                Some(ItemRow {
+                    id: link.id,
+                    item_type: MENU_LINK_TYPE,
+                    fields: &fields,
+                    menu,
+                }),
+                WriteStage::Row,
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Put the plugin that owns a link in its `fields`.
+fn put_owner(fields: &mut Value, plugin: &str) {
+    let owner = (plugin != crate::plugin::names::CORE).then(|| json!(plugin));
+    set_or_remove(fields, OWNER, owner);
+}
+
+/// Store `link` over `before`, a link held by [`lock`], with the menu it goes to
+/// held too. It gets a revision when its text, its place or what it leads to
+/// changes. The links under one that goes to another menu stay under it. Answers
+/// whether anything was written.
+///
+/// # Errors
+///
+/// As [`insert`].
+pub(crate) async fn store(
+    conn: &mut PgConnection,
+    before: &StoredLink,
+    link: &MenuLink,
+    checks: Checks,
+) -> Result<bool> {
+    let was = &before.link;
+    let tenant = before.tenant_id;
+    let moved = was.menu_name != link.menu_name;
+    let mut fields = before.fields.clone();
+    if !fields.is_object() {
+        fields = json!({});
+    }
+    let placed =
+        (&link.path, &link.menu_name, link.stage_id) != (&was.path, &was.menu_name, was.stage_id);
+    // An address as it is drawn now leaves where the link leads as it is.
+    let target = if link.path == was.path {
+        target_in(&fields)
+    } else {
+        refuse_too_long(link)?;
+        let leads = leads_to(&mut *conn, tenant, &link.path).await?;
+        leads.put(&mut fields);
+        leads.target
+    };
+    if placed && path_is_taken(&mut *conn, tenant, link, target).await? {
+        return Err(PathTaken.into());
+    }
+    if link.weight != was.weight {
+        fields[WEIGHT] = json!(link.weight);
+    }
+    if link.plugin != was.plugin {
+        put_owner(&mut fields, &link.plugin);
+    }
+    let hung = link.parent_id != was.parent_id;
+    if hung || (moved && link.parent_id.is_some()) {
+        put_parent(
+            &mut *conn,
+            &mut fields,
+            (link.id, tenant, &link.menu_name),
+            link.parent_id,
+        )
+        .await?;
+    }
+    let revised = fields != before.fields || (&link.title, link.hidden) != (&was.title, was.hidden);
+    if !revised && !moved && (link.stage_id, link.changed) == (was.stage_id, was.changed) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE item SET title = $3, fields = $4, menu_name = $5, stage_id = $6, changed = $7, \
+                status = CASE WHEN (status <> 1) = $8 THEN status WHEN $8 THEN 0 ELSE 1 END \
+         WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(link.id)
+    .bind(tenant)
+    .bind(&link.title)
+    .bind(&fields)
+    .bind(&link.menu_name)
+    .bind(link.stage_id)
+    .bind(link.changed)
+    .bind(link.hidden)
+    .execute(&mut *conn)
+    .await
+    .context("failed to change a menu link")?;
+    if revised {
+        revise(&mut *conn, link.id, Uuid::now_v7(), None).await?;
+    }
+    if link.stage_id != was.stage_id {
+        crate::content::references::move_rows(&mut *conn, &[link.id], was.stage_id, link.stage_id)
+            .await?;
+    }
+    if checks == Checks::All
+        && hung
+        && let Some(parent) = link.parent_id
+    {
+        refuse_loop(&mut *conn, link.id, parent, tenant).await?;
+    }
+    if checks != Checks::OfASet {
+        let judged = checks == Checks::All;
+        on_site(
+            tenant,
+            item_write::apply_row_effects(
+                &mut *conn,
+                Some(ItemRow {
+                    id: link.id,
+                    item_type: MENU_LINK_TYPE,
+                    fields: &before.fields,
+                    menu: judged.then_some(was.menu_name.as_str()),
+                }),
+                Some(ItemRow {
+                    id: link.id,
+                    item_type: MENU_LINK_TYPE,
+                    fields: &fields,
+                    menu: judged.then_some(link.menu_name.as_str()),
+                }),
+                WriteStage::Row,
+            ),
+        )
+        .await?;
+    }
+    if moved {
+        keep_under(&mut *conn, tenant, &[link.id]).await?;
+    }
+    Ok(true)
+}
+
+/// The item the `link` of `fields` names.
+fn target_in(fields: &Value) -> Option<Uuid> {
+    crate::content::field_value::link_target(fields.get(LINK)?)
+}
+
+/// Give the item `id` the revision `revision` of what it is now.
+async fn revise(
+    conn: &mut PgConnection,
+    id: Uuid,
+    revision: Uuid,
+    log: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "WITH made AS (INSERT INTO item_revision \
+             (id, item_id, author_id, title, status, fields, created, log, tenant_id, retention_days) \
+             SELECT $2, i.id, i.author_id, i.title, i.status, i.fields, i.changed, $3, \
+                    i.tenant_id, i.retention_days \
+             FROM item i WHERE i.id = $1 RETURNING id) \
+         UPDATE item SET current_revision_id = made.id FROM made WHERE item.id = $1",
+    )
+    .bind(id)
+    .bind(revision)
+    .bind(log)
+    .execute(conn)
+    .await
+    .context("failed to store a revision of a menu link")?;
+    Ok(())
+}
+
+/// Keep the links under `ids`, which have gone to another menu, under them: a
+/// link names one of its own menu in [`PARENT`] and one of another in [`UNDER`].
+async fn keep_under(conn: &mut PgConnection, tenant: Uuid, ids: &[Uuid]) -> Result<()> {
+    let below: Vec<StoredLink> = sqlx::query_as(concat!(
+        "SELECT * FROM ",
+        links!(),
+        " menu_link WHERE tenant_id = $1 AND parent_id = ANY($2) ORDER BY id FOR UPDATE"
+    ))
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the links under a link")?;
+    for one in below {
+        let mut fields = one.fields.clone();
+        put_parent(
+            &mut *conn,
+            &mut fields,
+            (one.link.id, tenant, &one.link.menu_name),
+            one.link.parent_id,
+        )
+        .await?;
+        if fields == one.fields {
+            continue;
+        }
+        sqlx::query("UPDATE item SET fields = $3 WHERE id = $1 AND tenant_id = $2")
+            .bind(one.link.id)
+            .bind(tenant)
+            .bind(&fields)
+            .execute(&mut *conn)
+            .await
+            .context("failed to keep a link under another")?;
+        revise(&mut *conn, one.link.id, Uuid::now_v7(), None).await?;
+        write_references(&mut *conn, &[one.link.id]).await?;
+    }
+    Ok(())
+}
+
+/// Write the references of the links `ids` by their `link` and `parent` fields,
+/// as [`crate::content::references`] writes them one at a time: the items they
+/// name, and the media item whose file an address is.
+pub(crate) async fn write_references(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    sqlx::query(
+        "WITH links AS MATERIALIZED ( \
+             SELECT i.id, i.tenant_id, i.stage_id, i.fields->'link'->>'uri' AS uri, \
+                    i.stage_id = $2 AND i.status = 1 AS published, \
+                    CASE WHEN i.fields->'link'->>'target_item' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                         THEN (i.fields->'link'->>'target_item')::uuid END AS target, \
+                    CASE WHEN i.fields->>'parent' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                         THEN (i.fields->>'parent')::uuid END AS parent \
+             FROM item i WHERE i.id = ANY($1) AND i.kind = 7), \
+         wanted AS ( \
+             SELECT t.id AS target_id, l.id AS source_id, held.field, l.stage_id, l.published, \
+                    l.tenant_id \
+             FROM links l CROSS JOIN LATERAL \
+                  (VALUES ('link', l.target), ('parent', l.parent)) AS held(field, target_id) \
+             JOIN item t ON t.id = held.target_id AND t.tenant_id = l.tenant_id AND t.id <> l.id \
+           UNION \
+             SELECT t.id, l.id, 'link', l.stage_id, l.published, l.tenant_id \
+             FROM links l CROSS JOIN LATERAL \
+                  regexp_matches(l.uri, '(?:local://|/files/)([A-Za-z0-9/_.~-]+)', 'g') AS path \
+             JOIN file_managed f ON f.tenant_id = l.tenant_id \
+                  AND (f.uri = 'local://' || path[1] OR f.public_path = '/files/' || path[1]) \
+             JOIN item t ON t.id = f.media_id AND t.tenant_id = l.tenant_id \
+             WHERE left(path[1], 1) <> '/' AND strpos(path[1], '..') = 0), \
+         gone AS ( \
+             DELETE FROM item_reference r USING links l \
+             WHERE r.source_id = l.id AND r.stage_id = l.stage_id AND r.field IN ('link', 'parent') \
+               AND NOT EXISTS (SELECT 1 FROM wanted w WHERE w.source_id = r.source_id \
+                               AND w.field = r.field AND w.target_id = r.target_id)) \
+         INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                     source_live_published, tenant_id) \
+         SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
+         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
+             SET source_live_published = EXCLUDED.source_live_published",
+    )
+    .bind(ids)
+    .bind(LIVE_STAGE_ID)
+    .execute(conn)
+    .await
+    .context("failed to write the links' references")?;
+    Ok(())
+}
+
+/// After a set of links is stored in the menus `names` of `tenant`, which the
+/// caller holds: refuse the set when it leaves a loop, give each menu the levels
+/// its links need, and say what a person is told of it.
+///
+/// # Errors
+///
+/// [`ParentProblem::Loop`], or a statement's failure.
+pub(crate) async fn settle_menus(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    names: &[&str],
+) -> Result<Vec<String>> {
+    let mut said = Vec::new();
+    for name in names {
+        let links: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, CASE WHEN fields ? 'parent' THEN menu_link_above(fields) END FROM item \
+             WHERE tenant_id = $1 AND menu_name = $2 AND kind = 7",
+        )
+        .bind(tenant)
+        .bind(name)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read a menu's links")?;
+        let deepest = depth_of(&links).ok_or(ParentProblem::Loop)?;
+        let limit = i32::try_from(deepest)
+            .unwrap_or(i32::MAX)
+            .min(menu_tree::DEPTH_LIMIT);
+        let raised = sqlx::query(
+            "UPDATE menu SET max_depth = $3 WHERE tenant_id = $1 AND name = $2 AND max_depth < $3",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(limit)
+        .execute(&mut *conn)
+        .await
+        .context("failed to give a menu the levels its links need")?
+        .rows_affected();
+        if raised > 0 {
+            said.push(format!(
+                "menu '{name}': its links are {deepest} levels deep, so its max_depth is {limit} now"
+            ));
+        }
+        if deepest > menu_tree::DEPTH_LIMIT.unsigned_abs() as usize {
+            said.push(format!(
+                "menu '{name}': its links are {deepest} levels deep; those deeper than {} are kept \
+                 and not drawn",
+                menu_tree::DEPTH_LIMIT
+            ));
+        }
+        if i64::try_from(links.len()).unwrap_or(i64::MAX) > menu_tree::MAX_LINKS {
+            said.push(format!(
+                "menu '{name}': it has {} links, more than the {} a menu may hold; all are kept, \
+                 and no more can be added",
+                links.len(),
+                menu_tree::MAX_LINKS
+            ));
+        }
+    }
+    Ok(said)
+}
+
+/// Store the new `links` of the menu `name` of `tenant`, each after the one it is
+/// under, together or not at all.
+///
+/// # Errors
+///
+/// As [`insert`] and [`settle_menus`].
+pub(crate) async fn add_set(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+    name: &str,
+    links: &[MenuLink],
+) -> Result<()> {
+    let mut tx = pool
+        .begin()
+        .await
+        .context("failed to start storing links")?;
+    hold_menus(&mut tx, tenant, &[name]).await?;
+    for link in links {
+        insert(&mut tx, tenant, link, None, Checks::OfASet).await?;
+    }
+    let ids: Vec<Uuid> = links.iter().map(|link| link.id).collect();
+    write_references(&mut tx, &ids).await?;
+    settle_menus(&mut tx, tenant, &[name]).await?;
+    tx.commit().await.context("failed to store links")
+}
+
+/// How many levels the `links` of a menu, each with its parent, have, or `None`
+/// when some of them are in a loop. A parent that is not among them is none.
+fn depth_of(links: &[(Uuid, Option<Uuid>)]) -> Option<usize> {
+    let ids: std::collections::HashSet<Uuid> = links.iter().map(|(id, _)| *id).collect();
+    let mut below: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut level = Vec::new();
+    for (id, parent) in links {
+        match parent.filter(|p| ids.contains(p)) {
+            Some(parent) => below.entry(parent).or_default().push(*id),
+            None => level.push(*id),
+        }
+    }
+    let (mut depth, mut reached) = (0, 0);
+    while !level.is_empty() {
+        depth += 1;
+        reached += level.len();
+        level = level
+            .iter()
+            .filter_map(|id| below.remove(id))
+            .flatten()
+            .collect();
+    }
+    (reached == links.len()).then_some(depth)
+}
+
+/// Delete the link `id`, of `tenant` or of any site: the links under it go to
+/// the one it was under. Answers the site it was on, or `None` when there is none.
+pub(crate) async fn delete(
+    conn: &mut PgConnection,
+    id: Uuid,
+    tenant: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    let Some(stored) = lock(&mut *conn, id, tenant, &[]).await? else {
+        return Ok(None);
+    };
+    let tenant = stored.tenant_id;
+    on_site(
+        tenant,
+        menu_tree::move_children(&mut *conn, id, &stored.link.menu_name),
+    )
+    .await?;
+    let gone = sqlx::query("DELETE FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2")
+        .bind(id)
+        .bind(tenant)
+        .execute(conn)
+        .await
+        .context("failed to delete a menu link")?;
+    Ok((gone.rows_affected() > 0).then_some(tenant))
+}
+
+/// The links of `tenant`, or of any site, that lead to one of `items` or to one
+/// of `paths`, on every stage and in every menu, in the order of their menus:
+/// those that go when the items do.
+pub(crate) async fn leading_to(
+    conn: &mut PgConnection,
+    items: &[Uuid],
+    paths: &[String],
+    tenant: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT l.id FROM item l WHERE l.kind = 7 AND ($3::uuid IS NULL OR l.tenant_id = $3) \
+         AND l.id IN (SELECT r.source_id FROM item_reference r \
+                      WHERE r.target_id = ANY($1) AND r.field = 'link' \
+                      UNION SELECT i.id FROM item i WHERE i.kind = 7 \
+                      AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
+                      = ANY(ARRAY(SELECT md5(p) FROM unnest($2::text[] || $1::text[]) p))) \
+         AND (l.fields->'link'->>'target_item' = ANY(ARRAY(SELECT t::text FROM unnest($1::uuid[]) t)) \
+              OR l.fields->'link'->>'uri' = ANY($2)) \
+         ORDER BY l.tenant_id, l.menu_name, l.id",
+    )
+    .bind(items)
+    .bind(paths)
+    .bind(tenant)
+    .fetch_all(conn)
+    .await
+    .context("failed to find the menu links to an item")
+}
+
+/// The `fields` a write of a stored menu link item leaves, with the keys only
+/// this module writes as they were in `before`, whatever the writer sent. A link
+/// that is given somewhere else to lead to is no longer written as it was.
+pub(crate) fn keep_own_keys(before: Option<&Value>, fields: &mut Value) {
+    for key in OWN_KEYS {
+        let kept = before.and_then(|before| before.get(key)).cloned();
+        set_or_remove(fields, key, kept);
+    }
+    if before.map(|before| before.get(LINK)) != Some(fields.get(LINK)) {
+        set_or_remove(fields, WRITTEN, None);
+    }
+    // Under a link of its own menu, or under one of another.
+    if menu_tree::parent_in(fields).is_ok_and(|parent| parent.is_some()) {
+        set_or_remove(fields, UNDER, None);
+    }
+}
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_writer_sends_changes_none_of_the_kernels_keys() {
+        let before = json!({
+            "link": { "target_item": Uuid::nil() }, "_path": "/about", "_plugin": "blog",
+            "_under": Uuid::nil(),
+        });
+        // Left out, and forged.
+        for sent in [
+            json!({ "link": { "target_item": Uuid::nil() } }),
+            json!({ "link": { "target_item": Uuid::nil() }, "_path": "/x", "_plugin": "core",
+                    "_under": Uuid::max() }),
+        ] {
+            let mut fields = sent;
+            keep_own_keys(Some(&before), &mut fields);
+            assert_eq!(fields, before);
+        }
+        // Another place to lead to, and a parent of its own menu.
+        let mut fields = json!({ "link": { "uri": "/b" }, "parent": Uuid::max(), "_path": "/x" });
+        keep_own_keys(Some(&before), &mut fields);
+        assert_eq!(
+            fields,
+            json!({ "link": { "uri": "/b" }, "parent": Uuid::max(), "_plugin": "blog" })
+        );
+        // A new link has none.
+        let mut fields = json!({ "link": { "uri": "/b" }, "_plugin": "blog", "_path": "/x" });
+        keep_own_keys(None, &mut fields);
+        assert_eq!(fields, json!({ "link": { "uri": "/b" } }));
+    }
+
+    #[test]
+    fn a_menu_is_as_deep_as_its_links_and_a_loop_has_no_depth() {
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        assert_eq!(depth_of(&[]), Some(0));
+        assert_eq!(depth_of(&[(a, None), (b, Some(a)), (c, Some(b))]), Some(3));
+        assert_eq!(depth_of(&[(a, None), (b, Some(c))]), Some(1));
+        assert_eq!(depth_of(&[(a, None), (b, Some(c)), (c, Some(b))]), None);
+    }
+}

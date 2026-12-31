@@ -839,9 +839,11 @@ pub async fn load_details(
         }
     }
     let staged: BTreeSet<Uuid> = snapshot.menu_links.iter().map(|l| l.id).collect();
-    let rows = sqlx::query(
-        "SELECT id, title, menu_name, weight, hidden FROM menu_link WHERE id = ANY($1)",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT id, title, menu_name, weight, hidden FROM ",
+        crate::models::menu_link_store::links!(),
+        " menu_link WHERE id = ANY($1)"
+    ))
     .bind(&links)
     .fetch_all(&mut **tx)
     .await

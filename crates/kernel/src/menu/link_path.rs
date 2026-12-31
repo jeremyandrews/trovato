@@ -9,7 +9,7 @@
 //! router is an axum `Router`, which cannot be enumerated, and half the paths a
 //! site wants in a menu are content aliases created after the link is.
 
-/// The longest path the `menu_link` table holds.
+/// The longest path a link is stored with.
 const PATH_MAX: usize = 512;
 
 /// The schemes a link off the site may have.

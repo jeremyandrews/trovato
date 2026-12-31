@@ -47,7 +47,7 @@ async fn stage(app: &TestApp, prefix: &str) -> Uuid {
             "DELETE FROM stage_item_revision WHERE stage_id = $1",
             "DELETE FROM stage_deletion WHERE stage_id = $1",
             "DELETE FROM url_alias WHERE stage_id = $1",
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM item WHERE stage_id = $1",
             "DELETE FROM stage_publish WHERE stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",
@@ -639,24 +639,29 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .await
         .unwrap();
         let link = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) \
-             VALUES ($1, 'main', $2, 'B441 link', $3, $4, $4)",
+        common::menu_links::put(
+            &app.db,
+            &[common::menu_links::Link {
+                id: link,
+                stage_id: LIVE_STAGE_ID,
+                created: now,
+                changed: now,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    "main",
+                    &path,
+                    "B441 link",
+                )
+            }],
         )
-        .bind(link)
-        .bind(&path)
-        .bind(LIVE_STAGE_ID)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
         let pool = app.db.clone();
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM url_alias WHERE id = $1")
                 .bind(alias)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+            let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
                 .bind(link)
                 .execute(&pool)
                 .await;
@@ -793,11 +798,13 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 .await
                 .unwrap();
         assert_eq!(alias_source, (path.clone(), LIVE_STAGE_ID));
-        let link_path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id = $1")
-            .bind(link)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let link_path: String = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT path FROM {links} l WHERE id = $1",
+        ))
+        .bind(link)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(link_path, path);
         let comment_item: Uuid = sqlx::query_scalar("SELECT item_id FROM comment WHERE id = $1")
             .bind(comment)

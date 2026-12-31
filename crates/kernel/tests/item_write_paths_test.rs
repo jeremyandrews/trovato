@@ -308,7 +308,7 @@ fn deleting_an_item_removes_its_aliases_and_menu_links() {
         let pool = app.db.clone();
         let cleanup_menu = menu.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM menu_link WHERE menu_name = $1")
+            let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
                 .bind(cleanup_menu)
                 .execute(&pool)
                 .await;

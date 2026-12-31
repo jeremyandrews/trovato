@@ -69,6 +69,7 @@ use super::constraints;
 use super::field_values::{FieldValueError, InvalidFieldValues};
 use super::kind::MENU_LINK_CODE;
 use super::menu_link_kind::PARENT;
+use crate::models::menu_link_store::UNDER;
 
 /// The most links one menu holds.
 pub const MAX_LINKS: i64 = 10_000;
@@ -525,15 +526,15 @@ async fn height_of(
     Ok(height.unwrap_or(1))
 }
 
-/// Whether a link of `menu` of the site written now is deeper than `limit`
-/// levels: one recursive read down from its top links, over the menu's links,
+/// How many levels the links of `menu` of the site written now have, counted no
+/// further than one past `limit`; 0 for a menu without links: one recursive read down from its top links, over the menu's links,
 /// read once by `idx_item_menu_links`, to `limit + 1` levels. A link in a loop
 /// that no top link leads to is not counted.
 ///
 /// # Errors
 ///
 /// The statement's failure.
-pub(crate) async fn deeper_than(conn: &mut PgConnection, menu: &str, limit: i32) -> Result<bool> {
+pub(crate) async fn levels(conn: &mut PgConnection, menu: &str, limit: i32) -> Result<i32> {
     let parent = parent_sql("l");
     sqlx::query_scalar(AssertSqlSafe(format!(
         "WITH RECURSIVE links AS MATERIALIZED ( \
@@ -545,7 +546,7 @@ pub(crate) async fn deeper_than(conn: &mut PgConnection, menu: &str, limit: i32)
            UNION ALL \
              SELECT c.id, d.depth + 1 FROM down d JOIN links c ON c.parent = d.id \
              WHERE d.depth <= $3) \
-         SELECT EXISTS (SELECT 1 FROM down WHERE depth > $3)",
+         SELECT COALESCE(max(depth), 0) FROM down",
         crate::tenant_scope::sql_filter("l.tenant_id")
     )))
     .bind(crate::tenant_scope::write_tenant())
@@ -561,7 +562,8 @@ pub(crate) async fn deeper_than(conn: &mut PgConnection, menu: &str, limit: i32)
 /// them, in a loop stored past the checks), each with a revision saying so,
 /// before `id` is deleted in the same transaction; their references to it go
 /// to the parent. The caller holds the lock on the menu ([`lock_menus`]) and
-/// the row of `id`. Returns the links it moved.
+/// the row of `id`. A link of another menu that is under it (`models::menu_link_store::UNDER`)
+/// goes with them, its menu locked too. Returns the links it moved.
 ///
 /// One statement to find and lock them, and one more to move them when there
 /// are any.
@@ -574,35 +576,46 @@ pub(crate) async fn move_children(
     id: Uuid,
     menu: &str,
 ) -> Result<Vec<Uuid>> {
-    let parent = parent_sql("c");
-    let children: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT c.id FROM item c \
-         WHERE c.tenant_id = (SELECT t.tenant_id FROM item t WHERE t.id = $1{}) AND c.menu_name = $2 \
-         AND c.kind = {MENU_LINK_CODE} AND c.id <> $1 AND {parent} = $1{} ORDER BY c.id FOR UPDATE",
+    let children: Vec<(Uuid, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT c.id, c.menu_name FROM item c \
+         WHERE c.tenant_id = (SELECT t.tenant_id FROM item t WHERE t.id = $1{}) \
+         AND c.kind = {MENU_LINK_CODE} AND c.id <> $1 AND menu_link_above(c.fields) = $1{} \
+         ORDER BY c.id FOR UPDATE",
         crate::tenant_scope::sql_filter("t.tenant_id"),
         crate::tenant_scope::sql_filter("c.tenant_id")
     )))
     .bind(id)
-    .bind(menu)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the links under a deleted link")?;
     if children.is_empty() {
-        return Ok(children);
+        return Ok(Vec::new());
     }
+    let beside: Vec<&str> = children
+        .iter()
+        .map(|(_, of)| of.as_str())
+        .filter(|of| *of != menu)
+        .collect();
+    if !beside.is_empty() {
+        lock_menus(&mut *conn, &beside).await?;
+    }
+    let children: Vec<Uuid> = children.into_iter().map(|(id, _)| id).collect();
     let revisions: Vec<Uuid> = children.iter().map(|_| Uuid::now_v7()).collect();
-    let gone_parent = parent_sql("g");
     sqlx::query(AssertSqlSafe(format!(
         "WITH gone AS ( \
-             SELECT g.fields -> '{PARENT}' AS value, NULLIF({gone_parent}, $1) AS id \
-             FROM item g WHERE g.id = $1{gone_filter}), \
+             SELECT p.id, p.menu_name FROM item g \
+             JOIN item p ON p.id = menu_link_above(g.fields) AND p.id <> $1 \
+                  AND p.kind = {MENU_LINK_CODE} AND p.tenant_id = g.tenant_id \
+             WHERE g.id = $1{gone_filter}), \
          moving AS ( \
-             SELECT c.id, r.rev, c.author_id, c.title, c.status, c.tenant_id, c.retention_days, \
-                    CASE WHEN gone.id IS NULL OR gone.id = c.id THEN c.fields - '{PARENT}' \
-                         ELSE jsonb_set(c.fields, '{{{PARENT}}}', gone.value) END AS fields, \
-                    NULLIF(gone.id, c.id) AS parent \
+             SELECT c.id, r.rev, c.author_id, c.title, c.status, c.tenant_id, c.stage_id, \
+                    c.retention_days, gone.id AS parent, gone.menu_name = c.menu_name AS beside, \
+                    (c.fields - '{PARENT}' - '{UNDER}') || CASE \
+                        WHEN gone.id IS NULL THEN '{{}}'::jsonb \
+                        WHEN gone.menu_name = c.menu_name THEN jsonb_build_object('{PARENT}', gone.id) \
+                        ELSE jsonb_build_object('{UNDER}', gone.id) END AS fields \
              FROM unnest($2::uuid[], $3::uuid[]) AS r (id, rev) \
-             JOIN item c ON c.id = r.id{filter} CROSS JOIN gone), \
+             JOIN item c ON c.id = r.id{filter} LEFT JOIN gone ON gone.id <> c.id), \
          revisions AS ( \
              INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
                                         log, tenant_id, retention_days) \
@@ -610,10 +623,15 @@ pub(crate) async fn move_children(
              FROM moving), \
          rows AS ( \
              UPDATE item c SET fields = m.fields, current_revision_id = m.rev, changed = $4 \
-             FROM moving m WHERE c.id = m.id) \
-         UPDATE item_reference r SET target_id = m.parent FROM moving m \
-         WHERE r.source_id = m.id AND r.target_id = $1 AND r.field = '{PARENT}' \
-           AND m.parent IS NOT NULL",
+             FROM moving m WHERE c.id = m.id), \
+         parted AS ( \
+             DELETE FROM item_reference r USING moving m \
+             WHERE r.source_id = m.id AND r.target_id = $1 AND r.field = '{PARENT}') \
+         INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                     source_live_published, tenant_id) \
+         SELECT m.parent, m.id, '{PARENT}', m.stage_id, m.stage_id = $6 AND m.status = 1, \
+                m.tenant_id \
+         FROM moving m WHERE m.beside ON CONFLICT DO NOTHING",
         filter = crate::tenant_scope::sql_filter("c.tenant_id"),
         gone_filter = crate::tenant_scope::sql_filter("g.tenant_id"),
     )))
@@ -622,6 +640,7 @@ pub(crate) async fn move_children(
     .bind(&revisions)
     .bind(chrono::Utc::now().timestamp())
     .bind("Moved up: the link it was under was deleted")
+    .bind(crate::models::stage::LIVE_STAGE_ID)
     .execute(&mut *conn)
     .await
     .context("failed to move the links under a deleted link")?;

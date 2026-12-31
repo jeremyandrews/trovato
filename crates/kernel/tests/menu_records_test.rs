@@ -239,10 +239,10 @@ async fn record(tenant: Uuid, name: &str) -> Option<(String, String)> {
 
 /// The title, path and parent of every link of a menu, in order.
 async fn links(tenant: Uuid, menu: &str) -> Vec<(String, String, Option<Uuid>)> {
-    sqlx::query_as(
-        "SELECT title, path, parent_id FROM menu_link WHERE tenant_id = $1 AND menu_name = $2 \
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT title, path, parent_id FROM {links} l WHERE tenant_id = $1 AND menu_name = $2 \
          ORDER BY weight, title",
-    )
+    ))
     .bind(tenant)
     .bind(menu)
     .fetch_all(&app().db)
@@ -653,7 +653,7 @@ fn a_menu_in_use_is_not_deleted() {
         )
         .await
         .expect("place the menu");
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(staged)
             .execute(&app().db)
             .await
@@ -681,7 +681,8 @@ fn a_menu_in_use_is_not_deleted() {
 // ---------------------------------------------------------------------------
 
 /// Whatever writes a link, its menu has a record afterwards: a new site's own
-/// menu, the link model, a statement of a plugin's, a move to another menu.
+/// menu, the link model, a move to another menu. The database refuses a statement
+/// that names a menu the site has not.
 #[test]
 fn a_link_gives_its_menu_a_record() {
     run_test(async {
@@ -689,20 +690,38 @@ fn a_link_gives_its_menu_a_record() {
         let db = &app().db;
         assert_eq!(records(db, a.tenant).await, ["main"], "a new site");
         put_link(a.tenant, "by_model", "/m", LIVE_STAGE_ID).await;
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
-             VALUES (gen_random_uuid(), 'by-hand', '/h', 'By hand', 0, 0, $1)",
-        )
+        // A statement past the kernel names a menu the site has, or is refused.
+        let by_hand = || {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, \
+                 fields, tenant_id, menu_name) \
+                 VALUES (gen_random_uuid(), 'menu_link', 'By hand', \
+                 '00000000-0000-0000-0000-000000000000', 1, 0, 0, \
+                 '{\"link\": {\"uri\": \"/h\"}}', $1, 'by-hand')",
+            )
+            .bind(a.tenant)
+            .execute(db)
+        };
+        by_hand().await.expect_err("the site has no such menu");
+        assert_eq!(records(db, a.tenant).await, ["by_model", "main"]);
+        sqlx::query("SELECT keep_menu($1, 'by-hand')")
+            .bind(a.tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        by_hand().await.expect("a link of a menu there is");
+        assert_eq!(records(db, a.tenant).await, ["by-hand", "by_model", "main"]);
+        let by_model: Uuid = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT id FROM {links} l WHERE tenant_id = $1 AND path = '/m'",
+        ))
         .bind(a.tenant)
-        .execute(db)
+        .fetch_one(db)
         .await
         .unwrap();
-        assert_eq!(records(db, a.tenant).await, ["by-hand", "by_model", "main"]);
-        sqlx::query(
-            "UPDATE menu_link SET menu_name = 'moved_to' WHERE tenant_id = $1 AND path = '/m'",
+        tenant_scope::scope(
+            scope_of(a.tenant),
+            MenuLink::move_to_menu(db, &[by_model], "moved_to"),
         )
-        .bind(a.tenant)
-        .execute(db)
         .await
         .unwrap();
         assert_eq!(
@@ -900,7 +919,7 @@ fn every_write_takes_the_same_addresses() {
         let kept: Uuid = serde_json::from_value(kept["id"].clone()).unwrap();
         let clear = || async {
             sqlx::query(
-                "DELETE FROM menu_link WHERE tenant_id = $1 AND menu_name = 'out' AND id <> $2",
+                "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND menu_name = 'out' AND id <> $2",
             )
             .bind(a.tenant)
             .bind(kept)
@@ -965,13 +984,10 @@ fn every_write_takes_the_same_addresses() {
             "java\tscript:alert(1)",
             "java\nscript:alert(1)",
         ] {
-            let raw = sqlx::query(
-                "INSERT INTO menu_link (id, menu_name, path, title, created, changed, tenant_id) \
-                 VALUES (gen_random_uuid(), 'out', $2, 'Raw', 0, 0, $1)",
+            let raw = common::menu_links::try_put(
+                &app().db,
+                &[common::menu_links::Link::new(a.tenant, "out", path, "Raw")],
             )
-            .bind(a.tenant)
-            .bind(path)
-            .execute(&app().db)
             .await;
             assert!(raw.is_err(), "{path:?}");
         }

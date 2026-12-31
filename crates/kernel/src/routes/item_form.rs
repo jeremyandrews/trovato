@@ -1405,14 +1405,21 @@ async fn menu_choices(
     stage: Uuid,
 ) -> anyhow::Result<MenuChoices> {
     let live = crate::models::stage::LIVE_STAGE_ID;
-    let mut links = crate::models::MenuLink::find_by_stage(state.db(), live).await?;
+    // The item's own link leads to it and was written so, by its path or by its
+    // id alone: a link written with an address of it is another one's.
+    let page = item.map(|item| format!("/item/{}", item.id));
+    let read = async |stage| {
+        crate::models::MenuLink::find_by_stage_written(state.db(), stage, page.as_deref()).await
+    };
+    let (mut links, mut to_item) = read(live).await?;
     if stage != live {
-        links.extend(crate::models::MenuLink::find_by_stage(state.db(), stage).await?);
+        let (staged, also) = read(stage).await?;
+        links.extend(staged);
+        to_item.extend(also);
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == crate::plugin::names::CORE
-            && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+        link.plugin == crate::plugin::names::CORE && to_item.contains(&link.id)
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())

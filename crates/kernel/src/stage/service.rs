@@ -14,6 +14,7 @@ use super::review::{
     StaleReview,
 };
 use super::{ConflictResolution, PublishResult, StageService, execute, undo};
+use crate::models::menu_link_store::links;
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
@@ -783,8 +784,9 @@ async fn discard_set(
             paths.extend(aliases.into_iter().map(|(_, alias)| alias));
             preview.menu_links = stage_ids(
                 format!(
-                    "SELECT id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) \
-                     ORDER BY id{lock_clause}"
+                    "SELECT id FROM {} menu_link WHERE stage_id = $1 AND path = ANY($2) \
+                     ORDER BY id{lock_clause}",
+                    links!()
                 ),
                 paths,
             )
@@ -861,7 +863,8 @@ async fn discard_set(
         DiscardTarget::MenuLink(id) => {
             preview.menu_links = stage_ids(
                 format!(
-                    "SELECT id FROM menu_link WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
+                    "SELECT id FROM item WHERE stage_id = $1 AND kind = 7 \
+                     AND id::text = ANY($2){lock_clause}"
                 ),
                 vec![id.to_string()],
             )
@@ -943,7 +946,8 @@ async fn discard_set(
     // and discard never touches anything but the stage.
     if !preview.menu_links.is_empty() {
         let outside: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM menu_link WHERE parent_id = ANY($1) AND stage_id <> $2 ORDER BY id",
+            "SELECT id FROM item WHERE kind = 7 AND menu_link_above(fields) = ANY($1) \
+             AND stage_id <> $2 ORDER BY id",
         )
         .bind(&preview.menu_links)
         .bind(stage_id)

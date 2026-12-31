@@ -1354,6 +1354,11 @@ async fn an_old_set_imports_into_what_the_move_made() {
         above = Some(row.clone());
         links.rows.push(row);
     }
+    // An import never took an address its rule refuses, in a set of the release
+    // before the move either: those links are not in it.
+    links
+        .rows
+        .retain(|row| trovato_kernel::menu::link_path::validate(&row.link.path).is_ok());
     let old = old_files(pool, &links.rows).await;
     let pages: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(i) - 'current_revision_id' FROM item i WHERE i.kind = 0",

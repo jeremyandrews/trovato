@@ -118,29 +118,35 @@ async fn submit(
 }
 
 async fn links_to(app: &TestApp, id: Uuid) -> Vec<(String, String, i32)> {
-    sqlx::query_as("SELECT menu_name, title, weight FROM menu_link WHERE path = $1")
-        .bind(format!("/item/{id}"))
-        .fetch_all(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT menu_name, title, weight FROM {links} l WHERE path = $1",
+    ))
+    .bind(format!("/item/{id}"))
+    .fetch_all(&app.db)
+    .await
+    .unwrap()
 }
 
 async fn link_row(app: &TestApp, id: Uuid) -> (String, Option<Uuid>, Uuid, i64) {
-    sqlx::query_as("SELECT menu_name, parent_id, stage_id, changed FROM menu_link WHERE id = $1")
-        .bind(id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT menu_name, parent_id, stage_id, changed FROM {links} l WHERE id = $1",
+    ))
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 fn forget(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         let path = format!("/item/{id}");
-        let _ = sqlx::query("DELETE FROM menu_link WHERE path = $1")
-            .bind(&path)
-            .execute(&pool)
-            .await;
+        let _ = sqlx::query(common::menu_links::sql(
+            "DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = $1",
+        ))
+        .bind(&path)
+        .execute(&pool)
+        .await;
         let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(&path)
             .execute(&pool)
@@ -180,7 +186,7 @@ async fn other_link(
     let pool = app.db.clone();
     let id = link.id;
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -221,11 +227,13 @@ async fn page_with_link(app: &TestApp, cookies: &str, title: &str, fields: &str)
 }
 
 async fn item_link_id(app: &TestApp, id: Uuid) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM menu_link WHERE path = $1")
-        .bind(format!("/item/{id}"))
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT id FROM {links} l WHERE path = $1",
+    ))
+    .bind(format!("/item/{id}"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 /// A page saved with "Provide a menu link" is in the main menu; the edit form
@@ -574,7 +582,7 @@ fn unchanged_menu_settings_write_nothing() {
         )
         .await;
         let own = item_link_id(app, id).await;
-        sqlx::query("UPDATE menu_link SET changed = 0 WHERE id = $1")
+        sqlx::query("UPDATE item SET changed = 0 WHERE id = $1")
             .bind(own)
             .execute(&app.db)
             .await

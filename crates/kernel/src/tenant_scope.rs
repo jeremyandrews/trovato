@@ -179,7 +179,6 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "category_tag_hierarchy",
     "url_alias",
     "menu",
-    "menu_link",
     "tile_placement",
     "file_managed",
     "redirect",
@@ -187,7 +186,8 @@ pub const PER_SITE_TABLES: &[&str] = &[
 
 /// The views over a per site table that keep the name and the columns of a
 /// table that went: `comment` shows the comment items, `item_translation` the
-/// published translations. Read by site as their table is, and not in the table inventory, which lists what stores rows.
+/// published translations. Read by site as their table is, and not in the table inventory, which
+/// lists what stores rows.
 pub const PER_SITE_VIEWS: &[&str] = &["comment", "item_translation"];
 
 /// Kernel tables whose rows name their site in `tenant_id` but which no

@@ -2,7 +2,8 @@
 //!
 //! Represents navigational links organized into named menus (e.g., "main", "footer").
 //! Each link belongs to a menu, may have a parent for hierarchical structures,
-//! and is scoped to a deployment stage.
+//! and is scoped to a deployment stage. It is stored as an item
+//! ([`super::menu_link_store`]).
 
 use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use super::menu_link_store::{self, Checks, links};
 use super::stage::LIVE_STAGE_ID;
 
 /// [`scoped`] for a statement that lists links, which outside a scope leaves
@@ -83,27 +85,40 @@ pub struct UpdateMenuLink {
     pub stage_id: Option<Uuid>,
 }
 
-/// Why a link may not hang under the parent chosen for it (B400f). The database
-/// keeps both rules for every writer (the `menu_link_parent` trigger); this is
-/// what a writer says first, or says of the trigger's refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a link may not hang under the parent chosen for it (B400f). A loop is
+/// refused under the menu's lock ([`crate::content::menu_tree`]), a parent on
+/// another stage by the database (the `item_menu_link_stage` trigger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParentProblem {
     /// The link would be its own ancestor.
+    #[error("a menu link would be its own ancestor")]
     Loop,
     /// The parent is on a stage that is neither Live nor the link's own.
+    #[error("the parent of a menu link is on another stage than Live and the link's own")]
     OtherStage,
 }
 
 impl ParentProblem {
     /// The rule a failed write broke, when it was one of these two.
     pub fn of_error(error: &anyhow::Error) -> Option<Self> {
+        if let Some(problem) = error.chain().find_map(|cause| cause.downcast_ref::<Self>()) {
+            return Some(*problem);
+        }
+        if let Some(refused) = error.chain().find_map(|cause| {
+            cause.downcast_ref::<crate::content::field_values::InvalidFieldValues>()
+        }) {
+            return refused
+                .0
+                .iter()
+                .any(|e| e.code == crate::content::constraints::CYCLE)
+                .then_some(Self::Loop);
+        }
         let constraint = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
             .and_then(sqlx::Error::as_database_error)
             .and_then(sqlx::error::DatabaseError::constraint)?;
         match constraint {
-            "menu_link_no_loop" => Some(Self::Loop),
             "menu_link_parent_stage" => Some(Self::OtherStage),
             _ => None,
         }
@@ -116,50 +131,58 @@ pub fn may_hang_under(stage: Uuid, parent_stage: Uuid) -> bool {
 }
 
 impl MenuLink {
-    /// Create a new menu link.
+    /// Create a new menu link. A menu it names that is not there is made.
+    ///
+    /// # Errors
+    ///
+    /// [`menu_link_store::PathTaken`] when its menu has a link with its path on
+    /// its stage, a refusal of its parent, or a statement's failure.
     pub async fn create(pool: &PgPool, input: CreateMenuLink) -> Result<Self> {
-        let id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
-        let menu_name = input.menu_name.unwrap_or_else(|| "main".to_string());
-        let weight = input.weight.unwrap_or(0);
-        let hidden = input.hidden.unwrap_or(false);
-        let plugin = input
-            .plugin
-            .unwrap_or_else(|| crate::plugin::names::CORE.to_string());
-        let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
-
-        let link = sqlx::query_as::<_, MenuLink>(
-            r#"
-            INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            "#,
-        )
-        .bind(id)
-        .bind(&menu_name)
-        .bind(&input.path)
-        .bind(&input.title)
-        .bind(input.parent_id)
-        .bind(weight)
-        .bind(hidden)
-        .bind(&plugin)
-        .bind(stage_id)
-        .bind(now)
-        .bind(now)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(pool)
-        .await
-        .context("failed to create menu link")?;
-        crate::menu::invalidate_config_menus();
+        let link = Self {
+            id: Uuid::now_v7(),
+            menu_name: input.menu_name.unwrap_or_else(|| "main".to_string()),
+            path: input.path,
+            title: input.title,
+            parent_id: input.parent_id,
+            weight: input.weight.unwrap_or(0),
+            hidden: input.hidden.unwrap_or(false),
+            plugin: input
+                .plugin
+                .unwrap_or_else(|| crate::plugin::names::CORE.to_string()),
+            stage_id: input.stage_id.unwrap_or(LIVE_STAGE_ID),
+            created: now,
+            changed: now,
+        };
+        let tenant = crate::tenant_scope::write_tenant();
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start creating a menu link")?;
+        menu_link_store::hold_menus(&mut tx, tenant, &[&link.menu_name]).await?;
+        menu_link_store::insert(&mut tx, tenant, &link, None, Checks::All)
+            .await
+            .context("failed to create menu link")?;
+        tx.commit().await.context("failed to create menu link")?;
+        Self::written(tenant);
 
         Ok(link)
     }
 
+    /// What a write of a link of `tenant` clears on every server, once it has
+    /// committed: the menus drawn, and the item it is.
+    pub(crate) fn written(tenant: Uuid) {
+        crate::menu::invalidate_config_menus();
+        crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, tenant);
+    }
+
     /// Find a menu link by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
-            "SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed FROM menu_link WHERE id = $1 /*TENANT*/",
-        )))
+        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(concat!(
+            "SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed FROM ",
+            links!(),
+            " menu_link WHERE id = $1 /*TENANT*/"
+        ))))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -174,14 +197,16 @@ impl MenuLink {
         menu_name: &str,
         stage_id: Uuid,
     ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            FROM menu_link
+            FROM "#,
+            links!(),
+            r#" menu_link
             WHERE menu_name = $1 AND stage_id = $2 /*TENANT*//*SEEDED*/
-            ORDER BY weight ASC, title ASC
+            ORDER BY weight ASC, title ASC, id ASC
             "#,
-        )))
+        ))))
         .bind(menu_name)
         .bind(stage_id)
         .fetch_all(pool)
@@ -194,20 +219,58 @@ impl MenuLink {
     /// Every menu link of a stage, in every menu, ordered by menu name, weight
     /// and title: what navigation is built from, in one query.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            FROM menu_link
+            FROM "#,
+            links!(),
+            r#" menu_link
             WHERE stage_id = $1 /*TENANT*//*SEEDED*/
-            ORDER BY menu_name ASC, weight ASC, title ASC
+            ORDER BY menu_name ASC, weight ASC, title ASC, id ASC
             "#,
-        )))
+        ))))
         .bind(stage_id)
         .fetch_all(pool)
         .await
         .context("failed to fetch menu links by stage")?;
 
         Ok(links)
+    }
+
+    /// [`Self::find_by_stage`], with the ids of those written with `path`: as that
+    /// path, or as the item whose path it is.
+    pub(crate) async fn find_by_stage_written(
+        pool: &PgPool,
+        stage_id: Uuid,
+        path: Option<&str>,
+    ) -> Result<(Vec<Self>, std::collections::HashSet<Uuid>)> {
+        /// A link, and whether it was written with the path.
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            link: MenuLink,
+            written: bool,
+        }
+        let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
+            r#"
+            SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
+                   COALESCE(written_path = $2, FALSE) AS written
+            FROM "#,
+            links!(),
+            r#" menu_link
+            WHERE stage_id = $1 /*TENANT*//*SEEDED*/
+            ORDER BY menu_name ASC, weight ASC, title ASC, id ASC
+            "#,
+        ))))
+        .bind(stage_id)
+        .bind(path)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch menu links by stage")?;
+        let written = rows.iter().filter(|row| row.written).map(|row| row.link.id);
+        let written = written.collect();
+
+        Ok((rows.into_iter().map(|row| row.link).collect(), written))
     }
 
     /// Find a menu link by its exact path within a specific menu and stage.
@@ -217,13 +280,15 @@ impl MenuLink {
         menu_name: &str,
         stage_id: Uuid,
     ) -> Result<Option<Self>> {
-        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
+        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            FROM menu_link
+            FROM "#,
+            links!(),
+            r#" menu_link
             WHERE path = $1 AND menu_name = $2 AND stage_id = $3 /*TENANT*/
             "#,
-        )))
+        ))))
         .bind(path)
         .bind(menu_name)
         .bind(stage_id)
@@ -234,85 +299,134 @@ impl MenuLink {
         Ok(link)
     }
 
-    /// Update a menu link.
+    /// Update a menu link. A path equal to the one it is drawn with leaves where
+    /// it leads as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateMenuLink) -> Result<Option<Self>> {
-        let Some(existing) = Self::find_by_id(pool, id).await? else {
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start updating a menu link")?;
+        let beside: Vec<&str> = input.menu_name.as_deref().into_iter().collect();
+        let Some(before) =
+            menu_link_store::lock(&mut tx, id, crate::tenant_scope::tenant(), &beside).await?
+        else {
             return Ok(None);
         };
-        let now = chrono::Utc::now().timestamp();
+        let existing = before.link.clone();
+        let link = Self {
+            id,
+            menu_name: input.menu_name.unwrap_or(existing.menu_name),
+            path: input.path.unwrap_or(existing.path),
+            title: input.title.unwrap_or(existing.title),
+            parent_id: input.parent_id.unwrap_or(existing.parent_id),
+            weight: input.weight.unwrap_or(existing.weight),
+            hidden: input.hidden.unwrap_or(existing.hidden),
+            plugin: input.plugin.unwrap_or(existing.plugin),
+            stage_id: input.stage_id.unwrap_or(existing.stage_id),
+            created: existing.created,
+            changed: chrono::Utc::now().timestamp(),
+        };
+        menu_link_store::store(&mut tx, &before, &link, Checks::All)
+            .await
+            .context("failed to update menu link")?;
+        tx.commit().await.context("failed to update menu link")?;
+        Self::written(before.tenant_id);
 
-        let menu_name = input.menu_name.unwrap_or(existing.menu_name);
-        let path = input.path.unwrap_or(existing.path);
-        let title = input.title.unwrap_or(existing.title);
-        let parent_id = input.parent_id.unwrap_or(existing.parent_id);
-        let weight = input.weight.unwrap_or(existing.weight);
-        let hidden = input.hidden.unwrap_or(existing.hidden);
-        let plugin = input.plugin.unwrap_or(existing.plugin);
-        let stage_id = input.stage_id.unwrap_or(existing.stage_id);
-
-        let updated = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
-            r#"
-            UPDATE menu_link
-            SET menu_name = $1, path = $2, title = $3, parent_id = $4, weight = $5,
-                hidden = $6, plugin = $7, stage_id = $8, changed = $9
-            WHERE id = $10 /*TENANT*/
-            RETURNING id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            "#,
-        )))
-        .bind(&menu_name)
-        .bind(&path)
-        .bind(&title)
-        .bind(parent_id)
-        .bind(weight)
-        .bind(hidden)
-        .bind(&plugin)
-        .bind(stage_id)
-        .bind(now)
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to update menu link")?;
-        crate::menu::invalidate_config_menus();
-
-        Ok(updated)
+        Ok(Some(link))
     }
 
-    /// Move the links `ids` into `menu_name` together, in one statement: a
-    /// link moved without the links under it would leave them parented to a
+    /// Move the links `ids` into `menu_name` together, each after the one it is
+    /// under: a link moved without the links under it would leave them under a
     /// link in another menu, drawn at the top of their old one. Nothing moves
     /// when any of them cannot (a link to the same path already in that menu).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
     pub async fn move_to_menu(pool: &PgPool, ids: &[Uuid], menu_name: &str) -> Result<u64> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "UPDATE menu_link SET menu_name = $1, changed = $2 WHERE id = ANY($3) /*TENANT*/",
-        )))
-        .bind(menu_name)
-        .bind(chrono::Utc::now().timestamp())
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start moving menu links")?;
+        let tenant = crate::tenant_scope::tenant();
+        let mut waiting: Vec<(Uuid, Option<Uuid>, Uuid, String)> = sqlx::query_as(concat!(
+            "SELECT id, parent_id, tenant_id, menu_name FROM ",
+            links!(),
+            " menu_link WHERE id = ANY($1) AND ($2::uuid IS NULL OR tenant_id = $2) ORDER BY id"
+        ))
         .bind(ids)
-        .execute(pool)
+        .bind(tenant)
+        .fetch_all(&mut *tx)
         .await
-        .context("failed to move menu links")?;
-        crate::menu::invalidate_config_menus();
+        .context("failed to read the menu links to move")?;
+        // Their menus and the one they go to, before any of them.
+        let mut menus: std::collections::BTreeMap<Uuid, Vec<&str>> = Default::default();
+        for (_, _, site, menu) in &waiting {
+            menus
+                .entry(*site)
+                .or_insert_with(|| vec![menu_name])
+                .push(menu);
+        }
+        for (site, names) in &menus {
+            menu_link_store::hold_menus(&mut tx, *site, names).await?;
+        }
+        let sites: Vec<Uuid> = menus.into_keys().collect();
+        let mut moved = 0;
+        while !waiting.is_empty() {
+            let (mut later, mut now): (Vec<_>, Vec<_>) =
+                waiting.iter().cloned().partition(|(_, parent, ..)| {
+                    parent.is_some_and(|parent| waiting.iter().any(|(id, ..)| *id == parent))
+                });
+            if now.is_empty() {
+                // A loop from before: in any order.
+                now = std::mem::take(&mut later);
+            }
+            for (id, ..) in now {
+                let Some(before) = menu_link_store::lock(&mut tx, id, tenant, &[menu_name]).await?
+                else {
+                    continue;
+                };
+                let link = Self {
+                    menu_name: menu_name.to_string(),
+                    changed: chrono::Utc::now().timestamp(),
+                    ..before.link.clone()
+                };
+                menu_link_store::store(&mut tx, &before, &link, Checks::All)
+                    .await
+                    .context("failed to move menu links")?;
+                moved += 1;
+            }
+            waiting = later;
+        }
+        tx.commit().await.context("failed to move menu links")?;
+        for site in sites {
+            Self::written(site);
+        }
 
-        Ok(result.rows_affected())
+        Ok(moved)
     }
 
-    /// Delete a menu link.
+    /// Delete a menu link, as [`Self::delete_in`] does.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/",
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete menu link")?;
-        crate::menu::invalidate_config_menus();
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start deleting a menu link")?;
+        let of = menu_link_store::delete(&mut tx, id, crate::tenant_scope::tenant()).await?;
+        tx.commit().await.context("failed to delete menu link")?;
+        if let Some(site) = of {
+            Self::written(site);
+        }
 
-        Ok(result.rows_affected() > 0)
+        Ok(of.is_some())
     }
 
-    /// Delete a menu link inside the caller's transaction, promoting its
-    /// children to its own parent rather than letting the foreign key's
-    /// `ON DELETE SET NULL` turn a nested branch into a row of top-level links.
+    /// Delete a menu link inside the caller's transaction, its children moving
+    /// to its own parent rather than to the top.
     ///
     /// Returns whether the link was there. The caller invalidates the
     /// navigation cache once the transaction commits.
@@ -320,7 +434,11 @@ impl MenuLink {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        Self::delete_filtered_in(tx, id, &crate::tenant_scope::sql_filter("tenant_id")).await
+        Ok(
+            menu_link_store::delete(tx, id, crate::tenant_scope::tenant())
+                .await?
+                .is_some(),
+        )
     }
 
     /// [`Self::delete_in`] whatever site the link is on: for stage publish and
@@ -330,7 +448,7 @@ impl MenuLink {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        Self::delete_filtered_in(tx, id, "").await
+        Ok(menu_link_store::delete(tx, id, None).await?.is_some())
     }
 
     /// [`Self::delete_in`] on `site`, whatever scope the caller runs in.
@@ -339,97 +457,131 @@ impl MenuLink {
         id: Uuid,
         site: Uuid,
     ) -> Result<bool> {
-        Self::delete_filtered_in(tx, id, &format!(" AND tenant_id = '{site}'")).await
+        Ok(menu_link_store::delete(tx, id, Some(site)).await?.is_some())
     }
 
-    /// [`Self::delete_in`] with `filter` (a `tenant_scope::sql_filter`, or
-    /// nothing) after each statement's `WHERE`.
-    async fn delete_filtered_in(
+    /// Move the links `ids`, of any site, to the stage `to` inside the caller's
+    /// transaction, their menus locked first. A link's parent is on Live or on its
+    /// own stage, so a moved link whose parent stays behind, and a link left
+    /// behind under a moved one, go under the nearest link above that they may
+    /// hang under, or to the top (B400f).
+    pub(crate) async fn move_to_stage_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        id: Uuid,
-        filter: &str,
-    ) -> Result<bool> {
-        let parent: Option<(Option<Uuid>,)> = sqlx::query_as(AssertSqlSafe(
-            "SELECT parent_id FROM menu_link WHERE id = $1 /*TENANT*/ FOR UPDATE"
-                .replace("/*TENANT*/", filter),
-        ))
-        .bind(id)
-        .fetch_optional(&mut **tx)
+        ids: &[Uuid],
+        to: Uuid,
+    ) -> Result<u64> {
+        let menus: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT tenant_id, array_agg(DISTINCT menu_name::text) FROM item \
+             WHERE id = ANY($1) AND kind = 7 GROUP BY tenant_id ORDER BY tenant_id",
+        )
+        .bind(ids)
+        .fetch_all(&mut **tx)
         .await
-        .context("failed to load menu link")?;
-        let Some((parent_id,)) = parent else {
-            return Ok(false);
-        };
-        sqlx::query("UPDATE menu_link SET parent_id = $1, changed = $2 WHERE parent_id = $3")
-            .bind(parent_id)
-            .bind(chrono::Utc::now().timestamp())
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to promote menu link children")?;
-        let result = sqlx::query(AssertSqlSafe(
-            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/".replace("/*TENANT*/", filter),
-        ))
-        .bind(id)
-        .execute(&mut **tx)
+        .context("failed to read the menus of the links to move")?;
+        for (site, names) in &menus {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            menu_link_store::hold_menus(&mut *tx, *site, &names).await?;
+        }
+        let from: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
+            "WITH held AS (SELECT id, stage_id FROM item WHERE id = ANY($1) AND kind = 7 \
+                           ORDER BY id FOR UPDATE), \
+             moved AS (UPDATE item i SET stage_id = $2 FROM held WHERE i.id = held.id) \
+             SELECT stage_id, array_agg(id) FROM held GROUP BY stage_id",
+        )
+        .bind(ids)
+        .bind(to)
+        .fetch_all(&mut **tx)
         .await
-        .context("failed to delete menu link")?;
-        Ok(result.rows_affected() > 0)
+        .context("failed to move menu links to another stage")?;
+        let mut moved = 0;
+        for (from, ids) in from {
+            crate::content::references::move_rows(&mut *tx, &ids, from, to).await?;
+            crate::stage::hosted::move_with(tx, &ids, from, to).await?;
+            moved += ids.len() as u64;
+        }
+        Self::rehang_in(tx, ids).await?;
+        menu_link_store::refuse_taken_paths(tx, ids).await?;
+        Ok(moved)
     }
 
     /// Hang `ids`, and the links under them, where they may hang now that `ids`
     /// have changed stage (B400f): each whose parent is on neither Live nor its
     /// own stage goes under the nearest link above that one which is, or to the
     /// top level. One whose parent it may have stays where it is.
-    pub(crate) async fn rehang_in(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        ids: &[Uuid],
-    ) -> Result<u64> {
+    async fn rehang_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, ids: &[Uuid]) -> Result<()> {
         // `climb` steps from a link's parent upwards past every link it may not
         // hang under; the row it ends on is the new parent, or none. A loop in
         // old data repeats a row, which UNION drops, and ends on none.
-        let moved = sqlx::query(
-            "WITH RECURSIVE climb(id, stage_id, at) AS ( \
-               SELECT m.id, m.stage_id, m.parent_id FROM menu_link m \
+        let hangs: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "WITH RECURSIVE links AS MATERIALIZED ( \
+               SELECT i.id, i.stage_id, menu_link_above(i.fields) AS parent_id FROM item i \
+               WHERE i.kind = 7 AND i.tenant_id IN (SELECT t.tenant_id FROM item t WHERE t.id = ANY($1)) \
+             ), climb(id, stage_id, at) AS ( \
+               SELECT m.id, m.stage_id, m.parent_id FROM links m \
                WHERE (m.id = ANY($1) OR m.parent_id = ANY($1)) AND m.parent_id IS NOT NULL \
                UNION \
-               SELECT c.id, c.stage_id, p.parent_id FROM climb c JOIN menu_link p ON p.id = c.at \
+               SELECT c.id, c.stage_id, p.parent_id FROM climb c JOIN links p ON p.id = c.at \
                WHERE p.stage_id <> $2 AND p.stage_id <> c.stage_id \
              ), found AS ( \
-               SELECT c.id, p.id AS parent FROM climb c JOIN menu_link p ON p.id = c.at \
+               SELECT c.id, p.id AS parent FROM climb c JOIN links p ON p.id = c.at \
                WHERE p.stage_id = $2 OR p.stage_id = c.stage_id \
              ), hangs AS ( \
                SELECT DISTINCT c.id, f.parent FROM climb c LEFT JOIN found f ON f.id = c.id \
              ) \
-             UPDATE menu_link m SET parent_id = h.parent, changed = $3 FROM hangs h \
-             WHERE m.id = h.id AND m.parent_id IS DISTINCT FROM h.parent",
+             SELECT m.id, h.parent FROM hangs h JOIN links m ON m.id = h.id \
+             WHERE m.parent_id IS DISTINCT FROM h.parent ORDER BY m.id",
         )
         .bind(ids)
         .bind(LIVE_STAGE_ID)
-        .bind(chrono::Utc::now().timestamp())
-        .execute(&mut **tx)
-        .await
-        .context("failed to hang menu links under a parent they may have")?;
-        Ok(moved.rows_affected())
-    }
-
-    /// Delete every menu link to any of `paths`, on every stage and in every
-    /// menu, inside the caller's transaction, each as [`Self::delete_in`] does.
-    /// Returns the number deleted.
-    pub async fn delete_by_paths_in(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        paths: &[String],
-    ) -> Result<u64> {
-        let ids: Vec<(Uuid,)> = sqlx::query_as(AssertSqlSafe(scoped(
-            "SELECT id FROM menu_link WHERE path = ANY($1) /*TENANT*/",
-        )))
-        .bind(paths)
         .fetch_all(&mut **tx)
         .await
-        .context("failed to find menu links by path")?;
+        .context("failed to find a parent menu links may have")?;
+        let now = chrono::Utc::now().timestamp();
+        for (id, parent) in hangs {
+            Self::hang_in(&mut *tx, id, parent, Some(now)).await?;
+        }
+        Ok(())
+    }
+
+    /// Hang the link `id`, of any site, under `parent` inside the caller's
+    /// transaction, without judging the menu it leaves.
+    /// `changed` is when it changed, `None` for a link put back as it was.
+    pub(crate) async fn hang_in(
+        tx: &mut sqlx::PgConnection,
+        id: Uuid,
+        parent: Option<Uuid>,
+        changed: Option<i64>,
+    ) -> Result<()> {
+        let Some(before) = menu_link_store::lock(&mut *tx, id, None, &[]).await? else {
+            return Ok(());
+        };
+        let link = Self {
+            parent_id: parent,
+            changed: changed.unwrap_or(before.link.changed),
+            ..before.link.clone()
+        };
+        menu_link_store::store(&mut *tx, &before, &link, Checks::Restoring)
+            .await
+            .context("failed to hang a menu link under a parent it may have")?;
+        Ok(())
+    }
+
+    /// Delete every menu link of `tenant`, or of any site, to one of `items`, or to
+    /// any of `paths`, on every stage and in every menu, inside the caller's transaction, each as
+    /// [`Self::delete_in`] does. Returns the number deleted.
+    pub(crate) async fn delete_to_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        items: &[Uuid],
+        paths: &[String],
+        tenant: Option<Uuid>,
+    ) -> Result<u64> {
+        let ids = menu_link_store::leading_to(&mut *tx, items, paths, tenant).await?;
         let mut deleted = 0;
-        for (id,) in ids {
-            if Self::delete_in(tx, id).await? {
+        for id in ids {
+            if menu_link_store::delete(&mut *tx, id, tenant)
+                .await?
+                .is_some()
+            {
                 deleted += 1;
             }
         }
@@ -443,15 +595,17 @@ impl MenuLink {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            FROM menu_link
+            FROM "#,
+            links!(),
+            r#" menu_link
             WHERE menu_name = $1 /*TENANT*/
-            ORDER BY weight ASC, title ASC
+            ORDER BY weight ASC, title ASC, id ASC
             LIMIT $2 OFFSET $3
             "#,
-        )))
+        ))))
         .bind(menu_name)
         .bind(limit)
         .bind(offset)
@@ -465,7 +619,7 @@ impl MenuLink {
     /// Count menu links for a given menu.
     pub async fn count_by_menu(pool: &PgPool, menu_name: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(scoped(
-            "SELECT COUNT(*) FROM menu_link WHERE menu_name = $1 /*TENANT*/",
+            "SELECT COUNT(*) FROM item WHERE kind = 7 AND menu_name = $1 /*TENANT*/",
         )))
         .bind(menu_name)
         .fetch_one(pool)

@@ -437,21 +437,25 @@ async fn insert_alias(pool: &PgPool, stage: Uuid, source: &str, alias: &str) -> 
 async fn insert_link(pool: &PgPool, stage: Uuid, path: &str, title: &str) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) \
-         VALUES ($1, 'main', $2, $3, $4, $5, $5)",
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link {
+            id,
+            stage_id: stage,
+            created: now,
+            changed: now,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "main",
+                path,
+                title,
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(title)
-    .bind(stage)
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("create menu link");
+    .await;
     let cleanup_pool = pool.clone();
     common::defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&cleanup_pool)
             .await
@@ -681,12 +685,13 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
             .fetch_all(pool)
             .await
             .unwrap();
-    let links: Vec<(Uuid, Uuid, String)> =
-        sqlx::query_as("SELECT id, stage_id, path FROM menu_link WHERE id = ANY($1) ORDER BY id")
-            .bind(vec![seed.new_link, seed.doomed_link])
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let links: Vec<(Uuid, Uuid, String)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT id, stage_id, path FROM {links} l WHERE id = ANY($1) ORDER BY id",
+    ))
+    .bind(vec![seed.new_link, seed.doomed_link])
+    .fetch_all(pool)
+    .await
+    .unwrap();
     let deletions: Vec<(String, String)> = sqlx::query_as(
         "SELECT entity_type, entity_id FROM stage_deletion WHERE stage_id = $1 ORDER BY 1, 2",
     )

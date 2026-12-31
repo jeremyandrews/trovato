@@ -30,6 +30,8 @@ use super::plan::{
     OtherTouch, ParentLink, PendingRevision, PublishSnapshot, PublishStep, StagedAlias,
     StagedConfig, StagedItem, StagedMenuLink, item_of_path, item_paths,
 };
+use crate::models::MenuLink;
+use crate::models::menu_link_store::links;
 use crate::models::stage::LIVE_STAGE_ID;
 
 /// ` FOR UPDATE` when `lock`, else nothing.
@@ -88,12 +90,15 @@ pub(crate) async fn load_snapshot(
         stage_id: source,
         ..PublishSnapshot::default()
     };
+    if lock {
+        hold_menus(tx, source).await?;
+    }
 
     // The stage's own rows. A translation is no entry of its own: it is read
-    // with the item it is of, once that one is locked.
+    // with the item it is of, once that one is locked. A menu link is one: below.
     let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, item_group_id, created, title FROM item \
-         WHERE stage_id = $1 AND kind <> 8 ORDER BY id{}",
+         WHERE stage_id = $1 AND kind NOT IN (7, 8) ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -172,7 +177,8 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path, parent_id, tenant_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, path, parent_id, tenant_id FROM {} menu_link WHERE stage_id = $1 ORDER BY id{}",
+        links!(),
         for_update(lock)
     )))
     .bind(source)
@@ -193,11 +199,12 @@ pub(crate) async fn load_snapshot(
     // leaves Live, or is hung elsewhere, under the publish.
     let rows = sqlx::query(AssertSqlSafe(format!(
         "WITH RECURSIVE above(id) AS ( \
-           SELECT parent_id FROM menu_link WHERE stage_id = $1 AND parent_id IS NOT NULL \
-           UNION SELECT m.parent_id FROM menu_link m JOIN above a ON m.id = a.id \
-           WHERE m.parent_id IS NOT NULL) \
-         SELECT m.id, m.parent_id, m.stage_id, m.title FROM menu_link m \
-         WHERE m.id IN (SELECT id FROM above) AND m.stage_id <> $1 ORDER BY m.id{}",
+           SELECT menu_link_above(m.fields) FROM item m \
+           WHERE m.stage_id = $1 AND m.kind = 7 AND menu_link_above(m.fields) IS NOT NULL \
+           UNION SELECT menu_link_above(m.fields) FROM item m JOIN above a ON m.id = a.id \
+           WHERE m.kind = 7 AND menu_link_above(m.fields) IS NOT NULL) \
+         SELECT m.id, menu_link_above(m.fields) AS parent_id, m.stage_id, m.title FROM item m \
+         WHERE m.kind = 7 AND m.id IN (SELECT id FROM above) AND m.stage_id <> $1 ORDER BY m.id{}",
         for_share(lock)
     )))
     .bind(source)
@@ -438,7 +445,9 @@ async fn load_live(
             .map(|a| a.alias.clone()),
     );
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path, tenant_id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
+        "SELECT id, path, tenant_id FROM {} menu_link WHERE stage_id = $1 AND path = ANY($2) \
+         AND cardinality($2::text[]) > 0 ORDER BY id{}",
+        links!(),
         for_update(lock)
     )))
     .bind(target)
@@ -775,6 +784,30 @@ async fn clear_records(
     Ok(())
 }
 
+/// Lock the menus of the links a publish of `source` moves or deletes, before
+/// any item row, as every writer of links does (`content::menu_tree`): those on
+/// the stage, those it deletes, and those to the items it deletes.
+async fn hold_menus(tx: &mut Transaction<'_, Postgres>, source: Uuid) -> Result<()> {
+    let menus: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+        "WITH gone AS (SELECT i.id FROM stage_deletion d JOIN item i ON i.id::text = d.entity_id \
+                       WHERE d.stage_id = $1 AND d.entity_type IN ('item', 'menu_link')) \
+         SELECT l.tenant_id, array_agg(DISTINCT l.menu_name::text) FROM item l \
+         WHERE l.kind = 7 AND (l.stage_id = $1 OR l.id IN (SELECT id FROM gone) \
+               OR l.id IN (SELECT r.source_id FROM item_reference r \
+                           WHERE r.target_id IN (SELECT id FROM gone) AND r.field = 'link')) \
+         GROUP BY l.tenant_id ORDER BY l.tenant_id",
+    )
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to read the menus a publish changes")?;
+    for (site, names) in &menus {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        crate::models::menu_link_store::hold_menus(&mut *tx, *site, &names).await?;
+    }
+    Ok(())
+}
+
 /// Run one batch of steps of the same kind.
 async fn execute_batch(
     tx: &mut Transaction<'_, Postgres>,
@@ -843,7 +876,7 @@ async fn execute_batch(
         }
         PublishStep::DeleteMenuLink { .. } => {
             for id in &ids {
-                crate::models::MenuLink::delete_any_site_in(tx, *id).await?;
+                MenuLink::delete_any_site_in(tx, *id).await?;
             }
             clear_records(tx, source, "menu_link", &ids).await?;
         }
@@ -861,17 +894,9 @@ async fn execute_batch(
             counts.dependents_published += moved.rows_affected() as i64;
         }
         PublishStep::MoveMenuLink { .. } => {
-            let moved = sqlx::query(
-                "UPDATE menu_link SET stage_id = $1 WHERE id = ANY($2) AND stage_id = $3",
-            )
-            .bind(target)
-            .bind(&ids)
-            .bind(source)
-            .execute(&mut **tx)
-            .await
-            .context("failed to move menu links to the target stage")?;
-            debug!(rows = %moved.rows_affected(), "moved menu_link");
-            counts.dependents_published += moved.rows_affected() as i64;
+            let moved = MenuLink::move_to_stage_in(tx, &ids, target).await?;
+            debug!(rows = %moved, "moved menu links");
+            counts.dependents_published += moved as i64;
         }
         PublishStep::DiscardDeletion { .. } => {
             let (types, ids): (Vec<&str>, Vec<&str>) = batch

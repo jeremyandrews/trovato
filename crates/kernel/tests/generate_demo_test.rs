@@ -221,13 +221,13 @@ fn the_demo_writes_seven_sites_once() {
         );
 
         // The project site: a ten page `docs` menu and its three docs tiles.
-        let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM menu_link m WHERE m.tenant_id = d.tenant_id \
+        let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(common::menu_links::sql(
+            "SELECT (SELECT count(*) FROM {links} m WHERE m.tenant_id = d.tenant_id \
                AND m.menu_name = 'docs'), \
                (SELECT count(*) FROM tile_placement p JOIN item i ON i.id = p.tile_id \
                WHERE p.tenant_id = d.tenant_id AND i.fields->>'menu' = 'docs') \
              FROM tenant_domain d WHERE d.hostname = 'progetto.demo.test'",
-        )
+        ))
         .fetch_one(pool)
         .await
         .unwrap();

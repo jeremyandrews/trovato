@@ -141,11 +141,12 @@ pub(crate) async fn place_in(
         .bind(tenant)
         .fetch_all(&mut **tx)
         .await?;
-        linked =
-            sqlx::query_scalar("SELECT DISTINCT menu_name FROM menu_link WHERE tenant_id = $1")
-                .bind(tenant)
-                .fetch_all(&mut **tx)
-                .await?;
+        linked = sqlx::query_scalar(
+            "SELECT DISTINCT menu_name FROM item WHERE tenant_id = $1 AND kind = 7",
+        )
+        .bind(tenant)
+        .fetch_all(&mut **tx)
+        .await?;
         apart = crate::models::SiteConfig::get_own_for_tenant(
             &mut **tx,
             crate::services::standard_menus::APART_KEY,

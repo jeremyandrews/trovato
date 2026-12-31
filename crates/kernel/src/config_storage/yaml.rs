@@ -1061,8 +1061,8 @@ async fn import_set(
             continue;
         }
 
-        // `menu_link.parent_id` is a foreign key onto the same table, so a child
-        // saved before its parent is rejected by the database. The group arrives
+        // A link names its parent by id, and the parents of a set are checked where
+        // it is written, so parents come first. The group arrives
         // sorted by filename, which says nothing about tree order. A plugin is
         // enabled after the plugins it depends on, which enabling checks.
         let ordered: Vec<&ParsedEntity> = if entity_type == entity_types::MENU_LINK {
@@ -3865,10 +3865,10 @@ fn menu_link_of(pe: &ParsedEntity) -> Option<&MenuLink> {
 /// Resolve every menu link's declared parent, and refuse a parent chain that
 /// loops and a parent on another stage.
 ///
-/// Without this, a missing parent surfaces as a foreign key refusal partway
+/// Without this, a missing parent surfaces as a refusal partway
 /// through the save pass, reported against whichever file happened to be saved
 /// first, and a loop or a parent on another stage as one refusal of the whole
-/// group by the `menu_link_parent` trigger, naming a link and no file.
+/// group by the `item_menu_link_stage` trigger, naming a link and no file.
 ///
 /// The tree checked is the one the import leaves: a link in the set as its file
 /// has it, any other as it is stored. A chain that leaves the set is followed

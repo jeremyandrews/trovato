@@ -786,18 +786,22 @@ fn a_stage_holding_content_is_refused_with_a_count() {
         let menu = format!("m{}", Uuid::now_v7().simple());
         common::defer_menu_cleanup(&app.db, &menu);
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, weight, hidden, plugin, stage_id, created, changed) \
-             VALUES ($1, $2, $3, 'Occupying link', 0, false, 'core', $4, $5, $5)",
+        common::menu_links::put(
+            &app.db,
+            &[common::menu_links::Link {
+                id: link_id,
+                stage_id: id,
+                created: now,
+                changed: now,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    &menu,
+                    &format!("/occupied-{}", Uuid::now_v7().simple()),
+                    "Occupying link",
+                )
+            }],
         )
-        .bind(link_id)
-        .bind(&menu)
-        .bind(format!("/occupied-{}", Uuid::now_v7().simple()))
-        .bind(id)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         let (cookies, html) = get_page(app, &cookies, "/admin/structure/stages").await;
         assert!(
@@ -838,7 +842,7 @@ fn a_stage_holding_content_is_refused_with_a_count() {
             .unwrap();
         assert_eq!(still, 1, "the stage must survive the refused delete");
 
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(link_id)
             .execute(&app.db)
             .await

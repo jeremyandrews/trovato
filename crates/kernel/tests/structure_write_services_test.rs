@@ -24,7 +24,7 @@ fn forget_menu(app: &TestApp, menu: &str) {
     let pool = app.db.clone();
     let menu = menu.to_string();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE menu_name = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
             .bind(menu)
             .execute(&pool)
             .await;
