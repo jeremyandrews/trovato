@@ -63,6 +63,9 @@ comment type that adds no field gives the pages it gave.
   names an item reads as empty for everybody, an administrator too, in filters,
   sorts, parts of the value, joins and filter choices. The row of the comment
   itself shows the link to everybody who may open the item.
+- **An exported gather leaves out links to items its reader may not open.** The
+  background export gave them with their text, of content too, where the page did
+  not. A saved export file from before the upgrade still has them.
 
 ## Every site has its own item types
 

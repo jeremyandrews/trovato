@@ -5,9 +5,9 @@
 //! `url` filters, the ranked candidates) and builds the query builder the same
 //! way a page does. [`GatherService::export_window`] then reads one keyset
 //! window ([`GatherQueryBuilder::build_keyset_window`]) and decides every row
-//! with [`access::ViewAccess`] and `apply_field_filtering`, the two pieces the
-//! page's own access pass uses, so an export holds what the page would show the
-//! same viewer and nothing else.
+//! with [`access::ViewAccess`], `apply_field_filtering` and `drop_hidden_links`,
+//! as a page does, so an export holds what the page would show the same viewer and
+//! nothing else.
 //!
 //! What an export reads is narrower than a page: an `item` gather without
 //! aggregation, joins, includes or a record type, on Live, in the site's
@@ -281,6 +281,8 @@ impl GatherService {
         tx.commit()
             .await
             .context("failed to commit the export window")?;
+        self.drop_hidden_links(&mut kept.rows, &kept.items, &plan.field_map, &plan.viewer)
+            .await;
         Ok(ExportWindow {
             rows: kept.rows,
             skipped,

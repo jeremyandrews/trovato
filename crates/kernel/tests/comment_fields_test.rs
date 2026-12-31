@@ -3722,3 +3722,88 @@ fn a_comment_type_gets_no_other_field_where_its_comments_hold_links() {
             .expect("another label");
     });
 }
+
+/// A background export gives of the links in its rows what the page gives the same
+/// viewer: none to an item they may not open, in a column or in the whole of the
+/// fields, of content and of comments.
+#[test]
+fn a_background_export_gives_no_link_to_an_item_its_viewer_may_not_open() {
+    run_test(async {
+        let app = shared_app().await;
+        let link = |name: &str| {
+            json!({ "field_name": name, "field_type": "Link", "label": name, "required": false,
+                    "cardinality": 1, "settings": {} })
+        };
+        let comments = comment_type(app, &[link("see"), link("open")]).await;
+        let content = host_type(app, Some(&comments)).await;
+        app.state
+            .content_types()
+            .replace(
+                &content,
+                &content,
+                None,
+                json!({ "comment_type": comments, "comment_mode": "open",
+                        "fields": [link("see"), link("open")] }),
+            )
+            .await
+            .unwrap();
+        let host = host_of(app, &content, "bg11p10 exported").await;
+        let shut = host_of(app, &host_type(app, None).await, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        app.state
+            .items()
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let id = common::comments::Seed::new(host, Uuid::nil(), "said")
+            .store(&app.db)
+            .await;
+        let held = json!({ "see": { "target_item": shut, "title": "Merger with Acme" },
+                           "open": { "target_item": host, "title": "Open to all" } });
+        for (item, item_type) in [(host, &content), (id, &comments)] {
+            sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                .bind(item)
+                .bind(item_type)
+                .bind(&held)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let gathers = app.state.gather();
+        let mut told = Vec::new();
+        for (kind, item_type) in [("content", &content), ("comment", &comments)] {
+            for fields in [
+                json!([]),
+                json!([{ "field_name": "id" }, { "field_name": "fields" }]),
+                json!([{ "field_name": "id" }, { "field_name": "fields.see" },
+                       { "field_name": "fields.open" }]),
+            ] {
+                let definition = serde_json::from_value(json!({
+                    "base_table": "item", "kinds": [kind], "item_type": item_type,
+                    "fields": fields }))
+                .unwrap();
+                let reads = vec!["access content".to_string()];
+                let reader = UserContext::authenticated(Uuid::now_v7(), reads);
+                for (viewer, opens) in [(reader, false), (admin(), true)] {
+                    let context = trovato_kernel::gather::QueryContext {
+                        viewer: Some(viewer),
+                        ..Default::default()
+                    };
+                    let plan = gathers
+                        .prepare_export(&definition, &context)
+                        .await
+                        .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+                    let window = gathers.export_window(&plan, None, 10).await.unwrap();
+                    assert_eq!(window.rows.len(), 1, "{kind}: {window:?}");
+                    let row = window.rows[0].to_string();
+                    assert!(row.contains("Open to all"), "{kind}, {fields}: {row}");
+                    let holds = row.contains("Merger") || row.contains(&shut.to_string());
+                    if holds != opens {
+                        told.push(format!("{kind}, {fields}, may open {opens}: {row}"));
+                    }
+                }
+            }
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}
