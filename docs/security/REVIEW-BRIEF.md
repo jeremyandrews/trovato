@@ -413,6 +413,16 @@ sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
   removals and both enrolments take the account's row lock first.
 - Only an administrator (on a hosted site, an owner) at the role's form in a browser
   changes the setting or deletes a role that has it. A config import can too, from a shell.
+- It is on by default (B676) for every `is_admin` role, every site's `owner` role and
+  every role made since, by any way in (`models::role::requires_factor_by_default`);
+  off for `authenticated`, `anonymous`, `system` and a new site's member roles. A role
+  an API token or MCP client makes gets the default; neither can say otherwise.
+- A requirement that came by default (`roles.second_factor_by_default`) holds nobody
+  where nobody could set a factor up (no `ENCRYPTION_KEY` and no address where passkeys
+  work), so that nobody is locked out; the status report, the admin pages and the log
+  at startup say so. One ticked by hand holds everywhere. The helper the test suite
+  uses to turn the administrator's off is SQL in the test fixture, never a setting a
+  server reads.
 - Whether a passkey works is asked of the site's addresses, never of the request's `Host`:
   a caller could pick a host where the owner's passkey does not count, and enrol.
 

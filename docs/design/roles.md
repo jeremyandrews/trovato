@@ -49,7 +49,7 @@ Every one of these holds a machine name, never a label.
 | Tile visibility `roles` | `tile.visibility` |
 | The roles a request's user holds | `UserContext::roles`, so a plugin's `tap` input |
 | A site's implicit roles | `models/role.rs` `site_assignments` |
-| Config files | `role.<id>.yml` carries `machine_name`, `label` and, since B353, `requires_second_factor`, which an import keeps as stored when the file does not say |
+| Config files | `role.<id>.yml` carries `machine_name`, `label` and, since B353, `requires_second_factor`, which an import keeps as stored when the file does not say, and gives a role it makes by default (B676) |
 | `trovato user role-add` and `roles` | the CLI takes and prints machine names |
 | `trovato import` user files | a user's `roles` are machine names |
 
@@ -155,6 +155,36 @@ is `administrator`, which `20261231003800_incompatible_administrator_role.sql`
 finds by that machine name and creates when it is missing. Its label is free to
 change like any other. See [Design-Web-Layer.md](Design-Web-Layer.md) for the
 permission rule and the last administrator guard.
+
+## A second factor by default (B676)
+
+`roles.requires_second_factor` (B353) is on by default for every role with
+`is_admin`, every site's `owner` role and every role made after the install:
+`models::role::requires_factor_by_default` is the one rule, and every way of
+making a role asks it (`RoleService::create_role_requiring`, the site roles'
+`insert_role_in`, the config import, the installer's `administrator_role_in`).
+It is off for `authenticated`, `anonymous`, `system` and the roles a new site
+is seeded with for its members (`author`, `moderator`). Giving an existing role
+`is_admin` turns it on too, unless the same change says otherwise. Migration
+`20270102120514_second_factor_by_default.sql` turned it on for the `is_admin`
+and site `owner` roles that existed and left every other role as it was.
+
+`roles.second_factor_by_default` says the requirement came by default: from
+that migration, or because the role was made with it. Ticking it on a role
+that did not have it clears the flag. `Role::second_factor_required` counts a
+requirement by default only where somebody could set a factor up
+(`second_factor::Here::can_set_up`: an `ENCRYPTION_KEY`, or an address where
+passkeys work), so a server where nobody could set one up locks nobody out; the
+status report, a message on admin pages (`helpers::add_second_factor_banner`)
+and a warning at startup say so. One ticked by hand counts everywhere, as
+before. The rule is written for people in
+[admin-permissions.md](../admin-permissions.md#requiring-a-second-factor).
+
+The test fixture turns the network `administrator` role's requirement off, and
+each `own_site` owner role's, with an explicit `false`
+(`common::admin_role_without_second_factor`): hundreds of tests sign in as an
+administrator with a password to test something else. `second_factor_default_test`
+makes its own databases and roles and sees the real default.
 
 ## Not in this change
 

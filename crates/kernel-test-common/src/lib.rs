@@ -459,6 +459,26 @@ pub async fn admin_role_without_second_factor(pool: &PgPool) {
     .unwrap_or_else(|e| panic!("turn off the administrator role's second factor: {e}"));
 }
 
+/// Turn off the second factor that the site `tenant`'s owner role requires by
+/// default (B676), with an explicit `false`, for the same reason as
+/// [`admin_role_without_second_factor`]: the tests that make a site and sign in
+/// as its owner test something else. `second_factor_default_test` checks a new
+/// site's owner role with the real default.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn owner_role_without_second_factor(pool: &PgPool, tenant: Uuid) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE tenant_id = $1 AND machine_name = 'owner'",
+    )
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the site owner role's second factor: {e}"));
+}
+
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
 ///
 /// Its own connection rather than the app's: this has to run before
