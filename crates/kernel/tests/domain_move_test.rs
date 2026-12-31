@@ -401,6 +401,8 @@ fn a_link_that_starts_a_line_is_rewritten_and_one_inside_a_word_is_not() {
             ("a backslash and a code", "\\u001b", false),
             ("a code", "u001b", false),
             ("another scheme", "\ncustom-", false),
+            ("four backslashes and a new line", "\\\\\\\\\n", true),
+            ("two new lines", "\n\n", true),
         ];
         let mut rows = Vec::new();
         let mut ids: Vec<Uuid> = Vec::new();
@@ -482,5 +484,61 @@ fn a_link_that_starts_a_line_is_rewritten_and_one_inside_a_word_is_not() {
         }
         let again = domain_rewrite::run(&db, &old, &to, false).await.unwrap();
         assert_eq!(again.total_rows(), 0, "{}", again.render());
+    });
+}
+
+/// An example is the first link of a text with thirty characters before it and
+/// forty after, or as many as there are; and of a long text with a link on each
+/// line every link is rewritten, and nothing between them.
+#[test]
+fn an_example_is_cut_around_the_first_link_of_a_long_text() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        app.ensure_conference_type().await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let old = format!("https://old-{tag}.example");
+        let to = format!("https://new-{tag}.example.test");
+        let name = common::username("b392e");
+        app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
+            .await;
+        let author = common::user_id_of(app, &name).await;
+        let db = app.db.clone();
+        let (long, short) = (Uuid::now_v7(), Uuid::now_v7());
+        let cleanup = db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind([long, short])
+                .execute(&cleanup)
+                .await;
+        });
+        let text = |origin: &str| {
+            let lines: Vec<String> = (0..1500).map(|n| format!("{origin}/{n} é \\n")).collect();
+            format!("{}|{}", "é".repeat(5000), lines.join("\n"))
+        };
+        let brief = |origin: &str| format!("{origin}/z");
+        for (id, words) in [(long, text(&old)), (short, brief(&old))] {
+            sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields) VALUES ($1,'conference','B392 e',$2,1,1,1,jsonb_build_object('note',$3::text))")
+                .bind(id).bind(author).bind(words).execute(&db).await.unwrap();
+        }
+        let report = domain_rewrite::run(&db, &old, &to, false).await.unwrap();
+        let items = report.targets.iter().find(|t| t.table == "item").unwrap();
+        assert_eq!(items.rows, 2, "{}", report.render());
+        let after: String = format!(r"/0 é \\n\n{old}").chars().take(40).collect();
+        assert_eq!(
+            items.examples,
+            [
+                format!("{}|{old}{after}", "é".repeat(29)),
+                format!("{{\"note\": \"{old}/z\"}}"),
+            ]
+        );
+        domain_rewrite::run(&db, &old, &to, true).await.unwrap();
+        for (id, wanted) in [(long, text(&to)), (short, brief(&to))] {
+            let got: String = sqlx::query_scalar("SELECT fields->>'note' FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert!(got == wanted, "{id}: a link is left or a word is changed");
+        }
     });
 }

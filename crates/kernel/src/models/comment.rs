@@ -530,8 +530,8 @@ pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,host
 pub(crate) const LINK_COUNT_SQL: &str =
     "SELECT COUNT(*) FROM item WHERE kind = 1 AND fields::text ~* $1";
 
-/// The text around the first link matching `$1` in each of `$2` comments.
-pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE kind = 1 AND fields::text ~* $1 ORDER BY id LIMIT $2";
+/// The text of `$2` comments that hold a link matching `$1`, for an example of each.
+pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT fields::text AS text FROM item WHERE kind = 1 AND fields::text ~* $1 ORDER BY id LIMIT $2";
 
 /// Rewrite every link matching `$1` in a comment to `$2`, each as a new
 /// revision of its comment. `changed` stays: no reader saw an edit.
