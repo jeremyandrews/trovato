@@ -658,7 +658,7 @@ impl UserService {
                     crate::edge_cache::purge(profile.map(crate::edge_cache::tags::item_tag));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, user_id = %id, "pages that refer to the profile are not refreshed")
+                    tracing::warn!(error = %e, user_id = %id, "pages that refer to the profile are not refreshed");
                 }
             }
         }
