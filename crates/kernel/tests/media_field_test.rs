@@ -1157,9 +1157,8 @@ fn a_page_reads_all_its_media_in_one_statement() {
 // The widget
 // =============================================================================
 
-/// The form offers the newest 50 media of the field's types, and always what
-/// is chosen, so a save that changes only the title keeps every choice
-/// whatever its age.
+/// The form lists what is chosen and nothing else until media are asked for, so a
+/// save that changes only the title keeps every choice whatever its age.
 #[test]
 fn an_old_choice_survives_a_save_that_changes_only_the_title() {
     run_test(async {
@@ -1167,22 +1166,7 @@ fn an_old_choice_survives_a_save_that_changes_only_the_title() {
         let chosen = image(app, Uuid::nil(), true, Some("Old and chosen")).await;
         let old = image(app, Uuid::nil(), true, Some("Old and not chosen")).await;
         let paper = document(app).await;
-        // Fifty newer ones, of the year 9999, so newer than any other test's
-        // whatever the clock says: rows alone, which the form lists by name.
-        let batch = own("newer");
-        sqlx::query(
-            "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, \
-                               item_group_id) \
-             SELECT t.id, 'image', (SELECT kind FROM item WHERE id = $1), $2 || ' ' || t.n, $3, 1, \
-                    253370764800 + t.n, 253370764800 + t.n, '{\"decorative\": true}', t.id \
-             FROM (SELECT gen_random_uuid() AS id, n FROM generate_series(1, 50) AS n) t",
-        )
-        .bind(chosen.id)
-        .bind(&batch)
-        .bind(Uuid::nil())
-        .execute(&app.db)
-        .await
-        .expect("fifty newer images");
+        let newer = image(app, Uuid::nil(), true, Some("Newer and not chosen")).await;
 
         let title = own("bg15kwidget");
         let id = create(
@@ -1207,12 +1191,11 @@ fn an_old_choice_survives_a_save_that_changes_only_the_title() {
             .map(|c| c.value.as_str())
             .collect();
         assert_eq!(selected, [chosen.id.to_string()]);
-        assert_eq!(offered.len(), 51, "the choice and the newest 50");
-        assert!(offered[1..].iter().all(|c| c.text.contains(&batch)));
-        for absent in [&old, &paper] {
+        assert_eq!(offered.len(), 1, "the choice alone");
+        for absent in [&old, &paper, &newer] {
             assert!(!offered.iter().any(|c| c.value == absent.id.to_string()));
         }
-        assert!(html.contains("newest 50"), "the form says what it offers");
+        assert!(html.contains("Find media"), "the form offers a search");
 
         // What a browser sends: the title typed over, the rest as it was.
         let renamed = own("bg15krenamed");

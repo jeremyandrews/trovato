@@ -17,13 +17,15 @@ use uuid::Uuid;
 
 use crate::content::preview::{self, PreviewMode};
 use crate::content::submission::{
-    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+    PostedForm, build_item_fields_with_kinds, is_visible, permitted_text_formats,
 };
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
+
+use super::item_media::{ItemPost, Pending};
 
 /// The request state a form tap runs with: the user, and the full services
 /// handle, so a plugin altering or validating a form can use the host API.
@@ -35,7 +37,8 @@ pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
 /// route's own `extra` elements, through `FormService::build`.
 ///
 /// `posted` is the submission the form is shown again for: the media it chose
-/// are listed though they are not stored.
+/// are listed though they are not stored, and what it searches a `Media` field
+/// for is found ([`super::item_media::form_media`]).
 ///
 /// `previewed` says the form is shown again under a preview of what was
 /// submitted, which is what lets a type whose preview is required offer Save.
@@ -64,13 +67,16 @@ pub(crate) async fn build(
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
-    let media_choices =
-        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
+    let mut media =
+        super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
+            .await?;
+    let previewed = previewed || media.previewed;
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
-        .with_media_choices(media_choices)
+        .with_media(std::mem::take(&mut media.widgets))
+        .with_slots(posted.map(|p| slots(content_type, p)).unwrap_or_default())
         .with_item_id(item.map(|i| i.id))
         .with_placeholders(record_reference_placeholders(
             state,
@@ -130,8 +136,17 @@ pub(crate) async fn build(
     }
     .elements(extra);
     // A type that must be previewed offers Save only under a preview.
-    if mode == PreviewMode::Required && !previewed {
+    let save = mode != PreviewMode::Required || previewed;
+    if !save {
         form.elements.remove("op");
+    }
+    if media.uploads {
+        form = form.attribute("enctype", "multipart/form-data");
+    }
+    if let Some(button) = media.enter_button(save)
+        && let Some(title) = form.elements.get_mut("title")
+    {
+        title.prefix = Some(button);
     }
 
     let mut form_state = FormState::new(form.form_id.clone(), form.form_build_id.clone());
@@ -140,6 +155,7 @@ pub(crate) async fn build(
             .extra
             .insert(preview::PREVIEWED.to_string(), Value::Bool(true));
     }
+    media.remember(&mut form_state);
     form_state.user_id = Some(user.id);
     form_state.item_id = item.map(|i| i.id);
     form_state.item_type = Some(type_name.clone());
@@ -147,6 +163,31 @@ pub(crate) async fn build(
         .forms()
         .build(form, session, &tap_state(state, user), form_state)
         .await
+}
+
+/// How many slots each multi value field of `posted` had: a script adds them
+/// one by one, and a form shown again has to have room for what was typed.
+fn slots(content_type: &ContentTypeDefinition, posted: &PostedForm) -> HashMap<String, usize> {
+    // No form has more slots than it posts values.
+    let most = posted.0.len();
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for (key, _) in &posted.0 {
+        let Some((field, rest)) = key.split_once('[') else {
+            continue;
+        };
+        let Some(delta) = rest
+            .split_once(']')
+            .and_then(|(delta, _)| delta.parse::<usize>().ok())
+            .filter(|delta| *delta < most)
+        else {
+            continue;
+        };
+        if content_type.fields.iter().any(|f| f.field_name == field) {
+            let count = slots.entry(field.to_string()).or_default();
+            *count = (*count).max(delta + 1);
+        }
+    }
+    slots
 }
 
 /// The preview mode of `type_name`: its `preview_mode` setting, or the
@@ -307,67 +348,6 @@ async fn reference_titles(
         }
     }
     titles
-}
-
-/// What each `Media` field on the form lists: the media sent and stored, then the
-/// newest the user may use, each unpublished one marked. A field the user may
-/// not see is not read.
-async fn media_choices(
-    state: &AppState,
-    user: &UserContext,
-    content_type: &ContentTypeDefinition,
-    item: Option<&Item>,
-    posted: Option<&PostedForm>,
-    modes: &HashMap<String, FieldMode>,
-    language: &str,
-) -> anyhow::Result<HashMap<String, Vec<(String, String)>>> {
-    let fields: Vec<&trovato_sdk::types::FieldDefinition> = content_type
-        .fields
-        .iter()
-        .filter(|f| crate::content::media_field::is_media_field(f))
-        .filter(|f| modes.get(&f.field_name) != Some(&FieldMode::Hidden))
-        .collect();
-    if fields.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let chosen = fields
-        .iter()
-        .map(|field| {
-            let name = &field.field_name;
-            let sent = posted.map_or_else(Vec::new, |p| p.checkbox_values(name));
-            let mut ids: Vec<Uuid> = sent
-                .iter()
-                .filter_map(|id| id.trim().parse().ok())
-                .collect();
-            ids.extend(crate::content::file_refs::distinct_uuids(
-                item.and_then(|i| i.fields.get(name)),
-            ));
-            let mut seen = std::collections::HashSet::new();
-            ids.retain(|id| seen.insert(*id));
-            (name.clone(), ids)
-        })
-        .collect();
-    let unseen = translate(state, "A media item you may not see", language);
-    let hidden = translate(state, "not shown to visitors", language);
-    let choices = state.items().media_choices(user, &fields, &chosen).await?;
-    Ok(choices
-        .into_iter()
-        .map(|(field, listed)| {
-            let options = listed
-                .into_iter()
-                .map(|choice| {
-                    let name = choice.name.unwrap_or_else(|| unseen.clone());
-                    let label = if choice.shown {
-                        name
-                    } else {
-                        format!("{name} ({hidden})")
-                    };
-                    (choice.id.to_string(), label)
-                })
-                .collect();
-            (field, options)
-        })
-        .collect())
 }
 
 /// After `item` was saved published: a warning naming the media it holds that
@@ -631,17 +611,55 @@ pub(crate) async fn type_rules(
     }
 }
 
-/// Check a submission: CSRF, the form state, the title, the submission builder
-/// and `tap_form_validate`. On success, the form state and the field map to
-/// save.
+/// A submission found fit to save.
+pub(crate) struct Processed {
+    pub form_state: FormState,
+    /// The field map to save. A field an upload was sent for holds the id its
+    /// media item gets.
+    pub fields: Map<String, Value>,
+    /// The uploads to store and to save with the item.
+    pub uploads: Vec<Pending>,
+    /// The submission with those ids among its values, for `tap_form_submit`.
+    pub posted: PostedForm,
+}
+
+impl Processed {
+    /// The field map for a preview, which makes no media item: the fields
+    /// without what is uploaded.
+    pub fn without_uploads(&self) -> Map<String, Value> {
+        let mut fields = self.fields.clone();
+        for upload in &self.uploads {
+            let (field, id) = upload.names();
+            let id = id.to_string();
+            match fields.get_mut(field) {
+                Some(Value::Array(ids)) => ids.retain(|v| v.as_str() != Some(id.as_str())),
+                _ => {
+                    fields.remove(field);
+                }
+            }
+        }
+        fields
+    }
+}
+
+/// Check a submission: CSRF, the form state, the title, the uploads, the
+/// submission builder and `tap_form_validate`. Nothing is stored: that is the
+/// caller's, once it is about to save ([`super::item_media::store`]).
 pub(crate) async fn process(
     state: &AppState,
     session: &Session,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
     item: Option<&Item>,
-    posted: &PostedForm,
-) -> Result<(FormState, Map<String, Value>), ProcessError> {
+    post: &ItemPost,
+) -> Result<Processed, ProcessError> {
+    // Each upload is a choice of the media item it will be.
+    let mut sent = Pending::of(state, content_type, post);
+    let mut with_uploads = post.form.clone();
+    for (field, id) in sent.uploads.iter().map(Pending::names) {
+        with_uploads.0.push((format!("{field}[]"), id.to_string()));
+    }
+    let posted = &with_uploads;
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
     // An empty title the type's rules or title constraints judge is left to
@@ -668,58 +686,88 @@ pub(crate) async fn process(
     // preview. A preview itself is always allowed.
     let must_preview = !wants_preview(posted)
         && preview_mode(state, &content_type.machine_name).await == PreviewMode::Required;
-    state
-        .forms()
-        .process(
-            &build_id,
-            posted,
-            session,
-            &tap_state(state, user),
-            |form_state| {
-                if form_state.item_type.as_deref() != Some(content_type.machine_name.as_str())
-                    || form_state.item_id != item.map(|i| i.id)
-                {
-                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
-                }
-                let mut errors = Vec::new();
-                if must_preview
-                    && form_state.extra.get(preview::PREVIEWED) != Some(&Value::Bool(true))
-                {
-                    errors.push(ValidationError::form("Preview this item before saving it."));
-                }
-                if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
-                    errors.push(ValidationError::field("title", "Title is required."));
-                }
-                let built = build_item_fields_with_kinds(
-                    item.and_then(|i| i.fields.as_object()),
-                    content_type,
-                    &form_state.rendered_fields,
-                    posted,
-                    &formats,
-                    state.field_kinds(),
-                );
-                // A page builder field's page is checked against the
-                // registry here, so the form shows each refused value at its
-                // field; ItemService checks it again on every other path.
-                if let Ok(fields) = &built {
-                    errors.extend(page_builder_errors(
-                        state.page_builder_components(),
-                        content_type,
-                        fields,
-                        item.map(|i| &i.fields),
-                    ));
-                }
-                match built {
-                    Ok(fields) if errors.is_empty() => Ok(fields),
-                    Ok(_) => Err(errors),
-                    Err(more) => {
-                        errors.extend(more);
-                        Err(errors)
+    let refused = std::mem::take(&mut sent.errors);
+    let (form_state, fields) =
+        state
+            .forms()
+            .process(
+                &build_id,
+                posted,
+                session,
+                &tap_state(state, user),
+                |form_state| {
+                    if form_state.item_type.as_deref() != Some(content_type.machine_name.as_str())
+                        || form_state.item_id != item.map(|i| i.id)
+                    {
+                        return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
                     }
-                }
-            },
-        )
-        .await
+                    let mut errors = Vec::new();
+                    if must_preview
+                        && form_state.extra.get(preview::PREVIEWED) != Some(&Value::Bool(true))
+                    {
+                        errors.push(ValidationError::form("Preview this item before saving it."));
+                    }
+                    if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
+                        errors.push(ValidationError::field("title", "Title is required."));
+                    }
+                    let stored = item.and_then(|i| i.fields.as_object());
+                    // What is wrong with a file sent for a field that is hidden, or
+                    // was not on the form, is as beside the point as its values.
+                    errors.extend(
+                        content_type
+                            .fields
+                            .iter()
+                            .filter(|f| form_state.rendered_fields.contains(&f.field_name))
+                            .filter(|f| {
+                                let rendered = &form_state.rendered_fields;
+                                is_visible(f, content_type, stored, rendered, Some(posted))
+                            })
+                            .filter_map(|f| refused.get(&f.field_name).cloned()),
+                    );
+                    let built = build_item_fields_with_kinds(
+                        stored,
+                        content_type,
+                        &form_state.rendered_fields,
+                        posted,
+                        &formats,
+                        state.field_kinds(),
+                    );
+                    // A page builder field's page is checked against the
+                    // registry here, so the form shows each refused value at its
+                    // field; ItemService checks it again on every other path.
+                    if let Ok(fields) = &built {
+                        errors.extend(page_builder_errors(
+                            state.page_builder_components(),
+                            content_type,
+                            fields,
+                            item.map(|i| &i.fields),
+                        ));
+                    }
+                    match built {
+                        Ok(fields) if errors.is_empty() => Ok(fields),
+                        Ok(_) => Err(errors),
+                        Err(more) => {
+                            // A field whose file was refused was not left empty.
+                            errors.extend(more.into_iter().filter(|e| {
+                                e.field.as_ref().is_none_or(|f| !refused.contains_key(f))
+                            }));
+                            Err(errors)
+                        }
+                    }
+                },
+            )
+            .await?;
+    // A file sent for a field that was not saved goes nowhere.
+    sent.uploads.retain(|upload| {
+        let (field, id) = upload.names();
+        crate::content::file_refs::distinct_uuids(fields.get(field)).contains(&id)
+    });
+    Ok(Processed {
+        form_state,
+        fields,
+        uploads: sent.uploads,
+        posted: with_uploads,
+    })
 }
 
 /// Every registry error in the page builder fields `fields` changes, each as
@@ -760,7 +808,7 @@ fn page_builder_errors(
 pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
     fn walk(elements: &mut std::collections::BTreeMap<String, FormElement>, posted: &PostedForm) {
         for (name, element) in elements.iter_mut() {
-            if element.disabled || name.starts_with('_') {
+            if element.disabled || (name.starts_with('_') && name != "_stage") {
                 continue;
             }
             match element.element_type {

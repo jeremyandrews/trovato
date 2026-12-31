@@ -445,7 +445,23 @@ pub fn build_item_fields_with_kinds(
             continue;
         }
 
-        let raw = posted.get(name).unwrap_or("");
+        let mut raw = posted.get(name).unwrap_or("");
+        // One media item is chosen in the select or uploaded beside it: both
+        // together are two values.
+        if matches!(field.field_type, FieldType::Media) {
+            let chosen: Vec<&str> = posted
+                .checkbox_values(name)
+                .into_iter()
+                .filter(|id| !id.trim().is_empty())
+                .collect();
+            if let Some(message) =
+                crate::content::field_values::too_many_values(field, chosen.len())
+            {
+                errors.push(ValidationError::field(name, message));
+                continue;
+            }
+            raw = chosen.first().copied().unwrap_or("");
+        }
         let format_key = format!("{name}_format");
         let format = matches!(field.field_type, FieldType::TextLong)
             .then(|| posted.get(&format_key))

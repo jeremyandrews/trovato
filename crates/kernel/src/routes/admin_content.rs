@@ -18,6 +18,7 @@ use super::helpers::{
     render_not_found, render_server_error, require_any_permission, require_login,
     require_permission, single_form_field,
 };
+use super::item_media::ItemPost;
 
 /// Drupal's permission for the content list, without the right to edit
 /// everything on it: what an author holds to find their own work.
@@ -1056,9 +1057,9 @@ async fn add_content_submit(
     session: Session,
     Extension(resolved_lang): Extension<crate::middleware::language::ResolvedLanguage>,
     Path(type_name): Path<String>,
-    Form(pairs): Form<Vec<(String, String)>>,
+    post: ItemPost,
 ) -> Response {
-    let posted = PostedForm(pairs);
+    let posted = &post.form;
     // The check the GET above makes.
     let user = match require_creator(&state, &session, &type_name).await {
         Ok(user) => user,
@@ -1070,18 +1071,37 @@ async fn add_content_submit(
     };
     let user_ctx = admin_user_context(&state, &user).await;
 
-    let (form_state, fields_json) =
-        match super::item_form::process(&state, &session, &user_ctx, &content_type, None, &posted)
+    match super::item_media::searches(&state, &session, &user_ctx, posted).await {
+        Ok(false) => {}
+        // Media were asked for: the form again, listing what is found.
+        Ok(true) => {
+            return render_content_form(
+                &state,
+                &session,
+                &user_ctx,
+                &content_type,
+                None,
+                Some(posted),
+                &[],
+            )
+            .await;
+        }
+        Err(_) => return render_error("Invalid or expired form token. Please try again."),
+    }
+
+    let mut processed =
+        match super::item_form::process(&state, &session, &user_ctx, &content_type, None, &post)
             .await
         {
-            Ok((_, fields)) if super::item_form::wants_preview(&posted) => {
+            Ok(processed) if super::item_form::wants_preview(posted) => {
+                let fields = processed.without_uploads();
                 return render_content_preview(
                     &state,
                     &session,
                     &user_ctx,
                     &content_type,
                     None,
-                    &posted,
+                    posted,
                     &fields,
                 )
                 .await;
@@ -1097,14 +1117,14 @@ async fn add_content_submit(
                     &user_ctx,
                     &content_type,
                     None,
-                    Some(&posted),
+                    Some(posted),
                     &errors,
                 )
                 .await;
             }
         };
 
-    let publishing = match super::item_form::requested_publishing(&state, &posted).await {
+    let publishing = match super::item_form::requested_publishing(&state, posted).await {
         Ok(publishing) => publishing,
         Err(errors) => {
             return render_content_form(
@@ -1113,46 +1133,67 @@ async fn add_content_submit(
                 &user_ctx,
                 &content_type,
                 None,
-                Some(&posted),
+                Some(posted),
                 &errors,
             )
             .await;
         }
     };
 
+    // The files are stored last: nothing but the save itself can refuse it now.
+    let sent = std::mem::take(&mut processed.uploads);
+    let uploads = match super::item_media::store(&state, &user_ctx, sent).await {
+        Ok(uploads) => uploads,
+        Err(errors) => {
+            return render_content_form(
+                &state,
+                &session,
+                &user_ctx,
+                &content_type,
+                None,
+                Some(posted),
+                &errors,
+            )
+            .await;
+        }
+    };
     let created = serde_json::json!({
+        "uploads": uploads,
         "content_type": type_name,
         "title": posted.get("title").unwrap_or_default().trim(),
-        "status": requested_status(&posted),
-        "fields": serde_json::Value::Object(fields_json),
+        "status": requested_status(posted),
+        "fields": serde_json::Value::Object(processed.fields),
         "log": "Created via admin UI",
         "promote": publishing.promote,
         "sticky": publishing.sticky,
         "author_id": publishing.author_id,
         "created": publishing.created,
         "language": resolved_lang.0,
-        "moderation_state": requested_moderation_state(&posted),
+        "moderation_state": requested_moderation_state(posted),
         // An empty box takes the author's own default.
         "retention_days": publishing.retention.flatten(),
         // The item's own comment override (B239), applied by the tool as its
         // own write once the create has succeeded.
-        "comment_mode": super::item_form::requested_comment_mode(&posted),
+        "comment_mode": super::item_form::requested_comment_mode(posted),
         // The address, written with the item; an empty box leaves the
         // automatic one.
         "url_alias": posted.get("url_alias"),
     });
-    match super::web_tool::run(&state, user.id, "item_create", created)
+    let saved = super::web_tool::run(&state, user.id, "item_create", created)
         .await
-        .and_then(super::web_tool::item_of)
-    {
+        .and_then(super::web_tool::item_of);
+    if saved.is_err() {
+        super::item_media::discard(&state, &uploads).await;
+    }
+    match saved {
         Ok(item) => {
-            super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
+            super::item_form::apply_menu(&state, &session, &user_ctx, &item, posted).await;
 
             state
                 .forms()
                 .submitted(
-                    &form_state,
-                    &posted,
+                    &processed.form_state,
+                    &processed.posted,
                     Some(item.id),
                     &super::item_form::tap_state(&state, &user_ctx),
                 )
@@ -1184,7 +1225,7 @@ async fn add_content_submit(
                     &user_ctx,
                     &content_type,
                     None,
-                    Some(&posted),
+                    Some(posted),
                     &errors,
                 )
                 .await;
@@ -1383,9 +1424,9 @@ async fn edit_content_submit(
     State(state): State<AppState>,
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
-    Form(pairs): Form<Vec<(String, String)>>,
+    post: ItemPost,
 ) -> Response {
-    let posted = PostedForm(pairs);
+    let posted = &post.form;
     let (user_ctx, item, stage) = match edit_gate(&state, &session, item_id, true).await {
         Ok(gate) => gate,
         Err(refusal) => return refusal,
@@ -1395,26 +1436,45 @@ async fn edit_content_submit(
         return render_server_error("Content type not found.");
     };
 
+    match super::item_media::searches(&state, &session, &user_ctx, posted).await {
+        Ok(false) => {}
+        // Media were asked for: the form again, listing what is found.
+        Ok(true) => {
+            return render_content_form(
+                &state,
+                &session,
+                &user_ctx,
+                &content_type,
+                Some(&item),
+                Some(posted),
+                &[],
+            )
+            .await;
+        }
+        Err(_) => return render_error("Invalid or expired form token. Please try again."),
+    }
+
     // Built over the stored fields from the list the form rendered, so a key
     // it did not show is kept rather than erased.
-    let (form_state, fields_json) = match super::item_form::process(
+    let mut processed = match super::item_form::process(
         &state,
         &session,
         &user_ctx,
         &content_type,
         Some(&item),
-        &posted,
+        &post,
     )
     .await
     {
-        Ok((_, fields)) if super::item_form::wants_preview(&posted) => {
+        Ok(processed) if super::item_form::wants_preview(posted) => {
+            let fields = processed.without_uploads();
             return render_content_preview(
                 &state,
                 &session,
                 &user_ctx,
                 &content_type,
                 Some(&item),
-                &posted,
+                posted,
                 &fields,
             )
             .await;
@@ -1430,17 +1490,17 @@ async fn edit_content_submit(
                 &user_ctx,
                 &content_type,
                 Some(&item),
-                Some(&posted),
+                Some(posted),
                 &errors,
             )
             .await;
         }
     };
 
-    let Ok(stage_id) = requested_stage(&posted) else {
+    let Ok(stage_id) = requested_stage(posted) else {
         return render_error("The form could not be read.");
     };
-    let publishing = match super::item_form::requested_publishing(&state, &posted).await {
+    let publishing = match super::item_form::requested_publishing(&state, posted).await {
         Ok(publishing) => publishing,
         Err(errors) => {
             return render_content_form(
@@ -1449,7 +1509,7 @@ async fn edit_content_submit(
                 &user_ctx,
                 &content_type,
                 Some(&item),
-                Some(&posted),
+                Some(posted),
                 &errors,
             )
             .await;
@@ -1464,7 +1524,7 @@ async fn edit_content_submit(
             &user_ctx,
             &content_type,
             Some(&item),
-            Some(&posted),
+            Some(posted),
             &[crate::form::ValidationError::form(
                 super::item::LOCKED_MESSAGE.to_string(),
             )],
@@ -1478,11 +1538,29 @@ async fn edit_content_submit(
     // item leaves it, and a different one posted from a stage is refused (by
     // the tool, beside the field) rather than dropped. An empty box clears it,
     // which the tool spells 0.
+    // The files are stored last: nothing but the save itself can refuse it now.
+    let sent = std::mem::take(&mut processed.uploads);
+    let uploads = match super::item_media::store(&state, &user_ctx, sent).await {
+        Ok(uploads) => uploads,
+        Err(errors) => {
+            return render_content_form(
+                &state,
+                &session,
+                &user_ctx,
+                &content_type,
+                Some(&item),
+                Some(posted),
+                &errors,
+            )
+            .await;
+        }
+    };
     let updated = serde_json::json!({
+        "uploads": uploads,
         "id": item_id,
         "title": posted.get("title").map(|t| t.trim().to_string()),
-        "status": requested_status(&posted),
-        "fields": serde_json::Value::Object(fields_json),
+        "status": requested_status(posted),
+        "fields": serde_json::Value::Object(processed.fields),
         // The editor's "Revision log message", when they wrote one: it is what
         // the revision list shows beside this revision.
         "log": posted
@@ -1496,28 +1574,31 @@ async fn edit_content_submit(
         "created": publishing.created,
         "stage_id": stage_id,
         "write_stage": stage,
-        "moderation_state": requested_moderation_state(&posted),
+        "moderation_state": requested_moderation_state(posted),
         // The item's own comment override (B239), applied by the tool as its
         // own write; a stage edit of a Live item leaves it as it is.
-        "comment_mode": super::item_form::requested_comment_mode(&posted),
+        "comment_mode": super::item_form::requested_comment_mode(posted),
         "retention_days": publishing.retention.map(|days| days.unwrap_or(0)),
         // The address, on the stage only for a save in one; an empty box
         // removes it.
         "url_alias": posted.get("url_alias"),
     });
-    match super::web_tool::run(&state, user_ctx.id, "item_update", updated)
+    let saved = super::web_tool::run(&state, user_ctx.id, "item_update", updated)
         .await
-        .and_then(super::web_tool::item_of)
-    {
+        .and_then(super::web_tool::item_of);
+    if saved.is_err() {
+        super::item_media::discard(&state, &uploads).await;
+    }
+    match saved {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
-            super::item_form::apply_menu(&state, &session, &user_ctx, &updated, &posted).await;
+            super::item_form::apply_menu(&state, &session, &user_ctx, &updated, posted).await;
 
             state
                 .forms()
                 .submitted(
-                    &form_state,
-                    &posted,
+                    &processed.form_state,
+                    &processed.posted,
                     Some(item_id),
                     &super::item_form::tap_state(&state, &user_ctx),
                 )
@@ -1546,7 +1627,7 @@ async fn edit_content_submit(
                     &user_ctx,
                     &content_type,
                     Some(&item),
-                    Some(&posted),
+                    Some(posted),
                     &errors,
                 )
                 .await;

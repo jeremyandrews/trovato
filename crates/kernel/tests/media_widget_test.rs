@@ -329,7 +329,7 @@ async fn submit(
     files: Vec<File<'_>>,
 ) -> (StatusCode, String) {
     assert!(
-        html.contains("enctype=\"multipart/form-data\""),
+        unescape(html).contains("enctype=\"multipart/form-data\""),
         "the form at {url} offers no upload: it is not sent in parts"
     );
     const BOUNDARY: &str = "bg15l-boundary";
@@ -1046,7 +1046,7 @@ fn enter_finds_in_the_words_input_and_saves_elsewhere() {
             let url = format!("{form}{POST}");
             let html = page(app, &url, &cookies).await;
             // The button a browser presses for Enter is the form's first.
-            let start = html.find("data-form-pipeline").expect("the item form");
+            let start = html.find(" enctype=").expect("the item form");
             let first = &html[start + html[start..].find("<button").unwrap()..];
             let first = attribute(&first[..first.find('>').unwrap()], "name").unwrap();
             assert!(!first.contains("--find"), "{first}");
