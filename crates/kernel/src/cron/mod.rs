@@ -1748,7 +1748,7 @@ impl CronService {
         tasks_run.step("cron_lock", start.elapsed());
 
         if let Some(worker) = &self.tasks.archive_worker {
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             match Box::pin(worker.run()).await {
                 Ok(()) => tasks_run.push("data_export".to_string()),
                 Err(e) => warn!(error=%e,"account archive processing failed"),
@@ -2199,14 +2199,9 @@ impl CronService {
                 // background principal so a plugin holding the `ai_background`
                 // capability may call AI from `tap_cron`. The marker never
                 // reaches a web/session context.
-                let state = RequestState::new(
-                    crate::services::system_account::context_or_unloaded(&self.pool).await,
-                    self.background_services(dispatcher),
-                );
                 let clock = TapCronClock::default();
-                let started = std::time::Instant::now();
+                let started = tokio::time::Instant::now();
                 if crate::background_fair::hosted() {
-                    drop(state);
                     if tokio::time::timeout(
                         Duration::from_secs(LOCK_TTL_SECS / 2),
                         self.run_tap_cron_per_site(dispatcher, &input_json, &mut tasks_run, &clock),
@@ -2221,11 +2216,16 @@ impl CronService {
                         tasks_run.push("tap_cron:TIMEOUT".to_string());
                     }
                 } else {
-                    match tokio::time::timeout(
-                        Duration::from_secs(LOCK_TTL_SECS / 2),
-                        dispatch_tap_cron(dispatcher, &input_json, state, &clock, None),
-                    )
-                    .await
+                    // The account is read inside the bound and the step's time:
+                    // a database that does not answer holds up neither unseen.
+                    let calls = async {
+                        let state = RequestState::new(
+                            crate::services::system_account::context_or_unloaded(&self.pool).await,
+                            self.background_services(dispatcher),
+                        );
+                        dispatch_tap_cron(dispatcher, &input_json, state, &clock, None).await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(LOCK_TTL_SECS / 2), calls).await
                     {
                         Ok(results) => {
                             let failed = expected - results.len();
@@ -2427,7 +2427,7 @@ impl CronService {
         // Where the static index is off, its change queue is emptied instead
         // of drained.
         if self.static_index_off {
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             let discarded = discard_static_index_queue(&self.pool).await;
             tasks_run.step("discard_static_index_queue", started.elapsed());
             match discarded {
@@ -2499,7 +2499,7 @@ impl CronService {
         }
 
         // Stop heartbeat
-        let unlocking = std::time::Instant::now();
+        let unlocking = tokio::time::Instant::now();
         let _ = stop_tx.send(true);
         let _ = heartbeat_handle.await;
 
@@ -2510,26 +2510,31 @@ impl CronService {
 
         tasks_run.step("cron_unlock", unlocking.elapsed());
 
-        let elapsed = start.elapsed();
-        let duration_ms = elapsed.as_millis() as u64;
-        let slowest = tasks_run.slowest(elapsed);
-        let tasks_run = tasks_run.tasks;
-        // A slow run says where its time went (BG178); a fast one says no more
-        // than it did.
-        match slowest {
-            Some(slowest) => {
-                info!(duration_ms = duration_ms, tasks = ?tasks_run, slowest = %slowest, "cron completed");
-            }
-            None => info!(duration_ms = duration_ms, tasks = ?tasks_run, "cron completed"),
-        }
-
         let result = CronResult::Completed {
-            tasks_run,
-            duration_ms,
+            tasks_run: std::mem::take(&mut tasks_run.tasks),
+            duration_ms: start.elapsed().as_millis() as u64,
         };
-
+        let recording = tokio::time::Instant::now();
         if let Err(e) = self.record_run(&result).await {
             warn!(error = %e, "failed to record cron run");
+        }
+        tasks_run.step("record_run", recording.elapsed());
+
+        // Logged last, when the caller's wait is over: what comes after the
+        // log would be in no run's time. A slow run says where its time went
+        // (BG178); a fast one says no more than it did.
+        if let CronResult::Completed {
+            tasks_run: tasks, ..
+        } = &result
+        {
+            let elapsed = start.elapsed();
+            let duration_ms = elapsed.as_millis() as u64;
+            match tasks_run.slowest(elapsed) {
+                Some(slowest) => {
+                    info!(duration_ms = duration_ms, tasks = ?tasks, slowest = %slowest, "cron completed");
+                }
+                None => info!(duration_ms = duration_ms, tasks = ?tasks, "cron completed"),
+            }
         }
 
         result
@@ -4062,7 +4067,7 @@ async fn bounded<T>(
     tasks_run: &mut RunRecord,
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let done = tokio::time::timeout(limit, fut).await;
     tasks_run.step(task, started.elapsed());
     match done {
@@ -4429,6 +4434,23 @@ mod tests {
             record.slowest(Duration::from_millis(1_030)).as_deref(),
             Some("b: 700 ms, d: 300 ms, c: 20 ms, e: 5 ms, f: 4 ms")
         );
+    }
+
+    /// Every bounded task is timed, one cut off at its bound too. On a paused
+    /// clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_bounded_task_is_timed_also_when_it_is_cut_off() {
+        let limit = Duration::from_secs(1);
+        let mut record = RunRecord::default();
+        let slow = tokio::time::sleep(Duration::from_millis(300));
+        assert!(bounded("slow", limit, &mut record, slow).await.is_some());
+        let stuck = std::future::pending::<()>();
+        assert!(bounded("stuck", limit, &mut record, stuck).await.is_none());
+        assert_eq!(
+            record.slowest(Duration::from_millis(1_300)).as_deref(),
+            Some("stuck: 1000 ms, slow: 300 ms")
+        );
+        assert_eq!(record.tasks, vec!["stuck:TIMEOUT"]);
     }
 
     /// A plugin's call is named by the plugin and the site, also one that never

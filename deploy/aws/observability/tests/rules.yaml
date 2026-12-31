@@ -235,6 +235,12 @@ tests:
       - { series: 'http_requests_total{site="broken",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
       - { series: 'http_requests_total{site="some",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
       - { series: 'http_requests_total{site="some",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+9x500' }
+      # Refused calls, which anyone can make, neither hide one failure in ten
+      # nor are failures.
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+9x500' }
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="403",pod="1"}', values: '0+30x500' }
+      - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="403",pod="1"}', values: '0+30x500' }
       - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+1x500' }
       - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0x200 1x300' }
       - { series: 'kube_cronjob_created{namespace="fine",cronjob="trovato-cron"}', values: '0x500' }
@@ -253,6 +259,8 @@ tests:
             exp_annotations: { summary: "broken: cron calls fail, or none has succeeded for half an hour" }
           - exp_labels: { severity: morning, site: some }
             exp_annotations: { summary: "some: cron calls fail, or none has succeeded for half an hour" }
+          - exp_labels: { severity: morning, site: guessed }
+            exp_annotations: { summary: "guessed: cron calls fail, or none has succeeded for half an hour" }
           - exp_labels: { severity: morning, site: refused }
             exp_annotations: { summary: "refused: cron calls fail, or none has succeeded for half an hour" }
           - exp_labels: { severity: morning, site: never }

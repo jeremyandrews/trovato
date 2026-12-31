@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use common::{run_test, shared_app};
 use trovato_kernel::cron::{CronResult, CronService};
+use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+use trovato_kernel::tap::{TapDispatcher, TapRegistry};
 
 /// Mirrors the private `CRON_LOCK_KEY` in `crates/kernel/src/cron/mod.rs`.
 const CRON_LOCK_KEY: &str = "cron:lock";
@@ -301,8 +303,8 @@ fn a_stalled_queue_runner_config_read_is_timed_out() {
 /// `cron completed` gave one duration for the whole run and the list of its
 /// tasks, so nobody could tell which of them had taken the time. The slow step
 /// here is `cleanup_form_state_cache`, held behind a lock on its table until
-/// its one second bound, so the run takes over a second and that step at least
-/// as long: a timer never fires early.
+/// its one second bound, so the run takes over a second. How long a step is said
+/// to have taken is a unit test's to check, on a paused clock.
 #[test]
 fn a_slow_run_names_its_slowest_step_and_its_time() {
     run_test(async {
@@ -330,15 +332,176 @@ fn a_slow_run_names_its_slowest_step_and_its_time() {
         assert!(matches!(result, CronResult::Completed { .. }), "{result:?}");
         let line = logged
             .lines()
-            .find(|l| l.contains("cron completed"))
+            .find(|l| l.contains(": cron completed"))
             .unwrap_or_else(|| panic!("no `cron completed` line in:\n{logged}"));
         eprintln!("{line}");
-        let ms: u64 = line
+        let named = line
             .split_once("slowest=")
             .and_then(|(_, slowest)| slowest.split_once("cleanup_form_state_cache: "))
             .and_then(|(_, rest)| rest.split_once(" ms"))
-            .and_then(|(ms, _)| ms.parse().ok())
-            .unwrap_or_else(|| panic!("the line must name the slow step and its time: {line}"));
-        assert!(ms >= 1_000, "the step was held for a second: {line}");
+            .is_some_and(|(ms, _)| ms.parse::<u64>().is_ok());
+        assert!(
+            named,
+            "the line must name the slow step and its time: {line}"
+        );
+    });
+}
+
+/// The first step a slow run's `cron completed` line names.
+fn slowest_step(logged: &str) -> &str {
+    let line = logged
+        .lines()
+        .find(|l| l.contains(": cron completed"))
+        .unwrap_or_else(|| panic!("no `cron completed` line in:\n{logged}"));
+    line.split_once("slowest=")
+        .unwrap_or_else(|| panic!("a run over a second names its steps: {line}"))
+        .1
+}
+
+/// Loading the account the plugins' cron acts as is part of that step (BG178):
+/// it reads the database, and a wait there showed in the run's duration and in
+/// no step's.
+#[test]
+fn a_wait_for_the_plugins_account_is_the_plugins_time() {
+    run_test(async {
+        CRON_LOCK.hold().await;
+        let app = shared_app().await;
+        clear_lock().await;
+        defer_clear_lock();
+        // One plugin with a cron of its own, whose work here is one small query.
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+        runtime
+            .load_plugin(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../plugins/trovato_webhooks"),
+            )
+            .expect("the plugin is built: ./scripts/ci-build-plugins.sh");
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        assert_eq!(registry.handler_count("tap_cron"), 1);
+        let dispatcher = Arc::new(TapDispatcher::new(runtime, registry));
+
+        // A pool of its own, so the wait below is this run's and no neighbour's.
+        let waiter = format!("cron_account_{}", uuid::Uuid::now_v7().simple());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with(
+                (*app.db.connect_options())
+                    .clone()
+                    .application_name(&waiter),
+            )
+            .await
+            .unwrap();
+        let mut cron = CronService::new(
+            redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
+            pool.clone(),
+        );
+        cron.set_task_timeout(Duration::from_millis(500));
+        cron.set_tap_dispatcher(dispatcher);
+
+        // Nothing can read a role's grants while this is held. It is let go a
+        // second after the run is seen waiting for them.
+        let mut blocker = app.db.begin().await.unwrap();
+        sqlx::query("LOCK TABLE role_permissions IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        trovato_kernel::services::system_account::clear_cached();
+        let release = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                      WHERE a.application_name = $1 AND NOT l.granted \
+                        AND l.relation = 'role_permissions'::regclass)",
+                )
+                .bind(&waiter)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            blocker.rollback().await.unwrap();
+        };
+        let ((result, ()), logged) = logged_by(async {
+            tokio::time::timeout(Duration::from_secs(120), async {
+                tokio::join!(cron.run(), release)
+            })
+            .await
+            .expect("the run never waited for the account, or never came back")
+        })
+        .await;
+        pool.close().await;
+
+        assert!(matches!(result, CronResult::Completed { .. }), "{result:?}");
+        let slowest = slowest_step(&logged);
+        assert!(slowest.starts_with("tap_cron (calls: "), "{slowest}");
+    });
+}
+
+/// A relay to Redis that holds back the write of a run's record for `delay`.
+async fn redis_slow_to_record(delay: Duration) -> redis::Client {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut url = url::Url::parse(&trovato_test_utils::env::redis_url()).unwrap();
+    let target = (
+        url.host_str().unwrap().to_string(),
+        url.port().unwrap_or(6379),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(port)).unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(target.clone())
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+            });
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = from_client.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    // Only the record's write names its key and `SETEX` at once.
+                    let sent = String::from_utf8_lossy(&buf[..n]);
+                    if sent.contains("SETEX") && sent.contains("cron:last_run") {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if to_server.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    redis::Client::open(url.as_str()).unwrap()
+}
+
+/// The caller waits for the write of the run's record too, so it is a step like
+/// the others and part of the run's time (BG178).
+#[test]
+fn a_slow_write_of_the_runs_record_is_a_slow_run() {
+    run_test(async {
+        CRON_LOCK.hold().await;
+        let app = shared_app().await;
+        clear_lock().await;
+        defer_clear_lock();
+        let mut cron = CronService::new(
+            redis_slow_to_record(Duration::from_millis(1_100)).await,
+            app.db.clone(),
+        );
+        cron.set_task_timeout(Duration::from_millis(500));
+        let (result, logged) = logged_by(cron.run()).await;
+        assert!(matches!(result, CronResult::Completed { .. }), "{result:?}");
+        let slowest = slowest_step(&logged);
+        assert!(slowest.starts_with("record_run: "), "{slowest}");
     });
 }

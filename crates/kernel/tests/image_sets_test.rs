@@ -1386,6 +1386,28 @@ impl FileStorage for Listings {
     }
 }
 
+/// Give the sweep's turn back as it was found when the test ends.
+async fn restore_sweep_turn(db: &sqlx::PgPool) {
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "SELECT cursor FROM background_turn WHERE resource = 'derivative_sweep'",
+    )
+    .fetch_optional(db)
+    .await
+    .unwrap();
+    common::defer_cleanup(move || async move {
+        let db = &ready().db;
+        match found {
+            Some(turn) => set_sweep_turn(db, turn).await,
+            None => {
+                sqlx::query("DELETE FROM background_turn WHERE resource = 'derivative_sweep'")
+                    .execute(db)
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+}
+
 /// Put the sweep's turn at `after`: the next tree is the first one past it.
 async fn set_sweep_turn(db: &sqlx::PgPool, after: Uuid) {
     sqlx::query(
@@ -1410,6 +1432,7 @@ fn a_hosted_sweep_lists_one_tree_a_run_and_goes_round() {
     run_test(async {
         SWEEP_TURN.hold().await;
         let app = ready();
+        restore_sweep_turn(&app.db).await;
         let before_first = Uuid::from_u128(Uuid::now_v7().as_u128() & !0xff);
         let sites: Vec<Uuid> = (1..=3)
             .map(|n| Uuid::from_u128(before_first.as_u128() + n))
@@ -1429,10 +1452,6 @@ fn a_hosted_sweep_lists_one_tree_a_run_and_goes_round() {
             }
             sqlx::query("DELETE FROM users WHERE id = $1")
                 .bind(owner)
-                .execute(&app.db)
-                .await
-                .unwrap();
-            sqlx::query("DELETE FROM background_turn WHERE resource = 'derivative_sweep'")
                 .execute(&app.db)
                 .await
                 .unwrap();
@@ -1512,5 +1531,92 @@ fn a_hosted_sweep_lists_one_tree_a_run_and_goes_round() {
         set_sweep_turn(&app.db, Uuid::max()).await;
         files.sweep_stale_derivatives().await.unwrap();
         assert_eq!(store.take().len(), 1, "the turn goes round");
+    });
+}
+
+/// Taking the next turn reads a few rows, however many sites have no files and
+/// however many files a site has (BG178): it runs in every cron run.
+#[test]
+fn the_next_sweep_turn_is_found_without_reading_every_site() {
+    run_test(async {
+        SWEEP_TURN.hold().await;
+        let app = ready();
+        // All of it in a transaction that is rolled back.
+        let mut tx = app.db.begin().await.unwrap();
+        let first = Uuid::from_u128(Uuid::now_v7().as_u128() & !0xffff_ffff);
+        let id = |n: u128| Uuid::from_u128(first.as_u128() + n);
+        let mut sites: Vec<Uuid> = (0..300).map(id).collect();
+        let full = id(0x1000);
+        sites.push(full);
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, created) \
+             SELECT id, 'sweep-' || id, 'sweep-' || id, 0 FROM unnest($1::uuid[]) id",
+        )
+        .bind(&sites)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let owner = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, $2, 'x', $2)")
+            .bind(owner)
+            .bind(format!("sweep_{}", owner.simple()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO file_managed \
+                 (id, owner_id, filename, uri, filemime, filesize, status, created, changed, tenant_id) \
+             SELECT gen_random_uuid(), $1, 'a.png', 'local://' || $2::uuid || '/' || n, \
+                    'image/png', 1, 1, 0, 0, $2 FROM generate_series(1, 500) n",
+        )
+        .bind(owner)
+        .bind(full)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO background_turn (resource, cursor) VALUES ('derivative_sweep', $1) \
+             ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor",
+        )
+        .bind(first)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        // The tables are small here; a real install's are not.
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let sql = trovato_kernel::file::service::NEXT_SWEEP_SQL;
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {sql}"
+        )))
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // The turn it took: the one site with files, past 299 with none.
+        let turn: Uuid = sqlx::query_scalar(
+            "SELECT cursor FROM background_turn WHERE resource = 'derivative_sweep'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(turn, full);
+
+        let mut nodes = vec![plan[0]["Plan"].clone()];
+        let mut read = 0.0;
+        while let Some(node) = nodes.pop() {
+            let of = |key: &str| node[key].as_f64().unwrap_or(0.0);
+            if matches!(
+                node["Relation Name"].as_str(),
+                Some("tenant" | "file_managed")
+            ) {
+                read += (of("Actual Rows") + of("Rows Removed by Filter")) * of("Actual Loops");
+            }
+            nodes.extend(node["Plans"].as_array().cloned().unwrap_or_default());
+        }
+        assert!(read <= 4.0, "{read} rows read to find one site: {plan:#}");
     });
 }

@@ -169,13 +169,13 @@ every POST, PUT, PATCH and DELETE, and every page under `/admin`. The call that
 runs cron is not in it (that is [CronFailing](#cronfailing)), so this email means
 that people waited.
 
-Which pages: in Grafana, Explore, the share of each that answered within a second,
-the worst first:
+Which pages: in Grafana, Explore, each site's pages by the share that answered
+within a second, the worst first. Read the site the email names:
 
 ```promql
 sort(
-  sum by (path) (increase(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h]))
-    / (sum by (path) (increase(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h])) > 0)
+  sum by (site, path) (increase(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h]))
+    / (sum by (site, path) (increase(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h])) > 0)
 )
 ```
 
@@ -194,9 +194,8 @@ kubectl --context trovato -n network logs deployment/trovato --all-pods --since=
   | grep slowest | sed 's|tasks.*slowest|slowest|'
 ```
 
-Nothing printed means that every run took less than a second. A run that took
-longer names its slowest steps, at most five, the slowest first, each with its
-milliseconds:
+A run over a second names its slowest steps, at most five, the slowest first, each
+with its milliseconds:
 
 ```text
 cron completed duration_ms=1339 slowest=tap_cron (calls: 33): 483 ms, sweep_stale_derivatives: 353 ms, audit_rows_placed: 112 ms, backfill_accessibility_scan: 52 ms, tap_cron:trovato_scheduled_publishing@0193a5a0-0001-7000-8000-000000000001: 37 ms
@@ -211,8 +210,15 @@ cron completed duration_ms=1339 slowest=tap_cron (calls: 33): 483 ms, sweep_stal
 - The steps do not add up to the run: only the slowest are named, and a plugin's
   part is also in `tap_cron`.
 
+Nothing printed? Run it again without `grep slowest`. Lines there, about one a
+minute, mean that no run whose log is kept took over a second. No lines mean that
+cron does not finish, or that the log of those hours is gone with its pod. A
+kernel older than this field never prints it: look at `duration_ms`.
+
 The same step in most of the lines is a bug to report, with one of the lines. A
-different one each time is a busy database.
+different one each time points at something the steps share. A step's time holds
+its waits for the database, Valkey, the file store and the network alike, so check
+RDS Performance Insights before you blame the database.
 
 ### CronFailing
 

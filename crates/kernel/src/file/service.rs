@@ -442,23 +442,22 @@ const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(24 
 /// Whose style tree the stale version sweep reads next on a `host` mode
 /// install: the next site after the one read last that has files, in id order
 /// and round again, with the network's own tree in the main site's place (`$1`).
-/// Read and moved in one statement, in the `background_turn` row every server
-/// shares, and moved before the tree is read, so a tree that cannot be listed
-/// does not keep the others from their turn.
-const NEXT_SWEEP_SQL: &str = "\
+/// Found by one probe of the files' index on their site, so sites without files
+/// cost nothing. Read and moved in one statement, in the `background_turn` row
+/// every server shares, and moved before the tree is read, so a tree that cannot
+/// be listed does not keep the others from their turn.
+pub const NEXT_SWEEP_SQL: &str = "\
     WITH last AS ( \
         SELECT COALESCE((SELECT cursor FROM background_turn WHERE resource = 'derivative_sweep'), \
                         '00000000-0000-0000-0000-000000000000'::uuid) AS id \
     ) \
     INSERT INTO background_turn (resource, cursor) \
     SELECT 'derivative_sweep', COALESCE( \
-        (SELECT t.id FROM tenant t WHERE t.id > (SELECT id FROM last) \
-            AND (t.id = $1 OR EXISTS (SELECT 1 FROM file_managed f WHERE f.tenant_id = t.id)) \
-          ORDER BY t.id LIMIT 1), \
-        (SELECT t.id FROM tenant t \
-          WHERE t.id = $1 OR EXISTS (SELECT 1 FROM file_managed f WHERE f.tenant_id = t.id) \
-          ORDER BY t.id LIMIT 1), \
-        $1) \
+        LEAST((SELECT f.tenant_id FROM file_managed f WHERE f.tenant_id > last.id \
+                ORDER BY f.tenant_id LIMIT 1), \
+              CASE WHEN $1 > last.id THEN $1 END), \
+        LEAST((SELECT f.tenant_id FROM file_managed f ORDER BY f.tenant_id LIMIT 1), $1)) \
+      FROM last \
     ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor, updated = now() \
     RETURNING cursor";
 
@@ -1606,7 +1605,8 @@ impl FileService {
     /// # Errors
     ///
     /// When the store cannot list its style directories; a directory that
-    /// fails to delete is logged and tried again on the next run.
+    /// fails to delete is logged and tried again when its tree is swept next:
+    /// on the next run, or on a `host` mode install at its site's next turn.
     pub async fn sweep_stale_derivatives(&self) -> Result<u64> {
         use crate::models::tenant::DEFAULT_TENANT_ID;
         crate::services::image_style::reload(&self.pool).await?;
