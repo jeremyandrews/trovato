@@ -2215,7 +2215,8 @@ pub struct ApiResponse {
     /// does its own titles: the English string is the msgid, and a string
     /// with no translation shows as written. A title built from the site's
     /// data (an item's or a group's name) is not interface text: say so with
-    /// [`Self::with_data_title`], and it is shown as it is.
+    /// [`Self::with_data_title`], and it is shown as it is. Translated for a
+    /// plugin declaring `api_version = "0.108"` or later.
     ///
     /// Ignored unless [`Self::theme`] is set.
     #[serde(default)]
@@ -2224,7 +2225,9 @@ pub struct ApiResponse {
     /// Set it with [`Self::with_data_title`].
     ///
     /// Added in 0.108.0 (B397); `#[serde(default)]`, so a response from a
-    /// plugin built before it deserializes with it `false`.
+    /// plugin built before it deserializes with it `false`. The kernel
+    /// translates titles only for a plugin declaring `api_version = "0.108"`
+    /// or later, so such a plugin's titles are shown as written.
     #[serde(default, skip_serializing_if = "is_false")]
     pub title_is_data: bool,
     /// A form for the kernel to build, render and check, shown after

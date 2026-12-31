@@ -2675,16 +2675,20 @@ messages (`with_message`), which the kernel shows as plain text.
 source tree. It picks up a plugin's `ApiResponse::themed("...")` and
 `themed_with_status(n, "...")` titles, its menu routes' `.title("...")`, and
 the `"title"`, `"description"`, `"placeholder"` and submit `"value"`
-literals of the forms it describes in JSON, for every `plugins/trovato_*`
-plugin in this repository. A plugin outside the tree ships its own `.pot` or
-`.po` beside it; a site loads the Italian one with
+literals of the forms it describes in JSON, and every `const` string in a
+module named `s` (`mod s { pub const GROUPS: &str = "Groups"; }`), for every
+`plugins/trovato_*` plugin in this repository. A sentence the extractor
+cannot see as a literal in one of those places, such as a validation message
+your `tap_form_validate` returns, goes in `mod s`. A plugin outside the tree
+ships its own `.pot` or `.po` beside it; a site loads the Italian one with
 `trovato locale import --language it it.po`, into the one catalog every
 string of the site is looked up in. There is no catalog per plugin.
 
 The automatic title translation and `ApiResponse::with_data_title` were added
-in 0.108.0 (B397). A plugin built before them keeps working; a title it built
-from the site's data is looked up too, and is shown as written unless the
-catalog happens to hold that exact English string.
+in 0.108.0 (B397), for a plugin whose manifest declares `api_version =
+"0.108"` or later. A plugin built for an earlier API keeps working and has
+its titles shown as written: it had no way to mark a title made of the
+site's data.
 
 ### Showing a Status Message
 

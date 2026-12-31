@@ -62,6 +62,15 @@ msgstr "Messaggio inviato"
 msgid "That email address does not look right."
 msgstr "Questo indirizzo email non sembra corretto."
 
+msgid "Your name is longer than 100 characters."
+msgstr "Il tuo nome supera i 100 caratteri."
+
+msgid "Your subject is longer than 200 characters."
+msgstr "L'oggetto supera i 200 caratteri."
+
+msgid "Your message is longer than 10000 characters."
+msgstr "Il messaggio supera i 10000 caratteri."
+
 msgid "{title} is required."
 msgstr "Il campo {title} è obbligatorio."
 
@@ -326,6 +335,7 @@ fn the_search_page_under_it_is_italian() {
         let (status, html, _) = fetch(app, get("/it/search", &fresh_ip()), "").await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_italian("/it/search", &html, "Cerca", &[]);
+        assert_search_page_is_italian("/it/search", &html);
         assert!(
             !title_of(&html).contains("Search"),
             "the title is not English: {:?}",
@@ -335,12 +345,31 @@ fn the_search_page_under_it_is_italian() {
         let (status, html, _) = fetch(app, get("/it/search?q=prova", &fresh_ip()), "").await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_italian("/it/search?q=prova", &html, "Cerca: prova", &[]);
+        assert_search_page_is_italian("/it/search?q=prova", &html);
         assert!(
             !title_of(&html).contains("Search"),
             "the title is not English: {:?}",
             title_of(&html)
         );
     });
+}
+
+/// A path no route matches is a bare 404 from the router, whose only text is
+/// HTTP's reason phrase, "Not Found": under the Italian heading it must not
+/// show in English either.
+/// The search page's own words: its heading is the Italian one, and no
+/// element's whole text is the English "Search" (the heading, a button).
+/// Longer English strings the catalog has no Italian for ("Search files")
+/// may show.
+fn assert_search_page_is_italian(case: &str, html: &str) {
+    assert!(
+        html.contains("<h1>Cerca</h1>"),
+        "{case}: the heading is Italian: {html}"
+    );
+    assert!(
+        !html.contains(">Search<"),
+        "{case}: \"Search\" is shown in English: {html}"
+    );
 }
 
 #[test]
@@ -356,7 +385,7 @@ fn the_not_found_page_under_it_is_italian() {
             "/it/nonexistent",
             &html,
             "Pagina non trovata",
-            &["Page not found"],
+            &["Page not found", "Not Found"],
         );
     });
 }
@@ -429,7 +458,10 @@ fn a_rate_limited_request_under_it_is_refused_in_italian() {
 
 /// Every interface string of the contact plugin the kernel prints for it, read
 /// from the plugin's source: its page titles (`ApiResponse::themed`, the menu
-/// routes' `.title`), and its form's titles and button.
+/// routes' `.title`), its form's titles, descriptions, placeholders and
+/// button, and the sentences it keeps in its `mod s` (its validation
+/// messages). The sentences of the page bodies it writes itself are its own
+/// HTML, which the kernel serves as written.
 fn contact_plugin_strings() -> Vec<String> {
     let source =
         std::fs::read_to_string(common::project_root().join("plugins/trovato_contact/src/lib.rs"))
@@ -457,7 +489,17 @@ fn contact_plugin_strings() -> Vec<String> {
     literal_after("ApiResponse::themed_with_status(", &mut found);
     literal_after(".title(", &mut found);
     literal_after(r#""title":"#, &mut found);
+    literal_after(r#""description":"#, &mut found);
+    literal_after(r#""placeholder":"#, &mut found);
     literal_after(r#""type": "submit", "value":"#, &mut found);
+    if let Some(at) = source.find("\nmod s {") {
+        let block = &source[at..];
+        let block = &block[..block.find("\n}").expect("the end of mod s")];
+        for (at, _) in block.match_indices("&str = \"") {
+            let rest = &block[at + "&str = \"".len()..];
+            found.push(rest[..rest.find('"').expect("a closing quote")].to_string());
+        }
+    }
     found.sort();
     found.dedup();
     found
@@ -471,7 +513,14 @@ fn no_interface_string_of_the_contact_plugin_shows_in_english_under_it() {
         italian_catalog(app).await;
 
         let strings = contact_plugin_strings();
-        for expected in ["Contact", "Your name", "Send message", "Message sent"] {
+        for expected in [
+            "Contact",
+            "Your name",
+            "Send message",
+            "Message sent",
+            "That email address does not look right.",
+            "Your message is longer than 10000 characters.",
+        ] {
             assert!(
                 strings.iter().any(|s| s == expected),
                 "the guard must read {expected:?} out of the plugin's source: {strings:?}"
@@ -491,12 +540,16 @@ fn no_interface_string_of_the_contact_plugin_shows_in_english_under_it() {
         let (status, form, cookies) = fetch(app, get("/it/contact", &ip), "").await;
         assert_eq!(status, StatusCode::OK, "{form}");
         assert_italian("/it/contact", &form, "Contatto", &english);
+        assert_no_english_placeholder(&form, &english);
 
-        // The form again, with the kernel's and the plugin's errors on it.
+        // The form again, with the kernel's error and every one of the
+        // plugin's on it.
         let body = format!(
-            "_token={}&_form_build_id={}&name=&email=not-an-address&subject=&message=",
+            "_token={}&_form_build_id={}&name={}&email=not-an-address&subject={}&message=",
             hidden(&form, "_token"),
-            hidden(&form, "_form_build_id")
+            hidden(&form, "_form_build_id"),
+            "n".repeat(101),
+            "s".repeat(201),
         );
         let post = Request::post("/it/contact")
             .header(header::ACCEPT, BROWSER)
@@ -507,42 +560,38 @@ fn no_interface_string_of_the_contact_plugin_shows_in_english_under_it() {
         let (status, html, _) = fetch(app, post, &cookies).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{html}");
         let mut english_errors = english.clone();
-        english_errors.extend(["is required.", "does not look right"]);
+        english_errors.extend(["is required.", "does not look right", "longer than"]);
         assert_italian(
             "the contact form with errors",
             &html,
             "Contatto",
             &english_errors,
         );
+        assert_no_english_placeholder(&html, &english);
         assert!(
-            html.contains("Il campo Il tuo nome è obbligatorio."),
+            html.contains("Il campo Messaggio è obbligatorio."),
             "the kernel's required message, in Italian with the Italian label: {html}"
         );
-        assert!(
-            html.contains("Questo indirizzo email non sembra corretto."),
-            "the plugin's own check, in Italian: {html}"
-        );
+        for italian in [
+            "Questo indirizzo email non sembra corretto.",
+            "Il tuo nome supera i 100 caratteri.",
+            "L&#x27;oggetto supera i 200 caratteri.",
+        ] {
+            assert!(
+                html.contains(italian),
+                "the plugin's own check, in Italian: {italian:?} in {html}"
+            );
+        }
     });
 }
 
-/// The 404 page's message under `/it/` is Italian too. A path no route
-/// matches is a bare 404 from the router, whose only text was HTTP's reason
-/// phrase, "Not Found": no catalog could translate it, so the page showed it
-/// in English under its Italian heading (found in B397's screenshots).
-#[test]
-fn the_not_found_pages_message_under_it_is_italian() {
-    common::run_test(async {
-        let app = app();
-        italian_catalog(app).await;
-
-        let path = format!("/it/b397-no-route-{}", uuid::Uuid::now_v7().simple());
-        let (status, html, _) = fetch(app, get(&path, &fresh_ip()), "").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
-        assert_italian(
-            "the message of /it/nonexistent",
-            &html,
-            "Pagina non trovata",
-            &["Not Found", "Page not found"],
+/// No input of `html` has any of `english` as its placeholder, which the
+/// page's visible text leaves out.
+fn assert_no_english_placeholder(html: &str, english: &[&str]) {
+    for word in english {
+        assert!(
+            !html.contains(&format!(r#"placeholder="{word}""#)),
+            "{word:?} is a placeholder in English: {html}"
         );
-    });
+    }
 }
