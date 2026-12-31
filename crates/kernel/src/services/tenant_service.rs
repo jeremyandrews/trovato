@@ -196,14 +196,30 @@ pub async fn create_site_with_new_owner(
 /// was free. Free is a default tenant account with no administrator role, no
 /// network role and no row of the network's it authored or owns; the
 /// seeded network membership goes with the move.
-async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
+async fn adopt_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source: Uuid,
+    tenant: Uuid,
+) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
+    // The whole account first, holding nothing of it: whoever holds a reference
+    // to it may change it before they are done, and would wait for the update
+    // below while it waits for them (`users_site_change_waits`).
+    super::user_erasure::hold_whole(tx, source)
+        .await
+        .context("failed to hold the owner's account")?;
+    // Its profile's address does not go along, so what led there on the site it leaves
+    // would lead nowhere.
+    let links = crate::content::profile_kind::LinksTo::read(tx, source).await?;
+    crate::content::profile_kind::hold_language(tx, source).await?;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
          WHERE id = $1 AND tenant_id = $3 AND service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
-           AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
-           AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1 AND kind <> 4) \
+           AND NOT EXISTS (SELECT 1 FROM item_revision r WHERE r.author_id = $1 \
+             AND NOT EXISTS (SELECT 1 FROM item p \
+                             WHERE p.id = r.item_id AND p.author_id = $1 AND p.kind = 4)) \
            AND NOT EXISTS (SELECT 1 FROM file_managed WHERE owner_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM config_revision WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM user_tenant WHERE user_id = $1 AND tenant_id <> $3)",
@@ -211,16 +227,17 @@ async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) 
     .bind(source)
     .bind(tenant)
     .bind(DEFAULT_TENANT_ID)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .context("failed to adopt the owner's account")?
     .rows_affected()
         > 0;
     if moved {
+        links.delete(tx).await?;
         sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id = $2")
             .bind(source)
             .bind(DEFAULT_TENANT_ID)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .context("failed to end the owner's network membership")?;
     }
@@ -409,6 +426,7 @@ async fn create_site_inner(
         .execute(&mut *tx)
         .await
         .context("failed to create the owner's account")?;
+        crate::content::profile_kind::create_in(&mut tx, &[owner_user_id]).await?;
     }
     sqlx::query(
         r#"
@@ -439,7 +457,13 @@ async fn create_site_inner(
     tx.commit().await?;
 
     crate::menu::invalidate_config_menus();
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
+    use crate::cache::generation::CacheKind;
+    crate::cache::generation::bump(CacheKind::TenantDomains);
+    if adopted {
+        // Kept with the site they were on.
+        crate::cache::generation::bump_all(&[CacheKind::Users, CacheKind::Items]);
+        crate::edge_cache::purge([crate::edge_cache::tags::ITEMS]);
+    }
 
     Ok(CreatedSite {
         tenant,

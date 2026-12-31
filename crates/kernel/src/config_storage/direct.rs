@@ -1556,7 +1556,8 @@ impl DirectConfigStorage {
     }
 
     /// Every stored translation, for export: those taken off the site too, with
-    /// a `status` of 0.
+    /// a `status` of 0, but none of a profile, which is its account's as the
+    /// profile is.
     async fn list_item_translations(
         &self,
         _filter: Option<&ConfigFilter>,
@@ -1565,7 +1566,7 @@ impl DirectConfigStorage {
             "SELECT t.host_id AS item_id, t.language, t.title, t.fields, t.status, \
                     o.fields AS original \
              FROM item t JOIN item o ON o.id = t.host_id \
-             WHERE t.kind = 8 ORDER BY t.host_id, t.language",
+             WHERE t.kind = 8 AND o.kind <> 4 ORDER BY t.host_id, t.language",
         )
         .fetch_all(&self.pool)
         .await

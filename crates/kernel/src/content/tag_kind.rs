@@ -872,7 +872,7 @@ pub(crate) async fn edit_tag_item(
         None,
         expected,
         None,
-        false,
+        None,
     )
     .await
     .map_err(slug_refusal)?;
@@ -1307,6 +1307,7 @@ impl ItemService {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage: crate::access::StageFacts::live(),
             groups: crate::access::GroupAccessFacts::none(),
@@ -1544,7 +1545,14 @@ impl ItemService {
         // The category service's tag lists read the tag items: every server's.
         crate::gather::category_service::bump_site();
         crate::gather::term_taps::item_inserted(&self.inner.pool, id).await;
-        self.tag(id).await?.context("the tag just made is gone")
+        if let Some(tag) = self.tag(id).await? {
+            return Ok(tag);
+        }
+        // Stored, and gone with its category before it was read.
+        if !Category::exists(&self.inner.pool, &category.id).await? {
+            return Err(TagRefused::CategoryNotFound.into());
+        }
+        anyhow::bail!("the tag was deleted as soon as it was made")
     }
 
     /// The tag item `id` on this request's site; `None` for anything else.
