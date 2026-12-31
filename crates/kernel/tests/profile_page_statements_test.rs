@@ -51,7 +51,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KeepStatements {
 }
 
 /// The statements that `person`'s visit to `path` runs, once what a first visit warms is
-/// warm, and the page.
+/// warm, and the page. Of a few visits the one that ran the fewest: word that an account
+/// changed reaches the server's own caches a moment after the change, and makes one of
+/// them read the account again. What a page runs itself, each visit runs.
 async fn visit(site: &ProfileSite, person: &Person, path: &str) -> (Vec<String>, String) {
     static SUBSCRIBER: Once = Once::new();
     SUBSCRIBER.call_once(|| {
@@ -68,13 +70,18 @@ async fn visit(site: &ProfileSite, person: &Person, path: &str) -> (Vec<String>,
     for _ in 0..3 {
         site.get(&person.cookies, path).await;
     }
-    let kept = Arc::new(Mutex::new(Vec::new()));
-    let asked = site.get(&person.cookies, path);
-    let (status, _, html) = STATEMENTS.scope(Arc::clone(&kept), asked).await;
-    assert_eq!(status, StatusCode::OK, "{path}");
-    let kept = kept.lock().unwrap().clone();
-    assert!(!kept.is_empty(), "{path}: nothing was counted");
-    (kept, html)
+    let mut visits = Vec::new();
+    for _ in 0..4 {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let asked = site.get(&person.cookies, path);
+        let (status, _, html) = STATEMENTS.scope(Arc::clone(&kept), asked).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let kept = kept.lock().unwrap().clone();
+        assert!(!kept.is_empty(), "{path}: nothing was counted");
+        visits.push((kept, html));
+    }
+    let fewest = visits.into_iter().min_by_key(|(kept, _)| kept.len());
+    fewest.expect("a visit")
 }
 
 /// Those of `statements` that read an item.
