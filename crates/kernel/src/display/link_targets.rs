@@ -111,11 +111,8 @@ pub(crate) async fn viewable(
     viewer: &UserContext,
     ids: &BTreeSet<Uuid>,
 ) -> HashSet<Uuid> {
-    shown_items(items, viewer, ids)
-        .await
-        .into_iter()
-        .map(|item| item.id)
-        .collect()
+    let shown = shown_items(items, viewer, ids).await;
+    shown.into_iter().map(|item| item.id).collect()
 }
 
 /// Take out of `fields` every link to an item that is not in `shown`.
@@ -127,6 +124,26 @@ pub(crate) fn drop_hidden(
     each_link(fields, definitions, |value| {
         link_target(value).is_none_or(|id| shown.contains(&id))
     });
+}
+
+/// Cut the fields of a comment to what its viewer may have of the links in them:
+/// [`drop_hidden`], and nothing of a link to an item under a field that is no
+/// `Link`. A field deleted and made again as another type leaves such a value
+/// behind, and nobody decided whether the viewer may see the item it names.
+///
+/// For the API, the page and the export of a comment. Content keeps such a value
+/// as it is stored.
+pub(crate) fn drop_unseen(
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+    shown: &HashSet<Uuid>,
+) {
+    drop_hidden(fields, definitions, shown);
+    let others = definitions
+        .iter()
+        .filter(|d| !matches!(d.field_type, FieldType::Link))
+        .map(|d| d.field_name.as_str());
+    each_value(fields, others, |value| value.get("target_item").is_none());
 }
 
 /// `fields` for a reader who is to know what `viewer` is shown and not what it
@@ -205,10 +222,20 @@ fn each_link(
     definitions: &[FieldDefinition],
     keep: impl Fn(&mut Value) -> bool,
 ) {
+    each_value(fields, link_fields(definitions), keep);
+}
+
+/// Give each value of the fields `names` of `fields` to `keep`, and take out
+/// those it says no to.
+fn each_value<'a>(
+    fields: &mut Value,
+    names: impl Iterator<Item = &'a str>,
+    keep: impl Fn(&mut Value) -> bool,
+) {
     let Some(fields) = fields.as_object_mut() else {
         return;
     };
-    for name in link_fields(definitions) {
+    for name in names {
         let kept = match fields.get_mut(name) {
             Some(Value::Array(values)) if !values.is_empty() => {
                 values.retain_mut(&keep);

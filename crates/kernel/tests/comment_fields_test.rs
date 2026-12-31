@@ -3242,7 +3242,8 @@ fn a_persons_export_gives_what_they_may_see_of_their_comments() {
 /// A link in the export leads nowhere the person may not go, as on the comment's
 /// page: one to an item they may not open is left out with its text, one they may
 /// open stays as it is stored. What a reference names is the id the page's own
-/// data give, seen or not. Both as the API gives the comment to the same person.
+/// data give, seen or not. A link left under a field that is of another type now
+/// is given to nobody. All as the API gives the comment to the same person.
 #[test]
 fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
     run_test(async {
@@ -3252,10 +3253,14 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
             json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
                     "cardinality": if many { -1 } else { 1 }, "settings": {} })
         };
+        let line = json!({ "Text": { "max_length": null } });
         let added = [
             field("links", json!("Link"), true),
             field("link", json!("Link"), false),
             field("near", json!({ "RecordReference": target }), false),
+            // Links when they were stored, of another type since.
+            field("was", line.clone(), false),
+            field("were", line, true),
         ];
         let comments = comment_type(app, &added).await;
         let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 said").await;
@@ -3284,7 +3289,7 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
                 .bind(&comments)
                 .bind(
                     json!({ "links": [shown, secret, bare, away, gone], "link": secret,
-                              "near": shut }),
+                              "near": shut, "was": secret, "were": ["a line", secret, shown] }),
                 )
                 .execute(&app.db)
                 .await
@@ -3294,9 +3299,10 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
             let export = export.json();
             let given = &export["comments"][0]["trovato:fields"];
             let expected = if opens {
-                json!({ "links": [shown, secret, bare, away], "link": secret, "near": shut })
+                json!({ "links": [shown, secret, bare, away], "link": secret, "near": shut,
+                        "were": ["a line"] })
             } else {
-                json!({ "links": [shown, bare, away], "near": shut })
+                json!({ "links": [shown, bare, away], "near": shut, "were": ["a line"] })
             };
             assert_eq!(given, &expected);
             let api = get(app, &cookies, &format!("/api/v1/item/{host}/comments")).await;

@@ -311,7 +311,8 @@ pub(crate) struct ShownPage {
 
 /// The values `viewer` may see of the fields the types of `comments` add, one
 /// map for each: field access decided once for the page, and a link to an item
-/// they may not see left out.
+/// they may not see left out, as is one under a field that is of another type
+/// now.
 pub(crate) async fn values(
     state: &AppState,
     viewer: &UserContext,
@@ -376,9 +377,7 @@ pub(crate) async fn values(
         link_targets::viewable(state.items(), viewer, &named).await
     };
     for (at, mut fields) in seen {
-        if !named.is_empty() {
-            link_targets::drop_hidden(&mut fields, fields_of(&comments[at]), &targets);
-        }
+        link_targets::drop_unseen(&mut fields, fields_of(&comments[at]), &targets);
         if let Value::Object(fields) = fields {
             shown[at] = fields;
         }
