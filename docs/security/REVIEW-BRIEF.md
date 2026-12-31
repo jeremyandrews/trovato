@@ -9,7 +9,7 @@ release `v0.104.0` (tagged 2026-09-24).
 
 **Written:** 2026-09-24.
 
-**Why this exists.** `KNOWN-ISSUES.md` says it plainly: "Treat the security
+**Why this exists.** `KNOWN-ISSUES.md` said it plainly at 0.104.0: "Treat the security
 posture as 'reviewed once, by the author' until that changes." Getting the
 security findings from private development independently verified on a public
 codebase is welcome rather than required: BL-66 in `docs/BACKLOG.md` records it
@@ -768,8 +768,8 @@ frame-ancestors 'none'
 **`'unsafe-inline'` is in `style-src` and confirmed.** `script-src` is clean:
 no `'unsafe-inline'`, no nonce, no hash. The stated reason is at
 `security_headers.rs:38-39`: "100+ inline `style=` attributes would break
-without it; inline styles are a low XSS risk." `KNOWN-ISSUES.md` quantifies it
-at 305 inline `style=` attributes across 44 templates, plus 22 `<style>` blocks.
+without it; inline styles are a low XSS risk." `KNOWN-ISSUES.md` at 0.104.0
+quantified it at 305 inline `style=` attributes across 44 templates, plus 22 `<style>` blocks.
 
 *What it costs.* An attacker who lands any attribute or any `<style>` in the DOM
 gets arbitrary CSS. That buys UI redressing (a fixed, full viewport overlay over
@@ -1112,7 +1112,7 @@ in the document itself.
 
 ### 2.4 Known issues that are security relevant
 
-From `KNOWN-ISSUES.md`, scoped to 0.104.0:
+What `KNOWN-ISSUES.md` said at 0.104.0:
 
 - Security findings from private development are not independently verified.
   Open (BL-66), classed post: an independent review is welcome and does not

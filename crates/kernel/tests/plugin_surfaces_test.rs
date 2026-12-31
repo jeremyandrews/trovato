@@ -7,9 +7,9 @@
 //! They are closed, so the assertions are inverted: each test now says the surface
 //! exists, and fails if it is taken away.
 //!
-//! Two of the taps that write-up mentioned are still not dispatched, and the last
-//! test here pins *that* rather than quietly dropping it, because a claim in
-//! KNOWN-ISSUES.md that nothing checks is a claim that goes stale.
+//! Five taps are declared and never dispatched, and a test here pins *that*,
+//! because a claim in KNOWN-ISSUES.md that nothing checks is a claim that goes
+//! stale.
 //!
 //! These read the contract and the source, so they need no database: the
 //! behavioural proof lives in `plugin_api_test.rs` (form and theme),
@@ -212,71 +212,155 @@ fn the_contact_form_is_a_standard_plugin_declaring_mail() {
     );
 }
 
+/// The taps a plugin may declare and the kernel never calls.
+const NEVER_CALLED: [&str; 5] = [
+    "tap_theme",
+    "tap_preprocess_item",
+    "tap_item_view_alter",
+    "tap_ai_request",
+    "tap_chat_actions",
+];
+
 /// **What is still not done**, pinned so KNOWN-ISSUES.md cannot go stale.
 ///
-/// `tap_theme` and `tap_preprocess_item` are declared and not dispatched. This
-/// test fails when either is wired up, which is the moment to update
-/// KNOWN-ISSUES.md and delete this test — the same discipline
-/// `plugin_surface_gaps_test.rs` used, kept for the part that is genuinely still
-/// open.
+/// The five taps of [`NEVER_CALLED`] are declared and not dispatched. This test
+/// fails when one is wired up. Take that tap out of the list here, out of
+/// KNOWN-ISSUES.md and out of "Declared and not dispatched" in
+/// `docs/design/Design-Plugin-System.md` then.
 #[test]
-fn the_two_theme_taps_are_still_declared_and_not_dispatched() {
+fn the_five_taps_never_called_are_still_declared_and_not_dispatched() {
     let wit = read("crates/wit/kernel.wit");
-    for tap in ["tap-theme", "tap-preprocess-item"] {
-        assert!(wit.contains(tap), "{tap} must still be declared");
+    let sources = kernel_sources();
+    let files_with = |needle: &str| -> Vec<&str> {
+        sources
+            .iter()
+            .filter(|(_, text)| text.contains(needle))
+            .map(|(path, _)| path.as_str())
+            .collect()
+    };
+
+    for tap in NEVER_CALLED {
+        let export = format!("export {}:", tap.replace('_', "-"));
+        assert!(wit.contains(&export), "{tap} must still be declared");
+        assert!(
+            trovato_kernel::plugin::KNOWN_TAPS.contains(&tap),
+            "a manifest must still be able to declare {tap}"
+        );
+
+        // A dispatch needs the tap's name, given to the call or kept in a
+        // constant or a table first, so the search is for the quoted name
+        // anywhere. The one place that may hold it is KNOWN_TAPS, once. A
+        // quoted name that is no dispatch fails too: a person has to look.
+        let quoted = format!("\"{tap}\"");
+        assert_eq!(
+            files_with(&quoted),
+            ["plugin/info_parser.rs"],
+            "{tap} is named outside KNOWN_TAPS, so it may be dispatched now. If it is, \
+             take it out of KNOWN-ISSUES.md, the WIT comment that says it is not, and \
+             this test."
+        );
+        let in_parser: usize = sources
+            .iter()
+            .filter(|(path, _)| path == "plugin/info_parser.rs")
+            .map(|(_, text)| text.matches(&quoted).count())
+            .sum();
+        assert_eq!(
+            in_parser, 1,
+            "{tap} is named in info_parser.rs beside KNOWN_TAPS"
+        );
     }
 
-    // Searched for the dispatch call rather than the name: `plugin/info_parser.rs`
-    // names every tap in KNOWN_TAPS, which is the declaration these two have and
-    // the dispatch they lack.
-    let dispatched =
-        kernel_sources_mentioning(&["dispatch(\"tap_theme\"", "dispatch(\"tap_preprocess_item\""]);
-    assert!(
-        dispatched.is_empty(),
-        "a theme tap is dispatched now ({dispatched:?}). That is a real feature and a \
-         good one: update KNOWN-ISSUES.md, the WIT comment that explains why it was \
-         not, and delete this test."
+    // KNOWN_TAPS is a table of names itself. It checks manifests, and nothing
+    // that dispatches may read it.
+    assert_eq!(
+        files_with("KNOWN_TAPS"),
+        ["plugin/info_parser.rs", "plugin/mod.rs"],
+        "KNOWN_TAPS is read somewhere new, which may dispatch every tap in it"
     );
-
-    let known_issues = read("KNOWN-ISSUES.md");
-    assert!(
-        known_issues.contains("The two theme taps are declared and not dispatched"),
-        "KNOWN-ISSUES.md must still record it"
-    );
+    for (path, text) in &sources {
+        assert!(
+            !text.contains("KNOWN_TAPS") || !text.contains(".dispatch"),
+            "{path} reads KNOWN_TAPS and dispatches"
+        );
+    }
 }
 
-/// Every `.rs` file under `crates/kernel/src` that mentions any of `needles`.
-fn kernel_sources_mentioning(needles: &[&str]) -> Vec<String> {
-    let mut found = Vec::new();
-    let root = project_root().join("crates/kernel/src");
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().is_none_or(|ext| ext != "rs") {
-                continue;
-            }
-            let Ok(contents) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if needles.iter().any(|needle| contents.contains(needle)) {
-                found.push(
-                    path.strip_prefix(&root)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string(),
-                );
-            }
-        }
+/// KNOWN-ISSUES.md lists exactly the taps of [`NEVER_CALLED`]. Read from the
+/// list alone, because the text after it names some of them again.
+#[test]
+fn the_known_issues_page_lists_every_tap_never_called() {
+    let known_issues = read("KNOWN-ISSUES.md");
+    let list = known_issues
+        .split_once("Trovato never calls them: ")
+        .and_then(|(_, rest)| rest.split_once(". "))
+        .map(|(list, _)| list)
+        .expect("KNOWN-ISSUES.md must still list the taps Trovato never calls");
+    assert_eq!(taps_in(list), sorted_never_called());
+}
+
+/// "Declared and not dispatched" in the plugin design lists the same taps, and
+/// names no tap that is gone.
+#[test]
+fn the_plugin_design_lists_every_tap_never_called() {
+    let design = fs::read_to_string(project_root().join("docs/design/Design-Plugin-System.md"))
+        .expect("read the plugin design");
+    let section = design
+        .split_once("## Declared and not dispatched")
+        .map(|(_, rest)| rest.split("\n## ").next().unwrap_or(rest))
+        .expect("the section exists");
+
+    let mut listed = Vec::new();
+    for row in section.lines().filter(|l| l.starts_with("| `tap_")) {
+        listed.extend(taps_in(row.split('|').nth(1).unwrap_or_default()));
     }
-    found
+    listed.sort();
+    assert_eq!(listed, sorted_never_called());
+
+    for tap in taps_in(section) {
+        assert!(
+            trovato_kernel::plugin::KNOWN_TAPS.contains(&tap.as_str()),
+            "the section names `{tap}`, which is no tap"
+        );
+    }
+}
+
+/// [`NEVER_CALLED`], sorted.
+fn sorted_never_called() -> Vec<String> {
+    let mut taps: Vec<String> = NEVER_CALLED.iter().map(|t| (*t).to_string()).collect();
+    taps.sort();
+    taps
+}
+
+/// The code spans of `text` that start with `tap_`, sorted.
+fn taps_in(text: &str) -> Vec<String> {
+    let mut taps: Vec<String> = text
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|span| span.starts_with("tap_"))
+        .map(str::to_string)
+        .collect();
+    taps.sort();
+    taps
+}
+
+/// Every `.rs` file under `crates/kernel/src`: its path from there and its
+/// text, sorted by path.
+fn kernel_sources() -> Vec<(String, String)> {
+    let root = project_root().join("crates/kernel/src");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut sources: Vec<(String, String)> = files
+        .iter()
+        .map(|path| {
+            let text =
+                fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let name = path.strip_prefix(&root).unwrap_or(path);
+            (name.display().to_string(), text)
+        })
+        .collect();
+    sources.sort();
+    sources
 }
 
 /// The documentation and the code agree about what shipped.
