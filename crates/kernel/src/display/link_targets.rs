@@ -115,6 +115,16 @@ pub(crate) async fn viewable(
     shown.into_iter().map(|item| item.id).collect()
 }
 
+/// [`viewable`], for a caller that says so when the items cannot be read.
+pub(crate) async fn try_viewable(
+    items: &ItemService,
+    viewer: &UserContext,
+    ids: &BTreeSet<Uuid>,
+) -> anyhow::Result<HashSet<Uuid>> {
+    let shown = try_shown_items(items, viewer, ids).await?;
+    Ok(shown.into_iter().map(|item| item.id).collect())
+}
+
 /// Take out of `fields` every link to an item that is not in `shown`.
 pub(crate) fn drop_hidden(
     fields: &mut Value,
@@ -192,27 +202,35 @@ fn is_untitled(link: &serde_json::Map<String, Value>) -> bool {
         .is_none_or(|title| title.trim().is_empty())
 }
 
-/// The items `ids` that `viewer` may view.
+/// The items `ids` that `viewer` may view, none when they cannot be read.
 async fn shown_items(items: &ItemService, viewer: &UserContext, ids: &BTreeSet<Uuid>) -> Vec<Item> {
+    try_shown_items(items, viewer, ids)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to load the items links name");
+            Vec::new()
+        })
+}
+
+/// The items `ids` that `viewer` may view.
+async fn try_shown_items(
+    items: &ItemService,
+    viewer: &UserContext,
+    ids: &BTreeSet<Uuid>,
+) -> anyhow::Result<Vec<Item>> {
     // The page is drawn again when one of them changes, one that is not shown
     // now included.
     for id in ids {
         crate::edge_cache::tags::record_item(*id);
     }
     let ids: Vec<Uuid> = ids.iter().copied().collect();
-    let found = match items.load_many(&ids).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load the items links name");
-            return Vec::new();
-        }
-    };
+    let found = items.load_many(&ids).await?;
     let allowed = items.access_batch(&found, "view", viewer).await;
-    found
+    Ok(found
         .into_iter()
         .zip(allowed)
         .filter_map(|(item, allowed)| allowed.then_some(item))
-        .collect()
+        .collect())
 }
 
 /// Give each value of the `Link` fields of `fields` to `keep`, and take out

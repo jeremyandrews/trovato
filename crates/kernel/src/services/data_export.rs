@@ -149,8 +149,15 @@ pub(crate) struct Viewable {
     linked: HashSet<Uuid>,
 }
 
-/// [`Viewable`] by the site and the type of the comment.
-pub(crate) type ViewableFields = HashMap<(Uuid, String), Viewable>;
+/// What a person may see of the fields their comments hold, as
+/// [`viewable_fields`] decided it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ViewableFields {
+    /// By the site and the type of the comment.
+    by_type: HashMap<(Uuid, String), Viewable>,
+    /// Whether some of it could not be decided, and is not in `by_type`.
+    undecided: bool,
+}
 
 /// How many of the items links lead to are read and decided at a time.
 const LINKS_AT_ONCE: usize = 500;
@@ -180,7 +187,7 @@ async fn linked_items(
     let named: Vec<Uuid> = named.iter().filter_map(|id| id.parse().ok()).collect();
     for some in named.chunks(LINKS_AT_ONCE) {
         let some = some.iter().copied().collect();
-        linked.extend(link_targets::viewable(items, viewer, &some).await);
+        linked.extend(link_targets::try_viewable(items, viewer, &some).await?);
     }
     Ok(linked)
 }
@@ -190,15 +197,17 @@ async fn linked_items(
 /// the export and whatever runs it. The items their links lead to are decided
 /// with them, [`LINKS_AT_ONCE`] at a time.
 ///
-/// Asked before the export takes its connection. What cannot be decided is not in
-/// the answer, which withholds it, and is logged by name.
+/// Asked right before the document is written, which reads the comments as they
+/// are then: what is decided earlier can be taken from the person before that.
+/// What cannot be decided is withheld and logged by name, and the document says
+/// that something was left out.
 pub(crate) async fn viewable_fields(
     pool: &PgPool,
     items: Option<Arc<ItemService>>,
     permissions: &PermissionService,
     user: &User,
 ) -> ViewableFields {
-    let mut viewable = ViewableFields::new();
+    let mut viewable = ViewableFields::default();
     let held =
         sqlx::query_as::<_, (Uuid, String, Vec<String>)>(crate::models::comment::EXPORT_FIELDS_SQL)
             .bind(user.id)
@@ -209,6 +218,7 @@ pub(crate) async fn viewable_fields(
         Ok(held) => held,
         Err(e) => {
             tracing::error!(error = %e, user_id = %user.id, "the added fields of comments are left out of a data export");
+            viewable.undecided = true;
             return viewable;
         }
     };
@@ -234,9 +244,10 @@ pub(crate) async fn viewable_fields(
         };
         match decided {
             Ok(fields) => {
-                viewable.insert((site, item_type), fields);
+                viewable.by_type.insert((site, item_type), fields);
             }
             Err(e) => {
+                viewable.undecided = true;
                 tracing::error!(error = %e, user_id = %user.id, item_type, "the added fields of a comment type are left out of a data export");
             }
         }
@@ -250,7 +261,9 @@ pub(crate) async fn viewable_fields(
 /// whether the item is shown or not.
 fn fields_shown(row: &Value, viewable: &ViewableFields) -> Option<Value> {
     let site = row["tenant_id"].as_str()?.parse().ok()?;
-    let may = viewable.get(&(site, row["type"].as_str()?.to_string()))?;
+    let may = viewable
+        .by_type
+        .get(&(site, row["type"].as_str()?.to_string()))?;
     let shown: serde_json::Map<String, Value> = row["fields"]
         .as_object()?
         .iter()
@@ -397,6 +410,14 @@ pub(crate) async fn write_document(
     .into_iter()
     .map(|(id, name, mime)| (id, (name, mime)))
     .collect();
+    let mut not_included = vec![
+        "Content you only viewed: this site keeps no reading history.",
+        "Session tokens and credential material.",
+    ];
+    // Without the names of the fields, which nobody decided the person may know.
+    if viewable.undecided {
+        not_included.push("Some fields of your comments.");
+    }
     let head = json!({
         "@context": ["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}],
         "export_format": "trovato-data-export-2",
@@ -419,10 +440,7 @@ pub(crate) async fn write_document(
         "sessions": sessions,
         "plugins": plugins,
         "plugin_errors": plugin_errors,
-        "not_included": [
-            "Content you only viewed: this site keeps no reading history.",
-            "Session tokens and credential material."
-        ]
+        "not_included": not_included
     });
     let mut prefix = serde_json::to_vec(&head)?;
     prefix.pop();
@@ -596,18 +614,6 @@ impl ArchiveWorker {
     }
 
     async fn process(&self, id: Uuid, owner: Uuid, attempt: i32) -> Result<()> {
-        // Before the attempt is locked, so it takes no second connection.
-        let account = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id=$1")
-            .bind(owner)
-            .fetch_optional(&self.pool)
-            .await?;
-        let viewable = match account {
-            Some(user) => {
-                let items = self.tap_services.item_service();
-                Box::pin(viewable_fields(&self.pool, items, &self.permissions, &user)).await
-            }
-            None => ViewableFields::new(),
-        };
         let Some(mut tx) = self.lock_attempt(id, attempt).await? else {
             return Ok(());
         };
@@ -616,7 +622,7 @@ impl ArchiveWorker {
             .fetch_optional(&mut *tx)
             .await?
             .context("export owner disappeared")?;
-        let archive = Box::pin(self.build(&mut tx, &user, &viewable)).await;
+        let archive = Box::pin(self.build(&mut tx, &user)).await;
         let (file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
@@ -743,7 +749,6 @@ impl ArchiveWorker {
         &self,
         conn: &mut sqlx::PgConnection,
         user: &User,
-        viewable: &ViewableFields,
     ) -> Result<(std::fs::File, i64)> {
         let deflate = SimpleFileOptions::default()
             .large_file(true)
@@ -803,6 +808,13 @@ impl ArchiveWorker {
         }
         drop(rows);
         let missing = unavailable.len() as i64;
+        // Decided now and not before the uploads were copied, which can take long:
+        // what is limited or unpublished meanwhile is not in the document. This
+        // takes a second connection while `conn` holds the attempt, briefly. That is
+        // no new kind of risk: the plugins asked above take theirs from the same
+        // pool, with the attempt held just so.
+        let items = self.tap_services.item_service();
+        let viewable = Box::pin(viewable_fields(&self.pool, items, &self.permissions, user)).await;
         let mut document = ZipWriter::new(tempfile::tempfile()?);
         document.start_file("export.json", deflate)?;
         Box::pin(write_document(
@@ -810,7 +822,7 @@ impl ArchiveWorker {
             &self.sessions,
             &base,
             plugins,
-            viewable,
+            &viewable,
             &unavailable,
             user,
             &mut document,
@@ -937,9 +949,12 @@ mod tests {
             )],
             linked: HashSet::new(),
         };
-        let decided = |site, name: &str| HashMap::from([((site, name.to_string()), mood.clone())]);
+        let decided = |site, name: &str| ViewableFields {
+            by_type: HashMap::from([((site, name.to_string()), mood.clone())]),
+            undecided: false,
+        };
         for viewable in [
-            ViewableFields::new(),
+            ViewableFields::default(),
             decided(site, "comment"),
             decided(Uuid::now_v7(), "review"),
         ] {

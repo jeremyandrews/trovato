@@ -19,12 +19,14 @@ use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::content::comment_kind::NewComment;
 use trovato_kernel::content::field_limits::FieldLimits;
+use trovato_kernel::file::FileStorage;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::services::data_export::ArchiveWorker;
 use trovato_kernel::services::{site_templates, tenant_service};
-use trovato_kernel::tap::UserContext;
+use trovato_kernel::tap::{RequestServices, UserContext};
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -993,10 +995,18 @@ fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
 /// The export document of an archive `writer` asked for on site `tenant`, or of
 /// every site.
 async fn archive_of(writer: Uuid, tenant: Option<Uuid>) -> Value {
-    use trovato_kernel::services::data_export::ArchiveWorker;
+    archive_by(writer, tenant, |_| {}).await
+}
+
+/// [`archive_of`], by a worker `change` had its way with.
+async fn archive_by(
+    writer: Uuid,
+    tenant: Option<Uuid>,
+    change: impl FnOnce(&mut ArchiveWorker),
+) -> Value {
     let app = app();
     let storage = app.state.files().storage().clone();
-    let worker = ArchiveWorker {
+    let mut worker = ArchiveWorker {
         pool: app.db.clone(),
         storage: storage.clone(),
         sessions: app.state.session_registry().clone(),
@@ -1009,6 +1019,7 @@ async fn archive_of(writer: Uuid, tenant: Option<Uuid>) -> Value {
         tap_services: app.state.tap_services().clone(),
         permissions: app.state.permissions().clone(),
     };
+    change(&mut worker);
     let job = Uuid::now_v7();
     sqlx::query("INSERT INTO data_export_job (id, user_id, tenant_id) VALUES ($1, $2, $3)")
         .bind(job)
@@ -1120,5 +1131,161 @@ fn an_archive_asks_each_site_what_its_writer_may_see() {
                 assert_eq!(mine[0]["trovato:fields"], may, "{what}");
             }
         }
+    });
+}
+
+/// A store in which copying an upload into an archive takes so long that,
+/// meanwhile, the mood of the comments of a type is limited and an item is
+/// unpublished.
+struct Meanwhile {
+    store: std::sync::Arc<dyn FileStorage>,
+    comments: String,
+    unpublished: Uuid,
+}
+
+#[async_trait::async_trait]
+impl FileStorage for Meanwhile {
+    async fn write(&self, uri: &str, data: &[u8]) -> anyhow::Result<()> {
+        self.store.write(uri, data).await
+    }
+    async fn read(&self, uri: &str) -> anyhow::Result<Vec<u8>> {
+        let app = app();
+        let limit = FieldLimits {
+            view: true,
+            edit: true,
+        };
+        Site::main()
+            .on(app
+                .state
+                .content_types()
+                .set_field_limits(&self.comments, &[("mood".to_string(), limit)]))
+            .await
+            .expect("limit the mood");
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(self.unpublished)
+            .execute(&app.db)
+            .await?;
+        app.state.items().invalidate(self.unpublished);
+        self.store.read(uri).await
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.store.delete(uri).await
+    }
+    async fn exists(&self, uri: &str) -> anyhow::Result<bool> {
+        self.store.exists(uri).await
+    }
+    fn public_url(&self, uri: &str) -> String {
+        self.store.public_url(uri)
+    }
+    fn scheme(&self) -> &'static str {
+        self.store.scheme()
+    }
+    async fn check_usable(&self) -> anyhow::Result<()> {
+        self.store.check_usable().await
+    }
+    fn describe(&self) -> String {
+        "meanwhile".to_string()
+    }
+}
+
+/// A comment of a new account on the main site, that says how it feels and links
+/// to the item it is about: its type, its writer and that item.
+async fn a_felt_comment() -> (String, Uuid, Uuid) {
+    let app = app();
+    let (hosts, comments) = templates().await;
+    app.state
+        .content_types()
+        .add_field(&comments, "see", "See also", "link")
+        .await
+        .expect("a link");
+    let name = type_name("writer");
+    app.create_test_user(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+        .await;
+    let writer: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    Site::main()
+        .comment(&hosts, json!({ "mood": "glad" }))
+        .await
+        .unwrap();
+    let about: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
+        .bind(&hosts)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE item SET author_id = $1, fields = fields || $3 WHERE type = $2")
+        .bind(writer)
+        .bind(&comments)
+        .bind(json!({ "see": { "target_item": about, "title": "Merger" } }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    (comments, writer, about)
+}
+
+/// What is taken from a person while their uploads are copied is not in the
+/// document written after them: a field limited, an item unpublished.
+#[test]
+fn an_archive_is_decided_when_its_document_is_written() {
+    run_test(async {
+        let app = app();
+        let (comments, writer, about) = a_felt_comment().await;
+        let before = archive_of(writer, None).await;
+        assert_eq!(
+            before["comments"][0]["trovato:fields"],
+            json!({ "mood": "glad", "see": { "target_item": about, "title": "Merger" } })
+        );
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+             created, changed) VALUES ($1, $2, 'long.txt', $3, 'text/plain', 1, 1, 0, 0)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(writer)
+        .bind(format!("local://long/{}.txt", suffix()))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let after = archive_by(writer, None, |worker| {
+            worker.storage = std::sync::Arc::new(Meanwhile {
+                store: worker.storage.clone(),
+                comments,
+                unpublished: about,
+            });
+        })
+        .await;
+        assert_eq!(after["comments"].as_array().unwrap().len(), 1, "{after}");
+        assert_eq!(after["comments"][0].get("trovato:fields"), None, "{after}");
+        // Nothing failed: what they may not see is not told of.
+        assert_eq!(after["not_included"], before["not_included"]);
+    });
+}
+
+/// When what a person may see of their comments' fields cannot be decided, the
+/// document leaves the fields out and says so, without naming one.
+#[test]
+fn an_archive_says_that_fields_were_left_out_undecided() {
+    run_test(async {
+        let (_, writer, _) = a_felt_comment().await;
+        let said = json!("Some fields of your comments.");
+        let whole = archive_of(writer, None).await;
+        assert!(
+            !whole["not_included"].as_array().unwrap().contains(&said),
+            "{whole}"
+        );
+        let export = archive_by(writer, None, |worker| {
+            // Services that decide nothing: they know no item service.
+            let http = worker.tap_services.http.clone();
+            worker.tap_services =
+                RequestServices::for_background(worker.pool.clone(), None, None, http);
+        })
+        .await;
+        assert_eq!(export["comments"][0].get("trovato:fields"), None);
+        assert!(
+            export["not_included"].as_array().unwrap().contains(&said),
+            "{export}"
+        );
+        assert!(!export.to_string().contains("mood"), "{export}");
     });
 }
