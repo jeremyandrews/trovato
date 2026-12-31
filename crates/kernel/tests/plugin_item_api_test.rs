@@ -2242,6 +2242,13 @@ fn save_item_keeps_the_links_its_user_is_not_shown() {
             assert!(code > 0, "{sent}: {code}");
             assert_eq!(&held, expected, "{sent}");
         }
+        for empty in [json!(null), json!(""), json!({}), json!([])] {
+            let sent = json!({ "body": body, "see": empty });
+            let (with, held) = save(Some(&secret), sent.clone()).await;
+            let (without, none) = save(None, sent).await;
+            assert!(with > 0 && without > 0, "{empty}: {with} {without}");
+            assert_eq!((held, none), (secret.clone(), json!(null)), "{empty}");
+        }
         let limit = trovato_kernel::content::field_limits::FieldLimits {
             view: false,
             edit: true,

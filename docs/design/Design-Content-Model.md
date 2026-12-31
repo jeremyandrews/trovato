@@ -190,7 +190,10 @@ A site may give comments fields of its own
   an address is read there as any value is.
 - A comment saved by somebody who may not open an item it links to keeps the link:
   a field left out or cleared stays as it is, and a new value takes the place of the
-  link. So does a link to an item that is gone. A form remembers which fields it left
+  link. So does a link to an item that is gone. An empty value for a link field in
+  which its writer is shown nothing is taken as not sent, whether a link is there or
+  not, so the answer is the same and the stored comment keeps what it has by the time
+  it is written. A form remembers which fields it left
   empty for this, so one saved as it was drawn keeps the link although its writer may
   open the item by then. No answer tells of the link: the rules across fields judge
   the comment as its writer sees it, and the link sent as it is stored is a value like

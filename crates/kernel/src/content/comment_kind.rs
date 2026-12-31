@@ -61,10 +61,11 @@ use uuid::Uuid;
 
 use super::comment_fields;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
-use super::item_checks::{LinkTargets, Titles};
+use super::item_checks::{LinkTargets, Titles, without};
 use super::item_service::{FieldAccessItem, ItemService};
 use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
+use crate::display::link_targets::drop_unsent;
 use crate::models::comment::{CommentStatus, normalize_subject};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Comment, CreateItem, Item, ItemType, UpdateItem};
@@ -1773,7 +1774,7 @@ impl ItemService {
         &self,
         subject: Option<&str>,
         body: &str,
-        extra: CommentFields,
+        mut extra: CommentFields,
         judged: JudgedAs<'_>,
         user: &UserContext,
     ) -> Result<Option<super::InvalidFieldValues>> {
@@ -1793,12 +1794,12 @@ impl ItemService {
             .as_str()
             .unwrap_or(DEFAULT_FORMAT)
             .to_string();
+        if let Some(sent) = &mut extra {
+            let unshown = self.unshown_links(user, item_type, &fields).await?;
+            drop_unsent(sent, &unshown, &fields);
+        }
         fields[BODY] = body_value(body, &format);
         put_fields(&mut fields, extra.as_ref());
-        if let (Some(stored), Some(fields)) = (&stored, fields.as_object_mut()) {
-            self.keep_hidden_links(user, item_type, &stored.fields, fields)
-                .await;
-        }
         let checked = self
             .checked_file_references(
                 item_type,
@@ -2048,8 +2049,9 @@ impl ItemService {
     /// taking one away, once `user` may write each: refused for a name the type
     /// adds no field by, for a field they may not write, whatever is sent for it
     /// and whatever is stored, and for a text in a format they may not use.
-    /// `stored` is what an edited comment holds: a value sent as it is stored is
-    /// no change.
+    /// `stored` is what an edited comment holds: a value sent as it is stored, and as
+    /// `user` is shown it, is no change. An empty one for a link they are not shown is
+    /// left out ([`Self::unshown_links`]).
     async fn gate_comment_fields(
         &self,
         item_type: &str,
@@ -2057,15 +2059,19 @@ impl ItemService {
         stored: Option<&Value>,
         user: &UserContext,
     ) -> Result<CommentFields> {
-        let Some(submitted) = submitted.filter(|s| !s.is_empty()) else {
+        let Some(mut submitted) = submitted.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
         self.refuse_unknown_fields(item_type, &submitted).await?;
         self.refuse_unwritable_fields(item_type, &submitted, user, &["edit"])
             .await?;
+        let stored = stored.unwrap_or(&Value::Null);
+        let unshown = self.unshown_links(user, item_type, stored).await?;
+        drop_unsent(&mut submitted, &unshown, stored);
         let stored: Map<String, Value> = submitted
             .keys()
-            .filter_map(|name| Some((name.clone(), stored?.get(name)?.clone())))
+            .filter(|name| !unshown.contains(name))
+            .filter_map(|name| Some((name.clone(), stored.get(name)?.clone())))
             .collect();
         let formats = super::submission::permitted_text_formats(user);
         let allowed = |value: &Value| {
@@ -2293,20 +2299,34 @@ impl ItemService {
         }
         let given = input.fields.take();
         let sent = given.as_ref().and_then(Value::as_object);
-        let submitted = self
+        let mut unshown = Vec::new();
+        if sent.is_some() {
+            unshown = self
+                .unshown_links(user, &item.item_type, &item.fields)
+                .await?;
+        }
+        let mut submitted = self
             .gate_field_writes_for(
                 user,
                 &item.item_type,
                 given.as_ref(),
-                Some(&item.fields),
+                Some(&without(&item.fields, &unshown)),
                 None,
             )
             .await?;
-        // What says where it is, and that it was erased, no save changes.
+        if let Some(Value::Object(submitted)) = &mut submitted {
+            drop_unsent(submitted, &unshown, &item.fields);
+            unshown.retain(|name| !submitted.contains_key(name));
+        }
+        // What says where it is, and that it was erased, no save changes, nor a link
+        // its writer is not shown and says nothing of.
         let edited = |stored: &Value| {
             let mut fields = submitted.clone()?;
             if let Some(fields) = fields.as_object_mut() {
-                for kept in [PARENT, TOMBSTONE] {
+                for kept in [PARENT, TOMBSTONE]
+                    .into_iter()
+                    .chain(unshown.iter().map(String::as_str))
+                {
                     match stored.get(kept) {
                         Some(value) => fields.insert(kept.to_string(), value.clone()),
                         None => fields.remove(kept),

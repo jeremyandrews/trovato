@@ -1128,9 +1128,10 @@ async fn render_comment_edit(
     session: &Session,
     user: &crate::models::User,
     id: uuid::Uuid,
-    posted: Option<&PostedForm>,
+    posted: Option<(&PostedForm, super::comment_fields::FieldForm)>,
     errors: &[ValidationError],
 ) -> Response {
+    let (posted, fields) = posted.unzip();
     let comment = match state.comments().load_whole(id).await {
         Ok(Some(c)) => c,
         Ok(None) => return render_not_found(),
@@ -1168,7 +1169,10 @@ async fn render_comment_edit(
     let text =
         super::admin_nav::AdminText::for_page(state, &viewer, "/admin/content/comments").await;
     let form = comment_edit_form(&text, id, &values);
-    let fields = super::comment_fields::FieldForm::of_edit(state, &viewer, &comment, posted).await;
+    let fields = match fields {
+        Some(fields) => fields,
+        None => super::comment_fields::FieldForm::of_edit(state, &viewer, &comment, None).await,
+    };
     let form = fields.add_to(state, session, &viewer, form, posted).await;
     let saved = fields.state();
     let form_html =
@@ -1240,7 +1244,15 @@ async fn edit_comment_submit(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_comment_edit(&state, &session, &user, id, Some(&posted), &errors).await;
+            return render_comment_edit(
+                &state,
+                &session,
+                &user,
+                id,
+                Some((&posted, fields)),
+                &errors,
+            )
+            .await;
         }
         Err(Err(response)) => return response,
     };
@@ -1269,7 +1281,15 @@ async fn edit_comment_submit(
         Ok(None) => render_not_found(),
         // Refused by the save: a file, or the comment changed since the check.
         Err(e) if let Some(errors) = crate::routes::comment::form_refusal(&e) => {
-            render_comment_edit(&state, &session, &user, id, Some(&posted), &errors).await
+            render_comment_edit(
+                &state,
+                &session,
+                &user,
+                id,
+                Some((&posted, fields)),
+                &errors,
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to update comment");

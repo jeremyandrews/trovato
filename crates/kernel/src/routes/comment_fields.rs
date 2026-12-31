@@ -66,19 +66,28 @@ pub(crate) struct FieldForm {
     /// The fields that hold a link to an item the viewer may not open, now or when the
     /// form posted was drawn. One that comes back empty is no change.
     withheld: Vec<String>,
+    /// What the server kept of the form `posted` when it was drawn for the viewer:
+    /// `None` when nothing was posted, it is not theirs or it could not be read.
+    drawn: Option<FormState>,
 }
 
 /// The entry of a form's saved state that names its [`FieldForm::withheld`] fields.
 const WITHHELD: &str = "withheld_fields";
 
 impl FieldForm {
-    /// The fields a new comment of `item_type` asks `viewer` for.
-    pub(crate) async fn of_new(state: &AppState, viewer: &UserContext, item_type: &str) -> Self {
-        Self::open(state, viewer, item_type, None, None).await
+    /// The fields a new comment of `item_type` asks `viewer` for, or asked them for
+    /// when the form was drawn as `posted`.
+    pub(crate) async fn of_new(
+        state: &AppState,
+        viewer: &UserContext,
+        item_type: &str,
+        posted: Option<&PostedForm>,
+    ) -> Self {
+        Self::open(state, viewer, item_type, None, posted).await
     }
 
     /// The fields the edit form of `comment` shows `viewer`, or showed them when it
-    /// was drawn as `posted`.
+    /// was drawn as `posted`: none to fill in when that is not known.
     pub(crate) async fn of_edit(
         state: &AppState,
         viewer: &UserContext,
@@ -99,15 +108,20 @@ impl FieldForm {
         let mut definition = definition_of(state, item_type).await;
         let mut modes = HashMap::new();
         let mut withheld = Vec::new();
+        let drawn = match posted {
+            Some(posted) => {
+                let build_id = posted.get("_form_build_id").unwrap_or_default();
+                state.forms().recall(build_id, viewer.id).await
+            }
+            None => None,
+        };
         if let (Some(definition), Some(stored)) = (&definition, &mut stored) {
             let held = Value::Object(stored.clone());
             withheld =
                 link_targets::hidden_in(state.items(), viewer, &definition.fields, &held).await;
-            if let Some(posted) = posted {
-                let mut drawn = drawn(state, viewer, posted).await;
-                let names = drawn.extra.remove(WITHHELD).unwrap_or_default();
-                withheld.extend(serde_json::from_value::<Vec<String>>(names).unwrap_or_default());
-            }
+            let names = drawn.as_ref().and_then(|drawn| drawn.extra.get(WITHHELD));
+            let names = names.and_then(Value::as_array).into_iter().flatten();
+            withheld.extend(names.filter_map(Value::as_str).map(str::to_string));
             stored.retain(|name, _| !withheld.contains(name));
         }
         if let Some(definition) = &mut definition {
@@ -141,6 +155,14 @@ impl FieldForm {
                 for field in &mut definition.fields {
                     field.required &= stored.contains_key(&field.field_name);
                 }
+                // A field the form posted did not offer is not left empty in it, and
+                // must not look so when the form is drawn again.
+                if posted.is_some() {
+                    definition.fields.retain(|field| {
+                        modes.get(&field.field_name) != Some(&FieldMode::Editable)
+                            || offered(drawn.as_ref(), &field.field_name)
+                    });
+                }
             }
         }
         Self {
@@ -149,6 +171,7 @@ impl FieldForm {
             modes,
             stored,
             withheld,
+            drawn,
         }
     }
 
@@ -243,12 +266,11 @@ impl FieldForm {
         // The fields as the form was built: one that is on the type since then
         // was not asked for, and is not read as left empty. A form that is not
         // this viewer's is refused as a whole after this.
-        let rendered = drawn(state, viewer, posted).await.rendered_fields;
         let offered: Vec<String> = definition
             .fields
             .iter()
             .map(|f| f.field_name.clone())
-            .filter(|name| rendered.contains(name))
+            .filter(|name| offered(self.drawn.as_ref(), name))
             .filter(|name| self.modes.get(name) == Some(&FieldMode::Editable))
             .collect();
         let mut built = build_item_fields_with_kinds(
@@ -287,12 +309,9 @@ impl FieldForm {
     }
 }
 
-/// What the server kept of the form `posted` when it was drawn for `viewer`; nothing
-/// when it is not theirs.
-async fn drawn(state: &AppState, viewer: &UserContext, posted: &PostedForm) -> FormState {
-    let build_id = posted.get("_form_build_id").unwrap_or_default();
-    let kept = state.forms().recall(build_id, viewer.id).await;
-    kept.unwrap_or_else(|| FormState::new("", build_id))
+/// Whether the form `drawn` had the field `name` to fill in.
+fn offered(drawn: Option<&FormState>, name: &str) -> bool {
+    drawn.is_some_and(|drawn| drawn.rendered_fields.iter().any(|field| field == name))
 }
 
 /// `form` with `elements` after its subject and body: whatever it has between

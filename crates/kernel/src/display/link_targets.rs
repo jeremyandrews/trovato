@@ -159,26 +159,14 @@ pub(crate) fn drop_hidden(
     });
 }
 
-/// Put back into `sent`, the fields a write gives, each link of `stored` to an item
-/// its writer may not open, or to none, where the write leaves the field out or
-/// empty: they were not shown it, so it says nothing of it. A list, which no
-/// definition allows, stays whole. The fields that hold such a link ([`hidden_in`]).
-pub(crate) async fn keep_hidden(
-    items: &ItemService,
-    writer: &UserContext,
-    definitions: &[FieldDefinition],
-    stored: &Value,
-    sent: &mut Map<String, Value>,
-) -> Vec<String> {
-    let hidden = hidden_in(items, writer, definitions, stored).await;
-    for name in &hidden {
-        if let Some(before) = stored.get(name)
-            && (before.is_array() || is_empty(sent.get(name)))
-        {
-            sent.insert(name.clone(), before.clone());
-        }
-    }
-    hidden
+/// Take out of `sent`, the fields a write gives, what it says nothing with: an empty
+/// value for one of the `unshown` links ([`ItemService::unshown_links`]), or any
+/// where `stored` has a list, which no definition allows and which stays whole. The
+/// comment keeps what it has there when it is written.
+pub(crate) fn drop_unsent(sent: &mut Map<String, Value>, unshown: &[String], stored: &Value) {
+    sent.retain(|name, value| {
+        !unshown.contains(name) || !(is_empty(Some(value)) || stored[name.as_str()].is_array())
+    });
 }
 
 /// `fields` for a reader who is to know what `viewer` is shown and not what it

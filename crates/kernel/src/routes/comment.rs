@@ -638,8 +638,13 @@ async fn create_comment(
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
             // What the comment type refuses, said on the form beside whatever
             // else the pipeline finds.
-            let fields =
-                FieldForm::of_new(&state, &viewer, &comment_type_for(&state, item_id).await).await;
+            let fields = FieldForm::of_new(
+                &state,
+                &viewer,
+                &comment_type_for(&state, item_id).await,
+                Some(posted),
+            )
+            .await;
             let (values, rule) = form_problems(&state, &viewer, &fields, posted, None).await;
             submission.fields = values;
             let checked = super::admin_form::check_as(
@@ -897,7 +902,7 @@ async fn create_comment_inner(
             "subject": request.subject.as_deref().unwrap_or_default(),
             "body": request.body,
         });
-        FieldForm::of_new(state, &user_ctx, &comment_type)
+        FieldForm::of_new(state, &user_ctx, &comment_type, None)
             .await
             .as_posted(&request.fields, &mut values);
         validate_json(state, &user_ctx, "comment_form", values).await?;
@@ -1548,7 +1553,7 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
-        let fields = FieldForm::of_new(state, viewer, &comment_type).await;
+        let fields = FieldForm::of_new(state, viewer, &comment_type, None).await;
         let form = fields.add_to(state, session, viewer, form, None).await;
         let saved = fields.state();
         match super::admin_form::render_as_with(state, session, viewer, form, &[], saved).await {
@@ -1908,7 +1913,7 @@ async fn reply_page(
     context.insert("item_path", &target.item_path);
     let posted = values.posted;
     let form = build_comment_form(item_id, parent_id, values, false, &target.item_path);
-    let fields = FieldForm::of_new(state, &viewer, &comment_type).await;
+    let fields = FieldForm::of_new(state, &viewer, &comment_type, None).await;
     let form = fields.add_to(state, session, &viewer, form, posted).await;
     let saved = fields.state();
     match super::admin_form::render_as_with(state, session, &viewer, form, errors, saved).await {
@@ -2044,17 +2049,18 @@ fn build_delete_form(comment: &Comment, target: &PageTarget) -> crate::form::For
         )
 }
 
-/// Render the edit page for `comment`, its form showing what was `posted`, else
-/// what is stored, and `errors`.
+/// Render the edit page for `comment`, its form showing what was `posted` in the
+/// fields it had, else what is stored, and `errors`.
 async fn render_edit_page(
     state: &AppState,
     session: &Session,
     viewer: &crate::tap::UserContext,
     comment: &CommentItem,
     target: &PageTarget,
-    posted: Option<&crate::content::submission::PostedForm>,
+    posted: Option<(&crate::content::submission::PostedForm, FieldForm)>,
     errors: &[crate::form::ValidationError],
 ) -> axum::response::Response {
+    let (posted, fields) = posted.unzip();
     let mut context = tera::Context::new();
     context.insert("mode", "edit");
     context.insert("page_title", &crate::i18n::text("Edit comment", &[]));
@@ -2072,7 +2078,10 @@ async fn render_edit_page(
         ),
     };
     let form = build_edit_form(comment, target, body, subject);
-    let fields = FieldForm::of_edit(state, viewer, comment, posted).await;
+    let fields = match fields {
+        Some(fields) => fields,
+        None => FieldForm::of_edit(state, viewer, comment, None).await,
+    };
     let form = fields.add_to(state, session, viewer, form, posted).await;
     let saved = fields.state();
     match super::admin_form::render_as_with(state, session, viewer, form, errors, saved).await {
@@ -2155,7 +2164,7 @@ async fn edit_submit(
                 &viewer,
                 &comment,
                 &target,
-                Some(&posted),
+                Some((&posted, fields)),
                 &errors,
             )
             .await;
@@ -2201,7 +2210,7 @@ async fn edit_submit(
                 &viewer,
                 &comment,
                 &target,
-                Some(&posted),
+                Some((&posted, fields)),
                 &errors,
             )
             .await

@@ -7884,10 +7884,7 @@ impl ItemService {
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
-    /// A comment's links to items the user may not open stay where they are left out
-    /// or empty ([`Self::keep_hidden_links`]): the user was not shown them. Whether
-    /// they may write the field is judged by what they sent, as if none was stored.
-    ///
+
     /// **Refused, not silently dropped.** A client whose field is quietly
     /// discarded is told its save succeeded when part of it was thrown away. On
     /// the HTML forms a field the user may not edit is never rendered as an
@@ -7913,13 +7910,6 @@ impl ItemService {
             return Ok(Some(submitted.clone()));
         };
         let stored_obj = stored.and_then(|v| v.as_object());
-        let mut kept = submitted_obj.clone();
-        let mut hidden = Vec::new();
-        if let Some(stored) = stored {
-            hidden = self
-                .keep_hidden_links(user, item_type, stored, &mut kept)
-                .await;
-        }
 
         // The union of both key sets. A key only in the *stored* item has to be
         // decided too: its absence from the submission is what has to be copied
@@ -7938,7 +7928,7 @@ impl ItemService {
             .field_access_decisions_for(user, item_type, &names, "edit", item)
             .await;
 
-        let mut out = kept;
+        let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
         // What a comment holds under a name its type has no field of was not
         // shown to whoever wrote this, so that they do not send it says nothing.
@@ -7959,7 +7949,7 @@ impl ItemService {
                 stored_obj.and_then(|o| o.get(name)),
             ) {
                 // Submitted unchanged: nothing is being written.
-                (Some(new), Some(old)) if new == old && !hidden.contains(name) => {}
+                (Some(new), Some(old)) if new == old => {}
                 // Submitted as anything else: a change to a denied field.
                 (Some(_), _) => refused.push(name.clone()),
                 // Not submitted: keep what is stored.
@@ -7977,24 +7967,33 @@ impl ItemService {
         Ok(Some(serde_json::Value::Object(out)))
     }
 
-    /// Put back into `sent`, for a comment type, the links of `stored` that `user` may
-    /// not open ([`crate::display::link_targets::keep_hidden`]): the fields of them.
-    pub(super) async fn keep_hidden_links(
+    /// The `Link` fields of the comment type `item_type` in which `user` is shown
+    /// nothing: `stored` has no value there, or a link to an item they may not open or
+    /// that is gone. An empty value they send for one says nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the type cannot be read.
+    pub(super) async fn unshown_links(
         &self,
         user: &UserContext,
         item_type: &str,
         stored: &serde_json::Value,
-        sent: &mut serde_json::Map<String, serde_json::Value>,
-    ) -> Vec<String> {
-        if let Some(types) = self.inner.content_types.get()
-            && types.kind_of(item_type) == crate::content::kind::COMMENT_KIND
-            && let Ok(Some(definition)) = types.get_or_load(item_type).await
-        {
-            let fields = &definition.fields;
-            return crate::display::link_targets::keep_hidden(self, user, fields, stored, sent)
-                .await;
-        }
-        Vec::new()
+    ) -> Result<Vec<String>> {
+        use crate::display::link_targets::{hidden_in, link_fields};
+        let Some(types) = self.inner.content_types.get() else {
+            return Ok(Vec::new());
+        };
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(Vec::new());
+        };
+        let mut unshown = hidden_in(self, user, &definition.fields, stored).await;
+        unshown.extend(
+            link_fields(&definition.fields)
+                .filter(|name| stored.get(name).is_none())
+                .map(str::to_string),
+        );
+        Ok(unshown)
     }
 
     /// Decide the `status` an item write may store, refusing a published state
