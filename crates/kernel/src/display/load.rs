@@ -360,8 +360,9 @@ pub(crate) fn targets_of(
 /// shown only as its linked label is loaded for its title and nothing below
 /// it is. The files of the items drawn through a lens that the page has not
 /// resolved yet are resolved in one more lookup, under the rule
-/// `/files/{path}` applies, and their media in another. Nothing is loaded when no reference look is in
-/// use, which is the generated default's case.
+/// `/files/{path}` applies, and their media in another, and so are the category
+/// terms they show, under the rule the page's own are. Nothing is loaded when no
+/// reference look is in use, which is the generated default's case.
 pub(crate) async fn load_targets(
     state: &AppState,
     viewer: &UserContext,
@@ -370,6 +371,8 @@ pub(crate) async fn load_targets(
     language: &str,
 ) {
     let mut drawn: Vec<Uuid> = Vec::new();
+    let mut term_ids: Vec<Uuid> = Vec::new();
+    let mut trail = false;
     for _depth in 0..=MAX_DEPTH {
         let ids: Vec<Uuid> = wanted
             .iter()
@@ -402,6 +405,15 @@ pub(crate) async fn load_targets(
                     .or_insert_with(|| store::resolve(&item.item_type, &w.lens, &definitions))
                     .clone();
                 next.extend(targets_of(&nested, &item.fields, &definitions));
+                let comment = item.kind == crate::content::kind::COMMENT_CODE;
+                for (name, look) in walked(&nested, &item.fields, &definitions, comment) {
+                    let look = look.as_deref().unwrap_or_default();
+                    if super::listing::CATEGORY_LOOKS.contains(&look) {
+                        trail |= look == "category_trail";
+                        let value = item.fields.get(&name);
+                        term_ids.extend(crate::content::file_refs::uuid_values(value));
+                    }
+                }
                 drawn.push(item.id);
             }
             crate::edge_cache::tags::record_item(item.id);
@@ -425,6 +437,17 @@ pub(crate) async fn load_targets(
             );
         }
         wanted = next;
+    }
+
+    // The terms they show that the page has not, or, for a trail, has without what
+    // is above them, in one batch for all of them.
+    term_ids.retain(|id| match support.terms.get(id) {
+        Some(term) => trail && term.trail.len() < 2,
+        None => true,
+    });
+    if !term_ids.is_empty() {
+        let terms = super::listing::load_terms(state, viewer, &term_ids, trail).await;
+        support.terms.extend(terms);
     }
 
     // The items their own links name, in one batch for all of them.

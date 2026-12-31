@@ -3311,3 +3311,109 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
         }
     });
 }
+
+/// A tag in a comment is drawn wherever the comment is, in an item that shows it
+/// through a lens too, and one of a vocabulary its viewer may not read is not.
+#[test]
+fn a_comment_drawn_inside_an_item_shows_its_tags() {
+    use trovato_kernel::display::{lens::LensConfig, store};
+    run_test(async {
+        let app = shared_app().await;
+        let mark = suffix();
+        let (words, theirs) = (format!("bg11p10_w{mark}"), format!("bg11p10_t{mark}"));
+        sqlx::query(
+            "INSERT INTO category (id, label, owner_type, owner_id) \
+             VALUES ($1, 'Words', NULL, NULL), ($2, 'Theirs', 'nobodys_club', '1')",
+        )
+        .bind(&words)
+        .bind(&theirs)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (pool, made) = (app.db.clone(), vec![words.clone(), theirs.clone()]);
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM category_tag WHERE category_id = ANY($1)",
+                "DELETE FROM category WHERE id = ANY($1)",
+            ] {
+                let _ = sqlx::query(sql).bind(&made).execute(&pool).await;
+            }
+        });
+        let mut tags = Vec::new();
+        for (category, label) in [(&words, "Regattas"), (&theirs, "Mutiny")] {
+            let tag = trovato_kernel::models::Tag::create(
+                &app.db,
+                trovato_kernel::models::CreateTag {
+                    category_id: category.clone(),
+                    label: format!("{label} {mark}"),
+                    description: None,
+                    slug: None,
+                    weight: Some(0),
+                    parent_ids: None,
+                },
+            )
+            .await
+            .expect("make a tag");
+            tags.push(tag.id);
+        }
+        let of = |name: &str, category: &str| {
+            json!({ "field_name": name, "field_type": { "CategoryReference": category },
+                    "label": name, "required": false, "cardinality": -1, "settings": {} })
+        };
+        let comments = comment_type(app, &[of("topics", &words), of("whispers", &theirs)]).await;
+        let host = host_of(
+            app,
+            &host_type(app, Some(&comments)).await,
+            "bg11p10 tagged",
+        )
+        .await;
+        let (who, _) = account(app, "bg11p10-tags", COMMENTER).await;
+        let id = common::comments::Seed::new(host, who, "in my words")
+            .store(&app.db)
+            .await;
+        sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+            .bind(id)
+            .bind(&comments)
+            .bind(json!({ "topics": [tags[0]], "whispers": [tags[1]] }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // An item that quotes the comment, whole.
+        let quoting = host_type(app, None).await;
+        let quote = json!({ "field_name": "quote", "field_type": { "RecordReference": comments },
+                            "label": "Quote", "required": false, "cardinality": 1, "settings": {} });
+        app.state
+            .content_types()
+            .replace(&quoting, &quoting, None, json!({ "fields": [quote] }))
+            .await
+            .unwrap();
+        let fields = app.state.content_types().get(&quoting).unwrap().fields;
+        let config: LensConfig = serde_json::from_value(json!({ "fields": [
+            { "field": "quote", "look": "reference_lens", "settings": { "lens": "full" } }
+        ] }))
+        .unwrap();
+        store::save(&app.db, &quoting, "full", &config, &fields)
+            .await
+            .expect("store the lens")
+            .expect("a lens the fields allow");
+        let (pool, name) = (app.db.clone(), quoting.clone());
+        defer_cleanup(move || async move {
+            let _ = store::delete(&pool, &name, "full").await;
+        });
+        let item = host_of(app, &quoting, "bg11p10 quotes").await;
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(item)
+            .bind(json!({ "quote": id }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(item);
+        let thread = page(app, "", &format!("/item/{host}")).await;
+        let quoted = page(app, "", &format!("/item/{item}")).await;
+        for (what, html) in [("the thread", article(&thread, id)), ("the item", &quoted)] {
+            assert!(html.contains("in my words"), "{what}: {html}");
+            assert!(html.contains(&format!("Regattas {mark}")), "{what}: {html}");
+            assert!(!html.contains("Mutiny"), "{what}: {html}");
+        }
+    });
+}

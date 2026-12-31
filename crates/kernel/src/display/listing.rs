@@ -326,7 +326,7 @@ const FILE_LOOKS: &[&str] = &[
 ];
 
 /// The looks that show category terms.
-const CATEGORY_LOOKS: &[&str] = &[
+pub(super) const CATEGORY_LOOKS: &[&str] = &[
     "category_label",
     "category_link",
     "category_chip",
@@ -582,14 +582,14 @@ pub async fn render(
     } = &mut support;
     page.read(state, viewer, media, &media_rows, files).await;
 
-    // Referenced items: a batch per depth, each access checked.
-    if !wanted.is_empty() {
-        load::load_targets(state, viewer, wanted, &mut support, options.language).await;
-    }
-
     // Category terms, their pages, and the hierarchy for a trail.
     if !term_ids.is_empty() {
         support.terms = load_terms(state, viewer, &term_ids, trail).await;
+    }
+
+    // Referenced items: a batch per depth, each access checked.
+    if !wanted.is_empty() {
+        load::load_targets(state, viewer, wanted, &mut support, options.language).await;
     }
 
     // Link aliases, one query.
