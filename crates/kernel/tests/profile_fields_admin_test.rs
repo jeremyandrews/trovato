@@ -344,11 +344,10 @@ fn a_closed_field_cannot_be_unique() {
             .await;
         assert_eq!(status, StatusCode::OK, "{html}");
         let beside = html
-            .split_once(r#"id="error-visibility""#)
-            .or_else(|| html.split_once(r#"id="error-edit-visibility""#))
+            .split_once(r#"id="visibility-error""#)
             .unwrap_or_else(|| panic!("no error beside the choice: {html}"))
             .1;
-        let error = &beside[..beside.find("</div>").unwrap()];
+        let error = &beside[..beside.find("</p>").unwrap()];
         assert!(error.contains("unique"), "{error}");
         assert!(html.contains("Home town"), "{html}");
         assert_eq!(choice(&html).as_deref(), Some("members"));
