@@ -172,6 +172,21 @@ async fn old_tag(
     }
 }
 
+/// Give `site` its own copy of the main site's category `id`.
+async fn give_category(pool: &PgPool, id: &str, site: Uuid) {
+    sqlx::query(
+        "INSERT INTO category (tenant_id, id, label, hierarchy, weight, tag_type) \
+         SELECT $2, id, label, hierarchy, weight, tag_type FROM category \
+         WHERE id = $1 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(site)
+    .bind(DEFAULT_TENANT_ID)
+    .execute(pool)
+    .await
+    .expect("the site's own category");
+}
+
 /// The tags of a release before the move: a graph in a category of several
 /// parents (a tag of two parents among them), a site's own tag in that shared
 /// category, a flat category's tag whose parent is in the graph's category, a
@@ -613,6 +628,40 @@ async fn gather_rows(app: &TestApp, definition: Value) -> Value {
 /// The stored gathers a site may have written over the old tables: the tags of
 /// a category with each one's parents' labels, through both tables, and the
 /// `category_term` record type, alone and joined to the hierarchy.
+/// A recorded answer without the tag of the other site. The release that was
+/// recorded listed every site's tags of a category to a reader with no site;
+/// since every site has its own categories (S8) that reader gets the main
+/// site's. Nothing else of the recording may differ.
+fn main_sites(recorded: &str, site_tag: Uuid) -> String {
+    let Some(at) = recorded.find(&format!("{{\"id\":\"{site_tag}\"")) else {
+        return recorded.to_string();
+    };
+    let end = at + recorded[at..].find('}').expect("the row ends") + 1;
+    let (before, after) = (&recorded[..at], &recorded[end..]);
+    let rows = match before.strip_suffix(',') {
+        Some(before) => format!("{before}{after}"),
+        None => format!("{before}{}", after.strip_prefix(',').unwrap_or(after)),
+    };
+    let (head, tail) = rows.split_once("\"total\":").expect("a total");
+    let digits = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .expect("more follows");
+    let total: i64 = tail[..digits].parse().expect("a number");
+    format!("{head}\"total\":{}{}", total - 1, &tail[digits..])
+}
+
+/// [`main_sites`] of the rows of a recorded gather.
+fn main_sites_rows(mut recorded: Value, site_tag: Uuid) -> Value {
+    let site_tag = json!(site_tag);
+    let items = recorded["items"].as_array_mut().expect("rows");
+    let all = items.len();
+    items.retain(|row| row["id"] != site_tag);
+    let gone = all - items.len();
+    let total = recorded["total"].as_u64().expect("a total") - gone as u64;
+    recorded["total"] = json!(total);
+    recorded
+}
+
 fn stored_gathers() -> Vec<(&'static str, Value)> {
     vec![
         (
@@ -811,7 +860,10 @@ fn the_move_keeps_every_tag_as_it_was() {
         let recorded: BTreeMap<String, String> = serde_json::from_str(&recorded).unwrap();
         for (path, answer) in &answers {
             assert!(answer.starts_with("200 "), "{path}: {answer}");
-            assert_eq!(Some(answer), recorded.get(path), "{path}");
+            let recorded = recorded
+                .get(path)
+                .map(|recorded| main_sites(recorded, old.site_topic));
+            assert_eq!(Some(answer), recorded.as_ref(), "{path}");
         }
 
         // Stored gathers over the old names return the rows they returned.
@@ -823,10 +875,22 @@ fn the_move_keeps_every_tag_as_it_was() {
             );
             assert_eq!(
                 rows,
-                serde_json::from_str::<Value>(&recorded).unwrap(),
+                main_sites_rows(serde_json::from_str(&recorded).unwrap(), old.site_topic),
                 "{name}"
             );
         }
+        // The other site has its tag, in its own category of the name.
+        let on_site = Scope {
+            tenant: id(9, 1),
+            network_host: false,
+        };
+        let own: Vec<Uuid> = tenant_scope::scope(on_site, app.state.categories().list_tags(TOPICS))
+            .await
+            .expect("the site's tags")
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(own, [old.site_topic]);
 
         // What the move made: the same tags, as items.
         // The cycle lost the link that closed it, Z under X; nothing else.
@@ -1419,10 +1483,9 @@ fn deleting_a_category_deletes_its_tag_items() {
 }
 
 /// A tag delete takes a tag item and nothing else: an item of another kind
-/// sent as a tag stays. A site cannot delete a category of the network, and
-/// nothing of it changes when it tries; the network's delete of that
-/// category takes the tags sites added to it, as the cascade of the old rows
-/// did, leaving none of them behind without a category.
+/// sent as a tag stays. A category's delete takes the category of one site with
+/// that site's tags of it, leaving none behind without a category, and touches
+/// no other site's of the name.
 #[test]
 fn a_delete_takes_only_what_it_may() {
     run_test(async {
@@ -1463,7 +1526,9 @@ fn a_delete_takes_only_what_it_may() {
                 weight: None,
             })
             .await
-            .expect("a category of the network");
+            .expect("a category of the main site");
+        // The site has its own of the name.
+        give_category(&app.db, &category, site).await;
         let make = |label: &str| CreateTag {
             category_id: category.clone(),
             label: label.to_string(),
@@ -1479,7 +1544,7 @@ fn a_delete_takes_only_what_it_may() {
         };
         let site_tag = tenant_scope::scope(on_site, categories.create_tag(make("Site's own")))
             .await
-            .expect("a site's tag in the network's category");
+            .expect("a site's tag in its own category");
 
         // An item that is not a tag, sent as one, stays.
         let post_type = format!("bg11p13_p_{}", suffix());
@@ -1532,30 +1597,40 @@ fn a_delete_takes_only_what_it_may() {
             .unwrap();
         assert_eq!(kept, Some(post), "the item is not a tag, and stays");
 
-        // The site's delete of the network's category changes nothing.
-        let refused = tenant_scope::scope(on_site, categories.delete_category(&category))
-            .await
-            .unwrap();
-        assert!(!refused, "not the site's category");
-        let left: Vec<Uuid> =
+        // A delete takes the category of one site and that site's tags of it,
+        // whichever site it is.
+        let left = async || -> Vec<Uuid> {
             sqlx::query_scalar("SELECT id FROM item WHERE category_id = $1 ORDER BY id")
                 .bind(&category)
                 .fetch_all(&app.db)
                 .await
-                .unwrap();
-        let mut both = vec![network_tag.id, site_tag.id];
-        both.sort();
-        assert_eq!(left, both, "both tags stay");
-        assert!(categories.category_exists(&category).await.unwrap());
-
-        // The network's delete takes the category and every site's tag of it.
+                .unwrap()
+        };
         assert!(categories.delete_category(&category).await.unwrap());
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE category_id = $1")
-            .bind(&category)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(left, 0, "no tag is left without its category");
+        assert_eq!(left().await, [site_tag.id], "the site's tag stays");
+        assert!(!categories.category_exists(&category).await.unwrap());
+        assert!(
+            tenant_scope::scope(on_site, categories.category_exists(&category))
+                .await
+                .unwrap(),
+            "and its category"
+        );
+        // The main site has none of the name now: nothing is found to delete.
+        assert!(!categories.delete_category(&category).await.unwrap());
+        assert_eq!(left().await, [site_tag.id]);
+        assert!(
+            tenant_scope::scope(on_site, categories.delete_category(&category))
+                .await
+                .unwrap()
+        );
+        assert!(
+            left().await.is_empty(),
+            "no tag is left without its category"
+        );
+        assert!(
+            !categories.delete_tag(network_tag.id).await.unwrap(),
+            "the main site's tag went with its category"
+        );
     });
 }
 
@@ -1962,6 +2037,7 @@ fn a_tag_is_made_of_the_type_its_site_has() {
             .execute(&app.db)
             .await
             .expect("a site");
+        give_category(&app.db, &category, site).await;
         for (name, kind) in [(&own, "tag"), (&content, "content")] {
             sqlx::query(
                 "INSERT INTO item_type (type, label, plugin, settings, kind, template) \

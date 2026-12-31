@@ -399,6 +399,21 @@ struct SiteB {
     shared_tag: Uuid,
 }
 
+/// Give `site`, and no other, its own copy of the main site's category `id`.
+async fn give_category(app: &TestApp, id: &str, site: Uuid) {
+    let made = sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, tenant_id) \
+         SELECT id, label, hierarchy, weight, $2 FROM category WHERE id = $1 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(site)
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(&app.db)
+    .await
+    .expect("the site's own category");
+    assert_eq!(made.rows_affected(), 1, "{id}");
+}
+
 /// Callers take [`ensure_item_type`] first, before any site is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -493,8 +508,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         tags.push(tag.id);
     }
 
-    // Move all of it onto B. Every site gets a category of the shared one's
-    // name (as `tags` is one), and B's tag is in B's own.
+    // Move all of it onto B, whose tag is in B's own category of the shared
+    // name. A caller gives the other site its own (`share_name`).
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs with the triggers off, in one
     // transaction of its own.
@@ -538,17 +553,9 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .await
         .expect("second revision current");
     common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
-    sqlx::query(
-        "INSERT INTO category (id, label, hierarchy, weight, tenant_id) \
-         SELECT c.id, c.label, c.hierarchy, c.weight, t.id FROM category c, tenant t \
-         WHERE t.id <> c.tenant_id AND (c.id = $3 OR (c.id = $2 AND t.id = $1))",
-    )
-    .bind(tenant)
-    .bind(&category)
-    .bind(&shared_category)
-    .execute(&app.db)
-    .await
-    .expect("give B its category and every site the shared one's name");
+    for id in [&category, &shared_category] {
+        give_category(app, id, tenant).await;
+    }
     sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = ANY($2) AND kind = 2")
         .bind(tenant)
         .bind(&tags)
@@ -1196,6 +1203,7 @@ fn a_request_on_site_a_never_reaches_site_b() {
         let (host_a, tenant_a) = seed_site(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_site(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         // A's own things, whose forms the form rows post to B's paths.
         let own = seed_b(app, tenant_a, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
@@ -1326,6 +1334,7 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-sa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-sb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let user = admin_context();
         let on_a = Scope {
             tenant: tenant_a,
@@ -1955,6 +1964,7 @@ fn a_site_cannot_change_what_it_only_sees() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-oa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-ob", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -2095,6 +2105,7 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-pa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-pb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -12980,8 +12991,9 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
              UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
-             UNION ALL SELECT 'item_type.' || template_id || '.yml' FROM template_origin \
-             WHERE tenant_id = $1 AND kind = 'item_type'",
+             UNION ALL SELECT kind || '.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND (kind = 'item_type' \
+                   OR (kind = 'category' AND template_id <> 'stages'))",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -13401,12 +13413,14 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .await
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
-        // menu the site was made with, and its copy of every template.
+        // menu the site was made with, its copy of every template, and its
+        // categories but the stages', which are the main site's.
         let made_with: i64 = sqlx::query_scalar(common::menu_links::sql(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM {links} l WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM category WHERE tenant_id = $1 AND id <> 'stages')",
         ))
         .bind(tenant_a)
         .fetch_one(&app.db)
