@@ -113,17 +113,14 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     wanted
         .validate(&others.iter().cloned().collect())
         .map_err(|e| anyhow::anyhow!("group type '{name}': {e}"))?;
-    // Into a site, its own content types (`site_item_type`) first, then the
-    // network's, which every site sees; with no site, the network's alone.
-    let has_item_type: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM site_item_type WHERE tenant_id = $2 AND type = $1) \
-         OR EXISTS(SELECT 1 FROM item_type WHERE type = $1)",
-    )
-    .bind(&name)
-    .bind(owner)
-    .fetch_one(&mut *run.tx)
-    .await
-    .context("failed to look up the item type")?;
+    // A type the site reads; with no site, one the main site does.
+    let has_item_type: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($2, $1))")
+            .bind(&name)
+            .bind(owner)
+            .fetch_one(&mut *run.tx)
+            .await
+            .context("failed to look up the item type")?;
     if !has_item_type {
         anyhow::bail!(
             "group type '{name}' needs an item type of the same name, which the site does not \

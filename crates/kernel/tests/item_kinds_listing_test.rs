@@ -275,6 +275,7 @@ async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
         )
         .await
         .expect("create a type of this kind");
+        common::ship_type(&app.db, &name).await;
         app.state
             .content_types()
             .replace(&name, &name, None, settings)
@@ -1644,9 +1645,14 @@ fn the_static_index_queue_takes_content_only() {
                 .unwrap();
             assert_eq!(queued(&mut tx).await, expect, "{kind}: an update");
             clear(&mut tx).await;
-            trovato_kernel::search::index_queue::enqueue_type(&mut *tx, seed.type_of(kind), "k5b")
-                .await
-                .expect("queue the type");
+            trovato_kernel::search::index_queue::enqueue_type(
+                &mut *tx,
+                None,
+                seed.type_of(kind),
+                "k5b",
+            )
+            .await
+            .expect("queue the type");
             assert_eq!(queued(&mut tx).await, expect, "{kind}: its type");
             clear(&mut tx).await;
             // A new row, then the row's delete.

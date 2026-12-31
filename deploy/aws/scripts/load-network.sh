@@ -2,13 +2,14 @@
 # Load a hosted network's content into its running site, from this checkout
 # (README, A hosted network): the network's own front page (its config and
 # pictures), then optionally trovato.rs as a site of the network. Everything
-# runs inside the site's server pod with `kubectl -n <site> exec`; nothing is
-# built or mounted, and no secret is created.
+# runs in one work pod of the site (work-pod.sh), never in a server, which a
+# second kernel would take memory from; the pod is removed at the end, on a
+# failure too. Nothing is built or mounted, and no secret is created.
 #
 #   deploy/aws/scripts/load-network.sh <site>
 #   deploy/aws/scripts/load-network.sh <site> --trovato-rs <trovato-site checkout> <owner>
 #
-# 1. deploy/network-site, staged in /tmp of the server by a tar pipe:
+# 1. deploy/network-site, staged in /tmp of the work pod by a tar pipe:
 #    `trovato config import` of its config/ (the page, its theme and colours,
 #    menu and footer), then `trovato site static import` of its static/, so the
 #    network's files under /static/ are exactly the ones there. The Basic Page
@@ -44,23 +45,23 @@ CONTENT="$REPO/deploy/network-site"
 [[ -d "$CONTENT/config" && -d "$CONTENT/static" ]] || die "no config/ and static/ in $CONTENT"
 site_has "$site" deployment || die "$site has no servers yet: run add-site.sh first"
 
-# Every call runs in one pod, chosen once: the staged directory is in that
-# pod's /tmp, so a rollout or a second replica must not split the work.
-pod="$(kubectl -n "$site" get pods -l app.kubernetes.io/name=trovato --field-selector=status.phase=Running -o 'jsonpath={.items[0].metadata.name}')"
-[[ -n "$pod" ]] || die "$site has no running server pod"
-# The prefix that runs a program in that pod (-i: stdin reaches it, which the
-# tar pipes need). The binary is where the image keeps it, in the working
-# directory.
-exec_prefix=(kubectl -n "$site" exec -i "pod/$pod" --)
-# What a child process runs: the same, with the context kubectl() adds above.
-child_prefix="kubectl --context $KUBE_CONTEXT -n $site exec -i pod/$pod --"
+# Every call runs in one work pod, made once: the staged directory is in its
+# /tmp, so the work is never split. start prints the prefix that runs a
+# program in it (-i: stdin reaches it, which the tar pipes need), with the
+# context kubectl() adds above, so a child process runs the same. The binary
+# is where the image keeps it, in the working directory.
+child_prefix="$(bash "$AWS_DIR/scripts/work-pod.sh" "$site" start)" || die "no work pod for $site"
+work_pod="${child_prefix##* pod/}"
+work_pod="${work_pod%% *}"
+[[ "$work_pod" == trovato-work-* ]] || die "work-pod.sh printed no work pod: $child_prefix"
+# lib.sh's exit trap removes the local private directory: keep that.
+trap 'rm -rf "$PRIVATE_DIR"; bash "$AWS_DIR/scripts/work-pod.sh" "$site" stop "$work_pod" || true' EXIT
+exec_prefix=(kubectl -n "$site" exec -i "pod/$work_pod" --)
 BIN="./trovato"
 
 echo "== the network's front page"
 stage="$("${exec_prefix[@]}" mktemp -d)"
-[[ -n "$stage" ]] || die "could not make a directory in the server"
-# lib.sh's exit trap removes the local private directory: keep that.
-trap 'rm -rf "$PRIVATE_DIR"; "${exec_prefix[@]}" rm -rf "$stage" || true' EXIT
+[[ -n "$stage" ]] || die "could not make a directory in the work pod"
 tar -C "$CONTENT" -cf - config static | "${exec_prefix[@]}" tar -C "$stage" -xf -
 "${exec_prefix[@]}" "$BIN" config import "$stage/config" --skip-unchanged
 "${exec_prefix[@]}" "$BIN" site static import default "$stage/static"
@@ -103,6 +104,13 @@ if [[ "$status" -ne 0 ]]; then
 fi
 echo "load-network.sh: done."
 echo "The site's owner '$owner' is a new account of the site, with no password. Set one (typed here, not shown), then restart the servers, so they load the plugins and config that changed:"
+# Through a work pod of its own, from this checkout; the environment is named
+# when it is not the default one.
+env_words=""
+[[ "$TROVATO_ENV" == eu-south-1-prod ]] || env_words="TROVATO_ENV=$TROVATO_ENV "
+default_context=trovato
+[[ "$TROVATO_ENV" != scratch ]] || default_context=trovato-scratch
+[[ "$KUBE_CONTEXT" == "$default_context" ]] || env_words+="KUBE_CONTEXT=$KUBE_CONTEXT "
 # shellcheck disable=SC2016 # the single quotes keep $PW literal: the owner runs this text
-printf '  read -rs -p "Password: " PW; echo; printf "%%s\n" "$PW" | kubectl --context %s -n %s exec -i deploy/trovato -- %s user reset-password %s --site trovato-rs; unset PW\n' "$KUBE_CONTEXT" "$site" "$BIN" "$owner"
+printf '  read -rs -p "Password: " PW; echo; printf "%%s\\n" "$PW" | %sdeploy/aws/scripts/work-pod.sh %s run user reset-password %s --site trovato-rs; unset PW\n' "$env_words" "$site" "$owner"
 echo "  kubectl --context $KUBE_CONTEXT -n $site rollout restart deployment/trovato"

@@ -1373,6 +1373,7 @@ fn a_page_reads_its_placements_in_two_statements() {
         )
         .await
         .expect("a tile type of its own");
+        common::ship_type(&app.db, &own_type).await;
         let counted = async |site: &OwnSite, path: &str, translated: bool| {
             app.state.set_plugin_enabled(TRANSLATION_PLUGIN, translated);
             let request = std::sync::Arc::new(RequestProfile::new(None, true));
@@ -1521,6 +1522,7 @@ fn a_shared_field_of_a_tile_is_drawn_as_the_tile_has_it() {
         )
         .await
         .expect("a tile type of its own");
+        common::ship_type(&app.db, &name).await;
         app.state.content_types().reload_from_db().await.unwrap();
         let made = site
             .within(app.state.items().create(

@@ -1678,6 +1678,7 @@ impl ItemService {
         let checked = self
             .checked_file_references(
                 COMMENT_TYPE,
+                stored.as_ref().map(|i| i.id),
                 Some(&mut fields),
                 stored.as_ref().map(|i| &i.fields),
                 Titles {
@@ -1718,6 +1719,7 @@ impl ItemService {
         let (refs, _, _, kind) = self
             .checked_file_references(
                 COMMENT_TYPE,
+                None,
                 Some(&mut fields),
                 stored.map(|(_, fields)| fields),
                 Titles {
@@ -1750,6 +1752,7 @@ impl ItemService {
         let (refs, _, _, kind) = self
             .checked_file_references(
                 COMMENT_TYPE,
+                None,
                 Some(&mut fields),
                 None,
                 Titles {
@@ -2106,6 +2109,7 @@ impl ItemService {
         let (refs, check, _, _) = self
             .checked_file_references(
                 &item.item_type,
+                Some(item.id),
                 input.fields.as_mut(),
                 Some(&item.fields),
                 Titles {

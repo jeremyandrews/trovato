@@ -2119,7 +2119,7 @@ mod tests {
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20270102075846_item_no_profile_title_index.sql");
+        let index = include_str!("../../migrations/20270102104302_item_no_profile_title_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")

@@ -6476,6 +6476,12 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
     t
 }
 
+/// The turn of the tests that save a network group type: every site is given its
+/// own copy of the item type it is made of, which a test that compares a whole
+/// site before and after must not see arrive. Taken after [`cache_turn_read`].
+static NETWORK_GROUP_TYPES: common::SiteLock =
+    common::SiteLock::new("tenant_isolation:network_group_types");
+
 /// A fresh group type name, its item type removed when the test ends (after
 /// the sites seeded later, whose own types and groups go with them), and a
 /// network type of that name, if one was saved, deleted first.
@@ -6488,10 +6494,12 @@ fn group_type_name(app: &TestApp, tag: &str) -> String {
             .bind(&cleanup_name)
             .execute(&db)
             .await;
-        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&cleanup_name)
-            .execute(&db)
-            .await;
+        for sql in [
+            "DELETE FROM site_item_type WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&cleanup_name).execute(&db).await;
+        }
     });
     name
 }
@@ -6521,6 +6529,7 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let own = group_type_name(app, "own");
         let network = group_type_name(app, "net");
@@ -6697,6 +6706,7 @@ fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "nw");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6786,6 +6796,7 @@ fn two_sites_owning_a_group_type_of_one_name_each_follow_their_own() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "same");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6917,6 +6928,7 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "rel");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -8332,10 +8344,10 @@ fn a_sites_own_item_type_is_unknown_on_another_site() {
 }
 
 /// Two sites each own a type of one machine name with different fields; a
-/// site's field edit stays on its site; a site type never takes a network
-/// name and a network type never takes a site's.
+/// site's field edit stays on its site; a type shipped later under the name
+/// leaves both as they are, and a name a site reads is not free to create.
 #[test]
-fn two_sites_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
+fn two_sites_may_each_own_an_item_type_of_one_name_whatever_is_shipped_under_it() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -8383,7 +8395,8 @@ fn two_sites_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
         assert_eq!(fields_on(tenant_a).await.len(), 2);
         assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
 
-        // A site's type never takes a network name.
+        // Nobody writes a second type of a name their site has: `page` is every
+        // site's, and changing it is how a site makes it its own.
         let created = tenant_scope::scope(
             scope_of(tenant_a),
             app.state
@@ -8393,33 +8406,23 @@ fn two_sites_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
         .await;
         assert!(
             matches!(created, Err(CreateContentTypeError::AlreadyExists { .. })),
-            "a site type shadowed the network's page: {created:?}"
+            "a site created a second page: {created:?}"
         );
-        let raw = sqlx::query("INSERT INTO site_item_type (tenant_id, type, label, plugin) VALUES ($1, 'page', 'x', 'core')")
-            .bind(tenant_a)
-            .execute(&app.db)
-            .await;
-        assert!(raw.is_err(), "the database stored a site type named page");
-        // A network type never takes a name a site owns.
-        let taken =
-            sqlx::query("INSERT INTO item_type (type, label, plugin) VALUES ($1, 'x', 'core')")
-                .bind(&name)
-                .execute(&app.db)
-                .await;
-        assert!(taken.is_err(), "the network took a site's name");
-        let created = app
-            .state
-            .content_types()
-            .create(&name, "Network", None, json!({}))
-            .await;
-        assert!(created.is_err(), "the network created a type a site owns");
+        // A type shipped under a name sites have leaves theirs as they are, and
+        // is what every other site reads.
+        network_type(app, &name, "net_field").await;
+        assert_eq!(fields_on(tenant_a).await.len(), 2);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+        let (_host_c, tenant_c) = seed_site(app, "bg4l-sc", admin).await;
+        assert_eq!(fields_on(tenant_c).await, vec!["net_field".to_string()]);
     });
 }
 
-/// A network type works on every site and no site edits or deletes it, by
-/// the registry or by a site role at the admin screens.
+/// A catalogue type works on every site; what a site changes is its own copy,
+/// which it may delete again, and the shared row and every other site's stay
+/// as they are.
 #[test]
-fn a_network_item_type_serves_every_site_and_no_site_edits_it() {
+fn a_catalogue_item_type_serves_every_site_and_a_site_changes_its_own_copy() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -8434,26 +8437,33 @@ fn a_network_item_type_serves_every_site_and_no_site_edits_it() {
         assert!(typed_item_on(app, tenant_b, &name, admin).await.is_ok());
 
         let registry = app.state.content_types();
-        let blocked = tenant_scope::scope(
+        let fields = async |tenant: Uuid| {
+            tenant_scope::scope(scope_of(tenant), async {
+                registry.get(&name).expect("the type").fields.len()
+            })
+            .await
+        };
+        // A site without a copy has none to delete.
+        let delete_on_a = async || {
+            tenant_scope::scope(
+                scope_of(tenant_a),
+                trovato_kernel::models::ItemType::delete(&app.db, &name),
+            )
+            .await
+        };
+        assert!(
+            !delete_on_a().await.expect("delete runs"),
+            "a site deleted a catalogue type"
+        );
+        tenant_scope::scope(
             scope_of(tenant_a),
-            registry.update(&name, "Renamed", None, json!({})),
-        )
-        .await;
-        assert!(blocked.is_err(), "a site updated a network type");
-        let blocked = tenant_scope::scope(
-            scope_of(tenant_a),
-            registry.add_field(&name, "sneaky", "Sneaky", "text"),
-        )
-        .await;
-        assert!(blocked.is_err(), "a site added a field to a network type");
-        let deleted = tenant_scope::scope(
-            scope_of(tenant_a),
-            trovato_kernel::models::ItemType::delete(&app.db, &name),
+            registry.add_field(&name, "ours", "Ours", "text"),
         )
         .await
-        .expect("delete runs");
-        assert!(!deleted, "a site deleted a network type");
-        let still = registry.get(&name).expect("the network type");
+        .expect("A changes the type");
+        assert_eq!(fields(tenant_a).await, 2, "A reads its copy");
+        assert_eq!(fields(tenant_b).await, 1, "B reads the shipped type");
+        let still = registry.get(&name).expect("the shared type");
         assert_eq!(still.label, "BG4l network type");
         assert_eq!(still.fields.len(), 1);
 
@@ -8466,11 +8476,11 @@ fn a_network_item_type_serves_every_site_and_no_site_edits_it() {
         ] {
             assert_eq!(
                 raw_get(app, &host_a, &cookies, &path).await.0,
-                StatusCode::NOT_FOUND,
+                StatusCode::OK,
                 "{path}"
             );
         }
-        // Items of the network type stand in the way of deleting it, as before.
+        // Items of the catalogue type stand in the way of deleting it, as before.
         let delete_used = sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(&name)
             .execute(&app.db)
@@ -8955,13 +8965,7 @@ fn a_reindex_of_a_site_type_leaves_another_sites_same_name_items_alone() {
             .expect("remove the format");
         text_format::changed(&app.db).await;
 
-        // The database refuses a rename onto a site's name and a rename of a
-        // type that items use.
-        let renamed = sqlx::query("UPDATE item_type SET type = $1 WHERE type = 'page'")
-            .bind(&name)
-            .execute(&app.db)
-            .await;
-        assert!(renamed.is_err(), "a network type took a site's name");
+        // The database refuses a rename of a type that items use.
         let stranded =
             sqlx::query("UPDATE site_item_type SET type = $2 WHERE tenant_id = $1 AND type = $3")
                 .bind(tenant_a)
@@ -10932,6 +10936,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/types"),
     ("GET", "/admin/structure/types/add"),
     ("GET", "/admin/structure/types/{type}/edit"),
+    ("GET", "/admin/structure/types/{type}/restore"),
     ("GET", "/admin/structure/types/{type}/fields"),
     ("POST", "/admin/structure/types/{type}/fields/add"),
     ("GET", "/admin/structure/types/{type}/fields/body/delete"),
@@ -11189,6 +11194,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/tiles/{none}/edit"),
     ("POST", "/admin/structure/types/add"),
     ("POST", "/admin/structure/types/{type}/edit"),
+    ("POST", "/admin/structure/types/{type}/restore"),
     (
         "POST",
         "/admin/structure/types/{type}/fields/bg4j_missing/delete",
@@ -11875,6 +11881,7 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_sites_measurement() {
         } else {
             let app = host_app();
             let turn = cache_turn_read().await;
+            NETWORK_GROUP_TYPES.hold().await;
             ensure_item_type(app).await;
             let network_type = group_type_name(app, "b575j");
             app.state
@@ -12386,7 +12393,9 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             && site_item_page
                 .iter()
                 .zip(&single_item_page)
-                .all(|(site, single)| site.contains(&format!(" from {} ", table(single))));
+                .all(|(site, single)| {
+                    format!("{site} ").contains(&format!(" from {} ", table(single)))
+                });
         assert!(
             same,
             "a site's item page runs the statements a single site's runs: \
@@ -12840,6 +12849,7 @@ fn a_config_directory_imported_into_a_site_lands_every_row_on_it() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-a", admin).await;
@@ -12883,6 +12893,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-xa", admin).await;
@@ -12935,11 +12946,13 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
         // Beside them, what the site was made with: the records of the standard
-        // menus and the tiles that draw them.
+        // menus, the tiles that draw them, and a copy of every template.
         let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
              UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
-             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
+             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
+             UNION ALL SELECT 'item_type.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND kind = 'item_type'",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -12976,6 +12989,7 @@ fn a_site_import_skips_what_only_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-skip", admin).await;
         let m = short_suffix();
@@ -13063,6 +13077,7 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-ra", admin).await;
@@ -13129,12 +13144,8 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
         let mut named = row_of("tile.");
         named["id"] = json!(tile);
         taken.push((format!("tile.{tile}.yml"), named, "tile machine name"));
-        taken.push((
-            format!("item_type.{ITEM_TYPE}.yml"),
-            json!({"type": ITEM_TYPE, "label": "taken", "description": null, "has_title": true,
-                "title_label": null, "plugin": "core", "settings": {}}),
-            HELD,
-        ));
+        // An item type's file is none of these: every site has its own of any name
+        // (S5, `site_item_types_own_test`).
 
         let a_before = site_checksums(app, tenant_a).await;
         let b_before = site_checksums(app, tenant_b).await;
@@ -13198,6 +13209,7 @@ fn a_site_write_never_updates_a_row_held_elsewhere() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -13330,6 +13342,7 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-files", admin).await;
         for _ in 0..2 {
@@ -13358,18 +13371,19 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .await
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
-        // menu the site was made with.
-        let menu: i64 = sqlx::query_scalar(
+        // menu the site was made with, and its copy of every template.
+        let made_with: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
         .await
         .expect("count the site's main menu");
         assert!(
-            again.total() == 0 && again.unchanged == 2 + usize::try_from(menu).unwrap(),
+            again.total() == 0 && again.unchanged == 2 + usize::try_from(made_with).unwrap(),
             "re-import changed something: {again:?}"
         );
     });
@@ -13381,6 +13395,7 @@ fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-ca", admin).await;
@@ -14267,6 +14282,7 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
         let f = mail_fixture();
         let app = &f.app;
         let (a, b) = two_mail_blogs(f, "bg39gr").await;
+        NETWORK_GROUP_TYPES.hold().await;
         let (manager_id, _, manager_mail) = mail_member(app, &a, "bg39mgr").await;
         let (invitee_id, _, invitee_mail) = mail_member(app, &a, "bg39inv").await;
         let (asker_id, _, _) = mail_member(app, &a, "bg39ask").await;
@@ -14579,6 +14595,7 @@ fn the_invitation_sweep_runs_each_sites_events_in_that_sites_scope() {
         let app = host_app();
         let _sweep = common::sweep_turn(&app.db).await;
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -15075,6 +15092,7 @@ fn a_dry_run_into_a_second_site_reports_the_remaps_and_writes_nothing() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-da", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-db", admin).await;
@@ -15103,6 +15121,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-ea", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-eb", admin).await;
@@ -15147,6 +15166,7 @@ fn importing_the_directory_again_into_either_site_changes_nothing() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-ra", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-rb", admin).await;
@@ -15176,6 +15196,7 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-xa", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-xb", admin).await;
@@ -15322,6 +15343,7 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-fa", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-fb", admin).await;
@@ -15365,6 +15387,7 @@ fn a_path_naming_another_sites_item_the_files_do_not_carry_is_refused() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-na", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-nb", admin).await;

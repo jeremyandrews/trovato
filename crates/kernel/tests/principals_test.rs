@@ -901,7 +901,7 @@ impl Groups {
                 .execute(&app.db)
                 .await;
             for t in [&group_type, &doc] {
-                let _ = trovato_kernel::models::ItemType::delete(&app.db, t).await;
+                let _ = common::remove_type(&app.db, t).await;
             }
         });
         app.state

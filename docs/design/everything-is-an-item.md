@@ -936,9 +936,14 @@ and field access for free, which fields on the account row do not.
 
 ### Shape
 
-- A profile is an item of the one type of kind `profile`, `profile`; a site
-  adds fields to it. A second type of kind `profile` is refused, so a user
-  has one profile, not one per type.
+- A profile is an item of the one type of kind `profile` its site has, `profile`.
+  The kernel ships the type, so every site has it, a site made later too, and it
+  is owned and edited as every shipped type is ([hosted
+  tenancy](hosted-tenancy.md), "What S5 built"): a site that adds a field, on
+  the screens or with a config import, gets a copy that is that site's alone. The
+  kernel's six notification fields stay in each copy. A second type of kind
+  `profile` is refused, in the catalogue and on a site, so a user has one
+  profile, not one per type.
 - It belongs to its user through `item.author_id`, with
   `UNIQUE (author_id) WHERE kind = 4`: exactly one profile per user. No new
   column.
@@ -946,7 +951,8 @@ and field access for free, which fields on the account row do not.
   and is read with the ordinary site filter, like every item, so a profile
   never shows on another site. An account belongs to one site too, so the
   unique index above still means one profile per person. An account a new site
-  takes over takes its profile along. (An earlier version of this page made
+  takes over takes its profile along, with all it holds: a value of a field the new
+  site's type does not have stays unread. (An earlier version of this page made
   profiles network wide; that was written before accounts had a site.)
 - Created with the account, in the same transaction as the `users` row, by one
   database function, `create_profiles`, which every statement that inserts an

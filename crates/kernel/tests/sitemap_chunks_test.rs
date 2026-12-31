@@ -608,7 +608,7 @@ async fn post_type_form(app: &TestApp, name: &str, extra: &str) -> axum::respons
 }
 
 async fn stored_settings(app: &TestApp, name: &str) -> serde_json::Value {
-    sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+    sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
         .bind(name)
         .fetch_one(&app.db)
         .await

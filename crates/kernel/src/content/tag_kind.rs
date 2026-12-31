@@ -955,6 +955,7 @@ impl ItemService {
         let (refs, _, _, kind) = self
             .checked_file_references(
                 &tag_type,
+                None,
                 Some(&mut fields),
                 None,
                 Titles {
@@ -1177,6 +1178,7 @@ impl ItemService {
         let (refs, check, _, _) = self
             .checked_file_references(
                 &item.item_type,
+                Some(item.id),
                 Some(&mut fields),
                 Some(&item.fields),
                 Titles {

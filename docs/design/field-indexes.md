@@ -164,7 +164,11 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
 - A field is marked by its "Filterable and sortable" setting
   (`settings.filterable`, on the field form and in config export and
   import). A field without the setting is marked while a registered gather
-  filters or sorts on it.
+  filters or sorts on it. On a hosted network the main site's type decides: a
+  type's name has one copy and one index for a field, whichever site an item is
+  on. A site whose own type has the field of the same kind uses them; one that
+  made it another kind, or marks a field the main site does not, reads
+  `item.fields`: the same answer, without an index.
 - Marking a field queues a job (`item_field_index`), which fills the copy for
   the type's existing items in 256 short statements, creates the statistics,
   builds the index with `CREATE INDEX CONCURRENTLY` and analyzes the table;

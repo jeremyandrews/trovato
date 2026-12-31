@@ -956,7 +956,7 @@ async fn restore_item_row(
         fields: &fields,
         menu: None,
     };
-    let refs = crate::content::file_refs::references_of(conn, &item_type, &fields).await?;
+    let refs = crate::content::file_refs::references_of(conn, id, &item_type, &fields).await?;
     crate::content::media::adopt_files(conn, restored, &refs.ids, &refs.uris, None, None).await?;
     crate::content::item_write::apply_row_effects(
         conn,

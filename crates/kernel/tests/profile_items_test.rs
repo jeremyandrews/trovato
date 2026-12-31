@@ -3326,3 +3326,255 @@ fn a_group_type_left_behind_is_renamed_after_its_type() {
         assert_eq!(names, ["rooms"]);
     });
 }
+
+/// The profile type as the site `tenant` reads it: whether it is the site's own
+/// copy, and the names of its fields.
+async fn profile_type(db: &PgPool, tenant: Uuid) -> (bool, Vec<String>) {
+    let (own, kind, settings): (bool, String, Value) =
+        sqlx::query_as("SELECT own, kind, settings FROM item_type_of($1, 'profile')")
+            .bind(tenant)
+            .fetch_one(db)
+            .await
+            .expect("each site has one profile type");
+    assert_eq!(kind, "profile");
+    let fields = settings["fields"].as_array().unwrap();
+    let name = |f: &Value| f["field_name"].as_str().unwrap().to_string();
+    (own, fields.iter().map(name).collect())
+}
+
+/// The names of the fields the kernel makes the type with.
+const SHIPPED: [&str; 6] = [
+    "notify_email",
+    "notify_site",
+    "notify_push",
+    "digest_frequency",
+    "quiet_hours_start",
+    "quiet_hours_end",
+];
+
+/// Every site has one type of the kind, one made later too, and its people's
+/// profiles are of it. No site makes a second.
+#[test]
+fn a_new_site_has_its_own_profile_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let (tenant, owner) = site(app, "bg11p14n").await;
+        let shipped = SHIPPED.map(String::from).to_vec();
+        assert_eq!(profile_type(&app.db, tenant).await, (false, shipped));
+        one_profile(&app.db, owner, "the site's owner").await;
+        on(tenant, async {
+            assert!(app.state.content_types().get("profile").is_some());
+            let types = ItemType::list(&app.db).await.unwrap();
+            let of_kind: Vec<_> = types.iter().filter(|t| t.kind == "profile").collect();
+            assert_eq!(of_kind.len(), 1);
+        })
+        .await;
+        for (name, kind) in [("second", "profile"), ("profile", "content")] {
+            let made = sqlx::query(
+                "INSERT INTO site_item_type (tenant_id, type, label, kind) VALUES ($1, $2, 'x', $3)",
+            )
+            .bind(tenant)
+            .bind(name)
+            .bind(kind)
+            .execute(&app.db)
+            .await;
+            assert!(made.is_err(), "a type {name} of the kind {kind}");
+        }
+    });
+}
+
+/// A site changes its profile type as any other the kernel ships: it gets a copy
+/// of its own, no other site sees the change, and the kernel's six fields stay.
+#[test]
+fn a_sites_change_to_its_profile_type_stays_on_that_site() {
+    run_test(async {
+        let app = shared_app().await;
+        let (one, _) = site(app, "bg11p14c").await;
+        let (two, _) = site(app, "bg11p14d").await;
+        let main = profile_type(&app.db, DEFAULT_TENANT_ID).await;
+        let shipped = SHIPPED.map(String::from).to_vec();
+        let mut longer = shipped.clone();
+        longer.push("field_motto".to_string());
+
+        let types = app.state.content_types();
+        on(
+            one,
+            types.add_field("profile", "field_motto", "Motto", "text"),
+        )
+        .await
+        .expect("a site adds a field to its profiles");
+        assert_eq!(profile_type(&app.db, one).await, (true, longer.clone()));
+        assert_eq!(profile_type(&app.db, two).await, (false, shipped.clone()));
+        assert_eq!(profile_type(&app.db, DEFAULT_TENANT_ID).await, main);
+        let (later, _) = site(app, "bg11p14e").await;
+        assert_eq!(profile_type(&app.db, later).await, (false, shipped.clone()));
+        for (tenant, has) in [(one, true), (two, false)] {
+            let read = on(tenant, async { types.get("profile").unwrap() }).await;
+            let has_it = read.fields.iter().any(|f| f.field_name == "field_motto");
+            assert_eq!(has_it, has);
+        }
+
+        // Neither the screens nor a file take the kernel's own away.
+        on(one, async {
+            let gone = types.delete_field("profile", "notify_email").await;
+            let told = format!("{:#}", gone.expect_err("a field of the kernel's"));
+            assert!(told.contains("the kernel's own"), "{told}");
+            let open = types
+                .set_field_setting("profile", "notify_email", "visibility", json!("public"))
+                .await;
+            assert!(open.is_err(), "a field of the kernel's opened");
+            let mut file = ItemType::find_by_type(&app.db, "profile")
+                .await
+                .unwrap()
+                .unwrap();
+            file.settings["fields"].as_array_mut().unwrap().remove(0);
+            let entity = trovato_kernel::config_storage::ConfigEntity::ItemType(file);
+            let told = format!(
+                "{:#}",
+                app.state
+                    .config_storage()
+                    .save(&entity)
+                    .await
+                    .expect_err("a file without one")
+            );
+            assert!(told.contains("the kernel's own"), "{told}");
+            types
+                .delete_field("profile", "field_motto")
+                .await
+                .expect("the site's own field goes");
+        })
+        .await;
+        assert_eq!(profile_type(&app.db, one).await.1, shipped);
+
+        // Put back as shipped.
+        let deleted = on(one, ItemType::delete(&app.db, "profile")).await;
+        assert!(deleted.unwrap());
+        assert_eq!(profile_type(&app.db, one).await, (false, shipped));
+    });
+}
+
+/// Two sites, one field, other choices: each person's profile is held to the type
+/// of their own site.
+#[test]
+fn two_sites_have_profiles_of_different_fields() {
+    run_test(async {
+        let app = shared_app().await;
+        let (one, anna) = site(app, "bg11p14f").await;
+        let (two, bert) = site(app, "bg11p14g").await;
+        for (tenant, town) in [(one, "Rome"), (two, "Oslo")] {
+            on(tenant, async {
+                let mut file = ItemType::find_by_type(&app.db, "profile")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                file.settings["fields"].as_array_mut().unwrap().push(json!({
+                    "field_name": "field_town", "label": "Town", "field_type": "List",
+                    "required": false, "cardinality": 1,
+                    "settings": { "allowed_values": [{ "key": town, "label": town }] }
+                }));
+                let entity = trovato_kernel::config_storage::ConfigEntity::ItemType(file);
+                let saved = app.state.config_storage().save(&entity).await;
+                saved.expect("a site imports its own profile type");
+                app.state.content_types().reload_site(tenant).await.unwrap();
+            })
+            .await;
+            assert!(profile_type(&app.db, tenant).await.0, "{town}");
+        }
+        for (tenant, id, town, other) in [(one, anna, "Rome", "Oslo"), (two, bert, "Oslo", "Rome")]
+        {
+            let profile = one_profile(&app.db, id, town).await;
+            on(tenant, async {
+                let save = async |town: &str| {
+                    let fields = change(json!({ "field_town": town }));
+                    app.state.items().update(profile, fields, &owner(id)).await
+                };
+                assert!(save(other).await.is_err(), "the other site's town");
+                save(town).await.expect("the site's own town");
+            })
+            .await;
+            let kept: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+                .bind(profile)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(kept["field_town"], town);
+        }
+    });
+}
+
+/// A type `profile` that the main site wrote, on an install whose sites have their
+/// types of their own: the script renames it with every copy, each site keeps its
+/// items, and every site there was gets a profile type.
+#[test]
+fn a_main_sites_type_is_renamed_with_every_copy() {
+    run_test(async {
+        let scratch = trovato_test_utils::ScratchDb::create("bg11p14_copies").await;
+        let db = scratch.pool();
+        migrate(db, Some(version_of("_profile_items_type_and_rules.sql")))
+            .await
+            .expect("the kernel before");
+        let (site, account) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO tenant (id, name, machine_name) VALUES ('{site}', 'One', 'one'); \
+             INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             VALUES ('{account}', 'anna', '', '', 1, '{site}'); \
+             INSERT INTO item_type (type, label, plugin, settings, kind, template) \
+             VALUES ('profile', 'People', 'core', '{{\"fields\": []}}', 'content', TRUE); \
+             INSERT INTO site_item_type (tenant_id, type, label, settings) \
+             VALUES ('{site}', 'profile', 'People here', '{{\"fields\": []}}'); \
+             INSERT INTO template_origin (tenant_id, kind, template_id, template_sha256, copied) \
+             VALUES ('{site}', 'item_type', 'profile', repeat('0', 64), 1); \
+             INSERT INTO search_field_config (id, bundle, field_name, weight) \
+             VALUES (gen_random_uuid(), 'profile', 'field_about', 'A')"
+        )))
+        .execute(db)
+        .await
+        .unwrap();
+        for tenant in [DEFAULT_TENANT_ID, site] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, created, changed, tenant_id) \
+                 VALUES ($1, 'profile', 'Kept', $2, 1, 1, $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(Uuid::nil())
+            .bind(tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rename("profile", "people", "")))
+            .execute(db)
+            .await
+            .expect("rename the type and its copy");
+        migrate(db, None).await.expect("the upgrade goes on");
+        for (tenant, label) in [(DEFAULT_TENANT_ID, "People"), (site, "People here")] {
+            let read: String = sqlx::query_scalar(
+                "SELECT label FROM item_type_of($1, 'people') WHERE kind = 'content'",
+            )
+            .bind(tenant)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            assert_eq!(read, label);
+            let kept: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM item WHERE type = 'people' AND kind = 0 AND tenant_id = $1",
+            )
+            .bind(tenant)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            assert_eq!(kept, 1, "{label}");
+            let shipped = SHIPPED.map(String::from).to_vec();
+            assert_eq!(profile_type(db, tenant).await, (false, shipped));
+        }
+        one_profile(db, account, "an account of the site").await;
+        let (origin, weight): (String, String) = sqlx::query_as(
+            "SELECT (SELECT template_id FROM template_origin WHERE kind = 'item_type'), \
+                    (SELECT bundle FROM search_field_config WHERE field_name = 'field_about')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!((origin.as_str(), weight.as_str()), ("people", "people"));
+    });
+}

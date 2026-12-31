@@ -2,13 +2,25 @@
 //!
 //! Content types define the structure of items (fields, settings, etc.).
 //!
-//! Two tables hold them (hosted tenancy part 9): `item_type`, the network's
-//! types, which every site sees, and `site_item_type`, the types one site owns.
-//! Every function here resolves against the current request's site
-//! ([`crate::tenant_scope::site_host_tenant`]): on a site's own host a read
-//! answers the site's own types and the network's, a write touches the site's
-//! own types only; anywhere else (the network host, a single site, a job with
-//! no scope) it is the network's table alone, exactly as before.
+//! Two tables hold them (hosted tenancy part S5, `docs/design/hosted-tenancy.md`,
+//! "What S5 built"). `item_type` holds the catalogue, the types the kernel and
+//! the plugins ship, and the main site's templates, which its column
+//! `template` marks. `site_item_type` holds every site's own types, the main
+//! site's copies of catalogue types included.
+//!
+//! **A site reads its own type of a name, else the catalogue's; the main site
+//! reads its templates too.** The site is the request's, and the main site
+//! outside a request ([`crate::tenant_scope::write_tenant`]). In Rust that is
+//! [`ItemType::find_by_type`] and [`ItemType::list`]; in SQL it is the database
+//! functions `item_type_of(tenant, type)` and `item_types_of(tenant)`, which a
+//! statement over items joins as
+//! `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`. No other code
+//! reads the two tables: `definitions_read_by_site_test` fails when some does.
+//!
+//! **A write never touches the catalogue.** The first change a site makes to a
+//! catalogue type gives it a copy, which is what changes
+//! ([`ItemType::open_for_write`]); the main site changes a template in place.
+//! [`ItemType::restore`] takes a copy away again.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -64,12 +76,49 @@ pub struct SiteItemType {
     pub item_type: ItemType,
 }
 
-/// A type a site's host sees, with whether the site owns it.
-#[derive(sqlx::FromRow)]
-struct VisibleItemType {
-    own: bool,
+/// A row of `item_type`, with whether it is one of the main site's templates.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SharedItemType {
+    /// Whether only the main site reads the row: a type written there, which a
+    /// new site is given a copy of. A catalogue type otherwise.
+    pub template: bool,
+    /// The type itself.
     #[sqlx(flatten)]
-    item_type: ItemType,
+    pub item_type: ItemType,
+}
+
+/// A type as a site reads it, with the row it is read from.
+#[derive(sqlx::FromRow)]
+pub struct VisibleItemType {
+    /// Whether it is the site's own row (`site_item_type`) and not a shared one.
+    pub own: bool,
+    /// Whether it is a shared row that only the main site reads
+    /// ([`SharedItemType::template`]).
+    pub template: bool,
+    /// The type itself.
+    #[sqlx(flatten)]
+    pub item_type: ItemType,
+}
+
+/// A type opened for a change by [`ItemType::open_for_write`], its row locked.
+pub struct OpenedItemType {
+    /// The site whose own row (`site_item_type`) takes the change; `None` for
+    /// a template of the main site's, whose row is in `item_type`.
+    pub site: Option<Uuid>,
+    /// The row as it stands.
+    pub row: ItemType,
+    /// Whether the row is a copy made just now, in this transaction. A change
+    /// that leaves it as the catalogue has it need not be kept
+    /// ([`OpenedItemType::unchanged_by`]).
+    pub copied: bool,
+}
+
+impl OpenedItemType {
+    /// Whether `written` is a copy made just now that says what the catalogue
+    /// says: the caller then rolls back, and the site goes on without a copy.
+    pub fn unchanged_by(&self, written: &ItemType) -> bool {
+        self.copied && self.row.same_definition(written)
+    }
 }
 
 /// Input for creating a new content type.
@@ -83,12 +132,57 @@ pub struct CreateItemType {
     pub plugin: String,
     pub settings: Option<serde_json::Value>,
     /// The kind of the type's items (see [`ItemType::kind`]); `content` when
-    /// absent. A site's own type is content.
+    /// absent. A type a site writes itself is content.
     #[serde(default = "default_kind")]
     pub kind: String,
 }
 
 impl ItemType {
+    /// Whether `other` defines the type as this does, whatever either records
+    /// of a plugin's declaration ([`crate::content::declared`]).
+    pub fn same_definition(&self, other: &Self) -> bool {
+        let plain = |settings: &serde_json::Value| {
+            let mut settings = settings.clone();
+            crate::content::declared::strip_type_settings(&mut settings);
+            settings
+        };
+        self.label == other.label
+            && self.description == other.description
+            && self.has_title == other.has_title
+            && self.title_label == other.title_label
+            && self.kind == other.kind
+            && plain(&self.settings) == plain(&other.settings)
+    }
+
+    /// Whether an item's search vector (`item_search_vector`) is the same under
+    /// `other` as under this: only then may a change from one to the other
+    /// leave the vectors stored as they are. A field newly limited to see is in
+    /// them until they are built again.
+    pub(crate) fn indexed_as(&self, other: &Self) -> bool {
+        let read = |row: &Self| {
+            let mut settings = row.settings.clone();
+            crate::content::declared::strip_type_settings(&mut settings);
+            ["fields", "search", "has_page", "media"].map(|key| settings.get(key).cloned())
+        };
+        self.kind == other.kind && read(self) == read(other)
+    }
+
+    /// The SHA-256 of the definition, without what is recorded of a plugin's
+    /// declaration: what `template_origin` holds of a copied template.
+    pub fn definition_sha256(&self) -> String {
+        let mut settings = self.settings.clone();
+        crate::content::declared::strip_type_settings(&mut settings);
+        crate::canonical::sha256_hex(&serde_json::json!({
+            "type": self.type_name,
+            "label": self.label,
+            "description": self.description,
+            "has_title": self.has_title,
+            "title_label": self.title_label,
+            "kind": self.kind,
+            "settings": settings,
+        }))
+    }
+
     /// Refuse a written row of kind media whose `settings.media` names no
     /// known source or source field
     /// ([`crate::content::media::check_type_settings`]): what a writer that
@@ -111,15 +205,15 @@ impl ItemType {
 
 impl CreateItemType {
     /// Refuse a kind the registry does not hold, a kind other than content
-    /// on a site's own type (a site's types are not in `item_type`, whose kind
-    /// the database copies onto items), and a media type whose
+    /// on a type `site` writes itself (a copy keeps the kind of what it was
+    /// copied from, which the database holds it to), and a media type whose
     /// `settings.media` names no known source or source field
     /// ([`crate::content::media::check_type_settings`]).
     async fn check_kind(&self, pool: &PgPool, site: Option<Uuid>) -> Result<()> {
         use crate::content::kind::{CONTENT_KIND, kind_exists};
         if site.is_some() && self.kind != CONTENT_KIND {
             anyhow::bail!(
-                "item type '{}': a site's own type is content, not {}",
+                "item type '{}': a type a site writes itself is content, not {}",
                 self.type_name,
                 self.kind
             );
@@ -151,75 +245,78 @@ impl CreateItemType {
     }
 }
 
-/// The columns every network read returns.
-const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, kind";
+/// The columns every read and write of either table returns.
+pub(crate) const ITEM_TYPE_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, kind";
 
-/// The columns every site read and write returns. A site's own type is content.
-pub(crate) const SITE_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, 'content'::text AS kind";
-
-/// The site's own type first, else the network's, in one statement. The
-/// column lists are [`SITE_COLS`] and [`NETWORK_COLS`] written out, so the
-/// statement is one literal.
-const FIND_VISIBLE_SQL: &str = "SELECT * FROM (\
-     SELECT TRUE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
-     COALESCE(settings, '{}'::jsonb) AS settings, 'content'::text AS kind \
-     FROM site_item_type WHERE tenant_id = $1 AND type = $2 \
-     UNION ALL SELECT FALSE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
-     COALESCE(settings, '{}'::jsonb) AS settings, kind \
-     FROM item_type WHERE type = $2\
-     ) visible ORDER BY own DESC LIMIT 1";
+/// The columns a copy takes over as they stand.
+const COPIED_COLS: &str =
+    "type, label, description, has_title, title_label, plugin, settings, kind";
 
 impl ItemType {
-    /// Find a content type by machine name: the request's site's own, else the
-    /// network's.
+    /// Find a content type by machine name, as the request's site reads it: the
+    /// site's own, else the catalogue's (or, on the main site, a template).
     pub async fn find_by_type<'e>(
         pool: impl sqlx::PgExecutor<'e>,
         type_name: &str,
     ) -> Result<Option<Self>> {
-        Ok(Self::find_visible(pool, type_name)
-            .await?
-            .map(|(_owner, row)| row))
+        Self::find_for(pool, crate::tenant_scope::write_tenant(), type_name).await
     }
 
-    /// [`Self::find_by_type`], with the site that owns the type found (`None`
-    /// for a network type).
-    pub async fn find_visible<'e>(
+    /// [`Self::find_by_type`] for the site `tenant`, whatever the scope: what
+    /// a job over items of many sites asks.
+    pub async fn find_for<'e>(
         pool: impl sqlx::PgExecutor<'e>,
-        type_name: &str,
-    ) -> Result<Option<(Option<Uuid>, Self)>> {
-        let Some(site) = crate::tenant_scope::site_host_tenant() else {
-            return Ok(Self::find_network(pool, type_name)
-                .await?
-                .map(|row| (None, row)));
-        };
-        // One statement on a site's host as on a single site (hosted tenancy
-        // part 11): the site's own type first, else the network's.
-        let row = sqlx::query_as::<_, VisibleItemType>(FIND_VISIBLE_SQL)
-            .bind(site)
-            .bind(type_name)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch item type")?;
-        Ok(row.map(|row| (row.own.then_some(site), row.item_type)))
-    }
-
-    /// The network type with this machine name, whatever the request's site.
-    pub async fn find_network<'e>(
-        pool: impl sqlx::PgExecutor<'e>,
+        tenant: Uuid,
         type_name: &str,
     ) -> Result<Option<Self>> {
-        let sql = format!("SELECT {NETWORK_COLS} FROM item_type WHERE type = $1");
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+        Ok(Self::find_with_owner(pool, tenant, type_name)
+            .await?
+            .map(|row| row.item_type))
+    }
+
+    /// [`Self::find_for`], with the row the type is read from. One statement:
+    /// a page that finds the registry's copy expired runs it.
+    pub async fn find_with_owner<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        tenant: Uuid,
+        type_name: &str,
+    ) -> Result<Option<VisibleItemType>> {
+        let sql = format!(
+            "SELECT own, NOT own AND EXISTS (SELECT 1 FROM item_type c \
+                                             WHERE c.type = $2 AND c.template) AS template, \
+                    {ITEM_TYPE_COLS} FROM item_type_of($1, $2)"
+        );
+        sqlx::query_as::<_, VisibleItemType>(AssertSqlSafe(sql))
+            .bind(tenant)
             .bind(type_name)
             .fetch_optional(pool)
             .await
             .context("failed to fetch item type")
     }
 
-    /// `site`'s own type with this machine name.
-    pub async fn find_own(pool: &PgPool, site: Uuid, type_name: &str) -> Result<Option<Self>> {
-        let sql =
-            format!("SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2");
+    /// The row of `item_type` with this machine name, whatever the request's
+    /// site: a catalogue type, or a template of the main site's.
+    pub async fn find_shared<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        let sql = format!("SELECT template, {ITEM_TYPE_COLS} FROM item_type WHERE type = $1");
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(pool)
+            .await
+            .context("failed to fetch item type")
+    }
+
+    /// `site`'s own type with this machine name: one it wrote, or its copy.
+    pub async fn find_own<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
+        site: Uuid,
+        type_name: &str,
+    ) -> Result<Option<Self>> {
+        let sql = format!(
+            "SELECT {ITEM_TYPE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2"
+        );
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(site)
             .bind(type_name)
@@ -228,80 +325,65 @@ impl ItemType {
             .context("failed to fetch site item type")
     }
 
-    /// List all content types the request sees: the network's, and on a
-    /// site's own host that site's own.
+    /// List all content types the request's site reads, each name once.
     ///
     /// `settings` has no `NOT NULL`, and one NULL (a hand edit) would fail the
     /// whole list, so every reload of the content type registry, which is then
     /// the only thing that drops a type deleted elsewhere (B332). The kernel
     /// never writes NULL; read one as the empty object.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let Some(site) = crate::tenant_scope::site_host_tenant() else {
-            return Self::list_network(pool).await;
-        };
+        let sql = format!("SELECT {ITEM_TYPE_COLS} FROM item_types_of($1) ORDER BY label, type");
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(crate::tenant_scope::write_tenant())
+            .fetch_all(pool)
+            .await
+            .context("failed to list item types")
+    }
+
+    /// Every row of `item_type`: the catalogue and the main site's templates.
+    pub async fn list_shared(pool: &PgPool) -> Result<Vec<SharedItemType>> {
+        let sql = format!("SELECT template, {ITEM_TYPE_COLS} FROM item_type ORDER BY label, type");
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .fetch_all(pool)
+            .await
+            .context("failed to list item types")
+    }
+
+    /// Every site's own types, with their owner, or only `site`'s: for the
+    /// registry's reload.
+    pub async fn list_site_owned(pool: &PgPool, site: Option<Uuid>) -> Result<Vec<SiteItemType>> {
         let sql = format!(
-            "SELECT {NETWORK_COLS} FROM item_type \
-             UNION ALL SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 \
-             ORDER BY label"
+            "SELECT tenant_id, {ITEM_TYPE_COLS} FROM site_item_type \
+             WHERE $1::uuid IS NULL OR tenant_id = $1"
         );
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-            .bind(site)
-            .fetch_all(pool)
-            .await
-            .context("failed to list item types")
-    }
-
-    /// The network's types alone.
-    pub async fn list_network(pool: &PgPool) -> Result<Vec<Self>> {
-        let sql = format!("SELECT {NETWORK_COLS} FROM item_type ORDER BY label");
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-            .fetch_all(pool)
-            .await
-            .context("failed to list item types")
-    }
-
-    /// Every type of every site, with its owner, for the registry's reload.
-    pub async fn list_site_owned(pool: &PgPool) -> Result<Vec<SiteItemType>> {
-        let sql = format!("SELECT tenant_id, {SITE_COLS} FROM site_item_type");
         sqlx::query_as::<_, SiteItemType>(AssertSqlSafe(sql))
+            .bind(site)
             .fetch_all(pool)
             .await
             .context("failed to list site item types")
     }
 
-    /// List the network's content types by plugin.
+    /// List the content types of `plugin` the request's site reads.
     pub async fn list_by_plugin(pool: &PgPool, plugin: &str) -> Result<Vec<Self>> {
-        let sql = format!("SELECT {NETWORK_COLS} FROM item_type WHERE plugin = $1 ORDER BY label");
+        let sql = format!(
+            "SELECT {ITEM_TYPE_COLS} FROM item_types_of($1) WHERE plugin = $2 ORDER BY label, type"
+        );
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(crate::tenant_scope::write_tenant())
             .bind(plugin)
             .fetch_all(pool)
             .await
             .context("failed to list item types by plugin")
     }
 
-    /// Create a new content type, the request's site's own on a site's host.
+    /// Create a new content type: the request's site's own on a site's host, a
+    /// template on the main site. An error when the site reads a type of that
+    /// name already ([`Self::insert_if_absent`] answers `None` instead).
     pub async fn create(pool: &PgPool, input: CreateItemType) -> Result<Self> {
-        input
-            .check_kind(pool, crate::tenant_scope::site_host_tenant())
-            .await?;
-        let sql = match crate::tenant_scope::site_host_tenant() {
-            Some(_) => format!(
-                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SITE_COLS}"
-            ),
-            None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {NETWORK_COLS}"
-            ),
-        };
-        Self::bind_input(
-            sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
-            input,
-            crate::tenant_scope::site_host_tenant(),
-        )
-        .fetch_one(pool)
-        .await
-        .context("failed to create item type")
+        let name = input.type_name.clone();
+        Self::insert_if_absent(pool, input)
+            .await?
+            .with_context(|| format!("failed to create item type: '{name}' exists already"))
     }
 
     fn bind_input<'q>(
@@ -327,66 +409,60 @@ impl ItemType {
             .bind(input.title_label)
             .bind(input.plugin)
             .bind(input.settings.unwrap_or(serde_json::json!({})));
-        // A site's own type carries no kind (it is content); a network type
-        // binds its kind after the settings.
+        let query = query.bind(input.kind);
         match site {
             Some(site) => query.bind(site),
-            None => query.bind(input.kind),
+            None => query,
         }
     }
 
-    /// Insert a content type unless a row with its machine name already exists.
+    /// Insert a content type unless the request's site reads one of its machine
+    /// name already: the site's own on a site's host, a template on the main
+    /// site.
     ///
     /// `None` means the name was taken and nothing was written. The database
-    /// decides, not a cache, so a row another process wrote is refused too. On
-    /// a site's host a name the network holds, or the site itself, is taken.
+    /// decides, not a cache, so a row another process wrote is refused too. A
+    /// name another site has, or a template of the main site's, is free on a
+    /// site.
     pub async fn insert_if_absent(pool: &PgPool, input: CreateItemType) -> Result<Option<Self>> {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
         let sql = match site {
             Some(_) => format!(
-                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
-                 WHERE NOT EXISTS (SELECT 1 FROM item_type WHERE type = $1) \
-                 ON CONFLICT (tenant_id, type) DO NOTHING RETURNING {SITE_COLS}"
+                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, kind, tenant_id) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 \
+                 WHERE NOT EXISTS (SELECT 1 FROM item_type_of($9, $1)) \
+                 ON CONFLICT (tenant_id, type) DO NOTHING RETURNING {ITEM_TYPE_COLS}"
             ),
             None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-                 ON CONFLICT (type) DO NOTHING RETURNING {NETWORK_COLS}"
+                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind, template) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, TRUE \
+                 WHERE NOT EXISTS (SELECT 1 FROM item_type_of(NULL, $1)) \
+                 ON CONFLICT (type) DO NOTHING RETURNING {ITEM_TYPE_COLS}"
             ),
         };
-        let taken_by_site = site.is_none();
-        let inserted = Self::bind_input(
+        Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
             site,
         )
         .fetch_optional(pool)
-        .await;
-        match inserted {
-            Ok(row) => Ok(row),
-            // A network name a site already owns is taken, as a site's own
-            // name is on the site (`site_item_type_no_shadow`).
-            Err(sqlx::Error::Database(e))
-                if taken_by_site && e.code().as_deref() == Some("23505") =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e).context("failed to insert item type"),
-        }
+        .await
+        .context("failed to insert item type")
     }
 
     /// Create or update a content type (upsert).
     ///
     /// On conflict this replaces the label, description and the whole
     /// `settings` column, `fields` included. Only for callers that mean to
-    /// overwrite a definition:
-    /// [`ContentTypeRegistry::replace`](crate::content::ContentTypeRegistry::replace)
-    /// (config import writes through [`Self::import_replace`]). Plugin
-    /// registration does not: it merges into what an admin saved
-    /// ([`crate::content::declared`]). On a site's host it writes the site's
-    /// own type, and fails for a name the network holds.
+    /// overwrite a definition: a fixture that puts a shared type into a known
+    /// shape ([`ContentTypeRegistry::replace`](crate::content::ContentTypeRegistry::replace)).
+    /// Config import writes through [`Self::import_replace`], and plugin
+    /// registration merges into what an admin saved ([`crate::content::declared`]).
+    ///
+    /// It writes the row it names and makes no copy: a site's own type on a
+    /// site's host, elsewhere the row of `item_type`, which every site without
+    /// a type of its own then reads (a new row is a catalogue type).
     pub async fn upsert(pool: &PgPool, input: CreateItemType) -> Result<Self> {
         Self::upsert_with(pool, input, true).await
     }
@@ -414,7 +490,7 @@ impl ItemType {
         if kind == type_name || !crate::content::kind::is_kernels_own(type_name) {
             return Ok(None);
         }
-        let stored = Self::find_network(pool, type_name).await?;
+        let stored = Self::find_by_type(pool, type_name).await?;
         Ok(stored.filter(|t| t.kind == type_name).map(|_| {
             format!(
                 "item type '{type_name}' is the kernel's own, of kind '{type_name}', and cannot \
@@ -427,86 +503,450 @@ impl ItemType {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
-        let row = Self::upsert_in(&mut tx, input, site, set_kind).await?;
+        let row = Self::upsert_in(&mut tx, input, site, set_kind, false).await?;
         tx.commit()
             .await
             .context("failed to commit the type write")?;
         Ok(row)
     }
 
-    /// Config import's write of a whole type: [`Self::upsert`], in one
-    /// transaction that first locks the stored row (the site's own on a
-    /// site's host, the network's elsewhere), refuses a write that would
-    /// drop a field holding values ([`crate::content::type_import::refuse_dropping_held`]),
+    /// Config import's write of a whole type into the request's site, in one
+    /// transaction that first locks the stored row ([`Self::open_for_write`]),
+    /// refuses a write that would drop a field holding values
+    /// ([`crate::content::type_import::refuse_dropping_held`]),
     /// and keeps the stored record of what a plugin last declared
     /// ([`crate::content::declared::carry_records`]). A record the input
     /// carries is never written: it is the kernel's bookkeeping, not config.
+    ///
+    /// A file that says what the catalogue says makes no copy: a site that
+    /// imports another's shipped type goes on reading it as shipped.
+    ///
+    /// A file that changes what a search finds of the type's items (a field it
+    /// limits to see, above all) builds their search vectors again in the same
+    /// transaction, so no search finds an item by words it no longer shows.
     pub async fn import_replace(pool: &PgPool, mut input: CreateItemType) -> Result<Self> {
-        let site = crate::tenant_scope::site_host_tenant();
-        input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
-        let stored = Self::lock_own(&mut tx, site, &input.type_name).await?;
         let mut settings = input
             .settings
             .take()
             .unwrap_or_else(|| serde_json::json!({}));
         crate::content::declared::strip_type_settings(&mut settings);
-        if let Some(stored) = &stored {
-            if stored.kind == crate::content::kind::PROFILE_KIND {
+        let opened = Self::open_for_write(&mut tx, &input.type_name).await?;
+        let site = match &opened {
+            Some(opened) => opened.site,
+            None => crate::tenant_scope::site_host_tenant(),
+        };
+        if let Some(opened) = &opened {
+            if opened.row.kind == crate::content::kind::PROFILE_KIND {
                 crate::content::profile_kind::refuse_changing_own_fields(
-                    &stored.settings,
+                    &opened.row.settings,
                     &settings,
                 )?;
             }
-            crate::content::type_import::refuse_dropping_held(&mut tx, site, stored, &settings)
-                .await?;
-            crate::content::declared::carry_records(&stored.settings, &mut settings);
+            crate::content::type_import::refuse_dropping_held(
+                &mut tx,
+                crate::tenant_scope::write_tenant(),
+                &opened.row,
+                &settings,
+            )
+            .await?;
+            crate::content::declared::carry_records(&opened.row.settings, &mut settings);
         }
         input.settings = Some(settings);
-        let row = Self::upsert_in(&mut tx, input, site, true).await?;
+        // What the kind of an own type may be is what it was opened as; a new
+        // one a site writes is content.
+        let new_on = if opened.is_some() { None } else { site };
+        input.check_kind(pool, new_on).await?;
+        // A name nobody opened becomes a template of the main site's.
+        let row = Self::upsert_in(&mut tx, input, site, true, true).await?;
+        let Some(opened) = opened else {
+            // A new type has no items.
+            tx.commit()
+                .await
+                .context("failed to commit the type write")?;
+            return Ok(row);
+        };
+        if opened.unchanged_by(&row) {
+            tx.rollback().await.context("failed to undo a type write")?;
+            return Ok(opened.row);
+        }
+        let reindexed = !opened.row.indexed_as(&row);
+        if reindexed {
+            crate::search::reindex_type_in(
+                &mut tx,
+                Some(crate::tenant_scope::write_tenant()),
+                &row.type_name,
+            )
+            .await?;
+        }
         tx.commit()
             .await
             .context("failed to commit the type write")?;
+        if reindexed {
+            crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        }
         Ok(row)
     }
 
-    /// The type `type_name` this scope writes (the site's own on a site's
-    /// host, the network's elsewhere), its row locked until `conn`'s
+    /// The type `type_name` of the request's site opened for a change, its row
+    /// locked until `conn`'s transaction ends; `None` when the site reads no
+    /// type of that name.
+    ///
+    /// The site's own row where it has one. For a catalogue type this first
+    /// gives the site a copy, of the same kind and still the plugin's, so the
+    /// catalogue's row stays as shipped and no other site sees the change (copy
+    /// on write). A template of the main site's is changed in place.
+    ///
+    /// The row of `item_type` is locked before the site's own
+    /// (`hold_shared`), a template on the main site for the change and any
+    /// other `FOR SHARE`: a plugin's declaration waits, and no other site's item
+    /// save or change does. Of two first changes on one site the second waits at
+    /// the copy, for the row the first wrote.
+    ///
+    /// The caller writes the row named by [`OpenedItemType::site`] in the same
+    /// transaction, and rolls back when that changed nothing
+    /// ([`OpenedItemType::unchanged_by`]).
+    pub async fn open_for_write(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<OpenedItemType>> {
+        let tenant = crate::tenant_scope::write_tenant();
+        let shared = Self::hold_for_site(conn, tenant, type_name).await?;
+        if let Some(row) = Self::lock_own(conn, tenant, type_name).await? {
+            return Ok(Some(OpenedItemType {
+                site: Some(tenant),
+                row,
+                copied: false,
+            }));
+        }
+        match shared {
+            Some(shared) if !shared.template => {}
+            Some(shared) if tenant == crate::models::tenant::DEFAULT_TENANT_ID => {
+                return Ok(Some(OpenedItemType {
+                    site: None,
+                    row: shared.item_type,
+                    copied: false,
+                }));
+            }
+            _ => return Ok(None),
+        }
+        let copied = Self::copy_to_site_in(conn, tenant, type_name).await?;
+        // `false`: another request copied it since the look above.
+        let row = Self::lock_own(conn, tenant, type_name)
+            .await?
+            .with_context(|| format!("the copy of item type '{type_name}' went away"))?;
+        Ok(Some(OpenedItemType {
+            site: Some(tenant),
+            row,
+            copied,
+        }))
+    }
+
+    /// Give `site` its own copy of the row `item_type` holds as `type_name`,
+    /// as it stands, unless it has a type of that name: whether it was given
+    /// one.
+    pub async fn copy_to_site_in(
+        conn: &mut sqlx::PgConnection,
+        site: Uuid,
+        type_name: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "INSERT INTO site_item_type (tenant_id, {COPIED_COLS}) \
+             SELECT $1, {COPIED_COLS} FROM item_type WHERE type = $2 \
+             ON CONFLICT (tenant_id, type) DO NOTHING"
+        );
+        let result = sqlx::query(AssertSqlSafe(sql))
+            .bind(site)
+            .bind(type_name)
+            .execute(&mut *conn)
+            .await
+            .context("failed to copy the item type to the site")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Write `template` over the type of its name `site` has of its own, on
+    /// `conn`. The values its items hold stay, those of a field it no longer has
+    /// among them.
+    ///
+    /// # Errors
+    ///
+    /// When the site has none, or one of another kind, or the statement fails.
+    pub(crate) async fn replace_own_in(
+        conn: &mut sqlx::PgConnection,
+        site: Uuid,
+        template: &Self,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE site_item_type SET label = $3, description = $4, has_title = $5, \
+                title_label = $6, plugin = $7, settings = $8 \
+             WHERE tenant_id = $1 AND type = $2 AND kind = $9",
+        )
+        .bind(site)
+        .bind(&template.type_name)
+        .bind(&template.label)
+        .bind(&template.description)
+        .bind(template.has_title)
+        .bind(&template.title_label)
+        .bind(&template.plugin)
+        .bind(&template.settings)
+        .bind(&template.kind)
+        .execute(&mut *conn)
+        .await
+        .context("failed to replace the site's item type")?;
+        anyhow::ensure!(
+            result.rows_affected() > 0,
+            "the site has no item type '{}' of the kind {}",
+            template.type_name,
+            template.kind
+        );
+        Ok(())
+    }
+
+    /// Every template, by name, on `conn`: what a new site is given a copy of.
+    pub(crate) async fn templates_in(conn: &mut sqlx::PgConnection) -> Result<Vec<Self>> {
+        let sql = format!("SELECT {ITEM_TYPE_COLS} FROM item_type WHERE template ORDER BY type");
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to read the main site's templates")
+    }
+
+    /// `tenant`'s own type `type_name`, its row locked until `conn`'s
     /// transaction ends.
     async fn lock_own(
         conn: &mut sqlx::PgConnection,
-        site: Option<Uuid>,
+        tenant: Uuid,
         type_name: &str,
     ) -> Result<Option<Self>> {
-        let row = match site {
-            Some(site) => {
-                let sql = format!(
-                    "SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2 FOR UPDATE"
-                );
-                sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-                    .bind(site)
-                    .bind(type_name)
-                    .fetch_optional(&mut *conn)
-                    .await
-            }
-            None => {
-                let sql =
-                    format!("SELECT {NETWORK_COLS} FROM item_type WHERE type = $1 FOR UPDATE");
-                sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-                    .bind(type_name)
-                    .fetch_optional(&mut *conn)
-                    .await
-            }
-        };
-        row.context("failed to lock the item type")
+        let sql = format!(
+            "SELECT {ITEM_TYPE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2 FOR UPDATE"
+        );
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(tenant)
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to lock the item type")
     }
 
-    /// [`Self::upsert_with`]'s statement, in the caller's transaction.
+    /// The main site's template `type_name`, its row locked until `conn`'s
+    /// transaction ends; `None` for any other name.
+    async fn lock_template(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        let sql = format!(
+            "SELECT template, {ITEM_TYPE_COLS} FROM item_type \
+             WHERE type = $1 AND template FOR UPDATE"
+        );
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to lock the item type")
+    }
+
+    /// The row of `item_type` named `type_name`, kept from any change until
+    /// `conn`'s transaction ends, while others may hold it too.
+    ///
+    /// Whoever writes a site's own type and the row of `item_type`, or whose
+    /// write a trigger checks against that row, locks the row of `item_type`
+    /// first and the site's after it, as plugin registration does
+    /// ([`Self::lock_shared`], then [`Self::lock_copies`]). The advisory locks
+    /// (96, 2) and (96, 1) come before both, in that order.
+    pub(crate) async fn hold_shared(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        let sql =
+            format!("SELECT template, {ITEM_TYPE_COLS} FROM item_type WHERE type = $1 FOR SHARE");
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to hold the item type")
+    }
+
+    /// [`Self::hold_shared`] for a write by `tenant`: a template, which the main
+    /// site changes in place, is locked for that at once on the main site, so
+    /// that two changes there never both hold it and wait for each other.
+    async fn hold_for_site(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        if tenant == crate::models::tenant::DEFAULT_TENANT_ID
+            && let Some(row) = Self::lock_template(conn, type_name).await?
+        {
+            return Ok(Some(row));
+        }
+        Self::hold_shared(conn, type_name).await
+    }
+
+    /// Take the shared side of the lock a statement deleting sites takes alone,
+    /// before it locks a row (`tenant_delete_waits_for_grants`): that statement
+    /// takes every type of its sites, each after the site's row, so a write that
+    /// holds a type and waits for a site's row waits for the whole of it instead.
+    pub(crate) async fn wait_for_site_deletions(conn: &mut sqlx::PgConnection) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 1)")
+            .execute(&mut *conn)
+            .await
+            .context("failed to wait for the sites being deleted")?;
+        Ok(())
+    }
+
+    /// The row of `item_type` named `type_name`, locked until `conn`'s
+    /// transaction ends: what plugin registration merges a declaration into
+    /// ([`crate::content::declared`]).
+    pub(crate) async fn lock_shared(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        let sql =
+            format!("SELECT template, {ITEM_TYPE_COLS} FROM item_type WHERE type = $1 FOR UPDATE");
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to lock the item type")
+    }
+
+    /// Make the main site's template `type_name` the catalogue's type `plugin`
+    /// declares as `def`, on `conn`, and answer the catalogue's row: the main
+    /// site keeps the template as its own copy, from now on the plugin's, so the
+    /// declaration is merged into it as into any copy. So is a site's copy of the
+    /// template the site never changed; one it changed stays the site's alone.
+    /// Every site without a type of the name reads the plugin's, and its
+    /// `system` role may create it.
+    pub(crate) async fn template_into_catalogue_in(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+        plugin: &str,
+        def: &trovato_sdk::types::ContentTypeDefinition,
+    ) -> Result<Self> {
+        let main = crate::models::tenant::DEFAULT_TENANT_ID;
+        Self::copy_to_site_in(conn, main, type_name).await?;
+        let origins: std::collections::HashMap<Uuid, String> = sqlx::query_as(
+            "SELECT tenant_id, template_sha256 FROM template_origin \
+             WHERE kind = 'item_type' AND template_id = $1",
+        )
+        .bind(type_name)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read where the sites' copies came from")?
+        .into_iter()
+        .collect();
+        let sql = format!(
+            "SELECT tenant_id, {ITEM_TYPE_COLS} FROM site_item_type \
+             WHERE type = $1 ORDER BY tenant_id FOR UPDATE"
+        );
+        let own: Vec<SiteItemType> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to lock the sites' own types")?;
+        let keep: Vec<Uuid> = own
+            .iter()
+            .filter(|s| {
+                s.tenant_id == main
+                    || origins.get(&s.tenant_id) == Some(&s.item_type.definition_sha256())
+            })
+            .map(|s| s.tenant_id)
+            .collect();
+        sqlx::query(
+            "UPDATE site_item_type SET plugin = $3 WHERE tenant_id = ANY($1) AND type = $2",
+        )
+        .bind(&keep)
+        .bind(type_name)
+        .bind(plugin)
+        .execute(&mut *conn)
+        .await
+        .context("failed to keep the sites' copies of the type")?;
+        let shipped = Self::declared_by(plugin, def);
+        let row = Self::put_shipped_in(conn, &shipped).await?;
+        sqlx::query("SELECT grant_system_create($1)")
+            .bind(type_name)
+            .execute(&mut *conn)
+            .await
+            .context("failed to grant the sites their new type")?;
+        Ok(row)
+    }
+
+    /// The type `plugin` declares as `def`, as a first registration stores it.
+    pub(crate) fn declared_by(
+        plugin: &str,
+        def: &trovato_sdk::types::ContentTypeDefinition,
+    ) -> Self {
+        Self {
+            type_name: def.machine_name.clone(),
+            label: def.label.clone(),
+            description: Some(def.description.clone()),
+            has_title: true,
+            title_label: def
+                .title_label
+                .as_deref()
+                .and_then(crate::content::normalize_label)
+                .or_else(|| Some(crate::content::declared::DEFAULT_TITLE_LABEL.to_string())),
+            plugin: plugin.to_string(),
+            settings: crate::content::declared::new_type_settings(def),
+            kind: default_kind(),
+        }
+    }
+
+    /// Write `shipped` over the row `item_type` holds of its name, on `conn`: the
+    /// catalogue's again, whatever it was. Its kind is not written.
+    pub(crate) async fn put_shipped_in(
+        conn: &mut sqlx::PgConnection,
+        shipped: &Self,
+    ) -> Result<Self> {
+        let sql = format!(
+            "UPDATE item_type SET template = FALSE, plugin = $2, label = $3, description = $4, \
+                has_title = $5, title_label = $6, settings = $7 \
+             WHERE type = $1 RETURNING {ITEM_TYPE_COLS}"
+        );
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(&shipped.type_name)
+            .bind(&shipped.plugin)
+            .bind(&shipped.label)
+            .bind(&shipped.description)
+            .bind(shipped.has_title)
+            .bind(&shipped.title_label)
+            .bind(&shipped.settings)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to write the type as shipped")
+    }
+
+    /// Every site's copy of the type `type_name` that is still `plugin`'s, its
+    /// row locked, in the order of the sites: what a plugin's declaration is
+    /// merged into as it is into the catalogue's row. A type of the name a site
+    /// wrote itself names no plugin and is not among them.
+    pub(crate) async fn lock_copies(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+        plugin: &str,
+    ) -> Result<Vec<SiteItemType>> {
+        let sql = format!(
+            "SELECT tenant_id, {ITEM_TYPE_COLS} FROM site_item_type \
+             WHERE type = $1 AND plugin = $2 ORDER BY tenant_id FOR UPDATE"
+        );
+        sqlx::query_as::<_, SiteItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .bind(plugin)
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to lock the sites' copies of an item type")
+    }
+
+    /// [`Self::upsert_with`]'s statement, in the caller's transaction. A new
+    /// row of `item_type` is a template of the main site's when `template`; a
+    /// stored one stays what it is.
     async fn upsert_in(
         conn: &mut sqlx::PgConnection,
         input: CreateItemType,
         site: Option<Uuid>,
         set_kind: bool,
+        template: bool,
     ) -> Result<Self> {
         let type_name = input.type_name.clone();
         let kind_update = if set_kind {
@@ -516,22 +956,22 @@ impl ItemType {
         };
         let sql = match site {
             Some(_) => format!(
-                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, kind, tenant_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (tenant_id, type) DO UPDATE SET \
                     label = EXCLUDED.label, description = EXCLUDED.description, \
                     has_title = EXCLUDED.has_title, title_label = EXCLUDED.title_label, \
-                    settings = EXCLUDED.settings \
-                 RETURNING {SITE_COLS}"
+                    settings = EXCLUDED.settings{kind_update} \
+                 RETURNING {ITEM_TYPE_COLS}"
             ),
             None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind, template) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, {template}) \
                  ON CONFLICT (type) DO UPDATE SET \
                     label = EXCLUDED.label, description = EXCLUDED.description, \
                     has_title = EXCLUDED.has_title, title_label = EXCLUDED.title_label, \
                     settings = EXCLUDED.settings{kind_update} \
-                 RETURNING {NETWORK_COLS}"
+                 RETURNING {ITEM_TYPE_COLS}"
             ),
         };
         // A stored media type keeps its kind through an upsert that does not
@@ -549,7 +989,7 @@ impl ItemType {
                 if db.constraint() == Some(crate::content::kind::KIND_CHANGE_CONSTRAINT) =>
             {
                 anyhow::anyhow!(
-                    "the kind of item type '{type_name}' cannot change: it has items ({})",
+                    "the kind of item type '{type_name}' cannot change ({})",
                     db.message()
                 )
             }
@@ -561,7 +1001,7 @@ impl ItemType {
 
     /// Create or update a content type a plugin declares, in one statement.
     ///
-    /// A plugin's types are the network's, whatever the scope. `input.settings`
+    /// A plugin's types are the catalogue's, whatever the scope. `input.settings`
     /// is bound as `$7` and must be the declaration's
     /// `{"fields": [...]}` object. A new row is written with it as given. On
     /// conflict, `merged_settings_sql` is the expression the existing row's
@@ -586,7 +1026,7 @@ impl ItemType {
                 title_label = COALESCE($5, item_type.title_label, 'Title'),
                 settings = {merged_settings_sql}
             WHERE item_type.kind = 'content'
-            RETURNING {NETWORK_COLS}
+            RETURNING {ITEM_TYPE_COLS}
             "#
         );
         let item_type = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
@@ -612,17 +1052,6 @@ impl ItemType {
         Ok(item_type)
     }
 
-    /// The network type `type_name`, its row locked until `conn`'s
-    /// transaction ends: what plugin registration merges a declaration into
-    /// ([`crate::content::declared`]). A plugin's types are the network's,
-    /// whatever the scope.
-    pub(crate) async fn lock_network(
-        conn: &mut sqlx::PgConnection,
-        type_name: &str,
-    ) -> Result<Option<Self>> {
-        Self::lock_own(conn, None, type_name).await
-    }
-
     /// Insert a type a plugin declares for the first time, as `input` gives
     /// it, unless a row of that name exists: `None` then, and the caller
     /// merges into the row instead.
@@ -634,7 +1063,7 @@ impl ItemType {
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
              VALUES ($1, $2, $3, $4, COALESCE($5, 'Title'), $6, $7::jsonb) \
              ON CONFLICT (type) DO NOTHING \
-             RETURNING {NETWORK_COLS}"
+             RETURNING {ITEM_TYPE_COLS}"
         );
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(&input.type_name)
@@ -649,29 +1078,39 @@ impl ItemType {
             .context("failed to insert a plugin-declared item type")
     }
 
-    /// Write a plugin's merged declaration into the network type
-    /// `type_name`, locked by [`Self::lock_network`] in the same
-    /// transaction. `plugin` and `kind` stay as the row has them.
+    /// Write a plugin's merged declaration into the type `type_name`, locked by
+    /// the caller in the same transaction: `site`'s copy ([`Self::lock_copies`]),
+    /// or the catalogue's row ([`Self::lock_shared`]) for `None`. `plugin` and
+    /// `kind` stay as the row has them.
     pub(crate) async fn write_plugin_merge(
         conn: &mut sqlx::PgConnection,
         type_name: &str,
+        site: Option<Uuid>,
         label: &str,
         description: Option<&str>,
         title_label: Option<&str>,
         settings: &serde_json::Value,
     ) -> Result<Self> {
+        let (table, of_site) = match site {
+            Some(_) => ("site_item_type", " AND tenant_id = $6"),
+            None => ("item_type", ""),
+        };
         let sql = format!(
-            "UPDATE item_type SET label = $2, description = $3, has_title = true, \
-                title_label = COALESCE($4, item_type.title_label, 'Title'), settings = $5 \
-             WHERE type = $1 AND kind = 'content' \
-             RETURNING {NETWORK_COLS}"
+            "UPDATE {table} SET label = $2, description = $3, has_title = true, \
+                title_label = COALESCE($4, {table}.title_label, 'Title'), settings = $5 \
+             WHERE type = $1 AND kind = 'content'{of_site} \
+             RETURNING {ITEM_TYPE_COLS}"
         );
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+        let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
             .bind(label)
             .bind(description)
             .bind(title_label)
-            .bind(settings)
+            .bind(settings);
+        if let Some(site) = site {
+            query = query.bind(site);
+        }
+        query
             .fetch_optional(&mut *conn)
             .await
             .context("failed to write a plugin's declaration")?
@@ -682,12 +1121,49 @@ impl ItemType {
             })
     }
 
-    /// Delete a content type: the request's site's own on a site's host (never
-    /// a network type), the network's elsewhere.
+    /// Put the catalogue type `type_name` back as shipped on the request's site:
+    /// its own copy goes, and its items are of the catalogue's type again, with
+    /// every value they hold kept. `false`, changing nothing, when the site has
+    /// no copy, or no shipped type covers it (`Self::changed_by` lists those it
+    /// may). The site's grants for the type stay: it still has the type.
     ///
-    /// The type's permissions leave the roles that held them in the same
-    /// transaction ([`crate::models::Role::revoke_type_permissions`]), so a
+    /// # Errors
+    ///
+    /// When a rule of the shipped type cannot hold for the values stored (a
+    /// field the copy made not unique), or a statement fails.
+    pub async fn restore(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let mut tx = pool.begin().await.context("failed to begin")?;
+        Self::wait_for_site_deletions(&mut tx).await?;
+        Self::hold_shared(&mut tx, type_name).await?;
+        let result = sqlx::query(
+            "DELETE FROM site_item_type s USING item_type c \
+             WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
+               AND (NOT c.template OR s.tenant_id = $3)",
+        )
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(type_name)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&mut *tx)
+        .await
+        .context("failed to put the item type back as shipped")?;
+        tx.commit().await.context("failed to commit")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Delete a content type: the request's site's own, which puts a catalogue
+    /// type back as shipped where the site had changed one; on the main site,
+    /// when it has none of its own, the row of `item_type`.
+    ///
+    /// The type's permissions leave the roles of the sites that have no type of
+    /// that name left, in the same transaction
+    /// ([`crate::models::Role::revoke_type_permissions`]), so a
     /// type made later under its name starts with no grant.
+    ///
+    /// # Errors
+    ///
+    /// On the main site, when it has no type of its own of the name and the
+    /// code ships one: every site reads that row, and the next start would
+    /// write a plugin's again. Or when the type has items, or a statement fails.
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
         let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
@@ -701,47 +1177,45 @@ impl ItemType {
                 .await
                 .context("failed to wait for the sites being made")?;
         }
-        // The side of the lock a type's deletion takes before it touches a
-        // grant: a statement deleting sites waits for this, or this for it
-        // (`item_type_revoke_system_create`).
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 1)")
+        // Before it touches a grant, as `item_type_revoke_system_create` does.
+        Self::wait_for_site_deletions(&mut tx).await?;
+        let tenant = crate::tenant_scope::write_tenant();
+        let shared = Self::hold_for_site(&mut tx, tenant, type_name).await?;
+        let own = sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
+            .bind(tenant)
+            .bind(type_name)
             .execute(&mut *tx)
             .await
-            .context("failed to lock the grants")?;
-        let result = match site {
-            Some(site) => {
-                sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
-                    .bind(site)
-                    .bind(type_name)
-                    .execute(&mut *tx)
-                    .await
-            }
-            None => {
-                sqlx::query("DELETE FROM item_type WHERE type = $1")
-                    .bind(type_name)
-                    .execute(&mut *tx)
-                    .await
+            .context("failed to delete item type")?;
+        let mut deleted = own.rows_affected();
+        if site.is_none() && deleted == 0 {
+            deleted = sqlx::query("DELETE FROM item_type WHERE type = $1 AND template")
+                .bind(type_name)
+                .execute(&mut *tx)
+                .await
+                .context("failed to delete item type")?
+                .rows_affected();
+            if deleted == 0 && shared.is_some() {
+                anyhow::bail!(
+                    "item type '{type_name}' is shipped with the software and this site has not \
+                     changed it, so there is nothing of the site's to delete"
+                );
             }
         }
-        .context("failed to delete item type")?;
         crate::models::Role::revoke_type_permissions(&mut *tx, type_name, site).await?;
         tx.commit().await.context("failed to commit")?;
 
-        Ok(result.rows_affected() > 0)
+        Ok(deleted > 0)
     }
 
-    /// Check if a content type exists for the request: the site's own or the
-    /// network's.
+    /// Whether the request's site reads a type of this name.
     pub async fn exists(pool: &PgPool, type_name: &str) -> Result<bool> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-             OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
-        )
-        .bind(type_name)
-        .bind(crate::tenant_scope::site_host_tenant())
-        .fetch_one(pool)
-        .await
-        .context("failed to check item type existence")?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($1, $2))")
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(type_name)
+            .fetch_one(pool)
+            .await
+            .context("failed to check item type existence")?;
 
         Ok(exists)
     }
@@ -753,18 +1227,46 @@ impl ItemType {
 mod tests {
     use super::*;
 
-    /// The one-statement lookup selects exactly the columns the other reads
-    /// do, from each table, so a column added to one list cannot be missed.
+    /// A copy that says what the catalogue says is the same definition,
+    /// whatever record of a plugin's declaration either holds.
     #[test]
-    fn the_visible_lookup_selects_the_shared_column_lists() {
-        assert_eq!(
-            FIND_VISIBLE_SQL,
-            format!(
-                "SELECT * FROM (SELECT TRUE AS own, {SITE_COLS} FROM site_item_type \
-                 WHERE tenant_id = $1 AND type = $2 UNION ALL SELECT FALSE AS own, \
-                 {NETWORK_COLS} FROM item_type WHERE type = $2) visible ORDER BY own DESC LIMIT 1"
-            )
-        );
+    fn the_record_of_a_declaration_is_no_difference() {
+        let shipped = ItemType {
+            type_name: "page".into(),
+            label: "Page".into(),
+            description: None,
+            has_title: true,
+            title_label: None,
+            plugin: "core".into(),
+            settings: serde_json::json!({ "fields": [], "declared": { "label": "Page" } }),
+            kind: "content".into(),
+        };
+        let mut copy = shipped.clone();
+        copy.settings = serde_json::json!({ "fields": [] });
+        assert!(shipped.same_definition(&copy));
+        copy.label = "Our page".into();
+        assert!(!shipped.same_definition(&copy));
+    }
+
+    /// A media item is found by the name of the file its source field holds, so
+    /// a type with another source field needs its vectors built again; one with
+    /// another label does not.
+    #[test]
+    fn another_source_field_is_another_search_vector() {
+        let of = |label: &str, source: &str| ItemType {
+            type_name: "image".into(),
+            label: label.into(),
+            description: None,
+            has_title: true,
+            title_label: None,
+            plugin: "core".into(),
+            settings: serde_json::json!({
+                "fields": [], "media": { "source": "image", "source_field": source },
+            }),
+            kind: "media".into(),
+        };
+        assert!(of("Image", "file").indexed_as(&of("Picture", "file")));
+        assert!(!of("Image", "file").indexed_as(&of("Image", "scan")));
     }
 
     #[test]

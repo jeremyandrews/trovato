@@ -24,8 +24,8 @@ BEGIN;
 -- The name the type has: `translation` or `profile`.
 SET LOCAL rename.old = 'translation';
 -- The type's new machine name: lower case letters, digits and underscores, at
--- most 32 characters, not in use. And whose type it is: '' for the network's,
--- or the machine name of the site.
+-- most 32 characters, not in use. And whose type it is: '' for the main site's,
+-- with every copy other sites have of it, or the machine name of the site.
 SET LOCAL rename.new = 'article_translation';
 SET LOCAL rename.site = '';
 
@@ -34,7 +34,7 @@ DECLARE
     old  CONSTANT TEXT := current_setting('rename.old');
     new  CONSTANT TEXT := current_setting('rename.new');
     of   CONSTANT TEXT := current_setting('rename.site');
-    site UUID;  -- NULL: the network's type, so every site's rows
+    site UUID;  -- NULL: the main site's type, so every site's rows and copies
     n    BIGINT;
     groups BIGINT;
 BEGIN
@@ -52,7 +52,8 @@ BEGIN
     -- a site's type only where no other site has groups of the name.
     IF site IS NOT NULL
        AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
-       AND EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND tenant_id <> site) THEN
+       AND (EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND tenant_id <> site)
+            OR EXISTS (SELECT 1 FROM item_type WHERE type = old AND kind = 'content')) THEN
         RAISE EXCEPTION 'the group type "%" is the network''s and governs the groups of other sites too: renamed for the site "%" alone, its groups there or those of the others would lose their rules', old, of
             USING HINT = 'Rename or delete the type of that name on the other sites by hand first, with their groups in mind; nothing was changed.';
     END IF;
@@ -87,13 +88,19 @@ BEGIN
         CREATE TEMP TABLE renamed ON COMMIT DROP AS SELECT * FROM item_type WHERE type = old;
         UPDATE renamed SET type = new;
         INSERT INTO item_type SELECT * FROM renamed;
+        GET DIAGNOSTICS n = ROW_COUNT;
+        -- Where every site has its own types already, those of the other sites are
+        -- copies of it, and every item is renamed below.
+        CREATE TEMP TABLE renamed_copies ON COMMIT DROP AS SELECT * FROM site_item_type WHERE type = old;
+        UPDATE renamed_copies SET type = new;
+        INSERT INTO site_item_type SELECT * FROM renamed_copies;
     ELSE
         CREATE TEMP TABLE renamed ON COMMIT DROP AS
             SELECT * FROM site_item_type WHERE type = old AND tenant_id = site;
         UPDATE renamed SET type = new;
         INSERT INTO site_item_type SELECT * FROM renamed;
+        GET DIAGNOSTICS n = ROW_COUNT;
     END IF;
-    GET DIAGNOSTICS n = ROW_COUNT;
     IF n <> 1 THEN
         RAISE EXCEPTION 'there is no type "%" to rename here', old;
     END IF;
@@ -102,6 +109,9 @@ BEGIN
     UPDATE item_unique SET item_type = new
         WHERE item_type = old AND (site IS NULL OR tenant_id = site);
     UPDATE search_field_config SET bundle = new WHERE site IS NULL AND bundle = old;
+    INSERT INTO search_field_config (id, bundle, field_name, weight)
+        SELECT gen_random_uuid(), new, field_name, weight FROM search_field_config
+        WHERE site IS NOT NULL AND bundle = old;
     INSERT INTO lens_config (item_type, lens, config, changed)
         SELECT new, lens, config, changed FROM lens_config WHERE item_type = old;
 
@@ -122,12 +132,25 @@ BEGIN
                OR p.permission ~ ('^(view|edit) field ' || old || ' '));
 
     IF site IS NULL THEN
+        DELETE FROM site_item_type WHERE type = old;
         DELETE FROM item_type WHERE type = old;
     ELSE
         DELETE FROM site_item_type WHERE type = old AND tenant_id = site;
     END IF;
     DELETE FROM lens_config WHERE item_type = old
-        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old);
+        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old)
+        AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = old);
+
+    -- Where a site's copy of it came from, in a release that keeps that.
+    IF to_regclass('template_origin') IS NOT NULL THEN
+        IF site IS NULL THEN
+            EXECUTE 'UPDATE template_origin SET template_id = $1
+                     WHERE kind = ''item_type'' AND template_id = $2' USING new, old;
+        ELSE
+            EXECUTE 'DELETE FROM template_origin
+                     WHERE kind = ''item_type'' AND template_id = $1 AND tenant_id = $2' USING old, site;
+        END IF;
+    END IF;
 
     -- Fields of any type that refer to items of it.
     UPDATE item_type t SET settings = jsonb_set(t.settings, '{fields}', (
@@ -166,7 +189,8 @@ BEGIN
             FROM jsonb_array_elements(config -> 'content_types') WITH ORDINALITY x(v, i)))
         WHERE config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
           AND (site IS NULL OR tenant_id = site
-               OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old)));
+               OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old)
+                   AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = old)));
     -- A group type of the network that still holds another site's type of the old
     -- name holds this one beside it, or its groups here lose what they hold.
     IF site IS NOT NULL THEN
@@ -194,7 +218,8 @@ BEGIN
                      SELECT $1, source_field, target_field, enabled
                      FROM doc_ingest_mapping WHERE item_type = $2' USING new, old;
             EXECUTE 'DELETE FROM doc_ingest_mapping WHERE item_type = $1
-                     AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = $1)' USING old;
+                     AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = $1)
+                     AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = $1)' USING old;
         END IF;
     END IF;
     RAISE NOTICE 'the type "%" is now "%", with % items', old, new, n;

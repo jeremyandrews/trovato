@@ -60,16 +60,31 @@ $$;
 
 -- A kind whose items no editor makes by `create {type} content` gives the `system`
 -- role no such permission. The list had lost some of these kinds; a grant a type
--- of theirs was given meanwhile opens nothing, and is left.
+-- of theirs was given meanwhile opens nothing, and is left. Otherwise as
+-- 20270102074703_incompatible_item_types_per_site.sql has it, which this replaces.
 CREATE OR REPLACE FUNCTION item_type_grant_system_create() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.kind NOT IN ('comment', 'tag', 'profile', 'menu_link', 'translation', 'tile') THEN
-        PERFORM grant_system_create(NEW.type);
+    IF NEW.kind IN ('comment', 'tag', 'profile', 'menu_link', 'translation', 'tile') THEN
+        RETURN NULL;
     END IF;
+    IF NOT NEW.template THEN
+        PERFORM grant_system_create(NEW.type);
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(96, 1);
+    INSERT INTO role_permissions (role_id, permission)
+    SELECT r.id, 'create ' || NEW.type || ' content'
+    FROM roles r
+    WHERE r.machine_name = 'system' AND r.tenant_id IS NULL
+    FOR KEY SHARE OF r
+    ON CONFLICT DO NOTHING;
     RETURN NULL;
 END;
 $$;
+
+-- The type is in the catalogue, so every site has one, those made later too, and
+-- a site that changes its own gets a copy, as of any type the kernel ships.
 
 INSERT INTO item_type (type, label, description, has_title, title_label, plugin, kind, settings)
 VALUES ('profile', 'Profile', 'What a person says about themselves, and how they are told of things. Made with each account.',
@@ -95,8 +110,9 @@ VALUES ('profile', 'Profile', 'What a person says about themselves, and how they
   ]
 }');
 
--- `profile` is of the kind `profile`, and nothing else is: with `type` the key
--- of the table, there is one type of the kind.
+-- `profile` is of the kind `profile`, and nothing else is, in the catalogue and
+-- among a site's own: with `type` the key of the one table, and the site and the
+-- type of the other, a site has one type of the kind.
 CREATE FUNCTION item_type_one_profile() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF (NEW.type = 'profile') IS DISTINCT FROM (NEW.kind = 'profile')
@@ -110,6 +126,9 @@ END;
 $$;
 CREATE TRIGGER item_type_one_profile
     BEFORE INSERT OR UPDATE OF type, kind ON item_type
+    FOR EACH ROW EXECUTE FUNCTION item_type_one_profile();
+CREATE TRIGGER item_type_one_profile
+    BEFORE INSERT ON site_item_type
     FOR EACH ROW EXECUTE FUNCTION item_type_one_profile();
 
 -- ---------------------------------------------------------------------------
