@@ -99,6 +99,36 @@ pub struct Here<'a> {
     pub secret_box: Option<&'a SecretBox>,
 }
 
+impl Here<'_> {
+    /// Whether somebody could set a second factor up here: an authenticator
+    /// app, with `ENCRYPTION_KEY`, or a passkey, where passkeys work. Where
+    /// neither can be, a requirement that came by default holds nobody (B676).
+    pub fn can_set_up(&self) -> bool {
+        self.secret_box.is_some() || self.rp_id.is_some()
+    }
+}
+
+/// Whether a role that requires a second factor by default goes unasked
+/// where `here` is, because nobody could set one up there (B676): what the
+/// status report, the admin pages and the log at startup warn about. Reads
+/// the database only where no factor can be set up.
+///
+/// # Errors
+///
+/// When the roles cannot be read.
+pub async fn defaults_unasked(pool: &PgPool, here: Here<'_>) -> Result<bool> {
+    if here.can_set_up() {
+        return Ok(false);
+    }
+    Role::any_factor_by_default(pool, here.tenant).await
+}
+
+/// What the warnings say when [`defaults_unasked`] is true.
+pub const DEFAULTS_UNASKED: &str = "Nobody can set up a second factor on this server, so the \
+     second factor that administrators and site owners need by default is not asked for. Set \
+     ENCRYPTION_KEY (for example to the output of `openssl rand -hex 32`) and restart the \
+     server, or serve the site over HTTPS so that passkeys work.";
+
 /// What a role that requires a second factor asks of an account that has no
 /// authenticator app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +149,7 @@ pub enum Owed {
 /// When the database cannot be read: the caller must not take that for
 /// "nothing".
 pub async fn owed(conn: &mut PgConnection, user_id: Uuid, here: Here<'_>) -> Result<Owed> {
-    if !Role::second_factor_required(&mut *conn, user_id, here.tenant).await? {
+    if !Role::second_factor_required(&mut *conn, user_id, here.tenant, here.can_set_up()).await? {
         return Ok(Owed::Nothing);
     }
     Ok(if working_passkeys(conn, user_id, here).await?.is_empty() {
@@ -199,7 +229,7 @@ pub(crate) async fn last_required(
             passkeys == [id] && !app.is_some_and(usable)
         }
     };
-    Ok(last && Role::second_factor_required(conn, user_id, here.tenant).await?)
+    Ok(last && Role::second_factor_required(conn, user_id, here.tenant, here.can_set_up()).await?)
 }
 
 /// Whether `user_id` has a confirmed factor.

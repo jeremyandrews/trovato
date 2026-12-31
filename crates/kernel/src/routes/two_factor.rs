@@ -213,6 +213,10 @@ async fn build(
         Outcome::Enrolled(codes, others_ended) => {
             context.insert("recovery_codes", &codes);
             context.insert("others_ended", &others_ended);
+            // A session held at sign in goes on to the page it asked for.
+            if let Some(next) = sign_in::take_destination(session).await {
+                context.insert("continue_to", &next);
+            }
         }
         Outcome::Removed => context.insert("removed", &true),
         Outcome::Refused(refused, problems) => {

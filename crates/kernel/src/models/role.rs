@@ -601,6 +601,28 @@ pub fn machine_name_of_reference(name: &str) -> String {
     machine_name_from_label(trimmed)
 }
 
+/// Whether a role made now requires a second factor of whoever holds it when
+/// whoever makes it does not say (B676). Every way of making a role asks this:
+/// the role form and tools, a site's creation, `trovato site role add`, a
+/// config import and the installer.
+///
+/// A role with the every permission setting (`is_admin`: the network's
+/// administrators, a site's owners) always does. Any other role a person makes
+/// does too, except the two that everybody holds or nobody signs in as
+/// (`authenticated`, `anonymous`) and `system`, which background work holds.
+/// The roles a site is `seeded` with for its members (its authors and
+/// moderators) do not: they are what ordinary members of a new site get.
+pub fn requires_factor_by_default(machine_name: &str, is_admin: bool, seeded: bool) -> bool {
+    is_admin
+        || (!seeded
+            && !matches!(
+                machine_name,
+                well_known::ANONYMOUS_MACHINE_NAME
+                    | well_known::AUTHENTICATED_MACHINE_NAME
+                    | well_known::SYSTEM_MACHINE_NAME
+            ))
+}
+
 /// Why the second factor setting is refused on `anonymous`.
 pub const ANONYMOUS_NO_FACTOR: &str =
     "Nobody signs in as the anonymous role, so it cannot require a second factor.";
@@ -770,15 +792,59 @@ impl Role {
             !(required && id == well_known::ANONYMOUS_ROLE_ID),
             "{ANONYMOUS_NO_FACTOR}"
         );
+        // Set by hand, so not by default ([`Self::require_factor_by_default`]).
         sqlx::query_as::<_, Role>(
-            "UPDATE roles SET requires_second_factor = $1 WHERE id = $2 AND tenant_id IS NULL \
-             RETURNING *",
+            "UPDATE roles SET requires_second_factor = $1, second_factor_by_default = FALSE \
+             WHERE id = $2 AND tenant_id IS NULL RETURNING *",
         )
         .bind(required)
         .bind(id)
         .fetch_optional(pool)
         .await
         .context("failed to set whether a role requires a second factor")
+    }
+
+    /// Make the role `id`, the network's or a site's, require a second factor
+    /// by default (B676): what a role made with the requirement gets, and the
+    /// migration gave the roles that had it from then on. On a server where
+    /// nobody could set a factor up such a requirement holds nobody
+    /// ([`Self::second_factor_required`]). Refused for `anonymous`.
+    pub async fn require_factor_by_default<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE roles SET requires_second_factor = TRUE, second_factor_by_default = TRUE \
+             WHERE id = $1 AND id <> $2 AND machine_name IS DISTINCT FROM $3",
+        )
+        .bind(id)
+        .bind(well_known::ANONYMOUS_ROLE_ID)
+        .bind(well_known::ANONYMOUS_MACHINE_NAME)
+        .execute(pool)
+        .await
+        .context("failed to require a second factor of a role by default")?;
+        Ok(())
+    }
+
+    /// Whether a role of the network, or of `tenant`, requires a second factor
+    /// by default (B676), which a server where nobody could set one up does
+    /// not ask for: what its warnings say.
+    ///
+    /// # Errors
+    ///
+    /// When the roles cannot be read.
+    pub async fn any_factor_by_default<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        tenant: Uuid,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM roles WHERE requires_second_factor \
+             AND second_factor_by_default AND (tenant_id IS NULL OR tenant_id = $1))",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .context("failed to read whether a role requires a second factor by default")
     }
 
     /// Whether any role the account `user_id` of `tenant` holds requires a
@@ -788,6 +854,10 @@ impl Role {
     /// network and a hosted site's own on that site, as its permissions are
     /// read ([`Self::site_assignments`]). One statement.
     ///
+    /// A requirement that came by default (B676) counts only when
+    /// `defaults_hold`: where somebody could set a factor up. One ticked by
+    /// hand always counts.
+    ///
     /// # Errors
     ///
     /// When the roles cannot be read: the caller must not take that for "no".
@@ -795,12 +865,14 @@ impl Role {
         pool: E,
         user_id: Uuid,
         tenant: Uuid,
+        defaults_hold: bool,
     ) -> Result<bool> {
         sqlx::query_scalar(
             r#"
             SELECT EXISTS (
                 SELECT 1 FROM roles r
-                WHERE r.requires_second_factor AND (
+                WHERE r.requires_second_factor
+                  AND ($6 OR NOT r.second_factor_by_default) AND (
                     (r.tenant_id IS NULL AND r.id IN (
                         SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = $1))
                     OR (r.tenant_id = $2 AND r.id IN (
@@ -820,6 +892,7 @@ impl Role {
         .bind(well_known::AUTHENTICATED_ROLE_ID)
         .bind(well_known::AUTHENTICATED_MACHINE_NAME)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .bind(defaults_hold)
         .fetch_one(pool)
         .await
         .context("failed to read whether a role requires a second factor")

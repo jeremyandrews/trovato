@@ -505,7 +505,8 @@ struct CreateInput {
     #[serde(default)]
     is_admin: Option<bool>,
     /// Whether whoever holds the role must have a second factor to sign in.
-    /// Only a person at the role's page in a browser may say.
+    /// Left out, it does, as every new role does by default. Only a person at
+    /// the role's page in a browser may say.
     #[serde(default)]
     requires_second_factor: Option<bool>,
 }
@@ -547,7 +548,7 @@ fn role_create() -> Tool {
                             site,
                             &machine_name,
                             &input.label,
-                            input.requires_second_factor.unwrap_or(false),
+                            input.requires_second_factor,
                         )
                         .await
                     }
@@ -558,7 +559,7 @@ fn role_create() -> Tool {
                                 Some(&machine_name),
                                 &input.label,
                                 input.is_admin.unwrap_or(false),
-                                input.requires_second_factor.unwrap_or(false),
+                                input.requires_second_factor,
                             )
                             .await
                     }

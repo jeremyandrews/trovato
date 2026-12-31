@@ -410,18 +410,20 @@ impl RoleService {
         label: &str,
         is_admin: bool,
     ) -> Result<Role> {
-        self.create_role_requiring(machine_name, label, is_admin, false)
+        self.create_role_requiring(machine_name, label, is_admin, None)
             .await
     }
 
     /// [`Self::create_role`], requiring a second factor of the role's holders
-    /// when `requires_second_factor` says so.
+    /// when `requires_second_factor` says so, and when it does not say, as a
+    /// new role does by default ([`crate::models::role::requires_factor_by_default`]).
+    /// A role made requiring one requires it by default (B676).
     pub async fn create_role_requiring(
         &self,
         machine_name: Option<&str>,
         label: &str,
         is_admin: bool,
-        requires_second_factor: bool,
+        requires_second_factor: Option<bool>,
     ) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
         let mut role = match machine_name {
@@ -434,10 +436,12 @@ impl RoleService {
             role = set;
         }
         let mut event = role_event(SecurityEventKind::RoleCreated, role.id, &role.name);
-        if requires_second_factor
-            && let Some(set) = Role::set_requires_second_factor(&mut *tx, role.id, true).await?
-        {
-            role = set;
+        let required = requires_second_factor.unwrap_or_else(|| {
+            crate::models::role::requires_factor_by_default(&role.machine_name, is_admin, false)
+        });
+        if required {
+            Role::require_factor_by_default(&mut *tx, role.id).await?;
+            role.requires_second_factor = Some(true);
             event = event.detail("requires_second_factor_now", true);
         }
         self.inner.audit.security_in(&mut tx, event).await?;
@@ -519,6 +523,16 @@ impl RoleService {
         {
             factor_change = Some((!required, required));
             role = Role::set_requires_second_factor(&mut *tx, id, required).await?;
+        } else if requires_second_factor.is_none()
+            && property_change == Some((false, true))
+            && let Some(current) = role.as_mut()
+            && !current.requires_factor()
+        {
+            // A role given every permission requires a second factor, as one
+            // made with it does, unless the same change says otherwise (B676).
+            factor_change = Some((false, true));
+            Role::require_factor_by_default(&mut *tx, id).await?;
+            current.requires_second_factor = Some(true);
         }
         if let Some(ref r) = role {
             let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);

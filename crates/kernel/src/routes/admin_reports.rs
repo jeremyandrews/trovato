@@ -1162,6 +1162,7 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     });
     rows.push(field_index_requirement(&state).await);
     rows.extend(site_problem_requirements(&state));
+    rows.push(second_factor_requirement(&state).await);
     rows.push(match state.runtime().cookie_secure {
         crate::session::CookieSecure::Never => Requirement::new(
             "Session cookies",
@@ -1198,6 +1199,37 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     context.insert("may_run_cron", &may_run_cron(&viewer));
     context.insert("path", "/admin/reports/status");
     render_admin_template(&state, &viewer, "admin/reports/status.html", context).await
+}
+
+/// The "Second factor" row: what people can set up where this request is,
+/// and whether the second factor roles require by default goes unasked
+/// because nothing can be (B676).
+async fn second_factor_requirement(state: &AppState) -> Requirement {
+    const TITLE: &str = "Second factor";
+    let here = state.factors_here();
+    match (here.secret_box.is_some(), here.rp_id.is_some()) {
+        (true, true) => Requirement::new(TITLE, "Authenticator apps and passkeys", "ok"),
+        (true, false) => Requirement::new(TITLE, "Authenticator apps", "ok"),
+        (false, true) => Requirement::new(TITLE, "Passkeys only", "ok").because(
+            "ENCRYPTION_KEY is not set, so nobody can set up an authenticator app. Set it, for example to the output of `openssl rand -hex 32`, and restart the server.",
+        ),
+        (false, false) => {
+            let unasked = crate::services::second_factor::defaults_unasked(state.db(), here)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "failed to read the roles for the status report");
+                    true
+                });
+            if unasked {
+                Requirement::new(TITLE, "Not asked for", "error")
+                    .because(crate::services::second_factor::DEFAULTS_UNASKED)
+            } else {
+                Requirement::new(TITLE, "None can be set up", "warning").because(
+                    "This server has no ENCRYPTION_KEY and passkeys do not work at this address, so nobody can set up a second factor. Set ENCRYPTION_KEY and restart the server.",
+                )
+            }
+        }
+    }
 }
 
 /// The "Site address" and "Outgoing email" rows, from the startup settings

@@ -148,7 +148,19 @@ async fn install_welcome(State(state): State<AppState>) -> Response {
         return Redirect::to("/").into_response();
     }
 
-    let content = r#"
+    // The administrator's role requires a second factor (B676), and an
+    // authenticator app needs the key. The installer writes no configuration,
+    // so it says what to set; it never makes or shows a key.
+    let key = if state.secret_box().is_some() {
+        r#"<li><span class="check">✓</span> ENCRYPTION_KEY set, for authenticator apps</li>"#
+    } else {
+        r#"<li><span class="check">!</span> ENCRYPTION_KEY is not set, so nobody can set up an
+            authenticator app, which your administrator account will be asked for. Set it in the
+            server's environment to the output of <code>openssl rand -hex 32</code>, keep a copy,
+            and restart the server before you continue.</li>"#
+    };
+    let content = format!(
+        r#"
         <p class="installer-intro">
             Welcome to Trovato CMS! Let's get your site set up.
         </p>
@@ -157,11 +169,13 @@ async fn install_welcome(State(state): State<AppState>) -> Response {
             <li><span class="check">✓</span> PostgreSQL connected</li>
             <li><span class="check">✓</span> Redis connected</li>
             <li><span class="check">✓</span> Database migrations applied</li>
+            {key}
         </ul>
         <a href="/install/admin" class="button button--full">Continue</a>
-    "#;
+    "#
+    );
 
-    render_installer(&state, "Welcome", 1, 4, content)
+    render_installer(&state, "Welcome", 1, 4, &content)
 }
 
 /// Build `form` through the form pipeline for nobody signed in (no account
@@ -652,6 +666,11 @@ async fn install_complete(State(state): State<AppState>) -> Response {
         <h2 class="installer-success-title">Congratulations!</h2>
         <p class="installer-success-text">
             <strong>{}</strong> has been successfully installed.
+        </p>
+        <p class="installer-success-text">
+            When you first sign in you will be asked to set up a second factor: an
+            authenticator app on your phone, such as the one in your password manager, or a
+            passkey. It keeps your administrator account safe if your password is ever stolen.
         </p>
         <div class="installer-actions">
             <a href="/" class="button">View Site</a>

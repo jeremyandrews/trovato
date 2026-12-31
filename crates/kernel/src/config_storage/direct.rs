@@ -2090,9 +2090,9 @@ impl DirectConfigStorage {
             role.id,
             role.name
         );
-        let old: Option<(Uuid, String, bool)> = sqlx::query_as(
-            "SELECT id, name, requires_second_factor FROM roles WHERE machine_name = $1 AND id <> $2 \
-             AND tenant_id IS NULL FOR UPDATE",
+        let old: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, name, requires_second_factor, second_factor_by_default FROM roles \
+             WHERE machine_name = $1 AND id <> $2 AND tenant_id IS NULL FOR UPDATE",
         )
         .bind(&machine_name)
         .bind(role.id)
@@ -2100,9 +2100,20 @@ impl DirectConfigStorage {
         .await
         .context("failed to look up the role by machine name")?;
         let mut moved: (Vec<String>, Vec<Uuid>) = (Vec::new(), Vec::new());
+        // A file that does not say leaves the stored role as it is. A role the
+        // import makes gets what any new role gets, and a requirement it is
+        // made with is one by default (B676), as is one carried over unchanged
+        // from the row it replaces. A file that turns it on turns it on as if
+        // by hand.
         let mut requires_factor = role.requires_second_factor;
-        if let Some((old, old_label, old_requires)) = old {
+        let mut new_requires = requires_factor.unwrap_or_else(|| {
+            crate::models::role::requires_factor_by_default(&machine_name, role.is_admin, false)
+        });
+        let mut new_by_default = new_requires;
+        if let Some((old, old_label, old_requires, old_by_default)) = old {
             requires_factor = requires_factor.or(Some(old_requires));
+            new_requires = requires_factor.unwrap_or(old_requires);
+            new_by_default = new_requires && old_requires && old_by_default;
             // A file from before machine names derives its machine name from
             // the label; two labels can derive the same one, and the second
             // is a different role, not the first under a new id.
@@ -2137,11 +2148,13 @@ impl DirectConfigStorage {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor) \
-             VALUES ($1, $2, $3, $4, $5, COALESCE($6, FALSE)) \
+            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default) VALUES ($1, $2, $3, $4, $5, $7, $8) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
              is_admin = EXCLUDED.is_admin, \
-             requires_second_factor = COALESCE($6, roles.requires_second_factor) \
+             requires_second_factor = COALESCE($6, roles.requires_second_factor), \
+             second_factor_by_default = roles.second_factor_by_default \
+               AND COALESCE($6, roles.requires_second_factor) = roles.requires_second_factor \
              WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
@@ -2150,6 +2163,8 @@ impl DirectConfigStorage {
         .bind(role.created)
         .bind(role.is_admin)
         .bind(requires_factor)
+        .bind(new_requires)
+        .bind(new_by_default)
         .execute(&mut *tx)
         .await
         .context("failed to save role")?;

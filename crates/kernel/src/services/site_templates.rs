@@ -253,9 +253,16 @@ async fn copy_role_in(
         return Ok(None);
     }
     let label = copy_label(conn, tenant, template).await?;
-    let added =
-        site_roles::create_role_counted_in(conn, audit, tenant, name, Some(&label), permissions)
-            .await?;
+    let added = site_roles::create_role_counted_in(
+        conn,
+        audit,
+        tenant,
+        name,
+        Some(&label),
+        permissions,
+        false,
+    )
+    .await?;
     if !added.created {
         bail!("the site was given a role {name:?} meanwhile; nothing was copied, try again");
     }

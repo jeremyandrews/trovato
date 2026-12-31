@@ -2189,9 +2189,14 @@ enum FactorBox {
 }
 
 impl FactorBox {
-    /// The box of a role for `authority`: `role`, or a new one.
+    /// The box of a role for `authority`: `role`, or a new one, whose box
+    /// starts as a new role is made when nobody says (B676), ticked.
     fn of(authority: &Authority, role: Option<&crate::models::Role>) -> Self {
-        let stored = role.is_some_and(crate::models::Role::requires_factor);
+        // A new role's machine name is none of the built in ones, which exist.
+        let stored = role.map_or_else(
+            || crate::models::role::requires_factor_by_default("", false, false),
+            crate::models::Role::requires_factor,
+        );
         if role.is_some_and(role_ops::is_anonymous) {
             Self::Absent
         } else if role_ops::may_set_factor(authority) {
@@ -2497,8 +2502,9 @@ async fn add_role_submit(
     if is_admin && people::site().is_none() && state.permissions().is_administrator(&user).await {
         input["is_admin"] = serde_json::json!(true);
     }
-    if requires_factor {
-        input[REQUIRES_FACTOR] = serde_json::json!(true);
+    // Left as the box started, the role gets what a new role gets.
+    if let Some(wanted) = asked {
+        input[REQUIRES_FACTOR] = serde_json::json!(wanted);
     }
     match web_tool::run(&state, user.id, role_ops::ROLE_CREATE, input).await {
         Ok(_) => {

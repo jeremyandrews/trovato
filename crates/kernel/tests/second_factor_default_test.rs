@@ -273,7 +273,7 @@ async fn an_upgrade_requires_a_factor_of_administrators_and_site_owners_only() {
     // on a branch without it, every migration.
     let ours = all
         .iter()
-        .find(|m| m.description.contains("second_factor_by_default"))
+        .find(|m| m.description.contains("second factor by default"))
         .map(|m| m.version);
     let before: Vec<_> = all
         .iter()
@@ -560,8 +560,9 @@ fn a_held_administrator_sets_up_an_app_and_goes_on_to_the_page_they_wanted() {
         assert!(done.html.contains("two-factor-codes"), "{}", done.html);
         assert!(!is_held(&browser).await, "still held");
         // The way on is the page they asked for.
+        // The template escapes `/` in a value as `&#x2F;`.
         assert!(
-            done.html.contains("href=\"/admin\""),
+            done.html.contains("href=\"/admin\"") || done.html.contains("href=\"&#x2F;admin\""),
             "no way on to /admin: {}",
             done.html
         );

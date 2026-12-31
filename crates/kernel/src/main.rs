@@ -2060,6 +2060,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
     state.site_problems().log();
+    warn_second_factor_unasked(&state).await;
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
@@ -2587,6 +2588,19 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
 
     prepare_schema_for_cli(&pool, &config).await?;
 
+    // The administrator's role requires a second factor (B676), and an
+    // authenticator app needs the key. This command writes no configuration,
+    // so it says what to set; it never makes or prints a key itself.
+    if config.encryption_key.is_none() {
+        println!(
+            "ENCRYPTION_KEY is not set, so nobody can set up an authenticator app. The \
+             administrator's role requires a second factor: without the key that can only be a \
+             passkey, which works over HTTPS or on localhost, and where neither works it is not \
+             asked for. Set ENCRYPTION_KEY in the server's environment to the output of \
+             `openssl rand -hex 32`, keep a copy of it, and restart the server."
+        );
+    }
+
     if models::SiteConfig::is_installed(&pool).await? {
         println!("The site is already installed; nothing to do.");
         return Ok(());
@@ -2661,6 +2675,17 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
+/// Warn at startup when nobody can set up a second factor at `SITE_URL`, so
+/// the one that administrators and site owners need by default is not asked
+/// for (B676). A hosted site whose own domains have no passkeys says so on its
+/// own status report and admin pages.
+async fn warn_second_factor_unasked(state: &AppState) {
+    match services::second_factor::defaults_unasked(state.db(), state.factors_here()).await {
+        Ok(true) => tracing::warn!("{}", services::second_factor::DEFAULTS_UNASKED),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "could not read whether a second factor is asked for"),
+    }
+}
 /// Run a plugin CLI command with a minimal context (pool only).
 async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // `New` needs no DB connection — handle it before pool setup.

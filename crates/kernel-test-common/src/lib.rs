@@ -428,9 +428,35 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        admin_role_without_second_factor(&pool).await;
         pool.close().await;
     }
     migrated.push(database_url.to_string());
+}
+
+/// Turn off, on the database `pool` reaches, the second factor that the
+/// network's `administrator` role requires by default (B676), with an explicit
+/// `false` as an administrator would set it.
+///
+/// Why: hundreds of tests sign in as an administrator ([`TestApp::create_test_admin`])
+/// with a password alone, to test something other than signing in, and every
+/// one of them would be held on the setup pages. The tests about the default
+/// itself (`second_factor_default_test`) make their own database or their own
+/// role through the code that makes roles, so they see the real default.
+/// The end to end and accessibility suites seed theirs the same way
+/// (`tests/e2e/global-setup.ts`). This is never a setting a server reads.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn admin_role_without_second_factor(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE machine_name = 'administrator' AND tenant_id IS NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the administrator role's second factor: {e}"));
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
