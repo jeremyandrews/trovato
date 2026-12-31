@@ -52,6 +52,10 @@ fn gather_export_job(sample: &str) -> Result<(), String> {
     kernel_job(sample, |p| crate::batch::job_of(p).is_some())
 }
 
+fn search_vectors_job(sample: &str) -> Result<(), String> {
+    kernel_job(sample, |p| p.get("type").is_some_and(Value::is_string))
+}
+
 fn comment_delete_job(sample: &str) -> Result<(), String> {
     kernel_job(sample, |p| {
         serde_json::from_value::<crate::content::comment_kind::DeleteJob>(p.clone()).is_ok()
@@ -163,6 +167,8 @@ const READERS: &[(&str, Reader)] = &[
         "session-registry-entry.json",
         json::<crate::services::session_registry::SessionEntry>,
     ),
+    ("search-vectors-job.json", search_vectors_job),
+    ("search-vectors-job-unnumbered.json", search_vectors_job),
     (
         "sign-in-pending.json",
         json::<crate::routes::sign_in::Waiting>,

@@ -12,11 +12,11 @@ before this change have no prefix and are read as format 1, so the upgrade
 clears nothing. A plugin's own cache values and the group grant epochs, which
 are signals rather than encodings, are stored as given.
 
-The kernel's batch, gather export and comment delete jobs and the mail
-outbox's secret references carry `"v"`. A worker that meets a later version
-gives the job back unrun, its attempt not counted, and offers it again a
-minute later, where it used to drop the job as malformed or fail the mail for
-good. A kernel timer this server has no handler for is left the same way
+The kernel's batch, gather export, comment delete and search vector jobs and
+the mail outbox's secret references carry `"v"`. A worker that meets a later
+version gives the job back unrun, its attempt not counted, and offers it again
+a minute later, where it used to drop the job as malformed or fail the mail
+for good. A kernel timer this server has no handler for is left the same way
 instead of failing after three attempts.
 
 Sessions, CSRF tokens, WebAuthn challenges, recovery flows, OAuth codes and the

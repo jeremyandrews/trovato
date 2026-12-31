@@ -222,7 +222,7 @@ pub async fn item_types(
             tenant,
             VECTORS_PLUGIN,
             VECTORS_QUEUE,
-            &serde_json::json!({ "type": item_type }),
+            &serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type }),
         )
         .await
         .context("failed to queue the search vectors of a site's own type")?;

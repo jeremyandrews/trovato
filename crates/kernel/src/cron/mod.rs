@@ -3172,18 +3172,22 @@ impl CronService {
             processed += claimed.len() as i64;
             for job in claimed {
                 let tenant = job.tenant_id;
-                let done = crate::tenant_scope::for_job(
-                    tenant,
-                    Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
-                )
-                .await;
-                let outcome = match done {
-                    Ok(()) => mark_job_succeeded(&self.pool, job.id)
-                        .await
-                        .map(|()| JobOutcome::Succeeded),
-                    Err(e) => {
-                        let err = format!("search vector job failed: {e:#}");
-                        mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                let outcome = if crate::batch::is_later_job(&job.payload) {
+                    leave_job(&self.pool, &job).await
+                } else {
+                    let done = crate::tenant_scope::for_job(
+                        tenant,
+                        Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
+                    )
+                    .await;
+                    match done {
+                        Ok(()) => mark_job_succeeded(&self.pool, job.id)
+                            .await
+                            .map(|()| JobOutcome::Succeeded),
+                        Err(e) => {
+                            let err = format!("search vector job failed: {e:#}");
+                            mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                        }
                     }
                 };
                 match outcome {
