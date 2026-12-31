@@ -258,10 +258,15 @@ async fn add_rows_on_sites(
 }
 
 /// Write the version two document, fetching authored content one row at a time.
+/// With `fields_withheld` an account that is no administrator's gets its items
+/// without their fields: a plugin that guards fields is missing, and only it
+/// knows which of them its author may not read ([`crate::plugin::field_guards`]).
+#[allow(clippy::too_many_arguments)] // One document's parts, each from another source.
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
     base_url: &str,
+    fields_withheld: bool,
     plugins: PluginData,
     unavailable: &std::collections::HashSet<Uuid>,
     user: &User,
@@ -271,6 +276,7 @@ pub(crate) async fn write_document(
     // The export format keeps `account.is_admin`: true when the account holds
     // a role with the every permission setting.
     let administrator = held.iter().any(|r| r.is_admin);
+    let fields_withheld = fields_withheld && !administrator;
     let roles: Vec<_> = held.into_iter().map(|r| r.name).collect();
     let sessions: Vec<_> = sessions
         .list(user.id)
@@ -298,6 +304,16 @@ pub(crate) async fn write_document(
     .into_iter()
     .map(|(id, name, mime)| (id, (name, mime)))
     .collect();
+    let mut not_included = vec![
+        "Content you only viewed: this site keeps no reading history.",
+        "Session tokens and credential material.",
+    ];
+    if fields_withheld {
+        not_included.push(
+            "The text and other fields of your content and your profile: they are unavailable at the moment. \
+             Ask for another export later.",
+        );
+    }
     let head = json!({
         "@context": ["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}],
         "export_format": "trovato-data-export-2",
@@ -320,10 +336,7 @@ pub(crate) async fn write_document(
         "sessions": sessions,
         "plugins": plugins,
         "plugin_errors": plugin_errors,
-        "not_included": [
-            "Content you only viewed: this site keeps no reading history.",
-            "Session tokens and credential material."
-        ]
+        "not_included": not_included
     });
     let mut prefix = serde_json::to_vec(&head)?;
     prefix.pop();
@@ -331,7 +344,14 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND /*NO_PROFILE*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+        ),
+        (
+            // What the person says about themselves, and in which languages.
+            "profile_fields",
+            "SELECT to_jsonb(entry) FROM (SELECT id,changed,language,fields FROM item WHERE ((author_id=$1 AND kind=4) \
+             OR (kind=8 AND host_id=(SELECT p.id FROM item p WHERE p.author_id=$1 AND p.kind=4))) \
+             AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY kind,language) entry",
         ),
         ("comments", crate::models::comment::EXPORT_SQL),
         (
@@ -348,6 +368,10 @@ pub(crate) async fn write_document(
             .replace("/*FILES*/", &crate::content::references::files_of("item"))
             .replace("/*WORDS*/", crate::content::kind::not_comment_predicate())
             .replace(
+                "/*NO_PROFILE*/",
+                crate::content::profile_kind::NO_PROFILE_SQL,
+            )
+            .replace(
                 "/*ON_SITE_COMMENT*/",
                 crate::models::comment::VOTE_IS_ON_SITE_SQL,
             );
@@ -360,7 +384,13 @@ pub(crate) async fn write_document(
             if !first {
                 out.write_all(b",")?;
             }
-            let row = row?;
+            let mut row = row?;
+            if fields_withheld && matches!(field, "items" | "profile_fields") {
+                row["fields"] = json!({});
+                if field == "items" {
+                    row["file_ids"] = json!([]);
+                }
+            }
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
             } else if field == "comments" {
@@ -695,6 +725,7 @@ impl ArchiveWorker {
             &mut *conn,
             &self.sessions,
             &base,
+            self.dispatcher.runtime().guard_missing_here(),
             plugins,
             &unavailable,
             user,

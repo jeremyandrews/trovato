@@ -430,9 +430,78 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        if std::env::var("DATABASE_URL").is_ok_and(|shared| shared == database_url) {
+            know_the_projects_plugins(&pool).await;
+        }
         pool.close().await;
     }
     migrated.push(database_url.to_string());
+}
+
+/// The project's plugins and whether each guards fields, as its manifest says and
+/// a server that loads it stores (B663).
+fn project_plugins() -> Vec<(String, bool)> {
+    let root = project_root().join("plugins");
+    let dirs = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("read the project's plugins in {}: {e}", root.display()));
+    let mut plugins: Vec<(String, bool)> = dirs
+        .filter_map(|dir| {
+            let name = dir.ok()?.file_name().into_string().ok()?;
+            let manifest = root.join(&name).join(format!("{name}.info.toml"));
+            let info = trovato_kernel::plugin::PluginInfo::parse(&manifest).ok()?;
+            let tap = trovato_kernel::plugin::field_guards::TAP;
+            Some((name, info.taps.implements.iter().any(|t| t == tap)))
+        })
+        .collect();
+    plugins.sort();
+    plugins
+}
+
+/// Have the shared database know, of each plugin of the project, whether it
+/// guards fields from the moment it is enabled.
+///
+/// The targets sharing it start servers that find none of each other's plugins,
+/// or enable one a moment before the server that loads it starts, and an enabled
+/// plugin nothing is known of hides every field from everyone but administrators.
+/// A plugin the project does not have is a fixture some test enables here under a
+/// name of its own: it guards nothing until a server that loads it stores that it
+/// does. In a database of a test's own every plugin stays unknown.
+async fn know_the_projects_plugins(pool: &sqlx::PgPool) {
+    let known: String = project_plugins()
+        .iter()
+        .map(|(name, guards)| format!("WHEN '{name}' THEN {guards} "))
+        .collect();
+    let body = format!(
+        "BEGIN NEW.guards_fields := COALESCE(NEW.guards_fields, \
+         CASE NEW.name {known}ELSE FALSE END); RETURN NEW; END"
+    );
+    let mut tx = pool.begin().await.expect("begin the plugin trigger");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('test plugin trigger'))")
+        .execute(&mut *tx)
+        .await
+        .expect("take the plugin trigger's lock");
+    let set: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'test_known_plugins' AND prosrc = $1)",
+    )
+    .bind(&body)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read the plugin trigger");
+    if !set {
+        // Built from the names of the project's own directories.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION test_known_plugins() RETURNS trigger \
+             LANGUAGE plpgsql AS $known${body}$known$; \
+             CREATE OR REPLACE TRIGGER test_known_plugins BEFORE INSERT ON plugin_status \
+             FOR EACH ROW EXECUTE FUNCTION test_known_plugins(); \
+             UPDATE plugin_status SET guards_fields = CASE name {known}ELSE FALSE END \
+             WHERE guards_fields IS NULL"
+        )))
+        .execute(&mut *tx)
+        .await
+        .expect("set the plugin trigger");
+    }
+    tx.commit().await.expect("commit the plugin trigger");
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
@@ -1932,12 +2001,24 @@ pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, S
     };
     let (db, owned) = (app.db.clone(), name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
-            .bind(&owned)
-            .execute(&db)
-            .await;
+        let _ = remove_account(&db, &owned).await;
     });
     (name, cookies)
+}
+
+/// Remove the account `name`, which may be an administrator's: under the lock
+/// of the guard that keeps the last one, or a deletion under way in another test
+/// sees the last administrator go between its two counts and is refused.
+pub async fn remove_account(db: &PgPool, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    trovato_kernel::models::role::AdminGuard::begin(&mut tx)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    sqlx::query("DELETE FROM users WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Create a stage with a unique label and machine name.

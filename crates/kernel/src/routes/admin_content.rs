@@ -882,6 +882,7 @@ async fn render_content_preview(
         state,
         user_ctx,
         content_type,
+        item,
         &title,
         fields,
         "/admin/content",
@@ -900,7 +901,7 @@ async fn render_content_preview(
     .await
 }
 
-/// [`render_content_form`], under `preview_html` when the page answers a
+/// [`render_content_form`], under `preview` when the page answers a
 /// preview.
 #[allow(clippy::too_many_arguments)]
 async fn render_content_form_page(
@@ -911,7 +912,7 @@ async fn render_content_form_page(
     item: Option<&crate::models::Item>,
     posted: Option<&PostedForm>,
     errors: &[crate::form::ValidationError],
-    preview_html: Option<String>,
+    preview: Option<super::item_form::Preview>,
 ) -> Response {
     let type_name = &content_type.machine_name;
     let path = match item {
@@ -949,7 +950,7 @@ async fn render_content_form_page(
         &path,
         extra,
         posted,
-        preview_html.is_some(),
+        preview.as_ref(),
     )
     .await
     {
@@ -976,8 +977,8 @@ async fn render_content_form_page(
     context.insert("editing", &item.is_some());
     context.insert("content_type", content_type);
     context.insert("form_html", &form_html);
-    if let Some(preview_html) = &preview_html {
-        context.insert("preview_html", preview_html);
+    if let Some(preview) = &preview {
+        context.insert("preview_html", &preview.html);
     }
     // A media item is changed under its own page of the admin.
     let place = match item {
@@ -1217,6 +1218,14 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
         return Some(vec![crate::form::ValidationError::form(
             refused.to_string(),
         )]);
+    }
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return Some(vec![crate::form::ValidationError::form(
+            refused.to_string(),
+        )]);
+    }
+    if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
+        return Some(vec![crate::form::ValidationError::form(held.to_string())]);
     }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {
@@ -2110,11 +2119,11 @@ mod tests {
         uuid::Uuid::parse_str(s).unwrap()
     }
 
-    /// The title sort is the expression idx_item_listed_title indexes, so the
+    /// The title sort is the expression idx_item_no_profile_title indexes, so the
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20270101064312_item_listed_title_index.sql");
+        let index = include_str!("../../migrations/20270102155058_item_no_profile_title_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")
@@ -2124,8 +2133,8 @@ mod tests {
         assert!(index.starts_with("-- no-transaction\n"), "{index}");
         assert!(
             index.contains(&format!(
-                "CREATE INDEX CONCURRENTLY idx_item_listed_title\n    \
-                 ON item (({title_sql})) WHERE kind <> 8;"
+                "CREATE INDEX CONCURRENTLY idx_item_no_profile_title\n    \
+                 ON item (({title_sql})) WHERE kind NOT IN (4, 8);"
             )),
             "{index}"
         );

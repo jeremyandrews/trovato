@@ -483,6 +483,15 @@ pub async fn generate(
     .execute(&mut *tx)
     .await
     .context("writing the administrator")?;
+    // The database held no account but the service ones, so these are the two
+    // statements' own: each with its profile.
+    sqlx::query(
+        "SELECT create_profiles(array_agg(id)) FROM users \
+         WHERE service_kind IS NULL AND name LIKE 'gen\\_%'",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("writing the profiles")?;
     // The administrator holds the `administrator` role, the one privilege
     // `generate` gives, and the administrator's event says so (`admin`).
     sqlx::query(sqlx::AssertSqlSafe(format!(

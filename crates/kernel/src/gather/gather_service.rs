@@ -1937,6 +1937,10 @@ impl GatherService {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
+        let lists = access::ListedKinds::of(definition);
+        if lists.profiles || lists.translations {
+            crate::edge_cache::tags::record_profiles();
+        }
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -2036,6 +2040,16 @@ impl GatherService {
         let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // While a plugin that guards fields is missing, a hidden field steers
+        // nothing either (B663).
+        let fields_closed = !scope.own_base
+            && self
+                .item_access
+                .get()
+                .is_some_and(|items| items.hides_every_field(&viewer));
+        if fields_closed && self.drop_field_steering(&mut resolved_definition, context) {
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
+        }
         // A table with no stages is read whole, as a plugin's own table is
         // (`host::query`): its definition need not say `"stage_aware": false`.
         if entity.is_some_and(|entity| !entity.staged) {
@@ -2082,18 +2096,43 @@ impl GatherService {
             && !plain_rows
             && let (Some(items), Some(item_type)) = (
                 self.item_access.get(),
-                resolved_definition.item_type.clone(),
+                // A listing of profiles alone need not name their one type. What
+                // may list others beside them is held by the builder, row by row
+                // (`GatherQueryBuilder::add_profile_field_rule`).
+                resolved_definition.item_type.clone().or_else(|| {
+                    let kinds = &resolved_definition.kinds;
+                    (!kinds.is_empty()
+                        && kinds
+                            .iter()
+                            .all(|k| k == crate::content::kind::PROFILE_KIND))
+                    .then(|| crate::content::kind::PROFILE_TYPE.to_string())
+                }),
             )
         {
             let named = |field: &str| {
                 let path = field.strip_prefix("fields.")?;
                 Some(access::governing_field(path).to_string())
             };
+            // A tag or a plugin's operator reads the field of the name, with
+            // `fields.` before it or not. (A search or a ranked filter reads
+            // none by its name.)
+            let filtered = |filter: &QueryFilter| match filter.operator {
+                FilterOperator::HasTag
+                | FilterOperator::HasAnyTag
+                | FilterOperator::HasAllTags
+                | FilterOperator::HasTagOrDescendants
+                | FilterOperator::Custom(_) => {
+                    let path = filter.field.strip_prefix("fields.");
+                    let path = path.unwrap_or(&filter.field);
+                    Some(access::governing_field(path).to_string())
+                }
+                _ => named(&filter.field),
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
                 .filter(|f| f.exposed)
-                .filter_map(|f| named(&f.field))
+                .filter_map(filtered)
                 .chain(
                     resolved_definition
                         .sorts
@@ -2106,11 +2145,13 @@ impl GatherService {
                     .field_access_decisions(&viewer, &item_type, &asked, "view")
                     .await;
                 let denied =
-                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                    |name: Option<String>| name.is_some_and(|n| decisions.get(&n) == Some(&false));
                 resolved_definition
                     .filters
-                    .retain(|f| !(f.exposed && denied(&f.field)));
-                resolved_definition.sorts.retain(|s| !denied(&s.field));
+                    .retain(|f| !(f.exposed && denied(filtered(f))));
+                resolved_definition
+                    .sorts
+                    .retain(|s| !denied(named(&s.field)));
             }
         }
         // An owned vocabulary's terms are not for a viewer who may not read it
@@ -3654,10 +3695,23 @@ impl GatherService {
             })
             .collect();
 
+        let rows = page
+            .items
+            .iter()
+            .map(|item| (item.id, item.item_type.as_str(), item.author_id));
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer).await;
         // A `false` decision means "drop this field".
         let decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view")
+            .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)
             .await;
+
+        // The search vector is the words of every field in one column, which no
+        // decision about one of them can take apart.
+        if items.fields_may_be_hidden(viewer) {
+            for row in page.rows.iter_mut().filter_map(|row| row.as_object_mut()) {
+                row.remove("search_vector");
+            }
+        }
 
         for (row, decisions) in page.rows.iter_mut().zip(&decisions) {
             access::filter_row_fields(
@@ -4290,6 +4344,78 @@ impl GatherService {
             }
         }
         Ok(definition)
+    }
+
+    /// Take out of `definition` what would let its reader steer by a field of an
+    /// item or record: an exposed filter, a sort, and an include matched on one.
+    /// Rows would otherwise tell its values by which are listed and in what
+    /// order. Used while every field is hidden from the reader
+    /// ([`crate::plugin::field_guards`]); a field a plugin denies is judged by
+    /// its own decision later.
+    ///
+    /// `true` when a filter compares a field with an address argument the reader
+    /// gave, or with a field of the item on the page: nothing may be listed,
+    /// as when there is no such item.
+    fn drop_field_steering(
+        &self,
+        definition: &mut QueryDefinition,
+        context: &QueryContext,
+    ) -> bool {
+        let record = definition
+            .record_type
+            .as_deref()
+            .and_then(|name| self.record_types.get()?.get(name).cloned());
+        let of_field = |field: &str| {
+            field == "fields"
+                || field.starts_with("fields.")
+                || field == "search_vector"
+                || field == super::field_sql::COPY_COLUMN
+                || record
+                    .as_ref()
+                    .is_some_and(|record| record.logical_field(field).is_some())
+        };
+        let reads = |filter: &QueryFilter| {
+            of_field(&filter.field)
+                || matches!(
+                    filter.operator,
+                    FilterOperator::HasTag
+                        | FilterOperator::HasAnyTag
+                        | FilterOperator::HasAllTags
+                        | FilterOperator::HasTagOrDescendants
+                        | FilterOperator::FullTextSearch
+                        | FilterOperator::SemanticSimilarity
+                        | FilterOperator::Ranked(_)
+                        | FilterOperator::Custom(_)
+                )
+        };
+        let given = |filter: &QueryFilter| match &filter.value {
+            FilterValue::Contextual(ContextualValue::UrlArg(name)) => {
+                reads(filter)
+                    && context
+                        .url_args
+                        .get(name)
+                        .is_some_and(|value| !value.trim().is_empty())
+            }
+            FilterValue::Contextual(ContextualValue::CurrentItemField(_)) => true,
+            _ => false,
+        };
+        if definition
+            .filters_and_conditions_mut()
+            .into_iter()
+            .any(|filter| given(filter))
+        {
+            return true;
+        }
+        let steers = |filter: &QueryFilter| filter.exposed && reads(filter);
+        definition.filters.retain(|filter| !steers(filter));
+        for group in &mut definition.filter_groups {
+            group.retain(&|filter| !steers(filter));
+        }
+        definition.sorts.retain(|sort| !of_field(&sort.field));
+        definition.includes.retain(|_, include| {
+            !of_field(&include.parent_field) && !include.child_field.starts_with("fields.")
+        });
+        false
     }
 
     /// Resolve contextual values in filters, replacing `ContextualValue` variants

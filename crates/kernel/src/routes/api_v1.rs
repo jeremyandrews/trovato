@@ -357,7 +357,7 @@ async fn autocomplete_terms(
         .field_access_decisions_for(user, item_type, &names, "edit", block.as_ref())
         .await;
     let editable = |name: &str| {
-        may_view.get(name).copied().unwrap_or(true) && may_edit.get(name).copied().unwrap_or(true)
+        may_view.get(name).copied().unwrap_or(false) && may_edit.get(name).copied().unwrap_or(false)
     };
     if !editable(&field.field_name) {
         return Vec::new();

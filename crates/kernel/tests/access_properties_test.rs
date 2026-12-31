@@ -24,7 +24,7 @@
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
 //! 6. An item of any kind without a rule of its own (all but content,
-//!    comment, tag, media, menu link, tile and translation) is denied at the
+//!    comment, tag, media, menu link, tile, translation and profile) is denied at the
 //!    Kind step to every viewer but the administrator, whatever they hold: no role grant for
 //!    content (`view any content`, `edit any content`, `{op} any {type}`),
 //!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
@@ -45,6 +45,10 @@
 //!     not the administrator and holds neither `administer site tiles` nor
 //!     `administer site`.
 //!
+//! 13. A profile (kind 4) is decided by the profile rule alone (BG11 part 14):
+//!     by whose it is, by `administer users` and, of an active account, by
+//!     `access user profiles`.
+//!
 //! Properties 8 to 11 say the same of a comment, a menu link and a
 //! translation, each at its test.
 //!
@@ -58,7 +62,8 @@ use trovato_kernel::access::{
     ViewerFacts, decide_item_access,
 };
 use trovato_kernel::content::kind::{
-    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE, TILE_CODE, TRANSLATION_CODE,
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, PROFILE_CODE, TAG_CODE, TILE_CODE,
+    TRANSLATION_CODE,
 };
 use trovato_kernel::group::RoleScope;
 use uuid::Uuid;
@@ -142,6 +147,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             target_viewable: false,
             original: None,
             tile_permission: None,
+            account_active: false,
         })
 }
 
@@ -332,7 +338,7 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
 }
 
 /// The kinds the Kind step decides by a rule of their own, or passes on.
-const KINDS_WITH_A_RULE: [i16; 7] = [
+const KINDS_WITH_A_RULE: [i16; 8] = [
     CONTENT_CODE,
     COMMENT_CODE,
     TAG_CODE,
@@ -340,6 +346,7 @@ const KINDS_WITH_A_RULE: [i16; 7] = [
     MENU_LINK_CODE,
     TILE_CODE,
     TRANSLATION_CODE,
+    PROFILE_CODE,
 ];
 
 /// A kind the Kind step has no rule for. Three draws in four are from the small
@@ -498,8 +505,8 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content, comment, tag, media, menu link, tile and
-    ///    translation is denied at the Kind step, unless the administrator
+    /// 6. Every kind but content, comment, tag, media, menu link, tile,
+    ///    translation and profile is denied at the Kind step, unless the administrator
     ///    asks. The background principal is no exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
@@ -819,6 +826,62 @@ proptest! {
         prop_assert_eq!(d.allowed, d.step != AccessStep::TranslationDeny);
         // Nor does being its author, a group or a plugin's answer change it.
         f.item.author_id = f.viewer.id;
+        f.groups = GroupAccessFacts::none();
+        f.plugins = vec![PluginVerdict::Deny];
+        prop_assert_eq!(d, decide_item_access(&f));
+    }
+
+    /// 13. A profile is decided by the profile rule alone: every content grant,
+    ///     plugin grant and group standing together open nothing to a viewer who
+    ///     is not the person it is of, administers no accounts and, of an active
+    ///     account, reads no profiles; and nobody creates one.
+    #[test]
+    fn a_profile_is_decided_by_the_profile_rule_alone(
+        mut f in facts(),
+        op in prop::sample::select(vec!["view", "update", "edit", "delete", "create", "publish"]),
+        [own, active, reads, administers] in any::<[bool; 4]>(),
+    ) {
+        f.item.kind = PROFILE_CODE;
+        f.item.account_active = active;
+        f.item.author_id = if own { f.viewer.id } else { Uuid::from_u128(0xF0E) };
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        f.viewer.permissions.retain(|p| p != "access user profiles" && p != "administer users");
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        for p in ["access content", "view own unpublished content", "bypass group access",
+                  "administer content", "administer comments", "administer media"] {
+            f.viewer.permissions.push(p.to_string());
+        }
+        for (held, p) in [(reads, "access user profiles"), (administers, "administer users")] {
+            if held {
+                f.viewer.permissions.push(p.to_string());
+            }
+        }
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        let closed = f.stage == StageFacts::Missing
+            || (is_internal(&f) && !f.viewer.authenticated);
+        let person = own && f.viewer.authenticated && !f.viewer.background;
+        let expected = !closed
+            && match op {
+                "view" => person || administers || (active && reads),
+                "update" | "edit" | "delete" => person || administers,
+                _ => false,
+            };
+        prop_assert_eq!(d.allowed, expected, "{:?} -> {:?}", f, d);
+        prop_assert_eq!(d.allowed, d.step != AccessStep::ProfileDeny);
+        // Nor does its status, a group or a plugin's answer change it.
+        f.item.published = !f.item.published;
         f.groups = GroupAccessFacts::none();
         f.plugins = vec![PluginVerdict::Deny];
         prop_assert_eq!(d, decide_item_access(&f));

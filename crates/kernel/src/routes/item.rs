@@ -363,6 +363,12 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
             _ => AppError::conflict(refused.to_string()),
         };
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return AppError::conflict(refused.to_string());
+    }
+    if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
+        return AppError::conflict(held.to_string());
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.
@@ -557,8 +563,8 @@ pub(crate) async fn field_modes_for(
         .into_iter()
         .map(|name| {
             let mode = FieldMode::from_decisions(
-                may_view.get(&name).copied().unwrap_or(true),
-                may_edit.get(&name).copied().unwrap_or(true),
+                may_view.get(&name).copied().unwrap_or(false),
+                may_edit.get(&name).copied().unwrap_or(false),
                 creating,
             );
             (name, mode)
@@ -690,7 +696,7 @@ async fn view_item(
 
     // Load the item, then its view tap. One of another kind goes no further
     // than its own address, so no plugin hears of a view that is not there.
-    let viewed = match state.items().load_in_stage(id, stage).await {
+    let viewed = match state.items().load_to_view(id, stage).await {
         Ok(Some(item)) if item.kind != crate::content::kind::CONTENT_CODE => {
             return match own_address(&state, &user, &item, ItemAddress::Page).await {
                 Some(address) => Ok(moved_to(address)),
@@ -911,7 +917,14 @@ async fn view_item(
     // content type, matching the prior output shape.
     let mut reverse_references: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
-    for ct in state.content_types().list_all().await {
+    // What names this item is a field of the referring one: none while every
+    // field is hidden.
+    let types = if state.items().hides_every_field(&user) {
+        Vec::new()
+    } else {
+        state.content_types().list_all().await
+    };
+    for ct in types {
         for field_def in &ct.fields {
             if !matches!(
                 field_def.field_type,
@@ -1678,7 +1691,7 @@ async fn add_item_form(
 
 /// The item form page, inside the site theme: the form built through the
 /// pipeline, showing `posted` and `errors` when a submission failed (422),
-/// or `posted` under `preview_html` when it asked for a preview.
+/// or `posted` under `preview` when it asked for a preview.
 #[allow(clippy::too_many_arguments)]
 async fn item_form_page(
     state: &AppState,
@@ -1688,7 +1701,7 @@ async fn item_form_page(
     item: Option<&crate::models::Item>,
     posted: Option<&crate::content::submission::PostedForm>,
     errors: &[crate::form::ValidationError],
-    preview_html: Option<String>,
+    preview: Option<super::item_form::Preview>,
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
@@ -1725,7 +1738,7 @@ async fn item_form_page(
         &action,
         extra,
         posted,
-        preview_html.is_some(),
+        preview.as_ref(),
     )
     .await
     .map_err(|e| AppError::internal_ctx(e, "build item form"))?;
@@ -1740,8 +1753,8 @@ async fn item_form_page(
     let mut context = tera::Context::new();
     context.insert("title", &heading);
     context.insert("form_html", &form_html);
-    if let Some(preview_html) = &preview_html {
-        context.insert("preview_html", preview_html);
+    if let Some(preview) = &preview {
+        context.insert("preview_html", &preview.html);
     }
     if let Some(item) = item
         && let Some(lock) = take_edit_lock(state, user, item.id).await
@@ -1752,7 +1765,7 @@ async fn item_form_page(
     if let Some(item) = item
         && item.kind != crate::content::kind::CONTENT_CODE
     {
-        let tasks = super::item_tasks::form_tasks(state, user, item).await;
+        let tasks = Box::pin(super::item_tasks::form_tasks(state, user, item)).await;
         context.insert(super::item_tasks::ITEM_TASKS_KEY, &tasks);
     }
     // Where else the item is changed (B431): notices, never a refusal.
@@ -1761,7 +1774,15 @@ async fn item_form_page(
         let notices = super::stage_ui::edit_notices(state, user, working, item.id).await;
         context.insert("stage_notices", &notices);
     }
-    super::helpers::inject_site_context(state, session, &mut context, &action).await;
+    // Boxed, as on the item's page: the form and the page around it are deep
+    // enough together to fill a test thread's stack.
+    Box::pin(super::helpers::inject_site_context(
+        state,
+        session,
+        &mut context,
+        &action,
+    ))
+    .await;
     let html = state
         .theme()
         .tera()
@@ -1849,6 +1870,7 @@ async fn submitted_fields(
                 state,
                 user,
                 content_type,
+                item,
                 &title,
                 &fields,
                 "/item",
@@ -2303,14 +2325,12 @@ async fn edit_item_form(
     // In a stage the form edits the stage's version of the item (B441).
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
-    let item = state
-        .items()
-        .load_in_stage(id, stage)
+    let item = Box::pin(state.items().load_in_stage(id, stage))
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
 
-    refuse_unless_may_edit(&state, &user, &item).await?;
+    Box::pin(refuse_unless_may_edit(&state, &user, &item)).await?;
 
     let content_type = state
         .content_types()
@@ -2319,7 +2339,7 @@ async fn edit_item_form(
         .map_err(|e| AppError::internal_ctx(e, "load the item's type"))?
         .ok_or_else(|| AppError::not_found("content type"))?;
 
-    item_form_page(
+    Box::pin(item_form_page(
         &state,
         &session,
         &user,
@@ -2328,7 +2348,7 @@ async fn edit_item_form(
         None,
         &[],
         None,
-    )
+    ))
     .await
 }
 
@@ -3733,7 +3753,7 @@ async fn get_item_api(
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_in_stage(id, stage)
+        .load_to_view(id, stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;

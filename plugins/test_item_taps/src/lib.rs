@@ -1,10 +1,12 @@
 //! BG11p5b test fixture: records every item tap the kernel calls, with the
 //! whole payload.
 //!
-//! Each of the seven item taps writes one row to `tit_log`, a table the test
+//! Each of the seven item taps, and `tap_user_update` (BG11 part 14: what a
+//! saved profile fires), writes one row to `tit_log`, a table the test
 //! creates: the tap, the item's type and the payload, byte for byte as it came. Every item payload says
 //! the type (`type` in an item, `item_type` in the presave and access inputs),
-//! so a test with types of its own reads its own rows alone. The answers change
+//! so a test with types of its own reads its own rows alone; that of an account's
+//! change says no type and is recorded with none. The answers change
 //! nothing: no field on presave, no markup on view, no opinion on access.
 
 use serde_json::value::RawValue;
@@ -64,4 +66,10 @@ pub fn tap_item_view(item: Box<RawValue>) -> String {
 pub fn tap_item_access(input: Box<RawValue>) -> AccessResult {
     record("access", &input);
     AccessResult::Neutral
+}
+
+#[plugin_tap]
+pub fn tap_user_update(input: Box<RawValue>) -> Value {
+    record("user_update", &input);
+    json!({})
 }
