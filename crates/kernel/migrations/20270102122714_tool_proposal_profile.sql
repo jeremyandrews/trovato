@@ -4,6 +4,11 @@
 -- review proposals are not shown it, and it goes when the profile does: with the
 -- account. Empty for every other proposal.
 --
+-- An autovacuum of `item` is likely now, as every account was just given a row there.
+-- PostgreSQL ends one that is in the way after a second (`deadlock_timeout`), which is
+-- when `trovato migrate` gives up a wait: this file waits longer.
+SET LOCAL lock_timeout = '3s';
+
 -- The profiles are new, so nothing is known of how many there are: without this the
 -- update below may compare each proposal with each of them, with both tables held.
 ANALYZE item;
