@@ -1408,7 +1408,7 @@ async fn render_form(
     let editing = link_id.is_some();
     let mut form = link_form(&action, editing, parents, values, found, search_url, links);
     if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
-        match item_form::field_builder(state, session, &viewer, &added, item, posted).await {
+        match item_form::field_builder(state, session, &viewer, &added, item, posted, None).await {
             Ok(builder) => {
                 let mut more =
                     crate::form::Form::new(LINK_FORM_ID).elements(builder.field_inputs(item));

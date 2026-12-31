@@ -857,7 +857,15 @@ pub async fn set_cache_headers(
         },
     );
     let input = prepare_headers(&facts, response.headers_mut());
-    let decision = decide(&input);
+    let mut decision = decide(&input);
+    if decision == Decision::Public
+        && response
+            .extensions()
+            .get::<crate::middleware::page_cache::FieldsWithheld>()
+            .is_some()
+    {
+        decision = Decision::PrivateNoStore;
+    }
 
     Box::pin(crate::middleware::page_cache::store_after_render(
         &state,
