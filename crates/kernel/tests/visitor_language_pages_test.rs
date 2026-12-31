@@ -524,3 +524,25 @@ fn no_interface_string_of_the_contact_plugin_shows_in_english_under_it() {
         );
     });
 }
+
+/// The 404 page's message under `/it/` is Italian too. A path no route
+/// matches is a bare 404 from the router, whose only text was HTTP's reason
+/// phrase, "Not Found": no catalog could translate it, so the page showed it
+/// in English under its Italian heading (found in B397's screenshots).
+#[test]
+fn the_not_found_pages_message_under_it_is_italian() {
+    common::run_test(async {
+        let app = app();
+        italian_catalog(app).await;
+
+        let path = format!("/it/b397-no-route-{}", uuid::Uuid::now_v7().simple());
+        let (status, html, _) = fetch(app, get(&path, &fresh_ip()), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
+        assert_italian(
+            "the message of /it/nonexistent",
+            &html,
+            "Pagina non trovata",
+            &["Not Found", "Page not found"],
+        );
+    });
+}

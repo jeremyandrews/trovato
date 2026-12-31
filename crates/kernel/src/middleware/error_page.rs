@@ -342,7 +342,14 @@ async fn themed_page(
                 &crate::i18n::Message::new(page_text.source),
                 &page_text.args,
             ),
-            None if marker.message == title_for(marker.status) => title.clone(),
+            // A bare error's only text is HTTP's reason phrase ("Not
+            // Found"), which is no interface string a catalog holds: the
+            // page's heading says it, in the page's language.
+            None if marker.message == title_for(marker.status)
+                || marker.status.canonical_reason() == Some(marker.message.as_str()) =>
+            {
+                title.clone()
+            }
             None => text(&marker.message),
         },
     );
