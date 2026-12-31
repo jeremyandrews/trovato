@@ -2278,7 +2278,14 @@ fn a_menu_of_a_thousand_links_reads_no_more_than_one_of_ten() {
         let a = seed_site("bg15vsize").await;
         a.menu("small").await;
         a.menu("large").await;
-        for (menu, links) in [("small", 10), ("large", 1000)] {
+        // Three more of a thousand, so that a menu is a part of what its site has: the
+        // links of a site that has them all in one are read as well by the site.
+        let mut menus = vec![("small", 10), ("large", 1000)];
+        for menu in ["second", "third", "fourth"] {
+            a.menu(menu).await;
+            menus.push((menu, 1000));
+        }
+        for (menu, links) in menus {
             a.many_links(menu, links).await;
         }
         let owner = a.owner().await;
@@ -2313,15 +2320,18 @@ fn a_menu_of_a_thousand_links_reads_no_more_than_one_of_ten() {
         let html = owner.page(&format!("{MENUS}/large")).await;
         assert!(html.contains("Page 1 <code>"), "a page's title: {html}");
 
+        sqlx::query("ANALYZE item")
+            .execute(&app().db)
+            .await
+            .unwrap();
         let mut tx = app().db.begin().await.unwrap();
         sqlx::query("SET LOCAL enable_seqscan = off")
             .execute(&mut *tx)
             .await
             .unwrap();
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            // The rows alone: what each row costs is the same by any index, and hides from
-            // the planner that one of them finds the menu and another only the site.
-            "EXPLAIN SELECT id \
+            "EXPLAIN SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, \
+                    stage_id, created, changed, target_id \
              FROM {} menu_link WHERE menu_name = 'large' AND stage_id = '{LIVE_STAGE_ID}' \
                AND tenant_id = '{}' ORDER BY weight ASC, title ASC, id ASC",
             trovato_kernel::models::menu_link_store::LINK_ROWS,
@@ -2644,7 +2654,8 @@ fn a_link_stays_under_a_link_of_another_menu_when_its_text_is_saved() {
             sends(&shown, "parent_id")
         );
 
-        let renamed = with(shown, &[("title", "Kept back still")]);
+        let again = as_drawn(&refused.body, LINK_FORM);
+        let renamed = with(again, &[("title", "Kept back still")]);
         saved(&owner.post(&edit, &renamed).await);
         let after = stored(id).await;
         assert_eq!(after.title, "Kept back still");
