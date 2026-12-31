@@ -16,20 +16,23 @@ use std::collections::HashSet;
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::content::field_values::InvalidFieldValues;
+use crate::content::menu_link_kind::{LINK, NewMenuLink, PARENT, WEIGHT};
 use crate::content::menu_tree::DEPTH_LIMIT;
+use crate::content::rules::TITLE;
 use crate::i18n::UiMessage;
 use crate::menu::link_path;
+use crate::models::item::RevisionChanged;
 use crate::models::menu::{MenuUses, Relabelled, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
-use crate::models::menu_link_store::PathTaken;
+use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateMenuLink, Menu, MenuLink, UpdateMenuLink};
+use crate::models::{Item, Menu, MenuLink, UpdateItem};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
-use crate::services::audit::AuditActor;
 use crate::services::tile_edit::Problem;
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -128,17 +131,6 @@ impl From<anyhow::Error> for MenuError {
 
 fn problem(field: &'static str, message: UiMessage) -> Problem {
     Problem { field, message }
-}
-
-/// Run a write with `user` as the account its audit records name, whatever
-/// task it runs on.
-async fn as_user<F: Future>(user: &UserContext, write: F) -> F::Output {
-    AuditActor {
-        user_id: Some(user.id),
-        ..AuditActor::current()
-    }
-    .scope(write)
-    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -593,8 +585,16 @@ pub async fn link_problems(
     Ok(check_link(pool, menu_name, before, fields).await?.1)
 }
 
+/// The refusal of a save of a link that has been saved since its editor read it.
+fn saved_since() -> MenuError {
+    MenuError::Refused(UiMessage::new(
+        "Somebody else saved this link after you opened it, so nothing was saved. Open the link \
+         again to see what it says now.",
+    ))
+}
+
 /// A failed write, told apart when what failed is that another save took the
-/// path, or moved the links above this one meanwhile.
+/// path, or moved the links above this one meanwhile, or a field's value.
 fn write_error(error: anyhow::Error) -> MenuError {
     if let Some(why) = ParentProblem::of_error(&error) {
         return MenuError::Invalid(vec![parent_refused(why)]);
@@ -603,15 +603,29 @@ fn write_error(error: anyhow::Error) -> MenuError {
         .chain()
         .find_map(|cause| cause.downcast_ref::<InvalidFieldValues>())
     {
-        // The tree: its menu allows no more levels, or no more links.
-        let problems = refused.0.iter().map(|e| Problem {
-            field: "parent_id",
-            message: e.message.clone().into(),
-        });
-        return MenuError::Invalid(problems.collect());
+        // Those of the tree are at the parent: its menu allows no more levels, or
+        // no more links. One of a field the site added is told as an item's is.
+        let problems: Option<Vec<Problem>> = refused
+            .0
+            .iter()
+            .map(|e| {
+                let field = match e.field.as_str() {
+                    TITLE => "title",
+                    LINK => "path",
+                    PARENT => "parent_id",
+                    WEIGHT => "weight",
+                    _ => return None,
+                };
+                Some(problem(field, e.message.clone().into()))
+            })
+            .collect();
+        return problems.map_or(MenuError::Failed(error), MenuError::Invalid);
     }
     if error.downcast_ref::<PathTaken>().is_some() {
         return MenuError::Invalid(vec![path_taken()]);
+    }
+    if error.downcast_ref::<RevisionChanged>().is_some() {
+        return saved_since();
     }
     MenuError::Failed(error)
 }
@@ -650,19 +664,28 @@ pub async fn create_link(
     if !problems.is_empty() {
         return Err(MenuError::Invalid(problems));
     }
-    let input = CreateMenuLink {
-        menu_name: Some(menu_name.to_string()),
-        path: checked.path,
-        title: checked.title,
-        parent_id: checked.parent_id,
-        weight: fields.weight,
-        hidden: fields.hidden,
-        plugin: Some(CORE_PLUGIN.to_string()),
-        stage_id: Some(LIVE_STAGE_ID),
+    let mut new = NewMenuLink::new(menu_name, &checked.title, Value::Null);
+    new.parent = checked.parent_id;
+    new.weight = fields.weight.unwrap_or_default().into();
+    new.enabled = !fields.hidden.unwrap_or_default();
+    let write = LinkWrite {
+        leads: Some(Leads::Written(checked.path)),
+        placed: true,
+        make_menu: true,
     };
-    as_user(user, state.menu_links().create(input))
+    let made = state
+        .items()
+        .create_link(new, write, user)
         .await
-        .map_err(write_error)
+        .map_err(write_error)?;
+    as_drawn(state, made.id).await
+}
+
+/// The link `id` as it is drawn, just written.
+async fn as_drawn(state: &AppState, id: Uuid) -> Result<MenuLink, MenuError> {
+    MenuLink::find_by_id(state.db(), id)
+        .await?
+        .ok_or(MenuError::NotFound)
 }
 
 /// The link `id` of here, when a person made it and so may change it.
@@ -682,38 +705,97 @@ pub async fn editable_link(pool: &PgPool, id: Uuid) -> Result<MenuLink, MenuErro
     }
 }
 
-/// Change the link `id` of where the request is. It stays in its menu.
+/// How many times a save that names no revision is made again when another save of
+/// the link comes between its read and its write.
+const SAVE_ATTEMPTS: usize = 3;
+
+/// Change the link `id` of where the request is, only while it is at `revision`
+/// when that is given. It stays in its menu. What `fields` leave out stays as it is
+/// stored, whoever saves the link meanwhile.
 ///
 /// # Errors
 ///
-/// [`MenuError::Invalid`] when a value is refused, and as [`editable_link`].
+/// [`MenuError::Invalid`] when a value is refused, [`MenuError::Refused`] when it is
+/// at another revision, and as [`editable_link`].
 pub async fn update_link(
     state: &AppState,
     user: &UserContext,
     id: Uuid,
     fields: &LinkFields,
+    revision: Option<Uuid>,
 ) -> Result<MenuLink, MenuError> {
+    for _ in 1..SAVE_ATTEMPTS {
+        match try_update(state, user, id, fields, revision).await {
+            Err(MenuError::Failed(e)) if revision.is_none() && e.is::<RevisionChanged>() => {}
+            Err(MenuError::Failed(e)) => return Err(write_error(e)),
+            done => return done,
+        }
+    }
+    try_update(state, user, id, fields, revision)
+        .await
+        .map_err(|e| match e {
+            MenuError::Failed(e) => write_error(e),
+            e => e,
+        })
+}
+
+/// One attempt of [`update_link`]. A failed write is [`MenuError::Failed`], not yet
+/// told apart.
+async fn try_update(
+    state: &AppState,
+    user: &UserContext,
+    id: Uuid,
+    fields: &LinkFields,
+    revision: Option<Uuid>,
+) -> Result<MenuLink, MenuError> {
+    // Before the link: a save between the two is one this is refused for.
+    let Some(item) = Item::find_by_id(state.db(), id).await? else {
+        return Err(MenuError::NotFound);
+    };
     let link = editable_link(state.db(), id).await?;
     let (checked, problems) = check_link(state.db(), &link.menu_name, Some(&link), fields).await?;
     if !problems.is_empty() {
         return Err(MenuError::Invalid(problems));
     }
-    let input = UpdateMenuLink {
-        menu_name: None,
-        path: Some(checked.path),
+    if revision.is_some() && item.current_revision_id != revision {
+        return Err(saved_since());
+    }
+    let mut stored = item.fields;
+    let placed = checked.parent_id != link.parent_id;
+    if placed && let Some(stored) = stored.as_object_mut() {
+        match checked.parent_id {
+            Some(parent) => stored.insert(PARENT.to_string(), json!(parent)),
+            None => stored.remove(PARENT),
+        };
+    }
+    if let Some(weight) = fields.weight.filter(|weight| *weight != link.weight) {
+        stored[WEIGHT] = json!(weight);
+    }
+    let input = UpdateItem {
         title: Some(checked.title),
-        // The outer Some means "change it"; the inner value may be None, which
-        // is how a link is moved back to the top level.
-        parent_id: Some(checked.parent_id),
-        weight: fields.weight,
-        hidden: fields.hidden,
-        plugin: None,
+        status: fields
+            .hidden
+            .filter(|hidden| *hidden != link.hidden)
+            .map(|hidden| i16::from(!hidden)),
+        promote: None,
+        sticky: None,
+        fields: Some(stored),
+        log: None,
         stage_id: None,
+        author_id: None,
+        created: None,
     };
-    as_user(user, state.menu_links().update(id, input))
-        .await
-        .map_err(write_error)?
-        .ok_or(MenuError::NotFound)
+    let write = LinkWrite {
+        leads: (checked.path != link.path).then_some(Leads::Written(checked.path)),
+        placed,
+        make_menu: false,
+    };
+    state
+        .items()
+        .update_link(id, input, &write, item.current_revision_id, user)
+        .await?
+        .ok_or(MenuError::NotFound)?;
+    as_drawn(state, id).await
 }
 
 /// Delete the link `id` of where the request is, the links under it moving up
@@ -728,7 +810,7 @@ pub async fn delete_link(
     id: Uuid,
 ) -> Result<MenuLink, MenuError> {
     let link = editable_link(state.db(), id).await?;
-    if !as_user(user, state.menu_links().delete(id)).await? {
+    if !state.items().delete(id, user).await? {
         return Err(MenuError::NotFound);
     }
     Ok(link)

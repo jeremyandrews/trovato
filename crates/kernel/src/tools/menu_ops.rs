@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::builtin::internal;
+use super::builtin::{internal, write_error};
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
@@ -79,7 +79,8 @@ fn menu_error(error: MenuError, missing: &str) -> ToolError {
         MenuError::Invalid(problems) => refused(&problems),
         MenuError::NotFound => ToolError::not_found(missing),
         MenuError::Refused(why) => ToolError::conflict(why.text(None, "en"), None),
-        MenuError::Failed(e) => internal(e),
+        // A gate of the item the link is.
+        MenuError::Failed(e) => write_error(e),
     }
 }
 
@@ -390,6 +391,10 @@ struct LinkUpdateInput {
     id: Uuid,
     #[serde(flatten)]
     fields: LinkFields,
+    /// The revision the change was decided on: refused when the link was saved
+    /// since. Left out, the change is made to the link as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<Uuid>,
 }
 
 fn menu_link_update() -> Tool {
@@ -402,10 +407,16 @@ fn menu_link_update() -> Tool {
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: LinkUpdateInput| async move {
-            menu_edit::update_link(&ctx.state, &ctx.user, input.id, &input.fields)
-                .await
-                .map(LinkOutput::from)
-                .map_err(|e| menu_error(e, NO_LINK))
+            menu_edit::update_link(
+                &ctx.state,
+                &ctx.user,
+                input.id,
+                &input.fields,
+                input.revision,
+            )
+            .await
+            .map(LinkOutput::from)
+            .map_err(|e| menu_error(e, NO_LINK))
         },
     )
     .idempotent(true)

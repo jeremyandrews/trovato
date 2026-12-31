@@ -93,6 +93,9 @@ struct LinkValues {
     /// The weight as typed, so a value that is not a number is shown back.
     weight: String,
     hidden: bool,
+    /// The revision of the link the form was opened on, empty for a new link and
+    /// for a form that does not say.
+    revision: String,
 }
 
 impl LinkValues {
@@ -104,17 +107,19 @@ impl LinkValues {
             parent_id: String::new(),
             weight: "0".to_string(),
             hidden: false,
+            revision: String::new(),
         }
     }
 
-    /// A saved link's values.
-    fn of(link: &MenuLink) -> Self {
+    /// The values of a saved link, at `revision`.
+    fn of(link: &MenuLink, revision: Option<Uuid>) -> Self {
         Self {
             title: link.title.clone(),
             path: link.path.clone(),
             parent_id: link.parent_id.map(|p| p.to_string()).unwrap_or_default(),
             weight: link.weight.to_string(),
             hidden: link.hidden,
+            revision: revision.map(|id| id.to_string()).unwrap_or_default(),
         }
     }
 
@@ -127,6 +132,7 @@ impl LinkValues {
             parent_id: posted.get("parent_id").unwrap_or_default().to_string(),
             weight: posted.get("weight").unwrap_or_default().to_string(),
             hidden: posted.get("hidden").is_some(),
+            revision: posted.get("revision").unwrap_or_default().to_string(),
         }
     }
 }
@@ -1049,74 +1055,79 @@ fn link_form(
     // choice too, since the field is optional; both post the same value.
     let mut options = vec![(String::new(), "<Top level>".to_string())];
     options.extend(parents);
-    crate::form::Form::new(LINK_FORM_ID)
-        .action(action)
-        .element(
-            "title",
-            FormElement::textfield()
-                .title("Title")
-                .description("The text the link shows.")
-                .default_value(values.title.clone())
-                .required()
-                .weight(0),
-        )
-        .element(
-            "path",
-            FormElement::textfield()
-                .title("Path")
-                .description(
-                    "A path of this site beginning with /, such as /about, or a whole address \
+    let mut form = crate::form::Form::new(LINK_FORM_ID).action(action);
+    if !values.revision.is_empty() {
+        form = form.element(
+            "revision",
+            FormElement::hidden().default_value(values.revision.clone()),
+        );
+    }
+    form.element(
+        "title",
+        FormElement::textfield()
+            .title("Title")
+            .description("The text the link shows.")
+            .default_value(values.title.clone())
+            .required()
+            .weight(0),
+    )
+    .element(
+        "path",
+        FormElement::textfield()
+            .title("Path")
+            .description(
+                "A path of this site beginning with /, such as /about, or a whole address \
                      beginning with https://, http://, mailto: or tel:. A path that does not \
                      resolve is saved and returns 404 when followed, so check it.",
-                )
-                .default_value(values.path.clone())
-                .attribute("spellcheck", "false")
-                .attribute("autocapitalize", "none")
-                .required()
-                .weight(1),
-        )
-        .element(
-            "parent_id",
-            FormElement::select(options)
-                .title("Parent link")
-                .description(
-                    "The link this one nests under. A link cannot be placed below itself, so \
+            )
+            .default_value(values.path.clone())
+            .attribute("spellcheck", "false")
+            .attribute("autocapitalize", "none")
+            .required()
+            .weight(1),
+    )
+    .element(
+        "parent_id",
+        FormElement::select(options)
+            .title("Parent link")
+            .description(
+                "The link this one nests under. A link cannot be placed below itself, so \
                      its own descendants are not offered.",
-                )
-                .default_value(values.parent_id.clone())
-                .suffix(links.settings)
-                .weight(2),
-        )
-        .element(
-            "weight",
-            FormElement::input("number")
-                .title("Weight")
-                .description("Lower sorts first among siblings. Ties break on title.")
-                .default_value(values.weight.clone())
-                .attribute("step", "1")
-                .weight(3),
-        )
-        .element(
-            "hidden",
-            FormElement::checkbox()
-                .title("Hidden")
-                .description(
-                    "A hidden link stays in the menu and is not rendered. Its children are \
+            )
+            .default_value(values.parent_id.clone())
+            .suffix(links.settings)
+            .weight(2),
+    )
+    .element(
+        "weight",
+        FormElement::input("number")
+            .title("Weight")
+            .description("Lower sorts first among siblings. Ties break on title.")
+            .default_value(values.weight.clone())
+            .attribute("step", "1")
+            .weight(3),
+    )
+    .element(
+        "hidden",
+        FormElement::checkbox()
+            .title("Hidden")
+            .description(
+                "A hidden link stays in the menu and is not rendered. Its children are \
                      still rendered.",
-                )
-                .default_value(values.hidden)
-                .weight(4),
-        )
-        .element(
-            "op",
-            FormElement::submit(if editing {
-                "Save changes"
-            } else {
-                "Create link"
-            })
-            .suffix(links.cancel)
-            .weight(10),
-        )
+            )
+            .default_value(values.hidden)
+            .weight(4),
+    )
+    .element(
+        "op",
+        FormElement::submit(if editing {
+            "Save changes"
+        } else {
+            "Create link"
+        })
+        .suffix(links.cancel)
+        .weight(10),
+    )
 }
 
 /// Render the add/edit form.
@@ -1239,6 +1250,9 @@ async fn save_link(
     let tool = match link_id {
         Some(id) => {
             input["id"] = serde_json::json!(id);
+            if let Ok(revision) = values.revision.parse::<Uuid>() {
+                input["revision"] = serde_json::json!(revision);
+            }
             MENU_LINK_UPDATE
         }
         None => {
@@ -1305,7 +1319,11 @@ async fn edit_link_form(
         Ok(link) => link,
         Err(response) => return response,
     };
-    let values = LinkValues::of(&link);
+    let revision = match crate::models::Item::find_by_id(state.db(), link_id).await {
+        Ok(item) => item.and_then(|item| item.current_revision_id),
+        Err(e) => return unread(&e),
+    };
+    let values = LinkValues::of(&link, revision);
     render_form(&state, &session, &user, &menu, Some(link_id), &values, &[]).await
 }
 

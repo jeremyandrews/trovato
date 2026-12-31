@@ -24,11 +24,44 @@ use super::translation_drafts::{self, Asked};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, MovedSinceRead};
+use crate::models::menu_link_store::{LinkWrite, OWN_KEYS, without_own_keys};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
 use crate::tap::{RequestServices, RequestState, TapDispatcher, TapResult, UserContext};
 use trovato_sdk::types::{AccessResult, FieldAccessResult};
+
+/// `fields`, those of an item of `kind`, as a plugin is sent them: without the keys
+/// of a menu link that only the kernel reads.
+fn shown_fields(kind: i16, fields: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    if kind == MENU_LINK_CODE {
+        without_own_keys(fields)
+    } else {
+        std::borrow::Cow::Borrowed(fields)
+    }
+}
+
+/// The JSON of `item` a plugin is sent ([`shown_fields`]).
+fn told(item: &Item) -> serde_json::Result<String> {
+    match shown_fields(item.kind, &item.fields) {
+        std::borrow::Cow::Borrowed(_) => serde_json::to_string(item),
+        std::borrow::Cow::Owned(fields) => serde_json::to_string(&Item {
+            fields,
+            ..item.clone()
+        }),
+    }
+}
+
+/// What the save of a menu link asks for once a plugin's presave led the link
+/// elsewhere than `write` does: the plugin's is stored. `None` when none did.
+fn led_by_plugin(write: &LinkWrite, fields: Option<&serde_json::Value>) -> Option<LinkWrite> {
+    let asked = write.leads.as_ref()?.value();
+    let given = fields.and_then(|fields| fields.get(super::menu_link_kind::LINK));
+    (given != Some(&asked)).then(|| LinkWrite {
+        leads: None,
+        ..write.clone()
+    })
+}
 
 /// Decode a view tap's raw output into the HTML fragment it means.
 ///
@@ -502,9 +535,12 @@ fn field_access_denies(vote: &FieldAccessResult) -> bool {
 /// (denied). A key absent from `decisions` is kept (fail-open default). No-op if
 /// `fields` is not a JSON object. Pure — the field-filtering primitive the seam
 /// helpers share.
+/// The keys of a menu link that only the kernel reads go too.
 fn apply_field_decisions(fields: &mut serde_json::Value, decisions: &HashMap<String, bool>) {
     if let Some(obj) = fields.as_object_mut() {
-        obj.retain(|k, _| decisions.get(k).copied().unwrap_or(true));
+        obj.retain(|k, _| {
+            decisions.get(k).copied().unwrap_or(true) && !OWN_KEYS.contains(&k.as_str())
+        });
     }
 }
 
@@ -1310,7 +1346,14 @@ impl ItemService {
     ) {
         if let Some(audit) = self.inner.audit.get() {
             let actor = user.and_then(|u| u.actor().account_id());
-            audit.record(action, "item", id, actor, details).await;
+            // The log has always named a menu link as one.
+            let entity = match details["type"].as_str() {
+                Some(super::menu_link_kind::MENU_LINK_TYPE) => {
+                    super::menu_link_kind::MENU_LINK_TYPE
+                }
+                _ => "item",
+            };
+            audit.record(action, entity, id, actor, details).await;
         }
     }
 
@@ -1748,6 +1791,7 @@ impl ItemService {
         input: CreateItem,
         user: &UserContext,
         menu: &str,
+        write: &LinkWrite,
     ) -> Result<Item> {
         self.create_inner(
             input,
@@ -1757,7 +1801,7 @@ impl ItemService {
             None,
             None,
             crate::content::item_alias::AliasWrite::Keep,
-            Some(menu),
+            Some((menu, write)),
         )
         .await
     }
@@ -1767,7 +1811,8 @@ impl ItemService {
     /// it gets the seed of one `user` creates, so whoever creates a group by
     /// any route becomes its first member (BG128).
     ///
-    /// `menu` is the menu a menu link is made in, whose caller has decided that
+    /// `menu` is the menu a menu link is made in, with what its save asks for that
+    /// its fields cannot say, whose caller has decided that
     /// `user` may change the site's menus: that alone is what putting it on Live
     /// and enabling it ask for, so the stage move and publish gates, which are
     /// content's, and a moderation workflow do not apply to it.
@@ -1781,7 +1826,7 @@ impl ItemService {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         alias: crate::content::item_alias::AliasWrite,
-        menu: Option<&str>,
+        menu: Option<(&str, &LinkWrite)>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
@@ -1853,7 +1898,10 @@ impl ItemService {
         let presave_json = serde_json::json!({
             "item_type": input.item_type,
             "title": input.title,
-            "fields": input.fields,
+            "fields": input.fields.as_ref().map(|fields| match menu {
+                Some(_) => without_own_keys(fields),
+                None => std::borrow::Cow::Borrowed(fields),
+            }),
             "status": input.status,
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
@@ -1889,6 +1937,9 @@ impl ItemService {
                 }
             }
         }
+
+        let plugins_link = menu.and_then(|(_, write)| led_by_plugin(write, input.fields.as_ref()));
+        let menu = menu.map(|(menu, write)| (menu, plugins_link.as_ref().unwrap_or(write)));
 
         // Pages are checked after presave, so what is stored is what passed.
         self.validate_page_builder_fields(
@@ -1930,7 +1981,7 @@ impl ItemService {
         // translation on its original, which this input cannot name.
         match menu {
             None => super::menu_link_kind::refuse_unplaced(kind.as_deref())?,
-            Some(menu) => {
+            Some((menu, _)) => {
                 if kind.as_deref() != Some(crate::content::kind::MENU_LINK_KIND) {
                     return Err(super::menu_link_kind::MenuLinkRefused::NoMenuLinkType.into());
                 }
@@ -2043,7 +2094,7 @@ impl ItemService {
             group,
             retention_days,
             Some(self.adoption(media.as_ref())),
-            menu.map(crate::models::item::Place::Menu),
+            menu.map(|(menu, write)| crate::models::item::Place::Menu(menu, write)),
         )
         .await?;
 
@@ -2066,7 +2117,7 @@ impl ItemService {
 
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
+        let item_json = told(&item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
             .await;
 
@@ -4145,7 +4196,7 @@ impl ItemService {
             crate::gather::term_taps::item_updated(&self.inner.pool, item.id).await;
             return Ok(());
         }
-        let item_json = serde_json::to_string(item).context("serialize item")?;
+        let item_json = told(item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_update", item.kind, &item_json, user)
             .await;
         Ok(())
@@ -4449,7 +4500,7 @@ impl ItemService {
         self.filter_item_fields(&mut item, user, "view").await;
 
         // Invoke tap_item_view for rendering transformations
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
+        let item_json = told(&item).context("serialize item")?;
         let results = match self.kind_heard("tap_item_view", item.kind).await {
             Some(kind) => {
                 self.inner
@@ -4579,6 +4630,7 @@ impl ItemService {
             stage,
             None,
             crate::content::item_alias::AliasWrite::Keep,
+            &LinkWrite::default(),
             user,
         )
         .await
@@ -4603,7 +4655,31 @@ impl ItemService {
         alias: crate::content::item_alias::AliasWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, moderation_state, stage, None, alias, user)
+        self.update_checked(
+            id,
+            input,
+            moderation_state,
+            stage,
+            None,
+            alias,
+            &LinkWrite::default(),
+            user,
+        )
+        .await
+    }
+
+    /// Every save of a menu link with what a person asks for besides its fields
+    /// ([`Self::update_link`]).
+    pub(super) async fn update_as_link(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        write: &LinkWrite,
+        expected: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let keep = crate::content::item_alias::AliasWrite::Keep;
+        self.update_checked(id, input, None, None, expected, keep, write, user)
             .await
     }
 
@@ -4631,6 +4707,7 @@ impl ItemService {
             None,
             Some(expected),
             crate::content::item_alias::AliasWrite::Keep,
+            &LinkWrite::default(),
             user,
         )
         .await
@@ -4691,6 +4768,7 @@ impl ItemService {
         stage: Option<Uuid>,
         expected: Option<Uuid>,
         alias: crate::content::item_alias::AliasWrite,
+        write: &LinkWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
         self.refuse_reserved_address(&alias).await?;
@@ -4716,6 +4794,7 @@ impl ItemService {
                 stage,
                 expected,
                 &alias,
+                write,
                 user,
                 &mut presaved,
             ))
@@ -4749,6 +4828,7 @@ impl ItemService {
         stage: Option<Uuid>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
+        write: &LinkWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
@@ -4927,7 +5007,10 @@ impl ItemService {
         let presave_json = serde_json::json!({
             "item_type": existing.item_type,
             "title": input.title.as_deref().unwrap_or(&existing.title),
-            "fields": input.fields.as_ref().unwrap_or(&existing.fields),
+            "fields": shown_fields(
+                existing.kind,
+                input.fields.as_ref().unwrap_or(&existing.fields),
+            ),
             "status": input.status.unwrap_or(existing.status),
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
@@ -4961,6 +5044,8 @@ impl ItemService {
             }
         }
         *presaved = Some((presave_input, presave_results));
+        let plugins_link = led_by_plugin(write, input.fields.as_ref());
+        let write = plugins_link.as_ref().unwrap_or(write);
 
         self.validate_page_builder_fields(
             &existing.item_type,
@@ -5176,7 +5261,7 @@ impl ItemService {
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
             expected,
-            link,
+            link.then_some(write),
         )
         .await?;
 
@@ -5192,7 +5277,7 @@ impl ItemService {
                 }
             }
             // tap_item_update is a notification, as tap_item_insert is.
-            let item_json = serde_json::to_string(i).context("serialize item")?;
+            let item_json = told(i).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
                 .await;
 
@@ -5307,7 +5392,7 @@ impl ItemService {
             if item.kind == crate::content::kind::TAG_CODE {
                 continue;
             }
-            let mut input = serde_json::to_value(item)?;
+            let mut input: serde_json::Value = serde_json::from_str(&told(item)?)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
                 .dispatch_item_tap("tap_item_delete", item.kind, &input.to_string(), actor)
@@ -5365,7 +5450,7 @@ impl ItemService {
 
         // tap_item_delete is a notification: it cannot abort the delete, and
         // what a handler returns is not read (BL-88).
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
+        let item_json = told(&item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
             .await;
 
@@ -5475,12 +5560,17 @@ impl ItemService {
             unseen.as_ref(),
         )
         .await?;
-        Ok((
-            file_refs::extract_file_references(fields, locked.definitions()),
-            locked,
-            media,
-            kind,
-        ))
+        // Leading to a file's address is not having the file: a menu link says
+        // where it leads, and the file stays as public as it was.
+        let refs = match fields.as_object() {
+            Some(all) if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) => {
+                let mut held = all.clone();
+                held.remove(super::menu_link_kind::LINK);
+                file_refs::extract_file_references(&held.into(), locked.definitions())
+            }
+            _ => file_refs::extract_file_references(fields, locked.definitions()),
+        };
+        Ok((refs, locked, media, kind))
     }
 
     /// The items a write adds to its `Media` fields that `writer` may not view.
@@ -7880,6 +7970,14 @@ impl ItemService {
                 names.push(key.clone());
             }
         }
+        // The right to change the menus is the right to change what every link
+        // has. A limit is about the fields a site added.
+        if item_type == super::menu_link_kind::MENU_LINK_TYPE {
+            names.retain(|name| {
+                !super::menu_link_kind::KERNEL_FIELDS.contains(&name.as_str())
+                    && !OWN_KEYS.contains(&name.as_str())
+            });
+        }
         if names.is_empty() {
             return Ok(Some(submitted.clone()));
         }
@@ -9182,7 +9280,7 @@ impl ItemService {
         let background =
             crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         match self.load(item_id).await {
-            Ok(Some(item)) => match serde_json::to_string(&item) {
+            Ok(Some(item)) => match told(&item) {
                 Ok(json) => {
                     self.dispatch_item_tap("tap_item_update_index", item.kind, &json, &background)
                         .await;

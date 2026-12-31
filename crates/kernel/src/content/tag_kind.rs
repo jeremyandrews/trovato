@@ -861,6 +861,7 @@ pub(crate) async fn edit_tag_item(
         None,
         expected,
         None,
+        None,
         false,
     )
     .await

@@ -138,6 +138,130 @@ pub(crate) struct LeadsTo {
     pub(crate) written: Option<String>,
 }
 
+/// Where a person asks a link to lead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leads {
+    /// To this address, and to whatever page has it.
+    Written(String),
+    /// To this page, at whatever address it has.
+    Page(Uuid),
+}
+
+impl Leads {
+    /// The value of the link's field that says so, until the link is stored.
+    pub fn value(&self) -> Value {
+        match self {
+            Self::Written(address) => json!({ "uri": address }),
+            Self::Page(id) => json!({ "target_item": id }),
+        }
+    }
+}
+
+/// What a person's save of a link asks for that the item's fields cannot say.
+#[derive(Debug, Clone, Default)]
+pub struct LinkWrite {
+    /// Where the link is to lead. `None` leads it where its fields say.
+    pub leads: Option<Leads>,
+    /// Whether the save says what the link is under: no link of another menu
+    /// then, whatever it was under.
+    pub placed: bool,
+    /// Whether a new link's menu is given its record when it has none.
+    pub make_menu: bool,
+}
+
+impl LinkWrite {
+    /// Put what this asks for in the `fields` that are about to be stored: of a new
+    /// link, or of the link `id`, which holds `before` now. The caller holds the
+    /// link's menu, and its row. Says whether the link leads elsewhere than it did,
+    /// so that its path has to be free ([`refuse_drawn_path`]).
+    pub(crate) async fn settle(
+        &self,
+        conn: &mut PgConnection,
+        before: Option<(Uuid, &Value)>,
+        fields: &mut Value,
+    ) -> Result<bool> {
+        if self.placed {
+            set_or_remove(fields, UNDER, None);
+        }
+        let leads = match &self.leads {
+            None => return Ok(false),
+            Some(Leads::Page(id)) => LeadsTo {
+                target: Some(*id),
+                written: None,
+            },
+            Some(Leads::Written(address)) => {
+                if let Some((id, stored)) = before
+                    && drawn(&mut *conn, id)
+                        .await?
+                        .is_some_and(|l| l.link.path == *address)
+                {
+                    // An address as it is drawn now leaves where the link leads as it is.
+                    for key in [LINK, WRITTEN] {
+                        set_or_remove(fields, key, stored.get(key).cloned());
+                    }
+                    return Ok(false);
+                }
+                leads_to(conn, crate::tenant_scope::write_tenant(), address).await?
+            }
+        };
+        leads.put(fields);
+        Ok(before.is_none_or(|(_, stored)| {
+            [LINK, WRITTEN]
+                .iter()
+                .any(|key| stored.get(key) != fields.get(key))
+        }))
+    }
+}
+
+/// The link `id` of the request's site as it is drawn.
+async fn drawn(conn: &mut PgConnection, id: Uuid) -> Result<Option<StoredLink>> {
+    sqlx::query_as(concat!(
+        "SELECT * FROM ",
+        links!(),
+        " menu_link WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)"
+    ))
+    .bind(id)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_optional(conn)
+    .await
+    .context("failed to read a menu link")
+}
+
+/// Refuse the link `id`, just stored, when another of its menu, on its stage, is
+/// drawn with its path.
+///
+/// # Errors
+///
+/// [`PathTaken`], or a statement's failure.
+pub(crate) async fn refuse_drawn_path(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    if let Some(stored) = drawn(&mut *conn, id).await?
+        && path_is_taken(
+            conn,
+            stored.tenant_id,
+            &stored.link,
+            target_in(&stored.fields),
+            Checks::All,
+        )
+        .await?
+    {
+        return Err(PathTaken.into());
+    }
+    Ok(())
+}
+
+/// `fields` without the keys only this module writes, which no plugin and no
+/// person is shown.
+pub(crate) fn without_own_keys(fields: &Value) -> std::borrow::Cow<'_, Value> {
+    if OWN_KEYS.iter().all(|key| fields.get(key).is_none()) {
+        return std::borrow::Cow::Borrowed(fields);
+    }
+    let mut shown = fields.clone();
+    for key in OWN_KEYS {
+        set_or_remove(&mut shown, key, None);
+    }
+    std::borrow::Cow::Owned(shown)
+}
+
 /// How much of a write is checked with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Checks<'a> {
