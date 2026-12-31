@@ -2398,6 +2398,104 @@ fn an_import_of_many_links_costs_a_few_statements_each() {
     });
 }
 
+/// A page is made and saved by the same statements whether one link is written with
+/// its address or 40 are, each of another menu: the menus are locked, and the links led,
+/// together.
+#[test]
+fn a_page_is_saved_by_the_same_statements_whatever_links_lead_to_it() {
+    run_test(async {
+        use trovato_kernel::content::item_alias::AliasWrite;
+        use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
+        let site = site("bg15u-saves").await;
+        let app = host_app();
+        let editor = UserContext::administrator(site.owner, Vec::new());
+        let mut runs = Vec::new();
+        for count in [0, 1, 40] {
+            let (made, moved) = (format!("/made-{count}"), format!("/moved-{count}"));
+            for n in 0..count {
+                for path in [&made, &moved] {
+                    let link = CreateMenuLink {
+                        menu_name: Some(format!("saves{count}-{n}")),
+                        path: path.clone(),
+                        title: format!("Link {n}"),
+                        parent_id: None,
+                        weight: None,
+                        hidden: None,
+                        plugin: None,
+                        stage_id: None,
+                    };
+                    site.own
+                        .within(MenuLink::create(&app.db, link))
+                        .await
+                        .expect("store a link");
+                }
+            }
+            let input = CreateItem {
+                item_type: "page".to_string(),
+                title: "A page".to_string(),
+                author_id: site.owner,
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(json!({})),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            };
+            let (page, create) = site
+                .own
+                .within(statements_of(app.state.items().create_addressed(
+                    input,
+                    None,
+                    None,
+                    None,
+                    AliasWrite::Set(made.clone()),
+                    &editor,
+                )))
+                .await;
+            let page = page.expect("make a page").id;
+            let mut ran = vec![create.len()];
+            for alias in [
+                AliasWrite::Keep,
+                AliasWrite::Set(made.clone()),
+                AliasWrite::Set(moved.clone()),
+            ] {
+                let input: UpdateItem =
+                    serde_json::from_value(json!({ "title": "Saved" })).unwrap();
+                let (saved, save) = site
+                    .own
+                    .within(statements_of(
+                        app.state
+                            .items()
+                            .update_addressed(page, input, None, None, alias, &editor),
+                    ))
+                    .await;
+                saved.expect("save the page").expect("the page is there");
+                ran.push(save.len());
+            }
+            let led: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM item WHERE kind = 7 AND tenant_id = $1 \
+                 AND fields->'link'->>'target_item' = $2::text",
+            )
+            .bind(site.own.tenant)
+            .bind(page)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                led,
+                2 * i64::from(count),
+                "both addresses led their links here"
+            );
+            runs.push(ran);
+        }
+        // Made, saved, saved with the address it has, saved with another.
+        assert_eq!(runs[1], runs[2], "a statement for each link");
+        // A save that leaves the address, or sends the one it has, asks for no menu.
+        assert_eq!(runs[0][1..3], runs[1][1..3]);
+    });
+}
+
 /// A menu of 1,000 links is read and drawn by the statements a menu of 3 is,
 /// each link to an item of its own: one for the links, one for the addresses,
 /// and, for a viewer whose view of a media item turns on the pages it is on, one

@@ -988,7 +988,7 @@ pub(crate) async fn delete(
     Ok((gone.rows_affected() > 0).then_some(tenant))
 }
 
-/// A link that leads to a page, as [`leading_to`] finds it.
+/// A link that leads to a page, as `leading_to` finds it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct LinkTo {
     pub(crate) id: Uuid,
@@ -1000,7 +1000,7 @@ pub(crate) struct LinkTo {
     pub(crate) page: Option<Uuid>,
 }
 
-/// Which links [`leading_to`] looks among.
+/// Which links `leading_to` looks among.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Among {
     /// Those of this site, else of every site that has one of the items.
