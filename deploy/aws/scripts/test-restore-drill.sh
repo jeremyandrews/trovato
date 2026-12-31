@@ -108,6 +108,11 @@ psql -q "$SITE_DB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 INSERT INTO mail_outbox (tenant_id, kind, category, recipient, subject)
 SELECT id, 'transactional', 'test', 'someone@example.com', 'must not be sent twice' FROM tenant LIMIT 1;
 INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) VALUES ('trovato_webhooks', 'deliver', '{}', 0);
+-- More new accounts than the drill looks at pages: each has a profile, a published
+-- item newer than the public page and closed to an anonymous reader.
+INSERT INTO users (id, name, pass, mail, status, created)
+SELECT gen_random_uuid(), 'new_' || n, '', 'new_' || n || '@example.com', 1, now() FROM generate_series(1, 60) n;
+SELECT create_profiles(array_agg(id)) FROM users WHERE name LIKE 'new\_%';
 SQL
 # A webhook that announces new users: the drill's own administrator is one.
 trovato plugin enable trovato_webhooks >"$WORK/log" 2>&1 || { cat "$WORK/log" >&2; exit 1; }
