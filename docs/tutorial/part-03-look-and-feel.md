@@ -138,6 +138,11 @@ a site overrides it like any other template. It is given:
 prints every one of these, so a release that drops one fails its tests rather
 than a site's thread.
 
+A comment's own pages (reply, edit, delete) are drawn by `comment-page.html`. When
+a writer asks for a preview, that page has it as `preview`, with `author_name`,
+`created`, `subject`, `body_html`, `fields_html` and `fields` as above. Print
+`preview.fields_html` with `safe`, or the preview leaves out the added fields.
+
 ### When a template is wrong
 
 The kernel reads templates once, at start. After you change one, restart the

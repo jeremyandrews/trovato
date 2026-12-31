@@ -541,6 +541,8 @@ A limit is stored with the field, so it travels with the content type when the s
 
 A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. On a site's own host a long text field named `body` or `field_body` that is limited to see on one of the site's own types is left out of the search itself: such an item is found by its title alone. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
 
+Of a comment type the screen lists the fields the type adds, and no others. The body of a comment, like its subject, is for everybody who may read the comment.
+
 Rules by role inside a group are not on this screen yet.
 
 ## Redirects

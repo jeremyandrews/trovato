@@ -1917,6 +1917,12 @@ become unique per site too. The amendments below are the history of parts 2,
   definition. In `default` mode nothing changes: no scope exists, so no
   filter is added and `network_wide` is ignored.
 
+  What a viewer may see of a field is decided by the main site's types there,
+  which say nothing of a comment type another site changed or made. So in a
+  `network_wide` gather no field that a comment type adds, on any site, is shown,
+  filtered, ordered or joined by for anyone but an administrator of the network.
+  The subject and the body are. A filter offers only the main site's own values.
+
   **Amended in part 5 (BG4g): a site may own a gather.** "A gather route
   and a feed added on a site serve there and never on another" needs a
   definition that belongs to one site, so `gather_query` gains a nullable

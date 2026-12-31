@@ -350,8 +350,11 @@ viewer may not be served, or an id naming no file, is left out of both.
 
 `routes::comment::render_thread` builds `elements/comments.html`'s context; the
 reply, edit and delete pages (`comment-page.html`) build the same shape for one
-comment through `comment_for_page`. Each comment in `comments` (and the single
-`comment` the other pages carry) is:
+comment. Each comment in `comments` (and the single `comment` the other pages
+carry) is as below. The reply page also has `preview` when the writer asked for
+one: the comment being written, which has no `id` yet, with `author_name`,
+`created`, `subject`, `body_html`, `fields` and `fields_html`, each as in this
+table.
 
 | Key | What it holds |
 |---|---|

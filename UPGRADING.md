@@ -7,6 +7,39 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Comments can have fields of their own
+
+**Who this affects:** installs with a client that writes comments through the JSON
+API, a `comments.html` template of a site's own, exported configuration kept in
+files, or a limit on who may see the body of a comment. Nothing else changes: a
+comment type that adds no field gives the pages it gave.
+
+- **The JSON API refuses a name it does not know in `fields`.** Creating or
+  changing a comment with a name in `fields` that is no field its type adds is
+  answered with 400 and saves nothing. The API ignored `fields` before. Look for
+  a client that sends it.
+- **Every config export has the comment type.** `item_type.comment.yml` is in
+  each export from now on, and importing it changes the type to what it says, the
+  fields you gave it included. Take a new export after the upgrade if you compare
+  exports or keep them in version control.
+- **An export from an older release puts the comment type back.** Its content
+  types name no comment type, which means `comment`. Importing such a file over a
+  content type you gave another comment type sets it back to `comment`. Comments
+  that exist keep the type they have; new ones get `comment`. Export again
+  once you have chosen comment types.
+- **A site's own `comments.html` shows no added field until it prints it.** Add
+  `{{ comment.fields_html | safe }}` after the body. A template that is not
+  changed goes on working and leaves the fields out.
+- **A limit on the body of a comment does nothing on a page.** The Field access
+  screen of the type `comment` used to offer its `body`. Only listings made with
+  Gather obeyed such a limit: the thread, the comment's own page, the JSON API and
+  the moderation screen showed the body to everybody who may read the comment, and
+  saving did not ask. The screen no longer offers it, and a limit set before stays
+  in effect in Gather listings alone. To see whether you have one, export the
+  configuration and look for `access` in `item_type.comment.yml`. Importing a file
+  that has it on `parent`, `body` or `tombstone` is refused with a message that
+  names the field: take `access` out of the file, and the import removes the limit.
+
 ## Every site has its own item types
 
 **Who this affects:** every install. This upgrade needs **planned downtime**, and
