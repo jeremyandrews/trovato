@@ -26,6 +26,12 @@
 //! not copied. A name the site has already keeps the site's own role. A copy
 //! is assigned to nobody: only the site's owner gives it.
 //!
+//! [`TemplateKind::Category`] is a category of the main site no plugin's owner
+//! has. A new site gets a copy of `tags`, `topics` and `stages`
+//! ([`NEW_SITE_CATEGORIES`]), and any other by adoption. The copy is the
+//! category's row, never its tags, and a machine name the site has already keeps
+//! the site's own.
+//!
 //! **To add a kind:** a variant of [`TemplateKind`] with its name, and its
 //! arms in [`TemplateKind::as_str`], [`copy_into_new_site_in`] and [`adopt`].
 
@@ -35,8 +41,9 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::ItemType;
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
+use crate::models::tenant::DEFAULT_TENANT_ID;
+use crate::models::{CategoryRefused, ItemType};
 use crate::services::audit::AuditTrail;
 use crate::services::role::{record_grants, record_role};
 use crate::services::site_roles::{self, IMPLICIT_ROLES};
@@ -48,17 +55,23 @@ pub enum TemplateKind {
     Role,
     /// An item type the main site wrote.
     ItemType,
+    /// A category of the main site, without its tags.
+    Category,
 }
+
+/// The categories of the main site a new site gets a copy of.
+pub const NEW_SITE_CATEGORIES: &[&str] = &["tags", "topics", "stages"];
 
 impl TemplateKind {
     /// Every kind, as `trovato site adopt-template` lists them.
-    pub const ALL: [TemplateKind; 2] = [Self::Role, Self::ItemType];
+    pub const ALL: [TemplateKind; 3] = [Self::Role, Self::ItemType, Self::Category];
 
     /// The kind's name, on the command line and in `template_origin.kind`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Role => "role",
             Self::ItemType => "item_type",
+            Self::Category => "category",
         }
     }
 
@@ -337,8 +350,9 @@ async fn copy_item_type_in(
 
 /// Copy every template into the new site `tenant`, on its creation's own
 /// transaction, after the roles every site has were seeded: each item type the
-/// main site wrote, and each ordinary network role holding a permission a site
-/// role may hold, under a name the site does not have yet. Returns the names
+/// main site wrote, each ordinary network role holding a permission a site
+/// role may hold, and the categories of [`NEW_SITE_CATEGORIES`] without their
+/// tags, under a name the site does not have yet. Returns the names
 /// copied. Nobody is given a copied role, and the creation's own event stands
 /// for each, as for the roles every site has.
 ///
@@ -351,7 +365,11 @@ pub async fn copy_into_new_site_in(
 ) -> Result<Vec<String>> {
     let mut copied = Vec::new();
     // The types first: a role's grants are over the fields the site has.
-    for kind in [TemplateKind::ItemType, TemplateKind::Role] {
+    for kind in [
+        TemplateKind::ItemType,
+        TemplateKind::Role,
+        TemplateKind::Category,
+    ] {
         match kind {
             TemplateKind::Role => {
                 let audit = AuditTrail::disabled();
@@ -380,6 +398,16 @@ pub async fn copy_into_new_site_in(
                     }
                 }
             }
+            TemplateKind::Category => {
+                for id in NEW_SITE_CATEGORIES {
+                    // One the main site deleted is not made again here.
+                    if let Some(template) = CategoryTemplate::read_in(conn, id).await?
+                        && copy_category_in(conn, tenant, &template).await?
+                    {
+                        copied.push(template.id);
+                    }
+                }
+            }
         }
     }
     Ok(copied)
@@ -389,12 +417,13 @@ pub async fn copy_into_new_site_in(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Adopted {
     /// The site had no copy and has one now, holding these permissions (a role)
-    /// or fields (an item type).
+    /// or fields (an item type), or nothing (a category).
     Copied { holds: Vec<String> },
     /// The site's own definition of the name is as it was.
     Unchanged,
     /// The site's copy is now as the template: these permissions or fields were
-    /// added and these taken away.
+    /// added and these taken away. Of a category, `added` names what of it was
+    /// changed.
     Replaced {
         added: Vec<String>,
         removed: Vec<String>,
@@ -405,7 +434,9 @@ pub enum Adopted {
 /// template `id` of `kind`. A site that has a definition of that name keeps
 /// it as it is, unless `replace`: then it is given the template's
 /// permissions, those it lacks added and those the template lacks taken
-/// away, or the item type's whole definition (its items keep what they hold).
+/// away, or the item type's whole definition (its items keep what they hold), or
+/// the category's label, description, hierarchy, weight and tag type (its tags
+/// stay).
 /// The copy records its origin. A role adopted or replaced writes the
 /// events every change of a site's role writes, and every server drops what
 /// it cached of the site's permissions.
@@ -413,8 +444,9 @@ pub enum Adopted {
 /// # Errors
 ///
 /// An unknown kind, site or template, a template that is none (an implicit
-/// or administrator role, a name every site has its own of, or an item type
-/// every site has), one holding
+/// or administrator role, a name every site has its own of, an item type
+/// every site has, or a category an owner has), a replacement of `stages`, one
+/// holding
 /// no permission a site role may hold, or a failed statement. Nothing is
 /// changed then.
 pub async fn adopt(
@@ -429,7 +461,210 @@ pub async fn adopt(
     match kind {
         TemplateKind::Role => adopt_role(pool, tenant, id, replace).await,
         TemplateKind::ItemType => adopt_item_type(pool, tenant, id, replace).await,
+        TemplateKind::Category => adopt_category(pool, tenant, id, replace).await,
     }
+}
+
+/// A category of the main site as a template: its row, but the owner.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct CategoryTemplate {
+    id: String,
+    label: String,
+    description: Option<String>,
+    hierarchy: i16,
+    weight: i16,
+    tag_type: String,
+}
+
+impl CategoryTemplate {
+    /// The category `id` of the main site, when it has one no owner has.
+    async fn read_in(conn: &mut sqlx::PgConnection, id: &str) -> Result<Option<Self>> {
+        sqlx::query_as(
+            "SELECT id, label, description, hierarchy, weight, tag_type FROM category \
+             WHERE tenant_id = $1 AND id = $2 AND owner_type IS NULL",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to read the main site's category")
+    }
+
+    /// SHA-256 of what the template holds, as its origin records it.
+    fn sha256(&self) -> String {
+        crate::canonical::sha256_hex(&serde_json::json!({
+            "kind": TemplateKind::Category.as_str(),
+            "id": self.id,
+            "label": self.label,
+            "description": self.description,
+            "hierarchy": self.hierarchy,
+            "weight": self.weight,
+            "tag_type": self.tag_type,
+        }))
+    }
+
+    /// What of the category differs from `other`.
+    fn differs_in(&self, other: &Self) -> Vec<String> {
+        [
+            ("label", self.label != other.label),
+            ("description", self.description != other.description),
+            ("hierarchy", self.hierarchy != other.hierarchy),
+            ("weight", self.weight != other.weight),
+            ("tag type", self.tag_type != other.tag_type),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(name, _)| name.to_string())
+        .collect()
+    }
+}
+
+/// Give the site `tenant` its own copy of the category `template`, with no tags,
+/// and record its origin, on `conn`. `false`, writing nothing, when the site has
+/// a category of the name.
+async fn copy_category_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    template: &CategoryTemplate,
+) -> Result<bool> {
+    let made = sqlx::query(
+        "INSERT INTO category (tenant_id, id, label, description, hierarchy, weight, tag_type) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, id) DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(&template.id)
+    .bind(&template.label)
+    .bind(&template.description)
+    .bind(template.hierarchy)
+    .bind(template.weight)
+    .bind(&template.tag_type)
+    .execute(&mut *conn)
+    .await
+    .context("failed to copy the category")?
+    .rows_affected()
+        > 0;
+    if made {
+        record_origin_in(
+            conn,
+            tenant,
+            TemplateKind::Category,
+            &template.id,
+            &template.sha256(),
+            None,
+        )
+        .await?;
+    }
+    Ok(made)
+}
+
+/// [`adopt`] for a category.
+async fn adopt_category(pool: &PgPool, tenant: Uuid, id: &str, replace: bool) -> Result<Adopted> {
+    if tenant == DEFAULT_TENANT_ID {
+        bail!("the templates are the main site's own, which has nothing to copy");
+    }
+    let mut tx = pool.begin().await?;
+    // Before any row of the site, as every write of a site's definitions waits.
+    ItemType::wait_for_site_deletions(&mut tx).await?;
+    let Some(template) = CategoryTemplate::read_in(&mut tx, id).await? else {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM category WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look for the main site's category")?;
+        if owned {
+            bail!(
+                "the category {id:?} belongs to an owner on the main site, a group for one, so no site copies it"
+            );
+        }
+        bail!("the main site has no category {id:?} to copy");
+    };
+    let has_type: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($1, $2) WHERE kind = 'tag')")
+            .bind(tenant)
+            .bind(&template.tag_type)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to look for the category's tag type")?;
+    if !has_type {
+        bail!(
+            "the tags of {id:?} are of the item type {:?}, which the site does not have: adopt that \
+             item type first",
+            template.tag_type
+        );
+    }
+    let done = if copy_category_in(&mut tx, tenant, &template).await? {
+        Adopted::Copied { holds: Vec::new() }
+    } else {
+        if !replace {
+            return Ok(Adopted::Unchanged);
+        }
+        if id == "stages" {
+            return Err(CategoryRefused::Stages.into());
+        }
+        let own: CategoryTemplate = sqlx::query_as(
+            "SELECT id, label, description, hierarchy, weight, tag_type FROM category \
+             WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to read the site's category")?
+        .context("the site's category went away meanwhile")?;
+        let changed = template.differs_in(&own);
+        if changed.is_empty() {
+            return Ok(Adopted::Unchanged);
+        }
+        sqlx::query(
+            "UPDATE category SET label = $3, description = $4, hierarchy = $5, weight = $6, \
+                                 tag_type = $7 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&template.label)
+        .bind(&template.description)
+        .bind(template.hierarchy)
+        .bind(template.weight)
+        .bind(&template.tag_type)
+        .execute(&mut *tx)
+        .await
+        .context("failed to replace the site's category")?;
+        record_origin_in(
+            &mut tx,
+            tenant,
+            TemplateKind::Category,
+            id,
+            &template.sha256(),
+            None,
+        )
+        .await?;
+        Adopted::Replaced {
+            added: changed,
+            removed: Vec::new(),
+        }
+    };
+    tx.commit().await?;
+    crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Categories, tenant);
+    let action = match &done {
+        Adopted::Replaced { .. } => "update",
+        _ => "create",
+    };
+    AuditTrail::offline(pool.clone())
+        .await
+        .record_on(
+            tenant,
+            action,
+            "category",
+            id,
+            None,
+            serde_json::json!({ "label": template.label }),
+        )
+        .await;
+    Ok(done)
 }
 
 /// [`adopt`] for an item type.
@@ -439,7 +674,7 @@ async fn adopt_item_type(
     name: &str,
     replace: bool,
 ) -> Result<Adopted> {
-    if tenant == crate::models::tenant::DEFAULT_TENANT_ID {
+    if tenant == DEFAULT_TENANT_ID {
         bail!("the templates are the main site's own, which has nothing to copy");
     }
     let mut tx = pool.begin().await?;
@@ -531,7 +766,7 @@ pub async fn written_by_a_site(pool: &PgPool, name: &str) -> Result<bool> {
                                             AND o.kind = 'item_type' AND o.template_id = s.type))",
     )
     .bind(name)
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .bind(DEFAULT_TENANT_ID)
     .fetch_one(pool)
     .await
     .context("failed to look for a site's own item type")
@@ -675,7 +910,7 @@ mod tests {
         let refused = TemplateKind::parse("gather").err().map(|e| e.to_string());
         assert_eq!(
             refused.as_deref(),
-            Some("unknown template kind \"gather\": the kinds are: role, item_type")
+            Some("unknown template kind \"gather\": the kinds are: role, item_type, category")
         );
     }
 

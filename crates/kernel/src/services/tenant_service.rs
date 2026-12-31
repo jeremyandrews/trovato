@@ -427,7 +427,8 @@ async fn create_site_inner(
     // the first (hosted tenancy part 8).
     crate::services::site_roles::seed_site_in(&mut tx, tenant.id, owner_user_id).await?;
     // Its own copy of each of the network's ordinary roles, assigned to
-    // nobody, each recording where it came from (hosted tenancy part S4).
+    // nobody, of the main site's item types and of its three standard
+    // categories, each recording where it came from (hosted tenancy part S4).
     crate::services::site_templates::copy_into_new_site_in(&mut tx, tenant.id).await?;
 
     // The main menu a visitor finds there, for its owner to edit (BG79).
