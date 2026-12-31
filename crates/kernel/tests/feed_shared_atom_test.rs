@@ -62,6 +62,7 @@ fn gather(query_id: &str, title: &str, feed: Value) -> GatherQuery {
             base_table: "item".to_string(),
             item_type: Some(format!("b427_none_{query_id}").replace(['.', '-'], "_")),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

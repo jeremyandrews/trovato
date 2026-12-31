@@ -65,12 +65,14 @@ fn query_definition_with_sorts() {
         base_table: "item".to_string(),
         sorts: vec![
             QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "sticky".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
             },
             QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -110,6 +112,7 @@ fn query_definition_serialization() {
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,
@@ -400,6 +403,7 @@ fn gather_query_creation() {
             base_table: "item".to_string(),
             item_type: Some("blog".to_string()),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -537,12 +541,14 @@ fn gate_test_recent_articles_query_definition() {
             sorts: vec![
                 // Sticky first, then by date
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
