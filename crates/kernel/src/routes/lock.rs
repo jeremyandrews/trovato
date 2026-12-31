@@ -299,13 +299,14 @@ mod tests {
 
     #[test]
     fn entity_type_validation() {
-        for valid in &["item", "category", "comment", "media"] {
+        for valid in &["item", "comment", "media"] {
             assert!(
                 ALLOWED_ENTITY_TYPES.contains(valid),
                 "{valid} should be allowed"
             );
         }
-        for invalid in &["", "admin", "../../etc", "user", "anything_else"] {
+        // A category's name repeats between sites and a lock names no site.
+        for invalid in &["", "admin", "../../etc", "user", "category", "anything_else"] {
             assert!(
                 !ALLOWED_ENTITY_TYPES.contains(invalid),
                 "{invalid} should be rejected"
