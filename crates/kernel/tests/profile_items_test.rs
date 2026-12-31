@@ -2831,7 +2831,11 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
         let written = *write
             .as_ref()
             .unwrap_or_else(|e| panic!("{what}: the write: {e:#}"));
-        assert!(written, "{what}: the profile was there to write");
+        // Its answer reads the item again, and a deletion may have come by then.
+        assert!(
+            written || goes == Goes::Deleted,
+            "{what}: the profile was there to write"
+        );
     } else if let Err(e) = &write {
         // The item is gone, or on a site the writer is not of: a refusal.
         let told = format!("{e:#}");
@@ -2949,22 +2953,30 @@ fn a_save_the_accounts_deletion_waits_for_is_refused() {
     });
 }
 
+/// From now on the database `db`, the test's own, keeps a row of
+/// `version_told` for each version written, with the limit on waits it was written
+/// under: also of a version that is deleted again.
+async fn tell_versions(db: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE version_told (wait_limit TEXT); \
+         CREATE FUNCTION tell_version() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         INSERT INTO version_told VALUES (current_setting('lock_timeout')); \
+         RETURN NEW; END $$; \
+         CREATE TRIGGER tells_version BEFORE INSERT ON item_revision \
+         FOR EACH ROW EXECUTE FUNCTION tell_version()",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 /// The limit is for the account alone: what a save waits for after it, it waits
 /// for as every save does.
 #[test]
 fn a_profile_save_waits_for_the_rest_as_any_save_does() {
     run_test(async {
         let (_own, app, of) = a_sites_profile("bg11p14_put").await;
-        sqlx::raw_sql(
-            "CREATE TABLE limits (said TEXT); \
-             CREATE FUNCTION tell_limit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-             INSERT INTO limits VALUES (current_setting('lock_timeout')); RETURN NEW; END $$; \
-             CREATE TRIGGER tells_limit BEFORE INSERT ON item_revision \
-             FOR EACH ROW EXECUTE FUNCTION tell_limit()",
-        )
-        .execute(&app.db)
-        .await
-        .unwrap();
+        tell_versions(&app.db).await;
         for translates in [false, true] {
             assert!(saving(app, of, translates).await.unwrap().expect("a save"));
         }
@@ -2972,10 +2984,11 @@ fn a_profile_save_waits_for_the_rest_as_any_save_does() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        let limits: Vec<String> = sqlx::query_scalar("SELECT DISTINCT said FROM limits")
-            .fetch_all(&app.db)
-            .await
-            .unwrap();
+        let limits: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT wait_limit FROM version_told")
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
         assert_eq!(limits, [usual]);
     });
 }
@@ -2997,6 +3010,7 @@ fn a_profile_save_and_the_deletion_of_its_site_wait_for_each_other() {
             .enumerate()
             {
                 let (_own, app, of) = a_sites_profile("bg11p14_site").await;
+                tell_versions(&app.db).await;
                 let what = format!("translates: {translates}, {stops}");
                 let [site, id, _] = of;
                 let mut gate = app.db.begin().await.unwrap();
@@ -3038,14 +3052,19 @@ fn a_profile_save_and_the_deletion_of_its_site_wait_for_each_other() {
                 gate.rollback().await.unwrap();
                 let (save, gone) = (save.await.unwrap(), gone.await.unwrap());
                 gone.unwrap_or_else(|e| panic!("{what}: the site: {e:#}"));
-                match save {
-                    Ok(saved) => assert_eq!(saved, nth > 0, "{what}"),
-                    // Of a profile that is gone there is nothing to translate.
-                    Err(e) => {
-                        let told = format!("{e:#}");
-                        assert!(nth == 0 && !told.contains("deadlock"), "{what}: {told}");
-                    }
+                // Of a profile that is gone there is nothing to translate.
+                if let Err(e) = save {
+                    let told = format!("{e:#}");
+                    assert!(nth == 0 && !told.contains("deadlock"), "{what}: {told}");
                 }
+                // The save's own answer reads the item again, which may be gone
+                // with the site by then: whether it was written is told here.
+                let written: bool =
+                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM version_told)")
+                        .fetch_one(&app.db)
+                        .await
+                        .unwrap();
+                assert_eq!(written, nth > 0, "{what}");
                 assert!(profiles(&app.db, id).await.is_empty(), "{what}");
             }
         }
