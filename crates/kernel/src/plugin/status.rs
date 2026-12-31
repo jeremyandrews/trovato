@@ -202,3 +202,43 @@ pub async fn auto_install_new_plugins(
 
     Ok(count)
 }
+
+/// Store whether each plugin guards fields (`field_guards`), leaving a row
+/// that already says so untouched. One statement, and no write on a start that
+/// changes nothing.
+pub async fn record_guards(
+    pool: &PgPool,
+    guards: &std::collections::BTreeMap<&str, bool>,
+) -> Result<()> {
+    if guards.is_empty() {
+        return Ok(());
+    }
+    let (names, values): (Vec<&str>, Vec<bool>) = guards.iter().map(|(n, g)| (*n, *g)).unzip();
+    sqlx::query(
+        "UPDATE plugin_status p SET guards_fields = g.guards \
+         FROM unnest($1::text[], $2::bool[]) AS g(name, guards) \
+         WHERE p.name = g.name AND p.guards_fields IS DISTINCT FROM g.guards",
+    )
+    .bind(names)
+    .bind(values)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether each of `names` guarded fields the last time it loaded; a plugin
+/// that has not loaded since this is stored is absent.
+pub async fn guard_records(
+    pool: &PgPool,
+    names: &[&String],
+) -> Result<std::collections::HashMap<String, bool>> {
+    let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT name, guards_fields FROM plugin_status \
+         WHERE name = ANY($1) AND guards_fields IS NOT NULL",
+    )
+    .bind(names)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}

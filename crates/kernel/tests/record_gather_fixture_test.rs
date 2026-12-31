@@ -26,6 +26,7 @@ use trovato_kernel::gather::{
     CategoryService, GatherExtensionRegistry, GatherService, QueryContext, QueryDefinition,
     QueryDisplay,
 };
+use trovato_kernel::plugin::discovery::Discovery;
 use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
 use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry, UserContext};
 use uuid::Uuid;
@@ -52,7 +53,9 @@ fn database_url() -> String {
 /// Wire a standalone `GatherService` whose dispatcher has the reference plugin
 /// loaded and whose registry carries its `event_record` declaration — the same
 /// objects `AppState` wires, assembled directly so the test owns the DB rows.
-async fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
+///
+/// `missing` is another enabled plugin, one that did not load.
+async fn wire(pool: sqlx::PgPool, missing: Option<&str>) -> Arc<GatherService> {
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
     runtime
         .load_plugin(&plugins_dir().join(PLUGIN))
@@ -63,6 +66,11 @@ async fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
                  && cp target/wasm32-wasip1/release/{PLUGIN}.wasm plugins/{PLUGIN}/"
             )
         });
+    let enabled: HashSet<String> = missing.map(str::to_string).into_iter().collect();
+    runtime
+        .find_missing_guards(&Discovery::default(), &enabled, &pool, false)
+        .await
+        .expect("note what did not load");
     let runtime = Arc::new(runtime);
 
     // Registry from the loaded plugin's declaration — validated against its
@@ -207,7 +215,7 @@ async fn lightweight_record_gather_enforces_published_and_field_access_in_turn()
     let published = Uuid::now_v7();
     let unpublished = Uuid::now_v7();
     seed(&pool, published, unpublished).await;
-    let gather = wire(pool.clone()).await;
+    let gather = wire(pool.clone(), None).await;
 
     // 1) Anonymous viewer: sees only the PUBLISHED row (D-54 record-level
     //    visibility), and its governed `secret_notes` field is DENIED (D-55),
@@ -258,6 +266,23 @@ async fn lightweight_record_gather_enforces_published_and_field_access_in_turn()
             "admin bypass shows every field: {row}"
         );
     }
+
+    // 4) Another plugin that may guard fields did not load (B663): its records'
+    //    fields are hidden as an item's are, and shown to an administrator.
+    let gather = wire(pool.clone(), Some("a_guard_that_did_not_load")).await;
+    for viewer in [
+        UserContext::anonymous(),
+        UserContext::authenticated(Uuid::now_v7(), vec!["view secret_notes".to_string()]),
+    ] {
+        let rows = gather_rows(&gather, viewer).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for field in ["secret_notes", "location"] {
+            assert!(rows[0].get(field).is_none(), "{field}: {rows:?}");
+        }
+    }
+    let admin = UserContext::administrator(Uuid::now_v7(), vec!["administer site".to_string()]);
+    let rows = gather_rows(&gather, admin).await;
+    assert!(rows.iter().all(|row| row.get("secret_notes").is_some()));
 
     // Cleanup.
     sqlx::query("DELETE FROM record_event WHERE id = ANY($1)")

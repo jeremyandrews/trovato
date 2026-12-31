@@ -1720,6 +1720,26 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
     check_schema_for_cli(config).await
 }
 
+/// Whether the database is a site's and has kernel migrations of this binary to
+/// run. An empty one is no site's yet.
+async fn is_behind(pool: &sqlx::PgPool, config: &Config) -> Result<bool> {
+    let installed: bool = sqlx::query_scalar("SELECT to_regclass('plugin_status') IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the site's tables")?;
+    if !installed {
+        return Ok(false);
+    }
+    let report = migrate::read_report(
+        &config.database_url,
+        db::migrator(),
+        &config.plugin_path(),
+        &config.disabled_plugins,
+    )
+    .await?;
+    Ok(!report.kernel.pending.is_empty())
+}
+
 /// Read-only commands must never apply pending migrations.
 async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
@@ -2705,14 +2725,31 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
 
+    // Listing with a new release what would not load, before upgrading, must not
+    // be the upgrade: a site behind this binary is listed as it is.
+    if matches!(action, PluginAction::List) && is_behind(&pool, &config).await? {
+        plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), None).await?;
+        println!();
+        println!(
+            "The database has migrations to run: none were applied, and the plugins' routes \
+             were not checked."
+        );
+        return Ok(());
+    }
+
     // The kernel schema has to be current: plugin_status is a kernel table.
     prepare_schema_for_cli(&pool, &config).await?;
 
     match action {
         PluginAction::New { .. } | PluginAction::Check => unreachable!("handled above"),
         PluginAction::List => {
-            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
-            print_skipped_plugin_routes(&config, &pool).await;
+            // Loaded once, for the listing and for the routes.
+            let state = AppState::for_inspection(&config)
+                .await
+                .context("failed to load the plugins");
+            let loaded = state.as_ref().ok().map(|state| &**state.plugin_runtime());
+            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), loaded).await?;
+            print_skipped_plugin_routes(state, &pool).await;
             return Ok(());
         }
         PluginAction::Install { name } => {
@@ -3953,11 +3990,16 @@ async fn plugin_routes_from_cli(
     let state = AppState::for_inspection(config)
         .await
         .context("failed to load the plugins")?;
-    let kernel = routes::kernel_router(&state).with_state(state.clone());
-    routes::live::LiveRoutes::install(&state, kernel, true)
-        .context("the gather, feed and plugin routes could not be built")?;
-    let skips = state.plugin_route_skips();
+    let skips = plugin_routes_of(&state)?;
     Ok((state, skips))
+}
+
+/// The plugin routes `trovato serve` would skip with the plugins of `state`.
+fn plugin_routes_of(state: &AppState) -> Result<Arc<routes::live::PluginRouteSkips>> {
+    let kernel = routes::kernel_router(state).with_state(state.clone());
+    routes::live::LiveRoutes::install(state, kernel, true)
+        .context("the gather, feed and plugin routes could not be built")?;
+    Ok(state.plugin_route_skips())
 }
 
 /// The part of `trovato plugin list` that needs the plugins loaded: each
@@ -3966,9 +4008,9 @@ async fn plugin_routes_from_cli(
 /// `trovato serve` finds them. Prints nothing when every route is served;
 /// says so on stderr when the plugins could not be loaded or the routes
 /// built, without failing the listing above it.
-async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
-    let skips = match plugin_routes_from_cli(config).await {
-        Ok((_, skips)) => skips,
+async fn print_skipped_plugin_routes(state: Result<AppState>, pool: &sqlx::PgPool) {
+    let skips = match state.and_then(|state| plugin_routes_of(&state)) {
+        Ok(skips) => skips,
         Err(e) => {
             eprintln!("Plugin routes not checked: {e:#}");
             return;

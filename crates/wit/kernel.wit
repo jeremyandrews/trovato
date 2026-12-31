@@ -927,8 +927,10 @@ world plugin {
     // viewer, type, field, operation and that block alone: no item id and no
     // field value is sent. The plugin returns a FieldAccessBatchResult
     // { decisions: map<field, "Allow"|"Deny"|"NoOpinion"> }; an absent field is
-    // NoOpinion. The kernel aggregates deny-wins across plugins with a fail-open
-    // default (NoOpinion / no implementer => visible).
+    // NoOpinion. The kernel aggregates deny-wins across plugins; a field no
+    // plugin that answered denies (NoOpinion / no implementer) is visible. While
+    // an enabled implementer did not load, or fails to answer, every field is
+    // hidden from everyone but administrators.
     export tap-field-access: func(field-access-json: string) -> string;
 
     // Categories. Notifications, called after a category tag's write has

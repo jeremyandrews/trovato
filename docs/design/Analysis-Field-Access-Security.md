@@ -9,6 +9,17 @@ Full-serialization exposes ALL item fields to plugins. This document analyzes wh
 
 **Conclusion**: Full-serialization does NOT fundamentally break access control, but changes WHERE enforcement happens. Field-level restrictions shift from "plugin can't see the data" to "plugin sees data but Kernel rejects unauthorized modifications."
 
+**What the kernel does when a plugin that decides field access cannot be asked
+(B663).** Enforcement in the kernel is only as good as the answer it enforces, and
+the answer to "may this viewer see this field" comes from the plugins that
+implement `tap_field_access`. A plugin that answered and named no opinion on a field
+leaves it visible. A plugin that gave no answer is another matter: when an enabled
+one did not load, or failed while answering, the kernel does not know which fields it
+guards, so it denies every field of every type to everyone but administrators, for
+viewing and for editing. Before B663 both cases read as "no opinion", and a broken
+module file opened every private field. See "Field access" in
+[the plugin guide](../plugin-development.md#field-access-tap_field_access).
+
 ---
 
 ## The Access Control Question

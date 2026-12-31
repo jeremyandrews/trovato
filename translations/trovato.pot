@@ -72,7 +72,7 @@ msgstr ""
 msgid "/about"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1849
+#: crates/kernel/src/routes/item_form.rs:1877
 msgid "/about-us"
 msgstr ""
 
@@ -301,6 +301,14 @@ msgstr ""
 msgid "A plugin page template: the kernel refuses it."
 msgstr ""
 
+#: templates/admin/plugin-list.html:27
+msgid "A plugin that decides who may see fields has failed to answer since this server started."
+msgstr ""
+
+#: templates/admin/plugin-list.html:16
+msgid "A plugin that decides who may see fields is enabled and did not load, so the site cannot tell which fields to keep private. Nobody else can read or change any field of any content until this is fixed. Titles still show."
+msgstr ""
+
 #: templates/admin/redirect-form.html:4
 msgid "A redirect sends a visitor who asks for an old address on to the page that lives somewhere else now."
 msgstr ""
@@ -440,7 +448,7 @@ msgstr ""
 msgid "A username, an email address or a client address to test."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1117
+#: crates/kernel/src/routes/item_form.rs:1145
 msgid "A username. Leave empty for yourself."
 msgstr ""
 
@@ -1136,7 +1144,7 @@ msgstr ""
 msgid "Also changes {languages}: {fields}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1686
+#: crates/kernel/src/routes/admin_content.rs:1687
 msgid "Also copy translations"
 msgstr ""
 
@@ -1250,7 +1258,7 @@ msgstr ""
 msgid "Anonymous"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2189
+#: crates/kernel/src/routes/item.rs:2197
 msgid "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock."
 msgstr ""
 
@@ -1362,7 +1370,7 @@ msgstr ""
 msgid "Are you sure you want to delete this tag?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2629
+#: crates/kernel/src/routes/item.rs:2637
 msgid "Are you sure you want to delete {title}?"
 msgstr ""
 
@@ -1450,15 +1458,15 @@ msgstr ""
 msgid "Author"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1116
+#: crates/kernel/src/routes/item_form.rs:1144
 msgid "Authored by"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1124
+#: crates/kernel/src/routes/item_form.rs:1152
 msgid "Authored on (UTC)"
 msgstr ""
 
-#: templates/admin/plugin-list.html:48
+#: templates/admin/plugin-list.html:72
 msgid "Available plugins"
 msgstr ""
 
@@ -1836,7 +1844,7 @@ msgstr ""
 msgid "Change this item's fields and publishing options, then save."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:569
+#: crates/kernel/src/routes/item_form.rs:597
 msgid "Change to"
 msgstr ""
 
@@ -2007,7 +2015,7 @@ msgstr ""
 msgid "Clear cache"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_list.rs:580
+#: crates/kernel/src/routes/admin_list.rs:584
 #: crates/kernel/src/routes/media_library.rs:393
 #: templates/admin/aliases.html:52
 #: templates/admin/categories.html:62
@@ -2040,7 +2048,7 @@ msgstr ""
 msgid "Client id"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1690
+#: crates/kernel/src/routes/admin_content.rs:1691
 msgid "Clone"
 msgstr ""
 
@@ -2146,12 +2154,12 @@ msgstr ""
 msgid "Comment settings"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1256
+#: crates/kernel/src/routes/item_form.rs:1284
 msgid "Comment status"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:548
-#: crates/kernel/src/routes/item_form.rs:1250
+#: crates/kernel/src/routes/item_form.rs:1278
 #: templates/admin/comments.html:8
 #: templates/elements/comments.html:5
 msgid "Comments"
@@ -2330,7 +2338,7 @@ msgstr ""
 msgid "Content saved to this stage will be listed here."
 msgstr ""
 
-#: templates/admin/plugin-list.html:133
+#: templates/admin/plugin-list.html:160
 #: templates/search.html:43
 msgid "Content type"
 msgstr ""
@@ -2379,7 +2387,7 @@ msgstr ""
 msgid "Copy it now."
 msgstr ""
 
-#: crates/kernel/src/content/item_service.rs:2310
+#: crates/kernel/src/content/item_service.rs:2318
 msgid "Copy of {title}"
 msgstr ""
 
@@ -2561,7 +2569,7 @@ msgstr ""
 msgid "Current state"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:546
+#: crates/kernel/src/routes/item_form.rs:574
 msgid "Current state:"
 msgstr ""
 
@@ -2618,11 +2626,11 @@ msgstr ""
 msgid "Decided"
 msgstr ""
 
-#: templates/admin/plugin-list.html:106
+#: templates/admin/plugin-list.html:133
 msgid "Declaration"
 msgstr ""
 
-#: templates/admin/plugin-list.html:102
+#: templates/admin/plugin-list.html:129
 msgid "Declarations dropped at startup"
 msgstr ""
 
@@ -2708,7 +2716,7 @@ msgstr ""
 msgid "Delete access rule"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1316
+#: crates/kernel/src/routes/item_form.rs:1344
 msgid "Delete after (days)"
 msgstr ""
 
@@ -2792,7 +2800,7 @@ msgstr ""
 msgid "Delete the redirect from {source}?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:3589
+#: crates/kernel/src/routes/item.rs:3597
 #: templates/admin/revisions.html:74
 msgid "Delete the revision of {date}"
 msgstr ""
@@ -2851,7 +2859,7 @@ msgstr ""
 msgid "Delete the {status} rule for {type} {mask}? This cannot be undone."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1321
+#: crates/kernel/src/routes/item_form.rs:1349
 msgid "Delete this item this many days after it was created. Leave empty to keep it. If you set a default on your account page, an empty box on a new item takes that default."
 msgstr ""
 
@@ -2962,7 +2970,7 @@ msgstr ""
 msgid "Deliveries, {count} in all, newest first"
 msgstr ""
 
-#: templates/admin/plugin-list.html:54
+#: templates/admin/plugin-list.html:78
 msgid "Dependencies"
 msgstr ""
 
@@ -3226,6 +3234,10 @@ msgstr ""
 msgid "Each stage holds changes that are not on Live yet. Review a stage to see what publishing it will change, decide its conflicts and publish it."
 msgstr ""
 
+#: templates/admin/plugin-list.html:28
+msgid "Each time it fails, every field of that page is hidden from everyone but administrators. The server log says why it failed."
+msgstr ""
+
 #: templates/admin/image-set-form.html:4
 msgid "Each width and format of a set is made from the original the first time a browser asks for it. Saving gives every image in this set new addresses."
 msgstr ""
@@ -3415,8 +3427,8 @@ msgstr ""
 msgid "Emailed recovery code"
 msgstr ""
 
-#: plugins/trovato_semantic/src/lib.rs:489
-#: plugins/trovato_semantic/src/lib.rs:571
+#: plugins/trovato_semantic/src/lib.rs:507
+#: plugins/trovato_semantic/src/lib.rs:589
 msgid "Embed items again"
 msgstr ""
 
@@ -3549,6 +3561,10 @@ msgstr ""
 msgid "Every device signed in to your account will be signed out."
 msgstr ""
 
+#: templates/admin/plugin-list.html:15
+msgid "Every field is hidden from everyone but administrators."
+msgstr ""
+
 #: templates/admin/ai-assistant-scopes.html:34
 msgid "Every field is optional. A field left empty uses what the Assistant's own settings above say, shown under each field."
 msgstr ""
@@ -3666,7 +3682,7 @@ msgstr ""
 msgid "Failed to read request body"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_admin.rs:536
+#: crates/kernel/src/routes/plugin_admin.rs:569
 msgid "Failed to update plugin status."
 msgstr ""
 
@@ -3696,7 +3712,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3501
 #: templates/admin/field-access.html:28
-#: templates/admin/plugin-list.html:134
+#: templates/admin/plugin-list.html:161
 #: templates/admin/search-config.html:27
 msgid "Field"
 msgstr ""
@@ -3736,7 +3752,7 @@ msgstr ""
 msgid "Field weights for {type}"
 msgstr ""
 
-#: templates/admin/plugin-list.html:129
+#: templates/admin/plugin-list.html:156
 msgid "Fields a plugin no longer declares"
 msgstr ""
 
@@ -3791,7 +3807,7 @@ msgid "Fill in the fields and save to create the item."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content.rs:730
-#: crates/kernel/src/routes/admin_list.rs:611
+#: crates/kernel/src/routes/admin_list.rs:615
 #: crates/kernel/src/routes/admin_text_format.rs:374
 #: crates/kernel/src/routes/media_library.rs:427
 #: templates/admin/text-formats.html:15
@@ -4037,7 +4053,7 @@ msgstr ""
 msgid "Go to the permissions"
 msgstr ""
 
-#: templates/admin/plugin-list.html:18
+#: templates/admin/plugin-list.html:42
 msgid "Grant it only to a plugin you trust with all of the site's content."
 msgstr ""
 
@@ -4166,7 +4182,7 @@ msgstr ""
 msgid "Hits"
 msgstr ""
 
-#: templates/admin/plugin-list.html:63
+#: templates/admin/plugin-list.html:87
 msgid "Holds raw_sql: runs SQL the kernel does not compile"
 msgstr ""
 
@@ -4799,7 +4815,7 @@ msgstr ""
 msgid "Leave empty for no limit."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1127
+#: crates/kernel/src/routes/item_form.rs:1155
 msgid "Leave empty for now."
 msgstr ""
 
@@ -4811,7 +4827,7 @@ msgstr ""
 msgid "Leave empty to inherit: {value}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1532
+#: crates/kernel/src/routes/item_form.rs:1560
 msgid "Leave empty to use the title."
 msgstr ""
 
@@ -4908,7 +4924,7 @@ msgstr ""
 msgid "Links in the {name} menu"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1548
+#: crates/kernel/src/routes/item_form.rs:1576
 msgid "Links with a lower weight are listed first."
 msgstr ""
 
@@ -5296,7 +5312,7 @@ msgstr ""
 msgid "Media item"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:393
+#: crates/kernel/src/routes/item_form.rs:421
 msgid "Media not shown to visitors, because it is not published or is in a group: {names}"
 msgstr ""
 
@@ -5328,11 +5344,11 @@ msgstr ""
 msgid "Menu"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1531
+#: crates/kernel/src/routes/item_form.rs:1559
 msgid "Menu link title"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1518
+#: crates/kernel/src/routes/item_form.rs:1546
 msgid "Menu settings"
 msgstr ""
 
@@ -5416,7 +5432,7 @@ msgid "Moderated content"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content.rs:723
-#: crates/kernel/src/routes/item_form.rs:539
+#: crates/kernel/src/routes/item_form.rs:567
 #: templates/admin/content-moderated.html:24
 msgid "Moderation state"
 msgstr ""
@@ -5463,7 +5479,7 @@ msgstr ""
 msgid "Move section up"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:607
+#: crates/kernel/src/routes/item_form.rs:635
 msgid "Move to stage"
 msgstr ""
 
@@ -5801,7 +5817,7 @@ msgstr ""
 msgid "No image styles yet."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2035
+#: crates/kernel/src/routes/admin_content.rs:2036
 msgid "No items selected."
 msgstr ""
 
@@ -5889,7 +5905,7 @@ msgstr ""
 msgid "No plugin is offered to this site."
 msgstr ""
 
-#: templates/admin/plugin-list.html:124
+#: templates/admin/plugin-list.html:151
 msgid "No plugins found."
 msgstr ""
 
@@ -6186,11 +6202,11 @@ msgstr ""
 msgid "Nothing to publish: this stage holds no changes."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2024
+#: crates/kernel/src/routes/admin_content.rs:2025
 msgid "Nothing was changed: \"{value}\" is not a valid item id."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2056
+#: crates/kernel/src/routes/admin_content.rs:2057
 msgid "Nothing was moved: choose a stage."
 msgstr ""
 
@@ -6758,7 +6774,7 @@ msgid "Parent is not a valid menu link."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_menu.rs:1019
-#: crates/kernel/src/routes/item_form.rs:1540
+#: crates/kernel/src/routes/item_form.rs:1568
 msgid "Parent link"
 msgstr ""
 
@@ -6933,8 +6949,8 @@ msgstr ""
 #: templates/admin/gather-list.html:27
 #: templates/admin/network-plugins.html:18
 #: templates/admin/network-site.html:108
-#: templates/admin/plugin-list.html:29
-#: templates/admin/plugin-list.html:51
+#: templates/admin/plugin-list.html:53
+#: templates/admin/plugin-list.html:75
 #: ...
 msgid "Plugin"
 msgstr ""
@@ -6951,7 +6967,7 @@ msgstr ""
 msgid "Plugin handler failed"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_admin.rs:527
+#: crates/kernel/src/routes/plugin_admin.rs:560
 msgid "Plugin not found."
 msgstr ""
 
@@ -7006,7 +7022,7 @@ msgstr ""
 msgid "Plugins per site"
 msgstr ""
 
-#: templates/admin/plugin-list.html:26
+#: templates/admin/plugin-list.html:50
 msgid "Plugins that did not load"
 msgstr ""
 
@@ -7047,8 +7063,8 @@ msgstr ""
 #: crates/kernel/src/routes/admin_ai_chat.rs:247
 #: crates/kernel/src/routes/admin_content_type.rs:528
 #: crates/kernel/src/routes/comment.rs:337
-#: crates/kernel/src/routes/item_form.rs:125
-#: crates/kernel/src/routes/item_form.rs:230
+#: crates/kernel/src/routes/item_form.rs:130
+#: crates/kernel/src/routes/item_form.rs:257
 #: ...
 msgid "Preview"
 msgstr ""
@@ -7124,7 +7140,7 @@ msgstr ""
 msgid "Profile surface: {surface}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1069
+#: crates/kernel/src/routes/item_form.rs:1097
 msgid "Promoted to front page"
 msgstr ""
 
@@ -7158,7 +7174,7 @@ msgstr ""
 msgid "Protocol"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1524
+#: crates/kernel/src/routes/item_form.rs:1552
 msgid "Provide a menu link"
 msgstr ""
 
@@ -7223,7 +7239,7 @@ msgid "Published. The stage was not deleted: {reason}"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:604
-#: crates/kernel/src/routes/item_form.rs:1063
+#: crates/kernel/src/routes/item_form.rs:1091
 msgid "Publishing options"
 msgstr ""
 
@@ -7278,7 +7294,7 @@ msgstr ""
 msgid "Query definition"
 msgstr ""
 
-#: plugins/trovato_semantic/src/lib.rs:576
+#: plugins/trovato_semantic/src/lib.rs:594
 msgid "Queue items"
 msgstr ""
 
@@ -7294,7 +7310,7 @@ msgstr ""
 msgid "Queued (UTC)"
 msgstr ""
 
-#: plugins/trovato_semantic/src/lib.rs:572
+#: plugins/trovato_semantic/src/lib.rs:590
 msgid "Queues the items that are not embedded under the model now in use, up to 500 at a time. Use it after changing the embedding model or when items failed."
 msgstr ""
 
@@ -7359,8 +7375,8 @@ msgstr ""
 #: crates/kernel/src/routes/admin_ai_switch.rs:221
 #: crates/kernel/src/routes/admin_ai_switch.rs:247
 #: templates/admin/ai-switch.html:81
-#: templates/admin/plugin-list.html:30
-#: templates/admin/plugin-list.html:107
+#: templates/admin/plugin-list.html:54
+#: templates/admin/plugin-list.html:134
 #: templates/admin/reports/mail-suppressions.html:31
 msgid "Reason"
 msgstr ""
@@ -7643,6 +7659,11 @@ msgstr ""
 msgid "Rename"
 msgstr ""
 
+#: templates/admin/plugin-list.html:22
+#: templates/admin/plugin-list.html:34
+msgid "Repair the plugin and restart the server. Or disable it below and restart the server: its rules then stop, and the fields it hid are shown to everyone who may see the content."
+msgstr ""
+
 #: templates/admin/reports/timers.html:32
 msgid "Repeat"
 msgstr ""
@@ -7675,7 +7696,7 @@ msgstr ""
 msgid "Replying to comment"
 msgstr ""
 
-#: crates/kernel/src/routes/user_data_export.rs:226
+#: crates/kernel/src/routes/user_data_export.rs:227
 msgid "Request archive"
 msgstr ""
 
@@ -7824,7 +7845,7 @@ msgstr ""
 msgid "Resumed {name}."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1310
+#: crates/kernel/src/routes/item_form.rs:1338
 msgid "Retention"
 msgstr ""
 
@@ -8305,7 +8326,7 @@ msgstr ""
 msgid "Search weight of each field"
 msgstr ""
 
-#: crates/kernel/src/routes/search.rs:698
+#: crates/kernel/src/routes/search.rs:714
 #: templates/form/widget--record_reference.html:16
 #: templates/script-text.html:115
 msgid "Search..."
@@ -8374,7 +8395,7 @@ msgstr ""
 msgid "See your connected apps"
 msgstr ""
 
-#: templates/admin/plugin-list.html:19
+#: templates/admin/plugin-list.html:43
 msgid "See {document}."
 msgstr ""
 
@@ -8415,8 +8436,8 @@ msgstr ""
 msgid "Selected: {name}"
 msgstr ""
 
-#: plugins/trovato_semantic/src/lib.rs:485
-#: plugins/trovato_semantic/src/lib.rs:566
+#: plugins/trovato_semantic/src/lib.rs:503
+#: plugins/trovato_semantic/src/lib.rs:584
 msgid "Semantic search"
 msgstr ""
 
@@ -8587,7 +8608,7 @@ msgid "Setting up two-factor authentication is not available on this site."
 msgstr ""
 
 #: plugins/trovato_groups/src/lib.rs:1199
-#: templates/admin/plugin-list.html:91
+#: templates/admin/plugin-list.html:118
 #: templates/admin/reports/page-not-found.html:10
 msgid "Settings"
 msgstr ""
@@ -9031,7 +9052,7 @@ msgstr ""
 msgid "Status: {status}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1076
+#: crates/kernel/src/routes/item_form.rs:1104
 msgid "Sticky at top of lists"
 msgstr ""
 
@@ -9167,7 +9188,7 @@ msgstr ""
 msgid "Table of contents"
 msgstr ""
 
-#: templates/admin/plugin-list.html:67
+#: templates/admin/plugin-list.html:91
 msgid "Tables:"
 msgstr ""
 
@@ -9310,11 +9331,11 @@ msgstr ""
 msgid "The boost for {type} must be a number from {min} to {max}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1920
+#: crates/kernel/src/routes/admin_content.rs:1921
 msgid "The bulk action stopped: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1924
+#: crates/kernel/src/routes/admin_content.rs:1925
 msgid "The bulk action was cancelled after {processed} of {total} items."
 msgstr ""
 
@@ -9374,7 +9395,7 @@ msgstr ""
 msgid "The exact username or email address of an existing account."
 msgstr ""
 
-#: templates/admin/plugin-list.html:144
+#: templates/admin/plugin-list.html:171
 msgid "The field and its values stay on the content type. Delete it from the type's fields when it is no longer wanted."
 msgstr ""
 
@@ -10010,7 +10031,7 @@ msgstr ""
 msgid "This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:231
+#: crates/kernel/src/routes/item_form.rs:258
 msgid "This is a preview. It has not been saved."
 msgstr ""
 
@@ -10359,7 +10380,7 @@ msgstr ""
 msgid "Tools and stock prompt"
 msgstr ""
 
-#: templates/admin/plugin-list.html:65
+#: templates/admin/plugin-list.html:89
 msgid "Tools:"
 msgstr ""
 
@@ -10588,7 +10609,7 @@ msgstr ""
 msgid "URL"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1848
+#: crates/kernel/src/routes/item_form.rs:1876
 msgid "URL Alias"
 msgstr ""
 
@@ -10651,7 +10672,7 @@ msgstr ""
 msgid "Unknown"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2010
+#: crates/kernel/src/routes/admin_content.rs:2011
 msgid "Unknown action: {action}"
 msgstr ""
 
@@ -10772,7 +10793,7 @@ msgstr ""
 msgid "Usage — {period}"
 msgstr ""
 
-#: templates/admin/plugin-list.html:88
+#: templates/admin/plugin-list.html:115
 msgid "Use CLI to install"
 msgstr ""
 
@@ -10872,7 +10893,7 @@ msgid "Verify with my passkey"
 msgstr ""
 
 #: templates/admin/image-styles.html:21
-#: templates/admin/plugin-list.html:53
+#: templates/admin/plugin-list.html:77
 msgid "Version"
 msgstr ""
 
@@ -10930,7 +10951,7 @@ msgstr ""
 msgid "Visit {path} to start building your site."
 msgstr ""
 
-#: templates/admin/plugin-list.html:74
+#: templates/admin/plugin-list.html:101
 msgid "Waiting for restart"
 msgstr ""
 
@@ -11008,7 +11029,7 @@ msgstr ""
 msgid "What goes back"
 msgstr ""
 
-#: templates/admin/plugin-list.html:135
+#: templates/admin/plugin-list.html:162
 msgid "What happens"
 msgstr ""
 
@@ -11912,8 +11933,8 @@ msgstr ""
 msgid "publishing removes it from Live, with the fields below."
 msgstr ""
 
-#: templates/admin/plugin-list.html:16
-#: templates/admin/plugin-list.html:63
+#: templates/admin/plugin-list.html:40
+#: templates/admin/plugin-list.html:87
 msgid "raw SQL"
 msgstr ""
 
@@ -12275,7 +12296,7 @@ msgid_plural "{count} people have let it in and will no longer."
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/admin/plugin-list.html:17
+#: templates/admin/plugin-list.html:41
 msgid "{count} plugin holds {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied."
 msgid_plural "{count} plugins hold {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied."
 msgstr[0] ""
@@ -12566,7 +12587,7 @@ msgstr ""
 msgid "{plugin} was not enabled on this site: its tap_enable failed: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_admin.rs:507
+#: crates/kernel/src/routes/plugin_admin.rs:540
 msgid "{plugin} was not enabled: its tap_enable failed: {reason}"
 msgstr ""
 
@@ -12578,7 +12599,7 @@ msgstr ""
 msgid "{plugin}'s tap_enable failed: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_admin.rs:495
+#: crates/kernel/src/routes/plugin_admin.rs:528
 msgid "{plugin}'s {tap} failed: {reason}"
 msgstr ""
 
@@ -12588,7 +12609,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_network.rs:1270
 #: crates/kernel/src/routes/admin_network.rs:1553
-#: crates/kernel/src/routes/plugin_admin.rs:519
+#: crates/kernel/src/routes/plugin_admin.rs:552
 msgid "{reason}"
 msgstr ""
 
@@ -12662,15 +12683,15 @@ msgstr ""
 msgid "{type} records"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1164
+#: crates/kernel/src/routes/admin_content.rs:1165
 msgid "{type} {title} has been created."
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2787
+#: crates/kernel/src/routes/item.rs:2795
 msgid "{type} {title} has been deleted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1536
+#: crates/kernel/src/routes/admin_content.rs:1537
 msgid "{type} {title} has been updated."
 msgstr ""
 
@@ -12783,7 +12804,7 @@ msgctxt "row action"
 msgid "Deliveries"
 msgstr ""
 
-#: templates/admin/plugin-list.html:80
+#: templates/admin/plugin-list.html:107
 msgctxt "row action"
 msgid "Disable"
 msgstr ""
@@ -12808,7 +12829,7 @@ msgctxt "row action"
 msgid "Edit menu"
 msgstr ""
 
-#: templates/admin/plugin-list.html:82
+#: templates/admin/plugin-list.html:109
 msgctxt "row action"
 msgid "Enable"
 msgstr ""
@@ -12926,7 +12947,7 @@ msgctxt "row action"
 msgid "Unassign"
 msgstr ""
 
-#: templates/admin/plugin-list.html:84
+#: templates/admin/plugin-list.html:111
 msgctxt "row action"
 msgid "Uninstall"
 msgstr ""
