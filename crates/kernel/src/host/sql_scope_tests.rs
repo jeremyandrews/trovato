@@ -401,10 +401,16 @@ fn a_read_of_the_item_types_is_the_sites() {
 
 /// What [`scope_categories`] makes of `sql`.
 fn of_categories(sql: &str) -> Option<String> {
-    match scope_categories(sql, SITE).unwrap() {
-        Scoped::Unchanged => None,
-        Scoped::Rewritten { sql, .. } => Some(sql),
+    match scope_categories(sql, SITE) {
+        Ok(Scoped::Unchanged) => None,
+        Ok(Scoped::Rewritten { sql, .. }) => Some(sql),
+        Err(_) => panic!("refused: {sql}"),
     }
+}
+
+/// [`of_categories`] of a statement that names the table.
+fn limited(sql: &str) -> String {
+    of_categories(sql).unwrap_or_else(|| panic!("left as it was: {sql}"))
 }
 
 #[test]
@@ -420,17 +426,14 @@ fn off_a_site_host_only_the_categories_are_one_sites() {
         assert_eq!(of_categories(other), None, "{other}");
     }
     let joined =
-        of_categories("SELECT i.id FROM item AS i LEFT JOIN category AS c ON c.id = i.category_id")
-            .unwrap();
+        limited("SELECT i.id FROM item AS i LEFT JOIN category AS c ON c.id = i.category_id");
     assert!(
         joined.contains(&format!("AND c.tenant_id = {main}")),
         "{joined}"
     );
     assert!(!joined.contains("i.tenant_id"), "{joined}");
-    let inserted = of_categories(
-        "INSERT INTO category (id, label) VALUES ('a', 'A') ON CONFLICT (id) DO NOTHING",
-    )
-    .unwrap();
+    let inserted =
+        limited("INSERT INTO category (id, label) VALUES ('a', 'A') ON CONFLICT (id) DO NOTHING");
     assert!(inserted.contains("(id, label, tenant_id)"), "{inserted}");
     assert!(inserted.contains(&main), "{inserted}");
     assert!(
@@ -441,7 +444,7 @@ fn off_a_site_host_only_the_categories_are_one_sites() {
         "UPDATE category SET label = 'A' WHERE id = 'a'",
         "DELETE FROM category WHERE id = 'a'",
     ] {
-        let write = of_categories(write).unwrap();
+        let write = limited(write);
         assert!(
             write.contains(&format!("category.tenant_id = {main}")),
             "{write}"
