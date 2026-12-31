@@ -87,10 +87,7 @@ impl World {
             let at = self.people.iter().position(|p| p.id.to_string() == id);
             ["a", "b", "c"][at.unwrap()]
         };
-        (
-            result.items.iter().map(place).collect(),
-            result.total.try_into().unwrap(),
-        )
+        (result.items.iter().map(place).collect(), result.total)
     }
 
     /// The values a filter on `field` offers `viewer`.
@@ -258,7 +255,15 @@ fn a_translation_is_found_by_the_fields_its_profile_shows() {
         let world = World::new("pggwords").await;
         let bert = &world.people[1];
         let fields: HashMap<&str, &str> = FIELDS.iter().map(|(name, _)| (*name, "zz")).collect();
-        common::translate(&world.site.app.db, bert.profile, "it", "P", json!(fields)).await;
+        let db = &world.site.app.db;
+        let words = common::translate(db, bert.profile, "it", "P", json!(fields)).await;
+        // Its author is who put it there, and the listing is of the three.
+        sqlx::query("UPDATE item SET author_id = $2 WHERE id = $1")
+            .bind(words)
+            .bind(bert.id)
+            .execute(db)
+            .await
+            .unwrap();
         for (who, viewer, shown) in world.viewers() {
             for (field, _) in FIELDS {
                 let more = json!({ "kinds": ["translation"], "filters": [

@@ -671,13 +671,20 @@ fn a_member_who_wants_no_mail_is_sent_none() {
         let app = &fixture.app;
         BUCKET_LOCK.hold().await;
         let (user, _) = member(app, "bg11-notify").await;
+        sqlx::query("SELECT create_profiles(ARRAY[$1::uuid])")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
         let say = async |fields: serde_json::Value| {
-            sqlx::query("UPDATE item SET fields = $2 WHERE author_id = $1 AND kind = 4")
-                .bind(user)
-                .bind(fields)
-                .execute(&app.db)
-                .await
-                .unwrap();
+            let written =
+                sqlx::query("UPDATE item SET fields = $2 WHERE author_id = $1 AND kind = 4")
+                    .bind(user)
+                    .bind(fields)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(written.rows_affected(), 1, "the member's profile");
         };
         for (fields, sent) in [
             (serde_json::json!({ "notify_email": true }), 1),

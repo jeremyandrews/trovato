@@ -7,11 +7,48 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use serde_json::{Value, json};
+use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::{CreateUser, UpdateItem};
+use trovato_kernel::services::tenant_service;
 use trovato_kernel::tap::UserContext;
-use trovato_kernel_test_common::TestApp;
-use trovato_kernel_test_common::own_site::{OwnSite, host_app, own_site};
+use trovato_kernel_test_common::own_site::OwnSite;
+use trovato_kernel_test_common::{TestApp, migrated_db};
 use uuid::Uuid;
+
+const NETWORK_HOST: &str = "network.profile-site.invalid";
+const BASE_DOMAIN: &str = "profile-site.invalid";
+
+/// The app the sites of this process are served by, on a database of its own: reading
+/// profiles is the network's to grant, on every site at once, and other tests ask what
+/// a visitor without it sees. The database is dropped when the process ends.
+static OPEN: tokio::sync::OnceCell<&'static TestApp> = tokio::sync::OnceCell::const_new();
+
+/// An app on a new database, where visitors and members hold `held` everywhere.
+async fn own_app(held: Vec<String>) -> &'static TestApp {
+    let own = migrated_db::migrated_scratch_file_copy("bg11_p14b_site").await;
+    let app = TestApp::with_config(|config| {
+        config.database_url = own.url();
+        config.runtime.tenant_resolution = TenantResolution::Host;
+        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+        config.site_url = format!("https://{NETWORK_HOST}");
+        config.runtime.site_url = format!("https://{NETWORK_HOST}");
+    })
+    .await;
+    own.drop_at_exit();
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id, permission) \
+         SELECT r.id, p FROM roles r, unnest($1::text[]) p \
+         WHERE r.tenant_id IS NULL AND r.machine_name IN ('anonymous', 'authenticated') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(held)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    app.state.permissions().invalidate_all();
+    Box::leak(Box::new(app))
+}
 
 pub const PASSWORD: &str = "test-password-123";
 
@@ -90,23 +127,43 @@ impl ProfileSite {
 
     /// The same with the profile type as shipped.
     pub async fn plain(label: &str) -> Self {
-        let site = Self {
-            app: host_app(),
-            site: own_site(label).await,
-        };
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id, permission) \
-             SELECT r.id, p FROM roles r, unnest($2::text[]) p \
-             WHERE r.tenant_id = $1 AND r.machine_name IN ('anonymous', 'authenticated') \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(site.site.tenant)
-        .bind(held(&[]))
-        .execute(&site.app.db)
-        .await
-        .unwrap();
-        site.app.state.permissions().invalidate_all();
+        let app = *OPEN.get_or_init(|| own_app(held(&[]))).await;
+        Self::on(app, label).await
+    }
+
+    /// The same where nobody but who administers accounts may read profiles.
+    pub async fn shut(label: &str) -> Self {
+        let site = Self::on(own_app(Vec::new()).await, label).await;
+        for (name, visibility) in FIELDS {
+            site.add_field(name, visibility).await;
+        }
         site
+    }
+
+    /// A new site of `app`.
+    async fn on(app: &'static TestApp, label: &str) -> Self {
+        let machine = format!("{label}-{}", &Uuid::now_v7().simple().to_string()[16..]);
+        let created = tenant_service::create_site_with_new_owner(
+            &app.db,
+            label,
+            &machine,
+            "owner",
+            &format!("owner-{machine}@{BASE_DOMAIN}"),
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+            None,
+        )
+        .await
+        .expect("a site of the test's own");
+        let domains = app.state.tenant_domains();
+        domains.reload_from_db(&app.db).await.expect("its route");
+        Self {
+            app,
+            site: OwnSite {
+                tenant: created.tenant.id,
+                host: created.primary_domain.expect("its host"),
+            },
+        }
     }
 
     pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {

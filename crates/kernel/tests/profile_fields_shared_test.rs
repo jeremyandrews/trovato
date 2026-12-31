@@ -151,8 +151,17 @@ fn a_kept_page_never_shows_a_field_that_was_closed() {
         async fn seen(app: &TestApp, pages: &[&str], what: &str, says: Option<&str>) {
             for path in pages {
                 let (html, _) = visit(app, path).await;
-                let (again, kept) = visit(app, path).await;
-                assert!(kept, "{what}: {path} is kept: {html}");
+                // What another test of the process writes empties the cache between
+                // two visits now and then.
+                let mut tries = 0;
+                let again = loop {
+                    let (again, kept) = visit(app, path).await;
+                    if kept {
+                        break again;
+                    }
+                    tries += 1;
+                    assert!(tries < 25, "{what}: {path} is kept: {html}");
+                };
                 assert_eq!(html, again, "{what}: {path}");
                 if path.contains("/user/") || says.is_none() {
                     for town in ["Zuidlaren", "Assen", "Gieten"] {

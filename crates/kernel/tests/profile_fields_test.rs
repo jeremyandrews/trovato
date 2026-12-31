@@ -19,7 +19,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{defer_cleanup, run_test};
 use profile_site::{
-    ALL, DIARY, PHONE, Person, ProfileSite, READS, TOWN, manager, member, said, visitor,
+    ALL, DIARY, PHONE, Person, ProfileSite, TOWN, manager, member, said, visitor,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -121,18 +121,8 @@ fn a_profiles_other_addresses_say_nothing() {
 #[test]
 fn an_open_field_opens_no_profile() {
     run_test(async {
-        let site = ProfileSite::new("pfshut").await;
+        let site = ProfileSite::shut("pfshut").await;
         let ada = site.person("pf_shut").await;
-        sqlx::query(
-            "DELETE FROM role_permissions WHERE permission = $2 AND role_id IN \
-             (SELECT id FROM roles WHERE tenant_id = $1)",
-        )
-        .bind(site.site.tenant)
-        .bind(READS)
-        .execute(&site.app.db)
-        .await
-        .unwrap();
-        site.app.state.permissions().invalidate_all();
         let bert = site.newcomer("pf_shut").await;
         let listed = listing(&site, &[&ada], None).await;
         for cookies in ["", bert.cookies.as_str()] {

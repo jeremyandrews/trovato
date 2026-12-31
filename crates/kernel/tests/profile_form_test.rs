@@ -273,6 +273,7 @@ fn a_value_refused_by_the_save_leaves_the_account_as_it_was() {
 fn a_save_leaves_alone_what_the_form_did_not_show() {
     run_test(async {
         let site = ProfileSite::new("pfopen").await;
+        let ada = site.person("pfopen").await;
         let types = site.app.state.content_types();
         site.within(types.set_field_setting(
             "profile",
@@ -282,13 +283,6 @@ fn a_save_leaves_alone_what_the_form_did_not_show() {
         ))
         .await
         .unwrap();
-        let ada = site.person("pfopen").await;
-        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
-            .bind(ada.profile)
-            .bind(json!({ "field_diary": DIARY }))
-            .execute(&site.app.db)
-            .await
-            .unwrap();
         let (_, _, open) = site.get(&ada.cookies, PAGE).await;
         site.add_field("field_late", "public").await;
         let typed = [
@@ -383,7 +377,8 @@ fn a_field_of_several_values_takes_one_more() {
                 .await
                 .unwrap();
             let body = String::from_utf8_lossy(&body);
-            assert_eq!(body.contains("field_langs[2]"), more, "{who}: {body}");
+            // Two values, and the empty one the form ends with.
+            assert_eq!(body.contains("field_langs[3]"), more, "{who}: {body}");
         }
     });
 }

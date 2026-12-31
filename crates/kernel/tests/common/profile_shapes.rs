@@ -990,14 +990,17 @@ fn over(shape: &Shape, visibility: &str) -> Option<Shape> {
     })
 }
 
-/// Which rows an answer has, in order, and the total.
+/// Which rows an answer has, in order and with those within them, and the total.
 fn listed(answer: &Result<Value, String>) -> Value {
+    fn row(of: &Value) -> Value {
+        match of {
+            Value::Array(rows) => rows.iter().map(row).collect(),
+            Value::Object(_) => json!([of["id"], row(&of["within"]), row(&of["outer"])]),
+            _ => Value::Null,
+        }
+    }
     let answer = answer.as_ref().unwrap_or_else(|e| panic!("refused: {e}"));
-    let ids = answer["rows"].as_array().unwrap().iter();
-    json!([
-        ids.map(|row| row["id"].clone()).collect::<Vec<_>>(),
-        answer["total"]
-    ])
+    json!([row(&answer["rows"]), answer["total"]])
 }
 
 /// Run the shapes `make` lists over a public, a members' and a private field of a site's
@@ -1023,6 +1026,21 @@ pub fn say_to_whom_it_is_shown(make: fn(Uuid, &mut Vec<Shape>)) {
                 .unwrap();
             }
         }
+        // The other person's are between the two values the first person's have.
+        let between: serde_json::Map<String, Value> = VISIBILITIES
+            .iter()
+            .map(|visibility| (format!("{visibility}_text"), json!("mmm")))
+            .collect();
+        sqlx::query(
+            "UPDATE item SET fields = fields || $3 \
+             WHERE tenant_id = $1 AND kind IN (4, 8) AND NOT id = ANY($2)",
+        )
+        .bind(tenant)
+        .bind(&changing)
+        .bind(Value::Object(between))
+        .execute(&app.db)
+        .await
+        .unwrap();
         let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
         let mut made = Vec::new();
         make(tag, &mut made);
