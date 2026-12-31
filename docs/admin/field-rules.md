@@ -31,6 +31,27 @@ then says how many items hold a value it now refuses. Those items keep their
 values, and an edit that leaves the value as it is still saves; an edit that
 changes it must meet the rule.
 
+## Who sees a field of a profile
+
+The fields of the content type Profile have a choice more, "Who sees this", on the
+same form. Manage fields shows it for each field.
+
+| Choice | Who sees the field | Stored as `visibility` |
+|---|---|---|
+| Everybody who may see the profile | whoever holds `access user profiles`, a visitor too when visitors hold it | `public` |
+| People who are signed in | those of them who are signed in | `members` |
+| Only the person and who administers accounts | the person, and holders of `administer users`, who see every field whatever is chosen | `private` |
+
+A new field is the last until you choose another. What you close is gone at once, from
+pages that were kept for visitors too. A listing that filters or sorts people by a field
+leaves out, for a viewer who may not see that field, everybody but themselves.
+
+The six fields about notifications offer no choice: how somebody is told of things is
+always their own. People fill in their profile on their account page, `/user/profile`. A
+field cannot have a name that page has for the account: `name`, `mail`, `display_name`,
+`timezone`, `data_retention_days` or `current_password`, nor `title`, `status`, `log`,
+`op` or `fields`, nor one that starts with an underscore.
+
 ## On a content type
 
 Structure, Content types, Edit (`/admin/structure/types/{type}/edit`).

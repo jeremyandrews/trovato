@@ -146,8 +146,8 @@ works now.
 Dan's header has two links about him.
 
 **Account** opens `/user/profile`, the kernel's account page: username, email
-address and timezone, a password change, **Download my data (JSON)** (once an
-hour), API tokens, and **Delete my account**.
+address and timezone, how Dan wants to be told of things, a password change,
+**Download my data (JSON)** (once an hour), API tokens, and **Delete my account**.
 
 **Your profile** opens `/user/bio`, which Ritrovo's `ritrovo_forms` plugin adds:
 a short bio, which only Dan sees for now, and a link to the conferences Dan

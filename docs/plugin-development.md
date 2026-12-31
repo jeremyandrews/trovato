@@ -1562,7 +1562,8 @@ linking to `/user/mail/unsubscribe/{token}`; the same link is in its
 List-Unsubscribe=One-Click`, so a mail client's unsubscribe button works. The
 opt out is per member and per plugin. A member sees what they turned off on
 their account page and can resubscribe there; the plugin is only ever told
-`ERR_MAIL_OPTED_OUT`.
+`ERR_MAIL_OPTED_OUT`. It is told the same of a member who unticked "Notify me by
+email" there, which stops the mail of every plugin.
 
 Two buckets apply, and a refusal from either is `ERR_MAIL_RATE_LIMITED`:
 `mail_users`, 1000 messages an hour per plugin, and `mail_recipient`, 10 an
@@ -2220,7 +2221,9 @@ the wrong item. When the group facts cannot be read the block is sent with
 
 `item` is optional with a serde default: a plugin built before it existed
 still parses the input. A field a plugin leaves out of its result is
-`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins. A field of a
+person's profile that the site keeps from the viewer is not asked about: a plugin
+can hide a field that the site opened and not open one it keeps. See
 `plugins/trovato_field_access_ref` for the three rule patterns, including
 `group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
 

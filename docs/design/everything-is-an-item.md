@@ -1006,10 +1006,23 @@ and field access for free, which fields on the account row do not.
 and deletion with the account, the rule of the Kind step
 (`crate::access::profile`, its SQL form and the Lean model), the section
 `profile_fields` of the person's data export, and `tap_user_update` for a save.
-`/user/{id}` and `/user/profile` do not show the fields yet, and every field
-of a profile is closed to everybody but its person and holders of
-`administer users`, whatever `settings.visibility` says: the second pull
-request reads that setting and builds the pages.
+
+**Built (second pull request):** who sees each field, below, and the two pages.
+
+- `/user/{id}` and `/users/{name}` draw the profile through the type's `full` lens,
+  each field the viewer is shown, and never the six fields about notifications: those
+  are settings, not something a person says. Which fields could be shown is known
+  before the profile is read, so the page of a site that opened none runs no statement
+  it did not run before.
+- `/user/profile` has the fields after the account's own elements, in the same form
+  (`user_profile_form`, `routes/user_profile_form.rs`). Both halves are checked and
+  what is wrong is shown at once, each beside its field. Both are saved in one
+  transaction (`ItemService::update_with_account`), so what is refused in one half
+  changes nothing in the other, and plugins hear of it once, by `tap_user_update`. The
+  account's elements keep their names: no field of a profile can take one of them.
+- The menus come before the account, and the account before the profile, in this save
+  too. It holds the account from the start as its own update does, so two saves of one
+  account take turns.
 
 ### Field access per field
 
@@ -1019,6 +1032,32 @@ of `administer users`). New profile fields default to `private`. The kernel
 applies it in the existing field access path (`tap_field_access` and the
 gather field projection), so a private field never reaches a template, a
 gather row, search, the JSON API, MCP or the data export of someone else.
+
+Built as follows.
+
+- **One place.** `ItemService::field_access_decisions_on` closes the fields that the
+  setting does not open to the viewer, before a site's limits of a field and before any
+  plugin is asked. So a limit or a plugin can take a field away and never open one.
+- **The setting is a site's own**, as the profile type is. A read that crosses sites
+  (`network_wide`) shows no field of a profile of another site than the request's, whose
+  type is the one that is read.
+- **A field without the setting is private**, and so is one with a word the kernel does
+  not know. The field screen and a config import refuse such a word. The kernel's six
+  fields are private always.
+- **A gather that filters or orders profiles by a field** asks which fields the viewer is
+  shown before it runs. When they are shown every field it reads, it lists the profiles
+  by them. When one is closed, or the gather reads something that may hold any
+  field (a search, a ranking, a plugin's operator), it leaves out every profile but the
+  viewer's own. A joined profile is reached by nobody, whatever its fields say.
+- **The values a filter offers** come from the fields the viewer is shown, and those of an
+  open field are read each time and never kept, so a closed field, a changed value and a
+  blocked person are gone from them at once.
+- **A translation of a profile** shows a field when the profile does.
+- **A kept page** names the profile it shows, and a change of the type empties the cache of
+  its site, so closing a field takes it off every kept page.
+- **The audit trail and stored proposals** still keep no word of a profile, whatever its
+  fields say: they are read later, when a field may have been closed.
+
 Profiles are not searchable in this plan: their search vector is empty, as for
 every kind but content and comments. A people search is a gather over
 profiles that projects `public` fields only.
@@ -1040,8 +1079,10 @@ All are `private`. A plugin adds a channel by adding a Boolean field to the
 profile type in its install config (`notify_<channel>`), which the editable
 types rule below keeps editable. `user_mail_preference` stays: it is the
 one click unsubscribe ledger behind a token in each mail, runtime state the
-law requires to work without signing in, and the mail host call keeps
-honouring both it and `notify_email`.
+law requires to work without signing in, and the mail host call honours
+both it and `notify_email`: `mail.send-to-user` answers that the member opted
+out when either says no. A profile without the value, and an account without a
+profile, are mailed. The other five fields are stored and read by nothing yet.
 
 ## Forms and submissions
 
