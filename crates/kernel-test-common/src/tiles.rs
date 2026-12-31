@@ -35,7 +35,7 @@ macro_rules! read {
              p.tile_id, p.theme, p.conditions, i.type AS item_type, i.fields, \
              t.settings->'tile'->>'renderer' AS renderer \
              FROM tile_placement p JOIN item i ON i.id = p.tile_id \
-             JOIN item_type t ON t.type = i.type WHERE ",
+             JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE WHERE ",
             $where
         )
     };

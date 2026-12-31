@@ -201,7 +201,8 @@ fn translation(item: Uuid, language: &str, title: &str, body: &str) -> (String, 
 async fn a_config_import_does_not_change_the_kind_of_the_kernels_own_types() {
     let site = Site::new("door_types").await;
     let kind = async |name: &str| -> String {
-        sqlx::query_scalar("SELECT kind FROM item_type WHERE type = $1")
+        // As the main site has it: a wrong write would make a copy of its own.
+        sqlx::query_scalar("SELECT kind FROM item_type_of(NULL, $1)")
             .bind(name)
             .fetch_one(site.pool())
             .await
@@ -248,7 +249,7 @@ async fn a_config_import_does_not_change_the_kind_of_the_kernels_own_types() {
         assert_eq!(kind(name).await, name);
     }
     let written: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = 'door_bystander')")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of(NULL, 'door_bystander'))")
             .fetch_one(site.pool())
             .await
             .unwrap();
@@ -419,7 +420,7 @@ async fn an_import_does_not_hide_translated_values() {
         );
         assert!(refused.contains(&item.to_string()), "{refused}");
     }
-    let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'page'")
+    let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, 'page')")
         .fetch_one(site.pool())
         .await
         .unwrap();

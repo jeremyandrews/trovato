@@ -7,18 +7,23 @@
 //! - on the network host and a single site, a holder of `administer site`,
 //!   over any type;
 //! - on a site's own host, a holder of `administer site item types`, over
-//!   that site's own types and nothing else.
+//!   every type the site has: its own, and those the kernel and the plugins
+//!   ship, of which the first change makes the site a copy
+//!   ([`crate::models::ItemType::open_for_write`]).
+//!
+//! What applies to a type by its name on every site, its search weights and its
+//! lenses, stays with `administer site`.
 
 use crate::state::AppState;
 
 /// The permission that administers the types of the network or a single site.
 /// Network only: no site role may hold it.
 pub const ADMINISTER_SITE: &str = "administer site";
-/// The permission that administers a site's own types, on the site's own host.
+/// The permission that administers a site's types, on the site's own host.
 pub const ADMINISTER_SITE_ITEM_TYPES: &str = "administer site item types";
 
 /// The permission that administers item types on this host. On a site's own
-/// host it opens that site's own types only ([`administered_here`]).
+/// host it opens the types that site has ([`administered_here`]).
 pub fn permission_here() -> &'static str {
     if crate::tenant_scope::site_host_tenant().is_some() {
         ADMINISTER_SITE_ITEM_TYPES
@@ -29,15 +34,13 @@ pub fn permission_here() -> &'static str {
 
 /// Whether whoever holds [`permission_here`] may administer `type_name` on
 /// this host: any type on the network host and a single site, and on a site's
-/// own host that site's own types only, never a network type or another
+/// own host any type that site has, never the main site's templates or another
 /// site's. A type that cannot be looked up is not.
 pub async fn administered_here(state: &AppState, type_name: &str) -> bool {
-    let Some(site) = crate::tenant_scope::site_host_tenant() else {
+    if crate::tenant_scope::site_host_tenant().is_none() {
         return true;
-    };
-    crate::models::ItemType::find_own(state.db(), site, type_name)
+    }
+    crate::models::ItemType::exists(state.db(), type_name)
         .await
-        .ok()
-        .flatten()
-        .is_some()
+        .unwrap_or(false)
 }

@@ -172,24 +172,21 @@ pub(crate) async fn load_field_definitions(
     conn: &mut PgConnection,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    load_field_definitions_on(conn, item_type, crate::tenant_scope::site_host_tenant()).await
+    load_field_definitions_on(conn, item_type, crate::tenant_scope::write_tenant()).await
 }
 
-/// [`load_field_definitions`] as the site `site` sees them (`None`: the
-/// network's types only).
+/// [`load_field_definitions`] as the site `site` sees them.
 pub(crate) async fn load_field_definitions_on(
     conn: &mut PgConnection,
     item_type: &str,
-    site: Option<Uuid>,
+    site: Uuid,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') FROM (\
-                SELECT type, settings, 0 AS rank FROM site_item_type WHERE tenant_id = $2 \
-                UNION ALL SELECT type, settings, 1 FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
+             FROM item_type_of($1, $2)",
     )
-    .bind(item_type)
     .bind(site)
+    .bind(item_type)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields")?
@@ -206,15 +203,11 @@ pub(crate) async fn load_item_field_definitions(
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') FROM (\
-                SELECT type, settings, 0 AS rank FROM site_item_type \
-                WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
-                UNION ALL SELECT type, settings, 1 FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
+         FROM item_type_of((SELECT tenant_id FROM item WHERE id = $2), $1)",
     )
     .bind(item_type)
     .bind(id)
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields")?
@@ -232,19 +225,13 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     item_type: &str,
 ) -> Result<(Vec<FieldDefinition>, i16)> {
     let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
-        "WITH it AS MATERIALIZED (SELECT kind, NULLIF(tenant_id, $3) AS site FROM item \
-                                  WHERE id = $2) \
-         SELECT (SELECT jsonb_build_object('fields', settings -> 'fields', \
-                                           'tile', settings -> 'tile') FROM (\
-                     SELECT type, settings, 0 AS rank FROM site_item_type \
-                     WHERE tenant_id = (SELECT site FROM it) \
-                     UNION ALL SELECT type, settings, 1 FROM item_type) t \
-                 WHERE type = $1 ORDER BY rank LIMIT 1), \
+        "WITH it AS MATERIALIZED (SELECT kind, tenant_id FROM item WHERE id = $2) \
+         SELECT (SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
+                 FROM item_type_of((SELECT tenant_id FROM it), $1)), \
                 (SELECT kind FROM it)",
     )
     .bind(item_type)
     .bind(id)
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_one(&mut *conn)
     .await
     .context("failed to read the item type's fields")?;
@@ -268,10 +255,12 @@ fn parse_definitions(settings: Option<serde_json::Value>) -> Vec<FieldDefinition
 /// the caller's transaction: what a write of one of its items is judged
 /// against. A type with no row has none of either. With them, the type's
 /// `settings.media` when it is a media type ([`crate::content::media`]),
-/// read in the same statement.
+/// read in the same statement. The type is the one the site of the stored item
+/// `item` has, or the request's site when there is none.
 pub(crate) async fn load_type_checks(
     conn: &mut PgConnection,
     item_type: &str,
+    item: Option<Uuid>,
 ) -> Result<(
     Vec<FieldDefinition>,
     crate::content::rules::TypeRules,
@@ -288,17 +277,14 @@ pub(crate) async fn load_type_checks(
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
-                title_label, media, kind FROM (\
-                SELECT type, settings, title_label, NULL::jsonb AS media, 'content' AS kind, 0 AS rank \
-                FROM site_item_type WHERE tenant_id = $2 \
-                UNION ALL SELECT type, settings, title_label, \
-                       CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, kind, 1 \
-                FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
+                title_label, CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, \
+                kind \
+         FROM item_type_of(COALESCE((SELECT tenant_id FROM item WHERE id = $4), $1), $2)",
     )
+    .bind(crate::tenant_scope::write_tenant())
     .bind(item_type)
-    .bind(crate::tenant_scope::site_host_tenant())
     .bind(crate::content::kind::MEDIA_KIND)
+    .bind(item)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields and rules")?;
@@ -344,15 +330,16 @@ pub(crate) fn public_addresses(uris: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// What `fields`, the values of an item of `item_type`, reference, with the
-/// type's field definitions read on `conn`: for a writer that has not already
-/// extracted them.
+/// What `fields`, the values of the stored item `item` of `item_type`, reference,
+/// with the type's field definitions read on `conn` as the item's own site has
+/// them: for a writer that has not already extracted them.
 pub(crate) async fn references_of(
     conn: &mut PgConnection,
+    item: Uuid,
     item_type: &str,
     fields: &serde_json::Value,
 ) -> Result<FileReferences> {
-    let definitions = load_field_definitions(conn, item_type).await?;
+    let definitions = load_item_field_definitions(conn, item, item_type).await?;
     Ok(extract_file_references(fields, &definitions))
 }
 

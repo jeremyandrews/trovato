@@ -106,11 +106,13 @@ pub struct TypeSettings {
 }
 
 impl TypeSettings {
-    /// Read every content type's setting.
-    pub async fn load(conn: &mut sqlx::PgConnection) -> anyhow::Result<Self> {
+    /// Read the setting of every content type of the site `tenant`, whose
+    /// account is deleted: all it wrote is there.
+    pub async fn load(conn: &mut sqlx::PgConnection, tenant: uuid::Uuid) -> anyhow::Result<Self> {
         // `settings` may be SQL NULL; such a type has no setting, so allows.
         let rows: Vec<(String, String, Option<serde_json::Value>)> =
-            sqlx::query_as("SELECT type, label, settings FROM item_type")
+            sqlx::query_as("SELECT type, label, settings FROM item_types_of($1)")
+                .bind(tenant)
                 .fetch_all(conn)
                 .await?;
         Ok(Self {
@@ -303,7 +305,7 @@ pub(crate) async fn release(
         crate::models::user::ServiceKind::Deleted,
     )
     .await?;
-    let types = TypeSettings::load(conn).await?;
+    let types = TypeSettings::load(conn, tenant).await?;
     let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
     let mut last: Option<uuid::Uuid> = None;

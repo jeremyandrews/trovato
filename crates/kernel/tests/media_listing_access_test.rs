@@ -30,8 +30,8 @@ use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app, test_ip_for};
 use trovato_kernel::file::{FileStatus, MediaScope};
 use trovato_kernel::group::{GroupRole, GroupType, GroupVisibility, MemberState, RoleScope};
+use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -220,7 +220,7 @@ impl Fixture {
         // The group type made a content type of its own; `delete_type`
         // leaves it, so both go here, after the items of either type.
         for t in [&self.doc, &self.group_type] {
-            let _ = ItemType::delete(&self.db, t).await;
+            let _ = common::remove_type(&self.db, t).await;
         }
         let stage = *self.stage.lock().unwrap();
         if let Some(stage) = stage {

@@ -27,7 +27,7 @@ use trovato_kernel::group::{
 use trovato_kernel::host::group as host_group;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::models::{CreateItem, User};
 use trovato_kernel::services::site_roles;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
@@ -199,7 +199,7 @@ fn own_type(app: &'static TestApp, name: &str) {
             .execute(&db)
             .await
             .ok();
-        let _ = ItemType::delete(&db, &name).await;
+        let _ = common::remove_type(&db, &name).await;
         let left: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM item WHERE type = $1) \
              + (SELECT COUNT(*) FROM group_type WHERE machine_name = $1) \

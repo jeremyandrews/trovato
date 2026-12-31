@@ -29,6 +29,10 @@ done
 # A menu of the site's own: only such a menu has a page to delete it on.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg100/config
 
+# A shipped content type the site has changed: only such a type can be put back
+# as shipped, on a page of its own.
+"$TROVATO" config import tests/admin-a11y/fixtures/bg57s5/config
+
 # Room for form posts at the pace of the checks.
 "$TROVATO" config import tests/admin-a11y/fixtures/limits/config
 

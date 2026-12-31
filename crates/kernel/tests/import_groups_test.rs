@@ -28,7 +28,7 @@ use trovato_kernel::group::{
 };
 use trovato_kernel::import::{ImportFailed, ImportReport, export_groups, import};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, Item, ItemType};
+use trovato_kernel::models::{CreateItem, Item};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -104,7 +104,7 @@ fn final_cleanup(app: &common::TestApp, marker: &str, made: Arc<Mutex<Made>>) {
             failed.push(format!("delete items: {e}"));
         }
         for t in &types {
-            if let Err(e) = ItemType::delete(&db, t).await {
+            if let Err(e) = common::remove_type(&db, t).await {
                 failed.push(format!("delete item type {t}: {e:#}"));
             }
         }
