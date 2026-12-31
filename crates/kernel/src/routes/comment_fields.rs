@@ -265,7 +265,12 @@ impl FieldForm {
         let shown = editing.then_some(&self.shown);
         let asked = self.drawn.iter().flat_map(|drawn| &drawn.rendered_fields);
         let asked: Vec<String> = asked.cloned().collect();
-        if !is_visible(field, definition, shown, &asked, Some(posted)) {
+        // Hidden by what was chosen on the form. One shown by a field the form did not
+        // ask for was there to be filled in.
+        let by_the_form = field
+            .visible_when_condition()
+            .is_none_or(|when| asked.contains(&when.field));
+        if by_the_form && !is_visible(field, definition, shown, &asked, Some(posted)) {
             return false;
         }
         let name = &field.field_name;

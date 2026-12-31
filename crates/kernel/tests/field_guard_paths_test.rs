@@ -1945,10 +1945,59 @@ fn a_hidden_required_field_says_that_comments_cannot_be_taken() {
             }
             assert!(comment_fields::stored(&app, host).await.is_empty(), "{how}");
         }
-        // An administrator is shown the field, and may comment.
+        // An administrator is shown the field. What they fill in is not taken either: a
+        // plugin hears of the comment here, and could not be told who sees the value.
         let (_, boss) = common::owned_login(&app, "guards", true).await;
         let form = page(&app, &format!("/item/{host}"), &boss).await;
         assert!(form.contains("name=\"rating\""), "{form}");
+        let filled = [("body", "Rated by the boss"), ("rating", "4")];
+        let answer = comment_fields::say(&app, &boss, host, &filled).await;
+        assert_eq!(answer.status, 422, "{}", answer.html);
+        assert!(answer.html.contains(CLOSED), "{}", answer.html);
+        assert!(answer.html.contains("Rated by the boss"));
+        assert!(comment_fields::stored(&app, host).await.is_empty());
+    });
+}
+
+/// What is typed is kept, too, in a field the form showed because of another that its
+/// writer could not change there: the form asked for no choice that hid it.
+#[test]
+fn a_typed_value_is_not_lost_where_another_field_shows_it() {
+    run_test(async {
+        let site = Site::guarded("b663_said_shown_by").await;
+        let mut public = comment_fields::text(PUBLIC, "Public note");
+        public["settings"]["visible_when"] = json!({ "field": PRIVATE, "equals": SECRET });
+        with_comments_of(
+            &site,
+            &[comment_fields::text(PRIVATE, "Private note"), public],
+        )
+        .await;
+        let app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        let (id, author) = (talk.comment, &talk.author.1);
+        let own = format!("/comment/{id}/edit");
+        let before = held(&app, id).await;
+        for (typed, status) in [("Typed here", 422), (OPEN, 303)] {
+            guard_now(&site, &app, "ok").await;
+            let form = drawn(&app, author, &own, "comment_edit").await;
+            guard_now(&site, &app, "trap").await;
+            let pairs = [("body", "Edited words"), (PUBLIC, typed)];
+            let answer = posted(&app, author, &own, &form, &pairs).await;
+            assert_eq!(answer.status, status, "{typed}: {}", answer.html);
+            assert!(!answer.html.contains(SECRET), "{}", answer.html);
+            if status == 422 {
+                assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+                assert!(answer.html.contains(typed), "{}", answer.html);
+                assert_eq!(held(&app, id).await, before, "nothing is saved");
+            }
+        }
+        // Sent back as it was shown, it is no change, and the words are saved.
+        let after = held(&app, id).await;
+        assert_eq!(after["body"]["value"], "Edited words");
+        assert_eq!(
+            (&after[PUBLIC], &after[PRIVATE]),
+            (&json!(OPEN), &json!(SECRET))
+        );
     });
 }
 
