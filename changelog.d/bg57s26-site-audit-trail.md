@@ -10,6 +10,10 @@ and state) is recorded for the first time. Older rows get their site from a cron
 certain, and stay the operator's where it is not. The list of erased accounts names
 each account's site. A plugin's migration file that starts with `-- no-transaction`
 runs outside a transaction, so a plugin can build an index without blocking writes.
-A plugin's enable runs to its end when the browser that asked for it goes away. A
+A plugin's enable runs to its end when the browser that asked for it goes away, and
+two of one plugin at once wait for each other's end and not for ever. A command that
+changes a site writes to its audit log only when the site runs the plugin. A network
+type given to every site is no longer refused when one site's role is deleted at that
+moment. A
 single site's two reports are unchanged; a gather over `audit_log` there has two more
 columns, `tenant_id` and `by_network`. See `UPGRADING.md`.

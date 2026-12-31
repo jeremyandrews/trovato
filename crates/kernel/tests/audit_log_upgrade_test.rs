@@ -226,22 +226,27 @@ async fn an_index_an_interrupted_run_left_is_taken_or_named() {
     );
 }
 
+/// A server's state on `db`, whose plugins directory is `plugins`.
+async fn server(db: &ScratchDb, plugins: &Path) -> trovato_kernel::state::AppState {
+    trovato_test_utils::env::load_dotenv();
+    let mut config = trovato_kernel::config::Config::from_env().expect("load the config");
+    config.database_url = db.url();
+    config.redis_url = trovato_test_utils::env::redis_url();
+    config.plugins_dirs = vec![plugins.to_path_buf()];
+    config.templates_dirs = vec![common::project_root().join("templates")];
+    config.migrate_on_start = true;
+    trovato_kernel::state::AppState::new(&config)
+        .await
+        .expect("start the server state")
+}
+
 /// Enabling a plugin goes on when whoever asked for it has gone: a browser
 /// that disconnects drops the request, not the migration it started.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enable_outlives_the_request_that_asked_for_it() {
     let db = scratch("s26_enable").await;
     let root = probe(1);
-    trovato_test_utils::env::load_dotenv();
-    let mut config = trovato_kernel::config::Config::from_env().expect("load the config");
-    config.database_url = db.url();
-    config.redis_url = trovato_test_utils::env::redis_url();
-    config.plugins_dirs = vec![root.path().to_path_buf()];
-    config.templates_dirs = vec![common::project_root().join("templates")];
-    config.migrate_on_start = true;
-    let state = trovato_kernel::state::AppState::new(&config)
-        .await
-        .expect("start the server state");
+    let state = server(&db, root.path()).await;
     let pool = db.pool();
     status::install_plugin(pool, PROBE, "0.1.0").await.unwrap();
     status::set_status(pool, PROBE, status::STATUS_DISABLED)
@@ -263,4 +268,161 @@ async fn an_enable_outlives_the_request_that_asked_for_it() {
         index_is_valid(pool, &format!("idx_{PROBE}")).await,
         Some(true)
     );
+}
+
+/// Two enables of one plugin at once: the second waits for the first, and the
+/// first's `CREATE INDEX CONCURRENTLY`, which waits for every older snapshot,
+/// does not wait for the second. A disable that waits is no different.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_enables_of_one_plugin_at_once_both_return() {
+    let db = scratch("s26_enables").await;
+    let root = probe(1);
+    // Two servers, as behind a load balancer.
+    let one = server(&db, root.path()).await;
+    let two = server(&db, root.path()).await;
+    let pool = db.pool();
+    status::install_plugin(pool, PROBE, "0.1.0").await.unwrap();
+    status::set_status(pool, PROBE, status::STATUS_DISABLED)
+        .await
+        .unwrap();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            lifecycle::enable(&one, PROBE),
+            lifecycle::enable(&two, PROBE)
+        )
+    })
+    .await
+    .expect("two enables of one plugin wait for each other");
+    let changed = [first.unwrap().changed, second.unwrap().changed];
+    assert_eq!(
+        changed.iter().filter(|changed| **changed).count(),
+        1,
+        "one of them enabled it: {changed:?}"
+    );
+    assert!(!status::is_disabled(pool, PROBE).await.unwrap());
+    assert_eq!(
+        index_is_valid(pool, &format!("idx_{PROBE}")).await,
+        Some(true)
+    );
+}
+
+/// An import of a site's static files that waits for another of the same site,
+/// which may take minutes, holds up no index build meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_static_import_does_not_hold_up_an_index() {
+    let db = scratch("s26_static").await;
+    let pool = db.pool();
+    sqlx::raw_sql("CREATE TABLE s26_static_row (x INT)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut other = pool.acquire().await.unwrap().detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended('site_static:' || $1::text, 0))")
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&mut other)
+        .await
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("a.txt"), "a").unwrap();
+    let storage = trovato_kernel::file::LocalFileStorage::new(store.path(), "/files");
+    let (import, ()) = tokio::join!(
+        trovato_kernel::file::site_static::import(pool, &storage, DEFAULT_TENANT_ID, files.path()),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                sqlx::query("CREATE INDEX CONCURRENTLY s26_static_x ON s26_static_row (x)")
+                    .execute(pool),
+            )
+            .await
+            .expect("the index waits for the waiting import")
+            .unwrap();
+            sqlx::Connection::close(other).await.unwrap();
+        }
+    );
+    import.expect("the import goes on when the other is done");
+    assert_eq!(index_is_valid(pool, "s26_static_x").await, Some(true));
+}
+
+/// Run the command line on `db` with the stock plugins, for a hosted network.
+async fn trovato(db: &ScratchDb, args: &[&str]) {
+    let root = common::project_root();
+    let work = tempfile::tempdir().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+        .env_clear()
+        .current_dir(work.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("DATABASE_URL", db.url())
+        .env("REDIS_URL", trovato_test_utils::env::redis_url())
+        .env("DATABASE_MAX_CONNECTIONS", "5")
+        .env("RUST_LOG", "warn")
+        .env("TEMPLATES_DIR", root.join("templates"))
+        .env("STATIC_DIR", root.join("static"))
+        .env("UPLOADS_DIR", work.path().join("uploads"))
+        .env("THEMES_DIR", work.path().join("themes"))
+        .env("PLUGINS_DIR", root.join("plugins"))
+        .env("COOKIE_SECURE", "never")
+        .env("TENANT_RESOLUTION_METHOD", "host")
+        .env("NETWORK_HOST", "network.bg57s26-offline.invalid")
+        .env("BASE_DOMAIN", "bg57s26-offline.invalid")
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run trovato");
+    assert!(
+        out.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A command that changes a site writes to its audit log when the site runs
+/// the plugin, and writes nothing when it does not, whichever command it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_leaves_no_row_on_a_site_without_the_audit_log() {
+    let db = scratch("s26_offline").await;
+    let pool = db.pool();
+    migrate(pool, PLUGIN, &stock()).await.unwrap();
+    status::install_plugin(pool, PLUGIN, "0.108.0")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO plugin_site_policy (plugin, policy, updated_at) \
+         VALUES ($1, 'site_choice', 0) \
+         ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy",
+    )
+    .bind(PLUGIN)
+    .execute(pool)
+    .await
+    .unwrap();
+    for site in ["with", "without"] {
+        trovato(&db, &["site", "create", site, "--owner", "owner"]).await;
+    }
+    trovato(&db, &["site", "plugin", "enable", "with", PLUGIN]).await;
+    for site in ["with", "without"] {
+        trovato(
+            &db,
+            &[
+                "site",
+                "role",
+                "add",
+                site,
+                "reader",
+                "--permission",
+                "access content",
+            ],
+        )
+        .await;
+    }
+    let sites: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT t.machine_name FROM audit_log a JOIN tenant t ON t.id = a.tenant_id \
+         WHERE a.entity_type = 'role'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(sites, ["with"], "the sites whose log has the role");
 }

@@ -163,9 +163,8 @@ async fn hold(state: &AppState, plugins: &[&str]) -> anyhow::Result<Held> {
         .await
         .context("failed to open the plugin lifecycle lock's connection")?;
     for plugin in plugins {
-        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-            .bind(format!("trovato.plugin_lifecycle.{plugin}"))
-            .execute(&mut conn)
+        let name = format!("trovato.plugin_lifecycle.{plugin}");
+        crate::db::wait_for_advisory_lock(&mut conn, &name)
             .await
             .context("failed to take the plugin lifecycle lock")?;
     }

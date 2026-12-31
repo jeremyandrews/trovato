@@ -3740,3 +3740,12 @@ migration where the table is there, and by the plugin's too, so a server runs wi
 plugins directory of the release before. `audit_log` is a plugin's table with many
 rows, and an index on it may not block writes. A plugin's migration file whose first line is
 `-- no-transaction` now runs outside a transaction, as the kernel's do.
+
+Such a build waits for every older snapshot in the database, and a session blocked in
+`pg_advisory_lock` holds one. So whoever waits for a lock that is held while a plugin's
+migrations run asks with `pg_try_advisory_lock` and sleeps between two asks: the
+migration lock (`migrate.rs`) and the lock of a plugin's enable, disable and uninstall
+(`plugin/lifecycle.rs`, `db::wait_for_advisory_lock`). An import of a site's static
+files waits the same way, since the one before it may take minutes. The other advisory
+locks are of one transaction, whose holder waits for no migration: a build may wait
+for them, and ends.

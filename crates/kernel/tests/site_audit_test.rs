@@ -1122,6 +1122,33 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
             .await
             .expect("the site was made");
         removed_at_the_end(tenant);
+        // A plugin a site may have or not. It has no files and is enabled
+        // nowhere, so no other test sees it do anything.
+        let plugin = format!("bg57s26_{}", suffix());
+        let (db, gone) = (app().db.clone(), plugin.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM plugin_tenant WHERE plugin = $1",
+                "DELETE FROM plugin_site_policy WHERE plugin = $1",
+                "DELETE FROM plugin_status WHERE name = $1",
+            ] {
+                sqlx::query(sql).bind(&gone).execute(&db).await.unwrap();
+            }
+        });
+        trovato_kernel::plugin::status::auto_install_new_plugins(
+            &app().db,
+            &[(plugin.as_str(), "1.0.0", false)],
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_site_policy (plugin, policy, updated_at) \
+             VALUES ($1, 'operator_assigned', 0)",
+        )
+        .bind(&plugin)
+        .execute(&app().db)
+        .await
+        .unwrap();
         for args in [
             vec!["site", "domain", "add", &machine, &hostname],
             vec!["site", "domain", "primary", &machine, &hostname],
@@ -1132,6 +1159,14 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
             vec!["site", "enable", &machine],
             // It is already.
             vec!["site", "enable", &machine],
+            vec!["site", "plugin", "enable", &machine, &plugin],
+            // It is already.
+            vec!["site", "plugin", "enable", &machine, &plugin],
+            vec!["site", "plugin", "disable", &machine, &plugin],
+            vec!["site", "limits", &machine, "--requests", "500"],
+            // Only shows them.
+            vec!["site", "limits", &machine],
+            vec!["site", "limits", &machine, "--clear"],
         ] {
             trovato(&args).await;
         }
@@ -1157,6 +1192,10 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
             ("create", "domain", &hostname),
             ("update", "domain", &hostname),
             ("add_member", "site", &machine),
+            ("update", "site", &machine),
+            ("update", "site", &machine),
+            ("enable", "plugin", &plugin),
+            ("disable", "plugin", &plugin),
             ("update", "site", &machine),
             ("update", "site", &machine),
             ("delete", "domain", &first),

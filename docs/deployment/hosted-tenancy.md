@@ -920,7 +920,9 @@ site under **People > Roles**, or with `trovato site role add <site> <role>
 **The operator** reads every site's rows on the main site, at the same two
 addresses, with `view audit log` and `administer site`. There each row names its
 site, a filter picks one site, and **No site** in that filter lists the rows whose
-site is not known. A network administrator's rows show who it was there. The site
+site is not known. An older row that is about no item or comment is on the site of the
+account that made it, so what a network administrator did to a site before the upgrade
+is under the main site. A network administrator's rows show who it was there. The site
 log and the security log stay the operator's alone.
 
 ## A site's item types

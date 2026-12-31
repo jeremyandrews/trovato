@@ -405,13 +405,24 @@ impl AuditTrail {
     }
 
     /// The trail for a process with no running site (the command line):
-    /// which plugins are enabled is read from the database once.
+    /// which plugins are enabled, and on which sites, is read from the database
+    /// once. When that cannot be read, no content row is written: which site
+    /// keeps an audit log is not known.
     pub async fn offline(pool: PgPool) -> Self {
-        let enabled = crate::plugin::status::get_enabled_names(&pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let enabled = async {
+            crate::plugin::site_plugins::load_once(&pool).await?;
+            crate::plugin::status::get_enabled_names(&pool).await
+        }
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "the audit log records nothing: which sites run it could not be read"
+            );
+            Vec::new()
+        })
+        .into_iter()
+        .collect();
         Self::new(
             pool,
             crate::client_addr::ClientIpStorage::Full,

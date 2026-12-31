@@ -565,12 +565,15 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
                 .await?;
         copies += given.len() as u64;
         // Only where a copy was made now: another site's owner may have taken
-        // the grant for the site's own type back.
+        // the grant for the site's own type back. Each role is locked as it is
+        // read, so one deleted meanwhile is passed over and does not fail the
+        // whole on its foreign key.
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, 'create ' || s.type || ' content' FROM site_item_type s \
              JOIN roles r ON r.tenant_id = s.tenant_id AND r.machine_name = 'system' \
              WHERE s.type = $1 AND s.tenant_id = ANY($2) \
+             FOR KEY SHARE OF r \
              ON CONFLICT DO NOTHING",
         )
         .bind(name)
