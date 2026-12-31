@@ -52,6 +52,28 @@ impl PostedForm {
             .collect()
     }
 
+    /// How many places of the repeating field `name` the submission fills: one
+    /// more than the last with something in it, `name[2]` or a part of it
+    /// (`name[2]_part`). `None` when it posts none of the field's places.
+    pub fn slots_of(&self, name: &str) -> Option<usize> {
+        let prefix = format!("{name}[");
+        let mut used = None;
+        for (key, value) in &self.0 {
+            let place = key
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split_once(']'))
+                .filter(|(_, rest)| rest.is_empty() || rest.starts_with('_'))
+                .and_then(|(place, _)| place.parse::<usize>().ok());
+            if let Some(place) = place {
+                let filled = if value.is_empty() { 0 } else { place + 1 };
+                used = used.max(Some(filled));
+            }
+        }
+        // A form posts every place it shows, so a place past the number of
+        // values sent is no form's.
+        used.map(|used| used.min(self.0.len()))
+    }
+
     /// Every value posted for a multi value field, in delta order: `name[0]`,
     /// `name[1]`, … sorted by index, then any bare `name` repeats in the order
     /// they came. A non numeric index is ignored.

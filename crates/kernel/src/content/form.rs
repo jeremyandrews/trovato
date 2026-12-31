@@ -106,6 +106,8 @@ pub struct FormBuilder {
     upload_limit: Option<crate::file::UploadLimitSummary>,
     /// Whether the title may be left empty (`with_title_optional`).
     title_optional: bool,
+    /// The submission the form is shown again for (`with_posted`).
+    posted: Option<super::submission::PostedForm>,
 }
 
 /// Weight of the title element: first.
@@ -139,7 +141,65 @@ impl FormBuilder {
             media_choices: Default::default(),
             upload_limit: None,
             title_optional: false,
+            posted: None,
         }
+    }
+
+    /// Show the form again for `posted`: a field that holds several values gets
+    /// a place for each one typed, beside what is stored, and a reference shows
+    /// the title of what was chosen. The values themselves are put back by
+    /// `routes::item_form::redisplay`.
+    pub fn with_posted(mut self, posted: Option<&super::submission::PostedForm>) -> Self {
+        self.posted = posted.cloned();
+        self
+    }
+
+    /// The places the repeating field `field` shows, each with what is stored for
+    /// it, and whether another value fits. A form shown again has those the
+    /// submission filled. One is left empty while another value fits.
+    fn slots<'v>(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&'v serde_json::Value>,
+        mode: FieldMode,
+    ) -> (Vec<Option<&'v serde_json::Value>>, bool) {
+        let mut slots: Vec<_> = field_value::form_values(value)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let editable = mode == FieldMode::Editable;
+        let posted = self.posted.as_ref().filter(|_| editable);
+        if let Some(filled) = posted.and_then(|p| p.slots_of(&field.field_name)) {
+            slots.resize(filled, None);
+        }
+        let room = usize::try_from(field.cardinality).map_or(true, |max| slots.len() < max);
+        if room && editable {
+            slots.push(None);
+        }
+        (slots, room)
+    }
+
+    /// What the control `input` of `field` shows: what is stored, or for a
+    /// reference the one chosen in the submission, whose title goes with it.
+    fn chosen<'v>(
+        &self,
+        field: &FieldDefinition,
+        input: &str,
+        value: Option<&'v serde_json::Value>,
+        mode: FieldMode,
+    ) -> Option<std::borrow::Cow<'v, serde_json::Value>> {
+        use std::borrow::Cow;
+        let reference = matches!(
+            field.field_type,
+            FieldType::RecordReference(_) | FieldType::CategoryReference(_)
+        );
+        if reference
+            && mode == FieldMode::Editable
+            && let Some(id) = self.posted.as_ref().and_then(|p| p.get(input))
+        {
+            return Some(Cow::Owned(serde_json::Value::from(id)));
+        }
+        value.map(Cow::Borrowed)
     }
 
     /// Leave the title element optional: the type's `at_least_one` rule
@@ -402,7 +462,11 @@ impl FormBuilder {
             if locked && mode == FieldMode::Editable {
                 mode = FieldMode::ReadOnly;
             }
-            let mut widget = self.widget(field, value, mode);
+            let mut widget = self.widget(
+                field,
+                self.chosen(field, name, value, mode).as_deref(),
+                mode,
+            );
             if locked {
                 widget = widget.description(
                     "This field is in a text format you may not use, so it cannot be changed here.",
@@ -462,12 +526,7 @@ impl FormBuilder {
             return vec![(name.clone(), self.widget(field, value, mode).weight(weight))];
         }
 
-        let stored = field_value::form_values(value);
-        let room = field.cardinality < 0 || stored.len() < field.cardinality as usize;
-        let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
-        if room && mode == FieldMode::Editable {
-            slots.push(None);
-        }
+        let (slots, room) = self.slots(field, value, mode);
 
         let mut container = FormElement::container()
             .title(field.label.clone())
@@ -488,11 +547,13 @@ impl FormBuilder {
             }
         }
         for (delta, slot) in slots.into_iter().enumerate() {
-            let mut widget = self.widget(field, slot, mode);
+            let input = format!("{name}[{delta}]");
+            let shown = self.chosen(field, &input, slot, mode);
+            let mut widget = self.widget(field, shown.as_deref(), mode);
             widget.title = None;
             widget.required = false;
             let delta_weight = i32::try_from(delta).unwrap_or(i32::MAX);
-            container = container.child(format!("{name}[{delta}]"), widget.weight(delta_weight));
+            container = container.child(input, widget.weight(delta_weight));
         }
         vec![(name.clone(), container)]
     }
@@ -550,12 +611,7 @@ impl FormBuilder {
             return vec![(name.clone(), container)];
         }
 
-        let stored = field_value::form_values(value);
-        let room = field.cardinality < 0 || stored.len() < field.cardinality as usize;
-        let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
-        if room && mode == FieldMode::Editable {
-            slots.push(None);
-        }
+        let (slots, room) = self.slots(field, value, mode);
         container = container.attribute("data-cardinality", field.cardinality);
         if field.cardinality > 0 {
             container = container.attribute("data-max-items", field.cardinality);

@@ -15,6 +15,8 @@
            value="{{ element.attributes['data-display'] | default(value='') }}"
            placeholder="{% if element.attributes['data-placeholder'] %}{{ element.attributes['data-placeholder'] }}{% else %}{{ t(s='Search...') }}{% endif %}"
            autocomplete="off"
+           {% if element.attributes['aria-labelledby'] %}aria-labelledby="{{ element.attributes['aria-labelledby'] }}"{% endif %}
+           {% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% elif element.attributes['aria-describedby'] %}aria-describedby="{{ element.attributes['aria-describedby'] }}" aria-invalid="true"{% endif %}
            {% if element.required %}required{% endif %}{% if element.disabled %} disabled{% endif %}>
     <div class="record-ref-results" id="{{ name }}_results"></div>
     {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}

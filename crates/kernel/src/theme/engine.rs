@@ -2597,6 +2597,52 @@ impl ThemeEngine {
         std::borrow::Cow::Owned(element)
     }
 
+    /// `element`, the titled container `name`, as a group for assistive
+    /// technology: named by its title, which has the id `label`, and described by
+    /// what is wrong with it. A control in it that has no label of its own, a
+    /// place of a repeating field, is named by the title too, and each is
+    /// described by the group's `error` unless it has one of its own.
+    fn group(
+        element: &crate::form::FormElement,
+        name: &str,
+        label: &str,
+        error: Option<&str>,
+        field_errors: &std::collections::HashMap<&str, &str>,
+    ) -> crate::form::FormElement {
+        use crate::form::ElementType;
+        let described = format!("error-{name}");
+        let mut group = element
+            .clone()
+            .attribute("role", "group")
+            .attribute("aria-labelledby", label);
+        if error.is_some() {
+            group = group.attribute("aria-describedby", described.as_str());
+        }
+        for (child_name, child) in &mut group.children {
+            if matches!(
+                child.element_type,
+                ElementType::Hidden | ElementType::Markup { .. } | ElementType::Container
+            ) {
+                continue;
+            }
+            let mut control = child.clone();
+            if control.title.is_none() {
+                control = control.attribute("aria-labelledby", label);
+            }
+            // One with words of its own prints the attribute for them.
+            let own = field_errors.contains_key(child_name.as_str())
+                || control.description.is_some()
+                || control.unit.is_some();
+            if error.is_some() && !own {
+                control = control
+                    .attribute("aria-describedby", described.as_str())
+                    .attribute("aria-invalid", "true");
+            }
+            *child = control;
+        }
+        group
+    }
+
     /// Render a single form element to HTML.
     fn render_form_element(
         &self,
@@ -2609,6 +2655,14 @@ impl ThemeEngine {
         use crate::form::ElementType;
 
         let field_error = field_errors.get(name).copied();
+        // A container with a title is a group of controls named by it.
+        let title_id = (matches!(element.element_type, ElementType::Container)
+            && element.title.is_some())
+        .then(|| format!("label-{name}"));
+        let grouped = title_id
+            .as_ref()
+            .map(|label| Self::group(element, name, label, field_error, field_errors));
+        let element = grouped.as_ref().unwrap_or(element);
 
         let widget_template;
         let template_name = match &element.element_type {
@@ -2641,6 +2695,10 @@ impl ThemeEngine {
         let mut el_context = context.clone();
         el_context.insert("name", name);
         el_context.insert("element", &Self::marked_element(element));
+
+        if let Some(title_id) = &title_id {
+            el_context.insert("title_id", title_id);
+        }
 
         // Pass per-field error for aria-describedby and aria-invalid
         if let Some(error_msg) = field_error {

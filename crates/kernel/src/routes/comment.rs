@@ -315,7 +315,7 @@ pub struct UpdateCommentRequest {
 ///   through the forms pipeline (the `_token` hidden input, its saved state,
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
 ///   because the caller is a browser following a form submission.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CommentSubmission {
     /// Comment text.
     pub body: String,
@@ -677,10 +677,28 @@ async fn create_comment(
         None => None,
     };
     let result = match checked {
-        Some(Err(refusal)) => Err(refusal),
+        Some(Err(refusal)) => Err(NotPosted::Answer(refusal)),
         Some(Ok((form_state, viewer))) => {
+            let written = submission.clone();
             let result =
                 create_comment_inner(&state, &session, &headers, item_id, submission, true).await;
+            // What only the save finds (a value another comment has) is said on
+            // the form too, which keeps what was written.
+            if let Err(NotPosted::OnForm(errors)) = &result
+                && let Some(posted) = &posted
+            {
+                let values = CommentFormValues::posted(&written, posted);
+                return reply_page(
+                    &state,
+                    &session,
+                    item_id,
+                    written.parent_id,
+                    values,
+                    errors,
+                    None,
+                )
+                .await;
+            }
             if result.is_ok()
                 && let Some(posted) = &posted
             {
@@ -697,7 +715,13 @@ async fn create_comment(
             result
         }
         None => create_comment_inner(&state, &session, &headers, item_id, submission, false).await,
-    };
+    }
+    .map_err(|refused| match refused {
+        NotPosted::Answer(error) => error,
+        NotPosted::OnForm(errors) => {
+            AppError::bad_request(errors.first().map_or("Bad request", |e| e.message.as_str()))
+        }
+    });
 
     if !wants_redirect {
         // JSON in, JSON out: byte-for-byte what an API client got before.
@@ -793,6 +817,20 @@ async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
     super::helpers::item_path(state, item_id).await
 }
 
+/// Why a comment was not created.
+enum NotPosted {
+    /// Refused for something its writer can put right on the form it came from.
+    OnForm(Vec<crate::form::ValidationError>),
+    /// Any other answer.
+    Answer(AppError),
+}
+
+impl From<AppError> for NotPosted {
+    fn from(error: AppError) -> Self {
+        Self::Answer(error)
+    }
+}
+
 /// Create a comment. Shared by both request encodings.
 async fn create_comment_inner(
     state: &AppState,
@@ -801,7 +839,7 @@ async fn create_comment_inner(
     item_id: Uuid,
     request: CommentSubmission,
     form_checked: bool,
-) -> Result<CommentResponse, AppError> {
+) -> Result<CommentResponse, NotPosted> {
     // Check authentication
     let user = require_login_json(state, session).await?;
     let user_id = user.id;
@@ -833,10 +871,7 @@ async fn create_comment_inner(
         .await
         .unwrap_or(false)
     {
-        return Err(AppError::with_status(
-            StatusCode::NOT_FOUND,
-            "Item not found",
-        ));
+        return Err(AppError::with_status(StatusCode::NOT_FOUND, "Item not found").into());
     }
 
     // Only an item effectively open: its own override if it has one
@@ -845,20 +880,14 @@ async fn create_comment_inner(
     // first, so that no plugin hears of a comment that could not be posted.
     let (settings, comment_type) = rules_for_item(state, &item).await;
     if settings.mode != crate::content::comment_settings::CommentMode::Open {
-        return Err(write_error(
-            CommentRefused::Closed.into(),
-            "create a comment",
-        ));
+        return Err(write_error(CommentRefused::Closed.into(), "create a comment").into());
     }
 
     // One loader, one context shape: the same one every read handler in this
     // module gets from `get_user_context`, reached from an already-loaded user.
     let user_ctx = user_context_for(state, &user).await;
     if !user_ctx.can("post comments") {
-        return Err(write_error(
-            CommentRefused::Denied.into(),
-            "create a comment",
-        ));
+        return Err(write_error(CommentRefused::Denied.into(), "create a comment").into());
     }
     // The form's plugins were asked with the form.
     if !form_checked {
@@ -919,7 +948,10 @@ async fn create_comment_inner(
         .comments()
         .post(input, request.fields, status, notice, &user_ctx)
         .await
-        .map_err(failed)?;
+        .map_err(|e| match form_refusal(&e).filter(|_| form_checked) {
+            Some(errors) => NotPosted::OnForm(errors),
+            None => failed(e).into(),
+        })?;
 
     Ok(CommentResponse::of_one(state, &user_ctx, comment, commenter).await)
 }

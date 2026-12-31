@@ -30,8 +30,16 @@ use crate::tap::UserContext;
 /// body: `comment-post.js` leaves its submission to the browser.
 const HAS_FIELDS: &str = "data-comment-fields";
 
+/// The weight of the first field a comment type adds: after the subject (0) and
+/// the body (1).
+const FIRST_WEIGHT: i32 = 2;
+
 /// The weight of the last field a comment type may add: before the buttons.
 const LAST_WEIGHT: i32 = 98;
+
+/// What a form's own element between the body and the buttons weighs more once
+/// there are fields to show before it.
+const PAST_THE_FIELDS: i32 = 200;
 
 /// `item_type`'s definition with the fields it adds alone; `None` when it adds
 /// none. A type that cannot be read adds none, and says so in the log.
@@ -152,6 +160,7 @@ impl FieldForm {
                 definition,
                 self.modes.clone(),
                 stored.as_ref(),
+                posted,
             )
             .await,
         );
@@ -162,15 +171,15 @@ impl FieldForm {
             .elements
             .into_iter()
             .map(|(name, element)| {
-                // Past the subject (0) and the body (1), in the type's order.
-                let weight = element.weight.saturating_add(2).min(LAST_WEIGHT);
+                // In the type's order.
+                let weight = element.weight.saturating_add(FIRST_WEIGHT).min(LAST_WEIGHT);
                 (name, element.weight(weight))
             })
             .collect();
         if elements.is_empty() {
             return form;
         }
-        form.attribute(HAS_FIELDS, "").elements(elements)
+        after_the_body(form.attribute(HAS_FIELDS, ""), elements)
     }
 
     /// Whether `element` of the form is of one of the fields.
@@ -266,6 +275,18 @@ impl FieldForm {
             }
         }
     }
+}
+
+/// `form` with `elements` after its subject and body: whatever it has between
+/// them and its buttons (the moderation form's status) comes after them. A form
+/// of a type that adds nothing is never here, and keeps its order.
+fn after_the_body(mut form: Form, elements: Vec<(String, FormElement)>) -> Form {
+    for element in form.elements.values_mut() {
+        if (FIRST_WEIGHT..=LAST_WEIGHT).contains(&element.weight) {
+            element.weight += PAST_THE_FIELDS;
+        }
+    }
+    form.elements(elements)
 }
 
 /// What a page shows of the fields a comment's type adds.
@@ -424,4 +445,42 @@ pub(crate) async fn shown(
         }
     }
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(form: &Form) -> Vec<&str> {
+        let sorted = form.sorted_elements();
+        sorted.into_iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// The fields come after the body, and what a form has between its body and
+    /// its buttons after them; nothing else moves.
+    #[test]
+    fn the_added_fields_push_the_status_and_not_the_buttons() {
+        let form = Form::new("comment_edit")
+            .element("subject", FormElement::textfield().weight(0))
+            .element("body", FormElement::textarea(6).weight(1))
+            .element("status", FormElement::select(Vec::new()).weight(2))
+            .element("op", FormElement::submit("Save").weight(10));
+        let before = form.clone();
+        let fields = ["mood", "place"].map(|name| {
+            let weight = if name == "mood" {
+                FIRST_WEIGHT
+            } else {
+                LAST_WEIGHT
+            };
+            (name.to_string(), FormElement::textfield().weight(weight))
+        });
+        let form = after_the_body(form, fields.to_vec());
+        assert_eq!(
+            order(&form),
+            ["subject", "body", "mood", "place", "status", "op"]
+        );
+        for kept in ["subject", "body"] {
+            assert_eq!(form.elements[kept].weight, before.elements[kept].weight);
+        }
+    }
 }

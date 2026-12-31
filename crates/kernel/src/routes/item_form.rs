@@ -59,10 +59,8 @@ pub(crate) async fn build(
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
     let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
-    let titles = match item {
-        Some(item) => reference_titles(state, user, content_type, &item.fields, &modes).await,
-        None => HashMap::new(),
-    };
+    let stored = item.map(|item| &item.fields);
+    let titles = reference_titles(state, user, content_type, stored, posted, &modes).await;
     let language = active_language(state, session).await;
     let media_choices =
         media_choices(state, user, content_type, item, posted, &modes, &language).await?;
@@ -81,6 +79,7 @@ pub(crate) async fn build(
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
         .with_layout_access(user)
+        .with_posted(posted)
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
         .with_title_optional(type_rules(state, type_name).await.title_optional());
     // A failure to read the limits leaves the size off the widget; the server
@@ -150,8 +149,9 @@ pub(crate) async fn build(
 }
 
 /// The elements of `definition`'s fields alone, for a form that is not an
-/// item's own (a comment's), showing the values of `stored`: the widgets
-/// [`build`] gives the same fields. No media field is listed.
+/// item's own (a comment's), showing the values of `stored`, with a place for
+/// each value of `posted` on a form shown again: the widgets [`build`] gives the
+/// same fields. No media field is listed.
 pub(crate) async fn field_elements(
     state: &AppState,
     session: &Session,
@@ -159,11 +159,9 @@ pub(crate) async fn field_elements(
     definition: &ContentTypeDefinition,
     modes: HashMap<String, FieldMode>,
     stored: Option<&Value>,
+    posted: Option<&PostedForm>,
 ) -> Vec<(String, FormElement)> {
-    let titles = match stored {
-        Some(stored) => reference_titles(state, user, definition, stored, &modes).await,
-        None => HashMap::new(),
-    };
+    let titles = reference_titles(state, user, definition, stored, posted, &modes).await;
     let language = active_language(state, session).await;
     FormBuilder::new(definition.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -173,6 +171,7 @@ pub(crate) async fn field_elements(
         .with_default_placeholder(translate(state, "Search...", &language))
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
+        .with_posted(posted)
         .build_fields(stored)
 }
 
@@ -273,16 +272,20 @@ pub(crate) async fn render_preview(
 /// A `category_term` field points at a term, not an item, and shows the
 /// term's name: the editor may edit this item, which already holds it, and
 /// term names are what every term page shows. So does every tag a
-/// `CategoryReference` field holds.
+/// `CategoryReference` field holds. What `posted`, the submission the form is
+/// shown again for, names beside them has its title too, a term of a vocabulary
+/// this user may read as an item they may.
 async fn reference_titles(
     state: &AppState,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
-    fields: &Value,
+    stored: Option<&Value>,
+    posted: Option<&PostedForm>,
     modes: &HashMap<String, FieldMode>,
 ) -> HashMap<String, String> {
     let mut ids: Vec<Uuid> = Vec::new();
     let mut term_ids: Vec<Uuid> = Vec::new();
+    let mut sent_terms: Vec<Uuid> = Vec::new();
     for field in &content_type.fields {
         if modes.get(&field.field_name) == Some(&FieldMode::Hidden) {
             continue;
@@ -292,7 +295,16 @@ async fn reference_titles(
             FieldType::CategoryReference(_) => "category_term",
             _ => continue,
         };
-        let values: Vec<&Value> = match fields.get(&field.field_name) {
+        let sent = posted
+            .map_or_else(Vec::new, |p| p.values_of(&field.field_name))
+            .into_iter()
+            .filter_map(|id| id.trim().parse::<Uuid>().ok());
+        if target == "category_term" {
+            sent_terms.extend(sent);
+        } else {
+            ids.extend(sent);
+        }
+        let values: Vec<&Value> = match stored.and_then(|s| s.get(&field.field_name)) {
             Some(Value::Array(values)) => values.iter().collect(),
             Some(value) => vec![value],
             None => Vec::new(),
@@ -316,6 +328,18 @@ async fn reference_titles(
     let mut titles = HashMap::new();
     for id in term_ids {
         if let Ok(Some(term)) = state.categories().get_tag(id).await {
+            titles.insert(term.id.to_string(), term.label);
+        }
+    }
+    for id in sent_terms {
+        if titles.contains_key(&id.to_string()) {
+            continue;
+        }
+        if let Ok(Some(term)) = state.categories().get_tag(id).await
+            && let Ok(Some(_)) =
+                crate::content::owned_vocabulary::visible_category(state, user, &term.category_id)
+                    .await
+        {
             titles.insert(term.id.to_string(), term.label);
         }
     }
@@ -798,6 +822,9 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                 | ElementType::Markup { .. }
                 | ElementType::Hidden
                 | ElementType::Password => {}
+                ElementType::Checkboxes { .. } => {
+                    element.default_value = Some(serde_json::json!(posted.checkbox_values(name)));
+                }
                 // None selected posts nothing, which is what the user last saw.
                 // Those selected come first, in the order they were sent.
                 ElementType::Select {
@@ -976,6 +1003,8 @@ fn add_another(
         .widget(&definition, None, FieldMode::Editable);
     widget.title = None;
     widget.required = false;
+    // Named by the field's label, as those the form was drawn with.
+    let widget = widget.attribute("aria-labelledby", format!("label-{field}"));
     let name = format!("{field}[{count}]");
     let html = match state.theme().render_form_element_html(
         &name,

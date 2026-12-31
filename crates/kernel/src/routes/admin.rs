@@ -865,8 +865,7 @@ fn comment_edit_form(
                 .title("Status")
                 .default_value(values.status.clone())
                 .required()
-                // After the fields the comment's type adds.
-                .weight(200),
+                .weight(2),
         )
         .element(
             "op",
@@ -875,7 +874,7 @@ fn comment_edit_form(
                     r#"<a href="/admin/content/comments" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(210),
+                .weight(10),
         )
 }
 
