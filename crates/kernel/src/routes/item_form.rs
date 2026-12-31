@@ -2009,8 +2009,7 @@ mod tests {
             fields: names
                 .iter()
                 .map(|name| {
-                    FieldDefinition::new(*name, FieldType::Text { max_length: None })
-                        .cardinality(-1)
+                    FieldDefinition::new(name, FieldType::Text { max_length: None }).cardinality(-1)
                 })
                 .collect(),
         }
