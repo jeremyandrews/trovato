@@ -2287,9 +2287,28 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
         .await
         .expect("make the term");
 
-        // Without a route, the term has no page.
-        let (status, _, _) = answer(app, &cookies, &format!("/item/{tag}")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "a term with no page");
+        // Without a route, the term has no page of its own: its address goes
+        // to its category's page, the category's tag list, for the
+        // administrator, who may open it (BG11 part 13). Anyone else learns
+        // nothing.
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let (status, location, _) = answer(app, &cookies, &format!("/item/{tag}")).await;
+        assert_eq!(
+            (status, location.as_str()),
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                format!("/admin/structure/categories/{category}/tags").as_str()
+            ),
+            "a term with no page"
+        );
+        for (who, cookies) in [("a visitor", ""), ("its author", author_cookies.as_str())] {
+            let (status, location, _) = answer(app, cookies, &format!("/item/{tag}")).await;
+            assert_eq!(
+                (status, location.as_str()),
+                (StatusCode::NOT_FOUND, ""),
+                "{who} learns nothing of a term with no page"
+            );
+        }
 
         let query_id = format!("k5b_tag_{}", seed.stamp);
         let mut query = gather_over_stamp(&seed, &query_id, None);
