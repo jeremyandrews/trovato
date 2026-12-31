@@ -38,13 +38,13 @@ export default defineConfig({
       use: { ...desktop, colorScheme: 'light' },
       metadata: { language: 'ar-XB' },
     },
-    // The B547, B626, B627, B628, B629 and BG30w checks in WebKit (specs/b547.spec.mjs, …, specs/bg30w.spec.mjs):
+    // The B547, B626, B627, B628, B629, B666 and BG30w checks in WebKit (specs/b547.spec.mjs, …, specs/bg30w.spec.mjs):
     // `npm run test:webkit`,
     // after `npx playwright install --with-deps webkit`. Not part of `npm test`,
     // whose CI job installs Chromium only.
     {
       name: 'webkit',
-      testMatch: /(b(547|626|627|628|629)|bg30w)\.spec\.mjs/,
+      testMatch: /(b(547|626|627|628|629|666)|bg30w)\.spec\.mjs/,
       use: { ...devices['Desktop Safari'], viewport: { width: 1280, height: 900 } },
     },
     // Not part of `npm test`: `npm run screenshots` writes the review images.
