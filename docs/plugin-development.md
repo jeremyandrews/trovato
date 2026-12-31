@@ -2246,7 +2246,11 @@ guards, so when it cannot be asked the kernel hides all of them:
   asked about elsewhere on the page included. The next request asks again.
 
 Saving an item meanwhile keeps the values its author cannot see and refuses a
-change to one. No cache keeps a page made without its fields. The static search
+change to one. A person's own profile is no exception: they do not see its fields
+either. `/user/profile` still saves their account, leaves the profile's fields as
+they are, and says so when a form from before the failure had changed one. The
+kernel reads whether a person wants mail itself and asks no plugin, so nobody's
+mail goes on or off. No cache keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.
 The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
 `trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and

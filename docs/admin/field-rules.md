@@ -49,7 +49,9 @@ leaves out, for a viewer who may not see that field, everybody but themselves.
 The six fields about notifications offer no choice: how somebody is told of things is
 always their own. People fill in their profile on their account page, `/user/profile`,
 which says under each field who sees it, with "at most" where a limit of the field, or a
-plugin that decides field access, may keep it from more. A
+plugin that decides field access, may keep it from more. While such a plugin is
+missing or fails, the fields are off that page and off everybody's profile until it is
+repaired; the rest of the page still saves. A
 field cannot have a name that page has for the account: `name`, `mail`, `display_name`,
 `timezone`, `data_retention_days` or `current_password`, nor `title`, `status`, `log`,
 `op` or `fields`, nor one that starts with an underscore.
