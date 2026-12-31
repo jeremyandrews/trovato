@@ -293,9 +293,9 @@ impl ListedKinds {
     }
 
     /// Whether the SQL rule admits every row of these kinds the item check
-    /// allows `viewer`: they see every media item, and they may change the
-    /// site's menus. It admits no translation, which follows its original, and
-    /// every profile the item check allows, whoever asks.
+    /// allows `viewer`: of media items when they see every one, of menu links when
+    /// they may change the site's menus, and of profiles whoever asks. It admits no
+    /// translation, which follows its original.
     fn exact_for(self, viewer: &UserContext) -> bool {
         if self == Self::default() {
             return true;
@@ -942,8 +942,6 @@ mod tests {
         assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
     }
 
-    /// The SQL rule admits no translation, so whoever reads a listing of them,
-    /// but the administrator, reads it through the item check.
     /// The profile rule is all in SQL, so a listing of profiles needs no scan.
     #[test]
     fn a_profile_listing_is_decided_by_sql() {
@@ -960,6 +958,8 @@ mod tests {
         }
     }
 
+    /// The SQL rule admits no translation, so whoever reads a listing of them,
+    /// but the administrator, reads it through the item check.
     #[test]
     fn a_translation_listing_is_scanned_for_everyone_but_the_administrator() {
         let translations = |viewer: &UserContext| {

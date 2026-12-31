@@ -1562,9 +1562,8 @@ impl DirectConfigStorage {
     }
 
     /// Every stored translation, for export: those taken off the site too, with
-    /// a `status` of 0.
-    /// Every translation but a profile's, which is its account's as the profile
-    /// is.
+    /// a `status` of 0, but none of a profile, which is its account's as the
+    /// profile is.
     async fn list_item_translations(
         &self,
         _filter: Option<&ConfigFilter>,
