@@ -1005,7 +1005,7 @@ pub async fn add_second_factor_banner(
         Ok(true) => context.insert("second_factor_unasked", &true),
         Ok(false) => {}
         Err(e) => {
-            tracing::error!(error = %e, "failed to read whether a second factor goes unasked")
+            tracing::error!(error = %e, "failed to read whether a second factor goes unasked");
         }
     }
 }
