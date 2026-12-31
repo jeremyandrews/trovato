@@ -146,6 +146,10 @@ pub struct GatherQueryBuilder {
     /// The fields the viewer may not see, by comment type
     /// ([`Self::with_hidden_comment_fields`]).
     hidden_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+
+    /// The fields each comment type adds, by its name
+    /// ([`Self::with_added_comment_fields`]).
+    added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl GatherQueryBuilder {
@@ -173,6 +177,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             hidden_comment_fields: Default::default(),
+            added_comment_fields: Default::default(),
         }
     }
 
@@ -198,6 +203,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             hidden_comment_fields: Default::default(),
+            added_comment_fields: Default::default(),
         }
     }
 
@@ -212,6 +218,17 @@ impl GatherQueryBuilder {
         fields: std::collections::BTreeMap<String, Vec<String>>,
     ) -> Self {
         self.hidden_comment_fields = fields;
+        self
+    }
+
+    /// Name the fields each comment type adds. A comment that holds a value under
+    /// another name reads as one that holds none: its field was deleted, and the
+    /// rules on who may see it with it ([`Self::unless_undeclared`]).
+    pub(crate) fn with_added_comment_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.added_comment_fields = fields;
         self
     }
 
@@ -1079,6 +1096,11 @@ impl GatherQueryBuilder {
                     // will carry. `QueryField::result_key` owns that rule so a
                     // reader of the row cannot drift from this projection.
                     let expr = self.select_jsonb_extract_expr(table, jsonb_path);
+                    // Those of a base row are decided one by one after it is read.
+                    let expr = match &field.table_alias {
+                        Some(alias) => self.unless_undeclared(alias, jsonb_path, expr),
+                        None => expr,
+                    };
                     query.expr_as(expr, Alias::new(field.result_key()));
                 } else if field.field_name == "title" && self.translation_applies_to(table) {
                     let expr =
@@ -1099,6 +1121,14 @@ impl GatherQueryBuilder {
                         Self::cust_or_null(Some(self.base_fields_sql(table))),
                         Alias::new(field.result_key()),
                     );
+                } else if matches!(
+                    field.field_name.as_str(),
+                    "fields" | super::field_sql::COPY_COLUMN
+                ) && field.table_alias.is_some()
+                    && self.may_hold_comments(table)
+                {
+                    let expr = self.declared_fields_of(table, &field.field_name);
+                    query.expr_as(expr, Alias::new(&field.field_name));
                 } else {
                     self.select_column(query, table, &field.field_name);
                 }
@@ -1217,6 +1247,81 @@ impl GatherQueryBuilder {
     /// (matching nothing) for an anonymous or absent viewer.
     fn viewer_id(&self) -> Option<Uuid> {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
+    }
+
+    /// That a row of `table` is a comment whose type has no field of the name
+    /// `read` reads; `None` where no row is one: of a column, of a field every
+    /// comment has, of a table that holds no comments.
+    fn undeclared(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
+        let super::access::Reads::Field(name) = read else {
+            return None;
+        };
+        if crate::content::comment_fields::OWN.contains(&name) || !self.may_hold_comments(table) {
+            return None;
+        }
+        let having: Vec<String> = self
+            .added_comment_fields
+            .iter()
+            .filter(|(_, fields)| fields.iter().any(|f| f == name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let only = self.definition.item_type.as_ref();
+        if table == self.definition.base_table && only.is_some_and(|only| having.contains(only)) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Some(if having.is_empty() {
+            comment
+        } else {
+            comment.and(column("type").is_not_in(having))
+        })
+    }
+
+    /// Whether a row of `table`, the base table or a relationship's name, may be
+    /// a comment.
+    fn may_hold_comments(&self, table: &str) -> bool {
+        let kind = crate::content::kind::COMMENT_KIND;
+        self.holds_items(table)
+            && (table != self.definition.base_table
+                || self.definition.kinds.iter().any(|k| k == kind))
+    }
+
+    /// `value`, which reads the field `path` of `table`: NULL of a comment whose
+    /// type has no such field.
+    fn unless_undeclared(&self, table: &str, path: &str, value: SimpleExpr) -> SimpleExpr {
+        let read = super::access::Reads::Field(super::access::governing_field(path));
+        match self.undeclared(table, read) {
+            Some(gone) => Expr::case(gone.not(), value).into(),
+            None => value,
+        }
+    }
+
+    /// The column `name` of the relationship `table`, an object of an item's
+    /// fields: of a comment, those its type has.
+    fn declared_fields_of(&self, table: &str, name: &str) -> SimpleExpr {
+        let own = crate::content::comment_fields::OWN;
+        let having: serde_json::Map<String, serde_json::Value> = self
+            .added_comment_fields
+            .iter()
+            .map(|(name, fields)| {
+                let all = own.map(String::from).into_iter().chain(fields.clone());
+                (name.clone(), all.collect())
+            })
+            .collect();
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let kept = Expr::cust_with_exprs(
+            "(SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each($1) f \
+              WHERE jsonb_exists(COALESCE($2::jsonb -> $3, $4::jsonb), f.key))",
+            [
+                column(name).into(),
+                Expr::val(serde_json::Value::Object(having).to_string()).into(),
+                column("type").into(),
+                Expr::val(serde_json::json!(own).to_string()).into(),
+            ],
+        );
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Expr::case(comment, kept).finally(column(name)).into()
     }
 
     /// The comment types that hide from the viewer a field one of `read` reads.
@@ -1810,6 +1915,21 @@ impl GatherQueryBuilder {
         filter: &QueryFilter,
         scope: Option<&str>,
     ) -> Option<SimpleExpr> {
+        let condition = self.build_condition(filter, scope)?;
+        let table = filter.table_alias.as_deref().or(scope);
+        let table = table.unwrap_or(&self.definition.base_table);
+        // A comment without the field holds nothing in it.
+        Some(
+            match self.undeclared(table, super::access::Reads::of_filter(filter)) {
+                None => condition,
+                Some(gone) if filter.operator == FilterOperator::IsNull => condition.or(gone),
+                Some(gone) => condition.and(gone.not()),
+            },
+        )
+    }
+
+    /// [`Self::build_scoped_condition`], whether or not the row has the field.
+    fn build_condition(&self, filter: &QueryFilter, scope: Option<&str>) -> Option<SimpleExpr> {
         match filter.operator {
             FilterOperator::Exists => return Some(self.exists_filter(&filter.field, false)),
             FilterOperator::NotExists => return Some(self.exists_filter(&filter.field, true)),
@@ -2700,6 +2820,7 @@ impl GatherQueryBuilder {
                     None
                 };
                 let expr = typed.unwrap_or_else(|| self.jsonb_sort_expr(table, jsonb_path));
+                let expr = self.unless_undeclared(table, jsonb_path, expr);
                 if let Some(nulls) = null_order {
                     query.order_by_expr_with_nulls(expr, order, nulls);
                 } else {

@@ -6102,9 +6102,25 @@ impl ItemService {
             .map(|n| (*n).to_string())
             .collect();
         // One decision per distinct (type, group context) of the page (B485b).
+        // A comment's text has the one name: the other is no field of it, which
+        // is a name nobody is shown and says nothing of the text.
+        let mut names_of: HashMap<String, Vec<String>> = HashMap::new();
+        for r in &visible {
+            if !names_of.contains_key(&r.item_type) {
+                let gone = self
+                    .undeclared_on_a_comment(&r.item_type, &body_names)
+                    .await;
+                let mut names = body_names.clone();
+                names.retain(|name| !gone.contains(name));
+                names_of.insert(r.item_type.clone(), names);
+            }
+        }
         let rows: Vec<(Uuid, String, Vec<String>)> = visible
             .iter()
-            .map(|r| (r.id, r.item_type.clone(), body_names.clone()))
+            .map(|r| {
+                let names = names_of.get(&r.item_type).unwrap_or(&body_names);
+                (r.id, r.item_type.clone(), names.clone())
+            })
             .collect();
         let decisions = self
             .field_access_decisions_page(viewer, &rows, "view")
@@ -7411,6 +7427,22 @@ impl ItemService {
         }
     }
 
+    /// Those of `names` that are no field of the comment type `item_type`, whose
+    /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
+    /// none for an item of another kind.
+    ///
+    /// [`ContentTypeRegistry::undeclared_on_a_comment`]: super::type_registry::ContentTypeRegistry::undeclared_on_a_comment
+    pub(super) async fn undeclared_on_a_comment(
+        &self,
+        item_type: &str,
+        names: &[String],
+    ) -> Vec<String> {
+        match self.inner.content_types.get() {
+            Some(types) => types.undeclared_on_a_comment(item_type, names).await,
+            None => Vec::new(),
+        }
+    }
+
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
     fn field_access_is_decided(&self) -> bool {
@@ -7583,7 +7615,8 @@ impl ItemService {
     /// dispatch: deny-wins, fail-open. `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
-    /// Admin bypasses entirely. Cache-hit fields are served from the cache;
+    /// Admin bypasses entirely, but for what a comment holds under a name its type
+    /// has no field of, which nobody may view. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// with a fail-open default, and **every** missed field's decision is written
@@ -7602,10 +7635,17 @@ impl ItemService {
     ) -> HashMap<String, bool> {
         let mut decisions = HashMap::with_capacity(field_names.len());
 
+        // What a comment holds under a name its type has no field of is shown to
+        // nobody, an administrator included.
+        if operation == "view" {
+            let gone = self.undeclared_on_a_comment(item_type, field_names).await;
+            decisions.extend(gone.into_iter().map(|name| (name, false)));
+        }
+
         // Admin bypass — every field is visible, no dispatch, no cache traffic.
         if user.is_admin() {
             for name in field_names {
-                decisions.insert(name.clone(), true);
+                decisions.entry(name.clone()).or_insert(true);
             }
             return decisions;
         }
@@ -7633,6 +7673,9 @@ impl ItemService {
         );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
+            if decisions.contains_key(name) {
+                continue;
+            }
             if limits.as_ref().is_none_or(|limited| limited.contains(name))
                 && !user.is_background()
                 && !user.has_permission(&crate::content::field_limits::permission(
@@ -7819,7 +7862,9 @@ impl ItemService {
     /// - submitted with the identical value ⇒ accepted, so a form that
     ///   round-tripped a value is not an error;
     /// - **absent** ⇒ copied back from `stored`, because a JSON update replaces
-    ///   the whole object and leaving a field out would otherwise erase it;
+    ///   the whole object and leaving a field out would otherwise erase it. The
+    ///   same, whoever writes, for what a comment holds under a name its type has
+    ///   no field of;
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
@@ -7868,10 +7913,18 @@ impl ItemService {
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
+        // What a comment holds under a name its type has no field of was not
+        // shown to whoever wrote this, so that they do not send it says nothing.
+        let unsent: Vec<String> = names
+            .iter()
+            .filter(|name| !submitted_obj.contains_key(*name))
+            .cloned()
+            .collect();
+        let unshown = self.undeclared_on_a_comment(item_type, &unsent).await;
         for name in &names {
             // Fail-open default, as everywhere else: a field no plugin decided
             // is editable.
-            if decisions.get(name).copied().unwrap_or(true) {
+            if decisions.get(name).copied().unwrap_or(true) && !unshown.contains(name) {
                 continue;
             }
             match (

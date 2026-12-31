@@ -3117,13 +3117,14 @@ impl GatherService {
                 .iter()
                 .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
         // A plugin's own table joined to `item` too, whose rows no pass filters.
-        let hidden_comment_fields = if reaches_comments {
+        let (hidden_comment_fields, added_comment_fields) = if reaches_comments {
             let nobody = UserContext::anonymous();
-            self.hidden_comment_fields(
-                context.viewer.as_ref().unwrap_or(&nobody),
-                crosses_sites(&builder_def),
+            let every_site = crosses_sites(&builder_def);
+            let viewer = context.viewer.as_ref().unwrap_or(&nobody);
+            (
+                self.hidden_comment_fields(viewer, every_site).await?,
+                self.added_comment_fields(every_site).await?,
             )
-            .await?
         } else {
             Default::default()
         };
@@ -3140,6 +3141,7 @@ impl GatherService {
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
             .with_hidden_comment_fields(hidden_comment_fields)
+            .with_added_comment_fields(added_comment_fields)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3654,7 +3656,9 @@ impl GatherService {
     /// Of a gather that lists the comments of every site (`every_site`,
     /// [`crosses_sites`]) those are all the fields any site's comment types add,
     /// for everyone but an administrator of the network: the types this request
-    /// reads are the main site's, which say nothing of another site's own.
+    /// reads are the main site's, which say nothing of another site's own. What
+    /// those types decide of the fields every comment has holds too: a limit on
+    /// the text from a release that offered one, and a plugin's answer.
     ///
     /// # Errors
     ///
@@ -3670,17 +3674,8 @@ impl GatherService {
             if viewer.is_network_admin() {
                 return Ok(hidden);
             }
-            for (name, settings) in
-                crate::models::ItemType::comment_types_of_every_site(&self.pool).await?
-            {
-                let added = crate::content::type_registry::definitions_of(&settings)
-                    .into_iter()
-                    .map(|f| f.field_name)
-                    .filter(|f| !is_a_comments_own(f));
-                hidden.entry(name).or_default().extend(added);
-            }
+            hidden = self.added_comment_fields(true).await?;
             hidden.retain(|_, fields| !fields.is_empty());
-            return Ok(hidden);
         }
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
             return Ok(hidden);
@@ -3690,6 +3685,7 @@ impl GatherService {
                 .fields
                 .into_iter()
                 .map(|f| f.field_name)
+                .filter(|name| !every_site || is_a_comments_own(name))
                 .collect();
             let of_type: Vec<String> = items
                 .field_access_decisions(viewer, &comment_type.machine_name, &names, "view")
@@ -3699,10 +3695,44 @@ impl GatherService {
                 .map(|(name, _)| name)
                 .collect();
             if !of_type.is_empty() {
-                hidden.insert(comment_type.machine_name, of_type);
+                let hidden = hidden.entry(comment_type.machine_name).or_default();
+                hidden.extend(of_type);
             }
         }
         Ok(hidden)
+    }
+
+    /// The fields each comment type adds to those every comment has, by the
+    /// type's name: of the types this request reads, or of every site's
+    /// (`every_site`), where one name may be the type of several.
+    ///
+    /// # Errors
+    ///
+    /// When a comment type cannot be read.
+    async fn added_comment_fields(
+        &self,
+        every_site: bool,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let mut added = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let mut add = |name: String, fields: Vec<trovato_sdk::types::FieldDefinition>| {
+            let names = fields.into_iter().map(|f| f.field_name);
+            let names = names.filter(|f| !is_a_comments_own(f));
+            added.entry(name).or_default().extend(names);
+        };
+        if every_site {
+            let types = crate::models::ItemType::comment_types_of_every_site(&self.pool).await?;
+            for (name, settings) in types {
+                add(
+                    name,
+                    crate::content::type_registry::definitions_of(&settings),
+                );
+            }
+        } else if let Some(types) = self.content_types.get() {
+            for comment_type in types.comment_types().await? {
+                add(comment_type.machine_name, comment_type.fields);
+            }
+        }
+        Ok(added)
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -3755,16 +3785,32 @@ impl GatherService {
         let mut decisions = items
             .field_access_decisions_page_on(db, viewer, &asked, "view")
             .await;
-        if every_site && !viewer.is_network_admin() {
+        if every_site {
+            // An administrator of the network is shown the fields the site's own
+            // type of the name may have, which the types of this request do not.
+            let any_type = if viewer.is_network_admin()
+                && page
+                    .items
+                    .iter()
+                    .any(|i| i.kind == crate::content::kind::COMMENT_CODE)
+            {
+                self.added_comment_fields(true).await.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "the added fields of comments are withheld");
+                    Default::default()
+                })
+            } else {
+                Default::default()
+            };
             let comments = page
                 .items
                 .iter()
                 .map(|i| i.kind == crate::content::kind::COMMENT_CODE);
-            for ((decided, (_, _, names)), comment) in
+            for ((decided, (_, item_type, names)), comment) in
                 decisions.iter_mut().zip(&asked).zip(comments)
             {
                 for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
-                    decided.insert(name.clone(), false);
+                    let shown = any_type.get(item_type).is_some_and(|f| f.contains(name));
+                    decided.insert(name.clone(), shown);
                 }
             }
         }

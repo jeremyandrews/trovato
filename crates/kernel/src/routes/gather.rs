@@ -1717,10 +1717,12 @@ async fn preload_widget_data(
             let Ok(comment_types) = comment_types else {
                 return Default::default();
             };
-            for t in types.list().into_iter().chain(comment_types) {
+            let content = types.list().into_iter().map(|t| (t, false));
+            for (t, comments) in content.chain(comment_types.into_iter().map(|t| (t, true))) {
+                // A comment may hold a value of a field its type has no more.
                 let names: Vec<String> = asked
                     .iter()
-                    .filter(|name| t.fields.iter().any(|f| &f.field_name == *name))
+                    .filter(|name| comments || t.fields.iter().any(|f| &f.field_name == *name))
                     .cloned()
                     .collect();
                 if names.is_empty() {

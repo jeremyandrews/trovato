@@ -651,6 +651,7 @@ async fn register(id: &str, comments: &str, more: Value) {
 fn a_network_wide_gather_shows_no_added_field() {
     run_test(async {
         let (hosts, comments) = templates().await;
+        forget_items_of(&[&comments, &hosts]);
         let site = seed_site("p10wide").await;
         limit(&site, &comments, "mood").await;
         let types = app().state.content_types();
@@ -811,12 +812,106 @@ fn a_network_wide_gather_shows_no_added_field() {
             .unwrap();
             assert_eq!(before, order().await, "{field}: the order tells it");
         }
-        sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND type = ANY($2)")
-            .bind(DEFAULT_TENANT_ID)
-            .bind([&comments, &hosts])
+    });
+}
+
+/// Remove the main site's items of `types` when the test ends, however it ends:
+/// comments first.
+fn forget_items_of(types: &[&str]) {
+    let types: Vec<String> = types.iter().map(|t| (*t).to_string()).collect();
+    common::defer_cleanup(move || async move {
+        for name in types {
+            let _ = sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND type = $2")
+                .bind(DEFAULT_TENANT_ID)
+                .bind(name)
+                .execute(&app().db)
+                .await;
+        }
+    });
+}
+
+/// A limit on the text of a comment, which an install may have from a release
+/// that offered it, holds in a gather over every site as in any other: the text
+/// is not listed, and neither a filter nor the order tells what it is.
+#[test]
+fn a_network_wide_gather_keeps_an_old_limit_on_the_text() {
+    run_test(async {
+        let (hosts, comments) = templates().await;
+        forget_items_of(&[&comments, &hosts]);
+        let mut main = Site::main();
+        let speaker = type_name("speaker");
+        app()
+            .create_test_admin(&speaker, PASSWORD, &format!("{speaker}@{BASE_DOMAIN}"))
+            .await;
+        main.owner = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&speaker)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            main.comment(&hosts, json!({})).await.expect("a comment");
+        }
+        let hold = async |least: &str, other: &str| {
+            sqlx::query(
+                "UPDATE item SET fields = jsonb_set(fields, '{body,value}', to_jsonb(CASE WHEN id = \
+                     (SELECT min(id::text)::uuid FROM item WHERE type = $1) THEN $2 ELSE $3 END)) \
+                 WHERE type = $1",
+            )
+            .bind(&comments)
+            .bind(least)
+            .bind(other)
             .execute(&app().db)
             .await
             .unwrap();
+        };
+        let word = format!("glad{}", suffix());
+        hold(&word, "zz").await;
+        limit(&main, &comments, "body").await;
+        let visitor = Browser::visitor_of(&main);
+        let boss = Browser::administrator().await;
+        let run = async |browser: &Browser, more: Value| -> (String, Value) {
+            let id = format!("bg11p10_{}", suffix());
+            let mut wide = json!({ "network_wide": true });
+            for (key, value) in more.as_object().unwrap() {
+                wide[key] = value.clone();
+            }
+            register(&id, &comments, wide).await;
+            let answer = browser.page(&format!("/api/v1/query/{id}/execute")).await;
+            let parsed = serde_json::from_str(&answer).unwrap();
+            (answer, parsed)
+        };
+        let is = json!([{ "field": "fields.body", "operator": "contains", "value": word }]);
+        let sorted = json!([{ "field": "fields.body", "direction": "asc" }]);
+        let any = json!({ "item_type": null, "filters": [
+            { "field": "type", "operator": "equals", "value": comments }, is[0]] });
+        let mut told = Vec::new();
+        for (what, more, rows) in [
+            ("listed", json!({}), 2),
+            ("filtered", json!({ "filters": is }), 0),
+            ("filtered, of any type", any, 0),
+            ("ordered", json!({ "sorts": sorted }), 2),
+        ] {
+            let (text, answer) = run(&visitor, more.clone()).await;
+            if text.contains(&word) || answer["total"] != json!(rows) {
+                told.push(format!("{what}: {}", answer["total"]));
+            }
+            let (text, _) = run(&boss, more).await;
+            assert!(text.contains(&word), "{what}: an administrator reads it");
+        }
+        let order = async || run(&visitor, json!({ "sorts": sorted })).await.1["data"].clone();
+        let ids = |rows: &Value| -> Vec<Value> {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].clone())
+                .collect()
+        };
+        let before = ids(&order().await);
+        hold("zz", &word).await;
+        if ids(&order().await) != before {
+            told.push("the order".to_string());
+        }
+        assert!(told.is_empty(), "a visitor is told: {told:#?}");
     });
 }
 
