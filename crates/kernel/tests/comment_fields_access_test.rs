@@ -607,6 +607,8 @@ fn a_plugins_own_table_joins_no_hidden_field() {
 fn no_other_door_opens_onto_a_comments_field() {
     run_test(async {
         let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
         let s = secret(app).await;
         let raw = common::tool_token(app, s.outsider.0).await;
         for (tool, input) in [

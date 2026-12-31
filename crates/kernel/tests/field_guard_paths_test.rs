@@ -943,6 +943,9 @@ const OPEN_OF_OLD: &str = "Quokkaopen of old";
 /// screens of versions.
 async fn talk(app: &TestApp) -> Talk {
     use comment_fields::{COMMENTER, EVERY_COMMENT, host_of};
+    // On this server alone: a plugin that is enabled and has no files is a guard.
+    let translation = "trovato_content_translation";
+    app.state.set_plugin_enabled(translation, true);
     let host = host_of(app, TALKED, "Talked about").await;
     let author = common::user_holding(app, "said", COMMENTER).await;
     let held = [COMMENTER, EVERY_COMMENT].concat();

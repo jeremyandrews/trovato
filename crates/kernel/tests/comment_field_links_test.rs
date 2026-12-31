@@ -2229,6 +2229,9 @@ fn comparing_versions_of_a_comment_shows_no_hidden_link() {
 fn no_item_screen_tells_of_a_comments_hidden_link() {
     run_test(async {
         let app = shared_app().await;
+        // Without it the translation screens answer nobody.
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
         let s = Linked::new(app, json!([]), EVERY_COMMENT).await;
         let held = |note: &str| json!({ "see": s.link, "note": note });
         let all = s.saved(app, &[held("first"), held("second")]).await;
@@ -2244,11 +2247,12 @@ fn no_item_screen_tells_of_a_comments_hidden_link() {
         }
         // In the order of `item_pages`: its page and its forms lead to the comment's own,
         // the pages of its versions, its delete and its clone form open, a comment has no
-        // translations, and the API leads to the comment's own resource.
+        // translations (one is removed by a post alone), and the API leads to the
+        // comment's own resource.
         let expected = [
             [301, 303, 200, 200, 200, 200, 200, 200].as_slice(),
             &[303, 200, 200],
-            &[404; 7],
+            &[404, 404, 405, 404, 404, 404, 404],
             &[301, 200, 404, 404],
         ];
         let edit = format!("/item/{}/edit", s.comment);
