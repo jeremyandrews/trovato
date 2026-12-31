@@ -3590,8 +3590,9 @@ A hosted site without a `main` menu drew the network's plugin root entries as
 its navigation, whatever the operator had enabled, and its owner could not
 change that: only `administer site` opened the menu screens. Now:
 
-- **A menu is its links.** There is no menu row: a site has a `main` menu when
-  it has a `menu_link` row of that name. `seed_site_main_menu(site)`, a
+- **A menu is its links.** There was no menu row then: a site had a `main` menu when
+  it had a link in a menu of that name. (A menu is a record since BG100, and a link
+  an item since BG15u: [menus.md](menus.md).) `seed_site_main_menu(site)`, a
   database function, gives a site without one Home, the posts' page where the
   site runs `trovato_blog`, and a `menu` tile in the `navigation` region.
   Site creation calls it in its transaction, the migration `site_main_menu`
@@ -3612,8 +3613,9 @@ change that: only `administer site` opened the menu screens. Now:
 - **The seed yields.** Its links have ids made from the site and the path, so
   an import that brings `main` links takes away exactly those
   (`services::site_menu::Replacement`).
-- **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
-  `tenant`, as the other per site tables do, since every site has some now.
+- **Deleting a site.** `site_config` rows cascade from `tenant`, as the other per site
+  tables do, since every site has some now. Menu links and tiles did too; they are items
+  since, and a site's items do not cascade.
 
 **What BG100 changed of this.** A menu is a record ([menus.md](menus.md)). The
 seeded tile shows the menu as a navigation bar (`display: main_nav`). Whether a

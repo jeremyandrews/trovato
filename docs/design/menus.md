@@ -69,7 +69,7 @@ through anything but the menu's own writers keeps what is stored
 page the address leads to on Live (`menu_link_target`: of two pages with one address
 the default language's, then the newest). When another page gets the address, the link
 leads there; when nobody has it any more, the link keeps the page it led to last.
-Triggers on `url_alias` and on the default language keep `target_item` so, whatever
+Triggers on `url_alias` and on the default language write `target_item` so, whatever
 wrote the address (a page's save, the address screens, a publish, an import, a
 plugin's own SQL): they lock the links' menus, and give each link that leads elsewhere
 its page, a revision and its reference, in one statement for all of them. "The page it
@@ -77,10 +77,23 @@ led to last" is known only when the address goes, which is why it is stored then
 worked out when a menu is drawn. Everything that deletes a page asks `menu_link_page`,
 the same rule in one function, for the links that go with it.
 
+`target_item` may be behind in one case: a link saved at the moment its address changes
+hands, by a writer that did not see it, keeps naming the page that had the address,
+until the address or the link is written again. No link is drawn wrong or lost by it. A
+menu is drawn by the address, and a delete asks `menu_link_page`, which reads the address.
+
 **Menus are locked before items.** Whatever changes both locks the menus of the links
 it may change first, then its items: the save of a link, which takes a share of its
-page's row, and the save of a page's address or stage, a publish, the discard of a
-staged item and the erasure of an account (`menu_link_store::hold_menus_of_links_to`).
+page's row, a new page with an address, the save of a page's address or stage, the
+address screens, the imports of addresses, a publish and its undo, the discard of a
+staged item, the erasure of an account, and a change of the default language
+(`menu_link_store::hold_menus_of_links_to`). A page saved with the address it has
+changes no link and waits for no menu.
+
+A plugin's own SQL on `url_alias` cannot be ordered so: its statement locks the address
+first, and the trigger asks for the menus after it. When a save of a link of the same
+menu asks for the same page meanwhile, the database ends one of the two, which stores
+nothing.
 
 `models::MenuLink` is the link as the menu screens, the item form, the menu tools,
 stages and config see it, with the path it is drawn with. Every one of its writes
