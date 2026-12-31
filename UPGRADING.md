@@ -32,13 +32,27 @@ comment type that adds no field gives the pages it gave.
   changed goes on working and leaves the fields out.
 - **A limit on the body of a comment does nothing on a page.** The Field access
   screen of the type `comment` used to offer its `body`. Only listings made with
-  Gather obeyed such a limit: the thread, the comment's own page, the JSON API and
-  the moderation screen showed the body to everybody who may read the comment, and
-  saving did not ask. The screen no longer offers it, and a limit set before stays
-  in effect in Gather listings alone. To see whether you have one, export the
-  configuration and look for `access` in `item_type.comment.yml`. Importing a file
-  that has it on `parent`, `body` or `tombstone` is refused with a message that
-  names the field: take `access` out of the file, and the import removes the limit.
+  Gather and the item tools (the MCP server's and an AI assistant's) obeyed such a
+  limit: the thread, the comment's own page, the JSON API and the moderation screen
+  showed the body to everybody who may read the comment, and saving there did not
+  ask. The screen no longer offers it, and a limit set before stays in effect where
+  it was: in Gather listings, those over every site included, and in the item tools.
+- **To remove such a limit, import the type without it.** No screen removes it, and
+  a fresh export of your own is refused as it is, because it carries the limit. Run
+  `trovato config export <directory>` and open `item_type.comment.yml`. If the field
+  `body` has `access` under its `settings` with `view: true` or `edit: true`, delete
+  those lines and run `trovato config import <directory>`. An import is refused, with
+  a message that names the field, while `parent`, `body` or `tombstone` has a limit.
+- **Comments leave the site's search if their type said they have a page.** A
+  comment type has no pages of its own, so `has_page` is false in it. A type of
+  comments whose `has_page` is true or not there is set to false the first time it
+  is saved or imported, and its comments then leave the search results at the next
+  index run. The thread under each item, and the search of the item itself, stay as
+  they are.
+- **A value whose field was deleted is no longer shown on a comment.** The JSON API,
+  Gather listings and the item tools leave out what a comment holds under a name its
+  type has no field of, for an administrator too. The value is kept: add a field of
+  that name to the comment type and it shows again. Content is as it was.
 
 ## Every site has its own item types
 

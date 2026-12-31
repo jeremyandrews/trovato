@@ -340,7 +340,9 @@ GET /api/v1/comment/{id}?include=author
 Requires authentication. Must be comment author or admin. `subject` absent
 leaves it unchanged; present (including `""`) replaces it, independently of
 `body`, so a request can change one without the other. `fields` changes the fields
-it names and leaves the others as they are; `null` empties one.
+it names and leaves the others as they are; `null` empties one. A field you may see
+but not change is refused, and so is the whole request: nothing of it is saved. So
+send the fields you change, not all of those you read.
 
 ```
 PUT /api/v1/comment/{id}
