@@ -423,7 +423,7 @@ async fn search_page(
     // and the page below are both built from it, so they agree by
     // construction. A query that is too long searches nothing, so it builds
     // no visibility and the page is the server's, with its message.
-    let visibility = if too_long {
+    let mut visibility = if too_long {
         None
     } else {
         Some(state.items().search_visibility(&viewer, &stage_ids).await)
@@ -441,6 +441,7 @@ async fn search_page(
     let engine = match &visibility {
         Some(visibility)
             if !crate::cron::static_index_off(state.runtime().tenant_resolution)
+                && !state.items().field_guard_missing()
                 && same_as_anonymous(visibility, engine_flag) =>
         {
             let index_published = tokio::fs::metadata(
@@ -562,10 +563,25 @@ async fn search_page(
 
     // FR-8 Story 3.7 — route result rows through the shared access seam: drop
     // items the viewer cannot see and redact restricted-field snippets.
-    results.results = state
-        .items()
-        .filter_search_results(results.results, &viewer)
-        .await;
+    if let Some(visibility) = &mut visibility {
+        let shown = state
+            .items()
+            .shown_search_results(state.search(), results, visibility, &filter, &viewer)
+            .await;
+        results = match shown {
+            Ok(shown) => shown,
+            Err(e) => {
+                tracing::error!(error = %e, "search failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html("Search error".to_string()),
+                )
+                    .into_response();
+            }
+        };
+        // What the page says of the search beside its results.
+        visibility.titles_only = state.items().hides_every_field(&viewer);
+    }
 
     // Calculate pagination
     let total_pages = (results.total + limit - 1) / limit;
@@ -895,12 +911,19 @@ async fn search_json(
     // construction.
     let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
 
-    // Execute search
-    let mut results = match state
-        .search()
-        .search_filtered(&query, &visibility, &filter, window.per_page, window.offset)
-        .await
-    {
+    // Execute search, its result rows through the shared access seam (FR-8
+    // Story 3.7).
+    let searched = async {
+        let found = state
+            .search()
+            .search_filtered(&query, &visibility, &filter, window.per_page, window.offset)
+            .await?;
+        state
+            .items()
+            .shown_search_results(state.search(), found, &visibility, &filter, &viewer)
+            .await
+    };
+    let results = match searched.await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "search failed");
@@ -911,12 +934,6 @@ async fn search_json(
             .into_response();
         }
     };
-
-    // FR-8 Story 3.7 — route result rows through the shared access seam.
-    results.results = state
-        .items()
-        .filter_search_results(results.results, &viewer)
-        .await;
 
     // A snippet is HTML (text escaped once, `<mark>` around the matches),
     // built by `crate::search::snippet::render`.
@@ -1003,6 +1020,7 @@ mod engine_tests {
             group: None,
             site_rule: None,
             plugins: None,
+            titles_only: false,
         }
     }
 

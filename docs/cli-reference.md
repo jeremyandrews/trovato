@@ -27,7 +27,7 @@ account; the content importer keeps each record's own author.
 | `trovato` / `trovato serve` | Start the HTTP server. |
 | `trovato migrate` | Apply pending kernel and plugin migrations. |
 | `trovato plugin new <name>` | Scaffold a plugin under `plugins/`. |
-| `trovato plugin list` | List discovered plugins and their status, then the plugins that do not load and why. |
+| `trovato plugin list` | List discovered plugins and their status, then the plugins that do not load and why. It compiles the enabled plugins to find out: one that fails reads `enabled, failed to load`. On a site with kernel migrations to run it applies none and does not check the routes, so a new release can list a site before the upgrade. |
 | `trovato plugin check` | Say which plugins on the search path would not load, and why, from `PLUGINS_DIR` and `PLUGIN_OVERRIDES` alone: it needs no database or Redis and writes nothing. Fails when one would not load, so it can run with a new release before an upgrade. |
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |

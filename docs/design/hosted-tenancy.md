@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 138 tables: 90 site, 22 both, 26 operator (`category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
+**Counts.** 139 tables: 91 site, 22 both, 26 operator (search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 49 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, so 23 are open.
@@ -248,6 +248,7 @@ S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, s
 | `search_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `search_field_config` | operator | none (catalogue) | catalogue hash | - | the search weights plugins ship, which every site reads for a type until it sets one (S11) |
 | `search_index_file` | site | none | rebuilt | V16 | static index ledger |
+| `search_index_incomplete` | site | none | rebuilt | V16 | static index ledger |
 | `search_index_queue` | site | none | rebuilt | V16 | static index queue |
 | `search_index_state` | site | none | rebuilt | V16 | static index ledger |
 | `search_page` | site | none | rebuilt | V16 | static index ledger |

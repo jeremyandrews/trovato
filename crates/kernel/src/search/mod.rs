@@ -258,6 +258,10 @@ pub struct SearchVisibility {
     /// `tap_item_access`: the rows a plugin may decide, and who asks the
     /// plugins about them. `None` when no plugin answers.
     pub plugins: Option<PluginCheck>,
+    /// Only titles are matched, ranked and quoted: every field is hidden from
+    /// this viewer ([`crate::content::ItemService::hides_every_field`]), and the
+    /// search vector is made of them.
+    pub titles_only: bool,
 }
 
 /// The rows of a search a plugin's `tap_item_access` may decide, and how to
@@ -343,13 +347,47 @@ pub trait PluginJudge: Send + Sync {
 /// check, which logs it.
 pub const PLUGIN_REGION_LIMIT: i64 = 1_000;
 
+/// Whether an item's stored search vector holds the words searched for (`$1`).
+const MATCHES: &str = "search_vector @@ to_tsquery('english', $1)";
+
+/// The words of the item's title alone.
+const TITLE_VECTOR: &str = "to_tsvector('english', COALESCE(item.title, ''))";
+
 impl SearchVisibility {
-    /// The `WHERE` clause both search statements share. `$1` is the query
+    /// The condition a row matches the words of `ts_query` (`$1`) by.
+    ///
+    /// On titles alone it still reads the stored vector, which is empty for a
+    /// type search does not find and has the index. It asks that one for the
+    /// words only when none is excluded: a row left out for a word its title
+    /// does not hold would say that a hidden field does.
+    fn matching(&self, ts_query: &str) -> String {
+        if !self.titles_only {
+            return MATCHES.to_string();
+        }
+        let stored = if ts_query.contains('!') {
+            "search_vector <> ''::tsvector"
+        } else {
+            MATCHES
+        };
+        format!("{stored} AND {TITLE_VECTOR} @@ to_tsquery('english', $1)")
+    }
+
+    /// The words a row is ranked by.
+    fn ranked_by(&self) -> &'static str {
+        if self.titles_only {
+            TITLE_VECTOR
+        } else {
+            "search_vector"
+        }
+    }
+
+    /// The `WHERE` clause both search statements share, with `matching`
+    /// ([`Self::matching`]) as its condition on the words. `$1` is the query
     /// text, `$2` the stage list and `$3` the viewer's id for their own
     /// items (bound in every shape, read only by the ones that need it).
     /// Fixed strings where it can, so Postgres plans each shape on its own
     /// instead of one plan with an `OR` that never prunes.
-    fn predicate(&self) -> String {
+    fn predicate(&self, matching: &str) -> String {
         // A site rule that says "published" and nothing else is the status
         // rule below, which keeps its fixed statement and its plan.
         if !self.admin_bypass
@@ -367,14 +405,10 @@ impl SearchVisibility {
                 ),
                 None => format!("({})", rule.content_sql()),
             };
-            return format!(
-                "search_vector @@ to_tsquery('english', $1) \
-                 AND {rule} AND stage_id = ANY($2)"
-            );
+            return format!("{matching} AND {rule} AND stage_id = ANY($2)");
         }
-        let site = self.site_predicate();
         let Some(group) = &self.group else {
-            return site.to_string();
+            return format!("{matching} {}", self.site_predicate());
         };
         // A governed row is decided by the group rule alone, as the item
         // check decides it, so a group that grants this viewer an
@@ -386,8 +420,7 @@ impl SearchVisibility {
             "status = 1"
         };
         format!(
-            "search_vector @@ to_tsquery('english', $1) \
-             AND kind = 0 AND {} AND stage_id = ANY($2)",
+            "{matching} AND kind = 0 AND {} AND stage_id = ANY($2)",
             group.with_site_rule(status)
         )
     }
@@ -507,11 +540,12 @@ impl SearchVisibility {
     /// single site) the statement is unchanged.
     fn predicate_with(
         &self,
+        matching: &str,
         correction: &PluginCorrection,
         denied: usize,
         granted: usize,
     ) -> String {
-        let predicate = self.predicate();
+        let predicate = self.predicate(matching);
         let predicate = if correction.is_empty() {
             predicate
         } else {
@@ -553,7 +587,7 @@ impl SearchVisibility {
             // raw input.
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
-                 WHERE search_vector @@ to_tsquery('english', $1) \
+                 WHERE {matching} \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
                 // The statement without fields is the one search ran
@@ -565,6 +599,7 @@ impl SearchVisibility {
                     .as_deref()
                     .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
                     .unwrap_or_default(),
+                matching = self.matching(ts_query),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
                 restriction = filter_sql(4, 5),
@@ -592,20 +627,17 @@ impl SearchVisibility {
         Ok(plugins.judge.judge(rows).await)
     }
 
-    /// The statement's `WHERE` without group rules: one of three fixed
+    /// The rest of the statement's `WHERE` without group rules: one of three fixed
     /// strings. Search finds content alone, whoever asks, through the literal
     /// `kind = 0`: the administrator may open an item of another kind, but it
     /// is not the site's content.
     fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
-            "search_vector @@ to_tsquery('english', $1) \
-             AND kind = 0 AND stage_id = ANY($2)"
+            "AND kind = 0 AND stage_id = ANY($2)"
         } else if self.own_unpublished_author.is_some() {
-            "search_vector @@ to_tsquery('english', $1) \
-             AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+            "AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         } else {
-            "search_vector @@ to_tsquery('english', $1) \
-             AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
+            "AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         }
     }
 
@@ -623,6 +655,7 @@ impl SearchVisibility {
             group: None,
             site_rule: None,
             plugins: None,
+            titles_only: false,
         }
     }
 }
@@ -996,7 +1029,8 @@ impl SearchService {
         let correction = visibility
             .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
             .await?;
-        let predicate = visibility.predicate_with(&correction, 4, 5);
+        let matching = visibility.matching(ts_query);
+        let predicate = visibility.predicate_with(&matching, &correction, 4, 5);
         let mut types = sqlx::query_scalar::<_, String>(
             // Built from the access predicate, whose names and ids the query
             // builder escaped: no raw input.
@@ -1089,12 +1123,13 @@ impl SearchService {
             .plugin_correction(&self.pool, ts_query, filter)
             .await?;
         let corrected = !correction.is_empty();
+        let matching = visibility.matching(ts_query);
         // The filter binds sit before the plugins' lists, so each statement
         // keeps one fixed numbering. The restriction is outside the access
         // predicate and outside a plugin's grant, so it can only narrow.
         let predicate = format!(
             "({}) AND {}",
-            visibility.predicate_with(&correction, 6, 7),
+            visibility.predicate_with(&matching, &correction, 6, 7),
             filter_sql(4, 5)
         );
 
@@ -1123,7 +1158,7 @@ impl SearchService {
             .context("failed to count search results")?;
         let predicate = format!(
             "({}) AND {}",
-            visibility.predicate_with(&correction, 10, 11),
+            visibility.predicate_with(&matching, &correction, 10, 11),
             filter_sql(8, 9)
         );
 
@@ -1140,7 +1175,7 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, to_tsquery('english', $1))
+                    ts_rank({vector}, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
@@ -1159,7 +1194,12 @@ impl SearchService {
                 LIMIT $4 OFFSET $5
                 "#,
                 order = filter.sort.order_by(),
-                source = limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL),
+                vector = visibility.ranked_by(),
+                source = if visibility.titles_only {
+                    snippet::TITLE_SQL.to_string()
+                } else {
+                    limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL)
+                },
                 options = snippet::HEADLINE_OPTIONS,
             )),
         )
@@ -1357,21 +1397,38 @@ mod tests {
     fn without_group_rules_the_search_predicate_is_fixed_and_content_only() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
         assert_eq!(
-            v.predicate(),
+            v.predicate(MATCHES),
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         );
         v.own_unpublished_author = Some(Uuid::nil());
         assert_eq!(
-            v.predicate(),
+            v.predicate(MATCHES),
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         );
         v.admin_bypass = true;
         assert_eq!(
-            v.predicate(),
+            v.predicate(MATCHES),
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND stage_id = ANY($2)"
+        );
+    }
+
+    /// On titles alone every condition on the words is on the title, the stored
+    /// vector narrows it, and an excluded word is never asked of that one.
+    #[test]
+    fn titles_alone_ask_the_stored_vector_for_no_excluded_word() {
+        let mut v = SearchVisibility::public(vec![Uuid::nil()]);
+        assert_eq!(v.matching("'cat':*"), MATCHES);
+        assert_eq!(v.matching("!'cat':*"), MATCHES);
+        v.titles_only = true;
+        let title = "to_tsvector('english', COALESCE(item.title, '')) \
+                     @@ to_tsquery('english', $1)";
+        assert_eq!(v.matching("'cat':*"), format!("{MATCHES} AND {title}"));
+        assert_eq!(
+            v.matching("'cat':* & !'dog':*"),
+            format!("search_vector <> ''::tsvector AND {title}")
         );
     }
 
@@ -1386,8 +1443,8 @@ mod tests {
             denied: vec![],
         };
         assert_eq!(
-            v.predicate_with(&PluginCorrection::default(), 4, 5),
-            v.predicate()
+            v.predicate_with(MATCHES, &PluginCorrection::default(), 4, 5),
+            v.predicate(MATCHES)
         );
         let tenant = Uuid::now_v7();
         let scope = crate::tenant_scope::Scope {
@@ -1396,13 +1453,13 @@ mod tests {
         };
         let (plain, corrected) = crate::tenant_scope::scope(scope, async {
             (
-                v.predicate_with(&PluginCorrection::default(), 4, 5),
-                v.predicate_with(&correction, 4, 5),
+                v.predicate_with(MATCHES, &PluginCorrection::default(), 4, 5),
+                v.predicate_with(MATCHES, &correction, 4, 5),
             )
         })
         .await;
         let filter = format!("item.tenant_id = '{tenant}'::uuid AND ");
-        assert_eq!(plain, format!("{filter}({})", v.predicate()));
+        assert_eq!(plain, format!("{filter}({})", v.predicate(MATCHES)));
         assert!(
             corrected.starts_with(&format!("{filter}(((")) && corrected.ends_with("::uuid[]))"),
             "{corrected}"
@@ -1417,7 +1474,7 @@ mod tests {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
         v.group = Some(crate::group::GroupPredicate::nothing());
         assert_eq!(
-            v.predicate(),
+            v.predicate(MATCHES),
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
         );
