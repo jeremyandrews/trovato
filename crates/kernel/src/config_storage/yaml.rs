@@ -5260,11 +5260,7 @@ parents:
     /// the full text.
     #[test]
     fn a_feeds_full_text_choice_survives_export_and_import() {
-        for (stored, written, read) in [
-            (Some(true), Some(true), true),
-            (Some(false), Some(false), false),
-            (None, Some(true), true),
-        ] {
+        for (stored, read) in [(Some(true), true), (Some(false), false), (None, true)] {
             let mut feed = serde_json::json!({ "path": "/rss/b664.xml" });
             if let Some(full) = stored {
                 feed["full_content"] = serde_json::json!(full);
@@ -5281,13 +5277,10 @@ parents:
             let mut warnings = Vec::new();
             let yaml = serialize_entity(&ConfigEntity::GatherQuery(Box::new(query)), &mut warnings)
                 .expect("a gather query exports");
-            match written {
-                Some(full) => assert!(
-                    yaml.contains(&format!("full_content: {full}")),
-                    "{stored:?} exported:\n{yaml}"
-                ),
-                None => assert!(!yaml.contains("full_content"), "{yaml}"),
-            }
+            assert!(
+                yaml.contains(&format!("full_content: {read}")),
+                "{stored:?} exported:\n{yaml}"
+            );
             let ConfigEntity::GatherQuery(imported) =
                 deserialize_entity("gather_query", &yaml).unwrap().entity
             else {

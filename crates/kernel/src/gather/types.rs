@@ -1480,11 +1480,15 @@ pub struct GatherFeed {
     #[serde(default = "default_feed_items")]
     pub items: u32,
 
-    /// Carry each item's whole body as well as its summary: RSS
-    /// `content:encoded` and Atom `<content type="html">`, rendered through the
-    /// body's text format the way the item page renders it. Off by default, so
-    /// a feed is a list of summaries that links back to the site.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Carry each item's whole text as well as its summary: RSS
+    /// `content:encoded` and Atom `<content type="html">`, drawn through the
+    /// `feed` lens the way the item page draws its fields (the body through
+    /// its text format). On unless a feed says `false` (B664), so a reader
+    /// shows each post in full; `false` keeps the summary alone, which sends
+    /// readers to the site for the rest. Always written, true or false,
+    /// wherever a gather is saved or exported, so the owner's choice is never
+    /// lost: a feed saved before the value was always written reads as true.
+    #[serde(default = "default_true")]
     pub full_content: bool,
 }
 
