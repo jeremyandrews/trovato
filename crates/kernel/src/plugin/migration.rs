@@ -35,7 +35,7 @@ pub async fn get_applied_migrations(
 ///
 /// Reads SQL files from disk, skips already-applied ones, and runs pending
 /// migrations in a single transaction, split only where a file asks to run
-/// outside one ([`runs_outside_a_transaction`]). Records each applied
+/// outside one (`runs_outside_a_transaction`). Records each applied
 /// migration in `plugin_migration`.
 ///
 /// Returns the list of newly applied migration names.
