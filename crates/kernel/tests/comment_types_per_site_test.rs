@@ -1438,6 +1438,10 @@ fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
     });
 }
 
+/// What a test that writes archives holds: a worker takes whichever job waits, and
+/// would take another test's.
+const ARCHIVES: &str = "comment_types_per_site_test archives";
+
 /// The export document of an archive `writer` asked for on site `tenant`, or of
 /// every site.
 async fn archive_of(writer: Uuid, tenant: Option<Uuid>) -> Value {
@@ -1501,6 +1505,7 @@ fn an_archive_asks_each_site_what_its_writer_may_see() {
     use trovato_kernel::content::field_limits::permission;
     run_test(async {
         let app = app();
+        common::hold_across_processes(&app.db, ARCHIVES).await;
         let (hosts, comments) = templates().await;
         let types = app.state.content_types();
         types
@@ -1687,6 +1692,7 @@ async fn a_felt_comment() -> (String, Uuid, Uuid) {
 fn an_archive_is_decided_when_its_document_is_written() {
     run_test(async {
         let app = app();
+        common::hold_across_processes(&app.db, ARCHIVES).await;
         let (comments, writer, about) = a_felt_comment().await;
         let before = archive_of(writer, None).await;
         assert_eq!(
