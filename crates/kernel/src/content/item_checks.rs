@@ -123,11 +123,22 @@ pub struct Titles<'a> {
     pub stored_status: Option<i16>,
 }
 
+/// `fields` without `names`.
+pub(crate) fn without<'a>(fields: &'a Value, names: &[String]) -> Cow<'a, Value> {
+    let mut fields = Cow::Borrowed(fields);
+    if !names.is_empty()
+        && let Some(map) = fields.to_mut().as_object_mut()
+    {
+        map.retain(|name, _| !names.contains(name));
+    }
+    fields
+}
+
 /// The rule checks of [`check_write`] ([`rules::check`]): `fields`,
 /// `titles.input` and `titles.status` are what the write stores, `previous`,
 /// `titles.stored` and `titles.stored_status` the item as stored (`None` on
-/// a create). A stored value of [`TypeRules::unseen`] counts as missing, before and
-/// after a write that keeps it.
+/// a create). A stored value of [`TypeRules::unseen`] counts as missing, and so does
+/// one of [`TypeRules::kept`] in the write.
 fn check_rules(
     type_rules: &TypeRules,
     definitions: &[FieldDefinition],
@@ -135,18 +146,8 @@ fn check_rules(
     previous: Option<&Value>,
     titles: Titles<'_>,
 ) -> Vec<FieldValueError> {
-    let (mut given, mut held) = (Cow::Borrowed(fields), previous.map(Cow::Borrowed));
-    if let Some(previous) = previous {
-        for name in &type_rules.unseen {
-            for map in [Some(&mut given), held.as_mut()].into_iter().flatten() {
-                if map.get(name) == previous.get(name)
-                    && let Some(map) = map.to_mut().as_object_mut()
-                {
-                    map.remove(name);
-                }
-            }
-        }
-    }
+    let given = without(fields, &type_rules.kept);
+    let held = previous.map(|fields| without(fields, &type_rules.unseen));
     let stored = held.as_deref().map(|fields| Values {
         title: titles.stored.unwrap_or(titles.input),
         fields,
@@ -172,6 +173,12 @@ pub(crate) enum LinkTargets<'a> {
     /// must be one this writer may view (`ItemService` decides that part). `None`
     /// for a comment written from a subject and a body, which name no media.
     Now(Option<&'a crate::tap::UserContext>),
+    /// As `Now`, for a comment, with the fields this writer sent: a stored link they
+    /// are not shown is judged as missing, and one they sent as new.
+    Comment(
+        &'a crate::tap::UserContext,
+        Option<&'a serde_json::Map<String, Value>>,
+    ),
     /// By the caller, once everything it writes is stored: an import, whose
     /// record may name an item a later one brings.
     Later,

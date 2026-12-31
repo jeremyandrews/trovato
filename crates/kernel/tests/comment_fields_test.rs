@@ -4178,7 +4178,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
         let edit = format!("/comment/{}/edit", s.comment);
         // The comment holds `held`, with the hidden link and without it: what each
         // door answers to `sent`.
-        let answers = async |door: &str, held: &Value, sent: &Value| {
+        let answers = async |s: &Linked, door: &str, held: &Value, sent: &Value| {
             let mut told = Vec::new();
             for with in [true, false] {
                 let mut held = held.clone();
@@ -4207,7 +4207,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
                         common::call_tool(app, &raw, "item_update", input).await.0
                     }
                 };
-                if with {
+                if with && sent.get("see").is_none() {
                     assert_eq!(s.fields(app).await["see"], s.link, "{door}: {sent}");
                 }
                 told.push(status);
@@ -4230,14 +4230,14 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
                     true,
                 ),
             ] {
-                let two = answers(door, &held, &sent).await;
+                let two = answers(&s, door, &held, &sent).await;
                 let saved = |s: &StatusCode| *s == StatusCode::OK || *s == StatusCode::SEE_OTHER;
                 if two[0] != two[1] || saved(&two[0]) != saves {
                     told.push(format!("{door}, {held} to {sent}: {two:?}"));
                 }
             }
             // Refused by a rule as it stands: it is saved for another field's change.
-            let two = answers(door, &json!({}), &json!({ "why": "c" })).await;
+            let two = answers(&s, door, &json!({}), &json!({ "why": "c" })).await;
             if two[0] != two[1] {
                 told.push(format!("{door}, a reason alone: {two:?}"));
             }
@@ -4245,6 +4245,32 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
         s.hold(app, json!({ "see": s.link })).await;
         let answer = send_json(app, &s.cookies, "PUT", &uri, &json!({ "body": "more" })).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+
+        // The link itself, sent as a guess: judged as a new one, there or not, and
+        // also when its item is gone, which a new link may not name.
+        let gone = json!({ "target_item": Uuid::now_v7(), "title": "Gone" });
+        for link in [s.link.clone(), gone] {
+            let guessed = Linked {
+                link,
+                comments: s.comments.clone(),
+                cookies: s.cookies.clone(),
+                ..s
+            };
+            for (held, sent) in [
+                (json!({ "note": "a" }), json!({ "note": null, "why": "b" })),
+                (json!({ "note": "a", "why": "b" }), json!({ "why": null })),
+                (json!({ "note": "a" }), json!({ "why": "c" })),
+            ] {
+                let mut sent = sent;
+                sent["see"] = guessed.link.clone();
+                for door in ["the API", "the tool"] {
+                    let two = answers(&guessed, door, &held, &sent).await;
+                    if two[0] != two[1] {
+                        told.push(format!("{door}, guess {held} to {sent}: {two:?}"));
+                    }
+                }
+            }
+        }
 
         // Who may see the field and not change it.
         let fixed = FieldLimits {
@@ -4257,7 +4283,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
             .await
             .expect("limit the field");
         let guess = json!({ "note": "a", "see": s.link });
-        let two = answers("the tool", &json!({ "note": "a" }), &guess).await;
+        let two = answers(&s, "the tool", &json!({ "note": "a" }), &guess).await;
         if two[0] != two[1] {
             told.push(format!("a guess: {two:?}"));
         }

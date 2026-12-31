@@ -1811,7 +1811,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Now(Some(user)),
+                LinkTargets::Comment(user, extra.as_ref()),
             )
             .await;
         match checked {
@@ -2204,6 +2204,7 @@ impl ItemService {
         else {
             return Ok(None);
         };
+        let sent = extra.clone();
         let extra = self
             .gate_comment_fields(&item.item_type, extra, Some(&item.fields), user)
             .await?;
@@ -2246,7 +2247,7 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        self.save_comment(&item, input, edited, None, notice, user)
+        self.save_comment(&item, input, edited, sent.as_ref(), None, notice, user)
             .await
     }
 
@@ -2290,11 +2291,13 @@ impl ItemService {
             self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])
                 .await?;
         }
+        let given = input.fields.take();
+        let sent = given.as_ref().and_then(Value::as_object);
         let submitted = self
             .gate_field_writes_for(
                 user,
                 &item.item_type,
-                input.fields.take().as_ref(),
+                given.as_ref(),
                 Some(&item.fields),
                 None,
             )
@@ -2313,7 +2316,7 @@ impl ItemService {
             Some(fields)
         };
         if self
-            .save_comment(&item, input, edited, expected, None, user)
+            .save_comment(&item, input, edited, sent, expected, None, user)
             .await?
             .is_none()
         {
@@ -2360,13 +2363,15 @@ impl ItemService {
     /// Check and store a comment's update, and move the counts by what its
     /// status changes. `edited` makes the new fields of the stored ones, or
     /// `None` when they stay: asked for the check, and again of the locked row,
-    /// so an edit builds on what another has just stored.
+    /// so an edit builds on what another has just stored. `sent` is what `user` sent
+    /// for the fields, before the links they are not shown were put back.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn save_comment(
         &self,
         item: &Item,
         mut input: UpdateItem,
         edited: impl Fn(&Value) -> Option<Value>,
+        sent: Option<&Map<String, Value>>,
         expected: Option<Uuid>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -2395,7 +2400,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Now(Some(user)),
+                LinkTargets::Comment(user, sent),
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);

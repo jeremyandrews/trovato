@@ -246,6 +246,8 @@ pub struct TypeRules {
     /// The fields whose stored value the writer of an update is not shown. The rules
     /// judge what they see, or the answer would tell of the value.
     pub unseen: Vec<String>,
+    /// Those of `unseen` the write keeps, not having been sent a value for them.
+    pub kept: Vec<String>,
 }
 
 impl TypeRules {
@@ -286,6 +288,7 @@ impl TypeRules {
                 .unwrap_or("Title")
                 .to_string(),
             unseen: Vec::new(),
+            kept: Vec::new(),
         }
     }
 

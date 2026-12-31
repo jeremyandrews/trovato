@@ -5419,22 +5419,28 @@ impl ItemService {
         let mut conn = self.inner.pool.acquire().await?;
         let (definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
-        if let (LinkTargets::Now(Some(writer)), Some(stored)) = (links, previous)
-            && kind.as_deref() == Some(crate::content::kind::COMMENT_KIND)
-            && !type_rules.rules.is_empty()
-        {
+        let mut seen = previous.map(std::borrow::Cow::Borrowed);
+        if let (LinkTargets::Comment(writer, sent), Some(stored)) = (links, previous) {
             // Not held while the decision takes one of its own.
             drop(conn);
-            type_rules.unseen =
+            let hidden =
                 crate::display::link_targets::hidden_in(self, writer, &definitions, stored).await;
+            // A list is kept whatever is sent.
+            let (new, kept) = hidden.iter().cloned().partition::<Vec<_>, _>(|name| {
+                !stored[name].is_array()
+                    && !super::constraints::is_empty(sent.and_then(|sent| sent.get(name)))
+            });
+            seen = Some(crate::content::item_checks::without(stored, &new));
+            (type_rules.unseen, type_rules.kept) = (hidden, kept);
             conn = self.inner.pool.acquire().await?;
         }
+        let previous = seen.as_deref();
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
         // name nothing, with whatever else it refuses.
         let (conn, unseen) = match links {
-            LinkTargets::Now(Some(writer))
+            LinkTargets::Now(Some(writer)) | LinkTargets::Comment(writer, _)
                 if crate::content::media_field::ids_in(fields, &definitions)
                     .next()
                     .is_some() =>
@@ -5446,7 +5452,7 @@ impl ItemService {
                     .await?;
                 (self.inner.pool.acquire().await?, Some(unseen))
             }
-            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Now(_) | LinkTargets::Comment(..) => (conn, Some(HashSet::new())),
             LinkTargets::Later => (conn, None),
         };
         let locked = crate::content::item_checks::check_item(
