@@ -17,10 +17,12 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, extract_cookies, form_in, run_test};
 use serde_json::{Value, json};
+use trovato_kernel::content::field_limits::FieldLimits;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::User;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
-use trovato_kernel::services::tenant_service;
+use trovato_kernel::models::{CreateUrlAlias, CreateUser, UrlAlias, User};
+use trovato_kernel::services::{site_roles, tenant_service};
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_kernel::tools::{self, Channel, Invoked, Mode, Principal, ToolError};
 use uuid::Uuid;
@@ -76,6 +78,7 @@ fn scope_of(tenant: Uuid) -> Scope {
 // ---------------------------------------------------------------------------
 
 struct Site {
+    machine: String,
     host: String,
     tenant: Uuid,
     owner: Uuid,
@@ -105,6 +108,7 @@ async fn seed_site(label: &str) -> Site {
         .await
         .expect("set the owner's password");
     Site {
+        machine,
         host: created.primary_domain.expect("a primary domain"),
         tenant: created.tenant.id,
         owner: created.owner_id,
@@ -154,6 +158,126 @@ impl Site {
             ids.push(id);
         }
         ids
+    }
+
+    /// A page of the site at `address`, published when `status` is 1.
+    async fn page(&self, title: &str, address: &str, status: i16) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                               stage_id, language, item_group_id, tenant_id) \
+             VALUES ($1, 'page', $2, $3, $4, 1, 1, '{}', $5, 'en', $1, $6)",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(self.owner)
+        .bind(status)
+        .bind(LIVE_STAGE_ID)
+        .bind(self.tenant)
+        .execute(&app().db)
+        .await
+        .expect("store a page");
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            UrlAlias::create(
+                &app().db,
+                CreateUrlAlias {
+                    source: format!("/item/{id}"),
+                    alias: address.to_string(),
+                    language: None,
+                    stage_id: None,
+                },
+            ),
+        )
+        .await
+        .expect("give the page an address");
+        id
+    }
+
+    /// Somebody of the site whose one role holds `permissions`, signed in.
+    async fn member(&self, name: &str, permissions: &[&str]) -> (Uuid, Browser) {
+        let db = &app().db;
+        let made = tenant_scope::scope(
+            scope_of(self.tenant),
+            User::create(
+                db,
+                CreateUser {
+                    name: name.to_string(),
+                    password: PASSWORD.to_string(),
+                    mail: format!("{name}-{}@{BASE_DOMAIN}", self.machine),
+                    display_name: String::new(),
+                },
+            ),
+        )
+        .await
+        .expect("make an account");
+        let role = site_roles::add_role(
+            db,
+            &self.machine,
+            &format!("{name}_role"),
+            &["access content"],
+        )
+        .await
+        .expect("make a role");
+        // Past the service: some of these no site may give, and none may help.
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) SELECT $1, unnest($2::text[]) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(role)
+        .bind(permissions)
+        .execute(db)
+        .await
+        .expect("grant the permissions");
+        site_roles::add_member(db, &self.machine, name, &[format!("{name}_role").as_str()])
+            .await
+            .expect("give the role");
+        (made.id, Browser::sign_in(&self.host, name).await)
+    }
+
+    /// An administrator of the network, by name.
+    async fn network_admin(&self) -> String {
+        let name = format!("admin-{}", suffix());
+        app()
+            .create_test_admin(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        name
+    }
+
+    /// Put a link on a stage, as a stage's own link is.
+    async fn to_stage(&self, id: Uuid, stage: Uuid) {
+        sqlx::query("UPDATE item SET stage_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(stage)
+            .execute(&app().db)
+            .await
+            .expect("put the link on the stage");
+        app().state.items().invalidate(id);
+    }
+
+    /// Limit who may change the fields `names` of the site's links.
+    async fn limit_link_fields(&self, names: &[&str]) {
+        let limits: Vec<(String, FieldLimits)> = names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    FieldLimits {
+                        view: true,
+                        edit: true,
+                    },
+                )
+            })
+            .collect();
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            app()
+                .state
+                .content_types()
+                .set_field_limits("menu_link", &limits),
+        )
+        .await
+        .expect("limit the fields");
     }
 }
 
@@ -306,6 +430,15 @@ fn hidden(html: &str, form_id: &str) -> Vec<(String, String)> {
             common::form_build_id(html, form_id),
         ),
     ]
+}
+
+/// The revision an open form is about, as it sends it back.
+fn revision_of(html: &str) -> Option<(String, String)> {
+    let form = form_in(html, LINK_FORM)?;
+    Some((
+        "revision".to_string(),
+        common::input_value_in(form, "revision")?,
+    ))
 }
 
 fn saved(answer: &Answer) {
@@ -600,5 +733,435 @@ fn the_refusal_of_a_deep_link_leads_to_the_menus_levels() {
                 .await,
         );
         saved(&owner.submit(&add, LINK_FORM, &values).await);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A link is saved as an item is
+// ---------------------------------------------------------------------------
+
+/// The item a link is: its author, its fields, its current revision, that
+/// revision's author, and its stage.
+#[derive(Debug, sqlx::FromRow)]
+struct Stored {
+    title: String,
+    author_id: Uuid,
+    fields: Value,
+    current_revision_id: Uuid,
+    revised_by: Uuid,
+    stage_id: Uuid,
+}
+
+async fn stored(id: Uuid) -> Stored {
+    sqlx::query_as(
+        "SELECT i.title, i.author_id, i.fields, i.current_revision_id, r.author_id AS revised_by, \
+                i.stage_id \
+         FROM item i JOIN item_revision r ON r.id = i.current_revision_id \
+         WHERE i.id = $1 AND i.kind = 7",
+    )
+    .bind(id)
+    .fetch_one(&app().db)
+    .await
+    .expect("the link's item")
+}
+
+async fn link_titled(site: &Site, title: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind = 7 AND title = $2")
+        .bind(site.tenant)
+        .bind(title)
+        .fetch_one(&app().db)
+        .await
+        .unwrap_or_else(|e| panic!("the link {title}: {e}"))
+}
+
+/// A link made and changed on its form is an item its editor wrote, with a
+/// revision of theirs for each save.
+#[test]
+fn a_link_is_saved_as_an_item_of_its_editor() {
+    run_test(async {
+        let a = seed_site("bg15vsave").await;
+        let page = a.page("About us", "/about", 1).await;
+        let owner = a.owner().await;
+        saved(
+            &owner
+                .submit(
+                    &format!("{MENUS}/main/add"),
+                    LINK_FORM,
+                    &[("title", "About"), ("path", "/about"), ("weight", "4")],
+                )
+                .await,
+        );
+        let id = link_titled(&a, "About").await;
+        let made = stored(id).await;
+        assert_eq!((made.author_id, made.revised_by), (a.owner, a.owner));
+        assert_eq!(made.fields["link"], json!({ "target_item": page }));
+        assert_eq!(made.fields["_path"], json!("/about"));
+        assert_eq!(made.fields["weight"], json!(4));
+
+        let edit = format!("{MENUS}/main/{id}/edit");
+        saved(
+            &owner
+                .submit(
+                    &edit,
+                    LINK_FORM,
+                    &[("title", "Who we are"), ("path", "/about")],
+                )
+                .await,
+        );
+        let changed = stored(id).await;
+        assert_eq!(changed.title, "Who we are");
+        assert_eq!(changed.revised_by, a.owner);
+        assert_ne!(changed.current_revision_id, made.current_revision_id);
+        assert_eq!(
+            changed.fields, made.fields,
+            "what nobody changed is as it was"
+        );
+    });
+}
+
+/// Who may change a link is who may change the site's menus, and nobody else:
+/// no permission about items lets a person in, and none is asked of them.
+#[test]
+fn the_menus_permission_alone_changes_a_link() {
+    run_test(async {
+        let a = seed_site("bg15vwho").await;
+        let stage = common::create_test_stage(app(), "bg15vwho").await;
+        let live = a.link("main", "On Live", "/on-live", None).await;
+        let staged = a.link("main", "On a stage", "/on-stage", None).await;
+        a.to_stage(staged, stage).await;
+
+        // Every grant about items, and none about menus.
+        let (editor, their) = a
+            .member(
+                "editor",
+                &[
+                    "access content",
+                    "edit any content",
+                    "delete any content",
+                    "edit any menu_link",
+                    "delete any menu_link",
+                    "create menu_link content",
+                    "publish content",
+                    "administer content",
+                ],
+            )
+            .await;
+        for path in [
+            MENUS.to_string(),
+            format!("{MENUS}/main"),
+            format!("{MENUS}/main/add"),
+            format!("{MENUS}/main/{live}/edit"),
+            format!("{MENUS}/main/{staged}/edit"),
+            format!("{MENUS}/main/{live}/delete"),
+            format!("{MENUS}/main/edit"),
+        ] {
+            assert_eq!(
+                their.get(&path).await.status,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        for (tool, input) in [
+            (
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "X", "path": "/x" }),
+            ),
+            ("menu_link_update", json!({ "id": live, "title": "X" })),
+            ("menu_link_update", json!({ "id": staged, "title": "X" })),
+            ("menu_link_delete", json!({ "id": live })),
+        ] {
+            let refused = call(a.tenant, editor, tool, input.clone()).await;
+            assert!(
+                matches!(refused, Err(ToolError::Forbidden { .. })),
+                "{tool} {input}: {refused:?}"
+            );
+        }
+
+        // The menus' permission, and nothing about items.
+        let (keeper, _) = a.member("keeper", &["administer site menus"]).await;
+        let made = call(
+            a.tenant,
+            keeper,
+            "menu_link_create",
+            json!({ "menu_name": "main", "title": "Kept", "path": "/kept" }),
+        )
+        .await
+        .expect("the menus' keeper adds a link");
+        let made: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        for id in [made, live, staged] {
+            call(
+                a.tenant,
+                keeper,
+                "menu_link_update",
+                json!({ "id": id, "title": "Renamed", "hidden": true, "path": format!("/r-{id}") }),
+            )
+            .await
+            .expect("the menus' keeper changes a link");
+        }
+        assert_eq!(
+            stored(staged).await.stage_id,
+            stage,
+            "it stays on its stage"
+        );
+        for id in [made, live, staged] {
+            call(a.tenant, keeper, "menu_link_delete", json!({ "id": id }))
+                .await
+                .expect("the menus' keeper deletes a link");
+        }
+
+        // The network's administrator, on the network.
+        let admin = common::user_id_of(app(), &a.network_admin().await).await;
+        let made = call(
+            DEFAULT_TENANT_ID,
+            admin,
+            "menu_link_create",
+            json!({ "menu_name": "main", "title": "Network", "path": format!("/n-{}", suffix()) }),
+        )
+        .await
+        .expect("the network's administrator adds a link");
+        call(
+            DEFAULT_TENANT_ID,
+            admin,
+            "menu_link_delete",
+            json!({ "id": made["id"] }),
+        )
+        .await
+        .expect("and deletes it");
+    });
+}
+
+/// A limit on who may see or change a field of an item keeps nobody who may
+/// change the menus from the fields every link has.
+#[test]
+fn a_field_limit_keeps_nobody_from_what_every_link_has() {
+    run_test(async {
+        let a = seed_site("bg15vlimit").await;
+        let id = a.link("main", "Before", "/before", None).await;
+        a.limit_link_fields(&["link", "weight", "parent"]).await;
+        let owner = a.owner().await;
+        saved(
+            &owner
+                .submit(
+                    &format!("{MENUS}/main/{id}/edit"),
+                    LINK_FORM,
+                    &[("title", "After"), ("path", "/after"), ("weight", "9")],
+                )
+                .await,
+        );
+        let changed = stored(id).await;
+        assert_eq!(changed.fields["link"], json!({ "uri": "/after" }));
+        assert_eq!(changed.fields["weight"], json!(9));
+    });
+}
+
+/// A form opened before somebody else saved the link is refused, and says so.
+#[test]
+fn an_older_form_does_not_undo_a_newer_save() {
+    run_test(async {
+        let a = seed_site("bg15vstale").await;
+        let id = a.link("main", "First", "/first", None).await;
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let old = owner.page(&edit).await;
+        saved(
+            &owner
+                .submit(
+                    &edit,
+                    LINK_FORM,
+                    &[("title", "Second"), ("path", "/second")],
+                )
+                .await,
+        );
+        let mut fields = hidden(&old, LINK_FORM);
+        fields.extend(revision_of(&old));
+        for (name, value) in [("title", "Third"), ("path", "/first")] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        let refused = owner.post(&edit, &fields).await;
+        assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
+        assert!(
+            refused.body.contains("Somebody else saved this link"),
+            "{}",
+            refused.body
+        );
+        assert!(
+            refused.body.contains("value=\"Third\""),
+            "what was typed is kept"
+        );
+        assert_eq!(stored(id).await.title, "Second");
+
+        // A tool that names no revision writes over what is there, and one that
+        // names an older one is refused.
+        let old = stored(id).await.current_revision_id;
+        a.tool("menu_link_update", json!({ "id": id, "title": "Fourth" }))
+            .await
+            .expect("a change that names no revision");
+        let refused = a
+            .tool(
+                "menu_link_update",
+                json!({ "id": id, "title": "Fifth", "revision": old }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ToolError::Conflict { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(stored(id).await.title, "Fourth");
+    });
+}
+
+/// Saving a link changes what was changed and leaves the rest as it is stored,
+/// the kernel's own keys too.
+#[test]
+fn a_save_leaves_what_it_does_not_change_as_it_is() {
+    run_test(async {
+        let a = seed_site("bg15vkeep").await;
+        a.page("Kept", "/kept", 1).await;
+        let id = a.link("main", "Kept", "/kept", None).await;
+        let other = a.link("footer", "Other", "/other", None).await;
+        // Under a link of another menu, as links from before they were items can be.
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('_under', $2::text) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(other.to_string())
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.items().invalidate(id);
+        let before = stored(id).await.fields;
+
+        let change = |change: Value| {
+            let mut input = change;
+            input["id"] = json!(id);
+            a.tool("menu_link_update", input)
+        };
+        change(json!({ "title": "New text" }))
+            .await
+            .expect("rename it");
+        assert_eq!(stored(id).await.fields, before);
+        change(json!({ "path": "/kept" }))
+            .await
+            .expect("give it its own path");
+        assert_eq!(stored(id).await.fields, before);
+        change(json!({ "weight": 3 })).await.expect("weigh it");
+        let mut wanted = before.clone();
+        wanted["weight"] = json!(3);
+        assert_eq!(stored(id).await.fields, wanted);
+        change(json!({ "parent_id": "" }))
+            .await
+            .expect("put it at the top");
+        assert_eq!(stored(id).await.fields.get("_under"), None);
+        change(json!({ "path": "/away" }))
+            .await
+            .expect("lead it away");
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "uri": "/away" }, "weight": 3 })
+        );
+    });
+}
+
+/// A link may be written to anything it could be written to before: a page
+/// nobody sees yet, a file, a mail address, a path with nothing at it.
+#[test]
+fn a_link_may_be_written_to_what_it_always_could() {
+    run_test(async {
+        let a = seed_site("bg15vany").await;
+        let hidden = a.page("Not yet", "/not-yet", 0).await;
+        let stranger = a.member("stranger", &["access content"]).await.0;
+        let file = format!("/files/{}/secret.pdf", a.tenant.simple());
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+                                       created, changed, tenant_id) \
+             VALUES ($1, $2, 'secret.pdf', $3, 'application/pdf', 1, 0, 0, 0, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(stranger)
+        .bind(format!("local://{}/secret.pdf", a.tenant.simple()))
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .expect("store a file");
+        for (path, leads) in [
+            ("/not-yet", json!({ "target_item": hidden })),
+            (
+                "mailto:hello@example.org",
+                json!({ "uri": "mailto:hello@example.org" }),
+            ),
+            (
+                "/nothing/here?a=b#c",
+                json!({ "uri": "/nothing/here?a=b#c" }),
+            ),
+            (file.as_str(), json!({ "uri": file })),
+        ] {
+            let made = a.link("main", path, path, None).await;
+            assert_eq!(stored(made).await.fields["link"], leads, "{path}");
+            let other = a.link("footer", path, "/x", None).await;
+            a.tool("menu_link_update", json!({ "id": other, "path": path }))
+                .await
+                .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            assert_eq!(stored(other).await.fields["link"], leads, "{path}");
+        }
+        // Naming the file does not attach it: it is no more public than it was.
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_reference r JOIN item i ON i.id = r.source_id \
+             WHERE i.tenant_id = $1 AND i.kind = 7 AND r.field = 'link' \
+               AND r.target_id IN (SELECT media_id FROM file_managed WHERE tenant_id = $1)",
+        )
+        .bind(a.tenant)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(held, 0);
+        let status: i16 =
+            sqlx::query_scalar("SELECT status FROM file_managed WHERE tenant_id = $1")
+                .bind(a.tenant)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(status, 0, "the file is still nobody's");
+    });
+}
+
+/// Two people give two links one address at once: one of them is refused.
+#[test]
+fn one_address_given_to_two_links_at_once_is_kept_by_one() {
+    run_test(async {
+        let a = seed_site("bg15vrace").await;
+        a.page("Raced", "/raced", 1).await;
+        let (one, two) = (
+            a.link("main", "One", "/one", None).await,
+            a.link("main", "Two", "/two", None).await,
+        );
+        for path in ["/raced", "/nowhere"] {
+            let (first, second) = tokio::join!(
+                a.tool("menu_link_update", json!({ "id": one, "path": path })),
+                a.tool("menu_link_update", json!({ "id": two, "path": path }))
+            );
+            assert!(
+                first.is_ok() != second.is_ok(),
+                "{path}: {first:?} {second:?}"
+            );
+            let refused = first.err().or(second.err()).unwrap();
+            assert!(
+                matches!(&refused, ToolError::InvalidInput { pointer, .. } if pointer == "/path"),
+                "{refused:?}"
+            );
+            let (first, second) = tokio::join!(
+                a.tool(
+                    "menu_link_create",
+                    json!({ "menu_name": "footer", "title": "A", "path": path })
+                ),
+                a.tool(
+                    "menu_link_create",
+                    json!({ "menu_name": "footer", "title": "B", "path": path })
+                )
+            );
+            assert!(
+                first.is_ok() != second.is_ok(),
+                "{path}: {first:?} {second:?}"
+            );
+        }
     });
 }
