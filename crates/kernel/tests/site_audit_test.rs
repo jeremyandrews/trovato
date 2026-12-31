@@ -23,7 +23,7 @@ use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateUser, User};
 use trovato_kernel::plugin::{DbPolicy, PluginInfo};
 use trovato_kernel::services::audit::AuditActor;
-use trovato_kernel::services::{site_roles, tenant_service};
+use trovato_kernel::services::{site_roles, site_templates, tenant_service};
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_kernel::tools::{self, Channel, Invoked, Mode, Principal, ToolError};
 use uuid::Uuid;
@@ -851,6 +851,42 @@ fn a_network_administrators_row_names_nobody_on_the_site() {
         }
         let calls = operator.rows(&format!("{TOOLS}?q={}", boss.name)).await;
         assert!(calls.contains(&boss.name) && calls.contains(&boss.mail));
+    });
+}
+
+/// An item type given to a site from the command line is a change to that site,
+/// so the site's trail has it, as a network administrator's.
+#[test]
+fn a_type_given_to_a_site_is_in_its_trail() {
+    run_test(async {
+        let app = ready().await;
+        let (site, other) = (seed_site("typed").await, seed_site("untyped").await);
+        let name = format!("s26_{}", suffix());
+        let types = app.state.content_types();
+        let removed = name.clone();
+        defer_cleanup(move || async move {
+            common::remove_type(&app.db, &removed)
+                .await
+                .expect("remove the test's type");
+        });
+        types
+            .create(&name, "Event", None, json!({ "fields": [] }))
+            .await
+            .expect("the main site writes a type");
+        for _ in 0..2 {
+            // The second finds the site's copy as the template is, and
+            // changes nothing.
+            site_templates::adopt(&app.db, &site.machine, "item_type", &name, false)
+                .await
+                .expect("give the site the type");
+        }
+
+        let path = format!("{AUDIT}?q={name}");
+        let owner = site.sign_in().await;
+        let rows = owner.rows(&path).await;
+        assert_eq!(rows.matches("<tr>").count(), 1, "{rows}");
+        assert!(rows.contains(NETWORK_ADMIN), "{rows}");
+        assert_eq!(other.sign_in().await.count(&path).await, 0);
     });
 }
 

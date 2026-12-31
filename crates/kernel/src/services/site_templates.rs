@@ -500,6 +500,17 @@ async fn adopt_item_type(
         crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
     }
     site_roles::roles_changed(tenant);
+    let (action, details) = match &done {
+        Adopted::Replaced { added, removed } => (
+            "update",
+            serde_json::json!({ "name": name, "added": added, "removed": removed }),
+        ),
+        _ => ("create", serde_json::json!({ "name": name })),
+    };
+    AuditTrail::offline(pool.clone())
+        .await
+        .record_on(tenant, action, "item_type", name, None, details)
+        .await;
     Ok(done)
 }
 
