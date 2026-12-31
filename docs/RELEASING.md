@@ -31,6 +31,20 @@ The sweep commit lands before the changes it versions, or after them. Either
 works. What matters is that the tag goes on a commit where the declared version,
 the changelog section and the code all say the same thing.
 
+**Fold the upgrade notes first.** Each pull request writes its note for operators
+to a file of its own in `upgrading.d/`, so two open branches never conflict over
+the top of `UPGRADING.md`. Before `scripts/sync-version.sh` runs:
+
+```sh
+scripts/upgrading-fold.sh --dry-run    # read what would be written
+scripts/upgrading-fold.sh              # write it, and empty upgrading.d/
+```
+
+The fold puts the notes above the newest entry, the newest first, and deletes
+their files. Commit both together. It does not group entries under the release's
+heading: that is still written by hand, once they are in the file. With no notes
+it exits 0 having changed nothing.
+
 `scripts/sync-version.sh` also writes the releases before this one, from the
 tags, into the binary and the image's labels, so run `git fetch --tags` first. A
 site upgrades only from the newest of them while its servers run
@@ -38,11 +52,11 @@ site upgrades only from the newest of them while its servers run
 older line once a later release is out: that release would refuse its sites.
 
 **A release that fixes a security hole is a rollback floor.** Put the line
-`Rollback floor: yes`, alone, in its `UPGRADING.md` entry and run
+`Rollback floor: yes`, alone, in its upgrade note and run
 `scripts/sync-version.sh` again: servers older than it then refuse to serve once
 it has migrated the schema.
 
-**Upgrade notes are short.** An `UPGRADING.md` entry says only what an operator
+**Upgrade notes are short.** A note says only what an operator
 must do by hand, as commands, in a few lines, or "Nothing to do". Work a
 migration can do belongs in the migration, never in the notes. No migration
 released in a major version is deleted or edited within it, so a stopped site can

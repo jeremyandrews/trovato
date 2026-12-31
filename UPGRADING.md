@@ -4,6 +4,10 @@ What an operator has to know or do before moving a running site to a newer
 version. Only versions that need something are listed; a version that is not
 here needs nothing beyond the ordinary upgrade.
 
+Notes for changes not yet released are in [upgrading.d/](upgrading.d/), one file
+each. If you run a build of `main` rather than a release, read those as well:
+every one of them applies. A release moves them into this file.
+
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 

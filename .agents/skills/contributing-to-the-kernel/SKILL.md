@@ -106,6 +106,10 @@ body the entry as it should read in `CHANGELOG.md`; `none` when no entry is
 needed. `./scripts/changelog-check.sh` checks it (`CONTRIBUTING.md`,
 "Changelog entries", and `changelog.d/README.md`).
 
+A change that an operator has to know about before upgrading also adds a note
+under `upgrading.d/`, never an entry in `UPGRADING.md` (`CONTRIBUTING.md`,
+"Upgrade notes", and `upgrading.d/README.md`).
+
 ## Style
 
 `docs/coding-standards.md` is the reference; `CONTRIBUTING.md` lists the rules
