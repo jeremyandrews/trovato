@@ -27,19 +27,22 @@ if ! (cd "$DIR" && shasum -a 256 LICENSE master-standalone-strict/*.json) | diff
     exit 1
 fi
 
-# The path is kubeconform's own upstream layout.
-kubeconform() {
-    "${KUBECONFORM:-kubeconform}" -strict \
+# The path is kubeconform's own upstream layout. The function has a name of
+# its own, and `command` runs the program even when KUBECONFORM is the bare
+# name: a function named kubeconform that ran kubeconform called itself until
+# the shell ran out of memory (B575bg).
+run_kubeconform() {
+    command "${KUBECONFORM:-kubeconform}" -strict \
         -schema-location "$DIR/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" "$@"
 }
 status=0
-kubeconform -summary "$@" | tee "$WORK/out" || status=$?
+run_kubeconform -summary "$@" | tee "$WORK/out" || status=$?
 # The text output names only the kind. The JSON output has the apiVersion too,
 # and the file is named after both: Service v1 is service-v1.json, Role
 # rbac.authorization.k8s.io/v1 is role-rbac-v1.json. This second run only
 # words the message; the result is the first run's.
 if [ "$status" -ne 0 ] && grep -q 'could not find schema for' "$WORK/out"; then
-    { kubeconform -output json "$@" || true; } | jq -r '
+    { run_kubeconform -output json "$@" || true; } | jq -r '
         .resources[] | select(.msg | startswith("could not find schema for"))
         | (.version | split("/")) as $v
         | ([.kind, ($v[0] | split(".")[0])] + $v[1:]) | join("-") | ascii_downcase + ".json"' |

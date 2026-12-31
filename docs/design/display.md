@@ -60,9 +60,8 @@ settings, palettes and tokens see [themes.md](themes.md).
 
 ## What exists today
 
-Each item here is a fact at `ddfc48d3`. The ones marked **bug** are listed in
-[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-only-partly-built) with
-the plan item that fixes them.
+Each item here is a fact at `ddfc48d3`. The image problems
+that are left are in [KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#images).
 
 ### Gather display
 
