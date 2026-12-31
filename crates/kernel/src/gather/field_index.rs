@@ -265,6 +265,9 @@ pub async fn reconcile(
 ) -> Result<Reconciled> {
     let mut tries = 1;
     loop {
+        // Seen before the fields are read, so that a body installed later is known as one
+        // that may copy a field not read here.
+        let trigger = installed_trigger(&mut *pool.acquire().await?).await?;
         // Both registries are caches whose entries expire, and their lists hold
         // only the entries still cached. Read from an expired cache, every field
         // would look unmarked: every index queued to drop, and the copy trigger
@@ -277,7 +280,13 @@ pub async fn reconcile(
             .reload_from_db()
             .await
             .context("reloading gathers to reconcile field indexes")?;
-        let done = reconcile_with(pool, &types.list(), &fields_used_by_gathers(gather)).await;
+        let done = reconcile_from(
+            pool,
+            &types.list(),
+            &fields_used_by_gathers(gather),
+            trigger,
+        )
+        .await;
         match done {
             Err(e) if e.is::<TriggerChanged>() && tries < RECONCILE_TRIES => tries += 1,
             done => return done,
@@ -310,6 +319,17 @@ pub async fn reconcile_with(
     pool: &PgPool,
     types: &[ContentTypeDefinition],
     used: &HashSet<(String, String)>,
+) -> Result<Reconciled> {
+    let trigger = installed_trigger(&mut *pool.acquire().await?).await?;
+    reconcile_from(pool, types, used, trigger).await
+}
+
+/// [`reconcile_with`], with `trigger` the body in place before `types` were read.
+async fn reconcile_from(
+    pool: &PgPool,
+    types: &[ContentTypeDefinition],
+    used: &HashSet<(String, String)>,
+    trigger: Option<String>,
 ) -> Result<Reconciled> {
     // (type, field) -> what it needs, for every marked, indexable field, and
     // a type GIN for each type with enough marked text fields to ask it.
@@ -399,7 +419,7 @@ pub async fn reconcile_with(
         .collect();
 
     let mut out = Reconciled {
-        trigger_changed: install_trigger(pool, &copied).await?,
+        trigger_changed: install_trigger(pool, &copied, trigger).await?,
         ..Reconciled::default()
     };
 
@@ -489,14 +509,14 @@ async fn installed_trigger(conn: &mut sqlx::PgConnection) -> Result<Option<Strin
 }
 
 /// Install the trigger body that copies `copied`'s fields, unless the one in
-/// place already does. Returns whether it changed.
+/// place already does. `seen` is the body in place before they were read. Returns whether it changed.
 async fn install_trigger(
     pool: &PgPool,
     copied: &[(String, Vec<(String, FieldKind)>)],
+    seen: Option<String>,
 ) -> Result<bool> {
     let body = field_sql::trigger_body_sql(copied);
-    let current = installed_trigger(&mut *pool.acquire().await?).await?;
-    if current.as_deref() == Some(body.as_str()) {
+    if seen.as_deref() == Some(body.as_str()) {
         return Ok(false);
     }
     // Two servers replacing one function at once is an error (`tuple concurrently
@@ -510,9 +530,9 @@ async fn install_trigger(
     if now.as_deref() == Some(body.as_str()) {
         return Ok(false);
     }
-    // `copied` was read before the wait. Another body than the one seen then may copy a
-    // field `copied` does not name yet, so the fields are to be read again.
-    if now != current {
+    // Another body than the one seen before `copied` was read may copy a field `copied`
+    // does not name yet, so the fields are to be read again.
+    if now != seen {
         return Err(TriggerChanged.into());
     }
     sqlx::query(AssertSqlSafe(field_sql::trigger_function_sql(copied)))

@@ -28,14 +28,15 @@ struct Site {
     gather: Arc<GatherService>,
 }
 
+fn field(name: &str, kind: &str) -> serde_json::Value {
+    json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+        "cardinality": 1, "settings": { "filterable": true } })
+}
+
 /// A database with one type of two filterable fields and no item.
 async fn site(label: &str) -> Site {
     let db = common::migrated_db::migrated_scratch_db(label).await;
     let pool = db.pool().clone();
-    let field = |name: &str, kind: &str| {
-        json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
-            "cardinality": 1, "settings": { "filterable": true } })
-    };
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
          VALUES ($1, 'Fx race', '', true, 'Title', 'core', $2)",
@@ -84,6 +85,24 @@ impl Site {
         .unwrap()
     }
 
+    /// Wait until a session of this database waits for the lock `of`.
+    async fn until_one_waits(&self, of: &str) {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE {of} AND NOT granted AND database = \
+             (SELECT oid FROM pg_database WHERE datname = current_database()))"
+        );
+        for _ in 0..600 {
+            let waits: bool = sqlx::query_scalar(AssertSqlSafe(sql.clone()))
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Run `reconcile` and, once it waits for its turn to install the trigger, install
     /// another one before it: what it answers.
     async fn beside_another<R: Send + 'static>(
@@ -96,20 +115,8 @@ impl Site {
             .await
             .unwrap();
         let waiting = tokio::spawn(reconcile);
-        for _ in 0..600 {
-            let waits: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-                 AND classid = 209 AND objid = 1 AND NOT granted AND database = \
-                 (SELECT oid FROM pg_database WHERE datname = current_database()))",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
-            if waits {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        self.until_one_waits("locktype = 'advisory' AND classid = 209 AND objid = 1")
+            .await;
         sqlx::query(
             "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
              LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* the other's */ $$",
@@ -170,6 +177,41 @@ async fn a_trigger_installed_meanwhile_is_not_replaced_unread() {
     let answer = site.beside_another(reading).await;
     assert!(answer.expect("it reads again").trigger_changed);
     assert!(site.trigger().await.contains("price"));
+}
+
+/// Nor one installed after it read the types and before it looked at the trigger: the
+/// field another server just made filterable stays copied.
+#[tokio::test]
+async fn a_field_made_filterable_meanwhile_stays_copied() {
+    let site = site("field_index_field_meanwhile").await;
+    let mut other = site.pool.begin().await.unwrap();
+    // Reconciling reads the types, then this table, then installs the trigger.
+    sqlx::query("LOCK TABLE item_field_index IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let (pool, types, gather) = (site.pool.clone(), site.types.clone(), site.gather.clone());
+    let waiting = tokio::spawn(async move { field_index::reconcile(&pool, &types, &gather).await });
+    site.until_one_waits("locktype = 'relation' AND relation = 'item_field_index'::regclass")
+        .await;
+    let fields = json!({ "fields": [field("price", "Integer"), field("later", "Integer")] });
+    sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+        .bind(TYPE)
+        .bind(fields)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* copies later */ $$",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    other.commit().await.unwrap();
+    waiting.await.unwrap().unwrap();
+    let body = site.trigger().await;
+    assert!(body.contains("later"), "{body}");
 }
 
 /// A field's statistics are dropped while no other statement reads `item`. A statement being
