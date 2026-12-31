@@ -56,11 +56,19 @@
 //!   (`dc:creator`, Atom `<author>`); a login name that looks like an email is
 //!   never published, a display name the account chose always is;
 //! - every taxonomy term on the item (`<category>`);
-//! - a plain-text summary and, with `full_content`, the body as HTML too,
-//!   both drawn through the `feed` lens (`docs/design/display.md`, section
-//!   3): its first field is the summary (by default the item's summary field
-//!   when it has one, otherwise its body with the markup stripped, cut at a
-//!   word boundary near 300 characters), the rest the content.
+//! - a plain-text summary and, unless the feed says `full_content: false`,
+//!   the full text as HTML too (B664), both drawn through the `feed` lens
+//!   (`docs/design/display.md`, section 3): its first field is the summary
+//!   (by default the item's summary field when it has one, otherwise its body
+//!   with the markup stripped, cut at a word boundary near 300 characters),
+//!   the rest the content, with every address in it absolute and nothing in
+//!   it that only works on the site ([`for_reader`]).
+//!
+//! An entry is drawn from its whole item, whatever columns the gather lists:
+//! an item gather is fetched without its field list ([`entry_query`]), its
+//! filters, order, size, stage, item access and field access unchanged, so
+//! each row carries its type, its fields as this viewer may see them, and
+//! each text's format.
 //!
 //! Authors and terms are loaded in one batched query each, whatever the number
 //! of entries; the alias is already on the row (the gather service resolves it).
@@ -70,9 +78,10 @@
 //! One rule, the one B123 settled for search snippets: text is extracted from
 //! stored markup with `content::page_meta::plain_text` and escaped
 //! exactly once ([`xml_escape`]). The only HTML a feed carries is the
-//! `full_content` body, drawn by the `feed` lens's looks (the body through
-//! its text format) and then either wrapped in CDATA (RSS)
-//! or escaped once as the text of a `type="html"` element (Atom).
+//! full text, drawn by the `feed` lens's looks (the body through
+//! its text format) and then either wrapped in CDATA (RSS; a `]]>` inside it
+//! splits the section) or escaped once as the text of a `type="html"`
+//! element (Atom).
 //!
 //! # Polling
 //!
@@ -101,6 +110,13 @@
 //! install, so no feed would ever see two polls with the same `ETag` while
 //! anyone edits tags; the labels themselves move only the feeds that print
 //! them.
+//!
+//! A change to what a feed carries that no stored row records, as when the
+//! full text became the default (B664), moves every feed by its gather's
+//! `changed`: that release's migration
+//! (`20270102113703_feeds_carry_the_full_text.sql`) marks every gather with a
+//! feed changed, so its `ETag` and its `Last-Modified` both move once, and a
+//! reader polling with either from before the upgrade gets the new document.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -175,7 +191,8 @@ struct FeedConfig {
     description: String,
     /// Number of entries to carry.
     items: u32,
-    /// Carry the body as HTML as well as the summary.
+    /// Carry the full text as HTML as well as the summary: on unless the
+    /// feed says `full_content: false`.
     full_content: bool,
     /// The page the feed is a feed of: for an argument feed, the gather route
     /// with the same argument when there is one; else the query's canonical
