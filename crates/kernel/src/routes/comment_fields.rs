@@ -60,7 +60,8 @@ pub(crate) struct FieldForm {
     /// The fields, `None` when the type adds none.
     definition: Option<ContentTypeDefinition>,
     modes: HashMap<String, FieldMode>,
-    /// What the comment edited holds.
+    /// What the comment edited holds, without its links to items the viewer may not
+    /// open: the save keeps them.
     stored: Option<Map<String, Value>>,
 }
 
@@ -76,13 +77,12 @@ impl FieldForm {
         viewer: &UserContext,
         comment: &CommentItem,
     ) -> Self {
-        Self::open(
-            state,
-            viewer,
-            &comment.item_type,
-            Some(comment.fields.clone()),
-        )
-        .await
+        let mut fields = Value::Object(comment.fields.clone());
+        if let Some(definition) = definition_of(state, &comment.item_type).await {
+            link_targets::hide(state.items(), viewer, &mut fields, &definition.fields).await;
+        }
+        let stored = fields.as_object().cloned();
+        Self::open(state, viewer, &comment.item_type, stored).await
     }
 
     async fn open(
@@ -118,7 +118,8 @@ impl FieldForm {
                 })
                 .collect();
             // A comment from before a field was required can be edited without
-            // it: a value it never had is not asked for now.
+            // it: a value it never had is not asked for now. Nor is one the
+            // viewer is not shown, which looks the same.
             if let Some(stored) = &stored {
                 for field in &mut definition.fields {
                     field.required &= stored.contains_key(&field.field_name);

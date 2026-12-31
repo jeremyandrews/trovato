@@ -2152,8 +2152,8 @@ async fn save_item_holds_a_comment_to_its_types_rules() {
 }
 
 /// A plugin that writes a comment for somebody who may not open an item loses none
-/// of the comment's links to it, whether it leaves the field out, sends back what
-/// it was given or sends another list.
+/// of the comment's links to it, whether it leaves the field out or clears it, and one
+/// that may not change the field gets the same answer as where nothing is stored.
 #[test]
 fn save_item_keeps_the_links_its_user_is_not_shown() {
     use trovato_kernel::models::item_type::{CreateItemType, ItemType};
@@ -2164,8 +2164,8 @@ fn save_item_keeps_the_links_its_user_is_not_shown() {
         let comments = format!("b11kept_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let mut settings = trovato_kernel::content::comment_fields::base_settings();
         settings["fields"].as_array_mut().unwrap().push(json!({
-            "field_name": "sees", "field_type": "Link", "label": "Sees", "required": false,
-            "cardinality": -1, "settings": {} }));
+            "field_name": "see", "field_type": "Link", "label": "See", "required": false,
+            "cardinality": 1, "settings": {} }));
         let input = CreateItemType {
             type_name: comments.clone(),
             label: comments.clone(),
@@ -2201,7 +2201,6 @@ fn save_item_keeps_the_links_its_user_is_not_shown() {
             .await;
         let secret = json!({ "target_item": shut, "title": "Merger with Acme" });
         let away = json!({ "uri": "https://example.com/", "title": "Away" });
-        let more = json!({ "uri": "https://example.org/", "title": "More" });
         let body = json!({ "value": "said", "format": "plain_text" });
         let writer = UserContext::authenticated(
             who,
@@ -2210,49 +2209,54 @@ fn save_item_keeps_the_links_its_user_is_not_shown() {
                 "edit own comments".to_string(),
             ],
         );
-        let mut kept = Vec::new();
-        for sent in [
-            json!({ "body": body }),
-            json!({ "body": body, "sees": [away] }),
-            json!({ "body": body, "sees": [more] }),
-        ] {
-            sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+        // Save `sent` over a comment that holds `stored`: the answer, and what it
+        // holds then.
+        let save = async |stored: Option<&serde_json::Value>, sent: serde_json::Value| {
+            sqlx::query("UPDATE item SET type = $2, fields = (fields - 'see') || $3 WHERE id = $1")
                 .bind(comment)
                 .bind(&comments)
-                .bind(json!({ "sees": [secret, away] }))
+                .bind(stored.map_or(json!({}), |see| json!({ "see": see })))
                 .execute(pool)
                 .await
                 .unwrap();
             app.state.items().invalidate(comment);
             let payload = json!({ "id": comment, "fields": sent }).to_string();
             let items = app.state.items();
-            let answer = run(
-                pool,
-                writer.clone(),
-                items,
-                "save-item",
-                &payload,
-                true,
-                false,
-            )
-            .await;
-            assert!(answer.code > 0, "{sent}: {}", answer.code);
+            let who = writer.clone();
+            let answer = run(pool, who, items, "save-item", &payload, true, false).await;
             let held: serde_json::Value = sqlx::query_scalar(
-                "SELECT COALESCE(fields -> 'sees', 'null') FROM item WHERE id = $1",
+                "SELECT COALESCE(fields -> 'see', 'null') FROM item WHERE id = $1",
             )
             .bind(comment)
             .fetch_one(pool)
             .await
             .unwrap();
-            kept.push(held);
+            (answer.code, held)
+        };
+        for (sent, expected) in [
+            (json!({ "body": body }), &secret),
+            (json!({ "body": body, "see": null }), &secret),
+            (json!({ "body": body, "see": away }), &away),
+        ] {
+            let (code, held) = save(Some(&secret), sent.clone()).await;
+            assert!(code > 0, "{sent}: {code}");
+            assert_eq!(&held, expected, "{sent}");
         }
-        assert_eq!(
-            kept,
-            [
-                json!([secret, away]),
-                json!([secret, away]),
-                json!([more, secret])
-            ]
-        );
+        let limit = trovato_kernel::content::field_limits::FieldLimits {
+            view: false,
+            edit: true,
+        };
+        app.state
+            .content_types()
+            .set_field_limits(&comments, &[("see".to_string(), limit)])
+            .await
+            .expect("limit the field");
+        for empty in [json!(null), json!([])] {
+            let sent = json!({ "body": body, "see": empty });
+            let (with, held) = save(Some(&secret), sent.clone()).await;
+            let (without, _) = save(None, sent).await;
+            assert_eq!(with.min(0), without.min(0), "{empty}");
+            assert_eq!(held, secret);
+        }
     });
 }

@@ -1763,7 +1763,7 @@ impl ItemService {
 
     /// What the rules of the comment type refuse of a subject, a body and the
     /// fields the type adds, or `None`: what a form is told before it is saved,
-    /// and what a save of the same values is refused with. `judged` says of
+    /// and what a save of the same values by `user` is refused with. `judged` says of
     /// which type, or of which comment an edit is.
     ///
     /// # Errors
@@ -1775,6 +1775,7 @@ impl ItemService {
         body: &str,
         extra: CommentFields,
         judged: JudgedAs<'_>,
+        user: &UserContext,
     ) -> Result<Option<super::InvalidFieldValues>> {
         let (stored, of_type) = match judged {
             JudgedAs::Edit(id) => (
@@ -1794,6 +1795,10 @@ impl ItemService {
             .to_string();
         fields[BODY] = body_value(body, &format);
         put_fields(&mut fields, extra.as_ref());
+        if let (Some(stored), Some(fields)) = (&stored, fields.as_object_mut()) {
+            self.keep_hidden_links(user, item_type, &stored.fields, fields)
+                .await;
+        }
         let checked = self
             .checked_file_references(
                 item_type,

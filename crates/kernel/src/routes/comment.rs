@@ -111,6 +111,7 @@ pub(crate) async fn form_problems(
             posted.get("body").unwrap_or_default(),
             values.clone(),
             judged,
+            viewer,
         )
         .await;
     let mut errors = match refused {

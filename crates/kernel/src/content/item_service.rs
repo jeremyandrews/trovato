@@ -7868,9 +7868,9 @@ impl ItemService {
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
-    /// A comment's links to items the user may not open are put back into what is
-    /// submitted first ([`crate::display::link_targets::keep_hidden`]): the user was
-    /// not shown them, so a write that lacks them says nothing of them.
+    /// A comment's links to items the user may not open stay where they are left out
+    /// or empty ([`Self::keep_hidden_links`]): the user was not shown them. Whether
+    /// they may write the field is judged by what they sent.
     ///
     /// **Refused, not silently dropped.** A client whose field is quietly
     /// discarded is told its save succeeded when part of it was thrown away. On
@@ -7898,14 +7898,10 @@ impl ItemService {
         };
         let stored_obj = stored.and_then(|v| v.as_object());
         let mut kept = submitted_obj.clone();
-        if let (Some(stored), Some(types)) = (stored_obj, self.inner.content_types.get())
-            && types.kind_of(item_type) == crate::content::kind::COMMENT_KIND
-            && let Ok(Some(definition)) = types.get_or_load(item_type).await
-        {
-            let fields = &definition.fields;
-            crate::display::link_targets::keep_hidden(self, user, fields, stored, &mut kept).await;
+        if let Some(stored) = stored {
+            self.keep_hidden_links(user, item_type, stored, &mut kept)
+                .await;
         }
-        let submitted_obj = &kept;
 
         // The union of both key sets. A key only in the *stored* item has to be
         // decided too: its absence from the submission is what has to be copied
@@ -7924,7 +7920,7 @@ impl ItemService {
             .field_access_decisions_for(user, item_type, &names, "edit", item)
             .await;
 
-        let mut out = submitted_obj.clone();
+        let mut out = kept;
         let mut refused: Vec<String> = Vec::new();
         // What a comment holds under a name its type has no field of was not
         // shown to whoever wrote this, so that they do not send it says nothing.
@@ -7961,6 +7957,24 @@ impl ItemService {
             return Err(WriteDenied::Fields(refused));
         }
         Ok(Some(serde_json::Value::Object(out)))
+    }
+
+    /// Put back into `sent`, for a comment type, the links of `stored` that `user` may
+    /// not open ([`crate::display::link_targets::keep_hidden`]).
+    pub(super) async fn keep_hidden_links(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        stored: &serde_json::Value,
+        sent: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        if let Some(types) = self.inner.content_types.get()
+            && types.kind_of(item_type) == crate::content::kind::COMMENT_KIND
+            && let Ok(Some(definition)) = types.get_or_load(item_type).await
+        {
+            let fields = &definition.fields;
+            crate::display::link_targets::keep_hidden(self, user, fields, stored, sent).await;
+        }
     }
 
     /// Decide the `status` an item write may store, refusing a published state
