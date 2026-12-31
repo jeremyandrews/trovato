@@ -393,7 +393,8 @@ pub(crate) async fn handle_audit(
             // kept take the place of those that name it.
             let network = sqlx::query(
                 "UPDATE audit_network_actor n SET
-                    entity_id = CASE WHEN a.entity_type = 'user' AND n.entity_id = $2 THEN $3 ELSE n.entity_id END,
+                    entity_id = CASE WHEN a.entity_type = 'user' AND n.entity_id = $2 THEN $3
+                                     WHEN n.user_id = $1 THEN a.entity_id ELSE n.entity_id END,
                     details = CASE WHEN n.user_id = $1 THEN a.details || jsonb_build_object('actor_hash',$3::text)
                                    ELSE n.details - 'name' END,
                     user_id = NULLIF(n.user_id, $1),
@@ -426,7 +427,6 @@ pub(crate) async fn handle_audit(
                         entity_type: "user",
                         entity_id: &hash,
                         user_id: actor,
-                        from: "",
                         ip_address: "",
                         details: &serde_json::json!({}),
                     },
@@ -698,7 +698,7 @@ pub(crate) async fn erase(
         "UPDATE tool_invocation SET user_id=NULL WHERE user_id=$1",
         // What a tool call of a network administrator's on a site was asked,
         // as the site's own row has it: without the words that name them.
-        "UPDATE audit_network_actor n SET user_id=NULL, details=t.input FROM tool_invocation t WHERE t.id=n.row_id AND n.user_id=$1",
+        "UPDATE audit_network_actor n SET user_id=NULL, details=t.input, entity_id=t.tool, credential_id=NULL, oauth_client_id=NULL, proposal_id=NULL FROM tool_invocation t WHERE t.id=n.row_id AND n.user_id=$1",
         "UPDATE tool_proposal SET decided_by=NULL WHERE decided_by=$1",
         "UPDATE ai_proposal SET resolved_by=NULL WHERE resolved_by=$1",
         "DELETE FROM ai_proposal WHERE user_id=$1",

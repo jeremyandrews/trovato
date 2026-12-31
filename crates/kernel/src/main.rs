@@ -3200,6 +3200,16 @@ async fn set_site_enabled(
     enable: bool,
 ) -> Result<()> {
     let changed = services::site_roles::set_enabled(pool, machine_name, enable).await?;
+    if changed {
+        record_on_site(
+            pool,
+            machine_name,
+            "update",
+            ("site", machine_name),
+            serde_json::json!({ "enabled": enable }),
+        )
+        .await;
+    }
     println!(
         "{machine_name} is {}{}.",
         if enable { "enabled" } else { "disabled" },
@@ -3235,6 +3245,20 @@ async fn site_limits(
     } else {
         services::site_roles::rate_limits(pool, machine_name).await?
     };
+    if changed {
+        record_on_site(
+            pool,
+            machine_name,
+            "update",
+            ("site", machine_name),
+            serde_json::json!({ "limits": {
+                "requests": limits.requests,
+                "writes": limits.writes,
+                "cache_share": limits.cache_share,
+            } }),
+        )
+        .await;
+    }
     let defaults = trovato_kernel::state::rate_limit_config_from(pool).await;
     let default_share = stored_default_cache_share(pool, config).await?;
     let describe = |own: Option<u32>, default: u32, what: &str| match own {
@@ -3335,6 +3359,31 @@ fn listed(items: &[String]) -> String {
         "none".to_string()
     } else {
         items.join(", ")
+    }
+}
+
+/// Record on the site `machine_name`'s own audit log what the command line did to
+/// it, as the network's screens record it: the site reads it as a network
+/// administrator's. The change has happened, so a failure is a warning.
+async fn record_on_site(
+    pool: &sqlx::PgPool,
+    machine_name: &str,
+    action: &str,
+    entity: (&str, &str),
+    details: serde_json::Value,
+) {
+    let recorded = async {
+        let site = services::site_roles::find_site(pool, machine_name).await?;
+        // Whether the site runs the audit log.
+        plugin::site_plugins::reload(pool).await?;
+        services::audit::AuditTrail::offline(pool.clone())
+            .await
+            .record_on(site.id, action, entity.0, entity.1, None, details)
+            .await;
+        anyhow::Ok(())
+    };
+    if let Err(e) = recorded.await {
+        eprintln!("Warning: not recorded in {machine_name}'s audit log: {e:#}");
     }
 }
 
@@ -3447,6 +3496,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 domain.as_deref(),
             )
             .await?;
+            let machine_name = &site.tenant.machine_name;
+            let nothing = serde_json::json!({});
+            record_on_site(
+                &pool,
+                machine_name,
+                "create",
+                ("site", machine_name),
+                nothing,
+            )
+            .await;
             println!(
                 "Created site '{}' ({}), owned by '{}' (an account of the site, with no password).",
                 site.tenant.name,
@@ -3475,6 +3534,15 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
             services::site_roles::add_member(&pool, &machine_name, &username_or_email, &roles)
                 .await?;
+            // Without the name typed, as on the network's screen.
+            record_on_site(
+                &pool,
+                &machine_name,
+                "add_member",
+                ("site", &machine_name),
+                serde_json::json!({ "roles": roles }),
+            )
+            .await;
             println!(
                 "If an account {username_or_email:?} exists, it is now a member of {machine_name} \
                  holding {}.",
@@ -3681,6 +3749,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 config.runtime.network_host.as_deref(),
             )
             .await?;
+            record_on_site(
+                &pool,
+                &machine_name,
+                "create",
+                ("domain", &hostname),
+                serde_json::json!({}),
+            )
+            .await;
             println!("{hostname} now serves {machine_name}.");
             println!(
                 "{}",
@@ -3699,6 +3775,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     .await
                     .map_err(domain_refusal)?;
             if changed {
+                record_on_site(
+                    &pool,
+                    &machine_name,
+                    "update",
+                    ("domain", &hostname),
+                    serde_json::json!({ "primary": true }),
+                )
+                .await;
                 println!("{hostname} is now the primary domain of {machine_name}.");
                 println!(
                     "{}",
@@ -3720,6 +3804,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             let removed = services::tenant_service::remove_domain(&pool, &machine_name, &hostname)
                 .await
                 .map_err(domain_refusal)?;
+            record_on_site(
+                &pool,
+                &machine_name,
+                "delete",
+                ("domain", &removed),
+                serde_json::json!({}),
+            )
+            .await;
             println!("{removed} has been removed from {machine_name}.");
             println!(
                 "{}",
@@ -3789,6 +3881,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 eprintln!("Warning: {plugin_name}'s tap_disable failed: {warning}");
             }
             let changed = outcome.changed;
+            if changed {
+                record_on_site(
+                    &pool,
+                    &machine_name,
+                    if enable { "enable" } else { "disable" },
+                    ("plugin", &plugin_name),
+                    serde_json::json!({}),
+                )
+                .await;
+            }
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },

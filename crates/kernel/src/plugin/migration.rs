@@ -137,20 +137,76 @@ fn runs_outside_a_transaction(sql: &str) -> bool {
     sql.starts_with("-- no-transaction")
 }
 
+/// The name of the index `sql` builds, when it is a `CREATE INDEX CONCURRENTLY`.
+fn index_built_concurrently(sql: &str) -> Option<String> {
+    let mut words = sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace);
+    let mut next_is = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if !next_is("CREATE") {
+        return None;
+    }
+    let mut word = words.next()?;
+    if word.eq_ignore_ascii_case("UNIQUE") {
+        word = words.next()?;
+    }
+    if !word.eq_ignore_ascii_case("INDEX") || !words.next()?.eq_ignore_ascii_case("CONCURRENTLY") {
+        return None;
+    }
+    // Only a plain or quoted name: what is not one is left to PostgreSQL.
+    let name = words.next()?;
+    let plain = name.trim_matches('"');
+    (!plain.is_empty()
+        && !plain.eq_ignore_ascii_case("ON")
+        && !plain.eq_ignore_ascii_case("IF")
+        && plain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+    .then(|| name.to_string())
+}
+
 /// Run `sql`, one statement that cannot run in a transaction, on its own.
 ///
 /// `CREATE INDEX CONCURRENTLY` waits, by design, for every older transaction
 /// and reads a whole table, so neither `lock_timeout` nor the time a plugin's
 /// statement may take holds here: either would cancel it and leave an INVALID
-/// index under its name. A build that failed anyway leaves one too, and the
-/// next run fails on it, naming it, rather than record the file over it
-/// (`DROP INDEX CONCURRENTLY <name>`, then migrate again).
+/// index under its name. A build that failed anyway, or whose process ended,
+/// leaves one too: the next run is refused, naming the command that drops it,
+/// rather than record the file over it. An index of the name that is valid is
+/// the one an earlier run built and did not come to record, and counts as built.
 async fn run_outside_a_transaction(
     conn: &mut PgConnection,
     plugin: &str,
     file: &str,
     sql: String,
 ) -> Result<()> {
+    if let Some(index) = index_built_concurrently(&sql) {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(&index)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match valid {
+            None => {}
+            Some(true) => {
+                info!(plugin, migration = file, %index, "an earlier run built the index");
+                return Ok(());
+            }
+            Some(false) => {
+                return Err(PluginError::MigrationFailed {
+                    plugin: plugin.to_string(),
+                    migration: file.to_string(),
+                    details: format!(
+                        "an interrupted build left the index {index} INVALID: run \
+                         `DROP INDEX CONCURRENTLY {index}` on the database, then try again"
+                    ),
+                }
+                .into());
+            }
+        }
+    }
     let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(
         "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
     )
@@ -465,6 +521,27 @@ pub(crate) async fn run_all_pending_migrations(
 mod tests {
     use super::*;
     use crate::plugin::info_parser::{MigrationConfig, TapConfig};
+
+    #[test]
+    fn the_index_a_file_builds_is_read_from_it() {
+        for (sql, name) in [
+            (
+                "-- no-transaction\n-- why\nCREATE INDEX CONCURRENTLY idx_a\n ON t (x);",
+                Some("idx_a"),
+            ),
+            (
+                "create unique index concurrently \"b\" on t (x)",
+                Some("\"b\""),
+            ),
+            ("CREATE INDEX CONCURRENTLY ON t (x)", None),
+            ("CREATE INDEX idx_a ON t (x)", None),
+            ("DROP INDEX CONCURRENTLY idx_a", None),
+            ("VACUUM t", None),
+            ("", None),
+        ] {
+            assert_eq!(index_built_concurrently(sql).as_deref(), name, "{sql}");
+        }
+    }
 
     fn make_plugin(name: &str, deps: Vec<&str>, migration_deps: Vec<&str>) -> PluginInfo {
         PluginInfo {

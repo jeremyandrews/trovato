@@ -2,11 +2,16 @@
 //! (BG57s26): those written before a row named its site, and those the
 //! release before goes on writing during a deploy.
 //!
-//! A row is placed only when its site is certain: the site of the item it is
-//! about, or else of the account that acted. When the two differ, neither
-//! says, or the account is gone (whoever it was may have been a network
-//! administrator), the row stays without a site, and the operator alone reads
-//! it.
+//! A row is placed only when its site is certain: the site of the item or comment
+//! it is about, or else of the account that acted. When the two differ, neither
+//! says, or the account is gone or was taken out of the row by its erasure
+//! (whoever it was may have been a network administrator, whose words the row
+//! still has), the row stays without a site, and the operator alone reads it.
+//!
+//! An account says where a row is from only since accounts have a site of their
+//! own ([`accounts_divided`]): one account wrote on every site before, and which
+//! of them became its own says nothing of an older row. Nor does it say so of a
+//! row older than its site (the main site is older than any).
 //!
 //! A cron task, in short batches that each commit with the place reached
 //! (`audit_placing`), so a run that stops goes on where it left off and no
@@ -30,14 +35,17 @@ const SETTLED: i64 = 60;
 /// One table's batch: the rows after the place reached, each with the site it
 /// is certain to be of.
 ///
-/// `$1`, `$2` the place reached, `$3` the newest time read, `$4` the size.
+/// `$1`, `$2` the place reached, `$3` the newest time read, `$4` the size, `$5`
+/// when the accounts were divided between the sites.
 macro_rules! batch {
-    ($table:literal, $item:literal, $counts:literal) => {
+    ($table:literal, $item:literal, $counts:literal, $erased:literal) => {
         concat!(
             "WITH batch AS MATERIALIZED ( \
                SELECT r.id, r.created, r.tenant_id, r.user_id, ",
             $counts,
-            " AS counts, CASE WHEN ",
+            " AS counts, ",
+            $erased,
+            " AS erased, CASE WHEN ",
             $item,
             " ~ '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' THEN (",
             $item,
@@ -49,14 +57,19 @@ macro_rules! batch {
                ORDER BY r.created, r.id LIMIT $4 \
              ), judged AS ( \
                SELECT b.id, CASE \
+                   WHEN b.erased THEN NULL \
                    WHEN b.user_id <> '00000000-0000-0000-0000-000000000000' \
                         AND u.id IS NULL THEN NULL \
                    WHEN u.service_kind IS NULL AND i.tenant_id <> u.tenant_id THEN NULL \
                    ELSE COALESCE(CASE WHEN b.counts THEN i.tenant_id END, \
-                                 CASE WHEN u.service_kind IS NULL THEN u.tenant_id END) \
+                                 CASE WHEN u.service_kind IS NULL AND b.created > $5 \
+                                           AND (b.created >= home.created OR home.id = \
+                                                '0193a5a0-0001-7000-8000-000000000001') \
+                                      THEN u.tenant_id END) \
                  END AS site \
                FROM batch b LEFT JOIN item i ON i.id = b.item \
                             LEFT JOIN users u ON u.id = b.user_id \
+                            LEFT JOIN tenant home ON home.id = u.tenant_id \
                WHERE b.tenant_id IS NULL \
              ), placed AS ( \
                UPDATE ",
@@ -81,8 +94,9 @@ const TABLES: [(&str, &str); 2] = [
         "audit_log",
         batch!(
             "audit_log",
-            "CASE WHEN r.entity_type = 'item' THEN r.entity_id END",
-            "true"
+            "CASE WHEN r.entity_type IN ('item', 'comment') THEN r.entity_id END",
+            "true",
+            "(r.details ? 'actor_hash')"
         ),
     ),
     (
@@ -90,7 +104,8 @@ const TABLES: [(&str, &str); 2] = [
         batch!(
             "tool_invocation",
             "(r.input ->> 'id')",
-            "(r.outcome = 'ok')"
+            "(r.outcome = 'ok')",
+            "(r.user_id IS NULL)"
         ),
     ),
 ];
@@ -137,7 +152,7 @@ pub async fn place_since(
     name: &str,
     size: i64,
     batches: usize,
-    _divided: Option<i64>,
+    divided: Option<i64>,
 ) -> Result<u64> {
     let mut placed = 0;
     for (table, sql) in TABLES {
@@ -156,7 +171,7 @@ pub async fn place_since(
         }
         let key = format!("{name}:{table}");
         for _ in 0..batches {
-            let (given, read) = place_batch(pool, &key, sql, size).await?;
+            let (given, read) = place_batch(pool, &key, sql, size, divided).await?;
             placed += given;
             if read < size {
                 break;
@@ -168,7 +183,13 @@ pub async fn place_since(
 
 /// One batch and its new place, in one transaction. Returns how many rows
 /// were given their site, and how many were read.
-async fn place_batch(pool: &PgPool, key: &str, sql: &'static str, size: i64) -> Result<(u64, i64)> {
+async fn place_batch(
+    pool: &PgPool,
+    key: &str,
+    sql: &'static str,
+    size: i64,
+    divided: Option<i64>,
+) -> Result<(u64, i64)> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO audit_placing (name, created, row_id) VALUES ($1, 0, $2) \
@@ -188,6 +209,7 @@ async fn place_batch(pool: &PgPool, key: &str, sql: &'static str, size: i64) -> 
         .bind(row)
         .bind(chrono::Utc::now().timestamp() - SETTLED)
         .bind(size)
+        .bind(divided)
         .fetch_one(&mut *tx)
         .await
         .context("failed to place a batch of older audit rows")?;

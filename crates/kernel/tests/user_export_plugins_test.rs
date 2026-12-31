@@ -353,12 +353,18 @@ fn a_network_administrators_export_has_their_rows_on_sites() {
                 .filter(|r| r["entity_type"] == "probe")
                 .collect()
         };
-        let rows = of_probe(&export_of(&app, me).await);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["user_id"], me_there);
-        assert_eq!(rows[0]["entity_id"], me_there);
-        assert_eq!(rows[0]["ip_address"], "203.0.113.88");
-        assert_eq!(rows[0]["details"]["mail"], "boss@example.test");
+        // A single site's request names no site, the main site's names it.
+        for asked_on in [
+            None,
+            Some(trovato_kernel::models::tenant::DEFAULT_TENANT_ID),
+        ] {
+            let rows = of_probe(&export_on(&app, me, asked_on).await.0);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["user_id"], me_there);
+            assert_eq!(rows[0]["entity_id"], me_there);
+            assert_eq!(rows[0]["ip_address"], "203.0.113.88");
+            assert_eq!(rows[0]["details"]["mail"], "boss@example.test");
+        }
         let on_the_site = export_on(&app, me, Some(site)).await.0;
         assert_eq!(of_probe(&on_the_site), Vec::<Value>::new());
     });

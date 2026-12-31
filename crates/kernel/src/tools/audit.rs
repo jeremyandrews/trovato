@@ -7,13 +7,16 @@
 //! ([`RETENTION_CONFIG_KEY`], default [`DEFAULT_RETENTION_DAYS`]), pruned by
 //! cron ([`prune`]).
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::models::SiteConfig;
-use crate::services::audit::{AuditActor, acting, bind_actor, sweep_network_actors};
+use crate::models::tenant::DEFAULT_TENANT_ID;
+use crate::services::audit::{acting, bind_actor, sweep_network_actors};
 
 /// What replaces a sensitive value.
 pub const REDACTED: &str = "[redacted]";
@@ -95,16 +98,73 @@ fn redact_at(root: &Value, schema: &Value, value: &Value, depth: usize) -> Value
     value
 }
 
-/// What a call was asked, as its row keeps it.
+/// What a call was asked: as its row keeps it, and as the row of a network
+/// administrator's call keeps it on a site.
 #[derive(Debug, Clone)]
 pub struct Input {
     full: Value,
+    bare: Value,
 }
 
 impl Input {
-    /// `full`, asked by `user` of the tool with this `schema`.
-    pub fn new(_schema: Option<&Value>, full: Value, _user: Option<Uuid>) -> Self {
-        Self { full }
+    /// `full`, asked by `user` of the tool with this `schema` (`None` when no
+    /// tool has the name).
+    pub fn new(schema: Option<&Value>, full: Value, user: Option<Uuid>) -> Self {
+        // The main site keeps it whole whoever asks.
+        let bare = if crate::tenant_scope::write_tenant() == DEFAULT_TENANT_ID {
+            Value::Null
+        } else {
+            let mut names = HashSet::new();
+            if let Some(schema) = schema {
+                property_names(schema, 0, &mut names);
+            }
+            bare(&full, &names, user)
+        };
+        Self { full, bare }
+    }
+}
+
+/// Every property a schema names, at any depth.
+fn property_names<'s>(schema: &'s Value, depth: usize, names: &mut HashSet<&'s str>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match schema {
+        Value::Object(map) => {
+            if let Some(properties) = map.get("properties").and_then(Value::as_object) {
+                names.extend(properties.keys().map(String::as_str));
+            }
+            for value in map.values() {
+                property_names(value, depth + 1, names);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                property_names(value, depth + 1, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `input` without its text: ids, numbers and booleans stay, under the names the
+/// tool's schema gives them. Every other text goes whatever it says, because one
+/// left out for being the caller's name would tell that it is. So does the
+/// caller's own id, which nobody can guess.
+fn bare(input: &Value, names: &HashSet<&str>, user: Option<Uuid>) -> Value {
+    match input {
+        Value::String(text) => match Uuid::parse_str(text) {
+            Ok(id) if Some(id) != user => input.clone(),
+            _ => Value::String(REDACTED.to_string()),
+        },
+        Value::Array(values) => values.iter().map(|v| bare(v, names, user)).collect(),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| names.contains(key.as_str()))
+                .map(|(key, value)| (key.clone(), bare(value, names, user)))
+                .collect(),
+        ),
+        _ => input.clone(),
     }
 }
 
@@ -126,36 +186,46 @@ pub struct Record {
 
 /// Write one row, of the site the request or job is on (the main site outside
 /// one). A network administrator's on a site names nobody, as an audit row
-/// does ([`crate::services::audit`]).
+/// does ([`crate::services::audit`]): it keeps [`bare`] input, no id of the
+/// credential or proposal, and of a tool nobody has not the name it was called
+/// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
 /// # Errors
 ///
 /// A database failure.
 pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
-    let input = if record.input.full.to_string().len() > MAX_INPUT_BYTES {
-        serde_json::json!({"_truncated": true})
+    let Input { full, bare } = if record.input.full.to_string().len() > MAX_INPUT_BYTES {
+        let marker = serde_json::json!({"_truncated": true});
+        Input {
+            full: marker.clone(),
+            bare: marker,
+        }
     } else {
-        record.input.full
+        record.input
     };
-    let actor = AuditActor::current();
     bind_actor(
         concat!(
             acting!(),
-            ", actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, details) \
-               SELECT $1, $2, $3, $13 FROM person WHERE network) \
+            ", actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
+                 details, credential_id, oauth_client_id, proposal_id) \
+               SELECT $1, $2, $3, $6::text, $12, $9::uuid, $11::text, $14::uuid \
+               FROM person WHERE network) \
              INSERT INTO tool_invocation (id, tenant_id, by_network, created, tool, effect, \
                  channel, user_id, credential_id, credential_kind, oauth_client_id, input, \
                  outcome, proposal_id, duration_ms) \
-             SELECT $1, $2, network, $6, $7, $8, $9, CASE WHEN NOT network THEN $3 END, \
-                    $10, $11, $12, \
-                    CASE WHEN network THEN audit_without_person($13, words) ELSE $13 END, \
-                    $14, $15, $16 \
+             SELECT $1, $2, network, $5, \
+                    CASE WHEN network AND $7::text = 'unknown' THEN 'unknown' ELSE $6::text END, \
+                    $7::text, $8, \
+                    CASE WHEN NOT network AND NOT stranger THEN $3 END, \
+                    CASE WHEN NOT network THEN $9::uuid END, $10, \
+                    CASE WHEN NOT network THEN $11::text END, \
+                    CASE WHEN network THEN $16 ELSE $12 END, $13, \
+                    CASE WHEN NOT network THEN $14::uuid END, $15 \
              FROM person"
         ),
         Uuid::now_v7(),
         crate::tenant_scope::write_tenant(),
         record.user_id,
-        &actor.ip,
     )
     .bind(chrono::Utc::now().timestamp())
     .bind(record.tool)
@@ -164,10 +234,11 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     .bind(record.credential_id)
     .bind(record.credential_kind)
     .bind(record.oauth_client_id)
-    .bind(input)
+    .bind(full)
     .bind(record.outcome)
     .bind(record.proposal_id)
     .bind(record.duration_ms)
+    .bind(bare)
     .execute(pool)
     .await
     .context("failed to write the tool invocation")?;
@@ -233,6 +304,33 @@ mod tests {
         }
         let stored = redact(&schema, &input).to_string();
         assert!(!stored.contains("hunter2"), "{stored}");
+    }
+
+    #[test]
+    fn a_bare_input_has_no_text_but_ids() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"}, "by": {"type": "string"}, "label": {"type": "string"},
+                "n": {"type": "integer"}, "on": {"type": "boolean"},
+                "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}},
+            },
+            "$defs": {"row": {"type": "object", "properties": {"x": {"type": "number"}}}},
+        });
+        let mut names = HashSet::new();
+        property_names(&schema, 0, &mut names);
+        let (id, me) = (Uuid::now_v7(), Uuid::now_v7());
+        let input = serde_json::json!({
+            "id": id, "by": me, "label": "jane", "n": 1, "on": true,
+            "rows": [{"x": 1.5, "jane": 2}], "jane": 1,
+        });
+        assert_eq!(
+            bare(&input, &names, Some(me)),
+            serde_json::json!({
+                "id": id, "by": REDACTED, "label": REDACTED, "n": 1, "on": true,
+                "rows": [{"x": 1.5}],
+            })
+        );
     }
 
     #[test]

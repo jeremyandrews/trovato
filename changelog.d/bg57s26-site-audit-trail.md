@@ -5,9 +5,11 @@ site's host, with the new permission `view site audit trail`, which every site's
 `owner` role is given. What a network administrator does to a site is in its trail
 as "Network administrator", with no name and no address. The operator still reads
 every row on the main site, now with a column and a filter for the site. What the
-network's screens do to a site (its domains, members, plugins and state) is
-recorded for the first time. Older rows get their site from a cron task where it is
+network's screens and the command line do to a site (its domains, members, plugins
+and state) is recorded for the first time. Older rows get their site from a cron task where it is
 certain, and stay the operator's where it is not. The list of erased accounts names
 each account's site. A plugin's migration file that starts with `-- no-transaction`
 runs outside a transaction, so a plugin can build an index without blocking writes.
-A single site's reports are unchanged. See `UPGRADING.md`.
+A plugin's enable runs to its end when the browser that asked for it goes away. A
+single site's two reports are unchanged; a gather over `audit_log` there has two more
+columns, `tenant_id` and `by_network`. See `UPGRADING.md`.

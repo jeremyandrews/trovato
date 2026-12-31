@@ -15,8 +15,12 @@
 //! Every row names its site (BG57s26): the one the request or job is on, the
 //! main site outside one, or the one the caller names
 //! ([`AuditTrail::record_on`]). A network administrator's row on a site names
-//! nobody ([`NETWORK_ADMINISTRATOR`]); who it was is in `audit_network_actor`,
-//! which the operator alone reads.
+//! nobody ([`NETWORK_ADMINISTRATOR`]); who it was, and what the row leaves out,
+//! is in `audit_network_actor`, which the operator alone reads.
+//!
+//! A writer that puts an account's name, address or IP in a row's details does
+//! it under a key of [`PERSON_KEYS`], or as `name` on a row about an account:
+//! that key is all that keeps it from the site.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,53 +37,115 @@ use crate::audit::{SecurityAudit, SecurityEvent};
 pub const AUDIT_LOG_PLUGIN: &str = crate::plugin::names::AUDIT_LOG;
 
 /// What a site shows in place of the name of a network administrator who
-/// acted on it, on both its reports. The database function
-/// `audit_without_person` writes the same words.
+/// acted on it, on both its reports.
 pub const NETWORK_ADMINISTRATOR: &str = "Network administrator";
 
 /// The opening of a statement that writes an audit row of either kind
-/// (`audit_log`, `tool_invocation`): whether the network acted on a site, and
-/// the words that would say who. Its placeholders, bound by [`bind_actor`]:
-/// `$1` the row's id, `$2` its site, `$3` the account that acted, `$4` the
-/// address it came from, as it came, and `$5` whether it acted from outside the
-/// site (the network's own screens, the command line).
+/// (`audit_log`, `tool_invocation`): `person`, one row that says whether the
+/// `network` acted on a site, or a `stranger`. Its placeholders, bound by
+/// [`bind_actor`]: `$1` the row's id, `$2` its site, `$3` the account that acted
+/// and `$4` whether it acted from outside the site (the network's own screens,
+/// the command line).
 ///
-/// An account acts as the network when it is not the site's own, one that is
-/// gone included: a name nobody can vouch for is not shown. Each site has its
-/// own `system` account, so what the site does by itself is its own. On the main site nothing is asked of `users`.
+/// An account acts as the network when it is the main site's, or gone: nobody can
+/// vouch for that one. An account of another site is a stranger here, a visitor
+/// as any other, and is not named. Each site has its own `system` account, so
+/// what the site does by itself is its own.
+///
+/// What the site's row keeps is chosen by this alone, between the whole row and
+/// one made without knowing who acted ([`without_person`]): were a word
+/// compared with the person's name, the row would answer whether it is the name.
 macro_rules! acting {
     () => {
-        "WITH acting AS MATERIALIZED ( \
-           SELECT $2::uuid <> '0193a5a0-0001-7000-8000-000000000001'::uuid \
-              AND ($5::bool OR ($3::uuid IS NOT NULL \
-                   AND $3::uuid <> '00000000-0000-0000-0000-000000000000'::uuid \
-                   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = $3::uuid \
-                        AND u.tenant_id = $2::uuid))) AS network \
-         ), person AS MATERIALIZED ( \
-           SELECT a.network, ARRAY[$3::text, $4::text, u.name::text, u.mail::text, \
-                                   u.display_name::text] AS words \
-           FROM acting a LEFT JOIN users u ON a.network AND u.id = $3::uuid) "
+        "WITH person AS MATERIALIZED ( \
+           SELECT a.on_site AND (a.outside OR (a.known \
+                      AND COALESCE(u.tenant_id = '0193a5a0-0001-7000-8000-000000000001'::uuid, \
+                                   true))) AS network, \
+                  a.on_site AND NOT a.outside AND a.known \
+                      AND COALESCE(u.tenant_id <> $2::uuid \
+                          AND u.tenant_id <> '0193a5a0-0001-7000-8000-000000000001'::uuid, \
+                                   false) AS stranger \
+           FROM (SELECT $2::uuid <> '0193a5a0-0001-7000-8000-000000000001'::uuid AS on_site, \
+                        $4::bool AS outside, \
+                        ($3::uuid IS NOT NULL \
+                         AND $3::uuid <> '00000000-0000-0000-0000-000000000000'::uuid) AS known) a \
+           LEFT JOIN users u ON a.on_site AND NOT a.outside AND u.id = $3::uuid) "
     };
 }
 pub(crate) use acting;
 
+/// The keys of a row's details that hold an account's name, address or IP,
+/// whatever the row is about. On a row about an account, `name` is one too.
+const PERSON_KEYS: &[&str] = &[
+    "mail",
+    "email",
+    "username",
+    "user_name",
+    "display_name",
+    "ip",
+    "ip_address",
+    "user_agent",
+];
+
+/// Whether `text` holds the account id `person`. An id, unlike a name, cannot be
+/// guessed, so leaving it out tells nobody anything.
+fn holds_id(text: &str, person: Option<&str>) -> bool {
+    person.is_some_and(|id| text.to_ascii_lowercase().contains(id))
+}
+
+/// `details` of a change to a `entity_type` as a site keeps them when the
+/// network made it, `None` when nothing is left. What goes is decided by its key
+/// ([`PERSON_KEYS`]) or by being the acting account's own id, never by being that
+/// account's name.
+///
+/// `built_here` is a row of the network's own screens or the command line, whose
+/// details the kernel makes and puts no person in: only the id is looked for.
+fn without_person(
+    details: &serde_json::Value,
+    entity_type: &str,
+    person: Option<&str>,
+    built_here: bool,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let below = |value: &Value| without_person(value, entity_type, person, built_here);
+    match details {
+        Value::String(text) => (!holds_id(text, person)).then(|| details.clone()),
+        Value::Array(values) => Some(values.iter().filter_map(below).collect()),
+        Value::Object(map) => Some(Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    let names = PERSON_KEYS.contains(&key.as_str())
+                        || (entity_type == "user" && *key == "name");
+                    !(holds_id(key, person) || (names && !built_here))
+                })
+                .filter_map(|(key, value)| Some((key.clone(), below(value)?)))
+                .collect(),
+        )),
+        _ => Some(details.clone()),
+    }
+}
+
 /// One statement being bound.
 type Statement<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
 
-/// Bind the five placeholders of [`acting!`], in its order.
+/// Bind the four placeholders of [`acting!`], in its order.
 pub(crate) fn bind_actor<'q>(
     sql: &'static str,
     row: Uuid,
     site: Uuid,
     user: Option<Uuid>,
-    from: &'q str,
 ) -> Statement<'q> {
     sqlx::query(sql)
         .bind(row)
         .bind(site)
         .bind(user)
-        .bind(from)
-        .bind(site != crate::tenant_scope::write_tenant())
+        .bind(from_outside(site))
+}
+
+/// Whether what is being done to `site` is done from outside it: on the network's
+/// own screens or by the command line.
+fn from_outside(site: Uuid) -> bool {
+    site != crate::tenant_scope::write_tenant()
 }
 
 /// A content audit row to write.
@@ -90,9 +156,7 @@ pub(crate) struct NewRow<'a> {
     pub entity_type: &'a str,
     pub entity_id: &'a str,
     pub user_id: Option<Uuid>,
-    /// The client address as it came.
-    pub from: &'a str,
-    /// What of that address is stored.
+    /// What of the client address is stored.
     pub ip_address: &'a str,
     pub details: &'a serde_json::Value,
 }
@@ -102,6 +166,26 @@ pub(crate) async fn insert<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     row: NewRow<'_>,
 ) -> sqlx::Result<()> {
+    // Which of the two the site keeps is the statement's to say, for it alone
+    // knows whose the account is. On the main site nobody is left out.
+    let person = row.user_id.map(|id| id.to_string());
+    let (entity_id, details) = if row.site == crate::models::tenant::DEFAULT_TENANT_ID {
+        ("", None)
+    } else {
+        (
+            if holds_id(row.entity_id, person.as_deref()) {
+                ""
+            } else {
+                row.entity_id
+            },
+            without_person(
+                row.details,
+                row.entity_type,
+                person.as_deref(),
+                from_outside(row.site),
+            ),
+        )
+    };
     // A v7 id, so rows written in the same second still read back in the
     // order they were written.
     bind_actor(
@@ -109,27 +193,28 @@ pub(crate) async fn insert<'e>(
             acting!(),
             ", actor AS (INSERT INTO audit_network_actor \
                  (row_id, tenant_id, user_id, ip_address, entity_id, details) \
-               SELECT $1, $2, $3, $6, $9, $10 FROM person WHERE network) \
+               SELECT $1, $2, $3, $5, $8, $9 FROM person WHERE network) \
              INSERT INTO audit_log (id, tenant_id, by_network, action, entity_type, entity_id, \
                                     user_id, ip_address, details, created) \
-             SELECT $1, $2, network, $7, $8, \
-                    CASE WHEN network AND audit_names_person($9, words) THEN '' ELSE $9 END, \
-                    CASE WHEN NOT network THEN $3 END, \
-                    CASE WHEN network THEN '' ELSE $6 END, \
-                    CASE WHEN network THEN audit_without_person($10, words) ELSE $10 END, \
+             SELECT $1, $2, network, $6, $7, \
+                    CASE WHEN network THEN $10 ELSE $8 END, \
+                    CASE WHEN NOT network AND NOT stranger THEN $3 END, \
+                    CASE WHEN network THEN '' ELSE $5 END, \
+                    CASE WHEN network THEN $11 ELSE $9 END, \
                     EXTRACT(EPOCH FROM NOW())::bigint \
              FROM person"
         ),
         Uuid::now_v7(),
         row.site,
         row.user_id,
-        row.from,
     )
     .bind(row.ip_address)
     .bind(row.action)
     .bind(row.entity_type)
     .bind(row.entity_id)
     .bind(row.details)
+    .bind(entity_id)
+    .bind(details.unwrap_or_else(|| serde_json::json!({})))
     .execute(executor)
     .await?;
     Ok(())
@@ -208,7 +293,6 @@ impl AuditService {
                 entity_type,
                 entity_id,
                 user_id,
-                from: ip_address,
                 ip_address: &stored,
                 details: &details,
             },
@@ -517,6 +601,46 @@ impl std::fmt::Debug for AuditTrail {
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// What a site keeps goes by keys and by the account's id, at any depth, and
+    /// a word that may be somebody's name stays where it is no account's.
+    #[test]
+    fn what_a_site_keeps_goes_by_key_and_id() {
+        let id = "0193a5a0-aaaa-7000-8000-000000000001";
+        let details = json!({
+            "title": "About jane",
+            "name": "jane",
+            "mail": "jane@example.test",
+            "from": { "ip": "192.0.2.1", "path": format!("/user/{id}") },
+            "by": id.to_uppercase(),
+            "changed": ["name", id],
+            "count": 3,
+        });
+        assert_eq!(
+            without_person(&details, "item", Some(id), false),
+            Some(json!({
+                "title": "About jane", "name": "jane", "from": {},
+                "changed": ["name"], "count": 3,
+            }))
+        );
+        assert_eq!(
+            without_person(&json!({ "name": "jane", "status": 1 }), "user", None, false),
+            Some(json!({ "status": 1 }))
+        );
+        // The kernel's own words, from the network's screens.
+        assert_eq!(
+            without_person(
+                &json!({ "name": "editor", "by": id }),
+                "role",
+                Some(id),
+                true
+            ),
+            Some(json!({ "name": "editor" }))
+        );
+    }
+
     #[test]
     fn retention_cutoff_calculation() {
         let days = 90;

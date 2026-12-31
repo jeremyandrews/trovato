@@ -1473,7 +1473,7 @@ fn an_erased_network_administrator_is_forgotten_on_every_site() {
             Some(boss.id),
             "198.51.100.8",
             &entity,
-            json!({ "by": boss.name, "title": "kept" }),
+            json!({ "username": boss.name, "title": "kept" }),
         )
         .await;
         let left = || async {

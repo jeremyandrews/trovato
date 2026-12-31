@@ -172,6 +172,22 @@ impl Reader {
     }
 }
 
+/// The tools a filter offers `viewer`: the kernel's and the plugins'. On a
+/// site's own host only those of the plugins the site runs that they may call:
+/// the name of another says what a site beside this one runs.
+pub(super) fn offered_tools(state: &AppState, viewer: &crate::tap::UserContext) -> Vec<String> {
+    let mut names: Vec<String> = crate::tools::registry()
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    names.extend(match Reader::here(None) {
+        Reader::Site(_) => state.plugin_tools().names_for(viewer),
+        Reader::Operator { .. } => state.plugin_tools().declared_names(),
+    });
+    names
+}
+
 /// The part of an ordered list that a page shows, read from the nearer end:
 /// the last page of a long trail costs what the first one does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

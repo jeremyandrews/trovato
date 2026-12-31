@@ -1495,9 +1495,17 @@ impl ToolFilter {
     }
 }
 
-/// The statement that counts what `reader` has under `filter`.
+/// The statement that counts what `reader` has under `filter`, and names the
+/// tools a site's own rows are of, for its filter.
 fn tools_count_sql(reader: &Reader, filter: &ToolFilter) -> QueryBuilder<Postgres> {
-    let mut sql = QueryBuilder::new("SELECT COUNT(*)");
+    let mut sql = QueryBuilder::new("SELECT COUNT(*), ");
+    match reader {
+        Reader::Site(site) => sql
+            .push("ARRAY(SELECT DISTINCT tool::text FROM tool_invocation WHERE tenant_id = ")
+            .push_bind(*site)
+            .push(")"),
+        Reader::Operator { .. } => sql.push("ARRAY[]::text[]"),
+    };
     reader.push_from(&mut sql, "tool_invocation", filter.user.is_some());
     filter.push(&mut sql, reader);
     sql
@@ -1506,8 +1514,12 @@ fn tools_count_sql(reader: &Reader, filter: &ToolFilter) -> QueryBuilder<Postgre
 /// The statement that reads one page of it, newest first.
 fn tools_page_sql(reader: &Reader, filter: &ToolFilter, window: Window) -> QueryBuilder<Postgres> {
     let mut sql = QueryBuilder::new(format!(
-        "SELECT r.created, r.tool, r.effect, r.channel, {} AS user_name, r.credential_kind, \
+        "SELECT r.created, {} AS tool, r.effect, r.channel, {} AS user_name, r.credential_kind, \
                 r.outcome, r.duration_ms, {} AS input, {}",
+        match reader {
+            Reader::Site(_) => "r.tool",
+            Reader::Operator { .. } => "COALESCE(n.entity_id, r.tool)",
+        },
         reader.actor_name(),
         match reader {
             Reader::Site(_) => "r.input",
@@ -1555,28 +1567,28 @@ async fn tools_report(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    let mut tool_names: Vec<String> = crate::tools::registry()
-        .names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    tool_names.extend(state.plugin_tools().declared_names());
+    let reader = Reader::here(params.get("site"));
+    let mut tool_names = super::admin_trail::offered_tools(&state, &viewer);
     let filter = ToolFilter {
+        // On a site a name not offered is looked for all the same, and nothing
+        // is found: passing it over would tell a tool of another site, which is
+        // offered to nobody here, from none.
         tool: params
             .get("tool")
             .map(|t| t.trim().to_string())
-            .filter(|t| tool_names.contains(t)),
+            .filter(|t| match &reader {
+                Reader::Site(_) => !t.is_empty() && t.len() <= 128,
+                Reader::Operator { .. } => tool_names.contains(t),
+            }),
         effect: pick("effect", TOOL_EFFECTS),
         channel: pick("channel", TOOL_CHANNELS),
         outcome: pick("outcome", TOOL_OUTCOMES),
         user: Some(query.q.trim().to_string()).filter(|q| !q.is_empty()),
     };
 
-    let reader = Reader::here(params.get("site"));
-
     let read = async {
-        let total: i64 = tools_count_sql(&reader, &filter)
-            .build_query_scalar()
+        let (total, called): (i64, Vec<String>) = tools_count_sql(&reader, &filter)
+            .build_query_as()
             .fetch_one(state.db())
             .await?;
         let window = Window::of(&query, total);
@@ -1584,15 +1596,21 @@ async fn tools_report(
             .build_query_as()
             .fetch_all(state.db())
             .await?;
-        Ok::<_, sqlx::Error>((window.in_order(rows), total))
+        Ok::<_, sqlx::Error>((window.in_order(rows), total, called))
     };
-    let (entries, total) = match read.await {
+    let (entries, total, called) = match read.await {
         Ok(found) => found,
         Err(e) => {
             tracing::error!(error = %e, "failed to read the tool invocations");
             return render_server_error("The tool invocations could not be read.");
         }
     };
+
+    if !called.is_empty() {
+        tool_names.extend(called);
+        tool_names.sort();
+        tool_names.dedup();
+    }
 
     let options = |values: &[&str]| -> Vec<(String, String)> {
         values

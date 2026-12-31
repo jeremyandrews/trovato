@@ -26,13 +26,14 @@ Two things the kernel decides for it:
   of each address is stored, here as everywhere else.
 
 An account's rows are included in its data export: on a hosted site's own
-address, the rows of that site.
+address, the rows of that site. A network administrator's export, asked for on the
+main site, has the rows they left on every site.
 
 On a hosted network each row names its site. A row written before the network was
 upgraded to that has no site until cron finds one it is certain of, and until then
 only the network's operator sees it. What a network administrator does to a site is
 in that site's log as **Network administrator**, with no name and no address; the
-operator's own report shows who it was.
+operator's own report, and a gather over `audit_log` on the main site, show who it was.
 
 ## Permissions
 

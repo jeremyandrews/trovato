@@ -3679,30 +3679,52 @@ which an empty one is not. The column has no default, so the plugin table helper
 defaults to the main site, finds it there and leaves it, and
 `trovato plugin site-tables --assign` refuses the audit log.
 
-**A network administrator's row names nobody.** An account that is not the
-site's own acts as the network. Its row on a site is stored with `by_network`,
-no account, no address, and its details without any value that holds the
-person's id, name, mail or address. Who it was is in `audit_network_actor`,
-written by the same statement, which only the operator's two reports read. The
-person is taken out when the row is written and not when it is read, because the
-rows have many readers (the report, its filter, sort and count, gathers, the API,
-a data export, a plugin's own SQL) and one that forgot would tell. It costs the
-operator a second table, and a gather over `audit_log` on the network host shows
-such a row as the site does; the report shows who it was.
+**A network administrator's row names nobody.** An account of the main site acts
+as the network on every other, and so do the network's own screens and the command
+line. (An account that is gone does too, for nobody can vouch for it. One of a third
+site is a visitor, and is recorded as nobody.) Such a row on a site is stored with
+`by_network`, no account and no address. The person is taken out when the row is
+written and not when it is read, because the rows have many readers (the report, its
+filter, sort and count, gathers, the API, a data export, a plugin's own SQL) and one
+that forgot would tell.
+
+**What else goes is never decided by comparing text with the person's name.** A
+value left out because it was the name would answer whether a guess is the name. So:
+
+| Row | What the site's row keeps |
+|---|---|
+| `audit_log`, from the network's screens or the command line | all of it: the kernel makes its details, and puts no person in |
+| any other of `audit_log` | all but what is under a key that holds an account's name, address or IP (`name` of an account, `mail`, `username`, `ip_address` and so on, `PERSON_KEYS` in `services/audit.rs`), at any depth |
+| `tool_invocation` | ids, numbers and booleans under the names the tool's schema gives them; every other text reads `[redacted]`. No credential, OAuth client or proposal id, and not the name of a tool that does not exist |
+
+The acting account's own id goes from all of them: an id cannot be guessed. A write
+service that adds a person's name, address or IP to a row puts it under one of those
+keys.
+
+**Who it was, and the whole of the row,** is in `audit_network_actor`, written by the
+same statement. The operator reads it in the two reports, in a gather over
+`audit_log` on the network host (`gather/query_builder.rs` reads the two tables as
+one there), and in their own data export, where the kernel and not the plugin adds
+the rows. No plugin may read the table, and a site's host never joins it.
 
 **The reports.** `/admin/reports/audit` and `/admin/reports/tools` are on every
 host. A site's own shows its rows for `view site audit trail`, which every site's
 `owner` role holds and any role of the site may. The network host keeps
 `view audit log` and `administer site`, shows every row, and has a Site column
 and a filter by site, the rows of no site included. A single site's reports are
-as they were. A page in the later half is read from the far end, so the last
+as they were. The Tool filter on a site offers the kernel's tools, those of the
+plugins the site runs that the viewer may use, and what the site's own rows name; a
+name it does not offer is answered with no rows, whether or not another site has it. A page in the later half is read from the far end, so the last
 page costs what the first one does.
 
 **Older rows.** The cron task `audit_rows_placed` reads both tables from the
 oldest row, a thousand at a time, and gives a row its site when that is certain:
-the site of the item it is about, or else of the account that acted. Where the two
-differ, where neither says, and where the account is gone, the row stays the
-operator's. A tool call that failed does not place its row by the item it asked
+the site of the item or comment it is about, or else of the account that acted. The
+account says so only for a row written after the migration that gave every account
+a site of its own (`20261231002300_user_tenant`, by its time in `_sqlx_migrations`)
+and not before that site was made: one account wrote on every site until then. Where
+item and account differ, where neither says, where the account is gone, and where
+an erasure took it out of the row, the row stays the operator's. A tool call that failed does not place its row by the item it asked
 for. `audit_placing` keeps the place reached.
 
 **Nobody changes a trail from a site.** There is no screen for it, and on a site's
@@ -3713,6 +3735,8 @@ foreign key.
 **The erasure ledger** records the site of each erased account. A replay takes
 entries with a site and without one.
 
-**Plugin migrations.** `audit_log` is a plugin's table with many rows, and an
-index on it may not block writes. A plugin's migration file whose first line is
+**Plugin migrations.** The columns of `audit_log` are added by the kernel's
+migration where the table is there, and by the plugin's too, so a server runs with a
+plugins directory of the release before. `audit_log` is a plugin's table with many
+rows, and an index on it may not block writes. A plugin's migration file whose first line is
 `-- no-transaction` now runs outside a transaction, as the kernel's do.

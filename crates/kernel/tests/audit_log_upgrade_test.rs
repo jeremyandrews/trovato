@@ -194,11 +194,23 @@ async fn an_index_an_interrupted_run_left_is_taken_or_named() {
     assert_eq!(again, ["migrations/002.sql"]);
 
     forget().await;
-    sqlx::query("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass($1)")
-        .bind(format!("idx_{PROBE}"))
-        .execute(pool)
-        .await
-        .expect("mark it as an interrupted build leaves it");
+    // A build that cannot finish leaves what an interrupted one does.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP INDEX idx_{PROBE}; INSERT INTO {PROBE}_row VALUES (1), (1);"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE UNIQUE INDEX CONCURRENTLY idx_{PROBE} ON {PROBE}_row (x)"
+    )))
+    .execute(pool)
+    .await
+    .expect_err("two rows are alike");
+    assert_eq!(
+        index_is_valid(pool, &format!("idx_{PROBE}")).await,
+        Some(false)
+    );
     let refused = migrate(pool, PROBE, &dir).await.expect_err("it is INVALID");
     let refused = format!("{refused:#}");
     let command = format!("DROP INDEX CONCURRENTLY idx_{PROBE}");

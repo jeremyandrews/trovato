@@ -905,9 +905,12 @@ site under **People > Roles**, or with `trovato site role add <site> <role>
 
 - **Network administrator** in place of a name means that the people who run the
   network did it, on the network's own screens or from the command line. Who it
-  was is not shown, and neither is an address.
-- **Rows are never changed or removed from a site.** They go when they reach the
-  age the network's operator set, the same for every site.
+  was is not shown, and neither is an address. Of what they gave a tool the row
+  shows ids, numbers and switches, and `[redacted]` for every text.
+- **Rows are never changed or removed by anyone on the site.** They go when they
+  reach the age the network's operator set, the same for every site. Deleting an
+  account takes its name out of its rows here, or, when the operator chose to erase
+  them, takes the rows away, whoever's account it was.
 - **Older rows.** What was recorded before the network was upgraded to keep a
   trail per site is shown once it is certain which site it was on. The rest stays
   with the operator: ask them.
