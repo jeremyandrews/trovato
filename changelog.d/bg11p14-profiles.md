@@ -1,1 +1,13 @@
-Every person's account now has one profile item, made and deleted with the account and kept on the account's site: the item type `profile`, with the notification preferences as its first fields. Every site has the type, and a site that adds fields to it changes its own alone. An upgrade makes one for each existing account. Only the person and holders of `administer users` see its fields for now, it never counts as something the person wrote, and it is part of the data they can download. The item type name `profile` is the kernel's own from now on: `UPGRADING.md` says how to find a type of that name before upgrading, and which two things to leave until every server runs the new build. Blocking an account, or opening it again, now also refreshes the kept pages that list profiles, and no others.
+Every person's account has one profile item, made and deleted with the account; an upgrade makes one for each existing account.
+
+**Breaking:** the name `profile` is the kernel's own for item types and group types, and the upgrade stops at a site's own type of that name. `UPGRADING.md` says how to find and rename one first.
+
+The profile type starts with six notification preferences, and a site that adds fields to it changes only its own.
+
+Only the person and holders of `administer users` see a profile's fields for now. A listing cannot show, filter or sort by them for anyone else.
+
+The data a person can download includes their profile.
+
+Blocking an account, or opening it again, refreshes the cached pages that list profiles.
+
+Until every server runs the new build, do not create a site for an existing account and do not import user deletions (`UPGRADING.md`).
