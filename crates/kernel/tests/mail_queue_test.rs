@@ -224,7 +224,12 @@ fn a_password_reset_waits_out_a_mail_server_outage() {
         let path = reset_path(&delivered[0]);
         assert!(!path.contains(SECRET_MARKER), "{path}");
         let page = app
-            .request(Request::get(&path).body(Body::empty()).unwrap())
+            .request(
+                Request::get(&path)
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_eq!(page.status(), StatusCode::OK, "the reset link is valid");
 
@@ -488,8 +493,15 @@ fn a_registration_queues_its_verification_with_the_account() {
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))
             .collect();
         assert!(!path.contains(SECRET_MARKER), "{path}");
-        app.request(Request::get(&path).body(Body::empty()).unwrap())
-            .await;
+        // The link route counts per client: a client of its own, not the
+        // 127.0.0.1 every other process on this Redis shares.
+        app.request(
+            Request::get(&path)
+                .header("x-forwarded-for", common::test_ip_for(&name))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         let status: i16 = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
             .bind(user.id)
             .fetch_one(&app.db)
