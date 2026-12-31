@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The upkeep of field indexes beside other sessions: servers that reconcile at once, and
 //! statistics that go while others read. They need no items, so each has an empty database;
 //! what the indexes answer is in `field_index_test`.
@@ -101,31 +101,37 @@ impl Site {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        panic!("nobody waited for {of}");
     }
 
-    /// Run `reconcile` and, once it waits for its turn to install the trigger, install
-    /// another one before it: what it answers.
-    async fn beside_another<R: Send + 'static>(
-        &self,
-        reconcile: impl Future<Output = R> + Send + 'static,
-    ) -> R {
+    /// Have `other` make the field `later` filterable, in the settings and with what `sql`
+    /// does, while this server waits for its turn; then what this one's turn came to.
+    async fn while_another_marks(&self, sql: Option<&str>) -> field_index::Reconciled {
         let mut other = self.pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(209, 1)")
             .execute(&mut *other)
             .await
             .unwrap();
-        let waiting = tokio::spawn(reconcile);
+        let (pool, types) = (self.pool.clone(), self.types.clone());
+        let gather = self.gather.clone();
+        let waiting =
+            tokio::spawn(async move { field_index::reconcile(&pool, &types, &gather).await });
         self.until_one_waits("locktype = 'advisory' AND classid = 209 AND objid = 1")
             .await;
-        sqlx::query(
-            "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
-             LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* the other's */ $$",
-        )
-        .execute(&mut *other)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+            .bind(TYPE)
+            .bind(json!({ "fields": [field("price", "Integer"), field("later", "Integer")] }))
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        if let Some(sql) = sql {
+            sqlx::query(AssertSqlSafe(sql.to_string()))
+                .execute(&mut *other)
+                .await
+                .unwrap();
+        }
         other.commit().await.unwrap();
-        waiting.await.unwrap()
+        waiting.await.unwrap().unwrap()
     }
 }
 
@@ -152,66 +158,42 @@ async fn reconciling_at_once_installs_the_trigger() {
     }
 }
 
-/// A server that waited for its turn does not replace the trigger another one installed
-/// meanwhile: the other may copy a field this one had not read yet. [`field_index::reconcile`]
-/// reads the fields again and installs what they ask for.
-#[tokio::test]
-async fn a_trigger_installed_meanwhile_is_not_replaced_unread() {
-    let site = site("field_index_trigger_meanwhile").await;
-    let (pool, types) = (site.pool.clone(), site.types.list());
-    let once = async move { field_index::reconcile_with(&pool, &types, &HashSet::new()).await };
-    let answer = site.beside_another(once).await;
-    answer.expect_err("it has not read what the other copies");
-    assert!(site.trigger().await.contains("the other's"));
-
-    // The same body in place as before the wait, so that it waits again.
-    let (pool, types, gather) = (site.pool.clone(), site.types.clone(), site.gather.clone());
-    sqlx::query(
-        "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
-         LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$",
-    )
-    .execute(&site.pool)
-    .await
-    .unwrap();
-    let reading = async move { field_index::reconcile(&pool, &types, &gather).await };
-    let answer = site.beside_another(reading).await;
-    assert!(answer.expect("it reads again").trigger_changed);
-    assert!(site.trigger().await.contains("price"));
-}
-
-/// Nor one installed after it read the types and before it looked at the trigger: the
-/// field another server just made filterable stays copied.
+/// A server reads the fields once it has its turn, so a field another one made filterable
+/// meanwhile stays copied and keeps its index: when the other installed the trigger for it,
+/// and when the trigger in place, from before the field was unmarked, copied it already.
 #[tokio::test]
 async fn a_field_made_filterable_meanwhile_stays_copied() {
     let site = site("field_index_field_meanwhile").await;
-    let mut other = site.pool.begin().await.unwrap();
-    // Reconciling reads the types, then this table, then installs the trigger.
-    sqlx::query("LOCK TABLE item_field_index IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *other)
-        .await
-        .unwrap();
-    let (pool, types, gather) = (site.pool.clone(), site.types.clone(), site.gather.clone());
-    let waiting = tokio::spawn(async move { field_index::reconcile(&pool, &types, &gather).await });
-    site.until_one_waits("locktype = 'relation' AND relation = 'item_field_index'::regclass")
-        .await;
-    let fields = json!({ "fields": [field("price", "Integer"), field("later", "Integer")] });
-    sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
-        .bind(TYPE)
-        .bind(fields)
-        .execute(&mut *other)
-        .await
-        .unwrap();
-    sqlx::query(
-        "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
-         LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* copies later */ $$",
-    )
-    .execute(&mut *other)
-    .await
-    .unwrap();
-    other.commit().await.unwrap();
-    waiting.await.unwrap().unwrap();
-    let body = site.trigger().await;
-    assert!(body.contains("later"), "{body}");
+    let reconcile = || field_index::reconcile(&site.pool, &site.types, &site.gather);
+    reconcile().await.unwrap();
+    let row = "INSERT INTO item_field_index \
+               (item_type, field_name, kind, index_name, state, requested) \
+               VALUES ('fx_race', 'later', 'number', 'item_fx_fx_race__later', 'building', 0)";
+    let state = async || -> String {
+        sqlx::query_scalar("SELECT state FROM item_field_index WHERE field_name = 'later'")
+            .fetch_one(&site.pool)
+            .await
+            .unwrap()
+    };
+    for (round, sql) in [Some(row), None, Some(row)].into_iter().enumerate() {
+        site.while_another_marks(sql).await;
+        let body = site.trigger().await;
+        assert!(body.contains("later"), "round {round}: {body}");
+        assert_ne!(state().await, "dropping", "round {round}");
+
+        // Unmarked and its drop done: the trigger copies it until the next run.
+        sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+            .bind(TYPE)
+            .bind(json!({ "fields": [field("price", "Integer")] }))
+            .execute(&site.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item_field_index WHERE field_name = 'later'")
+            .execute(&site.pool)
+            .await
+            .unwrap();
+        assert!(site.trigger().await.contains("later"), "round {round}");
+    }
 }
 
 /// A field's statistics are dropped while no other statement reads `item`. A statement being
