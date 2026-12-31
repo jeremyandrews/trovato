@@ -373,19 +373,27 @@ impl GatherQueryBuilder {
             && site == crate::models::tenant::DEFAULT_TENANT_ID
             && !crate::tenant_scope::on_site_host()
         {
+            let of = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
             let mut rows = Query::select();
-            rows.expr(Expr::cust(
-                "r.id, r.action, r.entity_type, COALESCE(n.entity_id, r.entity_id) AS entity_id, \
-                 COALESCE(n.user_id, r.user_id) AS user_id, \
-                 COALESCE(n.ip_address, r.ip_address) AS ip_address, \
-                 COALESCE(n.details, r.details) AS details, r.created, r.tenant_id, r.by_network",
-            ))
-            .from_as(Alias::new(name), Alias::new("r"))
-            .join_as(
+            for column in [
+                "id",
+                "action",
+                "entity_type",
+                "created",
+                "tenant_id",
+                "by_network",
+            ] {
+                rows.expr_as(of("r", column), Alias::new(column));
+            }
+            for column in ["entity_id", "user_id", "ip_address", "details"] {
+                let known = Func::coalesce([of("n", column).into(), of("r", column).into()]);
+                rows.expr_as(known, Alias::new(column));
+            }
+            rows.from_as(Alias::new(name), Alias::new("r")).join_as(
                 sea_query::JoinType::LeftJoin,
                 Alias::new("audit_network_actor"),
                 Alias::new("n"),
-                Expr::cust("n.row_id = r.id"),
+                of("n", "row_id").equals((Alias::new("r"), Alias::new("id"))),
             );
             return TableRef::SubQuery(rows, Alias::new(name).into_iden());
         }
