@@ -338,7 +338,7 @@ by the screen as the boolean or number it holds.
 A `plugin.{your plugin}.{key}` your code reads or writes with no
 `[config.settings]` entry for it is your own runtime state, such as a timer's
 last fired time, and gets no screen: that is by design, the same reason there
-is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+is no generic `site_config` editor. Declare a setting
 only for a value an operator is meant to change.
 
 ### SQL Migrations
