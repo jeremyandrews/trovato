@@ -1431,7 +1431,15 @@ impl GatherQueryBuilder {
         let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
         let comment = comment.and(column("type").is_in(linking));
         Some(if is_safe_identifier(table) && is_safe_identifier(name) {
-            comment.and(Expr::cust(super::field_sql::links_item_sql(table, name)))
+            // As `field_sql::links_item_sql`.
+            comment.and(Expr::cust_with_exprs(
+                "COALESCE(jsonb_path_exists($1 -> $2::text, $3::jsonpath), FALSE)",
+                [
+                    column("fields").into(),
+                    Expr::val(name).into(),
+                    Expr::val("lax $.target_item").into(),
+                ],
+            ))
         } else {
             comment
         })
