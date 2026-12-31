@@ -102,6 +102,86 @@ pub fn settings_of(field: &Value) -> BTreeMap<String, Value> {
     out
 }
 
+/// Whether two field definitions say the same, whatever either records of a
+/// declaration, and whatever a stored one leaves to a default.
+fn same_field(one: &Value, other: &Value) -> bool {
+    settings_of(&normalized(one)) == settings_of(&normalized(other))
+}
+
+/// Whether `field` is as its plugin last declared it, by the field's own record;
+/// `false` for one with no record, which no plugin declared.
+fn as_recorded(field: &Value) -> bool {
+    field
+        .get("settings")
+        .and_then(|s| s.get(KEY))
+        .is_some_and(|record| same_field(field, record))
+}
+
+/// The `fields` of a type's `settings`, by name; `None` when one has no name or
+/// two share one, which no writer stores.
+fn fields_by_name(settings: &Value) -> Option<BTreeMap<&str, &Value>> {
+    let list = match settings.get("fields") {
+        Some(fields) => fields.as_array()?.as_slice(),
+        None => &[],
+    };
+    let named: Option<BTreeMap<&str, &Value>> = list
+        .iter()
+        .map(|f| Some((f.get(NAME)?.as_str()?, f)))
+        .collect();
+    named.filter(|by_name| by_name.len() == list.len())
+}
+
+/// The keys of a type's `settings` but its fields and its record.
+fn other_settings(settings: &Value) -> BTreeMap<&String, &Value> {
+    settings
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| *key != "fields" && *key != KEY)
+        .collect()
+}
+
+/// Whether the stored `settings` of a type are the `shipped` ones and nobody's
+/// edit. The fields are compared by name: a merge keeps the stored order and
+/// adds a plugin's new field at the end, and leaves a field the plugin no
+/// longer declares, which counts as shipped while it is as last declared.
+pub fn as_shipped(settings: &Value, shipped: &Value) -> bool {
+    let (Some(stored), Some(wanted)) = (fields_by_name(settings), fields_by_name(shipped)) else {
+        return false;
+    };
+    other_settings(settings) == other_settings(shipped)
+        && wanted
+            .iter()
+            .all(|(name, field)| stored.get(name).is_some_and(|f| same_field(f, field)))
+        && stored
+            .iter()
+            .all(|(name, field)| wanted.contains_key(name) || as_recorded(field))
+}
+
+/// Whether a stored type is as its plugin last declared it, by the records it
+/// holds alone: an unedited type of a plugin that is disabled, or was updated
+/// since. `false` for a type with no record.
+pub fn as_last_declared(stored: Stored<'_>) -> bool {
+    let Some(record) = stored.settings.get(KEY) else {
+        return false;
+    };
+    let says = |key: &str| record.get(key).and_then(Value::as_str);
+    let Some(fields) = fields_by_name(stored.settings) else {
+        return false;
+    };
+    let declared = record.get("fields").and_then(Value::as_array);
+    Some(stored.label) == says("label")
+        && stored.description == says("description")
+        && stored.title_label == says("title_label").or(Some(DEFAULT_TITLE_LABEL))
+        && other_settings(stored.settings).is_empty()
+        && fields.values().all(|field| as_recorded(field))
+        // One the plugin declares and somebody deleted is an edit.
+        && declared
+            .into_iter()
+            .flatten()
+            .all(|name| name.as_str().is_some_and(|name| fields.contains_key(name)))
+}
+
 /// The field definition `paths` describe, named `name`.
 fn assemble(name: &Value, paths: &BTreeMap<String, Value>) -> Value {
     let mut field = Map::new();

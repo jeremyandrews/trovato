@@ -326,7 +326,7 @@ async fn media_rows<'e, E: sqlx::PgExecutor<'e>>(
          FROM unnest($1::uuid[], $2::uuid[]) AS w(tenant_id, id) \
          JOIN item i ON i.id = w.id AND i.tenant_id = w.tenant_id AND i.stage_id = $3 \
          JOIN item_kind k ON k.code = i.kind AND k.name = $4 \
-         JOIN item_type t ON t.type = i.type AND t.settings #>> '{media,source}' = $5 \
+         JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON t.settings #>> '{media,source}' = $5 \
          CROSS JOIN LATERAL (SELECT i.fields -> (t.settings #>> '{media,source_field}')) AS s(v) \
          JOIN file_managed f ON f.media_id = i.id AND f.tenant_id = i.tenant_id \
               AND f.status = 1 \
@@ -723,12 +723,13 @@ pub async fn image_type<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
 ) -> anyhow::Result<Option<(String, MediaTypeSettings)>> {
     let row: Option<(String, Value)> = sqlx::query_as(
-        "SELECT type, settings FROM item_type \
+        "SELECT type, settings FROM item_types_of($3) \
          WHERE kind = $1 AND settings #>> '{media,source}' = $2 \
          ORDER BY type <> $2, type LIMIT 1",
     )
     .bind(MEDIA_KIND)
     .bind(IMAGE_SOURCE)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(executor)
     .await?;
     Ok(row.and_then(|(name, settings)| Some((name, MediaTypeSettings::of(&settings)?))))

@@ -146,6 +146,10 @@ pub fn run_test<F: std::future::Future<Output = ()>>(f: F) {
     // Every test client reaches for the process default TLS provider; a test that
     // builds one before any app has started would panic with "No provider set".
     trovato_kernel::tls::install_crypto_provider();
+    // On the heap: in a debug build each frame between here and the first poll
+    // holds a copy of the body, which for a long test took a quarter of a
+    // megabyte of the 2 MiB a test's thread has, and a page needs the rest.
+    let f = Box::pin(f);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SHARED_RT.block_on(f)));
     run_deferred_cleanups();
     if let Err(payload) = outcome {
@@ -864,11 +868,7 @@ impl TestApp {
     /// registry, so deleting only the row would leave this app advertising a
     /// type that no longer exists.
     pub async fn cleanup_content_type(&self, machine_name: &str) {
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(machine_name)
-            .execute(&self.db)
-            .await
-            .ok();
+        delete_main_sites_type(&self.db, machine_name).await;
         self.state.content_types().invalidate(machine_name);
     }
 
@@ -883,10 +883,7 @@ impl TestApp {
         let registry = std::sync::Arc::clone(self.state.content_types());
         let machine_name = machine_name.to_string();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(&machine_name)
-                .execute(&pool)
-                .await;
+            delete_main_sites_type(&pool, &machine_name).await;
             registry.invalidate(&machine_name);
         });
     }
@@ -904,28 +901,63 @@ impl TestApp {
     /// the duplicate now, so the second add fails rather than accumulating; the
     /// field still has to go away again, which is what this does.
     pub async fn restore_content_type_on_exit(&self, machine_name: &str) {
-        let row: Option<(String, Option<String>, serde_json::Value)> =
-            sqlx::query_as("SELECT label, description, settings FROM item_type WHERE type = $1")
-                .bind(machine_name)
-                .fetch_optional(&self.db)
-                .await
-                .unwrap_or_else(|e| panic!("read '{machine_name}' before changing it: {e}"));
+        use trovato_kernel::models::ItemType;
+        use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 
-        let Some((label, description, settings)) = row else {
+        let read = "read the type before changing it";
+        let shared = ItemType::find_shared(&self.db, machine_name)
+            .await
+            .expect(read);
+        let own = ItemType::find_own(&self.db, DEFAULT_TENANT_ID, machine_name)
+            .await
+            .expect(read);
+        if shared.is_none() && own.is_none() {
             // No such type yet: removing it again is the right restoration.
             self.cleanup_content_type_on_exit(machine_name);
             return;
-        };
+        }
 
         let registry = std::sync::Arc::clone(self.state.content_types());
+        let pool = self.db.clone();
         let machine_name = machine_name.to_string();
         defer_cleanup(move || async move {
-            // `replace` overwrites the row AND refreshes the cached
-            // definition, which is what makes this a restoration rather than
-            // half of one.
-            let _ = registry
-                .replace(&machine_name, &label, description.as_deref(), settings)
+            // The main site's copy, made by its first change, goes again, unless
+            // it had one; and the shared row is as it was, whatever wrote it.
+            if let Some(row) = shared.map(|row| row.item_type) {
+                let _ = sqlx::query(
+                    "UPDATE item_type SET label = $2, description = $3, settings = $4 \
+                     WHERE type = $1",
+                )
+                .bind(&machine_name)
+                .bind(row.label)
+                .bind(row.description)
+                .bind(row.settings)
+                .execute(&pool)
                 .await;
+            }
+            let _ = match own {
+                Some(row) => {
+                    sqlx::query(
+                        "UPDATE site_item_type SET label = $3, description = $4, settings = $5 \
+                         WHERE type = $1 AND tenant_id = $2",
+                    )
+                    .bind(&machine_name)
+                    .bind(DEFAULT_TENANT_ID)
+                    .bind(row.label)
+                    .bind(row.description)
+                    .bind(row.settings)
+                    .execute(&pool)
+                    .await
+                }
+                None => {
+                    sqlx::query("DELETE FROM site_item_type WHERE type = $1 AND tenant_id = $2")
+                        .bind(&machine_name)
+                        .bind(DEFAULT_TENANT_ID)
+                        .execute(&pool)
+                        .await
+                }
+            };
+            let _ = registry.reload_from_db().await;
         });
     }
 
@@ -2505,6 +2537,74 @@ pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
     )
     .await
     .expect("the deleted user account")
+}
+
+/// Make the item type `name`, which a test wrote on the main site, one the
+/// kernel ships: every site reads it, where one the main site writes is a
+/// template that no other site reads.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn ship_type(pool: &sqlx::PgPool, name: &str) {
+    sqlx::query("UPDATE item_type SET template = FALSE WHERE type = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("ship an item type");
+}
+
+/// Delete the type `name` a test made, whichever kind of row it is, with its
+/// grants: [`ItemType::delete`](trovato_kernel::models::ItemType::delete)
+/// deletes what the main site wrote and refuses what the code ships, which a
+/// test's type counts as after `replace`, an upsert or [`ship_type`]. Whether
+/// there was one.
+///
+/// # Errors
+///
+/// When the type has items, or a statement fails.
+pub async fn remove_type(pool: &sqlx::PgPool, name: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    // The locks of `ItemType::delete`, in its order.
+    for sql in [
+        "SELECT pg_advisory_xact_lock_shared(96, 1)",
+        "SELECT 1 FROM item_type WHERE type = $1 FOR UPDATE",
+    ] {
+        let query = sqlx::query(sql);
+        let query = if sql.contains("$1") {
+            query.bind(name)
+        } else {
+            query
+        };
+        query.execute(&mut *tx).await?;
+    }
+    let mut gone = 0;
+    for sql in [
+        "DELETE FROM site_item_type WHERE type = $1 \
+         AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        "DELETE FROM item_type WHERE type = $1",
+    ] {
+        gone += sqlx::query(sql)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    trovato_kernel::models::Role::revoke_type_permissions(&mut *tx, name, None).await?;
+    tx.commit().await?;
+    Ok(gone > 0)
+}
+
+/// Delete the main site's type `machine_name`: its own, and the shared row a test
+/// made for it.
+async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {
+    for sql in [
+        "DELETE FROM site_item_type WHERE type = $1 \
+         AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        "DELETE FROM item_type WHERE type = $1",
+    ] {
+        let _ = sqlx::query(sql).bind(machine_name).execute(pool).await;
+    }
 }
 
 #[cfg(test)]

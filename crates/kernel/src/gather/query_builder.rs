@@ -19,8 +19,9 @@ use super::types::{
 use crate::content::translation::{self, Parts};
 use crate::tap::UserContext;
 use sea_query::{
-    Alias, Asterisk, Cond, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query,
-    SelectStatement, SimpleExpr, extension::postgres::PgExpr,
+    Alias, Asterisk, Cond, Expr, ExprTrait, Func, Iden, IntoIden, IntoTableRef, Order,
+    PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, TableRef,
+    extension::postgres::PgExpr,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -351,6 +352,27 @@ impl GatherQueryBuilder {
         sql
     }
 
+    /// The base table to select from.
+    fn base(&self) -> TableRef {
+        self.table(&self.definition.base_table)
+    }
+
+    /// The table `name` to read rows of: for the item types, those the site
+    /// reads ([`crate::models::item_type`]), which no plain read of the table
+    /// answers.
+    fn table(&self, name: &str) -> TableRef {
+        if name != "item_type" {
+            return Alias::new(name).into_table_ref();
+        }
+        let site = self
+            .join_tenant_id
+            .unwrap_or_else(crate::tenant_scope::write_tenant);
+        TableRef::FunctionCall(
+            Func::cust(Alias::new("item_types_of")).arg(site),
+            Alias::new(name).into_iden(),
+        )
+    }
+
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {
@@ -366,7 +388,7 @@ impl GatherQueryBuilder {
         self.add_select_fields(&mut query);
 
         // FROM base table
-        query.from(Alias::new(&self.definition.base_table));
+        query.from(self.base());
 
         // Translation overlay: LEFT JOIN the translations when language is set
         self.add_translation_join(&mut query);
@@ -424,7 +446,7 @@ impl GatherQueryBuilder {
         query.expr(Expr::col(Asterisk).count());
 
         // FROM base table
-        query.from(Alias::new(&self.definition.base_table));
+        query.from(self.base());
 
         // Translation overlay does not affect COUNT — the JOIN does not
         // change the number of rows (it's a LEFT JOIN matched on item_id
@@ -1092,7 +1114,7 @@ impl GatherQueryBuilder {
             if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
-                    Alias::new(&rel.target_table),
+                    self.table(&rel.target_table),
                     Alias::new(&rel.name),
                     on_condition,
                 );
@@ -1106,7 +1128,7 @@ impl GatherQueryBuilder {
                 }
                 query.join_as(
                     join_type,
-                    Alias::new(&rel.target_table),
+                    self.table(&rel.target_table),
                     Alias::new(&rel.name),
                     on,
                 );
@@ -1189,7 +1211,7 @@ impl GatherQueryBuilder {
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
-        sub.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        sub.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
         sub.and_where(
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
                 Alias::new(
@@ -1328,7 +1350,7 @@ impl GatherQueryBuilder {
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
             key.clone(),
         );
-        keys.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        keys.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
         for predicate in self.relationship_predicates(rel) {
             keys.and_where(predicate);
         }
@@ -1743,14 +1765,7 @@ impl GatherQueryBuilder {
                 let tsquery = terms.join(" & ");
                 // Use parameterized query to prevent SQL injection
                 let table = &self.definition.base_table;
-                let query = "to_tsquery('english', $1)";
-                let mut sql = format!("{table}.search_vector @@ {query}");
-                // On a site's own host, not by a field its owner limited.
-                if table == "item"
-                    && let Some(limit) = crate::search::site_limits::listing_condition(table, query)
-                {
-                    sql = format!("({sql} AND {limit})");
-                }
+                let sql = format!("{table}.search_vector @@ to_tsquery('english', $1)");
                 Some(Expr::cust_with_values(sql, [tsquery]))
             }
             // Category operators - these need special handling with subqueries

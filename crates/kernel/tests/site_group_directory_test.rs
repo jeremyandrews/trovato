@@ -25,8 +25,8 @@ use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -242,7 +242,7 @@ async fn doc_type(app: &'static TestApp) -> String {
             .bind(&t)
             .execute(&db)
             .await;
-        let _ = ItemType::delete(&db, &t).await;
+        let _ = common::remove_type(&db, &t).await;
     });
     app.state
         .content_types()
@@ -298,7 +298,7 @@ async fn network_type(app: &'static TestApp, t: GroupType) {
             .bind(&name)
             .execute(&db)
             .await;
-        let _ = ItemType::delete(&db, &name).await;
+        let _ = common::remove_type(&db, &name).await;
     });
     app.state
         .groups()

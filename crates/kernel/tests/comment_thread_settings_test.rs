@@ -483,7 +483,7 @@ fn the_content_type_form_saves_comment_settings() {
         assert!(response.status().is_redirection(), "{}", response.status());
 
         let settings: serde_json::Value =
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(&item_type)
                 .fetch_one(&app.db)
                 .await
