@@ -739,6 +739,12 @@ fn read_rows(app: &TestApp, b: &SiteB) -> Vec<Row> {
             Expect::Absent,
         ),
         row(
+            "the pages a menu link may lead to",
+            Method::GET,
+            format!("/admin/structure/menus/main/pages?type=&q={marker}"),
+            Expect::Absent,
+        ),
+        row(
             "comment list on a B item",
             Method::GET,
             format!("/api/v1/item/{item}/comments"),
