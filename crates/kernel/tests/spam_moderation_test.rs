@@ -933,8 +933,9 @@ fn the_manifest_declares_the_interfaces_the_flow_needs() {
 
 /// What a comment's type adds and everybody is shown is judged with the
 /// comment: an advertisement there reaches the classifier, a field only some
-/// roles see does not, and one put there after the job was queued is not
-/// published on a verdict about other text.
+/// roles see does not, nor a link the kernel says a visitor is not shown, and
+/// one put there after the job was queued is not published on a verdict about
+/// other text.
 #[test]
 fn the_fields_everybody_sees_are_judged_with_the_comment() {
     serial(async {
@@ -942,6 +943,7 @@ fn the_fields_everybody_sees_are_judged_with_the_comment() {
         clean_queue(&pool).await;
         let disp = dispatcher();
         let mut made = Vec::new();
+        let hidden = uuid::Uuid::now_v7();
         for place in [
             serde_json::json!("Casino at example.com"),
             serde_json::Value::Null,
@@ -950,9 +952,14 @@ fn the_fields_everybody_sees_are_judged_with_the_comment() {
             let mut fields = serde_json::json!({
                 "note": { "value": "Loans at example.org", "format": "filtered_html" },
                 "mood": "kept from most",
+                "links": [
+                    { "target_item": hidden, "title": "Merger with Acme" },
+                    { "target_item": uuid::Uuid::now_v7(), "title": "Open to all" },
+                ],
+                "near": hidden,
             });
             if !place.is_null() {
-                fields["place"] = place;
+                fields["place"] = place.clone();
             }
             sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
                 .bind(id)
@@ -963,7 +970,9 @@ fn the_fields_everybody_sees_are_judged_with_the_comment() {
             let comment = serde_json::json!({
                 "id": id, "item_id": uuid::Uuid::now_v7(), "author_id": uuid::Uuid::nil(),
                 "body": SEEDED_BODY, "status": STATUS_PENDING, "fields": fields,
-                "public_fields": ["note", "place"],
+                "public_fields": {
+                    "note": fields["note"], "place": place, "links": [{ "title": "Open to all" }],
+                },
             });
             let state = background_state(&pool, disp.runtime().clone());
             disp.dispatch_to_plugin("tap_comment_insert", &comment.to_string(), PLUGIN, state)
@@ -980,7 +989,10 @@ fn the_fields_everybody_sees_are_judged_with_the_comment() {
             .expect("add to the comment");
         let jobs = serde_json::json!(queued_jobs(&pool).await).to_string();
         assert!(jobs.contains("Casino") && jobs.contains("Loans"), "{jobs}");
-        assert!(!jobs.contains("kept from most"), "{jobs}");
+        assert!(jobs.contains("Open to all"), "{jobs}");
+        for kept in ["kept from most", "Merger", &hidden.to_string()] {
+            assert!(!jobs.contains(kept), "{kept}: {jobs}");
+        }
 
         let drained = pool.clone();
         with_stub_provider(&pool, Some("publish"), move |seen| async move {
@@ -994,7 +1006,9 @@ fn the_fields_everybody_sees_are_judged_with_the_comment() {
                 asked.contains("Casino") && asked.contains("Loans"),
                 "{asked}"
             );
-            assert!(!asked.contains("kept from most"), "{asked}");
+            for kept in ["kept from most", "Merger", &hidden.to_string()] {
+                assert!(!asked.contains(kept), "{kept}: {asked}");
+            }
             assert_eq!(comment_status(&pool, made[0]).await, STATUS_PUBLISHED);
             assert_eq!(
                 comment_status(&pool, made[1]).await,

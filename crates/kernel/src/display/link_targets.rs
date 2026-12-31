@@ -128,6 +128,25 @@ pub(crate) fn drop_hidden(
     });
 }
 
+/// Take the item out of every link of `fields` to one, which leaves its text, and
+/// a link without a text of its own altogether: for a reader who is to know what
+/// is said and not what it leads to.
+pub(crate) fn without_ids(fields: &mut Value, definitions: &[FieldDefinition]) {
+    each_link(fields, definitions, |value| {
+        let Some(link) = value
+            .as_object_mut()
+            .filter(|l| l.contains_key("target_item"))
+        else {
+            return true;
+        };
+        link.remove("target_item");
+        ["uri", "title"].iter().any(|part| {
+            let text = link.get(*part).and_then(Value::as_str);
+            text.is_some_and(|text| !text.trim().is_empty())
+        })
+    });
+}
+
 /// The items `ids` that `viewer` may view.
 async fn shown_items(items: &ItemService, viewer: &UserContext, ids: &BTreeSet<Uuid>) -> Vec<Item> {
     // The page is drawn again when one of them changes, one that is not shown

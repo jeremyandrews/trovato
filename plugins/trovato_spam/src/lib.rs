@@ -24,8 +24,9 @@
 //!    provider to classify the subject, the body and the text of the fields the
 //!    comment's type adds, and saves the verdict through the item service, as any
 //!    change of a comment's status is saved. A field that only some roles are
-//!    shown is not judged: its text is neither queued nor sent to the provider,
-//!    and what it holds is for the people who may see it to moderate.
+//!    shown, and a link to an item a visitor may not open, are not judged: their
+//!    text is neither queued nor sent to the provider, and what they hold is for
+//!    the people who may see it to moderate.
 //!
 //! # Failure posture: closed, into the review queue
 //!
@@ -60,6 +61,7 @@
 //! inferred.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{Value, json};
 use trovato_sdk::host_errors::ERR_ITEM_CHANGED;
@@ -197,24 +199,64 @@ fn job_of(id: &str, comment: &Value) -> Value {
         "subject": comment.get("subject"),
         "body": comment.get("body"),
         "fields": public_texts(comment),
+        "seal": seal_of(public_values(comment).map(|(name, _)| name), |name| {
+            comment.get("fields").and_then(|fields| fields.get(name))
+        }),
         "status_at_insert": comment.get("status"),
     })
 }
 
-/// The text of each field the comment's type adds and everybody is shown
-/// (`public_fields`), an empty one for a field the comment holds nothing in: so
-/// what is put there later is seen not to have been judged.
+/// What everybody is shown of the fields the comment's type adds: the kernel's
+/// answer (`public_fields`), which leaves out a field limited to some roles, a
+/// link to an item a visitor may not open, and the ids.
+fn public_values(comment: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    let values = comment.get("public_fields").and_then(Value::as_object);
+    values.into_iter().flatten()
+}
+
+/// The text of each of those fields, an empty one for a field that shows
+/// nothing.
 fn public_texts(comment: &Value) -> BTreeMap<String, String> {
-    let names = comment.get("public_fields").and_then(Value::as_array);
-    names
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|name| {
-            let value = comment.get("fields").and_then(|f| f.get(name));
-            (name.to_string(), text_of(value.unwrap_or(&Value::Null)))
-        })
+    public_values(comment)
+        .map(|(name, value)| (name.clone(), text_of(value)))
         .collect()
+}
+
+/// A number that says what the fields named hold, with what a visitor is not
+/// shown of them: so an edit since is seen, of a link that was not judged too,
+/// without its text in the job. `None` when no field is named.
+fn seal_of<'a>(
+    names: impl Iterator<Item = &'a String>,
+    held: impl Fn(&str) -> Option<&'a Value>,
+) -> Option<u64> {
+    fn add(value: &Value, hasher: &mut DefaultHasher) {
+        match value {
+            Value::Null => 0u8.hash(hasher),
+            Value::Array(values) => {
+                (1u8, values.len()).hash(hasher);
+                values.iter().for_each(|v| add(v, hasher));
+            }
+            Value::Object(parts) => {
+                let sorted: BTreeMap<&String, &Value> = parts.iter().collect();
+                (2u8, sorted.len()).hash(hasher);
+                for (key, value) in sorted {
+                    key.hash(hasher);
+                    add(value, hasher);
+                }
+            }
+            Value::String(text) => (3u8, text).hash(hasher),
+            // The database may write a number otherwise than it was sent.
+            Value::Bool(_) | Value::Number(_) => 4u8.hash(hasher),
+        }
+    }
+    let mut hasher = DefaultHasher::new();
+    let mut any = false;
+    for name in names {
+        any = true;
+        name.hash(&mut hasher);
+        add(held(name).unwrap_or(&Value::Null), &mut hasher);
+    }
+    any.then(|| hasher.finish())
 }
 
 /// The words of a field's value, one a line: every text in it but what says how
@@ -400,6 +442,8 @@ struct Words {
     body: String,
     /// By name; none in a job queued before the fields were judged.
     fields: BTreeMap<String, String>,
+    /// What those fields held ([`seal_of`]).
+    seal: Option<u64>,
 }
 
 impl Words {
@@ -413,19 +457,17 @@ impl Words {
                 .get("fields")
                 .and_then(|fields| serde_json::from_value(fields.clone()).ok())
                 .unwrap_or_default(),
+            seal: job.get("seal").and_then(Value::as_u64),
         }
     }
 
     /// Whether they are what the comment says now: its title, its body's text
-    /// and the text of each field judged.
+    /// and what each field judged holds.
     fn are_of(&self, item: &Item) -> bool {
         let body = item.fields.get("body").and_then(|body| body.get("value"));
         self.subject.as_ref().is_none_or(|s| *s == item.title)
             && body.and_then(Value::as_str).unwrap_or_default() == self.body
-            && self.fields.iter().all(|(name, text)| {
-                let now = item.fields.get(name).map(text_of).unwrap_or_default();
-                now == *text
-            })
+            && self.seal == seal_of(self.fields.keys(), |name| item.fields.get(name))
     }
 
     fn is_empty(&self) -> bool {
@@ -608,10 +650,18 @@ mod tests {
         let mut said = json!({
             "id": "c1",
             "body": "",
-            "public_fields": ["note", "place", "links", "rating"],
+            "public_fields": {
+                "note": { "value": "Cheap pills", "format": "filtered_html" },
+                "place": null,
+                "links": [{ "uri": "https://example.com/casino", "title": "Play" }],
+                "rating": 5,
+            },
             "fields": {
                 "note": { "value": "Cheap pills", "format": "filtered_html" },
-                "links": [{ "uri": "https://example.com/casino", "title": "Play" }],
+                "links": [
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-hidden", "title": "Merger with Acme" },
+                ],
                 "rating": 5,
                 "secret": "kept",
             },
@@ -626,6 +676,9 @@ mod tests {
                 "rating": "",
             })
         );
+        for kept in ["Merger", "0190-hidden", "secret"] {
+            assert!(!job.to_string().contains(kept), "{kept}: {job}");
+        }
         let words = Words::of_job(&job);
         assert!(!words.is_empty());
         let prompt = classification_prompt(&job, &words);
@@ -637,8 +690,34 @@ mod tests {
             stored.fields.insert(name.clone(), value.take());
         }
         assert!(words.are_of(&stored));
-        stored.fields.insert("place".into(), json!("Casino"));
-        assert!(!words.are_of(&stored));
+        // What is not judged is not said to be so, and a change of it is seen.
+        stored.fields.insert("secret".into(), json!("other"));
+        assert!(words.are_of(&stored));
+        for (field, value) in [
+            ("place", json!("Casino")),
+            (
+                "links",
+                json!([
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-hidden", "title": "Casino" },
+                ]),
+            ),
+            (
+                "links",
+                json!([
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-open", "title": "Merger with Acme" },
+                ]),
+            ),
+        ] {
+            let was = stored.fields.insert(field.into(), value);
+            assert!(!words.are_of(&stored), "{field}");
+            match was {
+                Some(was) => stored.fields.insert(field.into(), was),
+                None => stored.fields.remove(field),
+            };
+        }
+        assert!(words.are_of(&stored));
     }
 
     #[test]

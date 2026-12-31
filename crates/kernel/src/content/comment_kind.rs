@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use tracing::{debug, info};
+use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use super::comment_fields;
@@ -389,10 +390,14 @@ impl CommentItem {
         }
     }
 
-    /// The JSON the comment taps are sent: the comment, the fields its type adds
-    /// under `fields` when it holds any, and `public`, the names of those the
-    /// type shows everybody, under `public_fields` when it adds any.
-    fn payload(&self, public: Option<Vec<String>>) -> serde_json::Result<String> {
+    /// The JSON the comment taps are sent: the comment, `fields`, what it holds in
+    /// those its type adds, when it holds any, and `public`, what everybody is
+    /// shown of them, under `public_fields` when the type adds any.
+    fn payload(
+        &self,
+        fields: &Map<String, Value>,
+        public: Option<Map<String, Value>>,
+    ) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct Payload<'a> {
             #[serde(flatten)]
@@ -400,11 +405,11 @@ impl CommentItem {
             #[serde(skip_serializing_if = "Map::is_empty")]
             fields: &'a Map<String, Value>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            public_fields: Option<Vec<String>>,
+            public_fields: Option<Map<String, Value>>,
         }
         serde_json::to_string(&Payload {
             comment: &self.comment,
-            fields: &self.fields,
+            fields,
             public_fields: public,
         })
     }
@@ -2271,6 +2276,12 @@ impl ItemService {
         if let Some(Value::Object(sent)) = &input.fields {
             let mut added = sent.clone();
             added.retain(|name, _| !comment_fields::OWN.contains(&name.as_str()));
+            // Nobody may see what is held under the name of no field, which says
+            // nothing of who may write it.
+            let names: Vec<String> = added.keys().cloned().collect();
+            for name in self.undeclared_on_a_comment(&item.item_type, &names).await {
+                added.remove(&name);
+            }
             self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])
                 .await?;
         }
@@ -2711,9 +2722,10 @@ impl ItemService {
     }
 
     /// Send a comment to one of the comment taps, as a comment of the
-    /// `comment` table was sent, with the fields its type adds under `fields`, and to the item tap of the same moment for
-    /// the plugins that hear of comment items ([`super::item_taps`]), as the
-    /// item it is.
+    /// `comment` table was sent, with the fields its type adds under `fields`
+    /// and what everybody is shown of them under `public_fields`, and to the item
+    /// tap of the same moment for the plugins that hear of comment items
+    /// ([`super::item_taps`]), as the item it is.
     async fn dispatch_comment_tap(
         &self,
         tap: &str,
@@ -2722,8 +2734,23 @@ impl ItemService {
     ) -> Result<()> {
         // Nothing is asked for a payload no plugin is sent.
         if self.inner.dispatcher.registry().has_tap(tap) {
-            let public = self.public_fields_of(&comment.item_type).await;
-            let json = comment.payload(public).context("serialize comment")?;
+            // Of a type that cannot be read a plugin is told no added field, and
+            // nothing of who sees them.
+            let definition = self.definition_of(&comment.item_type).await;
+            let definition = definition.unwrap_or_else(|e| {
+                let item_type = comment.item_type.as_str();
+                tracing::error!(error = %e, item_type, "failed to read a comment type");
+                None
+            });
+            let definition = definition.and_then(comment_fields::extra_definition);
+            let added = definition.map(|d| d.fields).unwrap_or_default();
+            let mut fields = comment.fields.clone();
+            fields.retain(|name, _| added.iter().any(|f| f.field_name == *name));
+            let public = self.public_values(comment, &added).await;
+            let public = (!added.is_empty()).then_some(public);
+            let json = comment
+                .payload(&fields, public)
+                .context("serialize comment")?;
             self.dispatch_write_tap(tap, &json, user).await;
         }
         let comment = &comment.comment;
@@ -2744,28 +2771,86 @@ impl ItemService {
         Ok(())
     }
 
-    /// The fields the comment type `item_type` adds that a visitor with no
-    /// permission is shown, in the type's order: one limited to some roles is not
-    /// among them. `None` when it adds none, or cannot be read: a plugin is then
-    /// told nothing of who sees them.
-    async fn public_fields_of(&self, item_type: &str) -> Option<Vec<String>> {
-        let definition = match self.definition_of(item_type).await {
-            Ok(found) => comment_fields::extra_definition(found?)?,
-            Err(e) => {
-                tracing::error!(error = %e, item_type, "failed to read a comment type");
-                return None;
+    /// A visitor of the request's site who is not signed in, with what the
+    /// anonymous role holds there; with nothing where that cannot be read, who is
+    /// shown no more.
+    async fn a_visitor(&self) -> UserContext {
+        use crate::models::Role;
+        let site = crate::tenant_scope::tenant()
+            .filter(|site| *site != crate::models::tenant::DEFAULT_TENANT_ID);
+        let held = match site {
+            Some(site) => Role::site_anonymous_permissions(&self.inner.pool, site).await,
+            None => {
+                let role = crate::models::role::well_known::ANONYMOUS_ROLE_ID;
+                Role::get_permissions(&self.inner.pool, role).await
             }
         };
-        let mut names: Vec<String> = definition
-            .fields
-            .into_iter()
-            .map(|f| f.field_name)
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = held.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "failed to read what a visitor may do");
+            Vec::new()
+        });
+        visitor
+    }
+
+    /// What a visitor who is not signed in is shown of the fields `added` that
+    /// the type of `comment` adds, value by value: a field limited to some roles is
+    /// not in it, one that holds nothing for a visitor to see is null, and a link
+    /// to an item they may not open is left out, its text included. No id is told:
+    /// a link to an item has its text alone, and a reference to an item or a tag,
+    /// which has none, is not in it at all.
+    async fn public_values(
+        &self,
+        comment: &CommentItem,
+        added: &[FieldDefinition],
+    ) -> Map<String, Value> {
+        use crate::display::link_targets;
+        let added: Vec<FieldDefinition> = added
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.field_type,
+                    FieldType::RecordReference(_) | FieldType::CategoryReference(_)
+                )
+            })
+            .cloned()
             .collect();
+        let names: Vec<String> = added.iter().map(|f| f.field_name.clone()).collect();
+        if names.is_empty() {
+            return Map::new();
+        }
+        let visitor = self.a_visitor().await;
         let may = self
-            .field_access_decisions(&UserContext::anonymous(), item_type, &names, "view")
+            .field_access_decisions(&visitor, &comment.item_type, &names, "view")
             .await;
-        names.retain(|name| may.get(name) != Some(&false));
-        Some(names)
+        let public: Map<String, Value> = names
+            .into_iter()
+            .filter(|name| may.get(name) != Some(&false))
+            .map(|name| {
+                let value = comment.fields.get(&name).cloned().unwrap_or_default();
+                (name, value)
+            })
+            .collect();
+        let mut public = Value::Object(public);
+        let mut named = BTreeSet::new();
+        link_targets::named(&public, &added, &mut named);
+        if !named.is_empty() {
+            let shown = link_targets::viewable(self, &visitor, &named).await;
+            link_targets::drop_hidden(&mut public, &added, &shown);
+        }
+        link_targets::without_ids(&mut public, &added);
+        let Value::Object(mut values) = public else {
+            return Map::new();
+        };
+        for field in &added {
+            // One whose links are all left out is as one that holds nothing.
+            if may.get(&field.field_name) != Some(&false) {
+                values
+                    .entry(field.field_name.clone())
+                    .or_insert(Value::Null);
+            }
+        }
+        values
     }
 
     /// What follows a committed write: the host's pages are out of date, the
