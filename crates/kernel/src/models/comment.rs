@@ -524,14 +524,15 @@ pub(crate) const VOTE_IS_ON_SITE_SQL: &str = "EXISTS (SELECT 1 FROM item c \
 
 /// The comments of account `$1`, on site `$2` or on every site when it is
 /// NULL, as the account's data export reads them: one JSON object a row, with
-/// everything in the fields its type adds. The export gives of those only what
-/// the account may see ([`EXPORT_FIELDS_SQL`]).
-pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,tenant_id,type,host_id AS item_id,(fields->>'parent')::uuid AS parent_id,NULLIF(title,'') AS subject,COALESCE(fields->'body'->>'value','') AS body,COALESCE(fields->'body'->>'format','filtered_html') AS body_format,NULLIF(fields-'{body,parent,tombstone}'::text[],'{}'::jsonb) AS fields,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM item WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
+/// everything in the fields its type adds, none where what is stored is no object.
+/// The export gives of those only what the account may see ([`EXPORT_FIELDS_SQL`]).
+pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,tenant_id,type,host_id AS item_id,(fields->>'parent')::uuid AS parent_id,NULLIF(title,'') AS subject,COALESCE(fields->'body'->>'value','') AS body,COALESCE(fields->'body'->>'format','filtered_html') AS body_format,NULLIF(CASE WHEN jsonb_typeof(fields)='object' THEN fields-'{body,parent,tombstone}'::text[] END,'{}'::jsonb) AS fields,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM item WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
 
 /// The names the comments of [`EXPORT_SQL`] hold something under beside a
 /// comment's own fields: one row for each site and type.
 pub(crate) const EXPORT_FIELDS_SQL: &str = "SELECT tenant_id, type, array_agg(DISTINCT name) \
-     FROM item, LATERAL jsonb_object_keys(fields - '{body,parent,tombstone}'::text[]) AS name \
+     FROM item, LATERAL jsonb_object_keys(CASE WHEN jsonb_typeof(fields)='object' \
+       THEN fields - '{body,parent,tombstone}'::text[] ELSE '{}'::jsonb END) AS name \
      WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) \
      GROUP BY tenant_id, type";
 

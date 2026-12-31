@@ -2314,6 +2314,16 @@ async fn refuse_unless_may_edit(
     Err(super::helpers::refusal_for(user, "Access denied"))
 }
 
+/// Where a comment is edited, for an item form asked for one or posted for one: its own
+/// form, which keeps from its editor what they may not see of it. `None` for any other
+/// item.
+pub(super) fn comments_own_form(item: &Item) -> Option<Response> {
+    (item.kind == crate::content::kind::COMMENT_CODE).then(|| {
+        let prefix = crate::i18n::request_language_prefix();
+        Redirect::to(&format!("{prefix}/comment/{}/edit", item.id)).into_response()
+    })
+}
+
 /// Display edit item form.
 async fn edit_item_form(
     State(state): State<AppState>,
@@ -2330,6 +2340,9 @@ async fn edit_item_form(
         .ok_or_else(|| AppError::not_found("Item"))?;
 
     Box::pin(refuse_unless_may_edit(&state, &user, &item)).await?;
+    if let Some(own) = comments_own_form(&item) {
+        return Ok(own);
+    }
 
     let content_type = state
         .content_types()
@@ -2384,6 +2397,9 @@ async fn update_item(
     // pipeline, which re-renders the form from the stored item.
     let (fields, form_state) = if request.posted.is_some() {
         refuse_unless_may_edit(&state, &user, &stored).await?;
+        if let Some(own) = comments_own_form(&stored) {
+            return Ok(own);
+        }
         let content_type = state
             .content_types()
             .get_or_load(&stored.item_type)
@@ -2420,7 +2436,20 @@ async fn update_item(
                 .await
                 .unwrap_or(false)
         {
-            check_json_fields(&content_type, request.fields.as_ref(), Some(&stored), &user)?;
+            // A comment's field that they may not edit is refused by its name when it
+            // is saved: judged here, a guess of what it holds would be told from another.
+            let mut judged = request.fields.clone();
+            if stored.kind == crate::content::kind::COMMENT_CODE
+                && let Some(fields) = judged.as_mut().and_then(|f| f.as_object_mut())
+            {
+                let names: Vec<String> = fields.keys().cloned().collect();
+                let items = state.items();
+                let may = items
+                    .accessible_fields_of(&user, &stored, &names, "edit")
+                    .await;
+                fields.retain(|name, _| may.contains(name));
+            }
+            check_json_fields(&content_type, judged.as_ref(), Some(&stored), &user)?;
             // Same refusal a plugin's `tap_form_validate` gives the HTML form,
             // for the field(s) it owns.
             validate_json_fields(&state, &user, &content_type, &request, Some(id)).await?;

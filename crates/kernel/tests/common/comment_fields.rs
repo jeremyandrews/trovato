@@ -521,3 +521,57 @@ pub async fn profile_of(app: &TestApp, account: Uuid) -> Uuid {
         .await
         .expect("the account's profile")
 }
+
+/// Every address of an item that shows something, for comment `id` and two of its
+/// versions: its own pages, the content screens' and its translations'.
+pub fn item_pages(id: Uuid, [older, newer]: [Uuid; 2]) -> Vec<String> {
+    let (item, admin) = (format!("/item/{id}"), format!("/admin/content/{id}"));
+    let translated = format!("{admin}/translate/fr");
+    vec![
+        item.clone(),
+        format!("{item}/edit"),
+        format!("{item}/delete"),
+        format!("{item}/latest"),
+        format!("{item}/revisions"),
+        format!("{item}/revisions/{older}"),
+        format!("{item}/revisions/{older}/delete"),
+        format!("{item}/revisions/compare?from={older}&to={newer}"),
+        format!("{admin}/edit"),
+        format!("{admin}/delete"),
+        format!("{admin}/clone"),
+        format!("{admin}/translate"),
+        translated.clone(),
+        format!("{translated}/delete"),
+        format!("{translated}/delete-for-good"),
+        format!("{translated}/revisions"),
+        format!("{translated}/revisions/{older}"),
+        format!("{translated}/revisions/compare?from={older}&to={newer}"),
+        format!("/api/v1/item/{id}"),
+        format!("/api/v1/item/{id}/comments"),
+        format!("/api/v1/item/{id}/translations"),
+        format!("/api/v1/item/{id}/translations/fr"),
+    ]
+}
+
+/// The versions of `item`, the oldest first.
+pub async fn versions(app: &TestApp, item: Uuid) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM item_revision WHERE item_id = $1 ORDER BY created, id")
+        .bind(item)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+/// What opens every screen of an item to a comment, beside the comment's fields.
+pub const EVERY_COMMENT: &[&str] = &[
+    "administer comments",
+    "access administration",
+    "access administration pages",
+    "administer content",
+    "edit any content",
+    "delete any content",
+    "publish content",
+    "translate content",
+    "view revisions",
+    "delete revisions",
+];

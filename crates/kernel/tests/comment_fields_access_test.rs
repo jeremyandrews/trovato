@@ -636,6 +636,21 @@ fn no_other_door_opens_onto_a_comments_field() {
             }
             assert!(!answer.html.contains(&s.word), "{uri}: {}", answer.html);
         }
+        // Nor does any screen of an item, to one who may edit every comment.
+        let change = json!({ "fields": { "body": { "value": "again", "format": "plain_text" } } });
+        let change = serde_json::from_value(change).unwrap();
+        let items = app.state.items();
+        items.update(id, change, &admin()).await.expect("a version");
+        let all = versions(app, id).await;
+        let pages = item_pages(id, [all[0], all[all.len() - 1]]);
+        let held = [COMMENTER, EVERY_COMMENT].concat();
+        let (_, editor) = account(app, "bg11p10-every", &held).await;
+        for uri in &pages {
+            let answer = get(app, &editor, uri).await;
+            assert!(!answer.html.contains(&s.word), "{uri}: {}", answer.html);
+        }
+        let compared = page(app, &s.reader.1, &pages[7]).await;
+        assert!(compared.contains("again"), "{compared}");
         // The search page repeats the words asked for, as often as it does those
         // of a search that nothing answers.
         let nothing = format!("nnn{}", suffix());
@@ -854,6 +869,31 @@ fn a_refused_write_tells_nothing_of_what_is_held() {
             let told = same(&answer.html, s.host);
             answers.entry("new").or_default().insert(told);
         }
+        // The item route's JSON, where what is held is in a format its writer may
+        // not use: a right guess is answered as a wrong one is.
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(holds)
+            .bind(json!({ &mood: sent[4] }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(holds);
+        for value in &sent {
+            for id in [holds, empty] {
+                let change = json!({ "fields": { &mood: value } });
+                let uri = format!("/item/{id}/edit");
+                let answer = send_json(app, &s.outsider.1, "POST", &uri, &change).await;
+                let told = same(&format!("{} {}", answer.status, answer.html), id);
+                answers.entry("item route").or_default().insert(told);
+            }
+        }
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(holds)
+            .bind(json!({ &mood: s.word }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(holds);
         for (door, told) in &answers {
             assert_eq!(told.len(), 1, "{door} answers one thing: {told:?}");
         }
@@ -1362,5 +1402,41 @@ fn a_gather_of_comments_beside_profiles_keeps_both_rules() {
             assert_eq!(total, json!(1), "{rows}");
             assert!(rows.contains(&row.to_string()), "{rows}");
         }
+    });
+}
+
+/// A comment whose stored fields are no object fails nobody's export: it is given
+/// without fields, and the others as they are.
+#[test]
+fn a_comment_with_broken_fields_is_exported_with_the_others() {
+    run_test(async {
+        let app = shared_app().await;
+        let made = secret_in(app, "shut").await;
+        let who = made.reader.0;
+        let mut broken = Vec::new();
+        for fields in [json!("text"), json!(7), json!(null), json!(["shut"])] {
+            let id = common::comments::Seed::new(made.host, who, "was here")
+                .store(&app.db)
+                .await;
+            sqlx::query("UPDATE item SET type = $2, fields = $3 WHERE id = $1")
+                .bind(id)
+                .bind(&made.comments)
+                .bind(fields)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            broken.push(json!(id));
+        }
+        let export = get(app, &made.reader.1, "/user/data-export.json").await;
+        assert_eq!(export.status, StatusCode::OK, "{}", export.html);
+        let export = export.json();
+        let mine = export["comments"].as_array().expect("the comments");
+        assert_eq!(mine.len(), 2 + broken.len(), "{export}");
+        for comment in mine {
+            let given = comment.get("trovato:fields");
+            let whole = !broken.contains(&comment["trovato:id"]);
+            assert_eq!(given.is_some(), whole, "{comment}");
+        }
+        assert!(export.to_string().contains(&made.word), "{export}");
     });
 }

@@ -1259,7 +1259,8 @@ pub(crate) fn admits_to_edit_form(viewer: &crate::tap::UserContext) -> bool {
 /// opened this form, admits a user to ask, and the item's own edit decision answers, on the stage's version, before any of the body is
 /// read. A user who may neither edit nor view it gets a 404, so a 403 never
 /// confirms an item they cannot see. `writing` picks the stage a save builds on
-/// rather than the one the form shows; the stage is returned.
+/// rather than the one the form shows; the stage is returned. A comment is sent to its
+/// own form, before anything posted is read.
 async fn edit_gate(
     state: &AppState,
     session: &Session,
@@ -1323,6 +1324,9 @@ async fn edit_gate(
         } else {
             render_not_found()
         });
+    }
+    if let Some(own) = super::item::comments_own_form(&item) {
+        return Err(own);
     }
     Ok((user_ctx, item, stage))
 }

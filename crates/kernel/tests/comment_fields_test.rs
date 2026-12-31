@@ -573,9 +573,11 @@ fn the_api_takes_and_refuses_the_same_values() {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         assert!(answer.json().get("fields").is_none(), "{}", answer.html);
         let uri = format!("/api/v1/item/{plain}/comments");
-        let refused = json!({ "body": "x", "fields": { "rating": 1 } });
-        let answer = send_json(app, &cookies, "POST", &uri, &refused).await;
-        assert!(answer.status.is_client_error(), "{}", answer.html);
+        for fields in [json!({ "rating": 1 }), json!("rating"), json!([1])] {
+            let refused = json!({ "body": "x", "fields": fields });
+            let answer = send_json(app, &cookies, "POST", &uri, &refused).await;
+            assert!(answer.status.is_client_error(), "{}", answer.html);
+        }
     });
 }
 
@@ -830,6 +832,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
     }
 }
 
+/// Held by each test that counts statements, for as long as it does: they share an app,
+/// and one would empty or fill its caches while another counts.
+static COUNTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The page at `path` of `site` and the statements a GET of it runs with every
 /// cache of the server empty.
 ///
@@ -843,6 +849,13 @@ async fn read_cold(
     cookies: &str,
     path: &str,
 ) -> (String, Vec<String>) {
+    let (status, html, run) = send_cold(cookies, site.get(path)).await;
+    assert_eq!(status, StatusCode::OK, "GET {path}");
+    (html, run)
+}
+
+/// The answer to `request` and the statements it runs, as [`read_cold`] counts them.
+async fn send_cold(cookies: &str, request: Request<Body>) -> (StatusCode, String, Vec<String>) {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
     let app = common::own_site::host_app();
@@ -851,15 +864,15 @@ async fn read_cold(
     let statements = Statements::default();
     let subscriber = tracing_subscriber::registry().with(statements.clone());
     let answer = app
-        .request_with_cookies(site.get(path), cookies)
+        .request_with_cookies(request, cookies)
         .with_subscriber(subscriber)
         .await;
-    assert_eq!(answer.status(), StatusCode::OK, "GET {path}");
+    let status = answer.status();
     let bytes = to_bytes(answer.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap();
     let run = statements.0.lock().unwrap().clone();
-    (String::from_utf8_lossy(&bytes).into_owned(), run)
+    (status, String::from_utf8_lossy(&bytes).into_owned(), run)
 }
 
 /// The cookies of a new account of `site` that holds what a commenter does.
@@ -903,6 +916,7 @@ async fn commenter_of(site: &common::own_site::OwnSite) -> String {
 #[test]
 fn a_page_of_fifty_comments_reads_as_often_as_one_of_two() {
     run_test(async {
+        let _counts = COUNTS.lock().await;
         let app = common::own_site::host_app();
         let site = common::own_site::own_site("p10many").await;
         let target_type = host_type(app, None).await;
@@ -1578,6 +1592,204 @@ fn a_comment_drawn_inside_an_item_shows_its_tags() {
             assert!(html.contains(&format!("Regattas {mark}")), "{what}: {html}");
             assert!(!html.contains("Mutiny"), "{what}: {html}");
         }
+    });
+}
+
+/// An item drawn inside a page through a lens shows its tags, with the same statements
+/// for one as for three, and not one its reader may not see. A page that shows of the
+/// item its label alone reads none, whatever the item holds.
+#[test]
+fn a_page_reads_the_tags_of_an_item_only_to_draw_them() {
+    use trovato_kernel::display::{lens::LensConfig, store};
+    run_test(async {
+        let _counts = COUNTS.lock().await;
+        let app = common::own_site::host_app();
+        let site = common::own_site::own_site("p10tags").await;
+        let mark = suffix();
+        let (words, theirs) = (format!("bg11p10_v{mark}"), format!("bg11p10_u{mark}"));
+        sqlx::query(
+            "INSERT INTO category (id, label, owner_type, owner_id) \
+             VALUES ($1, 'Words', NULL, NULL), ($2, 'Theirs', 'nobodys_club', '1')",
+        )
+        .bind(&words)
+        .bind(&theirs)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (pool, made) = (app.db.clone(), vec![words.clone(), theirs.clone()]);
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE kind = 2 AND category_id = ANY($1)",
+                "DELETE FROM category WHERE id = ANY($1)",
+            ] {
+                let _ = sqlx::query(sql).bind(&made).execute(&pool).await;
+            }
+        });
+        let mut tags = Vec::new();
+        for (category, label) in [
+            (&words, "Regattas"),
+            (&words, "Tides"),
+            (&words, "Winds"),
+            (&theirs, "Mutiny"),
+        ] {
+            let tag = trovato_kernel::models::CreateTag {
+                category_id: category.clone(),
+                label: format!("{label} {mark}"),
+                description: None,
+                slug: None,
+                weight: Some(0),
+                parent_ids: None,
+            };
+            let made = trovato_kernel::models::Tag::create(&app.db, tag);
+            let tag = site.within(made).await;
+            tags.push(tag.expect("make a tag").id);
+        }
+        let field = |name: &str, kind: Value, many: i32| {
+            json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+                    "cardinality": many, "settings": {} })
+        };
+        let types = app.state.content_types();
+        let quoted = host_type(app, None).await;
+        let topics = field("topics", json!({ "CategoryReference": words }), -1);
+        let whispers = field("whispers", json!({ "CategoryReference": theirs }), -1);
+        let settings = json!({ "fields": [topics, whispers] });
+        types
+            .replace(&quoted, &quoted, None, settings)
+            .await
+            .unwrap();
+        let quoting = host_type(app, None).await;
+        let quote = field("quote", json!({ "RecordReference": quoted }), 1);
+        let settings = json!({ "fields": [quote] });
+        types
+            .replace(&quoting, &quoting, None, settings)
+            .await
+            .unwrap();
+        let inner = site.within(host_of(app, &quoted, "bg11p10 quoted")).await;
+        let outer = site.within(host_of(app, &quoting, "bg11p10 quotes")).await;
+        let hold = async |item: Uuid, fields: Value| {
+            sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+                .bind(item)
+                .bind(fields)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        hold(outer, json!({ "quote": inner })).await;
+        let (pool, both) = (app.db.clone(), [quoting.clone(), quoted.clone()]);
+        defer_cleanup(move || async move {
+            for name in both {
+                let _ = store::delete(&pool, &name, "full").await;
+            }
+        });
+        let shown = async |item_type: &str, fields: Value| {
+            let config: LensConfig = serde_json::from_value(json!({ "fields": fields })).unwrap();
+            let definitions = types.get(item_type).unwrap().fields;
+            store::save(&app.db, item_type, "full", &config, &definitions)
+                .await
+                .expect("store the lens")
+                .expect("a lens the fields allow");
+        };
+        let label = |field: &str| json!({ "field": field, "look": "category_label" });
+        shown(&quoted, json!([label("topics"), label("whispers")])).await;
+        for (look, settings, drawn) in [
+            ("reference_label", json!({}), false),
+            ("reference_lens", json!({ "lens": "full" }), true),
+        ] {
+            let quote = json!({ "field": "quote", "look": look, "settings": settings });
+            shown(&quoting, json!([quote])).await;
+            let mut runs = Vec::new();
+            for held in [0, 1, 3] {
+                hold(
+                    inner,
+                    json!({ "topics": tags[..held], "whispers": [tags[3]] }),
+                )
+                .await;
+                let (html, run) = read_cold(&site, "", &format!("/item/{outer}")).await;
+                assert!(html.contains("bg11p10 quote"), "{html}");
+                assert!(!html.contains("Mutiny"), "{look}: {html}");
+                for (n, tag) in ["Regattas", "Tides", "Winds"].iter().enumerate() {
+                    let shown = html.contains(&format!("{tag} {mark}"));
+                    assert_eq!(shown, drawn && n < held, "{look}, {tag} of {held}: {html}");
+                }
+                runs.push(run);
+            }
+            // With no topic there is a whisper to ask about, so each has the batch.
+            assert_eq!(runs[1].len(), runs[2].len(), "{look}: {runs:#?}");
+            if !drawn {
+                assert_eq!(runs[0].len(), runs[2].len(), "{look}: {runs:#?}");
+                hold(inner, json!({})).await;
+                let (_, none) = read_cold(&site, "", &format!("/item/{outer}")).await;
+                assert_eq!(none.len(), runs[2].len(), "{look}: {none:#?} {runs:#?}");
+            }
+        }
+    });
+}
+
+/// A form shown again reads the titles of what was posted with as many statements for
+/// many as for a few, however often one is named.
+#[test]
+fn a_form_shown_again_reads_every_title_at_once() {
+    run_test(async {
+        let _counts = COUNTS.lock().await;
+        let app = common::own_site::host_app();
+        let site = common::own_site::own_site("p10again").await;
+        let target = host_type(app, None).await;
+        let mark = suffix();
+        let of = |name: &str, kind: Value| {
+            json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+                    "cardinality": -1, "settings": {} })
+        };
+        let near = of("near", json!({ "RecordReference": target }));
+        let topics = of("topics", json!({ "RecordReference": "category_term" }));
+        let comments = comment_type(app, &[rating(true), near, topics]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let cookies = commenter_of(&site).await;
+        let host = site.within(host_of(app, &host_name, "bg11p10 again")).await;
+        let mut items = Vec::new();
+        for n in 0..12 {
+            let title = format!("bg11p10 near{mark} {n}.");
+            items.push(site.within(host_of(app, &target, &title)).await);
+        }
+        let mut runs = Vec::new();
+        for (many, terms) in [(2, 2), (12, 60)] {
+            let html = {
+                let (status, html, _) =
+                    send_cold(&cookies, site.get(&format!("/item/{host}"))).await;
+                assert_eq!(status, StatusCode::OK, "{html}");
+                html
+            };
+            let mut body = encoded(
+                common::form_fields(&html, "comment_form"),
+                &[("body", "no rating")],
+            );
+            // Every item twice, and terms that are not there.
+            for (n, item) in items[..many].iter().chain(&items[..many]).enumerate() {
+                body.push_str(&format!("&near%5B{n}%5D={item}"));
+            }
+            for n in 0..terms {
+                body.push_str(&format!("&topics%5B{n}%5D={}", Uuid::now_v7()));
+            }
+            let request = Request::post(format!("/api/v1/item/{host}/comments"))
+                .header(header::HOST, &site.host)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(&cookies))
+                .body(Body::from(body))
+                .unwrap();
+            let (status, html, run) = send_cold(&cookies, request).await;
+            assert!(status.is_client_error(), "{status}: {html}");
+            for n in 0..many {
+                let title = format!("near{mark} {n}.");
+                assert!(html.contains(&title), "{title} of {many}: {html}");
+            }
+            runs.push(run);
+        }
+        assert_eq!(
+            runs[0].len(),
+            runs[1].len(),
+            "{:#?}\nand\n{:#?}",
+            runs[0],
+            runs[1]
+        );
     });
 }
 

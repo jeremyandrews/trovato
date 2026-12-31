@@ -1263,6 +1263,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
         let raw = common::tool_token(app, s.who).await;
         let uri = format!("/api/v1/comment/{}", s.comment);
         let edit = format!("/comment/{}/edit", s.comment);
+        let item = format!("/item/{}/edit", s.comment);
         // The comment holds `held`, with the hidden link and without it: what each
         // door answers to `sent`.
         let answers = async |s: &Linked, door: &str, held: &Value, sent: &Value| {
@@ -1288,6 +1289,12 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
                             submit(app, &s.cookies, &edit, "comment_edit", &edit, &pairs).await;
                         answer.status
                     }
+                    "the item route" => {
+                        sent["body"] = json!({ "value": "said", "format": "plain_text" });
+                        let change = json!({ "fields": sent });
+                        let answer = send_json(app, &s.cookies, "POST", &item, &change).await;
+                        answer.status
+                    }
                     _ => {
                         sent["body"] = json!({ "value": "said", "format": "plain_text" });
                         let input = json!({ "id": s.comment, "fields": sent });
@@ -1302,7 +1309,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
             told
         };
         let mut told = Vec::new();
-        for door in ["the API", "the form", "the tool"] {
+        for door in ["the API", "the form", "the tool", "the item route"] {
             for (held, sent, saves) in [
                 // The last value the writer sees goes.
                 (
@@ -1350,7 +1357,7 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
             ] {
                 let mut sent = sent;
                 sent["see"] = guessed.link.clone();
-                for door in ["the API", "the tool"] {
+                for door in ["the API", "the tool", "the item route"] {
                     let two = answers(&guessed, door, &held, &sent).await;
                     if two[0] != two[1] {
                         told.push(format!("{door}, guess {held} to {sent}: {two:?}"));
@@ -1370,9 +1377,11 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
             .await
             .expect("limit the field");
         let guess = json!({ "note": "a", "see": s.link });
-        let two = answers(&s, "the tool", &json!({ "note": "a" }), &guess).await;
-        if two[0] != two[1] {
-            told.push(format!("a guess: {two:?}"));
+        for door in ["the tool", "the item route"] {
+            let two = answers(&s, door, &json!({ "note": "a" }), &guess).await;
+            if two[0] != two[1] {
+                told.push(format!("{door}, a guess: {two:?}"));
+            }
         }
         assert!(told.is_empty(), "{told:#?}");
     });
@@ -2111,5 +2120,212 @@ fn a_form_drawn_by_the_release_before_clears_no_link() {
             }
         }
         assert!(lost.is_empty(), "{lost:#?}");
+    });
+}
+
+impl Linked {
+    /// Save the comment as an administrator, a version for each of `held`, and give
+    /// the ids of all its versions.
+    async fn saved(&self, app: &TestApp, held: &[Value]) -> Vec<Uuid> {
+        self.hold(app, json!({})).await;
+        for held in held {
+            let mut fields = json!({ "body": { "value": "said", "format": "plain_text" } });
+            for (name, value) in held.as_object().unwrap() {
+                fields[name] = value.clone();
+            }
+            let change = serde_json::from_value(json!({ "fields": fields })).unwrap();
+            let items = app.state.items();
+            let saved = items.update(self.comment, change, &admin()).await;
+            saved.expect("save").expect("the comment");
+        }
+        versions(app, self.comment).await
+    }
+
+    /// Whether `html` says anything of the link.
+    fn told(&self, html: &str) -> bool {
+        html.contains("Merger with Acme") || html.contains(&self.shut.to_string())
+    }
+}
+
+/// An item's edit forms are not a comment's: both send it to its own, which hides a
+/// link its editor may not follow, and a form, or its preview, posted to them writes
+/// nothing.
+#[test]
+fn the_item_forms_send_a_comment_to_its_own() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = Linked::new(app, json!([]), EVERY_COMMENT).await;
+        let held = json!({ "see": s.link, "note": "a" });
+        s.saved(app, &[held]).await;
+        let before = s.fields(app).await;
+        let own = format!("/comment/{}/edit", s.comment);
+        let mut wrong = Vec::new();
+        for at in [
+            format!("/item/{}/edit", s.comment),
+            format!("/admin/content/{}/edit", s.comment),
+        ] {
+            let form = get(app, &s.cookies, &at).await;
+            if s.told(&form.html) || form.status != StatusCode::SEE_OTHER || form.location != own {
+                wrong.push(format!("{at}: {} to {}", form.status, form.location));
+            }
+            for more in [None, Some(("preview", "1"))] {
+                let mut pairs = vec![("title", "Taken"), ("note", "b"), ("status", "1")];
+                pairs.extend(more);
+                let answer = submit(app, &s.cookies, &own, "comment_edit", &at, &pairs).await;
+                if s.told(&answer.html)
+                    || (answer.status, &answer.location) != (StatusCode::SEE_OTHER, &own)
+                {
+                    let (status, to) = (answer.status, answer.location);
+                    wrong.push(format!("post to {at} with {more:?}: {status} to {to}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(s.fields(app).await, before, "nothing was written");
+        let html = page(app, &s.cookies, &own).await;
+        assert!(!s.told(&html), "{html}");
+    });
+}
+
+/// Two versions of a comment are compared without the links their reader may not
+/// follow, in one of them, in both or in neither; who may open the item reads them.
+#[test]
+fn comparing_versions_of_a_comment_shows_no_hidden_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = Linked::new(app, json!([]), &["view revisions"]).await;
+        let other = json!({ "target_item": s.shut, "title": "Merger with Acme, off" });
+        let all = s
+            .saved(
+                app,
+                &[
+                    json!({ "see": s.link, "note": "first" }),
+                    json!({ "see": other, "note": "second" }),
+                    json!({ "see": null, "note": "third" }),
+                ],
+            )
+            .await;
+        let boss = administrator(app).await;
+        let last = all.len() - 1;
+        for (from, to) in [(last - 2, last - 1), (last - 1, last), (last - 2, last)] {
+            let uri = format!(
+                "/item/{}/revisions/compare?from={}&to={}",
+                s.comment, all[from], all[to]
+            );
+            let html = page(app, &s.cookies, &uri).await;
+            assert!(html.contains("first") || html.contains("third"), "{html}");
+            assert!(!s.told(&html), "{html}");
+            assert!(!html.contains(">See<"), "the field is not named: {html}");
+            let html = page(app, &boss, &uri).await;
+            assert!(s.told(&html), "{html}");
+        }
+    });
+}
+
+/// Each address of an item that a comment can enter, and the bulk actions, for one who
+/// may do everything to a comment but open the item it links to: what each answers,
+/// and none tells of the link.
+#[test]
+fn no_item_screen_tells_of_a_comments_hidden_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = Linked::new(app, json!([]), EVERY_COMMENT).await;
+        let held = |note: &str| json!({ "see": s.link, "note": note });
+        let all = s.saved(app, &[held("first"), held("second")]).await;
+        let two = [all[all.len() - 2], all[all.len() - 1]];
+        let mut told = Vec::new();
+        let mut answers = Vec::new();
+        for uri in item_pages(s.comment, two) {
+            let answer = get(app, &s.cookies, &uri).await;
+            if s.told(&answer.html) {
+                told.push(format!("{uri}: {}", answer.html));
+            }
+            answers.push(answer.status.as_u16());
+        }
+        // In the order of `item_pages`: its page and its forms lead to the comment's own,
+        // the pages of its versions, its delete and its clone form open, a comment has no
+        // translations, and the API leads to the comment's own resource.
+        let expected = [
+            [301, 303, 200, 200, 200, 200, 200, 200].as_slice(),
+            &[303, 200, 200],
+            &[404; 7],
+            &[301, 200, 404, 404],
+        ];
+        let edit = format!("/item/{}/edit", s.comment);
+        let twice = json!([s.link, s.link]);
+        for (change, answered) in [
+            (json!({ "title": "Mine" }), 200),
+            (json!({ "fields": { "note": "c" } }), 200),
+            (json!({ "fields": { "see": s.link, "note": "d" } }), 200),
+            (json!({ "fields": { "see": twice } }), 400),
+            (
+                json!({ "fields": { "see": { "title": "no address" } } }),
+                400,
+            ),
+            (json!({ "status": 7 }), 409),
+        ] {
+            let answer = send_json(app, &s.cookies, "POST", &edit, &change).await;
+            // What it sends back of what was sent is no news.
+            let html = answer.html.replace(&change.to_string(), "");
+            if s.told(&html) {
+                told.push(format!("JSON {change}: {html}"));
+            }
+            assert_eq!(answer.status.as_u16(), answered, "{change}: {html}");
+        }
+        let revisions = format!("/item/{}/revisions", s.comment);
+        let revert = format!("/item/{}/revert/{}", s.comment, two[0]);
+        let answer = submit(
+            app,
+            &s.cookies,
+            &revisions,
+            "revision_revert_form",
+            &revert,
+            &[],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let clone = format!("/admin/content/{}/clone", s.comment);
+        let answer = submit(app, &s.cookies, &clone, "clone_content_form", &clone, &[]).await;
+        assert_eq!(answer.status, StatusCode::OK, "refused on the form");
+        assert!(
+            answer.html.contains("clone_content_form"),
+            "{}",
+            answer.html
+        );
+        if s.told(&answer.html) {
+            told.push(format!("clone: {}", answer.html));
+        }
+        let id = s.comment.to_string();
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID.to_string();
+        let bulk = "/admin/content/bulk";
+        // The status and the delete are the comment's; it has no flags and no stage.
+        for (action, leaves) in [
+            ("unpublish", Some((0, 0, 0))),
+            ("publish", Some((1, 0, 0))),
+            ("promote", Some((1, 0, 0))),
+            ("demote", Some((1, 0, 0))),
+            ("sticky", Some((1, 0, 0))),
+            ("unsticky", Some((1, 0, 0))),
+            ("move_to_stage", Some((1, 0, 0))),
+            ("delete", None),
+        ] {
+            let pairs = [("action", action), ("ids[]", &id), ("stage", &live)];
+            let list = "/admin/content";
+            let answer = submit(app, &s.cookies, list, "content_bulk_form", bulk, &pairs).await;
+            let html = page(app, &s.cookies, &answer.location).await;
+            // The list has the item itself, as content its administrators manage.
+            if html.contains("Merger with Acme") {
+                told.push(format!("{action}: {html}"));
+            }
+            let row: Option<(i16, i16, i16)> =
+                sqlx::query_as("SELECT status, promote, sticky FROM item WHERE id = $1")
+                    .bind(s.comment)
+                    .fetch_optional(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(row, leaves, "{action}");
+        }
+        assert!(told.is_empty(), "{told:#?}");
+        assert_eq!(answers, expected.concat());
     });
 }

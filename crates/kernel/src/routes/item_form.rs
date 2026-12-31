@@ -274,7 +274,8 @@ pub(crate) async fn render_preview(
 /// term names are what every term page shows. So does every tag a
 /// `CategoryReference` field holds. What `posted`, the submission the form is
 /// shown again for, names beside them has its title too, a term of a vocabulary
-/// this user may read as an item they may.
+/// this user may read as an item they may, as far as [`posted_ids`] goes. Items and
+/// terms are read in one batch each, however many there are.
 async fn reference_titles(
     state: &AppState,
     user: &UserContext,
@@ -295,10 +296,7 @@ async fn reference_titles(
             FieldType::CategoryReference(_) => "category_term",
             _ => continue,
         };
-        let sent = posted
-            .map_or_else(Vec::new, |p| p.values_of(&field.field_name))
-            .into_iter()
-            .filter_map(|id| id.trim().parse::<Uuid>().ok());
+        let sent = posted.map_or_else(Vec::new, |p| posted_ids(field, p));
         if target == "category_term" {
             sent_terms.extend(sent);
         } else {
@@ -322,42 +320,56 @@ async fn reference_titles(
     }
     ids.sort_unstable();
     ids.dedup();
-    term_ids.sort_unstable();
-    term_ids.dedup();
+    let mut all_terms = [term_ids.as_slice(), &sent_terms].concat();
+    all_terms.sort_unstable();
+    all_terms.dedup();
 
-    let mut titles = HashMap::new();
-    for id in term_ids {
-        if let Ok(Some(term)) = state.categories().get_tag(id).await {
-            titles.insert(term.id.to_string(), term.label);
-        }
-    }
-    for id in sent_terms {
-        if titles.contains_key(&id.to_string()) {
-            continue;
-        }
-        if let Ok(Some(term)) = state.categories().get_tag(id).await
-            && let Ok(Some(_)) =
-                crate::content::owned_vocabulary::visible_category(state, user, &term.category_id)
-                    .await
-        {
-            titles.insert(term.id.to_string(), term.label);
-        }
-    }
+    let terms = crate::models::Tag::find_by_ids(state.db(), &all_terms)
+        .await
+        .unwrap_or_default();
+    let (mut terms, sent): (Vec<_>, Vec<_>) =
+        terms.into_iter().partition(|t| term_ids.contains(&t.id));
+    terms.extend(
+        crate::content::owned_vocabulary::visible_terms(state, user, sent, |t| &t.category_id)
+            .await
+            .unwrap_or_default(),
+    );
+    let mut titles: HashMap<String, String> = terms
+        .into_iter()
+        .map(|term| (term.id.to_string(), term.label))
+        .collect();
     let targets = Item::find_by_ids(state.db(), &ids)
         .await
         .unwrap_or_default();
-    for target in targets {
-        // Editing this item says nothing about reading the one it points at.
-        if state
-            .items()
-            .check_access(&target, "view", user)
-            .await
-            .unwrap_or(false)
-        {
+    // Editing this item says nothing about reading the one it points at.
+    let allowed = state.items().access_batch(&targets, "view", user).await;
+    for (target, allowed) in targets.into_iter().zip(allowed) {
+        if allowed {
             titles.insert(target.id.to_string(), target.title);
         }
     }
     titles
+}
+
+/// How many of the ids posted for a field that holds any number have their titles
+/// read: more than an editor adds to one form by hand. What is stored is not counted.
+const POSTED_TITLES: usize = 500;
+
+/// The ids `posted` names for `field`, each once and no more than the field may hold,
+/// or [`POSTED_TITLES`] where it holds any number.
+fn posted_ids(field: &trovato_sdk::types::FieldDefinition, posted: &PostedForm) -> Vec<Uuid> {
+    let most = usize::try_from(field.cardinality)
+        .ok()
+        .filter(|most| *most > 0)
+        .unwrap_or(POSTED_TITLES);
+    let mut seen = std::collections::HashSet::new();
+    posted
+        .values_of(&field.field_name)
+        .into_iter()
+        .filter_map(|id| id.trim().parse::<Uuid>().ok())
+        .filter(|id| seen.insert(*id))
+        .take(most)
+        .collect()
 }
 
 /// What each `Media` field on the form lists: the media sent and stored, then the
@@ -1928,5 +1940,38 @@ mod publishing_tests {
         );
         assert_eq!(parse_authored_on("yesterday"), None);
         assert_eq!(parse_authored_on("2026-13-02T03:04"), None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // A failed unwrap is the test's failure.
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ids_posted_are_read_once_and_no_more_than_the_field_holds() {
+        let posted = |many: u128| {
+            let ids = (0..many).flat_map(|n| [Uuid::from_u128(n + 1); 2]);
+            let ids = ids.enumerate();
+            PostedForm(
+                ids.map(|(n, id)| (format!("near[{n}]"), id.to_string()))
+                    .chain([("near[9999]".to_string(), "no id".to_string())])
+                    .collect(),
+            )
+        };
+        let read = |cardinality: i32, many: u128| {
+            let field = serde_json::from_value(serde_json::json!({
+                "field_name": "near", "field_type": { "RecordReference": "place" },
+                "label": "Near", "cardinality": cardinality,
+            }));
+            let ids = posted_ids(&field.unwrap(), &posted(many));
+            let first: Vec<Uuid> = (1..=ids.len() as u128).map(Uuid::from_u128).collect();
+            assert_eq!(ids, first, "each once, in order");
+            ids.len()
+        };
+        assert_eq!(read(-1, 3), 3);
+        assert_eq!(read(-1, 4000), POSTED_TITLES);
+        assert_eq!(read(3, 4000), 3);
+        assert_eq!(read(1, 2), 1);
     }
 }

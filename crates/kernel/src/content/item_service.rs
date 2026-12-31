@@ -9331,7 +9331,8 @@ impl ItemService {
     /// Every revision's `fields` is cut to what `accessible_fields(.., "view")`
     /// allows, in one batched decision over the names all of them carry. A field
     /// the user may not see is therefore absent from every snapshot, and a
-    /// comparison of two snapshots cannot report it even as removed.
+    /// comparison of two snapshots cannot report it even as removed. Nor can it a
+    /// comment's link to an item the user may not open.
     pub async fn load_revisions(
         &self,
         item_id: Uuid,
@@ -9388,8 +9389,40 @@ impl ItemService {
                 }
             }
         }
+        if item.kind == crate::content::kind::COMMENT_CODE {
+            self.drop_hidden_links(&item.item_type, &mut revisions, user)
+                .await
+                .map_err(RevisionAccess::Failed)?;
+        }
 
         Ok(ItemRevisions { item, revisions })
+    }
+
+    /// Take out of `revisions`, of a comment of the type `item_type`, every link to an
+    /// item `user` may not open, or to none, asking once about the items of all of them.
+    async fn drop_hidden_links(
+        &self,
+        item_type: &str,
+        revisions: &mut [ItemRevision],
+        user: &UserContext,
+    ) -> Result<()> {
+        use crate::display::link_targets::{drop_hidden, named, viewable};
+        let types = self.inner.content_types.get().context("no content types")?;
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(());
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for revision in &*revisions {
+            named(&revision.fields, &definition.fields, &mut ids);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let shown = viewable(self, user, &ids).await;
+        for revision in revisions {
+            drop_hidden(&mut revision.fields, &definition.fields, &shown);
+        }
+        Ok(())
     }
 
     /// The Live history of item `item_id`, or the versions of it that are asked
