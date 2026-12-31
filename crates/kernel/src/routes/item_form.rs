@@ -1405,14 +1405,21 @@ async fn menu_choices(
     stage: Uuid,
 ) -> anyhow::Result<MenuChoices> {
     let live = crate::models::stage::LIVE_STAGE_ID;
-    let mut links = crate::models::MenuLink::find_by_stage(state.db(), live).await?;
+    // The item's own link leads to it and was written so, by its path or by its
+    // id alone: a link written with an address of it is another one's.
+    let page = item.map(|item| format!("/item/{}", item.id));
+    let read = async |stage| {
+        crate::models::MenuLink::find_by_stage_written(state.db(), stage, page.as_deref()).await
+    };
+    let (mut links, mut to_item) = read(live).await?;
     if stage != live {
-        links.extend(crate::models::MenuLink::find_by_stage(state.db(), stage).await?);
+        let (staged, also) = read(stage).await?;
+        links.extend(staged);
+        to_item.extend(also);
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == crate::plugin::names::CORE
-            && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+        link.plugin == crate::plugin::names::CORE && to_item.contains(&link.id)
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())
@@ -1574,6 +1581,16 @@ pub(crate) async fn apply_menu(
     }
     if let Err(problem) = save_menu_link(state, item, posted).await {
         let text = match problem {
+            MenuProblem::Refused(reason) => {
+                let saved = "The menu link could not be saved: {reason}";
+                super::flash::set(
+                    session,
+                    super::flash::Level::Warning,
+                    crate::i18n::UiMessage::new(saved).arg("reason", reason),
+                )
+                .await;
+                return;
+            }
             MenuProblem::ChangedMeanwhile => {
                 "The menu link was not changed: it was changed elsewhere while the form was open."
             }
@@ -1602,6 +1619,9 @@ enum MenuProblem {
     /// The item's link is on Live and the save is in a stage (B441): a
     /// stage never changes Live.
     OnLive,
+    /// The menu takes no such link: it has all the levels or all the links it may
+    /// have, as the reason says.
+    Refused(String),
     /// Reading or writing the links failed.
     Failed(anyhow::Error),
 }
@@ -1611,9 +1631,18 @@ impl MenuProblem {
     /// database failed.
     fn of_write(error: anyhow::Error) -> Self {
         if crate::models::menu_link::ParentProblem::of_error(&error).is_some() {
-            Self::ParentGone
-        } else {
-            Self::Failed(error)
+            return Self::ParentGone;
+        }
+        let reason = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::content::InvalidFieldValues>())
+            .map(|refused| {
+                let reasons: Vec<&str> = refused.0.iter().map(|e| e.message.as_str()).collect();
+                reasons.join(" ")
+            });
+        match reason {
+            Some(reason) => Self::Refused(reason),
+            None => Self::Failed(error),
         }
     }
 }

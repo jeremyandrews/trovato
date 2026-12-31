@@ -1575,11 +1575,11 @@ fn the_generated_site_is_what_was_asked_for() {
         assert_eq!(
             count(
                 "SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
-                 WHERE i.kind <> 6"
+                 WHERE i.kind NOT IN (6, 7)"
             )
             .await,
             // One of each post, one of each comment, and one of each tag, which
-            // is an item since BG11 part 13, beside the menu tiles'.
+            // is an item since BG11 part 13, beside the menu tiles' and links'.
             i64::try_from(options.items + options.comments + options.tags).unwrap()
         );
         assert_eq!(
@@ -1630,7 +1630,7 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 2, 6))"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 2, 6, 7))"
             )
             .await,
             REVISION_DIGEST,

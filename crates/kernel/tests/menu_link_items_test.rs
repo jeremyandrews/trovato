@@ -1182,6 +1182,8 @@ fn a_menu_link_follows_the_item_it_names() {
         let (first, second) = (format!("/one-{tag}"), format!("/two-{tag}"));
         site.alias(target.id, "en", &first).await;
         site.menu("side").await;
+        // The links the site was made with, which follow the plugins it runs.
+        let main = site.tree("main", "en", &visitor()).await;
         let mut plain = new_link("side", "Elsewhere", json!({ "uri": "/elsewhere" }));
         plain.weight = 5;
         let plain = site.link(plain).await.expect("a link to a path");
@@ -1210,9 +1212,9 @@ fn a_menu_link_follows_the_item_it_names() {
         let tree = site.tree("side", "it", &viewer).await;
         assert_eq!(tree[0].path, format!("/it{italian}"));
 
-        // Another menu of the site has none of them, and `link` stays a row of
-        // its own menu whatever it is edited to.
-        assert!(site.tree("main", "en", &viewer).await.is_empty());
+        // Another menu of the site has none of them, only what it had, and a link
+        // stays one of its own menu.
+        assert_eq!(drawn(&site.tree("main", "en", &viewer).await), drawn(&main));
         let kept: Option<String> = sqlx::query_scalar("SELECT menu_name FROM item WHERE id = $1")
             .bind(top.id)
             .fetch_one(&host_app().db)
@@ -2335,6 +2337,163 @@ async fn fill_with_targets(site: &Site, menu: &str, count: i32, item_type: &str,
     .execute(&host_app().db)
     .await
     .expect("fill a menu");
+}
+
+/// What an import runs for each link of a set beyond the first few: its place, its
+/// parent, whether its id is taken, its target, its path, one that stores it with its
+/// first revision, and the end of its savepoint.
+const STATEMENTS_A_LINK: usize = 7;
+
+/// A set of links is stored by a few statements each, and the planner is told of
+/// them once when there are many: it plans for an empty table otherwise.
+#[test]
+fn an_import_of_many_links_costs_a_few_statements_each() {
+    run_test(async {
+        let site = site("bg15u-import").await;
+        let storage = DirectConfigStorage::new(host_app().db.clone());
+        let mut runs = Vec::new();
+        for count in [10, 20, 1_000] {
+            let menu = format!("many{count}");
+            let set: Vec<trovato_kernel::models::MenuLink> = (0..count)
+                .map(|n| trovato_kernel::models::MenuLink {
+                    id: Uuid::now_v7(),
+                    menu_name: menu.clone(),
+                    path: format!("/many/{n}"),
+                    title: format!("Many {n}"),
+                    parent_id: None,
+                    weight: n,
+                    hidden: false,
+                    plugin: "core".to_string(),
+                    stage_id: LIVE_STAGE_ID,
+                    created: 0,
+                    changed: 0,
+                })
+                .scan(None, |above: &mut Option<Uuid>, mut link| {
+                    link.parent_id = *above;
+                    above.get_or_insert(link.id);
+                    Some(link)
+                })
+                .collect();
+            let set: Vec<&trovato_kernel::models::MenuLink> = set.iter().collect();
+            let (saved, ran) = site
+                .own
+                .within(statements_of(storage.save_menu_links(&set)))
+                .await;
+            for one in saved.expect("import the links") {
+                one.expect("import a link");
+            }
+            runs.push(ran);
+        }
+        let each = (runs[1].len() - runs[0].len()).div_ceil(10);
+        assert!(
+            each <= STATEMENTS_A_LINK,
+            "{each} statements a link: {:#?}",
+            &runs[0][..runs[0].len().min(3 * each)]
+        );
+        let told = |ran: &[String]| ran.iter().filter(|sql| sql.contains("ANALYZE")).count();
+        assert_eq!(
+            runs.iter().map(|ran| told(ran)).collect::<Vec<_>>(),
+            [0, 0, 1]
+        );
+    });
+}
+
+/// A page is made and saved by the same statements whether one link is written with
+/// its address or 40 are, each of another menu: the menus are locked, and the links led,
+/// together.
+#[test]
+fn a_page_is_saved_by_the_same_statements_whatever_links_lead_to_it() {
+    run_test(async {
+        use trovato_kernel::content::item_alias::AliasWrite;
+        use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
+        let site = site("bg15u-saves").await;
+        let app = host_app();
+        let editor = UserContext::administrator(site.owner, Vec::new());
+        let mut runs = Vec::new();
+        for count in [0, 1, 40] {
+            let (made, moved) = (format!("/made-{count}"), format!("/moved-{count}"));
+            for n in 0..count {
+                for path in [&made, &moved] {
+                    let link = CreateMenuLink {
+                        menu_name: Some(format!("saves{count}-{n}")),
+                        path: path.clone(),
+                        title: format!("Link {n}"),
+                        parent_id: None,
+                        weight: None,
+                        hidden: None,
+                        plugin: None,
+                        stage_id: None,
+                    };
+                    site.own
+                        .within(MenuLink::create(&app.db, link))
+                        .await
+                        .expect("store a link");
+                }
+            }
+            let input = CreateItem {
+                item_type: "page".to_string(),
+                title: "A page".to_string(),
+                author_id: site.owner,
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(json!({})),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            };
+            let (page, create) = site
+                .own
+                .within(statements_of(app.state.items().create_addressed(
+                    input,
+                    None,
+                    None,
+                    None,
+                    AliasWrite::Set(made.clone()),
+                    &editor,
+                )))
+                .await;
+            let page = page.expect("make a page").id;
+            let mut ran = vec![create.len()];
+            for alias in [
+                AliasWrite::Keep,
+                AliasWrite::Set(made.clone()),
+                AliasWrite::Set(moved.clone()),
+            ] {
+                let input: UpdateItem =
+                    serde_json::from_value(json!({ "title": "Saved" })).unwrap();
+                let (saved, save) = site
+                    .own
+                    .within(statements_of(
+                        app.state
+                            .items()
+                            .update_addressed(page, input, None, None, alias, &editor),
+                    ))
+                    .await;
+                saved.expect("save the page").expect("the page is there");
+                ran.push(save.len());
+            }
+            let led: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM item WHERE kind = 7 AND tenant_id = $1 \
+                 AND fields->'link'->>'target_item' = $2::text",
+            )
+            .bind(site.own.tenant)
+            .bind(page)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                led,
+                2 * i64::from(count),
+                "both addresses led their links here"
+            );
+            runs.push(ran);
+        }
+        // Made, saved, saved with the address it has, saved with another.
+        assert_eq!(runs[1], runs[2], "a statement for each link");
+        // A save that leaves the address, or sends the one it has, asks for no menu.
+        assert_eq!(runs[0][1..3], runs[1][1..3]);
+    });
 }
 
 /// A menu of 1,000 links is read and drawn by the statements a menu of 3 is,

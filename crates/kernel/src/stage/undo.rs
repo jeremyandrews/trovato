@@ -31,6 +31,8 @@ use uuid::Uuid;
 use super::groups::{ReviewEntry, ReviewGroup, group_kinds};
 use super::plan::{ITEM, MENU_LINK, URL_ALIAS};
 use super::review::{EntryOutcome, ItemChange, StageRequestError, StageReview};
+use crate::models::MenuLink;
+use crate::models::menu_link_store::{self, Checks, LeadsTo, links};
 use crate::models::stage::LIVE_STAGE_ID;
 
 /// What Live held before a publish wrote one entry.
@@ -63,7 +65,34 @@ pub struct RestoreTarget {
     pub(crate) parents: std::sync::Arc<std::sync::Mutex<Vec<(Uuid, Uuid)>>>,
 }
 
-/// The version of a URL alias row `t`: a digest of its columns other than
+/// The menu links as the rows of the `menu_link` table there was, to select
+/// from: an undo keeps a link so, and its version is a digest of that row, so
+/// that what a publish kept before links were items still matches.
+macro_rules! link_rows {
+    () => {
+        concat!(
+            "(SELECT id, menu_name, written_path AS path, title, parent_id, weight, hidden, \
+              plugin, stage_id, created, changed, tenant_id FROM ",
+            links!(),
+            " l)"
+        )
+    };
+}
+
+/// A menu link as an undo keeps it: its row (`link_rows!`), and beside it, in no
+/// version, the item it leads to and whether its path was written.
+macro_rules! kept_link {
+    () => {
+        concat!(
+            "to_jsonb(t) || (SELECT jsonb_build_object('target_id', m.target_id, \
+              'path_written', m.target_id IS NULL OR m.fields ? '_path') FROM ",
+            links!(),
+            " m WHERE m.id = t.id)"
+        )
+    };
+}
+
+/// The version of a menu link row `t`: a digest of its columns other than
 /// its stage and times. A publish moves a row by changing its stage, so the
 /// version of the row it published is the version it has on Live until it
 /// is edited.
@@ -95,27 +124,32 @@ pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
 pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
     "SELECT t.id, ",
     row_version!(),
-    " AS version, t.title AS label, t.changed, t.tenant_id, NULL::uuid AS item FROM menu_link t \
-     WHERE t.stage_id = $1 AND t.id = ANY($2)"
+    " AS version, t.title AS label, t.changed, t.tenant_id, NULL::uuid AS item FROM ",
+    link_rows!(),
+    " t WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
 /// What a generated undo stage holds, as one digest: its pending
 /// revisions, deletion records, items (with their current revision),
 /// aliases, menu links and config. An edit, a discard or an addition
 /// changes it; an undo publishes the stage only while it is what was built.
-pub(crate) const UNDO_STAGE_DIGEST: &str = "SELECT md5(COALESCE(string_agg(x, ',' ORDER BY x), '')) FROM ( \
+pub(crate) const UNDO_STAGE_DIGEST: &str = concat!(
+    "SELECT md5(COALESCE(string_agg(x, ',' ORDER BY x), '')) FROM ( \
      SELECT 'r:' || p.item_id || ':' || p.revision_id AS x FROM stage_item_revision p \
        WHERE p.stage_id = $1 \
      UNION ALL SELECT 'd:' || d.entity_type || ':' || d.entity_id FROM stage_deletion d \
        WHERE d.stage_id = $1 \
      UNION ALL SELECT 'i:' || i.id || ':' || COALESCE(i.current_revision_id::text, '') \
-       FROM item i WHERE i.stage_id = $1 \
+       FROM item i WHERE i.stage_id = $1 AND i.kind <> 7 \
      UNION ALL SELECT 'a:' || a.id || ':' || a.alias || ':' || a.source FROM url_alias a \
        WHERE a.stage_id = $1 \
      UNION ALL SELECT 'm:' || m.id || ':' || m.path || ':' || m.title || ':' || \
-       COALESCE(m.parent_id::text, '') FROM menu_link m WHERE m.stage_id = $1 \
+       COALESCE(m.parent_id::text, '') FROM ",
+    link_rows!(),
+    " m WHERE m.stage_id = $1 \
      UNION ALL SELECT 'c:' || c.entity_type || ':' || c.entity_id \
-       FROM config_stage_association c WHERE c.stage_id = $1) s";
+       FROM config_stage_association c WHERE c.stage_id = $1) s"
+);
 
 /// The digest ([`UNDO_STAGE_DIGEST`]) of what stage `stage` holds.
 pub(crate) async fn stage_digest(conn: &mut PgConnection, stage: Uuid) -> Result<String> {
@@ -217,6 +251,56 @@ pub(crate) fn undoable(entries: &[UndoEntry]) -> Result<()> {
     Ok(())
 }
 
+/// Lock the menus of the menu links `entries` put back, before the first item is
+/// (`content::menu_tree`).
+async fn hold_menus(conn: &mut PgConnection, entries: &[UndoEntry]) -> Result<()> {
+    let mut menus: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for before in entries.iter().filter_map(|entry| entry.before.as_ref()) {
+        let own = before
+            .get("row")
+            .filter(|_| before.get("entity").and_then(Value::as_str) == Some(MENU_LINK));
+        let taken = before
+            .get("menu_links")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for link in own.into_iter().chain(taken) {
+            if let (Some(site), Some(menu)) = (
+                uuid_at(link, "tenant_id"),
+                link.get("menu_name").and_then(Value::as_str),
+            ) {
+                menus.entry(site).or_default().insert(menu.to_string());
+            }
+        }
+    }
+    for (site, names) in menus {
+        let mut held = std::collections::BTreeSet::new();
+        for name in names {
+            held.insert(menu_of_today(&mut *conn, site, name).await?);
+        }
+        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+        menu_link_store::hold_menus(&mut *conn, site, &held).await?;
+    }
+    Ok(())
+}
+
+/// The menu of `site` a link kept in `menu` goes back to: one kept before the
+/// `user` menu became `account` goes back under the new name.
+async fn menu_of_today(conn: &mut PgConnection, site: Uuid, menu: String) -> Result<String> {
+    if menu != "user" {
+        return Ok(menu);
+    }
+    let there: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM menu m WHERE m.name = 'user' AND m.tenant_id = $1)",
+    )
+    .bind(site)
+    .fetch_one(&mut *conn)
+    .await
+    .context("failed to look for a kept menu link's menu")?;
+    Ok(if there { menu } else { "account".to_string() })
+}
+
 /// Put every entry's inverse into `target`'s stage, each by its kind.
 pub(crate) async fn restore_entries(
     conn: &mut PgConnection,
@@ -224,6 +308,7 @@ pub(crate) async fn restore_entries(
     entries: &[UndoEntry],
 ) -> Result<()> {
     undoable(entries)?;
+    hold_menus(&mut *conn, entries).await?;
     let kinds = group_kinds();
     // Rows a publish deleted come back first: an alias or menu link the
     // undo restores may hang under a restored link.
@@ -238,17 +323,17 @@ pub(crate) async fn restore_entries(
     // hangs under it again.
     let parents: Vec<(Uuid, Uuid)> = target.parents.lock().map(|p| p.clone()).unwrap_or_default();
     for (link, parent) in parents {
-        sqlx::query(
-            "UPDATE menu_link SET parent_id = $2 WHERE id = $1 AND stage_id = $3 \
-             AND EXISTS (SELECT 1 FROM menu_link p WHERE p.id = $2 AND p.stage_id IN ($3, $4))",
+        let there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item WHERE id = $1 AND kind = 7 AND stage_id = ANY($2))",
         )
-        .bind(link)
         .bind(parent)
-        .bind(target.stage_id)
-        .bind(crate::models::stage::LIVE_STAGE_ID)
-        .execute(&mut *conn)
+        .bind([target.stage_id, LIVE_STAGE_ID])
+        .fetch_one(&mut *conn)
         .await
-        .context("failed to hang a restored menu link under its parent")?;
+        .context("failed to look for a restored menu link's parent")?;
+        if there {
+            MenuLink::hang_in(&mut *conn, link, Some(parent), None).await?;
+        }
     }
     Ok(())
 }
@@ -298,7 +383,9 @@ async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<O
         concat!(
             "SELECT ",
             row_version!(),
-            " FROM menu_link t WHERE t.id = $1"
+            " FROM ",
+            link_rows!(),
+            " t WHERE t.id = $1"
         )
     };
     sqlx::query_scalar(sql)
@@ -370,36 +457,32 @@ impl Table {
         match self {
             Table::Item => "SELECT to_jsonb(t) FROM item t WHERE t.id = $1",
             Table::UrlAlias => "SELECT to_jsonb(t) FROM url_alias t WHERE t.id = $1",
-            Table::MenuLink => "SELECT to_jsonb(t) FROM menu_link t WHERE t.id = $1",
+            Table::MenuLink => concat!(
+                "SELECT ",
+                kept_link!(),
+                " FROM ",
+                link_rows!(),
+                " t WHERE t.id = $1"
+            ),
         }
     }
 
-    fn insert(self) -> &'static str {
+    /// The statement that puts a row back; a menu link is put back by
+    /// [`insert_link`].
+    fn insert(self) -> Option<&'static str> {
         match self {
             // A row kept before statuses 2 and 3 were a comment's alone may hold
             // one: unpublished, as `content::kind::status_of_item` says.
-            Table::Item => {
+            Table::Item => Some(
                 "INSERT INTO item SELECT * FROM jsonb_populate_record(NULL::item, \
                  CASE WHEN $1::jsonb ->> 'status' IN ('2', '3') \
                            AND COALESCE($1::jsonb ->> 'kind', '0') <> '1' \
-                      THEN jsonb_set($1::jsonb, '{status}', '0') ELSE $1::jsonb END)"
-            }
-            Table::UrlAlias => {
-                "INSERT INTO url_alias SELECT * FROM jsonb_populate_record(NULL::url_alias, $1)"
-            }
-            Table::MenuLink => {
-                // What was on Live goes back as it was, even an address no new
-                // link may have (the `menu_link_menu` trigger).
-                // A link kept before the `user` menu became `account` goes
-                // back under the new name.
-                "INSERT INTO menu_link SELECT r.* FROM \
-                 set_config('trovato.restoring_menu_link', 'on', TRUE), \
-                 jsonb_populate_record(NULL::menu_link, CASE \
-                     WHEN $1->>'menu_name' = 'user' AND NOT EXISTS ( \
-                         SELECT 1 FROM menu m WHERE m.name = 'user' \
-                         AND m.tenant_id = ($1->>'tenant_id')::uuid) \
-                     THEN $1 || '{\"menu_name\": \"account\"}'::jsonb ELSE $1 END) r"
-            }
+                      THEN jsonb_set($1::jsonb, '{status}', '0') ELSE $1::jsonb END)",
+            ),
+            Table::UrlAlias => Some(
+                "INSERT INTO url_alias SELECT * FROM jsonb_populate_record(NULL::url_alias, $1)",
+            ),
+            Table::MenuLink => None,
         }
     }
 }
@@ -473,10 +556,13 @@ pub(crate) async fn deletion_before(
                 .map(|l| l.id)
                 .filter(|id| !own_links.contains(id))
                 .collect();
-            let menu_links: Vec<Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(t) FROM menu_link t WHERE t.id = ANY($1) AND t.stage_id = $2 \
-                 ORDER BY t.id",
-            )
+            let menu_links: Vec<Value> = sqlx::query_scalar(concat!(
+                "SELECT ",
+                kept_link!(),
+                " FROM ",
+                link_rows!(),
+                " t WHERE t.id = ANY($1) AND t.stage_id = $2 ORDER BY t.id"
+            ))
             .bind(&link_ids)
             .bind(LIVE_STAGE_ID)
             .fetch_all(&mut *conn)
@@ -716,7 +802,10 @@ async fn insert_row(
     table: Table,
     row: &Value,
 ) -> Result<()> {
-    sqlx::query(table.insert())
+    let insert = table
+        .insert()
+        .with_context(|| format!("a {} is not put back as a row", table.name()))?;
+    sqlx::query(insert)
         .bind(on_stage(row, target.stage_id))
         .execute(&mut *conn)
         .await
@@ -740,12 +829,13 @@ async fn nearest_parent(
     let mut seen = std::collections::BTreeSet::new();
     let mut at = Some(parent);
     while let Some(id) = at.filter(|id| seen.insert(*id)) {
-        let row: Option<(Option<Uuid>, Uuid)> =
-            sqlx::query_as("SELECT parent_id, stage_id FROM menu_link WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *conn)
-                .await
-                .context("failed to find a restored menu link's parent")?;
+        let row: Option<(Option<Uuid>, Uuid)> = sqlx::query_as(
+            "SELECT menu_link_above(fields), stage_id FROM item WHERE id = $1 AND kind = 7",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to find a restored menu link's parent")?;
         let Some((above, on)) = row else {
             return Ok(None);
         };
@@ -757,7 +847,46 @@ async fn nearest_parent(
     Ok(None)
 }
 
-/// Insert menu link rows on `target`'s stage, parents before children. A
+/// Put the kept menu link `row` back on `target`'s stage as an item, with its id
+/// and as it was: even an address no new link may have. It leads where the row
+/// says, or, kept before links were items, to `page`, the item it went with, or
+/// where its path does.
+async fn insert_link(
+    conn: &mut PgConnection,
+    target: &RestoreTarget,
+    row: &Value,
+    page: Option<Uuid>,
+) -> Result<()> {
+    let mut link: MenuLink = serde_json::from_value(on_stage(row, target.stage_id))
+        .context("a kept menu link is not one")?;
+    let tenant =
+        uuid_at(row, "tenant_id").ok_or_else(|| refused("a kept menu link names no site"))?;
+    link.menu_name = menu_of_today(&mut *conn, tenant, link.menu_name).await?;
+    // Whether the address may be written is not asked of it
+    // (`item_menu_link_address`).
+    sqlx::query("SELECT set_config('trovato.restoring_menu_link', 'on', TRUE)")
+        .execute(&mut *conn)
+        .await
+        .context("failed to start putting a menu link back")?;
+    let leads = match (row.get("path_written").and_then(Value::as_bool), page) {
+        (Some(written), _) => Some(LeadsTo {
+            target: uuid_at(row, "target_id"),
+            written: written.then(|| link.path.clone()),
+        }),
+        (None, Some(page)) => Some(LeadsTo {
+            target: Some(page),
+            written: Some(link.path.clone()),
+        }),
+        (None, None) => None,
+    };
+    menu_link_store::hold_menus(&mut *conn, tenant, &[&link.menu_name]).await?;
+    menu_link_store::insert(conn, tenant, &link, leads, Checks::Restoring)
+        .await
+        .context("failed to put a menu link back on the undo stage")
+}
+
+/// Insert menu link rows on `target`'s stage, parents before children.
+/// `page` is the item they went with, if one. A
 /// parent that is nowhere any more leaves the link at the top level, and one on
 /// another stage leaves it under that link's nearest ancestor on Live or the
 /// target ([`nearest_parent`]).
@@ -765,6 +894,7 @@ async fn insert_links(
     conn: &mut PgConnection,
     target: &RestoreTarget,
     links: &[Value],
+    page: Option<Uuid>,
 ) -> Result<()> {
     let ids: Vec<Uuid> = links.iter().filter_map(|l| uuid_at(l, "id")).collect();
     let mut pending: Vec<Value> = links.to_vec();
@@ -797,7 +927,7 @@ async fn insert_links(
                     }
                 }
             }
-            insert_row(conn, target, Table::MenuLink, &link).await?;
+            insert_link(conn, target, &link, page).await?;
             if let Some(id) = uuid_at(&link, "id") {
                 inserted.push(id);
             }
@@ -823,7 +953,9 @@ pub(crate) async fn restore_deletion(
     match (before.get("entity").and_then(Value::as_str), row) {
         (Some(ITEM), Some(row)) => restore_item_row(conn, target, before, row).await,
         (Some(URL_ALIAS), Some(row)) => insert_row(conn, target, Table::UrlAlias, row).await,
-        (Some(MENU_LINK), Some(row)) => insert_links(conn, target, std::slice::from_ref(row)).await,
+        (Some(MENU_LINK), Some(row)) => {
+            insert_links(conn, target, std::slice::from_ref(row), None).await
+        }
         _ => Ok(()),
     }
 }
@@ -996,7 +1128,7 @@ async fn restore_item_row(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    insert_links(conn, target, &links).await
+    insert_links(conn, target, &links, Some(id)).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

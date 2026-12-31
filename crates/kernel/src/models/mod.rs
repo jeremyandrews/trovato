@@ -12,6 +12,7 @@ pub mod language;
 pub mod legacy_password;
 pub mod menu;
 pub mod menu_link;
+pub mod menu_link_store;
 pub mod password_policy;
 pub mod password_reset;
 pub mod role;

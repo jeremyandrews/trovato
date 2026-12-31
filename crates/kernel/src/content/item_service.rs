@@ -5150,7 +5150,7 @@ impl ItemService {
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
-                crate::menu::invalidate_config_menus();
+                crate::models::MenuLink::led();
             }
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);
@@ -9126,6 +9126,18 @@ impl ItemService {
             Some(alias) => crate::content::item_alias::AliasWrite::Set(alias),
         };
 
+        // A menu link leads where its address leads now, not where it did then.
+        let mut fields = revision.fields;
+        if item.kind == crate::content::kind::MENU_LINK_CODE {
+            let mut conn = self.inner.pool.acquire().await?;
+            let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM item WHERE id = $1")
+                .bind(item_id)
+                .fetch_one(&mut *conn)
+                .await
+                .context("failed to read the link's site")?;
+            crate::models::menu_link_store::lead_as_written(&mut conn, tenant, &mut fields).await?;
+        }
+
         // A revert is an update whose values are the revision's, so it is one:
         // the same gates (a published state that differs needs `publish
         // content`, a field the user may not edit is copied back from the item
@@ -9145,7 +9157,7 @@ impl ItemService {
                     )),
                     promote: None,
                     sticky: None,
-                    fields: Some(revision.fields),
+                    fields: Some(fields),
                     log: Some(format!("Reverted to revision {revision_id}")),
                 },
                 None,
