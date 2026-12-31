@@ -17,7 +17,7 @@ private def steps : Array AccessStep := #[
   .TagAdminister, .TagTermPermission, .TagOwnerPermission, .TagOwnerGrant, .TagOwnerDeny,
   .TagDeny, .LinkAdminister, .LinkFollow, .LinkDeny, .TileAdminister, .TileDeny,
   .TranslationPublished, .TranslationEdit, .TranslationTranslate, .TranslationDelete,
-  .TranslationDeny]
+  .TranslationDeny, .ProfileOwn, .ProfileAdminister, .ProfileView, .ProfileDeny]
 
 private def memberships : Array Trovato.Access.Membership := #[.NotMember, .Pending, .Invited, .Active]
 private def visibilities : Array StageVisibilityFact := #[.Public, .Accessible, .Internal]
@@ -50,6 +50,7 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
     (if 17 ≤ i && i ≤ 20 then some ⟨i == 17, i == 18, i == 19, i == 20⟩ else none)
   field "item.tile_permission" f.item.tile_permission
     (if i == 21 then some "tile permission" else none)
+  field "item.account_active" f.item.account_active (i == 22)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

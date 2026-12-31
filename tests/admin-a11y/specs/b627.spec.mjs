@@ -120,7 +120,9 @@ for (const width of WIDTHS) {
       const map = page.locator('[data-behaviour="map"]');
       await expect(map).toHaveClass(/map--drawn/);
       const box = await map.locator('.leaflet-container').boundingBox();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      // On the map beside its one pin, in the middle: on the pin the card would
+      // open under the mouse, and a short card scrolls inside.
+      await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2);
       const scrolled = await page.evaluate(() => window.scrollY);
       await page.mouse.wheel(0, 300);
       await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(scrolled);

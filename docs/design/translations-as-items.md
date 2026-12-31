@@ -890,10 +890,15 @@ that index, and `idx_item_listed_created` (`kind <> 8`) in place of
 beside 800,000 comments, the newest 20 of 200,000 pages are 8 database pages
 through the first and 54 through the second.
 
+Every account has a profile since BG11 part 14, and a profile is listed by none
+of them either: `idx_item_no_profile_created`, `_changed`, `_title` and `_sitemap`
+(`kind NOT IN (4, 8)`) serve what shows no profile. The first three stand beside
+the `idx_item_listed_*` ones, which a gather that lists profiles still reads.
+
 **A listing must say the condition itself.** PostgreSQL uses a partial index only
 when the statement implies its condition. A gather that names its kinds asked
 for them with a subquery on `item_kind`, which implies nothing, so it now says
-`item.kind <> 8` beside it.
+`item.kind NOT IN (4, 8)` beside it (`item.kind <> 8` when it names profiles).
 
 ## Cost at scale
 
@@ -1238,7 +1243,9 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
       `menu::item_links` show the translated text already.
     - **Tags** wait for their move (BG11 part 13). It gives them a line in
       `translation_home::Home::of`, and a tab on the form of a term.
-    - **Profiles** are a kind by name alone, with no item of theirs to translate.
+    - **Profiles** are items (BG11 part 14), and their fields can be translated: a
+      translation follows its profile's access and is deleted with it. No screen
+      offers it yet.
     - Comments and form submissions are never translated.
 
 | Part | Size | Before 1.0.0 | Why | Waits on |
