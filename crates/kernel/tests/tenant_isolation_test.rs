@@ -445,8 +445,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
     let shared_category = format!("bg4d_shared_{suffix}");
-    // The shared vocabulary is every site's, so its own label carries no
-    // marker; B's vocabulary and every tag do.
+    // Every site has a vocabulary of the shared one's name, so its label carries
+    // no marker; B's vocabulary and every tag do.
     for (id, label) in [
         (&category, format!("{marker} {category}")),
         (&shared_category, format!("shared {shared_category}")),
@@ -493,9 +493,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         tags.push(tag.id);
     }
 
-    // Move all of it onto B. The shared category stays on the default
-    // tenant: it stands for a vocabulary every site uses, B's tag in it is
-    // still B's alone.
+    // Move all of it onto B. Every site gets a category of the shared one's
+    // name (as `tags` is one), and B's tag is in B's own.
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs with the triggers off, in one
     // transaction of its own.
@@ -539,18 +538,29 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .await
         .expect("second revision current");
     common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
-    sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
-        .bind(tenant)
-        .bind(&category)
-        .execute(&app.db)
-        .await
-        .expect("move category onto B");
+    sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, tenant_id) \
+         SELECT c.id, c.label, c.hierarchy, c.weight, t.id FROM category c, tenant t \
+         WHERE t.id <> c.tenant_id AND (c.id = $3 OR (c.id = $2 AND t.id = $1))",
+    )
+    .bind(tenant)
+    .bind(&category)
+    .bind(&shared_category)
+    .execute(&app.db)
+    .await
+    .expect("give B its category and every site the shared one's name");
     sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = ANY($2) AND kind = 2")
         .bind(tenant)
         .bind(&tags)
         .execute(&app.db)
         .await
         .expect("move tags onto B");
+    sqlx::query("DELETE FROM category WHERE id = $1 AND tenant_id <> $2")
+        .bind(&category)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .expect("B alone has its category");
     // Nothing cached from the seed may answer for the database.
     app.state.items().invalidate(item);
     app.state.categories().invalidate_cache(&category);
@@ -2017,9 +2027,10 @@ fn a_site_cannot_change_what_it_only_sees() {
         if !matches!(stage_renamed, Ok(None)) {
             failures.push(format!("renaming a stage on A reported {stage_renamed:?}"));
         }
-        if !matches!(vocabulary_renamed, Ok(None)) {
+        // A's own of the name, and nobody else's (below).
+        if !matches!(vocabulary_renamed, Ok(Some(_))) {
             failures.push(format!(
-                "renaming a shared vocabulary on A reported {vocabulary_renamed:?}"
+                "renaming A's vocabulary of a shared name reported {vocabulary_renamed:?}"
             ));
         }
         match expanded {
@@ -2040,14 +2051,16 @@ fn a_site_cannot_change_what_it_only_sees() {
                 "a stage changed from A: {stage_parents} parent(s), label {stage_label}"
             ));
         }
-        let vocabulary: String = sqlx::query_scalar("SELECT label FROM category WHERE id = $1")
-            .bind(&b.shared_category)
-            .fetch_one(&app.db)
-            .await
-            .expect("the shared vocabulary");
-        if !vocabulary.starts_with("shared ") {
+        let renamed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tenant_id FROM category WHERE id = $1 AND label NOT LIKE 'shared %'",
+        )
+        .bind(&b.shared_category)
+        .fetch_all(&app.db)
+        .await
+        .expect("the vocabularies of the shared name");
+        if renamed != [tenant_a] {
             failures.push(format!(
-                "the shared vocabulary changed from A: {vocabulary}"
+                "renaming A's vocabulary of a shared name changed it on {renamed:?}"
             ));
         }
         // Outside a request the expansion is what it was.
@@ -4047,7 +4060,7 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
         .await
         .expect("B's item");
 
-        // A network category, so both sites see it, with a tag on B only.
+        // A category each site has of one name, with a tag on B only.
         let category = format!("bg4f_shared_{suffix}");
         app.state
             .categories()
@@ -4060,6 +4073,16 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
             })
             .await
             .expect("network category");
+        for site in [tenant_a, tenant_b] {
+            sqlx::query(
+                "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, $1, 1, $2)",
+            )
+            .bind(&category)
+            .bind(site)
+            .execute(&app.db)
+            .await
+            .expect("the site's own of the name");
+        }
         {
             let db = app.db.clone();
             let category = category.clone();
@@ -13110,7 +13133,8 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
             // Keyed by a UUID another site holds: remapped, not refused.
-            .filter(|r| !["item.", "url_alias.", "menu_link."].iter().any(|p| r.file.starts_with(p)))
+            // A category is each site's own of any name (S8).
+            .filter(|r| !["item.", "url_alias.", "menu_link.", "category."].iter().any(|p| r.file.starts_with(p)))
             .map(|r| {
                 // A tag's id is remapped, and its category is B's, so A has none.
                 let refusal = match r.file.split('.').next() {

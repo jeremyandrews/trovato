@@ -120,7 +120,58 @@ const KINDS: &[Kind] = &[
               main site's outside a request. In Rust use `Category::find_by_id`, \
               `Category::list` or the category service (`categories()`).",
         since: "20270102141333",
-        allowed: &[],
+        allowed: &[
+            (
+                "crates/kernel/src/models/category.rs",
+                10,
+                "the model: each names the site, and a tag's category is joined by both",
+            ),
+            (
+                "crates/kernel/src/content/tag_kind.rs",
+                5,
+                "the tags of one site, whose category is found or joined by site and name",
+            ),
+            (
+                "crates/kernel/src/services/site_templates.rs",
+                5,
+                "the main site's categories and the copy of one site, each by its tenant id",
+            ),
+            (
+                "crates/kernel/src/content/owned_vocabulary.rs",
+                2,
+                "a new vocabulary with its site, and the terms' owners joined by both",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites have the names of an import, read with each site",
+            ),
+            (
+                "crates/kernel/src/config_storage/yaml.rs",
+                1,
+                "the names of an import that only other sites have, for a warning",
+            ),
+            (
+                "crates/kernel/src/routes/lock.rs",
+                1,
+                "whether the request's site has the category, by its tenant id",
+            ),
+            (
+                "crates/kernel/src/host/db.rs",
+                2,
+                "a unit test's plugin statement, which the host limits to the main site",
+            ),
+            (
+                "crates/kernel/src/host/sql_scope_tests.rs",
+                7,
+                "the statements the host rewrites to one site's categories",
+            ),
+            (
+                "crates/kernel-test-common/src/own_site.rs",
+                1,
+                "the cleanup of a test's own site, by its tenant id",
+            ),
+        ],
     },
 ];
 

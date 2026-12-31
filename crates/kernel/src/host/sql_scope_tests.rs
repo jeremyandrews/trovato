@@ -401,7 +401,7 @@ fn a_read_of_the_item_types_is_the_sites() {
 
 /// What [`scope_categories`] makes of `sql`.
 fn of_categories(sql: &str) -> Option<String> {
-    match scope_categories(sql, site()).expect("not refused") {
+    match scope_categories(sql, SITE).expect("not refused") {
         Scoped::Unchanged => None,
         Scoped::Rewritten { sql, .. } => Some(sql),
     }
@@ -409,7 +409,7 @@ fn of_categories(sql: &str) -> Option<String> {
 
 #[test]
 fn off_a_site_host_only_the_categories_are_one_sites() {
-    let main = format!("'{}'::UUID", site());
+    let main = format!("'{}'::UUID", SITE);
     // Any other table is left as it was, whatever it is called.
     for other in [
         "SELECT id FROM item WHERE category_id = 'topics'",
@@ -452,6 +452,6 @@ fn off_a_site_host_only_the_categories_are_one_sites() {
         "WITH category AS (SELECT 1 AS id) SELECT id FROM category",
         "UPDATE category SET tenant_id = $1",
     ] {
-        assert!(scope_categories(refused, site()).is_err(), "{refused}");
+        assert!(scope_categories(refused, SITE).is_err(), "{refused}");
     }
 }

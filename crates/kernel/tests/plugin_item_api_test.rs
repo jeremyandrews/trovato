@@ -1559,7 +1559,7 @@ async fn save_item_runs_the_field_value_check() {
 
     sqlx::query(
         "INSERT INTO category (id, label, description, hierarchy, weight) \
-         VALUES ('b72_plugin_topics', 'Plugin topics', NULL, 0, 0) ON CONFLICT (id) DO NOTHING",
+         VALUES ('b72_plugin_topics', 'Plugin topics', NULL, 0, 0) ON CONFLICT (tenant_id, id) DO NOTHING",
     )
     .execute(&pool)
     .await
