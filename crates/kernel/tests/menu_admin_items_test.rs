@@ -3104,7 +3104,7 @@ fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
         let far = a.link("aside", "Far", "/far", None).await;
         sqlx::query("UPDATE item SET fields = fields || jsonb_build_object('_under', $2::text) WHERE id = $1")
             .bind(far)
-            .bind(id)
+            .bind(id.to_string())
             .execute(&app().db)
             .await
             .expect("hang it under a link of another menu");
