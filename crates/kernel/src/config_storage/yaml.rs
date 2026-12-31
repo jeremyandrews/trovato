@@ -5726,7 +5726,10 @@ parents:
             .await
             .expect("compare the set");
 
-        let kept: Vec<String> = parsed["shortlink"].iter().map(|pe| pe.entity.id()).collect();
+        let kept: Vec<String> = parsed["shortlink"]
+            .iter()
+            .map(|pe| pe.entity.id())
+            .collect();
         assert_eq!(
             (result.unchanged, kept),
             (49, vec!["49".into(), "50".into()])
