@@ -24,10 +24,14 @@ use std::sync::Arc;
 use common::own_site::{OwnSite, host_app, own_site};
 use common::{defer_cleanup, run_test};
 use serde_json::{Value, json};
+use sqlx::{ConnectOptions, Connection};
+use trovato_kernel::config_storage::{ConfigEntity, ConfigStorage, DirectConfigStorage};
+use trovato_kernel::content::item_alias::AliasWrite;
+use trovato_kernel::models::language::{CreateLanguage, Language};
 use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::url_alias::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
-use trovato_kernel::models::{Item, UpdateItem};
+use trovato_kernel::models::{CreateItem, Item, UpdateItem};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -37,7 +41,22 @@ struct Site {
     owner: Uuid,
 }
 
+/// The tests a few at a time, whatever the machine: many hold several connections of
+/// the one pool.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+/// A connection outside the app's small pool, for a transaction a test holds.
+async fn apart() -> sqlx::PgConnection {
+    host_app()
+        .db
+        .connect_options()
+        .connect()
+        .await
+        .expect("connect apart from the app")
+}
+
 async fn site(label: &str) -> Arc<Site> {
+    common::hold_until_cleanup(TURNS.acquire().await.expect("a turn"));
     let own = own_site(label).await;
     let owner = sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 AND name = 'owner'")
         .bind(own.tenant)
@@ -137,11 +156,77 @@ impl Site {
         self.alias(to, alias, "en", LIVE_STAGE_ID).await;
     }
 
+    /// [`Self::hand`] with whoever has `alias`.
+    async fn hand_over(&self, alias: &str, to: Uuid) {
+        let id = sqlx::query_scalar("SELECT id FROM url_alias WHERE tenant_id = $1 AND alias = $2")
+            .bind(self.own.tenant)
+            .bind(alias)
+            .fetch_one(&host_app().db)
+            .await
+            .expect("the address");
+        self.drop_alias(id).await;
+        self.alias(to, alias, "en", LIVE_STAGE_ID).await;
+    }
+
     async fn drop_alias(&self, id: Uuid) {
         self.own
             .within(UrlAlias::delete(&host_app().db, id))
             .await
             .expect("take an address away");
+    }
+
+    /// Make a page at `alias` as an editor does.
+    async fn make(&self, alias: &str) -> Uuid {
+        let editor = UserContext::authenticated(
+            self.owner,
+            vec![
+                "create page content".to_string(),
+                "publish content".to_string(),
+                "access content".to_string(),
+            ],
+        );
+        self.own
+            .within(host_app().state.items().create_addressed(
+                CreateItem {
+                    item_type: "page".to_string(),
+                    title: "Made".to_string(),
+                    author_id: self.owner,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                None,
+                None,
+                None,
+                AliasWrite::Set(alias.to_string()),
+                &editor,
+            ))
+            .await
+            .expect("make a page")
+            .id
+    }
+
+    /// Save `page` with `alias` as an editor does.
+    async fn save_at(&self, page: Uuid, alias: AliasWrite) {
+        let editor = UserContext::authenticated(
+            self.owner,
+            vec!["edit any content".to_string(), "access content".to_string()],
+        );
+        let input: UpdateItem = serde_json::from_value(json!({ "title": "Saved" })).unwrap();
+        self.own
+            .within(
+                host_app()
+                    .state
+                    .items()
+                    .update_addressed(page, input, None, None, alias, &editor),
+            )
+            .await
+            .expect("save the page")
+            .expect("the page is there");
     }
 
     /// The Live address row of `item`.
@@ -442,6 +527,50 @@ fn another_default_language_leads_a_shared_address_elsewhere() {
     });
 }
 
+/// So does a language that is new, or there already, stored as the default. The
+/// shared address is of two languages that are the default no more, so it leads to
+/// the newer page.
+#[test]
+fn a_language_stored_as_the_default_leads_a_shared_address_elsewhere() {
+    run_test(async {
+        let site = site("bg15u-new-default").await;
+        let english = site.page("/shared").await;
+        let italian = site.page_by(site.owner, LIVE_STAGE_ID).await;
+        site.alias(italian, "/shared", "it", LIVE_STAGE_ID).await;
+        let link = site.link("/shared", LIVE_STAGE_ID).await;
+        site.leads(link, Some(english), "/shared").await;
+
+        let new = format!("qx-{}", &Uuid::now_v7().simple().to_string()[24..]);
+        for language in [new.as_str(), "it"] {
+            // As above, never committed.
+            let mut tx = host_app().db.begin().await.unwrap();
+            sqlx::query("UPDATE language SET is_default = FALSE WHERE is_default")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO language (id, label, weight, is_default, direction) \
+                 VALUES ($1, 'The default', 0, TRUE, 'ltr') \
+                 ON CONFLICT (id) DO UPDATE SET is_default = EXCLUDED.is_default",
+            )
+            .bind(language)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let (stored, led): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+                "SELECT (fields->'link'->>'target_item')::uuid, menu_link_page(tenant_id, fields) \
+                 FROM item WHERE id = $1",
+            )
+            .bind(link)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.rollback().await.unwrap();
+            assert_eq!((stored, led), (Some(italian), Some(italian)), "{language}");
+        }
+    });
+}
+
 /// A staged page discarded with its staged address leaves a staged link whose
 /// address leads to a Live page.
 #[test]
@@ -612,7 +741,8 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let pool = &host_app().db;
-    let mut link = pool.begin().await.unwrap();
+    let mut link = apart().await;
+    let mut link = link.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar(
         "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = 'side' \
          FOR NO KEY UPDATE",
@@ -644,6 +774,80 @@ where
     write.await.expect("the write ends");
     page_is_free.expect("the page is locked by a write that waits for the menu");
 }
+
+/// Run `write`, which changes the links of the menu `side`, while another
+/// transaction holds that menu, and look at what it has locked once it waits for
+/// it: nothing a save of a link may ask for next, neither a page, an address, a
+/// language nor an account. A write that never waits fails, and so does one that
+/// does not end.
+async fn waits_for_the_menu_first<F>(site: &Arc<Site>, write: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (held, ended) = first_waits_for_the_menu(site, write, true).await;
+    assert_eq!(held, Vec::<String>::new(), "locked before the menu");
+    ended.await.expect("the write ends");
+}
+
+/// [`waits_for_the_menu_first`] with what `write` has locked by then, and `write`,
+/// which goes on, or is broken off where it waits.
+async fn first_waits_for_the_menu<F>(
+    site: &Arc<Site>,
+    write: F,
+    goes_on: bool,
+) -> (Vec<String>, tokio::task::JoinHandle<()>)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let pool = &host_app().db;
+    let mut link = apart().await;
+    let mut link = link.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = 'side' \
+         FOR NO KEY UPDATE",
+    )
+    .bind(site.own.tenant)
+    .fetch_one(&mut *link)
+    .await
+    .expect("hold the menu");
+    let write = tokio::spawn(async move {
+        tokio::time::timeout(LIMIT, write)
+            .await
+            .expect("the write ends in time");
+    });
+    let started = std::time::Instant::now();
+    let held = loop {
+        let waiting: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT ARRAY(SELECT DISTINCT l.relation::regclass::text FROM pg_locks l \
+                          WHERE l.pid = a.pid AND l.mode IN ('RowShareLock', 'RowExclusiveLock') \
+                            AND l.relation IN ('item'::regclass, 'url_alias'::regclass, \
+                                               'language'::regclass, 'users'::regclass) \
+                          ORDER BY 1) \
+             FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid)) LIMIT 1",
+        )
+        .bind(holder)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(held) = waiting {
+            break held;
+        }
+        if write.is_finished() {
+            write.await.expect("the write ends");
+            panic!("it changes the menu's links unlocked");
+        }
+        assert!(started.elapsed() < LIMIT, "it never asks for the menu");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    if !goes_on {
+        write.abort();
+    }
+    link.rollback().await.unwrap();
+    (held, write)
+}
+
+/// How long a write may take, and be waited for.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// A save of a page.
 async fn save(site: Arc<Site>, page: Uuid, change: Value) {
@@ -750,6 +954,432 @@ fn a_discard_waits_for_the_menu_before_it_holds_the_page() {
         };
         waits_for_the_menu_without_the_page(&site, page, write).await;
         assert!(!is_there(link).await);
+    });
+}
+
+// The same of every other writer of an address.
+
+#[test]
+fn the_address_screens_wait_for_the_menu_before_they_hold_an_address() {
+    run_test(async {
+        let site = site("bg15u-lock-screens").await;
+        let a = site.page("/first").await;
+        let link = site.link("/handed", LIVE_STAGE_ID).await;
+
+        let of = Arc::clone(&site);
+        let create = async move {
+            of.alias(a, "/handed", "en", LIVE_STAGE_ID).await;
+        };
+        waits_for_the_menu_first(&site, create).await;
+        site.leads(link, Some(a), "/handed").await;
+        let handed: Uuid =
+            sqlx::query_scalar("SELECT id FROM url_alias WHERE item_id = $1 AND alias = '/handed'")
+                .bind(a)
+                .fetch_one(&host_app().db)
+                .await
+                .unwrap();
+
+        // By the address it has and by the one it gets.
+        for to in ["/elsewhere", "/handed"] {
+            let of = Arc::clone(&site);
+            waits_for_the_menu_first(&site, async move { of.rename(handed, to).await }).await;
+        }
+
+        let of = Arc::clone(&site);
+        waits_for_the_menu_first(&site, async move { of.drop_alias(handed).await }).await;
+        site.leads(link, Some(a), "/first").await;
+    });
+}
+
+#[test]
+fn an_item_that_loses_its_addresses_waits_for_the_menu_before_it_holds_them() {
+    run_test(async {
+        let site = site("bg15u-lock-clear").await;
+        let page = site.page("/cleared").await;
+        site.link("/cleared", LIVE_STAGE_ID).await;
+        for every_stage in [true, false] {
+            let of = Arc::clone(&site);
+            let clear = async move {
+                let state = &host_app().state;
+                let removed = of
+                    .own
+                    .within(async {
+                        let item = Item::find_by_id(&host_app().db, page)
+                            .await
+                            .unwrap()
+                            .expect("the page is there");
+                        if every_stage {
+                            state.aliases().clear_for_item(&item).await
+                        } else {
+                            state.aliases().clear_for_item_on_its_stage(&item).await
+                        }
+                    })
+                    .await
+                    .expect("take the addresses away");
+                assert_eq!(removed, 1);
+            };
+            waits_for_the_menu_first(&site, clear).await;
+            site.alias(page, "/cleared", "en", LIVE_STAGE_ID).await;
+        }
+    });
+}
+
+#[test]
+fn a_config_import_of_an_address_waits_for_the_menu_before_it_holds_the_address() {
+    run_test(async {
+        let site = site("bg15u-lock-config").await;
+        let a = site.page("/a").await;
+        let link = site.link("/imported", LIVE_STAGE_ID).await;
+        let id = Uuid::now_v7();
+        let alias = UrlAlias {
+            id,
+            source: format!("/item/{a}"),
+            alias: "/imported".to_string(),
+            language: "en".to_string(),
+            stage_id: LIVE_STAGE_ID,
+            created: 1,
+            changed: 1,
+        };
+        let of = Arc::clone(&site);
+        let import = async move {
+            let storage = DirectConfigStorage::new(host_app().db.clone());
+            of.own
+                .within(storage.save(&ConfigEntity::UrlAlias(alias)))
+                .await
+                .expect("import an address");
+        };
+        waits_for_the_menu_first(&site, import).await;
+        site.leads(link, Some(a), "/imported").await;
+        let of = Arc::clone(&site);
+        let delete = async move {
+            let storage = DirectConfigStorage::new(host_app().db.clone());
+            let deleted = of
+                .own
+                .within(storage.delete("url_alias", &id.to_string()))
+                .await
+                .expect("delete an address");
+            assert!(deleted);
+        };
+        waits_for_the_menu_first(&site, delete).await;
+        site.leads(link, Some(a), "/a").await;
+    });
+}
+
+#[test]
+fn a_content_import_of_an_address_waits_for_the_menu_before_it_holds_the_address() {
+    run_test(async {
+        let site = site("bg15u-lock-import").await;
+        let page = site.page("/a").await;
+        let link = site.link("/imported", LIVE_STAGE_ID).await;
+        let id = Uuid::now_v7();
+        let created = json!({ "type": "alias", "id": id, "source": format!("/item/{page}"),
+                              "alias": "/imported", "language": "en", "created": 1, "changed": 1 });
+        let renamed = json!({ "type": "alias", "id": id, "source": format!("/item/{page}"),
+                              "alias": "/renamed", "language": "en", "created": 1, "changed": 2 });
+        let deleted = json!({ "type": "delete", "kind": "alias", "id": id });
+        for (record, drawn) in [
+            (created.clone(), "/imported"),
+            (renamed, "/a"),
+            (created, "/imported"),
+            (deleted, "/a"),
+        ] {
+            let of = Arc::clone(&site);
+            let import = async move {
+                let report = of
+                    .own
+                    .within(trovato_kernel::import::import(
+                        &host_app().state,
+                        record.to_string().as_bytes(),
+                        false,
+                    ))
+                    .await
+                    .expect("import an address");
+                assert!(report.refused.is_empty(), "{report:?}");
+            };
+            waits_for_the_menu_first(&site, import).await;
+            if drawn == "/imported" {
+                site.leads(link, Some(page), drawn).await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_page_made_with_an_address_waits_for_the_menu_before_it_is_stored() {
+    run_test(async {
+        let site = site("bg15u-lock-create").await;
+        let link = site.link("/made", LIVE_STAGE_ID).await;
+        let of = Arc::clone(&site);
+        let make = async move {
+            of.make("/made").await;
+        };
+        waits_for_the_menu_first(&site, make).await;
+        let made: Uuid = sqlx::query_scalar(
+            "SELECT item_id FROM url_alias WHERE tenant_id = $1 AND alias = '/made'",
+        )
+        .bind(site.own.tenant)
+        .fetch_one(&host_app().db)
+        .await
+        .unwrap();
+        site.leads(link, Some(made), "/made").await;
+    });
+}
+
+/// An undo puts a deleted page and its links back: their menus first.
+#[test]
+fn an_undo_waits_for_the_menus_of_its_links_before_it_puts_an_item_back() {
+    run_test(async {
+        let site = site("bg15u-lock-undo").await;
+        let page = site.page("/undone").await;
+        let link = site.link("/undone", LIVE_STAGE_ID).await;
+        let stage = publish_deletion("bg15ulu", "item", page).await;
+        assert!(!is_there(link).await);
+        let publish: Uuid = sqlx::query_scalar("SELECT id FROM stage_publish WHERE stage_id = $1")
+            .bind(stage)
+            .fetch_one(&host_app().db)
+            .await
+            .unwrap();
+        let pool = host_app().db.clone();
+        defer_cleanup(move || async move {
+            let undo: Option<Uuid> =
+                sqlx::query_scalar("SELECT undo_stage_id FROM stage_publish WHERE id = $1")
+                    .bind(publish)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the undo's stage");
+            for sql in [
+                "UPDATE stage_publish SET undo_stage_id = NULL WHERE undo_stage_id = $1",
+                "DELETE FROM stage_deletion WHERE stage_id = $1",
+                "DELETE FROM url_alias WHERE stage_id = $1",
+                "DELETE FROM item WHERE stage_id = $1",
+                "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'",
+            ] {
+                sqlx::query(sql)
+                    .bind(undo)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the undo's stage");
+            }
+        });
+        let user = UserContext::authenticated(site.owner, vec!["administer site".to_string()]);
+        let prepare = async move {
+            host_app()
+                .state
+                .stage()
+                .prepare_undo(publish, &user)
+                .await
+                .expect("prepare the undo");
+        };
+        waits_for_the_menu_first(&site, prepare).await;
+        assert!(is_there(link).await && is_there(page).await);
+    });
+}
+
+#[test]
+fn an_erasure_waits_for_the_menus_before_it_holds_the_account() {
+    run_test(async {
+        let site = site("bg15u-lock-account").await;
+        let account = account(&site).await;
+        let page = site.page_by(account, LIVE_STAGE_ID).await;
+        site.link(&format!("/item/{page}"), LIVE_STAGE_ID).await;
+        waits_for_the_menu_first(&site, erase(account)).await;
+    });
+}
+
+/// The default language, as a deleted language, takes the menus of the links it
+/// leads elsewhere before the languages. It is every test's, so the change is broken
+/// off where it waits.
+#[test]
+fn another_default_language_waits_for_the_menus_before_it_holds_a_language() {
+    run_test(async {
+        let site = site("bg15u-lock-default").await;
+        let english = site.page("/shared").await;
+        let italian = site.page_by(site.owner, LIVE_STAGE_ID).await;
+        site.alias(italian, "/shared", "it", LIVE_STAGE_ID).await;
+        let link = site.link("/shared", LIVE_STAGE_ID).await;
+        let write = async move {
+            Language::upsert(
+                &host_app().db,
+                CreateLanguage {
+                    id: "it".to_string(),
+                    label: "Italiano".to_string(),
+                    weight: None,
+                    is_default: Some(true),
+                    direction: None,
+                },
+            )
+            .await
+            .expect("change the default language");
+        };
+        let (held, write) = first_waits_for_the_menu(&site, write, false).await;
+        assert!(write.await.unwrap_err().is_cancelled());
+        assert_eq!(held, Vec::<String>::new(), "locked before the menu");
+        site.leads(link, Some(english), "/shared").await;
+    });
+}
+
+// A save that sends the address its page has already.
+
+/// It changes no link, so it waits for no menu.
+#[test]
+fn a_page_saved_with_the_address_it_has_waits_for_no_menu() {
+    run_test(async {
+        let site = site("bg15u-same").await;
+        let addressed = site.page("/same").await;
+        let bare = site.page_by(site.owner, LIVE_STAGE_ID).await;
+        site.link("/same", LIVE_STAGE_ID).await;
+        site.link(&format!("/item/{bare}"), LIVE_STAGE_ID).await;
+        let mut held = host_app().db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM menu WHERE tenant_id = $1 AND name = 'side' FOR NO KEY UPDATE")
+            .bind(site.own.tenant)
+            .execute(&mut *held)
+            .await
+            .expect("hold the menu");
+        for (page, alias) in [
+            (addressed, AliasWrite::Set("/same".to_string())),
+            (bare, AliasWrite::Clear),
+        ] {
+            tokio::time::timeout(LIMIT, site.save_at(page, alias))
+                .await
+                .expect("the save waits for the menu");
+        }
+        held.rollback().await.unwrap();
+    });
+}
+
+/// The address is taken from the page between the look at it and the lock on the
+/// page: the save, which then does change links, still takes the menu before it
+/// holds the page.
+#[test]
+fn an_address_that_goes_while_its_page_is_saved_makes_the_save_wait_for_the_menu() {
+    run_test(async {
+        let site = site("bg15u-same-race").await;
+        let page = site.page("/ours").await;
+        let link = site.link("/ours", LIVE_STAGE_ID).await;
+        let pool = &host_app().db;
+        // Holds the page, so that the save has looked and waits for it.
+        let mut other = apart().await;
+        let mut other = other.begin().await.unwrap();
+        let holder: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM item WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(page)
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+        let of = Arc::clone(&site);
+        let save = tokio::spawn(async move {
+            tokio::time::timeout(
+                LIMIT,
+                of.save_at(page, AliasWrite::Set("/ours".to_string())),
+            )
+            .await
+            .expect("the save ends in time");
+        });
+        let blocked_by = async |holder: i32| {
+            let started = std::time::Instant::now();
+            loop {
+                let waits: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                    WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waits {
+                    return;
+                }
+                assert!(started.elapsed() < LIMIT, "nothing waits");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        blocked_by(holder).await;
+        // A write the page's lock does not keep off, by its own statement: the menu
+        // is free, and held from here on by a third.
+        let mut third = apart().await;
+        sqlx::query("SET lock_timeout = '5s'")
+            .execute(&mut third)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE url_alias SET alias = '/theirs' WHERE item_id = $1")
+            .bind(page)
+            .execute(&mut third)
+            .await
+            .expect("change the address: the save holds no menu yet");
+        let mut third = third.begin().await.unwrap();
+        let menu: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = 'side' \
+             FOR NO KEY UPDATE",
+        )
+        .bind(site.own.tenant)
+        .fetch_one(&mut *third)
+        .await
+        .unwrap();
+        other.rollback().await.unwrap();
+        blocked_by(menu).await;
+        let page_is_free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE NOWAIT")
+            .bind(page)
+            .execute(&mut *third)
+            .await;
+        third.rollback().await.unwrap();
+        save.await.expect("the save ends");
+        page_is_free.expect("the page is locked by a save that waits for the menu");
+        site.leads(link, Some(page), "/ours").await;
+    });
+}
+
+// =============================================================================
+// What an address leaves behind
+// =============================================================================
+
+/// Each change of an address gives a link a version, and they are in order within
+/// one second, and after one from a clock that was ahead.
+#[test]
+fn the_versions_an_address_makes_are_in_the_order_they_were_made() {
+    run_test(async {
+        let site = site("bg15u-versions").await;
+        let a = site.page("/turns").await;
+        let b = site.page("/b").await;
+        let link = site.link("/turns", LIVE_STAGE_ID).await;
+        let ahead = chrono::Utc::now().timestamp() + 1_000;
+        sqlx::query("UPDATE item SET current_revision_id = NULL WHERE id = $1")
+            .bind(link)
+            .execute(&host_app().db)
+            .await
+            .unwrap();
+        let first: Uuid = sqlx::query_scalar(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+                                        tenant_id) \
+             SELECT gen_random_uuid(), id, author_id, title, status, fields, $2, tenant_id \
+             FROM item WHERE id = $1 RETURNING id",
+        )
+        .bind(link)
+        .bind(ahead)
+        .fetch_one(&host_app().db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE item SET current_revision_id = $2 WHERE id = $1")
+            .bind(link)
+            .bind(first)
+            .execute(&host_app().db)
+            .await
+            .unwrap();
+        let mut made = vec![ahead];
+        for page in [b, a, b] {
+            site.hand_over("/turns", page).await;
+            site.leads(link, Some(page), "/turns").await;
+            made.push(
+                sqlx::query_scalar(
+                    "SELECT r.created FROM item i JOIN item_revision r \
+                     ON r.id = i.current_revision_id WHERE i.id = $1",
+                )
+                .bind(link)
+                .fetch_one(&host_app().db)
+                .await
+                .unwrap(),
+            );
+        }
+        assert!(made.windows(2).all(|two| two[0] < two[1]), "{made:?}");
     });
 }
 

@@ -15,6 +15,7 @@ mod common;
 use common::own_site::{OwnSite, host_app, own_site};
 use common::run_test;
 use trovato_kernel::config_storage::{ConfigEntity, ConfigStorage, DirectConfigStorage};
+use trovato_kernel::content::item_alias::AliasWrite;
 use trovato_kernel::models::language::{CreateLanguage, Language};
 use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -115,6 +116,178 @@ fn a_deleted_link_is_no_longer_in_the_item_cache() {
         );
         assert!(told().await, "the servers are told of the delete");
         assert!(read().await.is_none(), "the deleted link is still read");
+    });
+}
+
+/// A link that leads to another page now is read so by every server, whatever led it
+/// there: a page made with its address, a draft with an address, another default
+/// language.
+#[test]
+fn a_link_that_is_led_elsewhere_leaves_the_item_cache() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let site = trovato_kernel::tenant_scope::Scope {
+            tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            network_host: false,
+        };
+        let id = Uuid::now_v7().simple().to_string();
+        let menu = format!("m{id}");
+        common::defer_menu_cleanup(&app.db, &menu);
+        let (made, drafted) = (format!("/made-{id}"), format!("/drafted-{id}"));
+        let mut links = Vec::new();
+        for path in [&made, &drafted] {
+            links.push(
+                trovato_kernel::tenant_scope::scope(
+                    site,
+                    MenuLink::create(
+                        &app.db,
+                        CreateMenuLink {
+                            menu_name: Some(menu.clone()),
+                            path: path.clone(),
+                            title: "Led".to_string(),
+                            parent_id: None,
+                            weight: None,
+                            hidden: None,
+                            plugin: None,
+                            stage_id: None,
+                        },
+                    ),
+                )
+                .await
+                .expect("make a link")
+                .id,
+            );
+        }
+        let (pool, of) = (app.db.clone(), links.clone());
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(of)
+                .execute(&pool)
+                .await
+                .expect("remove the links");
+        });
+        let target = async |link: Uuid| {
+            assert!(
+                trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(20))
+                    .await,
+                "the servers are told"
+            );
+            let item = trovato_kernel::tenant_scope::scope(site, app.state.items().load(link))
+                .await
+                .expect("read the link's item")
+                .expect("the link is there");
+            (item.title, item.fields["link"].get("target_item").cloned())
+        };
+        for link in &links {
+            assert_eq!(target(*link).await.1, None);
+        }
+
+        // A moderated type: a draft of a published page is a revision ahead of it.
+        let item_type = format!("led_{}", &id[20..]);
+        let settings = serde_json::json!({ "fields": [], "moderation": true });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, 'Of one test', true, 'Title', 'core', $2)",
+        )
+        .bind(&item_type)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .expect("make a moderated type");
+        let (pool, of) = (app.db.clone(), item_type.clone());
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(of)
+                .execute(&pool)
+                .await
+                .expect("remove the type");
+        });
+        app.state
+            .content_types()
+            .replace(&item_type, &item_type, None, settings)
+            .await
+            .expect("load the type");
+        let admin = trovato_kernel::tap::UserContext::administrator(Uuid::nil(), Vec::new());
+        let input = |title: &str| trovato_kernel::models::CreateItem {
+            item_type: item_type.clone(),
+            title: title.to_string(),
+            author_id: Uuid::nil(),
+            status: None,
+            promote: Some(0),
+            sticky: Some(0),
+            fields: Some(serde_json::json!({})),
+            stage_id: Some(LIVE_STAGE_ID),
+            language: Some("en".to_string()),
+            log: None,
+        };
+        let page = trovato_kernel::tenant_scope::scope(
+            site,
+            app.state.items().create_addressed(
+                input("Made"),
+                None,
+                Some("published"),
+                None,
+                AliasWrite::Set(made.clone()),
+                &admin,
+            ),
+        )
+        .await
+        .expect("make a page")
+        .id;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM url_alias WHERE item_id = $1",
+                "DELETE FROM item WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(page)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the page");
+            }
+        });
+        assert_eq!(target(links[0]).await.1, Some(serde_json::json!(page)));
+        assert_eq!(target(links[1]).await.1, None);
+
+        trovato_kernel::tenant_scope::scope(
+            site,
+            app.state.items().update_addressed(
+                page,
+                serde_json::from_value(serde_json::json!({ "title": "Drafted" })).unwrap(),
+                Some("draft"),
+                None,
+                AliasWrite::Set(drafted.clone()),
+                &admin,
+            ),
+        )
+        .await
+        .expect("save a draft at another address")
+        .expect("the page is there");
+        assert_eq!(target(links[1]).await.1, Some(serde_json::json!(page)));
+
+        // The default is every test's, so it is stored as it is: what a server read
+        // before goes all the same.
+        sqlx::query("UPDATE item SET title = 'Read again' WHERE id = $1")
+            .bind(links[0])
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(target(links[0]).await.0, "Led");
+        let default = Language::get_default(&app.db).await.unwrap().unwrap();
+        Language::upsert(
+            &app.db,
+            CreateLanguage {
+                id: default.id,
+                label: default.label,
+                weight: Some(default.weight),
+                is_default: Some(true),
+                direction: Some(default.direction),
+            },
+        )
+        .await
+        .expect("store the default language");
+        assert_eq!(target(links[0]).await.0, "Read again");
     });
 }
 
