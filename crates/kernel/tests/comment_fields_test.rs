@@ -4264,3 +4264,36 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
         assert!(told.is_empty(), "{told:#?}");
     });
 }
+
+/// Putting a comment type back that is refused takes no permission away.
+#[test]
+fn a_type_that_is_not_put_back_keeps_its_field_permissions() {
+    use trovato_kernel::content::field_limits::permission;
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[text("mood", "Mood")]).await;
+        let types = app.state.content_types();
+        types.delete_field(&comments, "mood").await.unwrap();
+        for (name, kind) in [("mood", "link"), ("note", "text")] {
+            types.add_field(&comments, name, name, kind).await.unwrap();
+        }
+        types.delete_field(&comments, "mood").await.unwrap();
+        let grant = permission("view", &comments, "note");
+        let (who, _) = account(app, "bg11p10-grant", &[&grant]).await;
+        let (boss, _) = account(app, "bg11p10-boss", &["administer site"]).await;
+        let raw = common::tool_token(app, boss).await;
+        let input = json!({ "content_type": comments });
+        let (status, told) = common::call_tool(app, &raw, "content_type_restore", input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{told}");
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM role_permissions p JOIN user_roles u USING (role_id) \
+             WHERE u.user_id = $1 AND p.permission = $2)",
+        )
+        .bind(who)
+        .bind(&grant)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(kept, "the refused restore took {grant}");
+    });
+}

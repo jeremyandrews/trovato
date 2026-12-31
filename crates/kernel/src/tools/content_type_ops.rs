@@ -784,15 +784,6 @@ fn content_type_restore() -> Tool {
         |ctx: ToolContext, input: ContentTypeRestoreInput| async move {
             let type_name = input.content_type.clone();
             let changes = to_restore(&ctx, &input).await?;
-            // First, as a field's deletion does (B531): a field of the name made
-            // later never inherits a grant.
-            for field in &changes.fields_lost {
-                ctx.state
-                    .roles()
-                    .revoke_field_permissions(&type_name, Some(field))
-                    .await
-                    .map_err(internal)?;
-            }
             if !ctx
                 .state
                 .content_types()
@@ -809,6 +800,15 @@ fn content_type_restore() -> Tool {
                 return Err(ToolError::not_found(format!(
                     "this site has not changed a shipped content type named {type_name}"
                 )));
+            }
+            // Once the type is back, which may be refused: a field of the name made
+            // later never inherits a grant (B531).
+            for field in &changes.fields_lost {
+                ctx.state
+                    .roles()
+                    .revoke_field_permissions(&type_name, Some(field))
+                    .await
+                    .map_err(internal)?;
             }
             // A decision cached under the site's limits goes now, everywhere.
             ctx.state.items().flush_field_access_cache();
