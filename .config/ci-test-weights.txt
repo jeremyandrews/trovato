@@ -10,6 +10,13 @@
 # .config/ci-budgets.txt. A refresh that rescales them adds a `suite` line
 # there with the total the gate printed for it.
 #
+# The targets of a group (.config/ci-test-groups.txt) run in one process and
+# start one app between them. Each one's number here is its share of that
+# process's time, by its tests' own times, so the numbers add up to what the
+# group takes and its one start is counted once, spread over them. The partition
+# adds them up and gives the group one `@per_target`. A target that leaves its
+# group starts its own app again: put its line back to what it takes alone.
+#
 # Source is the main runs listed in the refresh pull request.
 
 # What a target not listed here is scheduled at.
@@ -216,37 +223,37 @@ trovato-kernel::full_html_trusted_render_test 3.9
 trovato-kernel::gather_access_columns_test 4.7
 trovato-kernel::gather_access_test 7.8
 trovato-kernel::gather_batch_test 17.3
-trovato-kernel::gather_builder_shapes_test 5.0
-trovato-kernel::gather_builder_value_roundtrip_test 5.4
-trovato-kernel::gather_capability_audit_test 4.3
+trovato-kernel::gather_builder_shapes_test 4.6
+trovato-kernel::gather_builder_value_roundtrip_test 1.4
+trovato-kernel::gather_capability_audit_test 0.5
 trovato-kernel::gather_counted_page_test 43.4
 trovato-kernel::gather_counted_votes_test 19.1
-trovato-kernel::gather_current_item_test 3.9
-trovato-kernel::gather_entity_table_test 3.9
+trovato-kernel::gather_current_item_test 0.3
+trovato-kernel::gather_entity_table_test 0.3
 trovato-kernel::gather_facet_access_test 20.5
 trovato-kernel::gather_language_test 0.0
 trovato-kernel::gather_lean_differential_test 0.1
-trovato-kernel::gather_list_filter_test 4.0
-trovato-kernel::gather_pager_test 4.3
+trovato-kernel::gather_list_filter_test 0.2
+trovato-kernel::gather_pager_test 0.4
 trovato-kernel::gather_paging_ties_test 6.4
-trovato-kernel::gather_permission_test 4.8
+trovato-kernel::gather_permission_test 0.9
 trovato-kernel::gather_query_reload_race_test 3.5
 trovato-kernel::gather_ranked_provider_test 6.3
 trovato-kernel::gather_relationship_bench_test 0.0
 trovato-kernel::gather_relationship_plan_test 14.7 0.7
-trovato-kernel::gather_relationship_sql_test 4.6
+trovato-kernel::gather_relationship_sql_test 0.2
 trovato-kernel::gather_route_alias_test 3.3
 trovato-kernel::gather_row_author_test 5.5
 trovato-kernel::gather_row_files_test 6.5
-trovato-kernel::gather_row_url_test 3.8
+trovato-kernel::gather_row_url_test 0.1
 trovato-kernel::gather_semantic_test 8.0
-trovato-kernel::gather_sort_test 3.9
+trovato-kernel::gather_sort_test 0.3
 trovato-kernel::gather_stock_sql_test 0.0
-trovato-kernel::gather_table_format_test 3.8
+trovato-kernel::gather_table_format_test 0.1
 trovato-kernel::gather_test 0.0
 trovato-kernel::gather_tile_test 6.0
-trovato-kernel::gather_translation_overlay_test 3.7
-trovato-kernel::gather_wrapped_field_values_test 4.0
+trovato-kernel::gather_translation_overlay_test 0.1
+trovato-kernel::gather_wrapped_field_values_test 0.2
 trovato-kernel::generate_demo_test 12.6
 trovato-kernel::geo_slot_test 15.1 0.5
 trovato-kernel::group_access_agreement_test 8.6
