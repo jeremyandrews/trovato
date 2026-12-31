@@ -44,10 +44,11 @@ async function middle(locator) {
   return { x: x + width / 2, y: y + height / 2 };
 }
 
-/** The mouse moved to the middle of `locator`, and left there. */
+/** The mouse moved to the middle of `locator` at once, and left there: on a
+ * slow machine a stop on the way may last longer than a card stays open. */
 async function pointAt(page, locator) {
   const { x, y } = await middle(locator);
-  await page.mouse.move(x, y, { steps: 4 });
+  await page.mouse.move(x, y);
 }
 
 /** The one card on show is that of `name`, and says so. */
@@ -61,12 +62,17 @@ async function expectNoCard(map) {
   await expect(map.locator('.map__marker[aria-expanded="true"]')).toHaveCount(0);
 }
 
-/** The card lies inside the map, which has come to rest. */
+/** The card lies inside the map, which has come to rest: read twice alike. */
 async function expectCardInside(map) {
+  let before = '';
   await expect
     .poll(async () => {
       if (await map.locator('.leaflet-zoom-anim, .leaflet-pan-anim').count()) return 'the map is still moving';
       const [card, box] = [await cards(map).boundingBox(), await map.locator('.map__canvas').boundingBox()];
+      const now = JSON.stringify(card);
+      const same = now === before;
+      before = now;
+      if (!same) return 'the card was still moving';
       return card && card.x >= box.x && card.y >= box.y && card.x + card.width <= box.x + box.width && card.y + card.height <= box.y + box.height;
     })
     .toBe(true);
@@ -132,7 +138,11 @@ for (const width of WIDTHS) {
       await expectCard(map, 'Volterra');
       await expectCardInside(map);
       const google = cards(map).locator('a.look-maps__link--google');
-      await pointAt(page, google);
+      // Over the strip of map between the pin and its card.
+      const from = await middle(pin(map, 'Volterra'));
+      const to = await middle(google);
+      await page.mouse.move(from.x, from.y);
+      await Promise.all([page.mouse.move(from.x, from.y - 21), page.mouse.move(to.x, to.y)]);
       await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Volterra');
       await expect(map.locator('.map__route')).toHaveText(VOLTERRA_TIME);
@@ -162,6 +172,7 @@ for (const width of WIDTHS) {
       await expectCardInside(map);
       await pointAt(page, pin(map, 'Monteriggioni'));
       await expectCard(map, 'Monteriggioni');
+      // The one before is hidden, not left to fade out beside it.
       await expect(cards(map).locator('.map__time')).toHaveText(MONTERIGGIONI_TIME);
       await expect(map.locator('.map__route')).toHaveText(MONTERIGGIONI_TIME);
       expect(await page.evaluate(() => window.mostCards)).toBe(1);
@@ -264,12 +275,12 @@ for (const width of WIDTHS) {
       await drag(page, map, 0, (await top()) + needs - apart - (await middle(south)).y);
       const mouse = await middle(south);
       expect(mouse.y, 'the pin is inside the map').toBeGreaterThan(await top());
-      await page.mouse.move(mouse.x, mouse.y, { steps: 4 });
+      await page.mouse.move(mouse.x, mouse.y);
       await expectCard(map, 'Mercato');
       await expectCardInside(map);
+      await expect.poll(async () => Math.abs((await cards(map).boundingBox()).y - (await top()) - 16), 'moved no further than needed').toBeLessThan(3);
       const under = await middle(north);
       expect(Math.hypot(under.x - mouse.x, under.y - mouse.y), 'the northern pin came under the mouse').toBeLessThan(12);
-      expect(Math.abs((await cards(map).boundingBox()).y - (await top()) - 16), 'moved no further than needed').toBeLessThan(3);
       for (const by of [2, -2, 0]) await page.mouse.move(mouse.x + by, mouse.y);
       await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Mercato');
@@ -291,10 +302,10 @@ for (const width of WIDTHS) {
       // Ten pixels too high: the map moves by ten, and the mouse is on the pin.
       await drag(page, map, 0, box.y + needs - 10 - (await middle(south)).y);
       const mouse = await middle(south);
-      await page.mouse.move(mouse.x, mouse.y, { steps: 4 });
+      await page.mouse.move(mouse.x, mouse.y);
       await expectCard(map, 'Mercato');
       await expectCardInside(map);
-      expect(Math.abs((await middle(south)).y - mouse.y - 10), 'the map moved by ten').toBeLessThan(3);
+      await expect.poll(async () => Math.abs((await middle(south)).y - mouse.y - 10), 'the map moved by ten').toBeLessThan(3);
       await page.mouse.move(mouse.x + 2, mouse.y);
       await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Mercato');
@@ -387,8 +398,10 @@ for (const width of WIDTHS) {
       await expectNoCard(map);
       await page.waitForTimeout(OPENED);
       await expectNoCard(map);
-      // A mouse on the same page, after the finger.
-      await away(page);
+      // A mouse on the same page, after the finger, and not first seen where
+      // the finger was: a browser makes up mouse events there.
+      const start = await map.locator('.map__canvas').boundingBox();
+      await page.mouse.move(start.x + 12, start.y + start.height - 60);
       await pointAt(page, pin(map, 'viewpoint'));
       await expectCard(map, 'viewpoint');
       await away(page);

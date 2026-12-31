@@ -523,6 +523,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
   scope.addEventListener("pointerleave", (event) => {
     if (event.pointerType !== "mouse") return;
     pointed = null;
+    if (popups) rest = null; // Wherever it comes back, it is pointing anew.
     popups?.pointed(null);
     update();
   });
@@ -639,6 +640,7 @@ function drawPopups(L, map, root, canvas, found) {
   let kept = null;
   let passing = null;
   let shown = null;
+  let fading = null; // the element of the last popup closed, on its way out
   let changing = false; // a popup opens or closes because `show` says so
   // Where the keyboard was in the kept popup when a passing one replaced it.
   let left = null; // { place, element }
@@ -826,6 +828,9 @@ function drawPopups(L, map, root, canvas, found) {
       shown = place;
       button.setAttribute("aria-expanded", "true");
       const element = popup.getElement();
+      // The one before is gone at once, not faded out: never two on show.
+      if (fading) fading.style.visibility = "hidden";
+      fading = null;
       element.style.pointerEvents = element.style.visibility = "";
       // The place's route stays as long as its popup.
       drives.open(place, element);
@@ -842,8 +847,7 @@ function drawPopups(L, map, root, canvas, found) {
       const element = popup.getElement();
       // It fades out where it was, and is not pointed at any more.
       element.style.pointerEvents = "none";
-      // Replaced by another place's, it is gone at once: never two on show.
-      if (changing && (passing || kept)) element.style.visibility = "hidden";
+      fading = element;
       drives.close(place, element);
       if (element.contains(document.activeElement)) button.focus();
       // Closed with its button, or by a click elsewhere on the map. A kept
