@@ -40,8 +40,8 @@ pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
 /// are listed though they are not stored, and what it searches a `Media` field
 /// for is found ([`super::item_media::form_media`]).
 ///
-/// `previewed` says the form is shown again under a preview of what was
-/// submitted, which is what lets a type whose preview is required offer Save.
+/// `preview` is the preview of what was submitted the form is shown again
+/// under, which is what lets a type whose preview is required offer Save.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build(
     state: &AppState,
@@ -52,7 +52,7 @@ pub(crate) async fn build(
     action: &str,
     extra: Vec<(String, FormElement)>,
     posted: Option<&PostedForm>,
-    previewed: bool,
+    preview: Option<&Preview>,
 ) -> anyhow::Result<Form> {
     let type_name = &content_type.machine_name;
     // On a moderated type the form edits the latest revision, which can be a
@@ -61,7 +61,12 @@ pub(crate) async fn build(
     let moderation = moderation_context(state, session, user, type_name, item).await;
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
-    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
+    // The preview decided them for this same item.
+    let modes = match preview {
+        Some(preview) => preview.modes.clone(),
+        None => super::item::field_modes_for(state, user, type_name, content_type, item).await,
+    };
+    let previewed = preview.is_some();
     let titles = match item {
         Some(item) => reference_titles(state, user, content_type, item, &modes).await,
         None => HashMap::new(),
@@ -223,17 +228,39 @@ pub(crate) fn wants_preview(posted: &PostedForm) -> bool {
     posted.contains(preview::BUTTON)
 }
 
+/// A preview, and what its fields were decided to be for the form under it.
+pub(crate) struct Preview {
+    /// The preview's markup.
+    pub(crate) html: String,
+    modes: HashMap<String, FieldMode>,
+}
+
 /// The preview of a submission: its title and fields rendered as the item
 /// page renders them, above the form shown again. Nothing is saved.
+///
+/// A field `user` may not view is left out: the submission is built over what
+/// `item` stores, so it holds the ones the form did not show too.
+#[allow(clippy::too_many_arguments)] // The submission's parts and where it is shown.
 pub(crate) async fn render_preview(
     state: &AppState,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
     title: &str,
     fields: &Map<String, Value>,
     page_path: &str,
-) -> String {
-    let fields = Value::Object(fields.clone());
+) -> Preview {
+    let type_name = &content_type.machine_name;
+    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
+    // A stored value the type declares no field for has no mode: it is shown
+    // where no plugin could hide it.
+    let undeclared = !state.items().fields_may_be_hidden(user);
+    let mut fields = fields.clone();
+    fields.retain(|name, _| match modes.get(name) {
+        Some(mode) => *mode != FieldMode::Hidden,
+        None => undeclared,
+    });
+    let fields = Value::Object(fields);
     let language = state.default_language();
     let fields_html = super::item::render_item_fields(
         state,
@@ -266,7 +293,7 @@ pub(crate) async fn render_preview(
     } else {
         "h1"
     };
-    format!(
+    let html = format!(
         r#"<section class="item-preview" aria-label="{}"><p class="item-preview__notice">{}</p><article class="item item--preview item--{}"><{heading} class="item__title">{}</{heading}>{}</article></section>"#,
         text.html("Preview", &[]),
         text.html("This is a preview. It has not been saved.", &[]),
@@ -277,7 +304,8 @@ pub(crate) async fn render_preview(
             super::helpers::html_escape(title)
         },
         fields_html
-    )
+    );
+    Preview { html, modes }
 }
 
 /// The display title of every `RecordReference` target the item points at,
