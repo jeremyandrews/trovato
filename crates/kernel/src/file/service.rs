@@ -428,7 +428,6 @@ pub struct FileService {
     /// the time it looked. Kept here, never in the shared queue, so a process
     /// with another store does not put off the one that has the object.
     not_held: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-
     /// Whether this is a `host` mode install, where a site's files, and the
     /// derivatives of them, are under the site's prefix (hosted tenancy S16).
     /// Elsewhere a key is never read as under a prefix, whatever its first
@@ -482,7 +481,6 @@ impl FileService {
             scanner: std::sync::OnceLock::new(),
             scan_unavailable: false,
             not_held: std::sync::Mutex::default(),
-
             hosted: false,
         }
     }
