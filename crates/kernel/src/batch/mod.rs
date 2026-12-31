@@ -39,3 +39,8 @@ pub fn is_later_job(payload: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_u64)
         .is_some_and(|v| v > JOB_FORMAT)
 }
+
+/// The `"v"` of a kernel job payload queued before it was numbered.
+pub(crate) const fn first_job_format() -> u64 {
+    1
+}

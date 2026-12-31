@@ -1090,6 +1090,9 @@ async fn run_comment_delete_job(
     items: Arc<ItemService>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Ok(delete) = serde_json::from_value(job.payload.clone()) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(

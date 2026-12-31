@@ -17,6 +17,7 @@ use trovato_kernel::batch::{
 };
 use trovato_kernel::cache::CacheLayer;
 use trovato_kernel::cache::page::{Lookup, PageCache};
+use trovato_kernel::content::comment_kind;
 use uuid::Uuid;
 
 const LATER: &str = "v2:written by a later release";
@@ -123,6 +124,7 @@ fn a_kernel_job_from_a_later_release_is_left_for_it() {
         for (plugin, queue) in [
             (KERNEL_BATCH_PLUGIN, BATCH_QUEUE_NAME),
             (KERNEL_GATHER_EXPORT_PLUGIN, GATHER_EXPORT_QUEUE_NAME),
+            (comment_kind::QUEUE_PLUGIN, comment_kind::QUEUE_NAME),
         ] {
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
@@ -142,11 +144,13 @@ fn a_kernel_job_from_a_later_release_is_left_for_it() {
                     .await;
             });
 
-            if plugin == KERNEL_BATCH_PLUGIN {
-                app.state.cron().drain_batch_jobs().await.unwrap();
-            } else {
-                app.state.cron().drain_gather_export_jobs().await.unwrap();
+            let cron = app.state.cron();
+            match plugin {
+                KERNEL_BATCH_PLUGIN => cron.drain_batch_jobs().await,
+                KERNEL_GATHER_EXPORT_PLUGIN => cron.drain_gather_export_jobs().await,
+                _ => cron.drain_comment_deletes().await,
             }
+            .unwrap();
 
             // Another process's drain may hold the claim for a moment.
             let mut row: Option<(String, i32)> = None;
