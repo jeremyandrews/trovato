@@ -578,6 +578,7 @@ fn slash_rows() -> Vec<(Uuid, &'static str, &'static str, i64)> {
 #[test]
 fn the_migration_folds_sources_that_differ_by_a_trailing_slash() {
     run_test(async {
+        install_query_listener();
         let db = before_the_kernel_table("bg15w_slash").await;
         let pool = db.pool().clone();
         for (id, source, language, created) in slash_rows() {
@@ -723,6 +724,7 @@ async fn plan_of(pool: &PgPool, sql: &str, binds: &[&str]) -> String {
 #[test]
 fn the_exact_lookup_and_the_item_delete_use_their_indexes() {
     run_test(async {
+        install_query_listener();
         let db = common::migrated_db::migrated_scratch_db("bg15w_plans").await;
         let pool = db.pool().clone();
         let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
