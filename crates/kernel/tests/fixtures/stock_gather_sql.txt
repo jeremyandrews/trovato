@@ -87,13 +87,13 @@ SELECT "content_type".* FROM "content_type" ORDER BY "content_type"."label" ASC 
 SELECT COUNT(*) FROM "content_type"
 == plugins/trovato_audit_log/migrations/002_gather_queries.sql #1
 -- anonymous rows
-SELECT "audit_log".* FROM "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "audit_log"."created" DESC LIMIT 20 OFFSET 0
+SELECT "audit_log".* FROM (SELECT r.id, r.action, r.entity_type, COALESCE(n.entity_id, r.entity_id) AS entity_id, COALESCE(n.user_id, r.user_id) AS user_id, COALESCE(n.ip_address, r.ip_address) AS ip_address, COALESCE(n.details, r.details) AS details, r.created, r.tenant_id, r.by_network FROM "audit_log" AS "r" LEFT JOIN "audit_network_actor" AS "n" ON n.row_id = r.id) AS "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "audit_log"."created" DESC LIMIT 20 OFFSET 0
 -- anonymous count
-SELECT COUNT(*) FROM "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+SELECT COUNT(*) FROM (SELECT r.id, r.action, r.entity_type, COALESCE(n.entity_id, r.entity_id) AS entity_id, COALESCE(n.user_id, r.user_id) AS user_id, COALESCE(n.ip_address, r.ip_address) AS ip_address, COALESCE(n.details, r.details) AS details, r.created, r.tenant_id, r.by_network FROM "audit_log" AS "r" LEFT JOIN "audit_network_actor" AS "n" ON n.row_id = r.id) AS "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
 -- no viewer rows
-SELECT "audit_log".* FROM "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "audit_log"."created" DESC LIMIT 20 OFFSET 0
+SELECT "audit_log".* FROM (SELECT r.id, r.action, r.entity_type, COALESCE(n.entity_id, r.entity_id) AS entity_id, COALESCE(n.user_id, r.user_id) AS user_id, COALESCE(n.ip_address, r.ip_address) AS ip_address, COALESCE(n.details, r.details) AS details, r.created, r.tenant_id, r.by_network FROM "audit_log" AS "r" LEFT JOIN "audit_network_actor" AS "n" ON n.row_id = r.id) AS "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "audit_log"."created" DESC LIMIT 20 OFFSET 0
 -- no viewer count
-SELECT COUNT(*) FROM "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+SELECT COUNT(*) FROM (SELECT r.id, r.action, r.entity_type, COALESCE(n.entity_id, r.entity_id) AS entity_id, COALESCE(n.user_id, r.user_id) AS user_id, COALESCE(n.ip_address, r.ip_address) AS ip_address, COALESCE(n.details, r.details) AS details, r.created, r.tenant_id, r.by_network FROM "audit_log" AS "r" LEFT JOIN "audit_network_actor" AS "n" ON n.row_id = r.id) AS "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
 == plugins/trovato_blog/migrations/001_seed_gather_query.sql #1
 -- anonymous rows
 SELECT "item".*, COALESCE((SELECT "_n"."value" FROM "item_aggregate" AS "_n" WHERE "_n"."name" = 'comments' AND "_n"."key" = CAST("item"."id" AS text) AND "_n"."scope" = 'public'), 0) AS "comment_count", "item"."id" AS "_access_id", "item"."type" AS "_access_type", "item"."status" AS "_access_status", "item"."author_id" AS "_access_author_id", "item"."stage_id" AS "_access_stage_id", "item"."kind" AS "_access_kind" FROM "item" WHERE "item"."status" = '1' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND "item"."type" = 'blog' ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20 OFFSET 0
