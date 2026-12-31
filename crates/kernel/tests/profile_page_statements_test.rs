@@ -80,8 +80,22 @@ async fn visit(site: &ProfileSite, person: &Person, path: &str) -> (Vec<String>,
         assert!(!kept.is_empty(), "{path}: nothing was counted");
         visits.push((kept, html));
     }
-    let fewest = visits.into_iter().min_by_key(|(kept, _)| kept.len());
-    fewest.expect("a visit")
+    let fewest = visits.iter().min_by_key(|(kept, _)| kept.len());
+    let fewest = fewest.expect("a visit").clone();
+    // What only some visits run is that one read of the account, and nothing else.
+    for (kept, _) in &visits {
+        let mut more = kept.clone();
+        for statement in &fewest.0 {
+            if let Some(at) = more.iter().position(|s| s == statement) {
+                more.remove(at);
+            }
+        }
+        assert!(
+            more.len() <= 1 && more.iter().all(|s| s.starts_with("SELECT * FROM users")),
+            "{path}: one visit in four runs more: {more:#?}"
+        );
+    }
+    fewest
 }
 
 /// Those of `statements` that read an item.

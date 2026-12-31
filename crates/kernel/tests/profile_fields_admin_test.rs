@@ -279,6 +279,167 @@ fn a_file_carries_a_fields_visibility_to_another_site() {
     });
 }
 
+/// Neither does the screen of who sees which field make a unique one narrower: it says
+/// why, and changes nothing, the roles' rights included.
+#[test]
+fn a_unique_field_gets_no_limit_on_who_views_it() {
+    run_test(async {
+        let site = ProfileSite::new("pflimit").await;
+        let owner = site.owner().await;
+        let types = site.app.state.content_types();
+        site.show_to("field_town", json!("public")).await.unwrap();
+        let unique = json!({ "unique": true });
+        site.within(types.set_field_setting("profile", "field_town", "constraints", unique))
+            .await
+            .unwrap();
+        let role: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE tenant_id = $1 AND machine_name NOT IN \
+               ('owner', 'system', 'anonymous', 'authenticated') LIMIT 1",
+        )
+        .bind(site.site.tenant)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        let limit = async |operations: &[&str]| {
+            let rule = |operation: &&str| {
+                json!({ "field": "field_town", "operation": operation, "anyone": false,
+                    "roles": [role] })
+            };
+            let rules: Vec<Value> = operations.iter().map(rule).collect();
+            let rules = json!({ "content_type": "profile", "rules": rules });
+            let by = trovato_kernel::tools::Principal::session(owner.id);
+            let done = trovato_kernel::tools::invoke(
+                &site.app.state,
+                &by,
+                trovato_kernel::tools::Channel::Form,
+                "field_access_set",
+                rules,
+                trovato_kernel::tools::Mode::Execute,
+            );
+            site.within(done)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let refused = limit(&["view", "edit"])
+            .await
+            .expect_err("a limit on a unique field");
+        assert!(refused.contains("unique"), "{refused}");
+        let settings: String =
+            sqlx::query_scalar("SELECT settings::text FROM item_type_of($1, 'profile')")
+                .bind(site.site.tenant)
+                .fetch_one(&site.app.db)
+                .await
+                .unwrap();
+        assert!(!settings.contains("\"view\": true"), "{settings}");
+        let granted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM role_permissions WHERE role_id = $1 \
+               AND permission = 'view field profile field_town'",
+        )
+        .bind(role)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(granted, 0);
+        limit(&["edit"]).await.expect("a limit on who edits it");
+    });
+}
+
+/// Until a file on a profile has a rule of its own, who may open it is not what the field
+/// says: a profile takes no new field that holds one, whoever adds it. One that is there
+/// already stays.
+#[test]
+fn a_profile_takes_no_new_field_with_a_file() {
+    run_test(async {
+        let site = ProfileSite::new("pffile").await;
+        let types = site.app.state.content_types();
+        let owner = site.owner().await;
+        let why = |said: &str| said.contains("profile") && said.contains("picture or file");
+
+        // The screen offers none, and refuses one that is asked for.
+        let (_, _, html) = site.get(&owner.cookies, FIELDS).await;
+        assert!(html.contains(r#"value="telephone""#), "{html}");
+        assert!(!html.contains(r#"value="media""#), "{html}");
+        let (_, _, page) = site
+            .get(&owner.cookies, "/admin/structure/types/page/fields")
+            .await;
+        assert!(page.contains(r#"value="media""#), "content still has it");
+        let refused = site
+            .within(types.add_field("profile", "field_photo", "Photo", "media"))
+            .await
+            .expect_err("a new picture")
+            .to_string();
+        assert!(why(&refused), "{refused}");
+
+        // Nor one within a field of sections.
+        let sections = |kind: Value| {
+            json!([{ "machine_name": "run", "label": "Run", "fields": [
+                { "field_name": "where", "field_type": kind, "label": "Where" }] }])
+        };
+        site.within(types.add_field("profile", "field_runs", "Runs", "compound"))
+            .await
+            .unwrap();
+        let set = async |to: Value| {
+            let done = types.set_field_setting("profile", "field_runs", "section_types", to);
+            site.within(done).await.map_err(|e| format!("{e:#}"))
+        };
+        set(sections(json!({ "Text": { "max_length": null } })))
+            .await
+            .expect("words");
+        for kind in ["Media", "File"] {
+            let refused = set(sections(json!(kind))).await.expect_err(kind);
+            assert!(why(&refused), "{refused}");
+        }
+
+        // Nor by a file: a new field, or one there is made one.
+        for (field, kind) in [
+            ("field_photo", "Media"),
+            ("field_photo", "File"),
+            ("field_town", "Media"),
+        ] {
+            let file = file_of(&site, |f| {
+                let fields = f["settings"]["fields"].as_sequence_mut().unwrap();
+                let mut one = fields
+                    .iter()
+                    .find(|f| f["field_name"] == "field_town")
+                    .unwrap()
+                    .clone();
+                fields.retain(|f| f["field_name"] != field);
+                one["field_name"] = field.into();
+                one["field_type"] = kind.into();
+                fields.push(one);
+            })
+            .await;
+            let refused = import(&site, file.path()).await.expect_err(kind);
+            let refused = format!("{refused:#}");
+            assert!(why(&refused) && refused.contains(field), "{refused}");
+        }
+
+        // One that is there already is in the way of nothing.
+        sqlx::query(
+            "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
+               SELECT jsonb_agg(CASE f->>'field_name' WHEN 'field_diary' THEN \
+                 f || '{\"field_type\": \"Media\"}' ELSE f END) \
+               FROM jsonb_array_elements(settings->'fields') f)) \
+             WHERE tenant_id = $1 AND type = 'profile'",
+        )
+        .bind(site.site.tenant)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.within(types.reload_site(site.site.tenant))
+            .await
+            .unwrap();
+        let at = edit("field_diary");
+        let (status, _, html) = site
+            .submit(&owner.cookies, &at, EDIT_FORM, &at, &[("label", "Photo")])
+            .await;
+        assert!(status.is_redirection(), "{html}");
+        let same = file_of(&site, |_| {}).await;
+        import(&site, same.path()).await.expect("its own file");
+    });
+}
+
 /// Set, or with `None` take away, the unique rule `field` has in a file.
 fn with_unique(file: &mut serde_yml::Value, field: &str, to: Option<serde_yml::Value>) {
     let found = file["settings"]["fields"]
@@ -334,6 +495,29 @@ fn a_closed_field_cannot_be_unique() {
                 "{why}"
             );
         }
+
+        // A limit of its own on who views it closes it as well, whichever comes first.
+        let why = set("field_town", "access", json!({ "view": true }))
+            .await
+            .expect_err("a unique field is limited");
+        assert!(
+            why.contains("field_town") && why.contains("unique"),
+            "{why}"
+        );
+        set("field_town", "access", json!({ "edit": true }))
+            .await
+            .expect("a limit on who edits it");
+        site.add_field("field_club", "public").await;
+        set("field_club", "access", json!({ "view": true }))
+            .await
+            .expect("a limit");
+        let why = set("field_club", "constraints", rule(json!(true)))
+            .await
+            .expect_err("a limited field is unique");
+        assert!(
+            why.contains("field_club") && why.contains("unique"),
+            "{why}"
+        );
 
         // On the screen: beside the choice, with what was typed.
         let owner = site.owner().await;

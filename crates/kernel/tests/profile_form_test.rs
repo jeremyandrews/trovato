@@ -609,6 +609,315 @@ fn what_is_not_posted_of_the_profile_stays_as_it_is() {
     });
 }
 
+/// Two saves at once of one person's page, each of another field: both stay.
+#[test]
+fn two_saves_at_once_of_two_fields_keep_both() {
+    run_test(async {
+        let site = ProfileSite::new("pftwo").await;
+        let ada = site.person("pftwo").await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        let db = &site.app.db;
+        let mut gate = db.begin().await.unwrap();
+        let held: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(ada.id)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let account = [
+            ("name", ada.name.clone()),
+            ("mail", format!("{}@example.com", ada.name)),
+        ];
+        let post = async |name: &'static str, value: &'static str| {
+            let mut sent: Vec<(&str, &str)> =
+                account.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            sent.push((name, value));
+            post_only(&site, &ada, &html, &sent).await
+        };
+        // Lets go once both wait at the account, with their decisions taken.
+        let let_go = async {
+            let hangs = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let mut asking = db.begin().await.unwrap();
+                sqlx::raw_sql("SET LOCAL ROLE NONE")
+                    .execute(&mut *asking)
+                    .await
+                    .unwrap();
+                let waiting: i64 = sqlx::query_scalar(
+                    "WITH first AS (SELECT pid FROM pg_stat_activity \
+                       WHERE $1 = ANY(pg_blocking_pids(pid))) \
+                     SELECT count(DISTINCT pid) FROM pg_stat_activity \
+                     WHERE pid IN (SELECT pid FROM first) \
+                       OR pg_blocking_pids(pid) && (SELECT array_agg(pid) FROM first)",
+                )
+                .bind(held)
+                .fetch_one(&mut *asking)
+                .await
+                .unwrap();
+                asking.rollback().await.unwrap();
+                if waiting >= 2 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < hangs, "{waiting} of two wait");
+                tokio::task::yield_now().await;
+            }
+            gate.rollback().await.unwrap();
+        };
+        let (one, two, ()) = tokio::join!(
+            Box::pin(post("field_town", "Gieten")),
+            Box::pin(post("field_phone", "555-0100")),
+            Box::pin(let_go)
+        );
+        assert!(one.contains(SAVED), "{one}");
+        assert!(two.contains(SAVED), "{two}");
+        let stored = site.stored(&ada).await;
+        assert_eq!(stored["field_town"], "Gieten");
+        assert_eq!(stored["field_phone"], "555-0100");
+        assert_eq!(stored["field_diary"], DIARY);
+    });
+}
+
+/// A field of more than one part of which one is posted keeps the others; a box that is
+/// not ticked is one that was unticked only where the form is posted whole.
+#[test]
+fn a_part_that_is_not_posted_stays_as_it_is() {
+    run_test(async {
+        let site = ProfileSite::new("pfbits").await;
+        for (name, kind) in [
+            ("field_site", "Link"),
+            ("field_when", "DateTime"),
+            ("field_about", "TextLong"),
+        ] {
+            site.add_field(name, "private").await;
+            redefine(&site, name, json!({ "field_type": kind })).await;
+        }
+        let ada = site.person("pfbits").await;
+        site.tell(
+            &ada,
+            json!({
+                "field_site": { "uri": "https://example.org", "title": "Mine", "new_tab": true },
+                "field_when": { "value": "2026-12-01T22:00", "zone": "America/New_York" },
+                "field_about": { "value": "Runs.", "format": "plain_text" },
+            }),
+        )
+        .await;
+        let mail = format!("{}@example.com", ada.name);
+        let account = [("name", ada.name.as_str()), ("mail", mail.as_str())];
+        let mut stored = site.stored(&ada).await;
+        for (sent, field, part, now) in [
+            (
+                ("field_site", "https://example.com"),
+                "field_site",
+                "uri",
+                "https://example.com",
+            ),
+            (("field_site_title", "Ours"), "field_site", "title", "Ours"),
+            (
+                ("field_when", "2026-12-02T22:00"),
+                "field_when",
+                "value",
+                "2026-12-02T22:00",
+            ),
+            (("field_about", "Walks."), "field_about", "value", "Walks."),
+        ] {
+            let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+            let mut all = account.to_vec();
+            all.push(sent);
+            let html = post_only(&site, &ada, &html, &all).await;
+            assert!(html.contains(SAVED), "{sent:?}: {html}");
+            stored[field][part] = json!(now);
+            let mut found = site.stored(&ada).await;
+            // The kernel's own reading of the time.
+            found["field_when"]["utc"] = stored["field_when"]["utc"].clone();
+            assert_eq!(found, stored, "{sent:?}");
+        }
+        // The whole form, its box unticked.
+        let html = save(&site, &ada, &[("field_site_new_tab", "")]).await;
+        assert!(html.contains(SAVED), "{html}");
+        let link = &site.stored(&ada).await["field_site"];
+        assert_eq!(
+            *link,
+            json!({ "uri": "https://example.com", "title": "Ours" })
+        );
+    });
+}
+
+/// The same of a field whose parts a plugin declares.
+#[test]
+fn a_part_a_plugin_declares_stays_when_it_is_not_posted() {
+    run_test(async {
+        const PLUGIN: &str = "trovato_field_kind_ref";
+        let own = common::migrated_db::migrated_scratch_db("bg11p14_part").await;
+        trovato_kernel::plugin::status::install_plugin(own.pool(), PLUGIN, "0.108.0")
+            .await
+            .unwrap();
+        let app = common::TestApp::with_config(|config| {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+            config.database_url = own.url();
+        })
+        .await;
+        app.state
+            .content_types()
+            .add_field(
+                "profile",
+                "field_spot",
+                "Spot",
+                &format!("plugin:{PLUGIN}:point"),
+            )
+            .await
+            .unwrap();
+        let name = common::username("pfspot");
+        let made = app
+            .state
+            .users()
+            .create(profiles::input(&name), &profiles::admin(), "admin")
+            .await
+            .unwrap();
+        let profile = profiles::one_profile(&app.db, made.id, "a new account").await;
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(profile)
+            .bind(json!({ "field_spot": { "lat": 52.5, "lon": 6.5, "label": "Start" } }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let cookies = app.login(&name, profiles::PASSWORD).await;
+        let get = axum::http::Request::get(PAGE)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let html = text(app.request_with_cookies(get, &cookies).await).await;
+        let form = common::form_in(&html, FORM).unwrap();
+        let body: Vec<String> = [
+            ("_token", common::input_value_in(form, "_token").unwrap()),
+            (
+                "_form_build_id",
+                common::input_value_in(form, "_form_build_id").unwrap(),
+            ),
+            ("name", common::input_value_in(form, "name").unwrap()),
+            ("mail", common::input_value_in(form, "mail").unwrap()),
+            ("field_spot_lat", "53.5".to_string()),
+        ]
+        .iter()
+        .map(|(n, v)| format!("{n}={}", urlencoding::encode(v)))
+        .collect();
+        let post = axum::http::Request::post(PAGE)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body.join("&")))
+            .unwrap();
+        let html = text(app.request_with_cookies(post, &cookies).await).await;
+        assert!(html.contains(SAVED), "{html}");
+        let spot: Value = sqlx::query_scalar("SELECT fields->'field_spot' FROM item WHERE id = $1")
+            .bind(profile)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(spot, json!({ "lat": 53.5, "lon": 6.5, "label": "Start" }));
+    });
+}
+
+/// A field of sections that asks for a number of them asks who has none for nothing, and
+/// who gives it one for all.
+#[test]
+fn a_field_of_sections_nobody_filled_in_stops_no_other_change() {
+    run_test(async {
+        let site = ProfileSite::new("pfsect").await;
+        site.add_field("field_runs", "private").await;
+        redefine(
+            &site,
+            "field_runs",
+            json!({
+                "field_type": { "Compound": { "allowed_types": ["run"], "min_items": 2,
+                    "max_items": null } },
+                "settings": { "visibility": "private", "section_types": [{
+                    "machine_name": "run", "label": "Run", "fields": [{ "field_name": "where",
+                        "field_type": { "Text": { "max_length": null } }, "label": "Where" }] }] },
+            }),
+        )
+        .await;
+        let ada = site.newcomer("pfsect").await;
+        let runs = |places: &[&str]| {
+            let all: Vec<Value> = places
+                .iter()
+                .enumerate()
+                .map(|(i, at)| json!({ "type": "run", "weight": i, "data": { "where": at } }))
+                .collect();
+            json!({ "sections": all }).to_string()
+        };
+        // What the script on the page reads.
+        let asks = |html: &str| {
+            let at = html.find("data-config=\"").expect("the widget's settings");
+            let config = &html[at..at + html[at..].find('>').unwrap()];
+            config.contains("min_items&quot;:2")
+        };
+        let html = save(&site, &ada, &[("timezone", "Europe/Rome")]).await;
+        assert!(html.contains(SAVED), "{html}");
+        assert!(!asks(&html), "{html}");
+        let before = site.stored(&ada).await;
+        assert_eq!(before.get("field_runs"), None);
+        let html = save(&site, &ada, &[("field_runs", &runs(&["Assen"]))]).await;
+        assert!(html.contains("requires at least 2"), "{html}");
+        assert_eq!(site.stored(&ada).await, before);
+        let html = save(&site, &ada, &[("field_runs", &runs(&["Assen", "Gieten"]))]).await;
+        assert!(html.contains(SAVED), "{html}");
+        assert!(asks(&html), "{html}");
+        let html = save(&site, &ada, &[("field_runs", &runs(&[]))]).await;
+        assert!(html.contains("requires at least 2"), "{html}");
+        let kept = &site.stored(&ada).await["field_runs"]["sections"];
+        assert_eq!(kept.as_array().map(Vec::len), Some(2));
+    });
+}
+
+/// A list of boxes is shown again as it was sent, not as it is stored.
+#[test]
+fn a_refused_form_shows_the_boxes_as_they_were_ticked() {
+    run_test(async {
+        let site = ProfileSite::new("pftick").await;
+        site.add_field("field_days", "private").await;
+        redefine(
+            &site,
+            "field_days",
+            json!({ "field_type": "List", "cardinality": -1, "settings": {
+                "visibility": "private", "allowed_values": [
+                    { "key": "mon", "label": "Monday" }, { "key": "tue", "label": "Tuesday" }] } }),
+        )
+        .await;
+        let ada = site.person("pftick").await;
+        site.tell(&ada, json!({ "field_days": ["mon"] })).await;
+        let ticked = |html: &str| -> Vec<String> {
+            let form = common::form_in(html, FORM).unwrap();
+            let all = values_of(form).into_iter();
+            all.filter(|(n, _)| n == "field_days[]")
+                .map(|(_, v)| v)
+                .collect()
+        };
+        for ticks in [vec!["tue"], vec![]] {
+            let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+            assert_eq!(ticked(&html), ["mon"]);
+            let whole = values_of(common::form_in(&html, FORM).unwrap());
+            let sent: Vec<(&str, &str)> = whole
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .filter(|(n, _)| {
+                    ![
+                        "_token",
+                        "_form_build_id",
+                        "field_days[]",
+                        "quiet_hours_end",
+                    ]
+                    .contains(n)
+                })
+                .chain([("quiet_hours_end", "later")])
+                .chain(ticks.iter().map(|t| ("field_days[]", *t)))
+                .collect();
+            let html = post_only(&site, &ada, &html, &sent).await;
+            assert!(!html.contains(SAVED), "{html}");
+            assert_eq!(ticked(&html), ticks);
+        }
+    });
+}
+
 /// A form the release before drew held the account alone: whatever is posted with it,
 /// the profile stays as it is.
 #[test]
@@ -757,6 +1066,9 @@ fn described(html: &str, name: &str) -> Vec<String> {
 const PUBLIC: &str = "Everybody who may see your profile sees this.";
 const MEMBERS: &str = "People who are signed in see this.";
 const PRIVATE: &str = "Only you and who administers accounts see this.";
+/// What a field with a file says besides, whatever its visibility.
+const FILE: &str = "The file itself opens for whoever added it, for who manages media and files, \
+     and for others only where the site's content shows it.";
 const NOTIFICATIONS: &str =
     "Only you and who administers accounts see how you want to be told of things.";
 
@@ -766,10 +1078,9 @@ const NOTIFICATIONS: &str =
 fn the_form_says_who_sees_each_field() {
     run_test(async {
         let site = ProfileSite::new("pfsays").await;
-        let types = site.app.state.content_types();
-        site.within(types.add_field("profile", "field_photo", "Photo", "media"))
-            .await
-            .unwrap();
+        // One that a site had before the profile stopped taking new ones.
+        site.add_field("field_photo", "private").await;
+        redefine(&site, "field_photo", json!({ "field_type": "Media" })).await;
         let ada = site.person("pfsays").await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         for (name, says) in [
@@ -783,7 +1094,28 @@ fn the_form_says_who_sees_each_field() {
         let photo = described(&html, "field_photo");
         assert_eq!(photo.len(), 2, "{photo:?}");
         assert!(!photo[0].is_empty());
-        assert_eq!(photo[1], PRIVATE);
+        assert_eq!(
+            photo[1],
+            format!("Only you and who administers accounts see this on your profile. {FILE}")
+        );
+        for (to, says) in [
+            (
+                "public",
+                "Everybody who may see your profile sees this on it.",
+            ),
+            (
+                "members",
+                "People who are signed in see this on your profile.",
+            ),
+        ] {
+            site.show_to("field_photo", json!(to)).await.unwrap();
+            let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+            assert_eq!(
+                described(&html, "field_photo")[1],
+                format!("{says} {FILE}"),
+                "{to}"
+            );
+        }
         assert_eq!(html.matches(NOTIFICATIONS).count(), 1, "{html}");
         for name in ["notify_email", "digest_frequency", "quiet_hours_end"] {
             assert_eq!(described(&html, name), [NOTIFICATIONS], "{name}");

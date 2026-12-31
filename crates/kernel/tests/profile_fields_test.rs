@@ -48,6 +48,40 @@ async fn listing(site: &ProfileSite, people: &[&Person], filter: Option<Value>) 
     id
 }
 
+/// A file named in the text of a profile opens for whoever added it and for who manages
+/// media, and for nobody else, whoever sees the text: what `docs/admin/field-rules.md`
+/// says of it, until files have a rule for profiles.
+#[test]
+fn a_file_in_the_text_of_a_profile_opens_by_the_rule_of_files_alone() {
+    run_test(async {
+        let site = ProfileSite::new("pfembed").await;
+        let ada = site.person("pf_ada").await;
+        let bert = site.newcomer("pf_bert").await;
+        let owner = site.owner().await;
+        let files = site.app.state.files();
+        let kept = files.upload(ada.id, "run.txt", "text/plain", b"a run");
+        let kept = site.within(kept).await.expect("a file of hers");
+        let at = format!("/files/{}", kept.uri.strip_prefix("local://").unwrap());
+        site.tell(&ada, json!({ "field_town": at })).await;
+        for who_sees in ["public", "private"] {
+            site.show_to("field_town", json!(who_sees)).await.unwrap();
+            for (who, cookies, opens) in [
+                ("the person", ada.cookies.as_str(), true),
+                ("who manages media", owner.cookies.as_str(), true),
+                ("a member", bert.cookies.as_str(), false),
+                ("a visitor", "", false),
+            ] {
+                let (status, _, _) = site.get(cookies, &at).await;
+                let expected = match opens {
+                    true => StatusCode::OK,
+                    false => StatusCode::NOT_FOUND,
+                };
+                assert_eq!(status, expected, "{who}, {who_sees}");
+            }
+        }
+    });
+}
+
 /// The person's page by its two addresses, the JSON of a listing and the listing's
 /// own page, for each sort of viewer.
 #[test]
