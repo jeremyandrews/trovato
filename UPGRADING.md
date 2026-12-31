@@ -1012,7 +1012,8 @@ sites, do this before you run any script again, **also when a site still has its
    name could be left, because a site has a group type of its own for each, leave out
    the rename for the network: its group type `translation` stays, is printed, and
    governs nothing.
-4. Run `trovato cache clear`, when the site is running.
+4. Run `trovato cache clear`, when the site is running, and the query above again. A
+   group or an item that it still prints follows no group's rules.
 
 If you find another name after that, run the copy script for it with the name of step 3
 in its first `SET LOCAL` line, and clear the cache again.

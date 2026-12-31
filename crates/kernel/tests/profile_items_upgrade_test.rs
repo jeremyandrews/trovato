@@ -1280,12 +1280,24 @@ fn a_copy_leaves_a_sites_own_group_type_of_the_name() {
         }
         run(db, &a_type(Some(one), "members")).await;
         run(db, &copy_for("people")).await;
+        let (told, _) = refusal(db, &copy_for("people")).await;
+        assert!(told.contains("for itself has one"), "{told}");
         run(db, &rename("translation", "members", "one")).await;
         let held = "SELECT t.machine_name || ' ' || (g.config #>> '{content_types,0,item_type}') \
                     FROM group_type g JOIN tenant t ON t.id = g.tenant_id \
                     WHERE g.machine_name = 'people' ORDER BY 1";
         assert_eq!(texts(db, held).await, ["one page", "two tile_like"]);
         assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+
+        // Copied from a name that is gone, it does not say that every site has one.
+        run(
+            db,
+            "DELETE FROM group_type WHERE machine_name = 'people' \
+                 AND tenant_id = (SELECT id FROM tenant WHERE machine_name = 'one')",
+        )
+        .await;
+        let (told, _) = refusal(db, &copy_for("people")).await;
+        assert!(told.contains("no group type of the network has"), "{told}");
     });
 }
 
@@ -1314,7 +1326,7 @@ fn the_main_site_is_given_no_group_type_of_a_sites_own() {
                 let was = all_of_it(db).await;
                 let (told, hint) = refusal(db, &copy_for("people")).await;
                 assert!(told.contains("the main site can have none"), "{told}");
-                assert!(hint.contains("delete the row"), "{hint}");
+                assert!(hint.contains("delete those rows"), "{hint}");
                 assert_eq!(all_of_it(db).await, was, "nothing is changed");
                 run(db, "DELETE FROM group_type WHERE machine_name = 'people'").await;
                 run(db, &copy_for("people")).await;
