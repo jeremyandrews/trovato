@@ -434,6 +434,9 @@ fn a_site_changes_its_comment_types_for_itself() {
         );
 
         let restore = "/admin/structure/types/comment/restore";
+        let asked = owner.page(restore).await;
+        assert!(asked.contains("Put this comment type back"), "{asked}");
+        assert!(asked.contains("<li>Mood</li>"), "the field that goes: {asked}");
         let (status, html) = owner
             .submit(restore, "type_restore_form", restore, "")
             .await;

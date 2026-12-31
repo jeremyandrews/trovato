@@ -1585,6 +1585,7 @@ async fn restore_type_form(
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let mut context = tera::Context::new();
     context.insert("type_name", &type_name);
+    context.insert("of_comments", &is_comment_type(&state, &type_name));
     context.insert("going", &going);
     context.insert("form", &form_html);
     context.insert("path", &path);
@@ -1645,7 +1646,11 @@ async fn restore_type_submit(
     super::flash::set(
         &session,
         super::flash::Level::Status,
-        "The content type is as shipped again.",
+        if is_comment_type(&state, &type_name) {
+            "The comment type is as shipped again."
+        } else {
+            "The content type is as shipped again."
+        },
     )
     .await;
     Redirect::to(&format!("/admin/structure/types/{type_name}/edit")).into_response()

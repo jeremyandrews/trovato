@@ -6,7 +6,7 @@
 {% block content %}
 {% if restore %}
 <div class="admin-card">
-    <p>{{ t(s="This content type came with the system or a plugin, and this site has changed it.") }}</p>
+    <p>{% if of_comments %}{{ t(s="This comment type came with the system, and this site has changed it.") }}{% else %}{{ t(s="This content type came with the system or a plugin, and this site has changed it.") }}{% endif %}</p>
     <p><a class="button" href="/admin/structure/types/{{ restore }}/restore">{{ t(s="Put back as shipped") }}</a></p>
 </div>
 {% endif %}
