@@ -1245,6 +1245,16 @@ async fn added_elements(
         })
         .map(|(name, mut element)| {
             element.weight = element.weight.saturating_add(ADDED_FIELDS_WEIGHT);
+            // "Add another" asks the item form's own route for the next
+            // value, which knows no tag form: a multi value field shows its
+            // values and one empty slot, and a save gives it the next.
+            if let Some(attributes) = element
+                .attributes
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                attributes.remove(crate::form::ADD_ANOTHER);
+            }
             (name, element)
         })
         .collect()

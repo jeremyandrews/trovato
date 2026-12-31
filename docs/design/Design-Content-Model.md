@@ -180,6 +180,12 @@ a view of the tags' parents with its columns, and `category_tag_rows` a view of
 the tag items and the stages under the columns of `category_tag`, which a
 gather or a plugin's read naming `category_tag` reads.
 
+A category's tag type may have fields beyond a tag's own
+(`tag_kind::OWN_FIELDS`). The tag admin form adds them as `FormBuilder` builds
+them for any item form, and saves them with the tag through `create_tag` and
+`update_tag` (`NewTag::fields`, `TagChange::fields`), judged by the type's field
+checks; a tag's config file carries them under `fields` when it has any.
+
 `item_tag_parent` holds one row per tag and parent, an index of the `parent`
 field written by every writer of an item row in the write's own transaction
 (`content::item_write::apply_row_effects`), so an import follows the same rules
