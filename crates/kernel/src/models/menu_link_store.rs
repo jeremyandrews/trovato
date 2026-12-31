@@ -4,19 +4,19 @@
 //! The link's text is the item's title, a hidden link is an item that is not
 //! published, and its place is in the item's fields: `link`, `parent` and
 //! `weight`. Three keys the type does not declare, which no form shows and no
-//! write of the item changes ([`keep_own_keys`]), hold the rest:
+//! write of the item changes (`keep_own_keys`), hold the rest:
 //!
-//! - [`WRITTEN`]: how a link to a page was written, `/about` or `/item/{id}`.
+//! - `WRITTEN`: how a link to a page was written, `/about` or `/item/{id}`.
 //!   The link leads where that address leads, whichever page has it, and is drawn
 //!   so. Only when it leads nowhere does the link follow the page it led to last,
 //!   and is drawn by that page's address. A link to a page without it is drawn by
 //!   the page's address.
-//! - [`UNDER`]: the link of another menu it is under, from before links were
+//! - `UNDER`: the link of another menu it is under, from before links were
 //!   items. Such a link is drawn at the top of its own menu, and goes when that
 //!   one is hidden or closed to the viewer.
-//! - [`OWNER`]: the plugin that owns it, when that is not the core.
+//! - `OWNER`: the plugin that owns it, when that is not the core.
 //!
-//! [`links!`] gives every reader the rows the `menu_link` table had, with the
+//! `links!` gives every reader the rows the `menu_link` table had, with the
 //! same names. It names no site: every statement keeps its own filter on
 //! `tenant_id`. `20270102120505_incompatible_menu_links_into_items.sql` made the
 //! items of the links there were; `menu_move_test` holds the two together.
@@ -27,11 +27,11 @@
 //! while its address changes hands may name the page that had it until the address
 //! or the link is written again, so nothing that must be right asks the fields: a
 //! menu is drawn by the address, and a delete of a page asks the function
-//! ([`leading_to`]).
+//! (`leading_to`).
 //!
 //! Every write locks the menus it touches first ([`crate::content::menu_tree`]).
 //! So does every write of an address and of a page that changes links with it,
-//! before the address and the page ([`hold_menus_of_links_to`]).
+//! before the address and the page (`hold_menus_of_links_to`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -95,7 +95,7 @@ macro_rules! links {
 }
 pub(crate) use links;
 
-/// [`links!`], for a statement of a test or a tool of the workspace.
+/// `links!`, for a statement of a test or a tool of the workspace.
 pub const LINK_ROWS: &str = links!();
 
 /// The links of the site `$4` that may be drawn with the path `$1`, which leads to
