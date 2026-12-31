@@ -232,7 +232,7 @@ impl Owned {
                 "DELETE FROM stage_item_revision WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_deletion WHERE stage_id = ANY($1)",
                 "DELETE FROM url_alias WHERE stage_id = ANY($1)",
-                "DELETE FROM menu_link WHERE stage_id = ANY($1)",
+                "DELETE FROM item WHERE kind = 7 AND stage_id = ANY($1)",
                 "DELETE FROM item WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_publish WHERE stage_id = ANY($1)",
                 "DELETE FROM category_tag WHERE id = ANY($1) AND category_id = 'stages'",
@@ -438,21 +438,25 @@ async fn insert_alias(pool: &PgPool, stage: Uuid, source: &str, alias: &str) -> 
 async fn insert_link(pool: &PgPool, stage: Uuid, path: &str, title: &str) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) \
-         VALUES ($1, 'main', $2, $3, $4, $5, $5)",
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link {
+            id,
+            stage_id: stage,
+            created: now,
+            changed: now,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "main",
+                path,
+                title,
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(title)
-    .bind(stage)
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("create menu link");
+    .await;
     let cleanup_pool = pool.clone();
     common::defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&cleanup_pool)
             .await
@@ -591,8 +595,7 @@ async fn live_snapshot(pool: &PgPool, seed: &Seed) -> String {
     .fetch_all(pool)
     .await
     .expect("snapshot aliases");
-    let links: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(l) FROM menu_link l WHERE l.stage_id = $1 AND l.path = ANY($2) ORDER BY l.id",
+    let links: Vec<serde_json::Value> = sqlx::query_scalar(common::menu_links::sql("SELECT to_jsonb(l) FROM {links} l WHERE l.stage_id = $1 AND l.path = ANY($2) ORDER BY l.id"),
     )
     .bind(LIVE_STAGE_ID)
     .bind(&paths)
@@ -1176,12 +1179,14 @@ async fn live_alias(pool: &PgPool, id: Uuid) -> Option<String> {
 }
 
 async fn live_link(pool: &PgPool, id: Uuid) -> Option<String> {
-    sqlx::query_scalar("SELECT title FROM menu_link WHERE id = $1 AND stage_id = $2")
-        .bind(id)
-        .bind(LIVE_STAGE_ID)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT title FROM {links} l WHERE id = $1 AND stage_id = $2",
+    ))
+    .bind(id)
+    .bind(LIVE_STAGE_ID)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 /// An alias and a menu link the publish made, edited in place on Live
@@ -1211,7 +1216,7 @@ fn an_alias_and_a_menu_link_edited_since_are_conflicts() {
                 .execute(&app.db)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE menu_link SET title = 'B432 edited later' WHERE id = $1")
+            sqlx::query("UPDATE item SET title = 'B432 edited later' WHERE id = $1")
                 .bind(link)
                 .execute(&app.db)
                 .await
@@ -1312,7 +1317,9 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::query("UPDATE menu_link SET path = $2 WHERE id = $1")
+        sqlx::query("UPDATE item SET fields = jsonb_build_object('link', jsonb_build_object('uri', $2::text)) \
+             WHERE id = $1",
+        )
             .bind(link)
             .bind(&old)
             .execute(&mut *tx)
@@ -1320,11 +1327,13 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
             .unwrap();
         tx.commit().await.unwrap();
         let path = || async {
-            sqlx::query_scalar::<_, String>("SELECT path FROM menu_link WHERE id = $1")
-                .bind(link)
-                .fetch_optional(&app.db)
-                .await
-                .unwrap()
+            sqlx::query_scalar::<_, String>(common::menu_links::sql(
+                "SELECT path FROM {links} l WHERE id = $1",
+            ))
+            .bind(link)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
         };
 
         let stage = create_stage(&app.db, &owned, "bg100tel").await;
@@ -1334,6 +1343,50 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
         assert_eq!(path().await, None);
         owned.publish(undo_clean(app, &cookies, published).await);
         assert_eq!(path().await.as_deref(), Some(old.as_str()));
+    });
+}
+
+/// A published link is drawn with its page's address of now. Another address for
+/// the page is no edit of the link, so the publish is undone without a conflict.
+#[test]
+fn another_address_for_its_page_is_no_edit_of_a_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "bg15uad").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let page = insert_item(&app.db, LIVE_STAGE_ID, author, "BG15u page", at).await;
+        let first = format!("/bg15u-first-{tag}");
+        let alias = insert_alias(&app.db, LIVE_STAGE_ID, &format!("/item/{page}"), &first).await;
+        let stage = create_stage(&app.db, &owned, "bg15uad").await;
+        let link = insert_link(&app.db, stage.id, &first, "BG15u link").await;
+        let path = || async {
+            sqlx::query_scalar::<_, String>(common::menu_links::sql(
+                "SELECT path FROM {links} l WHERE id = $1 AND stage_id = $2",
+            ))
+            .bind(link)
+            .bind(LIVE_STAGE_ID)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+        };
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        assert_eq!(path().await, Some(first));
+
+        let second = format!("/bg15u-second-{tag}");
+        sqlx::query("UPDATE url_alias SET alias = $1 WHERE id = $2")
+            .bind(&second)
+            .bind(alias)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(path().await, Some(second.clone()));
+        let undone = owned.publish(undo_clean(app, &cookies, published).await);
+        assert_eq!(path().await, None, "the publish made it");
+        owned.publish(undo_clean(app, &cookies, undone).await);
+        assert_eq!(path().await, Some(second));
     });
 }
 
@@ -1362,9 +1415,9 @@ fn a_made_item_with_its_alias_and_menu_link_comes_back_with_both() {
             .fetch_optional(&app.db)
             .await
             .unwrap();
-            let link: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(l) FROM menu_link l WHERE l.id = $1 AND l.stage_id = $2",
-            )
+            let link: Option<serde_json::Value> = sqlx::query_scalar(common::menu_links::sql(
+                "SELECT to_jsonb(l) FROM {links} l WHERE l.id = $1 AND l.stage_id = $2",
+            ))
             .bind(link)
             .bind(LIVE_STAGE_ID)
             .fetch_optional(&app.db)
@@ -1420,10 +1473,7 @@ fn a_menu_link_comes_back_under_its_parent_whichever_comes_first() {
             "B432 parent",
         )
         .await;
-        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
-            .bind(parent)
-            .bind(child)
-            .execute(&app.db)
+        common::menu_links::hang(&app.db, child, Some(parent))
             .await
             .unwrap();
         record_deletion(&app.db, stage.id, "menu_link", child, at).await;
@@ -1433,13 +1483,14 @@ fn a_menu_link_comes_back_under_its_parent_whichever_comes_first() {
         assert_eq!(live_link(&app.db, child).await, None);
         assert_eq!(live_link(&app.db, parent).await, None);
         owned.publish(undo_clean(app, &cookies, published).await);
-        let restored: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1 AND stage_id = $2")
-                .bind(child)
-                .bind(LIVE_STAGE_ID)
-                .fetch_optional(&app.db)
-                .await
-                .unwrap();
+        let restored: Option<Option<Uuid>> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT parent_id FROM {links} l WHERE id = $1 AND stage_id = $2",
+        ))
+        .bind(child)
+        .bind(LIVE_STAGE_ID)
+        .fetch_optional(&app.db)
+        .await
+        .unwrap();
         assert_eq!(
             restored,
             Some(Some(parent)),
@@ -2040,7 +2091,7 @@ fn a_skipped_alias_or_menu_link_holds_the_deletion_of_its_item() {
                 )
             } else {
                 (
-                    "UPDATE menu_link SET title = $1 WHERE id = $2",
+                    "UPDATE item SET title = $1 WHERE id = $2",
                     "B400f edited",
                     link,
                 )
@@ -2182,10 +2233,7 @@ fn a_link_does_not_come_back_under_a_parent_on_another_stage() {
         let publish_a = owned.publish(publish(app, &cookies, a.id).await);
         let b = create_stage(&app.db, &owned, "b400fpb").await;
         let child = insert_link(&app.db, b.id, &format!("/b400f-c-{tag}"), "B400f child").await;
-        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
-            .bind(parent)
-            .bind(child)
-            .execute(&app.db)
+        common::menu_links::hang(&app.db, child, Some(parent))
             .await
             .unwrap();
         let publish_b = owned.publish(publish(app, &cookies, b.id).await);
@@ -2195,12 +2243,13 @@ fn a_link_does_not_come_back_under_a_parent_on_another_stage() {
         let undo_a = owned.publish(undo_clean(app, &cookies, publish_a).await);
         undo_review(app, &cookies, undo_a, &[]).await;
         owned.publish(undo_clean(app, &cookies, undo_b).await);
-        let row: (Option<Uuid>, Uuid) =
-            sqlx::query_as("SELECT parent_id, stage_id FROM menu_link WHERE id = $1")
-                .bind(child)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let row: (Option<Uuid>, Uuid) = sqlx::query_as(common::menu_links::sql(
+            "SELECT parent_id, stage_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(child)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(
             row,
             (None, LIVE_STAGE_ID),

@@ -158,8 +158,8 @@ A move of the scheme alone (`http://old.example.org` to
 `https://old.example.org`) rewrites only the old scheme, so a second run finds
 nothing. The text is rewritten as stored, so a JSON object key that is itself a
 link to the old origin is renamed too; two menu links in one menu that differ
-only by `http://` or `https://` become equal and make the apply fail, rolling
-everything back: remove one first. Examples show stored text (control
+only by `http://` or `https://` become equal, and the menu then shows both:
+remove one. Examples show stored text (control
 characters blanked), so read a dry run's output with care when links carry
 tokens.
 `--apply` rewrites in one transaction (all or nothing), then drops the running
@@ -170,7 +170,7 @@ stored pages.
 | --- | --- |
 | `item.fields`, every field value of an item, tiles among them | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it. A translation that was up to date with its item gets one too when the item's text changed, so that its translator is told of no change |
 | `comment.body` | in place |
-| `menu_link.path` | in place |
+| `menu_link.path`, the address of a menu link | a new revision of the link, which is an item |
 | `site_config.value` | in place |
 | `redirect.destination`, where the redirects plugin's table exists | in place |
 

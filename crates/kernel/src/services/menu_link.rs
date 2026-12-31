@@ -87,7 +87,7 @@ impl MenuLinkService {
             .await
             .context("failed to commit menu link delete")?;
         if deleted {
-            crate::menu::invalidate_config_menus();
+            MenuLink::written(crate::tenant_scope::write_tenant());
             self.audit
                 .record("delete", "menu_link", id, None, serde_json::json!({}))
                 .await;

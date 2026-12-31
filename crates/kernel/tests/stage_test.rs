@@ -878,17 +878,22 @@ async fn insert_plan_menu_link(app: &common::TestApp, stage: Uuid, menu: &str, p
     common::defer_menu_cleanup(&app.db, menu);
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) VALUES ($1, $2, $3, 'Plan test link', $4, $5, $5)",
+    common::menu_links::put(
+        &app.db,
+        &[common::menu_links::Link {
+            id,
+            stage_id: stage,
+            created: now,
+            changed: now,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                menu,
+                path,
+                "Plan test link",
+            )
+        }],
     )
-    .bind(id)
-    .bind(menu)
-    .bind(path)
-    .bind(stage)
-    .bind(now)
-    .execute(&app.db)
-    .await
-    .expect("failed to create plan test menu link");
+    .await;
     id
 }
 
@@ -907,7 +912,7 @@ async fn cleanup_plan_test(
         .execute(&app.db)
         .await
         .ok();
-    sqlx::query("DELETE FROM menu_link WHERE menu_name = ANY($1)")
+    sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = ANY($1)")
         .bind(menus)
         .execute(&app.db)
         .await
@@ -1201,12 +1206,13 @@ fn publishing_an_item_deletion_removes_live_references_to_it() {
                 .expect("count aliases");
         assert_eq!(aliases_left, 0, "no alias should point at the deleted item");
 
-        let links_left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE menu_name = $1")
-                .bind(&menu)
-                .fetch_one(&app.db)
-                .await
-                .expect("count menu links");
+        let links_left: i64 = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT COUNT(*) FROM {links} l WHERE menu_name = $1",
+        ))
+        .bind(&menu)
+        .fetch_one(&app.db)
+        .await
+        .expect("count menu links");
         assert_eq!(
             links_left, 0,
             "no menu link should point at the deleted item or its alias"
@@ -1290,7 +1296,7 @@ async fn cleanup_after_publish(
         .execute(&app.db)
         .await
         .ok();
-    sqlx::query("DELETE FROM menu_link WHERE menu_name = ANY($1)")
+    sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = ANY($1)")
         .bind(menus)
         .execute(&app.db)
         .await
@@ -1432,10 +1438,7 @@ fn a_child_menu_link_stays_on_the_stage_with_its_held_parent() {
         let parent =
             insert_plan_menu_link(app, stage_a, &menu, &format!("/item/{elsewhere}")).await;
         let child = insert_plan_menu_link(app, stage_a, &menu, "/contact").await;
-        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
-            .bind(parent)
-            .bind(child)
-            .execute(&app.db)
+        common::menu_links::hang(&app.db, child, Some(parent))
             .await
             .expect("nest the child");
 
@@ -1453,12 +1456,13 @@ fn a_child_menu_link_stays_on_the_stage_with_its_held_parent() {
             "the child should be reported: {:?}",
             result.conflicts
         );
-        let stages: Vec<Uuid> =
-            sqlx::query_scalar("SELECT stage_id FROM menu_link WHERE menu_name = $1")
-                .bind(&menu)
-                .fetch_all(&app.db)
-                .await
-                .expect("read the links");
+        let stages: Vec<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT stage_id FROM {links} l WHERE menu_name = $1",
+        ))
+        .bind(&menu)
+        .fetch_all(&app.db)
+        .await
+        .expect("read the links");
         assert_eq!(
             stages,
             vec![stage_a, stage_a],

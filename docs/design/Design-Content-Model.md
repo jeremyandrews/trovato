@@ -745,7 +745,8 @@ is the answer:
    change or delete it, the viewer must hold the permission that changes the
    menus of its site (`services::site_menu::permission_here`), who also see
    every link of it; anybody else sees an enabled link they may follow, one to
-   an item they may view or to a path nothing closes to them. A translation item
+   an item they may view or to a path nothing closes to them, while it is on
+   Live. A translation item
    (kind `translation`, code 8) is decided by the translation rule (BG167,
    `crate::access::translation`), after the same two stage denials, by what the
    viewer may do with the item it is a translation of (`OriginalFacts`, which
@@ -905,8 +906,8 @@ tag with the stage's `machine_name`, its `visibility` and whether it
 
 Live is a seeded tag with the fixed id `0193a5a0-0000-7000-8000-000000000001`.
 At most one stage is the default for new content. `item.stage_id` holds the
-stage tag's UUID, and `url_alias`, `menu_link` and `tile` carry a stage the
-same way. Moves between stages follow the `workflow.editorial` variable, and
+stage tag's UUID, and `url_alias` carries a stage the
+same way; a menu link is an item, and has the item's. Moves between stages follow the `workflow.editorial` variable, and
 the whole transition rule is in [stage-workflow.md](stage-workflow.md).
 
 ### How a change is held

@@ -95,7 +95,10 @@ fi
     | while IFS= read -r file; do if [ -f "$file" ]; then printf '%s\n' "$file"; fi; done) > "$work/files"
 sed -n "s,/[^/]*\$,,p" "$work/files" | sort -u | tr "\n" "\0" | (cd "$work/tree" && xargs -0 mkdir -p)
 grep "\.rs$" "$work/files" | tr "\n" "\0" | (cd "$work/tree" && xargs -0 touch)
-(cd "$root" && grep -v "\.rs$" "$work/files" | tar -cf - -T -) | tar -xf - -C "$work/tree"
+# Through a file, not a pipe: the tar of macOS stops reading at the end marker,
+# and the one that writes then sometimes fails on the padding after it.
+(cd "$root" && grep -v "\.rs$" "$work/files" | tar -cf "$work/tree.tar" -T -)
+tar -xf "$work/tree.tar" -C "$work/tree"
 # One cargo command before several at once: on a machine without the pinned
 # toolchain the first installs it, and rustup cannot do that twice at a time.
 (cd "$work/tree" && "$REAL_CARGO" --version) > "$work/log" 2>&1 || { cat "$work/log" >&2; exit 2; }

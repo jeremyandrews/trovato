@@ -1,6 +1,6 @@
 //! Admin routes for menus and their links.
 //!
-//! A menu is a [`Menu`] record and its links are `menu_link` rows. These
+//! A menu is a [`Menu`] record and its links are items of kind menu link. These
 //! screens list the menus, add, change and delete one, and do the same for the
 //! links in it. What they check and write is [`crate::services::menu_edit`],
 //! reached through the menu tools ([`crate::tools::menu_ops`]).
@@ -10,7 +10,7 @@
 //! Plugin-registered navigation (`tap_menu`) is not rows at all: it lives in
 //! the in-memory [`MenuRegistry`](crate::menu::MenuRegistry), rebuilt from the
 //! plugins at startup. It is listed read-only, attributed to its plugin, with
-//! no edit or delete affordance. A `menu_link` row that some plugin inserted
+//! no edit or delete affordance. A link that some plugin inserted
 //! and stamped with its own name is treated the same way: shown, labelled, not
 //! editable here. `core` is what this form writes and what it will edit.
 //!
@@ -459,9 +459,12 @@ async fn list_menus(
 
     let counts: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(
         crate::services::site_menu::without_seeded_links(&crate::tenant_scope::scoped_sql(
-            "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
-             FROM menu_link WHERE stage_id = $2 /*TENANT*//*SEEDED*/ \
+            concat!(
+                "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) FROM ",
+                crate::models::menu_link_store::links!(),
+                " menu_link WHERE stage_id = $2 /*TENANT*//*SEEDED*/ \
              GROUP BY menu_name ORDER BY menu_name",
+            ),
         )),
     ))
     .bind(CORE_PLUGIN)

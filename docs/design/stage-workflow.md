@@ -333,12 +333,15 @@ back as a missing target.
 
 **Menu parents, at every write** (B400f). A menu is a tree, and a link's parent
 is on Live or on the link's own stage, so a Live link's parent is on Live.
-Both rules are kept in the database, below every writer, by the deferred
-constraint trigger `menu_link_parent` (migration
-`20270101000854_menu_link_parent_rule`): what a transaction commits is checked,
-not what it passes through. A commit that hangs a link takes one advisory lock
-before it looks, so two saves that are each allowed by what they read cannot
-store a loop between them. That needs a commit to see what others committed, so
+The rule on stages is kept in the database, below every writer, by the deferred
+constraint trigger `item_menu_link_stage` (migration
+`20270102131531_incompatible_menu_links_into_items_checks`): what a transaction
+commits is checked, not what it passes through. A commit that hangs a link takes
+one advisory lock before it looks. That no link is its own ancestor is kept by the
+kernel since links are items (BG15 part 20): every write of a link holds the lock
+on the menu's record while it checks the tree and writes
+(`content::menu_tree`), so two saves that are each allowed by what they read cannot
+store a loop between them. SQL that writes `item` past the kernel can. That needs a commit to see what others committed, so
 the trigger refuses a link hung in a repeatable read or serializable
 transaction; the kernel writes menu links in none. What each writer does first is for the person:
 
@@ -398,7 +401,7 @@ conflicts, containment) and `verification/Trovato/StagePublishReferences.lean`
 shows a viewer nothing that the access decision does not grant on the stage an
 item is then on. Where a proof starts from a database, it assumes what the code
 above enforces: the snapshot `load_snapshot` reads under its locks, and the menu
-rules of the trigger `menu_link_parent`.
+rules, which the trigger `item_menu_link_stage` and the menu lock keep.
 `stage_publish_lean_differential_test` holds the Rust to the model on generated
 snapshots, 20,000 on every pull request and a million every night.
 [verification/README.md](../../verification/README.md#publishing-a-stage-b400f)

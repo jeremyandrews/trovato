@@ -4,7 +4,7 @@
 //!
 //! # The cache
 //!
-//! Every `menu_link` row of a stage is read in one query, every path's alias
+//! Every menu link of a stage is read in one query, every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
 //! with a TTL, keyed by site (in `host` mode), stage and language, so a warm render costs no menu,
@@ -47,7 +47,7 @@ const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 /// a thousand sites with 500 links each, and at a few hundred bytes a link
 /// some 150 MB at most. It was 64 entries whatever their size, which on a
 /// network of more sites than that refused a newly read site's menus once the
-/// busier sites' filled it, so that site reread `menu_link` on every request
+/// busier sites' filled it, so that site reread its links on every request
 /// (B575j).
 const CONFIG_MENUS_CAPACITY: u64 = 500_000;
 
@@ -64,7 +64,7 @@ type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
 /// stored after it (B575ac).
 static CONFIG_MENUS_EPOCH: Mutex<u64> = Mutex::new(0);
 
-/// The epoch to take before a read of `menu_link`, to pass to
+/// The epoch to take before a read of the links, to pass to
 /// [`store_config_menus`] with what the read found.
 fn config_menus_epoch(epoch_lock: &Mutex<u64>) -> u64 {
     *epoch_lock
@@ -158,7 +158,7 @@ pub struct MenuTreeLink {
     pub children: Vec<MenuTreeLink>,
 }
 
-/// One `menu_link` row as the cache holds it.
+/// One menu link as the cache holds it.
 #[derive(Debug, Clone)]
 struct CachedLink {
     /// The row, its path and title already localized for the entry's language.
@@ -831,7 +831,7 @@ mod tests {
 
     /// Every site of a large network keeps its menus cached. A cache holding
     /// fewer entries than the network has sites evicts one site's menus for
-    /// another's, and a site whose entry went reads `menu_link` again on its
+    /// another's, and a site whose entry went reads its links again on its
     /// next request: an extra statement per request on most sites of a busy
     /// network (B575j).
     /// A site's own administrator is checked link by link (B656).
@@ -869,7 +869,7 @@ mod tests {
     /// its own cached. moka admits a new entry to a full cache only when it
     /// is read more often than the entry it would evict, so with room for
     /// fewer sites than a network has, a new site's menus were refused on
-    /// every request and each of its requests read `menu_link` again: a
+    /// every request and each of its requests read its links again: a
     /// statement per request on that site, which the thousand sites test
     /// forbids (B575j).
     #[test]

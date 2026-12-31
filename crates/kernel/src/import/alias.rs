@@ -52,6 +52,8 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
         created: r.created,
         changed: r.changed,
     };
+    // The menus of the links it leads here or away, before the alias's row.
+    UrlAlias::hold_menus_in(&mut run.tx, r.id, Some(run.tenant), &[&wanted.alias]).await?;
     let stored: Option<StoredAlias> = sqlx::query_as(
         "SELECT source, alias, language, created, changed FROM url_alias \
          WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
@@ -127,6 +129,7 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
 /// so a rerun is idempotent.
 pub(crate) async fn delete_alias(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
+    UrlAlias::hold_menus_in(&mut run.tx, id, Some(run.tenant), &[]).await?;
     let stored: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM url_alias WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(id)

@@ -683,16 +683,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "menu_link",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "message_outbox",
         kind: TableKind::Both,
         export: ExportKey::NotExported,
@@ -1308,6 +1298,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "category",
     "category_tag",
     "language",
+    "menu",
     "item",
     "config_revision",
     "config_stage_association",
@@ -1345,8 +1336,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_unique",
     "locale_string",
     "mail_outbox",
-    "menu",
-    "menu_link",
     "message_outbox",
     "not_found_log",
     "oauth_client",
@@ -1407,6 +1396,10 @@ pub const EXPORT_ORDER: &[&str] = &[
 /// and set after both tables exist: `item.current_revision_id` references
 /// `item_revision`, which references `item`.
 pub const DEFERRED_REFERENCES: &[(&str, &str)] = &[("item", "item_revision")];
+
+/// References a trigger checks and no foreign key declares, which a move has to
+/// keep all the same: a menu link item is refused where its menu is not.
+pub const TRIGGER_REFERENCES: &[(&str, &str)] = &[("item", "menu")];
 
 /// The registry entry of `table`, if it is named.
 pub fn entry(table: &str) -> Option<&'static TableEntry> {
@@ -1707,7 +1700,12 @@ mod tests {
 
     #[test]
     fn the_export_order_holds_the_site_and_both_tables_parents_first() {
-        let (_, refs) = scan();
+        let mut refs = scan().1.clone();
+        for (table, target) in TRIGGER_REFERENCES {
+            refs.entry((*table).to_owned())
+                .or_default()
+                .insert((*target).to_owned());
+        }
         let exported: BTreeSet<&str> = TABLES
             .iter()
             .filter(|e| matches!(e.kind, TableKind::Site | TableKind::Both))
@@ -1725,7 +1723,7 @@ mod tests {
         );
         // A parent outside the order is accepted only when the install
         // supplies it before any site data: an operator or fixture table.
-        let problems = order_problems(EXPORT_ORDER, refs, DEFERRED_REFERENCES, &|t| {
+        let problems = order_problems(EXPORT_ORDER, &refs, DEFERRED_REFERENCES, &|t| {
             entry(t).is_some_and(|e| matches!(e.kind, TableKind::Operator | TableKind::Fixture))
         });
         assert!(
@@ -1810,7 +1808,7 @@ mod tests {
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
-        // beside `menu_link`; `write_probe` and `trovato_release` (B552) are
+        // too, and `menu_link` went with BG15 part 20; `write_probe` and `trovato_release` (B552) are
         // operator tables; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
@@ -1821,7 +1819,7 @@ mod tests {
         // S26 `audit_network_actor` and `audit_placing` (operator), S11
         // `site_lens_config` and `site_search_field_config` (site), after which
         // `lens_config` and `search_field_config` are the operator's.
-        assert_eq!(count(TableKind::Site), 90);
+        assert_eq!(count(TableKind::Site), 89);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
