@@ -8,8 +8,9 @@
 //! of anywhere else is none at all.
 //!
 //! A change names only what it changes ([`LinkFields`], [`MenuFields`]). A
-//! link's path equal to the stored one is never refused, so a link keeps an
-//! address this rule no longer takes until somebody writes another.
+//! link's path equal to the one it is drawn with or was written with is no change,
+//! so a link keeps an address this rule no longer takes until somebody writes
+//! another. [`LinkFields::as_written`] says that such a path is meant.
 
 use std::collections::{HashMap, HashSet};
 
@@ -99,6 +100,11 @@ pub struct LinkFields {
     /// or tel:. A new link needs this or a page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Store the path as it is written, though the link has it already: a link that
+    /// follows its page leads by the address from then on. Without it a path the link
+    /// has, or was written with, changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<bool>,
     /// In place of a path: the id of a page of this site the link leads to,
     /// at whatever address the page has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +664,10 @@ async fn check_link(
     problems.extend(too_long("title", &title, LABEL_MAX));
 
     let stored = before.map(|link| link.path.as_str());
+    // How a link to a page was written, which it is not drawn with once the page has
+    // another address.
+    let written = item.and_then(|item| item.fields.get(WRITTEN)?.as_str());
+    let as_written = fields.as_written.unwrap_or_default();
     let given = fields.path.as_deref().or(stored).unwrap_or_default();
     let stage = before.map_or(LIVE_STAGE_ID, |link| link.stage_id);
     let leads = if let Some(page) = &fields.page {
@@ -673,16 +683,16 @@ async fn check_link(
             problems.push(refused);
             None
         })
-    } else if stored == Some(given) {
+    } else if before.is_some()
+        && (fields.path.is_none()
+            || (!as_written && (stored == Some(given) || written == Some(given))))
+    {
         None
     } else {
         match link_path::validate(given) {
             Ok(path) => {
-                if stored != Some(path.as_str())
-                    && MenuLink::find_by_path(pool, &path, menu_name, stage)
-                        .await?
-                        .is_some()
-                {
+                let holder = MenuLink::find_by_path(pool, &path, menu_name, stage).await?;
+                if holder.is_some_and(|holder| before.is_none_or(|link| link.id != holder.id)) {
                     problems.push(path_taken());
                 }
                 Some(Leads::Written(path))
@@ -865,6 +875,7 @@ pub async fn create_link(
         leads: checked.leads,
         placed: true,
         make_menu: true,
+        ..LinkWrite::default()
     };
     let made = state
         .items()
@@ -1005,6 +1016,7 @@ async fn try_update(
     let write = LinkWrite {
         leads: checked.leads,
         placed,
+        as_written: fields.as_written.unwrap_or_default(),
         make_menu: false,
     };
     state

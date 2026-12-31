@@ -162,6 +162,8 @@ impl Leads {
 pub struct LinkWrite {
     /// Where the link is to lead. `None` leads it where its fields say.
     pub leads: Option<Leads>,
+    /// Whether an address the link has already is stored all the same.
+    pub as_written: bool,
     /// Whether the save says what the link is under: no link of another menu
     /// then, whatever it was under.
     pub placed: bool,
@@ -190,12 +192,14 @@ impl LinkWrite {
                 written: None,
             },
             Some(Leads::Written(address)) => {
-                if let Some((id, stored)) = before
-                    && drawn(&mut *conn, id)
-                        .await?
-                        .is_some_and(|l| l.link.path == *address)
+                if let Some((id, stored)) = before.filter(|_| !self.as_written)
+                    && (stored.get(WRITTEN).and_then(Value::as_str) == Some(address)
+                        || drawn(&mut *conn, id)
+                            .await?
+                            .is_some_and(|l| l.link.path == *address))
                 {
-                    // An address as it is drawn now leaves where the link leads as it is.
+                    // An address as it is drawn now, or as it was written, leaves where
+                    // the link leads as it is.
                     for key in [LINK, WRITTEN] {
                         set_or_remove(fields, key, stored.get(key).cloned());
                     }

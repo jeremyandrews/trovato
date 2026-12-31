@@ -59,12 +59,13 @@ pub(crate) const KERNEL_FIELDS: [&str; 5] = [LINK, PARENT, WEIGHT, EXPANDED, DES
 
 /// The names of the controls a link's own form has, which no field of a link may
 /// have: they are posted beside the fields.
-const FORM_NAMES: [&str; 15] = [
+const FORM_NAMES: [&str; 16] = [
     "title",
     "status",
     "log",
     "op",
     "path",
+    "path_shown",
     "parent_id",
     "hidden",
     "leads",

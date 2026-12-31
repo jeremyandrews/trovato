@@ -97,6 +97,8 @@ const MAX_TREE_DEPTH: usize = 16;
 struct LinkValues {
     title: String,
     path: String,
+    /// The path the form was opened with, empty for a form that does not say.
+    path_shown: String,
     /// The parent link's id, empty for a top-level link, or [`STAYS_UNDER`].
     parent_id: String,
     /// The weight as typed, so a value that is not a number is shown back.
@@ -119,6 +121,7 @@ impl LinkValues {
         Self {
             title: String::new(),
             path: String::new(),
+            path_shown: String::new(),
             parent_id: String::new(),
             weight: "0".to_string(),
             hidden: false,
@@ -133,13 +136,15 @@ impl LinkValues {
     /// page opens on the page, whose title is `page_title` when the viewer may see it.
     fn of(link: &MenuLink, item: &Item, page_title: Option<String>) -> Self {
         let page = menu_edit::page_followed(item);
+        let path = if page.is_some() {
+            String::new()
+        } else {
+            link.path.clone()
+        };
         Self {
             title: link.title.clone(),
-            path: if page.is_some() {
-                String::new()
-            } else {
-                link.path.clone()
-            },
+            path_shown: path.clone(),
+            path,
             leads_to_page: page.is_some(),
             page: page.map(|id| id.to_string()).unwrap_or_default(),
             search: page_title.unwrap_or_default(),
@@ -170,6 +175,7 @@ impl LinkValues {
             search: value(SEARCH_BOX),
             title: posted.get("title").unwrap_or_default().to_string(),
             path: posted.get("path").unwrap_or_default().to_string(),
+            path_shown: value(PATH_SHOWN),
             parent_id: posted.get("parent_id").unwrap_or_default().to_string(),
             weight: posted.get("weight").unwrap_or_default().to_string(),
             hidden: posted.get("hidden").is_some(),
@@ -181,6 +187,9 @@ impl LinkValues {
 /// What the choice of where a link leads posts.
 const TO_PAGE: &str = "page";
 const TO_PATH: &str = "path";
+
+/// The control that carries the path the form was opened with.
+const PATH_SHOWN: &str = "path_shown";
 
 /// What a form's parent select posts for the parent it does not offer: the one the link
 /// has now, which the save leaves alone.
@@ -1219,6 +1228,12 @@ fn link_form(
             FormElement::hidden().default_value(values.revision.clone()),
         );
     }
+    if !values.path_shown.is_empty() {
+        form = form.element(
+            PATH_SHOWN,
+            FormElement::hidden().default_value(values.path_shown.clone()),
+        );
+    }
     form.element(
         "title",
         FormElement::textfield()
@@ -1636,9 +1651,16 @@ async fn save_link(
             None
         }
     };
+    // The path the form showed is no new one, whatever address the page has by now.
+    // Another is stored as it is written, when the form asks which of the two it is.
+    let new_path = !values.leads_to_page
+        && (editing.is_none()
+            || values.path_shown.is_empty()
+            || values.path.trim() != values.path_shown);
     let mut fields = LinkFields {
         title: Some(values.title.clone()),
-        path: (!values.leads_to_page).then(|| values.path.clone()),
+        path: new_path.then(|| values.path.clone()),
+        as_written: (new_path && posted.get("leads") == Some(TO_PATH)).then_some(true),
         page: values.leads_to_page.then(|| values.page.clone()),
         parent_id: (values.parent_id != STAYS_UNDER).then(|| values.parent_id.clone()),
         weight,
