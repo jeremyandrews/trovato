@@ -65,7 +65,11 @@ impl PostedForm {
                 .filter(|(_, rest)| rest.is_empty() || rest.starts_with('_'))
                 .and_then(|(place, _)| place.parse::<usize>().ok());
             if let Some(place) = place {
-                let filled = if value.is_empty() { 0 } else { place + 1 };
+                let filled = if value.is_empty() {
+                    0
+                } else {
+                    place.saturating_add(1)
+                };
                 used = used.max(Some(filled));
             }
         }
@@ -751,6 +755,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(errors[0].message, "Tags allows at most 2 values.");
+    }
+
+    /// A place no form has is past the values sent, the greatest there is too.
+    #[test]
+    fn the_greatest_place_is_counted_as_any_other() {
+        let posted = PostedForm(vec![
+            ("lines[0]".to_string(), "one".to_string()),
+            (format!("lines[{}]", usize::MAX), "far".to_string()),
+        ]);
+        assert_eq!(posted.slots_of("lines"), Some(2));
+        assert_eq!(posted.slots_of("marks"), None);
     }
 
     #[test]

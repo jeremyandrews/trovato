@@ -2620,6 +2620,7 @@ async fn comment_type_of_no_site(pool: &PgPool, item_type: &ItemType) -> Option<
 /// or it has one no comment can have.
 fn comment_type_problem(item_type: &ItemType) -> Option<String> {
     use crate::content::comment_fields::{OWN, definitions_problem};
+    use crate::content::field_limits::FieldLimits;
     let fields = crate::content::type_registry::definitions_of(&item_type.settings);
     OWN.iter()
         .find(|own| !fields.iter().any(|f| f.field_name == **own))
@@ -2627,7 +2628,8 @@ fn comment_type_problem(item_type: &ItemType) -> Option<String> {
         .or_else(|| {
             let limited = fields.iter().find(|f| {
                 OWN.contains(&f.field_name.as_str())
-                    && f.settings.get("access").is_some_and(|a| !a.is_null())
+                    && (FieldLimits::check(&f.settings).is_err()
+                        || !FieldLimits::from_settings(&f.settings).is_open())
             })?;
             Some(format!(
                 "field '{}': `settings.access` limits a field a comment type adds, and this one is \
