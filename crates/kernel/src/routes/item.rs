@@ -366,6 +366,9 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
         return AppError::conflict(refused.to_string());
     }
+    if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
+        return AppError::conflict(held.to_string());
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.

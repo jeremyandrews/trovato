@@ -260,6 +260,10 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
     if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
         return ToolError::conflict(refused.to_string(), None);
     }
+    // One whose account somebody is changing or deleting.
+    if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
+        return ToolError::conflict(held.to_string(), None);
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -314,6 +318,7 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<crate::content::InvalidFieldValues>()
         || e.is::<crate::content::kind::LiveOnly>()
         || e.is::<crate::content::profile_kind::ProfileRefused>()
+        || e.is::<crate::content::profile_kind::AccountHeld>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
@@ -1740,5 +1745,27 @@ mod write_error_tests {
         }
         let status = super::write_error(refused().into()).to_app_error().status();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+
+    /// A profile whose account is held is a conflict that says to try again, never an
+    /// internal failure.
+    #[test]
+    fn a_profile_whose_account_is_held_is_a_conflict() {
+        let held = crate::content::profile_kind::AccountHeld;
+        for error in [
+            super::write_error(held.into()),
+            item_error(held.into(), uuid::Uuid::nil()),
+        ] {
+            assert_eq!(
+                error.to_app_error().status(),
+                axum::http::StatusCode::CONFLICT
+            );
+            match error {
+                ToolError::Conflict { message, .. } => {
+                    assert!(message.contains("try again"), "{message}");
+                }
+                other => panic!("expected a conflict, got {other:?}"),
+            }
+        }
     }
 }

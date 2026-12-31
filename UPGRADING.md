@@ -1102,7 +1102,10 @@ out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
 An older copy of the script may have given the types of two sites two names, while one
 group type of the network was for both. **Before you run the script again, check every
 site where it was run**: write down the new name each site chose, and look for each in
-what the query above prints. A site whose groups are empty is not printed.
+what the query above prints. A site whose groups are empty is not printed, and the
+script does not wait for it. So give its type a group type **first**: for the first
+case below put its new name on the list yourself, for the second make the copy. The
+script has nothing left to do for that site.
 
 - **A group type that only lists the old name** gets each new name beside the others:
   run the script once for each site, with that site's new name. The old name stays on

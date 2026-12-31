@@ -329,7 +329,7 @@ impl std::fmt::Display for AccountHeld {
 
 impl std::error::Error for AccountHeld {}
 
-/// Hold the account of a profile and the `writer`'s, and before them their sites,
+/// Hold `accounts`, whose a profile is and who writes it, and before them their sites,
 /// ahead of the profile's row: a version refers to all of them. Whoever ends an
 /// account or a site where it is takes them in that order, so a write that took
 /// them the other way round could wait for it while it waits.
@@ -338,17 +338,12 @@ impl std::error::Error for AccountHeld {}
 ///
 /// [`AccountHeld`] when it waits longer than [`HOLD_WAIT`], or an account moves to
 /// another site meanwhile; a failed statement. The caller rolls back.
-pub(crate) async fn hold_accounts(
-    conn: &mut PgConnection,
-    account: Uuid,
-    writer: Uuid,
-) -> Result<()> {
+pub(crate) async fn hold_accounts(conn: &mut PgConnection, accounts: &[Uuid]) -> Result<()> {
     let told = |e: sqlx::Error| match e.as_database_error().and_then(|d| d.code()) {
         // lock_not_available
         Some(code) if code == "55P03" => anyhow::Error::from(AccountHeld),
         _ => anyhow::Error::from(e).context("failed to hold the profile's account"),
     };
-    let accounts = [account, writer];
     let (before, _): (String, String) = sqlx::query_as(
         "SELECT b.was, set_config('lock_timeout', $1, true) \
          FROM (SELECT current_setting('lock_timeout') AS was OFFSET 0) b",

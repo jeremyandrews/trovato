@@ -2953,6 +2953,63 @@ fn a_save_the_accounts_deletion_waits_for_is_refused() {
     });
 }
 
+/// An import of a translation of a profile, of a version of it and of its end each
+/// hold the account before the profile, as its deletion does: the deletion, which
+/// has the account already, gets the profile and does not wait for the import.
+#[test]
+fn an_import_of_a_profiles_translation_holds_the_account_first() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_imptr").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let words = Uuid::now_v7();
+        for record in [
+            json!({ "type": "translation", "id": words, "item_id": profile, "language": "it",
+                "title": "Profilo", "author_id": id, "created": 10, "changed": 20 }),
+            json!({ "type": "revision", "id": Uuid::now_v7(), "item_id": words,
+                "author_id": id, "title": "Prima", "created": 15 }),
+            json!({ "type": "delete", "kind": "translation", "id": words }),
+        ] {
+            // As `delete_account` has it before it takes the profile.
+            let mut deletion = app.db.begin().await.unwrap();
+            let held = backend(&mut deletion).await;
+            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *deletion)
+                .await
+                .unwrap();
+            let line = record.to_string();
+            let import = tokio::spawn(async move {
+                trovato_kernel::import::import(&app.state, line.as_bytes(), false).await
+            });
+            assert!(
+                waits_for(&app.db, &import, held, "FROM users").await,
+                "{record}: the import waits for the account"
+            );
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(profile)
+                .execute(&mut *deletion)
+                .await
+                .unwrap_or_else(|e| panic!("{record}: the import holds the profile: {e}"));
+            deletion.rollback().await.unwrap();
+            import
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{record}: {e:#}"));
+        }
+        // The earlier version, the translation, and the one that took it off the site.
+        let versions: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT title, status FROM item_revision WHERE item_id = $1 ORDER BY status DESC, title",
+        )
+        .bind(words)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        let versions: Vec<(&str, i16)> = versions.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        assert_eq!(versions, [("Prima", 1), ("Profilo", 1), ("Profilo", 0)]);
+    });
+}
+
 /// From now on the database `db`, the test's own, keeps a row of
 /// `version_told` for each version written, with the limit on waits it was written
 /// under: also of a version that is deleted again.

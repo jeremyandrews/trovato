@@ -967,7 +967,7 @@ impl Item {
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
             if let HeldFirst::Account(account) = first {
-                crate::content::profile_kind::hold_accounts(&mut tx, account, author_id).await?;
+                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
             }
             let menu = if link {
                 crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
@@ -1819,7 +1819,7 @@ impl Item {
             .await
             .context("failed to start a forward revision")?;
         if let HeldFirst::Account(account) = first {
-            crate::content::profile_kind::hold_accounts(&mut tx, account, author_id).await?;
+            crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
         }
         // Only an item the request's site can see takes a revision.
         let Some(row) = Self::lock_row(&mut tx, id).await? else {

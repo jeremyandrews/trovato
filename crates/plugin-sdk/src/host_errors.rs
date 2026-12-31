@@ -583,6 +583,10 @@ pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 /// published revision answers this every time, until the draft is published
 /// or discarded.
 ///
+/// Also a save of a profile, or of a translation of one, whose account somebody is
+/// changing or deleting. Do not try that again inside `tap_user_delete`: the
+/// deletion waits for the tap.
+///
 /// Added by BG11p9 in 0.108.0.
 pub const ERR_ITEM_CHANGED: i32 = -69;
 

@@ -3308,8 +3308,11 @@ impl ItemService {
                     .await
                     .context("failed to read whose profile is translated")?;
             if let Some(account) = account {
-                super::profile_kind::hold_accounts(conn, account, write.author.unwrap_or(account))
-                    .await?;
+                super::profile_kind::hold_accounts(
+                    conn,
+                    &[account, write.author.unwrap_or(account)],
+                )
+                .await?;
                 held = hold(true)
                     .fetch_optional(&mut *conn)
                     .await
