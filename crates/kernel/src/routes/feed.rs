@@ -114,7 +114,7 @@
 //! A change to what a feed carries that no stored row records, as when the
 //! full text became the default (B664), moves every feed by its gather's
 //! `changed`: that release's migration
-//! (`20270102113703_feeds_carry_the_full_text.sql`) marks every gather with a
+//! (`migrations/*_feeds_carry_the_full_text.sql`) marks every gather with a
 //! feed changed, so its `ETag` and its `Last-Modified` both move once, and a
 //! reader polling with either from before the upgrade gets the new document.
 
