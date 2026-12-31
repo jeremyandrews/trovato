@@ -73,6 +73,10 @@ export const SEEDED_PLUGINS = new Set(
 
 /** Routes whose instances are linked from another page than their parent path. */
 const LISTED_ON = {
+  // The menu scripts/seed-site.sh imports with links in it; the menus listed
+  // before it have none.
+  '/admin/structure/menus/{menu}/{id}/edit': '/admin/structure/menus/partner_links',
+  '/admin/structure/menus/{menu}/{id}/delete': '/admin/structure/menus/partner_links',
   // The one item scripts/seed-translation.sh translates (BG167d). Its older
   // Italian version links its comparison with the current one.
   '/admin/content/{id}/translate/{lang}': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate',
