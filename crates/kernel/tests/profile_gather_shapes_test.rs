@@ -561,7 +561,12 @@ async fn answer(app: &TestApp, shape: &Shape, viewer: &UserContext) -> Result<Va
             &context,
         )
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| {
+            let said = format!("{e:#}");
+            // No answer to compare: the machine is too busy, whatever the field holds.
+            assert!(!said.contains("pool timed out"), "{said}");
+            said
+        })?;
     Ok(json!({ "rows": result.items, "total": result.total }))
 }
 
@@ -853,20 +858,24 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
                 "language": [other], "title": [other], "type": [other] }),
             json!({}),
         ];
-        for sql in [
-            "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, 'Shapes', 0, $2)",
-            "INSERT INTO category_tag (id, category_id, label, weight, created, changed, \
-             tenant_id) VALUES (gen_random_uuid(), $1, 'One', 0, 1, 1, $2)",
-        ] {
-            sqlx::query(sql)
-                .bind(category_of(tag))
-                .bind(tenant)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
         let (db, category) = (app.db.clone(), category_of(tag));
+        sqlx::query(
+            "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, 'Shapes', 0, $2)",
+        )
+        .bind(&category)
+        .bind(tenant)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut one = common::tags::SeedTag::new(Uuid::now_v7(), &category, "One");
+        (one.created, one.tenant) = (1, tenant);
+        let one_id = one.id;
+        common::tags::insert_tag(&db, one).await;
         defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(one_id)
+                .execute(&db)
+                .await;
             let _ = sqlx::query("DELETE FROM category WHERE id = $1")
                 .bind(category)
                 .execute(&db)
@@ -905,14 +914,15 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
             // The options are kept for a while, and a kept one tells nothing.
             app.state.gather().refresh_local().await.unwrap();
             on(tenant, async {
-                // Four at a time: there are thousands.
+                // Two at a time: there are thousands, and beside the other tests more
+                // of them wait for a connection until they give up.
                 let part = |n: usize| {
-                    let size = shapes.len().div_ceil(4);
+                    let size = shapes.len().div_ceil(2);
                     let shapes = &shapes[(n * size).min(shapes.len())..];
                     answers(app, &shapes[..size.min(shapes.len())], &reader, &manager)
                 };
-                let (a, b, c, d) = tokio::join!(part(0), part(1), part(2), part(3));
-                let (answers, controls) = [a, b, c, d].into_iter().flatten().unzip();
+                let (a, b) = tokio::join!(part(0), part(1));
+                let (answers, controls) = [a, b].into_iter().flatten().unzip();
                 seen.push(answers);
                 managed.push(controls);
                 offered.push(options(app, &reader).await);
@@ -938,9 +948,22 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
                 _ => false,
             };
             if !same(&seen[0][i], &seen[1][i]) || !same(&seen[0][i], &seen[2][i]) {
-                told.entry(shape.group.clone())
-                    .or_default()
-                    .push(shape.label.clone());
+                let answered = |n: usize| match &seen[n][i] {
+                    Ok(answer) => format!(
+                        "{} rows, total {}",
+                        answer["rows"].as_array().map_or(0, Vec::len),
+                        answer["total"]
+                    ),
+                    Err(e) => e.clone(),
+                };
+                let what = format!(
+                    "[{} | {} | {}] {}",
+                    answered(0),
+                    answered(1),
+                    answered(2),
+                    shape.label
+                );
+                told.entry(shape.group.clone()).or_default().push(what);
             }
         }
         for now in &offered[1..] {
@@ -953,7 +976,8 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
         }
         assert!(
             told.is_empty(),
-            "of {} shapes these tell:\n{}",
+            "of {} shapes these tell (one translation less may be a machine too busy: it is \
+             left out where no connection came in time to decide it):\n{}",
             shapes.len(),
             told.iter()
                 .map(|(group, which)| {
