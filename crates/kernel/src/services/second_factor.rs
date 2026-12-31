@@ -517,12 +517,14 @@ pub async fn reset(
 /// the admin page and the command line.
 pub async fn record_reset(
     audit: &crate::services::audit::AuditTrail,
+    site: Uuid,
     user_id: Uuid,
     reset: Reset,
     by: ResetBy,
 ) {
     audit
-        .record(
+        .record_on(
+            site,
             "reset_second_factor",
             "user",
             user_id,

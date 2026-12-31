@@ -51,6 +51,32 @@ pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     lock.release().await
 }
 
+/// How often a wait for a session's advisory lock asks again.
+const ADVISORY_POLL: Duration = Duration::from_millis(100);
+
+/// Take the advisory lock of `name` for the session of `conn`, waiting for
+/// whoever holds it. Closing the connection gives it back.
+///
+/// It asks again and again and does not wait in `pg_advisory_lock`: a backend
+/// blocked in a statement holds a snapshot for the whole wait, and a `CREATE
+/// INDEX CONCURRENTLY` waits for every older snapshot. When whoever holds the
+/// lock builds an index, as a plugin's enable does, the two would wait for each
+/// other for ever, and the server cannot see it: the lock is held on another
+/// connection than the one that builds. Between two asks this connection is idle.
+pub(crate) async fn wait_for_advisory_lock(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<(), sqlx::Error> {
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        tokio::time::sleep(ADVISORY_POLL).await;
+    }
+    Ok(())
+}
+
 /// Check if the database connection is healthy.
 pub async fn check_health(pool: &PgPool) -> bool {
     sqlx::query("SELECT 1").execute(pool).await.is_ok()

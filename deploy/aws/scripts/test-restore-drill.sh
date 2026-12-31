@@ -195,8 +195,10 @@ holds 2026/02/later.txt >/dev/null && bad "a file uploaded since is still served
 # database's container: its pg_dump is the version the drills' image has.
 docker exec "$ID-pg" createdb -U trovato copy
 docker exec -i "$ID-pg" pg_restore -U trovato -d copy --exit-on-error <"$WORK/site.dump"
+# The backup is of a release whose ledger did not yet name an account's site.
+docker exec "$ID-pg" psql -U trovato -d copy -qc "ALTER TABLE erased_account DROP COLUMN IF EXISTS tenant_id"
 site_sql() { psql -XAtq "$SITE_DB" -v ON_ERROR_STOP=1 "$@"; }
-site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind <> 6" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
+site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind <> 6" -c "INSERT INTO erased_account (user_id, tenant_id) VALUES (gen_random_uuid(), gen_random_uuid())"
 back() {
     docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
         "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
