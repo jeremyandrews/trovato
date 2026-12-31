@@ -221,7 +221,7 @@ fn alt_text_saved_on_the_media_item_shows_in_the_library_and_on_the_page() {
         let app = site();
         let cookies = admin(app).await;
         let shown = page_with_image(app).await;
-        let edit = format!("href=\"/item/{}/edit\"", shown.media);
+        let edit = format!("href=\"/admin/content/media/{}/edit\"", shown.media);
 
         let listed = card(app, &cookies, shown.media).await;
         assert!(listed.contains(&edit), "{listed}");
@@ -262,7 +262,7 @@ fn the_old_alt_text_form_is_gone() {
         assert!(page.contains("alt=\"A blue square\""), "{page}");
         let page = page.replace("&#x2F;", "/");
         assert!(
-            page.contains(&format!("href=\"/item/{}/edit\"", shown.media)),
+            page.contains(&format!("href=\"/admin/content/media/{}/edit\"", shown.media)),
             "{page}"
         );
         let (status, _) = post(
@@ -293,7 +293,7 @@ fn the_accessibility_report_links_to_the_media_item() {
         assert_eq!(status, StatusCode::OK);
         let page = page.replace("&#x2F;", "/");
         assert!(
-            page.contains(&format!("href=\"/item/{}/edit\"", missing.media)),
+            page.contains(&format!("href=\"/admin/content/media/{}/edit\"", missing.media)),
             "{page}"
         );
         assert!(!page.contains(&decorative.filename), "{page}");

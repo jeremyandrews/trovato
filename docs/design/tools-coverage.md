@@ -213,6 +213,11 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | --- | --- | --- | --- | --- |
 | items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | `item_create` |
 | items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | `item_bulk` |
+| items | POST | `/admin/content/media/add/{type}` | `admin_content::add_content_submit` | `item_create` |
+| items | POST | `/admin/content/media/bulk` | `media_admin::bulk_confirm` | allowlisted: media bulk delete confirmation: shows the ticked rows and who uses them; the delete is the next post, through media_delete |
+| items | POST | `/admin/content/media/bulk/delete` | `media_admin::bulk_delete` | `media_delete` |
+| items | POST | `/admin/content/media/{id}/delete` | `media_admin::delete_media` | `media_delete` |
+| items | POST | `/admin/content/media/{id}/edit` | `admin_content::edit_content_submit` | `item_update` |
 | items | POST | `/admin/content/stages/{stage}/confirm` | `admin_stage_publish::confirm_page` | allowlisted: the confirm step of a stage publish: reads the review again and saves nothing; the publish it leads to goes through stage_publish |
 | items | POST | `/admin/content/stages/{stage}/discard/{key}` | `admin_stage_publish::discard_submit` | `stage_discard` |
 | items | POST | `/admin/content/stages/{stage}/publish` | `admin_stage_publish::publish` | `stage_publish` |
