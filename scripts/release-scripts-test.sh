@@ -6,7 +6,8 @@
 # provenance comment names a release that has shipped or is next) and
 # scripts/image-version.sh (the version Docker Publish tags an image with), and
 # scripts/new-migration.sh and scripts/migration-version-check.sh (a kernel
-# migration version is unique and sorts after the base's). Each
+# migration version is unique and sorts after the base's), and
+# scripts/upgrading-fold.sh with what else reads upgrading.d/. Each
 # case builds a throwaway git repository holding a copy of the scripts, a
 # Cargo.toml, a CHANGELOG.md and a changelog.d/, so it needs no network, no
 # database and no build; it runs in a second or two.
@@ -138,6 +139,15 @@ printf '# Upgrading\n' > UPGRADING.md
 expect "sync: runs again with no floor" 0 ./scripts/sync-version.sh
 expect "sync: and lists none" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &[];' crates/kernel/src/release.rs
 expect "sync: nor does the image" 0 grep -qxF 'LABEL io.trovato.rollback-floor="no"' Dockerfile
+# A floor named only in a note belongs to the release being built.
+mkdir -p upgrading.d
+printf 'A line like this makes one:\n\nRollback floor: yes\n' > upgrading.d/README.md
+expect "sync: runs with a README that shows the line" 0 ./scripts/sync-version.sh
+expect "sync: which is not a floor" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &[];' crates/kernel/src/release.rs
+printf '## A fix\n\nRollback floor: yes\n' > upgrading.d/202701020304-fix.md
+printf '# Upgrading\n\n## v2.10.0 — 2026-01-02\n\n## v2.9.0 — 2026-01-01\n\nRollback floor: yes\n' > UPGRADING.md
+expect "sync: runs with a floor in a note" 0 ./scripts/sync-version.sh
+expect "sync: a floor named only in a note is this release's" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &["2.9.0", "2.11.0"];' crates/kernel/src/release.rs
 git tag -l | xargs git tag -d > /dev/null
 expect "sync: without the tags it stops" 1 ./scripts/sync-version.sh
 
@@ -208,6 +218,183 @@ set_version 2.4.0
 commit_all "a heading for a version Cargo.toml does not declare"
 expect "changelog: a section for a version Cargo.toml does not declare fails" 1 ./scripts/changelog-check.sh main
 
+# ── upgrading-fold.sh, and what reads upgrading.d/ (B575cj) ──────────────────
+
+# A repository with an UPGRADING.md of one unreleased entry and one release, an
+# empty upgrading.d/, and the scripts that read either. Leaves the shell in it.
+OPENING='# Upgrading\n\nWhat to know.\n\n'
+OLD_ENTRIES='## An old entry\n\nOld words.\n\n## v2.4.0 — 2026-09-24\n\n## A shipped entry\n\nShipped.\n'
+notes_fixture() {
+    fixture "$1"
+    for s in upgrading-fold.sh docs-no-sql-check.sh; do
+        if [ -f "$ROOT/scripts/$s" ]; then cp "$ROOT/scripts/$s" scripts/; fi
+    done
+    mkdir -p upgrading.d
+    if [ -f "$ROOT/upgrading.d/README.md" ]; then cp "$ROOT/upgrading.d/README.md" upgrading.d/; fi
+    # shellcheck disable=SC2059  # the text is a format, for its line breaks
+    printf "$OPENING$OLD_ENTRIES" > UPGRADING.md
+    git_q add -A
+    git_q commit -q -m "upgrade notes"
+}
+# same <name> <file> <format>: the file holds exactly this text.
+same() {
+    # shellcheck disable=SC2059  # as above
+    printf "$3" > "$WORK/want"
+    if diff "$WORK/want" "$2" > "$WORK/out" 2>&1; then pass "$1"; else
+        fail "$1"
+        sed 's/^/     /' "$WORK/out"
+    fi
+}
+# said <name> <text>: the last `expect` printed the text.
+said() { if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; sed 's/^/     /' "$WORK/out"; fi; }
+# untouched <name>: nothing in the tree differs from the last commit.
+untouched() {
+    git status --porcelain > "$WORK/out"
+    if [ -s "$WORK/out" ]; then fail "$1"; sed 's/^/     /' "$WORK/out"; else pass "$1"; fi
+}
+
+notes_fixture notes-none
+expect "notes: a fold with none exits 0" 0 ./scripts/upgrading-fold.sh
+said "notes: and says there is nothing to fold" "nothing to fold"
+untouched "notes: and changes nothing"
+
+notes_fixture notes-one
+printf '## One\n\nWords.\n' > upgrading.d/202701020304-one.md
+commit_all "a note"
+expect "notes: a dry run exits 0" 0 ./scripts/upgrading-fold.sh --dry-run
+said "notes: a dry run names the note" "upgrading.d/202701020304-one.md"
+untouched "notes: a dry run changes nothing"
+expect "notes: a fold with one exits 0" 0 ./scripts/upgrading-fold.sh
+same "notes: it goes above the first entry" UPGRADING.md "$OPENING## One\n\nWords.\n\n$OLD_ENTRIES"
+expect "notes: its file is gone" 1 test -e upgrading.d/202701020304-one.md
+expect "notes: the README stays" 0 test -e upgrading.d/README.md
+expect "notes: a second fold has nothing to do" 0 ./scripts/upgrading-fold.sh
+same "notes: and adds nothing" UPGRADING.md "$OPENING## One\n\nWords.\n\n$OLD_ENTRIES"
+
+# A code block with what a careless copy changes: a comment that looks like a
+# title, runs of blank lines, a line of blanks, trailing blanks, a backslash, a
+# percent sign and an ampersand. The last note ends without a line break.
+notes_fixture notes-several
+BLOCK='```sh\n## not a title\n\n\n   \nprintf '"'"'a\\\\n%%%%s & \\\\1'"'"'  \n\techo "$HOME"\n```'
+# shellcheck disable=SC2059
+{
+    printf "## Middle\n\n$BLOCK\n\nAfter.\n\n\n" > upgrading.d/202701020304-b.md
+    printf '\n## Oldest\n\nOldest words.\n' > upgrading.d/202612310000-z.md
+    printf '## Newest\n\nNewest words.' > upgrading.d/202701020305-a.md
+}
+commit_all "three notes"
+expect "notes: a fold with several exits 0" 0 ./scripts/upgrading-fold.sh
+same "notes: newest first, each copied verbatim" UPGRADING.md \
+    "$OPENING## Newest\n\nNewest words.\n\n## Middle\n\n$BLOCK\n\nAfter.\n\n## Oldest\n\nOldest words.\n\n$OLD_ENTRIES"
+
+# refused <case> <file name> <text> <what it says>: beside a good note, this
+# file stops the fold before it changes anything.
+refused() {
+    notes_fixture "notes-refused"
+    printf '## Good\n\nWords.\n' > upgrading.d/202701020304-good.md
+    # shellcheck disable=SC2059
+    printf "$3" > "upgrading.d/$2"
+    commit_all "a note that is wrong"
+    expect "notes: $1 is refused" 1 ./scripts/upgrading-fold.sh
+    said "notes: $1: the refusal names it" "$2 $4"
+    untouched "notes: $1: nothing changed"
+    expect "notes: $1 is refused by a dry run too" 1 ./scripts/upgrading-fold.sh --dry-run
+}
+refused "an empty note" 202701020305-bad.md '' "is empty"
+refused "a note of blank lines" 202701020305-bad.md '\n  \n' "is empty"
+refused "a note with no title" 202701020305-bad.md 'Words.\n\n## Late\n' "does not start with a '## ' title"
+refused "a note under a release heading" 202701020305-bad.md '## Fix\n\n## v2.5.0 — 2027-01-01\n' "has a release heading"
+refused "a note whose name has no time" bad.md '## Fix\n\nWords.\n' "is not named"
+
+notes_fixture notes-merge
+# The command upgrading.d/README.md gives prints the file name.
+name_command=$(grep -m 1 '^echo "upgrading\.d/' upgrading.d/README.md 2> /dev/null || echo 'echo no-command')
+for b in jane/first second; do
+    git_q checkout -q main
+    on_branch "$b"
+    name=$(eval "$name_command")
+    printf '## From %s\n\nWords.\n' "$b" > "$name"
+    commit_all "a note from $b"
+    if [[ "$name" =~ ^upgrading\.d/[0-9]{12}-(jane-first|second)\.md$ ]]; then
+        pass "notes: the README's command names a file for $b"
+    else
+        fail "notes: the README's command names a file for $b"; echo "     got $name"
+    fi
+done
+expect "notes: two branches that each add one merge" 0 git_q merge --no-edit jane/first
+expect "notes: and both fold" 0 ./scripts/upgrading-fold.sh
+expect "notes: the first branch's is there" 0 grep -qxF "## From jane/first" UPGRADING.md
+expect "notes: and the second's" 0 grep -qxF "## From second" UPGRADING.md
+
+# Every note waiting in this checkout, so a pull request with one the release
+# could not fold fails here.
+expect "notes: those of this checkout can be folded" 0 "$ROOT/scripts/upgrading-fold.sh" --dry-run
+
+# docs-no-sql-check.sh reads the notes, by the allow list of UPGRADING.md.
+notes_fixture notes-sql
+printf 'UPGRADING.md | DELETE FROM old_rows | An example\n' > scripts/docs-no-sql-allowlist.txt
+printf '\nDELETE FROM old_rows;\n' >> UPGRADING.md
+expect "no sql: an allowed line of UPGRADING.md passes" 0 ./scripts/docs-no-sql-check.sh
+git_q checkout -q -- UPGRADING.md
+printf '## Rows\n\nDELETE FROM old_rows;\n' > upgrading.d/202701020304-rows.md
+expect "no sql: the same line in a note passes" 0 ./scripts/docs-no-sql-check.sh
+./scripts/upgrading-fold.sh > /dev/null 2>&1 || true
+expect "no sql: and once it is folded" 0 ./scripts/docs-no-sql-check.sh
+printf '## More\n\nDELETE FROM new_rows;\n' > upgrading.d/202701020305-more.md
+expect "no sql: any other in a note fails" 1 ./scripts/docs-no-sql-check.sh
+said "no sql: and the failure names the note" "upgrading.d/202701020305-more.md:3:DELETE FROM new_rows;"
+printf 'upgrading.d/202701020305-more.md | DELETE FROM new_rows | An example\n' >> scripts/docs-no-sql-allowlist.txt
+expect "no sql: an entry that names a note is refused, the fold would break it" 1 ./scripts/docs-no-sql-check.sh
+said "no sql: and says what to name" "name UPGRADING.md instead"
+
+# The warning about an entry added to UPGRADING.md by hand: never a failure.
+WARNS="adds an entry to UPGRADING.md by hand"
+warns() { # warns <name> <yes|no>: the check of this branch passes, and warns or not
+    expect "by hand: $1 passes" 0 ./scripts/changelog-check.sh main
+    if grep -qF "$WARNS" "$WORK/out"; then got=yes; else got=no; fi
+    if [ "$got" = "$2" ]; then pass "by hand: $1: a warning, $2"; else
+        fail "by hand: $1: a warning, $2"
+        sed 's/^/     /' "$WORK/out"
+    fi
+}
+# shellcheck disable=SC2059
+{
+    notes_fixture hand
+    on_branch jane/hand
+    printf "$OPENING## Mine\n\nWords.\n\n$OLD_ENTRIES" > UPGRADING.md
+    commit_all "an entry by hand"
+    warns "an entry" yes
+    if grep -qE 'upgrading\.d/[0-9]{12}-jane-hand\.md' "$WORK/out"; then
+        pass "by hand: it names the file to write instead"
+    else
+        fail "by hand: it names the file to write instead"
+    fi
+    notes_fixture hand-edit
+    on_branch edit
+    printf "$OPENING## An old entry, renamed\n\nOther words.\n\n\`\`\`sh\n## a comment\n\`\`\`\n\n${OLD_ENTRIES#*Old words.\\n\\n}" > UPGRADING.md
+    commit_all "an edit"
+    warns "an edit to an entry" no
+    notes_fixture hand-release
+    on_branch release
+    printf "$OPENING## v2.5.0 — 2027-01-01\n\n$OLD_ENTRIES" > UPGRADING.md
+    commit_all "a release heading"
+    warns "a release heading" no
+    notes_fixture hand-fold
+    printf '## A note\n\nWords.\n' > upgrading.d/202701020304-a.md
+    commit_all "a note"
+    on_branch fold
+    ./scripts/upgrading-fold.sh > /dev/null 2>&1 || true
+    git_q add -A
+    git_q commit -q --allow-empty -m "the fold"
+    expect "by hand: the fold is in the commit" 0 grep -qxF "## A note" UPGRADING.md
+    warns "a fold" no
+    notes_fixture hand-note
+    on_branch note
+    printf '## A note\n\nWords.\n' > upgrading.d/202701020304-a.md
+    commit_all "a note"
+    warns "a note" no
+}
+
 # ── provenance-check.sh ──────────────────────────────────────────────────────
 
 # provenance <name> <0|1> <line>: the line, alone in a tracked file, must pass
@@ -261,6 +448,13 @@ printf 'Added by B12, after 9.0.0.\n' > UPGRADING.md
 printf 'Added by B12 in 9.0.0.\n' >> CHANGELOG.md
 git_q add -A
 expect "provenance: CHANGELOG.md and UPGRADING.md are not checked" 0 ./scripts/provenance-check.sh
+mkdir -p upgrading.d
+printf '## A note\n\nAdded by B12, after 9.0.0.\n' > upgrading.d/202701020304-a.md
+git_q add -A
+expect "provenance: nor is an upgrade note" 0 ./scripts/provenance-check.sh
+printf 'Added by B12, after 9.0.0.\n' > upgrading.d/README.md
+git_q add -A
+expect "provenance: but the notes' README is" 1 ./scripts/provenance-check.sh
 
 # ── semver-check.sh's baseline ───────────────────────────────────────────────
 
