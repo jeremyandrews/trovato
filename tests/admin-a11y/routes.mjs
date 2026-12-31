@@ -81,6 +81,9 @@ const LISTED_ON = {
   '/admin/content/{id}/translate/{lang}/delete-for-good': '/admin/content/{id}/translate/{lang}',
   '/admin/content/{id}/translate/{lang}/revisions/{rev_id}': '/admin/content/{id}/translate/{lang}/revisions',
   '/admin/content/{id}/translate/{lang}/revisions/compare': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate/it/revisions/01a2b167-0000-7000-8000-000000000021',
+  // Only a shipped type the site has changed offers it, from its edit page. The
+  // seeded site has changed one, the page type (fixtures/bg57s5).
+  '/admin/structure/types/{type}/restore': '/admin/structure/types/page/edit',
   // An image set's pages are linked from the image styles list, beside the
   // styles (B478h).
   '/admin/config/image-styles/sets/{name}/edit': '/admin/config/image-styles',

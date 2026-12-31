@@ -536,7 +536,6 @@ impl SearchVisibility {
         pool: &PgPool,
         ts_query: &str,
         filter: &SearchFilter,
-        limited: &site_limits::LimitedTypes,
     ) -> Result<PluginCorrection> {
         let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
             return Ok(PluginCorrection::default());
@@ -553,7 +552,7 @@ impl SearchVisibility {
             // raw input.
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
-                 WHERE {matches} \
+                 WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
                 // The statement without fields is the one search ran
@@ -565,7 +564,6 @@ impl SearchVisibility {
                     .as_deref()
                     .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
                     .unwrap_or_default(),
-                matches = limited.vector_in("search_vector @@ to_tsquery('english', $1)"),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
                 restriction = filter_sql(4, 5),
@@ -963,12 +961,8 @@ impl SearchService {
         // The site's own types are few; intersecting in memory keeps the
         // statement independent of how long the request's list is.
         let site: std::collections::HashSet<String> =
-            // The network's types, and on a site's own host that site's own.
-            sqlx::query_scalar(
-                "SELECT type FROM item_type \
-                 UNION ALL SELECT type FROM site_item_type WHERE tenant_id = $1",
-            )
-            .bind(crate::tenant_scope::site_host_tenant())
+            sqlx::query_scalar("SELECT type FROM item_types_of($1)")
+                .bind(crate::tenant_scope::write_tenant())
                 .fetch_all(&self.pool)
                 .await
                 .context("failed to list content types")?
@@ -998,11 +992,10 @@ impl SearchService {
         }
         let built_query = build_prefix_tsquery(&crate::content::page_meta::text_of(query_clean));
         let ts_query = built_query.as_str();
-        let limited = site_limits::limited_types(&self.pool).await?;
         let correction = visibility
-            .plugin_correction(&self.pool, ts_query, &SearchFilter::default(), &limited)
+            .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
             .await?;
-        let predicate = limited.vector_in(&visibility.predicate_with(&correction, 4, 5));
+        let predicate = visibility.predicate_with(&correction, 4, 5);
         let mut types = sqlx::query_scalar::<_, String>(
             // Built from the access predicate, whose names and ids the query
             // builder escaped: no raw input.
@@ -1092,7 +1085,7 @@ impl SearchService {
         // pages show.
         let limited = site_limits::limited_types(&self.pool).await?;
         let correction = visibility
-            .plugin_correction(&self.pool, ts_query, filter, &limited)
+            .plugin_correction(&self.pool, ts_query, filter)
             .await?;
         let corrected = !correction.is_empty();
         // The filter binds sit before the plugins' lists, so each statement
@@ -1103,7 +1096,6 @@ impl SearchService {
             visibility.predicate_with(&correction, 6, 7),
             filter_sql(4, 5)
         );
-        let predicate = limited.vector_in(&predicate);
 
         let mut count = sqlx::query_as(
             // Built from compile-time constants and the group predicate,
@@ -1133,7 +1125,6 @@ impl SearchService {
             visibility.predicate_with(&correction, 10, 11),
             filter_sql(8, 9)
         );
-        let predicate = limited.vector_in(&predicate);
 
         // The ranked page, over the same predicate. The snippet is
         // `ts_headline` over the title and body with tags stripped,
@@ -1148,7 +1139,7 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank({vector}, to_tsquery('english', $1))
+                    ts_rank(search_vector, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
@@ -1167,7 +1158,6 @@ impl SearchService {
                 LIMIT $4 OFFSET $5
                 "#,
                 order = filter.sort.order_by(),
-                vector = limited.vector_in("search_vector"),
                 source = limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL),
                 options = snippet::HEADLINE_OPTIONS,
             )),
@@ -1235,7 +1225,13 @@ impl SearchService {
         .await
         .context("failed to configure search field")?;
         // A weight is in every page of the type, as data-pagefind-weight.
-        crate::search::index_queue::enqueue_type(&self.pool, bundle, "field_config").await?;
+        crate::search::index_queue::enqueue_type(
+            &self.pool,
+            crate::tenant_scope::site_host_tenant(),
+            bundle,
+            "field_config",
+        )
+        .await?;
 
         debug!(bundle = %bundle, field = %field_name, weight = %weight, "search field configured");
         Ok(())
@@ -1255,7 +1251,13 @@ impl SearchService {
         .await
         .context("failed to remove search field config")?;
         if result.rows_affected() > 0 {
-            crate::search::index_queue::enqueue_type(&self.pool, bundle, "field_config").await?;
+            crate::search::index_queue::enqueue_type(
+                &self.pool,
+                crate::tenant_scope::site_host_tenant(),
+                bundle,
+                "field_config",
+            )
+            .await?;
         }
 
         Ok(result.rows_affected() > 0)
@@ -1289,7 +1291,7 @@ impl SearchService {
         sqlx::query(
             r#"
             UPDATE item
-            SET search_vector = item_search_vector(id, type, title, fields)
+            SET search_vector = item_search_vector(id, type, title, fields, tenant_id)
             WHERE id = $1
             "#,
         )
@@ -1302,30 +1304,66 @@ impl SearchService {
         Ok(())
     }
 
-    /// Reindex all items of a specific type, as [`Self::reindex_item`] does one.
-    /// On a site host only that site's items: another site may own a type of
-    /// the same name.
-    pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
-        let result = sqlx::query(
-            r#"
-            UPDATE item
-            SET search_vector = item_search_vector(id, type, title, fields)
-            WHERE type = $1
-              AND ($2::uuid IS NULL OR tenant_id = $2)
-            "#,
+    /// Reindex the items of the request's site's type `item_type`, as
+    /// [`Self::reindex_item`] does one: what a change to the type itself needs,
+    /// which no other site's items follow.
+    pub async fn reindex_own_type(&self, item_type: &str) -> Result<u64> {
+        reindex_type(
+            &self.pool,
+            Some(crate::tenant_scope::write_tenant()),
+            item_type,
         )
-        .bind(bundle)
-        .bind(crate::tenant_scope::site_host_tenant())
-        .execute(&self.pool)
         .await
-        .context("failed to reindex bundle")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
-        // And the static index: every page of the type is rebuilt from the item.
-        crate::search::index_queue::enqueue_type(&self.pool, bundle, "reindex").await?;
-
-        debug!(bundle = %bundle, count = %result.rows_affected(), "bundle reindexed");
-        Ok(result.rows_affected())
     }
+
+    /// Reindex every item of a type, as [`Self::reindex_item`] does one: on the
+    /// network host and a single site those of every site, for what is kept by
+    /// the type's name alone (its search weights); on a site host that site's.
+    pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
+        reindex_type(&self.pool, crate::tenant_scope::site_host_tenant(), bundle).await
+    }
+}
+
+/// Build the search vectors of the items of `item_type` again and queue them for
+/// the static index: those of `site`, or every site's when `None`.
+pub(crate) async fn reindex_type(
+    pool: &PgPool,
+    site: Option<Uuid>,
+    item_type: &str,
+) -> Result<u64> {
+    let mut tx = pool.begin().await.context("failed to begin")?;
+    let count = reindex_type_in(&mut tx, site, item_type).await?;
+    tx.commit().await.context("failed to commit the reindex")?;
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+    Ok(count)
+}
+
+/// [`reindex_type`] in the caller's transaction, for a change to the type that
+/// no search may see without it. The caller bumps the items' generation once
+/// it committed.
+pub(crate) async fn reindex_type_in(
+    conn: &mut sqlx::PgConnection,
+    site: Option<Uuid>,
+    item_type: &str,
+) -> Result<u64> {
+    let result = sqlx::query(
+        r#"
+        UPDATE item
+        SET search_vector = item_search_vector(id, type, title, fields, tenant_id)
+        WHERE type = $1
+          AND ($2::uuid IS NULL OR tenant_id = $2)
+        "#,
+    )
+    .bind(item_type)
+    .bind(site)
+    .execute(&mut *conn)
+    .await
+    .context("failed to reindex bundle")?;
+    // And the static index: every page of the type is rebuilt from the item.
+    crate::search::index_queue::enqueue_type(&mut *conn, site, item_type, "reindex").await?;
+
+    debug!(bundle = %item_type, count = %result.rows_affected(), "bundle reindexed");
+    Ok(result.rows_affected())
 }
 
 /// Internal row type for search results.

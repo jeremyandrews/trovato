@@ -22,6 +22,13 @@
 //! Gather reads a field from the copy only once its build is done
 //! ([`GatherService::refresh_served`]); until then, and for every field that
 //! is not marked, it reads `item.fields`: the same answer, without an index.
+//!
+//! There is one copy and one index for a field of a type's name, whichever site
+//! an item is on: marked, and of the kind, as the main site has the type. The copy
+//! of an item depends on its values and that kind alone, so it answers a site
+//! whose type has the field of the same kind. A site that made another kind of the
+//! field, or marks one the main site does not, reads `item.fields`
+//! ([`GatherService::served`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -872,27 +879,31 @@ pub async fn missing(pool: &PgPool) -> Result<Vec<(String, String, String)>> {
     .await?)
 }
 
+/// The fields of one type Gather may read from the copy, each with the kind it
+/// is copied as, and whether the type's GIN is ready.
+pub type ServedFields = (HashMap<String, FieldKind>, bool);
+
 /// The fields of each type Gather may read from the copy: a ready row with
-/// a valid index. Returns type -> (fields, whether the type's GIN is ready).
-pub async fn served(pool: &PgPool) -> Result<HashMap<String, (HashSet<String>, bool)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT f.item_type, f.field_name FROM item_field_index f \
+/// a valid index.
+pub async fn served(pool: &PgPool) -> Result<HashMap<String, ServedFields>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT f.item_type, f.field_name, f.kind FROM item_field_index f \
          JOIN pg_index i ON i.indexrelid = to_regclass(f.index_name) \
          WHERE f.state = 'ready' AND i.indisvalid",
     )
     .fetch_all(pool)
     .await
     .context("reading served fields")?;
-    let mut out: HashMap<String, (HashSet<String>, bool)> = HashMap::new();
-    for (item_type, field_name) in rows {
+    let mut out: HashMap<String, ServedFields> = HashMap::new();
+    for (item_type, field_name, kind) in rows {
         let entry = out.entry(item_type).or_default();
         if field_name == CREATED_ROW {
             continue;
         }
         if field_name == TYPE_ROW {
             entry.1 = true;
-        } else {
-            entry.0.insert(field_name);
+        } else if let Some(kind) = FieldKind::parse(&kind) {
+            entry.0.insert(field_name, kind);
         }
     }
     Ok(out)
@@ -990,7 +1001,9 @@ pub async fn reconcile_and_drain(
 pub struct UnindexedField {
     pub field_name: String,
     /// `not_marked` (its "Filterable and sortable" setting is off),
-    /// `cannot` (long text and structured fields have no index), or the
+    /// `cannot` (long text and structured fields have no index), `other_kind`
+    /// (the main site has another kind of field of the name, which is the one
+    /// indexed), or the
     /// index's state: `queued`, `building`, `failed`, `dropping`.
     pub reason: String,
 }
@@ -1039,6 +1052,10 @@ pub async fn unindexed_fields(
             "not_marked".to_string()
         } else {
             match states.iter().find(|s| s.field_name == key) {
+                // Copied and indexed as another kind of field, the main site's.
+                Some(s) if FieldKind::parse(&s.kind) != FieldKind::of(field) => {
+                    "other_kind".to_string()
+                }
                 Some(s) if s.state == "ready" => continue,
                 Some(s) => s.state.clone(),
                 None => "queued".to_string(),

@@ -101,11 +101,12 @@ impl Exclusions {
         let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(
             "SELECT type, coalesce(settings->'sitemap' = 'false'::jsonb OR settings->'has_page' = 'false'::jsonb, false), \
                     settings->>'sitemap_exclude_field' \
-             FROM item_type \
+             FROM item_types_of($1) \
              WHERE settings->'sitemap' = 'false'::jsonb OR settings->'has_page' = 'false'::jsonb \
                 OR coalesce(settings->>'sitemap_exclude_field', '') <> '' \
              ORDER BY type",
         )
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(state.db())
         .await?;
         let mut exclusions = Self::default();

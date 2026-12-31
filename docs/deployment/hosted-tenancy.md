@@ -283,7 +283,7 @@ What to do with a site on the report:
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated
-user` roles hold that no site role may, the network's item types, text formats, shared
+user` roles hold that no site role may, the network's text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every site reads
 them), the network's group types, search settings, languages and
 translations and the cron cycle itself. The
@@ -675,7 +675,7 @@ items a page at a time ([CLI reference](../cli-reference.md)).
 
 A role held on one site grants nothing on another, and a site's own role is
 invisible to every other site. No site role ever holds a network only
-permission: the network's item types, gathers and text formats (a site
+permission: the main site's item types, gathers and text formats (a site
 owner administers the site's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a site
@@ -711,6 +711,9 @@ when they hold every permission it holds). A copy takes the network role's
 label, or its machine name when another role of the site has that label, or
 its machine name and a number when that is taken too.
 
+It also gets its own copy of each item type the main site wrote (below, "A
+site's item types").
+
 A site created before a role existed, or before this release, does not get
 it by itself. Give it one:
 
@@ -722,17 +725,17 @@ trovato site adopt-template jibnotes role comment_moderator --replace
 The first prints the permissions the copy holds; run again, it says nothing
 changed and leaves the site's role as it is. With `--replace` the site's role
 of that name is given the network role's permissions as they are now, and the
-command prints what it added and what it took away. `role` is the only kind
-there is so far; any other kind, an unknown site or an unknown role is refused
-and nothing changes. Each copy records the role it came from and a hash of
-what it held, so a later release can tell a copy from a role the site wrote.
+command prints what it added and what it took away. The kinds are `role` and
+`item_type`; any other kind, an unknown site or an unknown name is refused
+and nothing changes. Each copy records what it came from and a hash of
+what it held, so a later release can tell a copy from what the site wrote.
 
 ### What the code ships
 
 `trovato site catalogue` lists every item type, gather and text format the
 kernel and the enabled plugins ship, one a line: owner, kind, id and
 `shipped` (stored as the code shipped it), `edited` (changed since, on the
-network) or `missing` (not stored). The catalogue reports an edit and changes
+main site) or `missing` (not stored). The catalogue reports an edit and changes
 nothing. A start leaves an edited gather or text format as it is; a plugin's
 item type has its label, description and declared fields written again from
 the plugin at every start, as before. `--json` adds both hashes. The
@@ -878,43 +881,75 @@ a label, a machine name that never changes, and what the menu is for. Then:
    choose the menu and the region. This takes `administer site tiles`.
 3. **Offer it on item forms.** On the page of one of the site's own content
    types, tick the menu under **Menus**. Types the network shares keep the
-   menus the network chose.
+   menus they came with until the site changes the type.
 
 A menu is deleted once it has no link and no tile shows it; until then the page
 says what still uses it. The main navigation and footer menus are always there.
 
-## A site's own item types and text formats
+## A site's item types
 
-Every site inherits the network's item types and text formats. A site may
-also own types and formats of its own, which only that site sees and uses:
+Every site has its own item types. It starts with the ones the kernel and its
+plugins ship (the page, the comment, the tag, the media types and so on) and a
+copy of each type the main site wrote before the site was made.
 
-- The `owner` role holds `administer site item types`, `administer site
-  gathers`, `administer site text formats` and `administer site group
-  types`. With them the owner uses
-  `/admin/structure/types`, `/admin/gather`, `/admin/config/formats` and,
+- **An owner changes any of them.** The `owner` role holds `administer site
+  item types` and uses `/admin/structure/types` on the site's host. The first
+  change to a shipped type gives the site a copy of its own, marked "Changed on
+  this site" in the list. Nothing another site has changes, and what the main
+  site changes reaches no other site.
+- **A changed type can be put back.** Its edit page offers **Put back as
+  shipped**, and says first which fields go. The site's items stay and keep
+  what they hold in those fields. A type the site made itself cannot be put
+  back, and is not deleted while it has items.
+- **A plugin's update reaches a changed type.** A field a new version of the
+  plugin adds appears on the site's copy too, beside the site's changes.
+- **The main site's own types are templates.** A new site gets a copy of each.
+  A site made before gets one from the operator:
+
+  ```sh
+  trovato site adopt-template jibnotes item_type event
+  trovato site adopt-template jibnotes item_type event --replace
+  ```
+
+  The first changes nothing when the site has a type of that name. The second
+  makes the site's type as the template is now, and prints the fields it gained
+  and lost; items keep what they hold.
+- Two sites may have a type of one machine name with different fields, and a
+  type a plugin ships later under that name leaves both as they are.
+- `trovato config export --site` writes the types the site has of its own: what
+  it wrote and what it changed. `trovato config import --site` gives the site
+  what a file says of any type, a shipped one too.
+
+Search field weights and display settings (lenses) are still kept by the type's
+name for the whole install and changed on the main site.
+
+## A site's own text formats, gathers and group types
+
+Every site inherits the network's text formats, shared gathers and group types.
+A site may also own some of its own, which only that site sees and uses:
+
+- The `owner` role holds `administer site gathers`, `administer site text
+  formats` and `administer site group types`. With them the owner uses
+  `/admin/gather`, `/admin/config/formats` and,
   where the `trovato_groups` plugin runs, `/admin/structure/group-types` on
   the site's host to add and edit the site's own definitions. A network
-  type, gather, format or group type shows as not found there and is never
+  gather, format or group type shows as not found there and is never
   edited from a site: it is changed on the main site with `administer site`
   (formats: `administer text formats`, group types: `administer group
   types`). A group type the site adds gets the site's own item type.
-- Two sites may each own a type of one machine name with different fields.
-  A site's type never takes a name the network already uses, and the network
+- A site's format never takes a name the network already uses, and the network
   cannot later create one a site already owns (the install refuses it with a
-  name clash; rename the site's type first).
+  name clash; rename the site's first).
 - A site's text format can filter to the tags it lists or escape all HTML,
   never leave HTML unfiltered; that kind (`full_html`) is the network's. A
   site role may hold `use <format>` for the site's own format, which the
   network operator grants with `trovato site role add <site> <role>
   --permission "use <format>"`.
-- Deleting a site deletes its own types, formats and gathers with it. A type
-  with items cannot be deleted while they exist, on a site as on a single site.
-- Existing sites' owners get these permissions when the release migrates.
-  A single site install is unchanged.
+- Deleting a site deletes its own types, formats and gathers with it.
+- A single site install is unchanged.
 
 Not yet per site: two sites owning a gather with one machine name, the display
-lens settings of a type, the static search index job (it reads the network's
-types), and an import record for types.
+lens settings of a type, and an import record for types.
 
 ## Plugins per site
 

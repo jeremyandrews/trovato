@@ -22,7 +22,6 @@ use common::{TestApp, defer_cleanup, run_test};
 use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, JoinPolicy, MemberState, RoleScope,
 };
-use trovato_kernel::models::ItemType;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -191,7 +190,7 @@ async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> Wo
             .execute(&db)
             .await
             .ok();
-        let _ = ItemType::delete(&db, &gt).await;
+        let _ = common::remove_type(&db, &gt).await;
         let users: Vec<Uuid> = users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)

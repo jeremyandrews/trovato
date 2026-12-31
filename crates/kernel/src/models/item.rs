@@ -2179,7 +2179,8 @@ impl Item {
                         m.wf AS workflow, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
-                 JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} AND {kind} \
+                 JOIN LATERAL item_type_of(i.tenant_id, i.type) t \
+                      ON t.settings -> 'moderation' = 'true'::jsonb{tenant} AND {kind} \
                  JOIN LATERAL ( \
                      SELECT ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state \
                      FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \

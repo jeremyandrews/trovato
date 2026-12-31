@@ -278,9 +278,9 @@ not fit in a row:
   `main`. It never fails the job.
 - **Append only files.** In `.config/slow-tests.txt` keep both sides' lines.
   In `.config/ci-budgets.txt` the last `suite` line is the baseline: keep
-  `main`'s lines and put yours after them. The suite gate reads only the
-  last, and when the merged suite is over it, its message gives the line to
-  add. In `crates/kernel/migrations/` a merge never conflicts, but a
+  `main`'s last. A pull request may lower a number there and never raises one
+  to get itself merged; only the owner approves that, on the line itself
+  ([docs/testing-ci.md](docs/testing-ci.md#fixing-a-red-gate)). In `crates/kernel/migrations/` a merge never conflicts, but a
   migration of yours may no longer sort last; the Version Step job says so,
   and `./scripts/new-migration.sh --renumber` moves it
   ([above](#adding-a-kernel-migration)).
@@ -338,6 +338,11 @@ A new table, in the kernel or in a plugin, is added to `TABLES` (and `EXPORT_ORD
 `crates/kernel/src/tenant_scope/inventory.rs`, and to the Inventory in
 [docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md); a unit test fails
 naming the table until it is.
+
+Every site has its own item types, so a statement that looks a type up says for
+which site: `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE` in SQL,
+`ItemType::find_by_type` in Rust. `definitions_read_by_site_test` fails when code
+reads the two tables without one.
 
 A new service in `crates/kernel/src/services/` has to answer one question: does
 another kernel subsystem depend on this, or only feature routes? If only feature

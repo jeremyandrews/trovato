@@ -395,7 +395,7 @@ impl MadeByKernel {
         made.names
             .extend(UNLISTED.iter().map(|name| ((*name).to_string(), None)));
         let types: Vec<(String, String)> =
-            sqlx::query_as("SELECT type, plugin FROM item_type WHERE kind = $1")
+            sqlx::query_as("SELECT type, plugin FROM item_types_of(NULL) WHERE kind = $1")
                 .bind(crate::content::kind::CONTENT_KIND)
                 .fetch_all(pool)
                 .await

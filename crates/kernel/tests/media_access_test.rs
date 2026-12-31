@@ -96,6 +96,9 @@ impl Fixture {
         )
         .await
         .expect("a media type");
+        for name in [&fixture.post_type, &fixture.media_type] {
+            common::ship_type(&app.db, name).await;
+        }
         fixture
     }
 

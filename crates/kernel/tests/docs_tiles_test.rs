@@ -27,9 +27,7 @@ use trovato_kernel::menu::docs::{CardLink, DocsCard, cards};
 use trovato_kernel::menu::navigation::{invalidate_config_menus, site_menus};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
-use trovato_kernel::models::{
-    CreateItem, CreateMenuLink, CreateUrlAlias, ItemType, MenuLink, UrlAlias,
-};
+use trovato_kernel::models::{CreateItem, CreateMenuLink, CreateUrlAlias, MenuLink, UrlAlias};
 use trovato_kernel::tap::UserContext;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
@@ -907,7 +905,7 @@ fn warm_docs_cards_run_no_statement() {
         );
         defer_cleanup(move || async move {
             state.groups().delete_type(&name).await.ok();
-            ItemType::delete(&db, &name).await.ok();
+            common::remove_type(&db, &name).await.ok();
         });
         app.state
             .groups()
@@ -985,7 +983,7 @@ async fn own_type(app: &TestApp, fields: Vec<FieldDefinition>, limited: &[&str])
     let name = format!("docs_own_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let (db, owned) = (app.db.clone(), name.clone());
     defer_cleanup(move || async move {
-        ItemType::delete(&db, &owned).await.ok();
+        common::remove_type(&db, &owned).await.ok();
     });
     let types = app.state.content_types();
     types

@@ -1147,10 +1147,29 @@ impl AppState {
         ));
         content_types.set_field_kinds(field_kinds.clone());
         direct_storage.set_field_kinds(field_kinds.clone());
-        content_types
+        // Looked at before the types are loaded: another server starting beside
+        // this one may divide them meanwhile.
+        let divided =
+            crate::services::catalogue_split::done(&db, crate::catalogue::DefinitionKind::ItemType)
+                .await?;
+        let declared_types = content_types
             .sync_from_plugins(&tap_dispatcher)
             .await
             .context("failed to sync content types")?;
+        // Once, at the first start after the upgrade to it: which types are the
+        // catalogue's, which every site has of its own from now on (hosted
+        // tenancy part S5). Before any request is answered.
+        if !divided {
+            if writes {
+                crate::services::catalogue_split::item_types(&db, &declared_types)
+                    .await
+                    .context("failed to give every site its own item types")?;
+            }
+            content_types
+                .reload_from_db()
+                .await
+                .context("failed to load content types")?;
+        }
 
         // Plugin permissions, collected the same way and for the same reason: a
         // permission declaration is a constant, so it is gathered once here
@@ -1280,14 +1299,24 @@ impl AppState {
         // the plugin rules. Lens presets apply only to the declaring plugin's
         // own item types.
         {
-            let owners: std::collections::HashMap<String, String> =
-                crate::models::ItemType::list_network(&db)
+            // Judged by the shipped type, not by the main site's copy of it: a
+            // preset is for every site.
+            let shipped: std::collections::HashMap<String, crate::models::ItemType> =
+                crate::models::ItemType::list_shared(&db)
                     .await
                     .context("failed to list item types for lens presets")?
                     .into_iter()
-                    .map(|t| (t.type_name, t.plugin))
+                    .map(|t| (t.item_type.type_name.clone(), t.item_type))
                     .collect();
-            let fields_of = |item_type: &str| content_types.get(item_type).map(|t| t.fields);
+            let owners: std::collections::HashMap<String, String> = shipped
+                .iter()
+                .map(|(name, t)| (name.clone(), t.plugin.clone()))
+                .collect();
+            let fields_of = |item_type: &str| {
+                shipped
+                    .get(item_type)
+                    .map(|t| crate::content::definitions_of(&t.settings))
+            };
             let refused = crate::display::plugin_defs::load(
                 &enabled_plugin_dirs
                     .iter()
@@ -2354,6 +2383,14 @@ impl AppState {
             Invalidation::Tenant(CacheKind::Permissions, tenant) => {
                 self.permissions().clear_local_tenant(tenant);
                 true
+            }
+            Invalidation::Tenant(CacheKind::ContentTypes, tenant) => {
+                let reloaded = self.content_types().reload_site(tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's content types after a bump");
+                }
+                self.reconcile_field_indexes();
+                reloaded.is_ok()
             }
             other => self.clear_local_cache(other.kind()).await,
         }

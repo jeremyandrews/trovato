@@ -1,5 +1,6 @@
 # Tests allowed to take longer than the 30 s per-test budget in CI
-# (scripts/ci-slow-tests.sh). One per line:
+# (scripts/ci-slow-tests.sh), over which one warns and, further up, fails
+# (docs/testing-ci.md, "The budgets"). One per line:
 #
 #   <name> | <measured seconds on CI> | <why it cannot be faster>
 #
@@ -8,7 +9,7 @@
 # `doc::<crate>` for a crate's doc tests. A bare `<package>::<target>` covers
 # every test of that target, and is only for a target whose tests queue on one
 # lock by design, where each test is charged its wait (see
-# scripts/ci-slow-tests.sh). An entry still fails at twice its measured time, so
+# scripts/ci-slow-tests.sh). An entry's limit is twice its measured time, so
 # record the CI figure, not a local one.
 
 trovato-kernel theme::compile::tests::css_injection_is_refused_or_compiles_from_typed_values_only | 30.9 | A property test over 4,096 generated settings objects, each validated and compiled against two schemas, read back from storage and compiled twice more to prove no input string reaches the sheet; fewer cases would prove less. 30.9 s on CI in run 50611147007 (unit tests job).
@@ -27,7 +28,7 @@ trovato-kernel::cluster_test s13_plugin_disable_waits_for_restart | 31.9 | Resta
 #   @target <package>::<target> | <measured seconds on CI, both passes> | <why>
 #
 # These lines are separate from the test entries above and do not exempt any
-# test from the 30 s budget. Each still fails at twice its measured time.
+# test from the 30 s budget. Each one's limit is twice its measured time.
 # The times are the most of the warm runs listed in .config/ci-budgets.txt.
 # Four tests run at once and each is charged its lock waits, so these are
 # larger than the targets' wall times (the second figure in each reason).
