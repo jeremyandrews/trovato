@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::content::field_values::{FieldValueError, InvalidFieldValues};
 use crate::content::unique::UNIQUE;
+use crate::models::menu_link_store;
 
 /// The form and API field an item's address is given in.
 pub const FIELD: &str = "url_alias";
@@ -116,20 +117,66 @@ impl AliasWrite {
     }
 
     /// Lock the menus of the links this write of item `id` can change, before the
-    /// item's row: nothing when it leaves the address, and the item stays `on` its
-    /// stage.
+    /// item's row: nothing when it leaves the address and the item `stays` on its
+    /// stage. `false` when nothing is locked because the item has the address asked
+    /// for already: that may be so no more once the item is locked, so the writer
+    /// asks [`Self::unchanged`] again then, and starts again `sure` to change it
+    /// when it does.
     pub(crate) async fn hold_menus(
         &self,
         conn: &mut PgConnection,
         id: Uuid,
         stays: bool,
-    ) -> Result<()> {
+        sure: bool,
+    ) -> Result<bool> {
         if stays && matches!(self, Self::Keep | Self::Retain) {
-            return Ok(());
+            return Ok(true);
+        }
+        if stays && !sure && self.unchanged(conn, id).await?.is_some() {
+            return Ok(false);
         }
         let addresses = self.addresses();
         let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
-        crate::models::menu_link_store::hold_menus_of_links_to(conn, &[id], &addresses).await
+        menu_link_store::hold_menus_of_links_to(conn, &[id], &addresses, &[]).await?;
+        Ok(true)
+    }
+
+    /// Lock the menus of the links the address of an item not stored yet leads to it,
+    /// before the item is. Says whether there is one.
+    pub(crate) async fn hold_menus_for_new(&self, conn: &mut PgConnection) -> Result<bool> {
+        let addresses = self.addresses();
+        if addresses.is_empty() {
+            return Ok(false);
+        }
+        let site = crate::tenant_scope::write_tenant();
+        let written: Vec<(Uuid, &str)> = addresses.iter().map(|a| (site, a.as_str())).collect();
+        menu_link_store::hold_menus_of_links_to(conn, &[], &[], &written).await
+    }
+
+    /// What the revision records when item `id` has the address this write asks for
+    /// on its own stage already, so that there is nothing to write.
+    pub(crate) async fn unchanged(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<Option<String>> {
+        if !matches!(self, Self::Set(_) | Self::Clear) {
+            return Ok(None);
+        }
+        let stored: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT a.alias FROM item i LEFT JOIN url_alias a \
+                 ON a.item_id = i.id AND a.language = i.language AND a.stage_id = i.stage_id \
+             WHERE i.id = $1 ORDER BY a.created DESC, a.id DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the item's address")?;
+        Ok(match (self, stored) {
+            (Self::Set(asked), Some(Some(stored))) if same(&stored, asked) => Some(stored),
+            (Self::Clear, Some(None)) => Some(String::new()),
+            _ => None,
+        })
     }
 }
 

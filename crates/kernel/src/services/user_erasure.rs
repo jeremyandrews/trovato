@@ -558,7 +558,8 @@ pub(crate) async fn hold_menus(
     .bind(account)
     .fetch_all(&mut **tx)
     .await?;
-    crate::models::menu_link_store::hold_menus_of_links_to(tx, &items, &[]).await
+    crate::models::menu_link_store::hold_menus_of_links_to(tx, &items, &[], &[]).await?;
+    Ok(())
 }
 
 pub(crate) async fn erase(

@@ -511,7 +511,7 @@ impl StageService {
         }
         // The menus of the links that go with a staged item, before the item.
         if let DiscardTarget::Item(id) = &target {
-            hold_menus_of_links_to(&mut tx, &[*id], &[]).await?;
+            hold_menus_of_links_to(&mut tx, &[*id], &[], &[]).await?;
         }
         // A pending revision's item row first, as a stage or Live save of it
         // locks it: the release of what the revision alone held reads what

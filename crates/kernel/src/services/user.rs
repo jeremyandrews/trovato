@@ -888,6 +888,9 @@ impl UserService {
         release: bool,
     ) -> Result<bool> {
         let mut tx = self.inner.pool.begin().await?;
+        // The menus of the links it changes, before the account's row and the first
+        // item: a new link holds its menu when it takes a share of its author's row.
+        super::user_erasure::hold_menus(&mut tx, id).await?;
         // A site's last owner is refused first: once the plugins have been
         // told and the sessions ended, a refusal would be too late.
         super::site_roles::OwnerGuard::begin(&mut tx)
@@ -932,8 +935,6 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
-        // Before the first item row this deletion locks.
-        super::user_erasure::hold_menus(&mut tx, id).await?;
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
         let item_service = self.inner.tap_services.item_service();
         if reassign {

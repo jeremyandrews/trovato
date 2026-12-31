@@ -147,10 +147,12 @@ BEGIN
     ), made AS (
         INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log,
                                    tenant_id, retention_days)
+        -- After the version it follows, also within one second.
         SELECT gen_random_uuid(), l.id, l.author_id, l.title, l.status, led.fields,
-               EXTRACT(EPOCH FROM NOW())::BIGINT, 'Its address leads somewhere else', l.tenant_id,
-               l.retention_days
+               GREATEST(EXTRACT(EPOCH FROM clock_timestamp())::BIGINT, r.created + 1),
+               'Its address leads somewhere else', l.tenant_id, l.retention_days
         FROM led JOIN item l ON l.id = led.id
+        LEFT JOIN item_revision r ON r.id = l.current_revision_id
         RETURNING id, item_id, fields
     ), stored AS (
         UPDATE item l SET fields = made.fields, current_revision_id = made.id
@@ -224,6 +226,18 @@ CREATE TRIGGER url_alias_leads_deleted AFTER DELETE ON url_alias
     REFERENCING OLD TABLE AS old_rows
     FOR EACH STATEMENT EXECUTE FUNCTION url_alias_leads_menu_links();
 
+-- The addresses two pages of a site share and a link is written with: those another
+-- default language may lead elsewhere.
+CREATE FUNCTION menu_addresses_shared() RETURNS TABLE (site UUID, address TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT a.tenant_id, a.alias::text
+    FROM (SELECT DISTINCT l.tenant_id, menu_link_written(l.fields) AS address FROM item l
+          WHERE l.kind = 7) w
+    JOIN url_alias a ON a.tenant_id = w.tenant_id AND a.alias = w.address
+    WHERE a.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+    GROUP BY a.tenant_id, a.alias HAVING count(DISTINCT a.source) > 1
+$$;
+
 -- Of two pages with one address it is the default language's a link leads to, so
 -- another default leads such a link to the other page.
 CREATE FUNCTION default_language_leads_menu_links() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -232,14 +246,9 @@ DECLARE
     addresses TEXT[];
     were UUID[];
 BEGIN
-    SELECT array_agg(s.tenant_id), array_agg(s.alias), array_agg(NULL::uuid)
+    SELECT array_agg(s.site), array_agg(s.address), array_agg(NULL::uuid)
     INTO sites, addresses, were
-    FROM (SELECT a.tenant_id, a.alias
-          FROM (SELECT DISTINCT l.tenant_id, menu_link_written(l.fields) AS address FROM item l
-                WHERE l.kind = 7) w
-          JOIN url_alias a ON a.tenant_id = w.tenant_id AND a.alias = w.address
-          WHERE a.stage_id = '0193a5a0-0000-7000-8000-000000000001'
-          GROUP BY a.tenant_id, a.alias HAVING count(DISTINCT a.source) > 1) s;
+    FROM menu_addresses_shared() s;
     IF sites IS NOT NULL THEN
         PERFORM menu_links_lead(sites, addresses, were);
     END IF;
@@ -248,6 +257,9 @@ END;
 $$;
 CREATE TRIGGER language_default_leads_menu_links AFTER UPDATE OF is_default ON language
     FOR EACH ROW WHEN (NEW.is_default AND NOT OLD.is_default)
+    EXECUTE FUNCTION default_language_leads_menu_links();
+CREATE TRIGGER language_new_default_leads_menu_links AFTER INSERT ON language
+    FOR EACH ROW WHEN (NEW.is_default)
     EXECUTE FUNCTION default_language_leads_menu_links();
 
 -- As `menu_link_has_a_menu` did (20261231144623_menu_records.sql): people and

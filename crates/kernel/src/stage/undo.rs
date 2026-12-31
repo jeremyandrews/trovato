@@ -251,6 +251,56 @@ pub(crate) fn undoable(entries: &[UndoEntry]) -> Result<()> {
     Ok(())
 }
 
+/// Lock the menus of the menu links `entries` put back, before the first item is
+/// (`content::menu_tree`).
+async fn hold_menus(conn: &mut PgConnection, entries: &[UndoEntry]) -> Result<()> {
+    let mut menus: std::collections::BTreeMap<Uuid, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for before in entries.iter().filter_map(|entry| entry.before.as_ref()) {
+        let own = before
+            .get("row")
+            .filter(|_| before.get("entity").and_then(Value::as_str) == Some(MENU_LINK));
+        let taken = before
+            .get("menu_links")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for link in own.into_iter().chain(taken) {
+            if let (Some(site), Some(menu)) = (
+                uuid_at(link, "tenant_id"),
+                link.get("menu_name").and_then(Value::as_str),
+            ) {
+                menus.entry(site).or_default().insert(menu.to_string());
+            }
+        }
+    }
+    for (site, names) in menus {
+        let mut held = std::collections::BTreeSet::new();
+        for name in names {
+            held.insert(menu_of_today(&mut *conn, site, name).await?);
+        }
+        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+        menu_link_store::hold_menus(&mut *conn, site, &held).await?;
+    }
+    Ok(())
+}
+
+/// The menu of `site` a link kept in `menu` goes back to: one kept before the
+/// `user` menu became `account` goes back under the new name.
+async fn menu_of_today(conn: &mut PgConnection, site: Uuid, menu: String) -> Result<String> {
+    if menu != "user" {
+        return Ok(menu);
+    }
+    let there: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM menu m WHERE m.name = 'user' AND m.tenant_id = $1)",
+    )
+    .bind(site)
+    .fetch_one(&mut *conn)
+    .await
+    .context("failed to look for a kept menu link's menu")?;
+    Ok(if there { menu } else { "account".to_string() })
+}
+
 /// Put every entry's inverse into `target`'s stage, each by its kind.
 pub(crate) async fn restore_entries(
     conn: &mut PgConnection,
@@ -258,6 +308,7 @@ pub(crate) async fn restore_entries(
     entries: &[UndoEntry],
 ) -> Result<()> {
     undoable(entries)?;
+    hold_menus(&mut *conn, entries).await?;
     let kinds = group_kinds();
     // Rows a publish deleted come back first: an alias or menu link the
     // undo restores may hang under a restored link.
@@ -810,22 +861,13 @@ async fn insert_link(
         .context("a kept menu link is not one")?;
     let tenant =
         uuid_at(row, "tenant_id").ok_or_else(|| refused("a kept menu link names no site"))?;
-    // One kept before the `user` menu became `account` goes back under the new
-    // name. Whether the address may be written is not asked of it
+    link.menu_name = menu_of_today(&mut *conn, tenant, link.menu_name).await?;
+    // Whether the address may be written is not asked of it
     // (`item_menu_link_address`).
-    let renamed: bool = sqlx::query_scalar(
-        "SELECT $2 = 'user' AND NOT EXISTS (SELECT 1 FROM menu m WHERE m.name = 'user' \
-                                            AND m.tenant_id = $1) \
-         FROM set_config('trovato.restoring_menu_link', 'on', TRUE)",
-    )
-    .bind(tenant)
-    .bind(&link.menu_name)
-    .fetch_one(&mut *conn)
-    .await
-    .context("failed to look for a kept menu link's menu")?;
-    if renamed {
-        link.menu_name = "account".to_string();
-    }
+    sqlx::query("SELECT set_config('trovato.restoring_menu_link', 'on', TRUE)")
+        .execute(&mut *conn)
+        .await
+        .context("failed to start putting a menu link back")?;
     let leads = match (row.get("path_written").and_then(Value::as_bool), page) {
         (Some(written), _) => Some(LeadsTo {
             target: uuid_at(row, "target_id"),

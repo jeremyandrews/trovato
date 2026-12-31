@@ -5112,7 +5112,7 @@ impl ItemService {
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
-                crate::menu::invalidate_config_menus();
+                crate::models::MenuLink::led();
             }
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);

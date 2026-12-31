@@ -22,14 +22,16 @@
 //! items of the links there were; `menu_move_test` holds the two together.
 //!
 //! `menu_link_page(site, fields)` is the page a link leads to. The page its
-//! fields name is that one: a trigger on `url_alias` points the links again in the
-//! transaction that changes a Live address (`menu_links_lead`), so a reader needs
-//! no more than the fields, and a delete of a page, which must not take a link
-//! that leads elsewhere, asks the function ([`leading_to`]).
+//! fields name follows it: a trigger on `url_alias` points the links again in the
+//! transaction that changes a Live address (`menu_links_lead`). A link that is saved
+//! while its address changes hands may name the page that had it until the address
+//! or the link is written again, so nothing that must be right asks the fields: a
+//! menu is drawn by the address, and a delete of a page asks the function
+//! ([`leading_to`]).
 //!
 //! Every write locks the menus it touches first ([`crate::content::menu_tree`]).
-//! So does a write of a page that changes links with it, before the page's row
-//! ([`hold_menus_of_links_to`]).
+//! So does every write of an address and of a page that changes links with it,
+//! before the address and the page ([`hold_menus_of_links_to`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -1057,10 +1059,11 @@ pub(crate) async fn leading_to(
 
 /// Lock the menus of the links that a write of `items` can change, before it locks
 /// any of them: those that lead to one of them, those written with an address one
-/// of them has or with one of `addresses`, which it is given, and the links among
-/// the `items`. A save of a link holds its menu when it takes a share of its page's
+/// of them has or with one of `addresses`, which it is given, the links among
+/// the `items`, and those of a site written with the address beside it in `written`.
+/// A save of a link holds its menu when it takes a share of its page's
 /// row, so a writer that held the page and then asked for the menu would end one
-/// of the two.
+/// of the two. Says whether there was one.
 ///
 /// # Errors
 ///
@@ -1069,7 +1072,9 @@ pub(crate) async fn hold_menus_of_links_to(
     conn: &mut PgConnection,
     items: &[Uuid],
     addresses: &[&str],
-) -> Result<()> {
+    written: &[(Uuid, &str)],
+) -> Result<bool> {
+    let (sites, paths): (Vec<Uuid>, Vec<&str>) = written.iter().copied().unzip();
     let mut held: BTreeSet<(Uuid, String)> = BTreeSet::new();
     loop {
         let menus: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1078,7 +1083,8 @@ pub(crate) async fn hold_menus_of_links_to(
                      SELECT unnest($2::text[] || ('/item/' || i.id)) AS path \
                      UNION SELECT a.alias FROM url_alias a \
                      WHERE a.item_id = i.id AND a.tenant_id = i.tenant_id) p \
-                 WHERE i.id = ANY($1)), \
+                 WHERE i.id = ANY($1) \
+                 UNION SELECT w.site, w.path FROM unnest($3::uuid[], $4::text[]) AS w (site, path)), \
              links AS ( \
                  SELECT source_id AS id FROM item_reference \
                  WHERE target_id = ANY($1) AND field = 'link' \
@@ -1094,6 +1100,8 @@ pub(crate) async fn hold_menus_of_links_to(
         )))
         .bind(items)
         .bind(addresses)
+        .bind(&sites)
+        .bind(&paths)
         .fetch_all(&mut *conn)
         .await
         .context("failed to lock the menus of the links to an item")?;
@@ -1101,7 +1109,7 @@ pub(crate) async fn hold_menus_of_links_to(
         let found = held.len();
         held.extend(menus);
         if held.len() == found {
-            return Ok(());
+            return Ok(found > 0);
         }
     }
 }

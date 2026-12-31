@@ -174,6 +174,21 @@ impl Language {
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
+        // Another default leads the links to an address two pages share elsewhere:
+        // their menus before any language, as [`Self::delete`] locks them.
+        if is_default {
+            let shared: Vec<(uuid::Uuid, String)> =
+                sqlx::query_as("SELECT site, address FROM menu_addresses_shared()")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .context("failed to read the addresses pages share")?;
+            let shared: Vec<(uuid::Uuid, &str)> = shared
+                .iter()
+                .map(|(site, address)| (*site, address.as_str()))
+                .collect();
+            super::menu_link_store::hold_menus_of_links_to(&mut tx, &[], &[], &shared).await?;
+        }
+
         // If unsetting is_default, ensure this wouldn't orphan the site (no default left).
         // FOR UPDATE locks prevent concurrent upserts from racing past the check.
         if !is_default {
@@ -231,6 +246,10 @@ impl Language {
         .context("failed to upsert language")?;
 
         tx.commit().await.context("failed to commit transaction")?;
+        if is_default {
+            crate::menu::invalidate_config_menus();
+            crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        }
 
         Ok(lang)
     }

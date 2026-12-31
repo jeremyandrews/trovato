@@ -268,12 +268,12 @@ fn a_link_that_is_led_elsewhere_leaves_the_item_cache() {
 
         // The default is every test's, so it is stored as it is: what a server read
         // before goes all the same.
+        assert_eq!(target(links[0]).await.0, "Led");
         sqlx::query("UPDATE item SET title = 'Read again' WHERE id = $1")
             .bind(links[0])
             .execute(&app.db)
             .await
             .unwrap();
-        assert_eq!(target(links[0]).await.0, "Led");
         let default = Language::get_default(&app.db).await.unwrap().unwrap();
         Language::upsert(
             &app.db,

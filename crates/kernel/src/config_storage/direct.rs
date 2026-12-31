@@ -1356,6 +1356,13 @@ impl DirectConfigStorage {
     /// own site (an export lists every site's aliases); a new one goes to the
     /// writing site.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start saving a url alias")?;
+        // The menus of the links written with the address, before its row.
+        UrlAlias::hold_menus_in(&mut tx, alias.id, None, &[&alias.alias]).await?;
         sqlx::query(
             r#"
             INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
@@ -1376,9 +1383,10 @@ impl DirectConfigStorage {
         .bind(alias.created)
         .bind(alias.changed)
         .bind(crate::tenant_scope::write_tenant())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("failed to save url alias")?;
+        tx.commit().await.context("failed to save url alias")?;
 
         Ok(())
     }
@@ -1388,11 +1396,18 @@ impl DirectConfigStorage {
             .parse::<Uuid>()
             .map_err(|e| anyhow::anyhow!("invalid url_alias ID '{id}': {e}"))?;
 
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start deleting a url alias")?;
+        UrlAlias::hold_menus_in(&mut tx, uuid, None, &[]).await?;
         let result = sqlx::query("DELETE FROM url_alias WHERE id = $1")
             .bind(uuid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("failed to delete url alias")?;
+        tx.commit().await.context("failed to delete url alias")?;
 
         Ok(result.rows_affected() > 0)
     }

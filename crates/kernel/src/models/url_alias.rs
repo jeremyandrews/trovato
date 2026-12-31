@@ -8,7 +8,51 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use super::menu_link_store;
 use super::stage::LIVE_STAGE_ID;
+
+/// The aliases one write changes or deletes.
+#[derive(Debug, Clone, Copy)]
+enum Rows<'a> {
+    /// The one with this id.
+    One(Uuid),
+    /// Every one of a source path.
+    Of(&'a str),
+    /// Those of a source path on a stage.
+    OfOn(&'a str, Uuid),
+}
+
+/// An alias and its site.
+#[derive(sqlx::FromRow)]
+struct OfSite {
+    tenant_id: Uuid,
+    #[sqlx(flatten)]
+    alias: UrlAlias,
+}
+
+impl Rows<'_> {
+    /// The rows of the request's site, by id, locked for the transaction with `lock`.
+    async fn read(self, conn: &mut sqlx::PgConnection, lock: bool) -> Result<Vec<OfSite>> {
+        const COLUMNS: &str = "SELECT tenant_id, id, source, alias, language, stage_id, created, \
+                               changed FROM url_alias WHERE ";
+        let which = match self {
+            Self::One(_) => "id = $1",
+            Self::Of(_) => "source = $1",
+            Self::OfOn(..) => "source = $1 AND stage_id = $2",
+        };
+        let lock = if lock { " FOR UPDATE" } else { "" };
+        let sql = scoped(&format!("{COLUMNS}{which} /*TENANT*/ ORDER BY id{lock}"));
+        let query = sqlx::query_as(AssertSqlSafe(sql));
+        match self {
+            Self::One(id) => query.bind(id),
+            Self::Of(source) => query.bind(source),
+            Self::OfOn(source, stage) => query.bind(source).bind(stage),
+        }
+        .fetch_all(conn)
+        .await
+        .context("failed to read url aliases")
+    }
+}
 
 /// URL Alias record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -97,6 +141,12 @@ impl UrlAlias {
         let now = chrono::Utc::now().timestamp();
         let language = input.language.unwrap_or_else(|| "en".to_string());
         let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
+        let site = crate::tenant_scope::write_tenant();
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start creating a url alias")?;
+        menu_link_store::hold_menus_of_links_to(&mut tx, &[], &[], &[(site, &input.alias)]).await?;
 
         let alias = sqlx::query_as::<_, UrlAlias>(
             r#"
@@ -111,10 +161,11 @@ impl UrlAlias {
         .bind(&language)
         .bind(stage_id)
         .bind(now)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(pool)
+        .bind(site)
+        .fetch_one(&mut *tx)
         .await
         .context("failed to create url alias")?;
+        tx.commit().await.context("failed to create url alias")?;
         crate::models::MenuLink::led();
 
         Ok(alias)
@@ -858,9 +909,94 @@ impl UrlAlias {
         }
     }
 
+    /// Start a write that changes or deletes `rows`, or gives them the address `to`:
+    /// the transaction, holding the menus of the links written with an address they
+    /// have or get, and then the rows, by id. Every writer of a link locks its menu
+    /// first ([`crate::content::menu_tree`]), and the trigger on `url_alias` asks for
+    /// the menus only once the rows are written.
+    async fn start(
+        pool: &PgPool,
+        rows: Rows<'_>,
+        to: Option<&str>,
+    ) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Vec<Self>)> {
+        loop {
+            let mut tx = pool
+                .begin()
+                .await
+                .context("failed to start writing a url alias")?;
+            let found = rows.read(&mut tx, false).await?;
+            if found.is_empty() {
+                return Ok((tx, Vec::new()));
+            }
+            let mut written: Vec<(Uuid, &str)> = Vec::new();
+            for row in &found {
+                written.push((row.tenant_id, &row.alias.alias));
+                written.extend(to.map(|to| (row.tenant_id, to)));
+            }
+            menu_link_store::hold_menus_of_links_to(&mut tx, &[], &[], &written).await?;
+            let locked = rows.read(&mut tx, true).await?;
+            if locked
+                .iter()
+                .all(|row| written.contains(&(row.tenant_id, row.alias.alias.as_str())))
+            {
+                return Ok((tx, locked.into_iter().map(|row| row.alias).collect()));
+            }
+            // One has another address by now, whose menus are not held.
+            tx.rollback()
+                .await
+                .context("failed to start writing a url alias again")?;
+        }
+    }
+
+    /// Lock the menus of the links written with the address the alias `id` has, or
+    /// with one of `to`, which a write gives it, in the caller's transaction, before
+    /// it touches the alias. `tenant` is the site whose alias it may be; `None` is any.
+    pub(crate) async fn hold_menus_in(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        tenant: Option<Uuid>,
+        to: &[&str],
+    ) -> Result<()> {
+        let mut written: Vec<(Uuid, String)> = to
+            .iter()
+            .map(|to| {
+                let site = tenant.unwrap_or_else(crate::tenant_scope::write_tenant);
+                (site, (*to).to_string())
+            })
+            .collect();
+        let mut held = None;
+        loop {
+            let has: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT tenant_id, alias FROM url_alias \
+                 WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)",
+            )
+            .bind(id)
+            .bind(tenant)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to read the address an alias has")?;
+            if let Some((site, alias)) = has {
+                let given = to.iter().map(|to| (site, (*to).to_string()));
+                for one in std::iter::once((site, alias)).chain(given) {
+                    if !written.contains(&one) {
+                        written.push(one);
+                    }
+                }
+            }
+            // Read again after the last wait, and nothing new to wait for.
+            if held == Some(written.len()) {
+                return Ok(());
+            }
+            let pairs: Vec<(Uuid, &str)> = written.iter().map(|(s, a)| (*s, a.as_str())).collect();
+            menu_link_store::hold_menus_of_links_to(&mut *conn, &[], &[], &pairs).await?;
+            held = Some(written.len());
+        }
+    }
+
     /// Update a URL alias.
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateUrlAlias) -> Result<Option<Self>> {
-        let Some(existing) = Self::find_by_id(pool, id).await? else {
+        let (mut tx, found) = Self::start(pool, Rows::One(id), input.alias.as_deref()).await?;
+        let Some(existing) = found.into_iter().next() else {
             return Ok(None);
         };
 
@@ -884,9 +1020,10 @@ impl UrlAlias {
         .bind(stage_id)
         .bind(now)
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .context("failed to update url alias")?;
+        tx.commit().await.context("failed to update url alias")?;
         crate::models::MenuLink::led();
 
         Ok(updated)
@@ -894,19 +1031,31 @@ impl UrlAlias {
 
     /// Delete a URL alias.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM url_alias WHERE id = $1 /*TENANT*/",
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete url alias")?;
-        crate::models::MenuLink::led();
-
-        Ok(result.rows_affected() > 0)
+        Ok(Self::delete_rows(pool, Rows::One(id)).await? > 0)
     }
 
-    /// [`Self::delete`] inside the caller's transaction. The caller
+    /// Delete `rows`. Returns how many there were.
+    async fn delete_rows(pool: &PgPool, rows: Rows<'_>) -> Result<u64> {
+        let (mut tx, found) = Self::start(pool, rows, None).await?;
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<Uuid> = found.iter().map(|alias| alias.id).collect();
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM url_alias WHERE id = ANY($1) /*TENANT*/",
+        )))
+        .bind(ids)
+        .execute(&mut *tx)
+        .await
+        .context("failed to delete url aliases")?;
+        tx.commit().await.context("failed to delete url aliases")?;
+        crate::models::MenuLink::led();
+
+        Ok(result.rows_affected())
+    }
+
+    /// [`Self::delete`] inside the caller's transaction, which has locked the menus
+    /// first ([`Self::hold_menus_in`]). The caller
     /// invalidates the navigation cache once the transaction commits.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -924,19 +1073,16 @@ impl UrlAlias {
 
     /// Delete all aliases for a source path.
     pub async fn delete_by_source(pool: &PgPool, source: &str) -> Result<u64> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM url_alias WHERE source = $1 /*TENANT*/",
-        )))
-        .bind(source)
-        .execute(pool)
-        .await
-        .context("failed to delete url aliases by source")?;
-        crate::models::MenuLink::led();
-
-        Ok(result.rows_affected())
+        Self::delete_rows(pool, Rows::Of(source)).await
     }
 
-    /// Delete every alias of a source path inside the caller's transaction.
+    /// Delete the aliases of a source path on one stage.
+    pub async fn delete_by_source_on(pool: &PgPool, source: &str, stage: Uuid) -> Result<u64> {
+        Self::delete_rows(pool, Rows::OfOn(source, stage)).await
+    }
+
+    /// Delete every alias of a source path inside the caller's transaction, which has
+    /// locked the menus of the links that lead there first.
     ///
     /// The caller invalidates the navigation cache once the transaction
     /// commits.
