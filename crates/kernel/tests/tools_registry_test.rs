@@ -163,6 +163,7 @@ fn the_kernel_registers_every_operation() {
         "item_translation_save",
         "item_unpublish",
         "item_update",
+        "media_delete",
         "menu_create",
         "menu_delete",
         "menu_get",

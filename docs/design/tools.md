@@ -272,6 +272,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_translation_delete` | destructive | `access content` (then who may delete the item, in the service) |
 | `item_clone` | write | `access content` (the service requires `may_clone` and view access to the source) |
 | `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
+| `media_delete` | destructive | `access content` (the media rule's delete; refused while a published item or an open stage revision uses the media item, unless forced by `administer media`) |
 | `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
 | `content_type_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types that site changed |

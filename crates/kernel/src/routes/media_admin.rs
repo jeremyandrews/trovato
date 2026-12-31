@@ -72,7 +72,7 @@ pub fn router() -> Router<AppState> {
             "/admin/content/media/{id}/delete",
             get(delete_page).post(delete_media.erased()),
         )
-        .route(BULK_PATH, post(bulk_confirm))
+        .route("/admin/content/media/bulk", post(bulk_confirm))
         .route("/admin/content/media/bulk/delete", post(bulk_delete))
 }
 
