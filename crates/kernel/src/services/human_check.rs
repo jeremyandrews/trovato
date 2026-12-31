@@ -19,14 +19,20 @@
 //! unreadable answer all refuse it too, with "try again". The slot is `one`,
 //! so nothing falls over.
 //!
-//! The description is cached per site for [`CACHE_TTL`]. Saving any plugin's
-//! variable on this server drops the cache at once ([`forget`], called where
-//! `site_config` is written); another server sees the change when its copy
-//! expires.
+//! The description is cached per site for [`CACHE_TTL`]. Saving one of the
+//! provider plugin's own variables on this server drops the cache at once
+//! ([`forget`], called where `site_config` is written); another server sees
+//! the change when its copy expires.
+//!
+//! The token field the provider names is read from the raw submission, so it
+//! must not be the name of anything the form itself holds: a field named
+//! `password` would hand the provider the visitor's password. The names a
+//! marked form holds are kept with its state ([`TAKEN_NAMES`]), and a token
+//! field among them refuses the submission without asking the provider.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use trovato_sdk::types::{
@@ -63,9 +69,6 @@ pub const MISSING: &str = "Complete the human check before sending the form.";
 /// Shown for a `fail` that carries no message of its own.
 pub const FAILED: &str = "The human check did not pass. Please try again.";
 
-/// Shown in place of the widget when the description was refused.
-pub const UNAVAILABLE: &str = "The human check is not available right now, so this form cannot be sent. Please try again later.";
-
 /// How long a description is kept.
 pub const CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -87,17 +90,49 @@ const MAX_SOURCES: usize = 8;
 /// The most bytes of the script URL.
 const MAX_SCRIPT_BYTES: usize = 2048;
 
+/// The key of a marked form's state (`FormState::extra`) holding the base
+/// name of every element the form had before the widget was added. A token
+/// field among them is refused; a state without the key (a form whose widget
+/// could not be shown) refuses every submission.
+pub const TAKEN_NAMES: &str = "human_check_taken_names";
+
 /// Bumped by [`forget`]: a cached description of an older generation is
 /// asked again.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Drop every cached description in this process: a plugin variable was
-/// saved, and the provider's description may read it. `key` is the
-/// `site_config` key written; only a plugin's variables (`plugin.*`) count.
+/// The plugins chosen as the provider in this process, whose variables
+/// [`forget`] watches.
+static PROVIDERS: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+
+/// Drop every cached description in this process: a provider plugin's
+/// variable was saved, and its description may read it. `key` is the
+/// `site_config` key written; only a provider's own variables
+/// (`plugin.<provider>.*`) count, so another plugin's writes ask nothing again.
 pub fn forget(key: &str) {
-    if key.starts_with("plugin.") {
+    let Some(plugin) = key
+        .strip_prefix("plugin.")
+        .and_then(|rest| rest.split_once('.'))
+        .map(|(plugin, _)| plugin)
+    else {
+        return;
+    };
+    let watched = PROVIDERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|p| p.contains(plugin));
+    if watched {
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Whether the token field `field` is, by base name (the part before any
+/// `[`), one of the names in `taken`.
+pub fn collides(field: &str, taken: &[&str]) -> bool {
+    let base = field.split('[').next().unwrap_or(field);
+    taken
+        .iter()
+        .any(|t| t.split('[').next().unwrap_or(t) == base)
 }
 
 /// Read `HUMAN_CHECK_FORMS`: unset or blank is [`DEFAULT_FORMS`]; otherwise a
@@ -106,7 +141,8 @@ pub fn forget(key: &str) {
 /// # Errors
 ///
 /// An entry that is not a form id (lowercase letters, digits and
-/// underscores).
+/// underscores), or a value of separators only, which would otherwise leave
+/// every form unguarded.
 pub fn forms_from_setting(raw: Option<&str>) -> Result<Vec<String>, String> {
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
         return Ok(DEFAULT_FORMS.iter().map(|f| (*f).to_string()).collect());
@@ -124,6 +160,9 @@ pub fn forms_from_setting(raw: Option<&str>) -> Result<Vec<String>, String> {
         if !forms.iter().any(|f| f == entry) {
             forms.push(entry.to_string());
         }
+    }
+    if forms.is_empty() {
+        return Err("names no form id; leave it unset for the default forms".to_string());
     }
     Ok(forms)
 }
@@ -272,11 +311,11 @@ fn shown_message(message: Option<&str>) -> String {
     }
 }
 
-/// One site's cached description.
+/// One site's cached description, shared with every request that reads it.
 struct Cached {
     at: Instant,
     generation: u64,
-    widget: Result<Widget, String>,
+    widget: Result<Arc<Widget>, String>,
 }
 
 /// The slot as the forms pipeline uses it: which forms are marked, the
@@ -308,6 +347,13 @@ impl HumanCheck {
             Some(Provider::Plugin(name)) => Some(name.clone()),
             Some(Provider::Builtin) | None => None,
         };
+        if let Some(name) = &provider {
+            PROVIDERS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(HashSet::new)
+                .insert(name.clone());
+        }
         Self {
             provider,
             forms,
@@ -323,7 +369,13 @@ impl HumanCheck {
     /// Whether a submission of `form_id` by `viewer` must pass the check: a
     /// plugin fills the slot, the form is marked, and the viewer is anonymous.
     pub fn applies(&self, form_id: &str, viewer: &UserContext) -> bool {
-        self.provider.is_some() && viewer.is_anonymous() && self.forms.iter().any(|f| f == form_id)
+        viewer.is_anonymous() && self.marks(form_id)
+    }
+
+    /// Whether a plugin fills the slot and `form_id` is marked, whoever the
+    /// viewer: the cheap test a caller makes before finding out who that is.
+    pub fn marks(&self, form_id: &str) -> bool {
+        self.provider.is_some() && self.forms.iter().any(|f| f == form_id)
     }
 
     /// The provider's description, validated, from the cache when it is
@@ -338,7 +390,7 @@ impl HumanCheck {
         &self,
         dispatcher: &TapDispatcher,
         state: &RequestState,
-    ) -> Result<Widget, String> {
+    ) -> Result<Arc<Widget>, String> {
         let site =
             crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
         let generation = GENERATION.load(Ordering::Relaxed);
@@ -351,7 +403,7 @@ impl HumanCheck {
         {
             return cached.widget.clone();
         }
-        let widget = self.ask_describe(dispatcher, state).await;
+        let widget = self.ask_describe(dispatcher, state).await.map(Arc::new);
         if let Err(why) = &widget {
             tracing::error!(
                 plugin = ?self.provider,
@@ -359,17 +411,20 @@ impl HumanCheck {
                 "the human check provider's description was refused: marked forms refuse every anonymous submission"
             );
         }
-        self.cache
+        let mut cache = self
+            .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                site,
-                Cached {
-                    at: Instant::now(),
-                    generation,
-                    widget: widget.clone(),
-                },
-            );
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Sites come and go: an entry no request could use any more is dropped.
+        cache.retain(|_, c| c.generation == generation && c.at.elapsed() < CACHE_TTL);
+        cache.insert(
+            site,
+            Cached {
+                at: Instant::now(),
+                generation,
+                widget: widget.clone(),
+            },
+        );
         widget
     }
 
@@ -417,7 +472,9 @@ impl HumanCheck {
     /// Verify one submission of `form_id`: read the token from the field the
     /// description names with `read` (the raw submission, not the rendered
     /// inputs, since the provider's script adds the field in the browser) and
-    /// ask the provider once.
+    /// ask the provider once. `taken` is every name the form itself holds; a
+    /// token field among them is refused without being read, so a provider
+    /// is never handed a password or any other input of the form.
     ///
     /// This is the slot's failure rule. Only `pass` lets the submission go
     /// on; anything else refuses it.
@@ -433,6 +490,7 @@ impl HumanCheck {
         dispatcher: &TapDispatcher,
         state: &RequestState,
         form_id: &str,
+        taken: &[&str],
         read: impl Fn(&str) -> Option<String>,
         client_address: &str,
     ) -> Result<(), String> {
@@ -440,6 +498,15 @@ impl HumanCheck {
             .describe(dispatcher, state)
             .await
             .map_err(|_| TRY_AGAIN.to_string())?;
+        if collides(&widget.token_field, taken) {
+            tracing::error!(
+                plugin = ?self.provider,
+                form_id,
+                token_field = %widget.token_field,
+                "the human check provider's token field names one of the form's own inputs: refused"
+            );
+            return Err(TRY_AGAIN.to_string());
+        }
         let token = read(&widget.token_field).unwrap_or_default();
         let token = token.trim();
         if token.is_empty() || token.len() > TOKEN_MAX_BYTES {
@@ -614,6 +681,12 @@ mod tests {
             ["user_login", "user_register"]
         );
         assert!(forms_from_setting(Some("user login")).is_err());
+        for separators in [",", " , ,", ",,,"] {
+            assert!(
+                forms_from_setting(Some(separators)).is_err(),
+                "{separators:?} would guard no form"
+            );
+        }
         assert!(
             !DEFAULT_FORMS.contains(&"user_login"),
             "sign in is left out"
@@ -647,10 +720,42 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_plugin_variable_starts_a_new_generation() {
+    fn saving_the_providers_variable_starts_a_new_generation() {
+        let choices = SlotChoices::from_settings(|k| {
+            (k == "SLOT_FORM_HUMAN_CHECK").then(|| "plugin:hc_generation_probe".into())
+        })
+        .unwrap();
+        let _check = HumanCheck::new(&choices, forms_from_setting(None).unwrap());
         let before = GENERATION.load(Ordering::Relaxed);
-        forget("site_name");
-        forget("plugin.p.site_key");
+        forget("plugin.hc_generation_probe.site_key");
         assert!(GENERATION.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn another_plugins_variable_is_not_watched() {
+        let choices = SlotChoices::from_settings(|k| {
+            (k == "SLOT_FORM_HUMAN_CHECK").then(|| "plugin:hc_watched_probe".into())
+        })
+        .unwrap();
+        let _check = HumanCheck::new(&choices, forms_from_setting(None).unwrap());
+        let watched = |plugin: &str| {
+            PROVIDERS
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.contains(plugin))
+        };
+        assert!(watched("hc_watched_probe"));
+        assert!(!watched("hc_never_a_provider"));
+    }
+
+    #[test]
+    fn a_token_field_naming_a_form_input_collides() {
+        let taken = ["name", "mail", "password", "confirm_password", "_token"];
+        assert!(collides("password", &taken));
+        assert!(collides("password[0]", &taken));
+        assert!(collides("confirm_password", &taken));
+        assert!(!collides("cf-turnstile-response", &taken));
+        assert!(collides("mail", &["mail[0]"]));
     }
 }

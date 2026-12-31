@@ -168,6 +168,11 @@ impl FormService {
     /// token is read from `values` under the provider's token field. `Ok`
     /// when the form is not marked or `state`'s viewer is signed in.
     ///
+    /// `values` must hold only the body's fields the request does not read
+    /// itself (a `#[serde(flatten)]` remainder), so a token field naming one
+    /// of the request's own fields, a password among them, finds nothing
+    /// there and the submission is refused for want of a token.
+    ///
     /// # Errors
     ///
     /// The refusal's words, as [`HumanCheck::verify`] gives them.
@@ -186,6 +191,7 @@ impl FormService {
                 &self.dispatcher,
                 state,
                 form_id,
+                &[],
                 |field| {
                     values
                         .get(field)
@@ -301,12 +307,57 @@ impl FormService {
         // form cannot be sent, and `process` refuses every submission.
         strip_human_checks(&mut form.elements);
         if !get && self.human_check.applies(&form_id, &state.user) {
+            // Every name the form holds, by base name, the kernel's hidden
+            // fields with them: the provider's token field may be none of
+            // them, or reading it would hand the provider that input.
+            let mut taken: Vec<String> = form
+                .all_elements()
+                .iter()
+                .map(|(name, _)| name.split('[').next().unwrap_or(name).to_string())
+                .chain(
+                    ["_token", "_form_build_id", "_ajax_token"]
+                        .into_iter()
+                        .map(str::to_string),
+                )
+                .chain(
+                    form.associated_inputs
+                        .iter()
+                        .map(|n| n.split('[').next().unwrap_or(n).to_string()),
+                )
+                .collect();
+            taken.sort();
+            taken.dedup();
+            let held = taken
+                .iter()
+                .any(|n| n == crate::services::human_check::ELEMENT);
             let widget = self
                 .human_check
                 .describe(&self.dispatcher, state)
                 .await
-                .ok();
-            add_human_check(&mut form, widget.as_ref());
+                .ok()
+                .filter(|w| {
+                    let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+                    !crate::services::human_check::collides(&w.token_field, &refs)
+                });
+            if held {
+                // The widget's name is the kernel's on a marked form: the
+                // form keeps its own element, gets no widget and, with no
+                // names recorded, refuses every anonymous submission.
+                tracing::error!(
+                    form_id = %form_id,
+                    "a form marked for the human check holds an element named `human_check`, which the kernel reserves: anonymous submissions are refused"
+                );
+            } else {
+                if widget.is_none() {
+                    warn!(form_id = %form_id, "no usable human check description for this form: anonymous submissions are refused");
+                } else {
+                    form_state.extra.insert(
+                        crate::services::human_check::TAKEN_NAMES.to_string(),
+                        Value::from(taken),
+                    );
+                }
+                add_human_check(&mut form, widget.as_deref());
+            }
         }
 
         if get {
@@ -394,17 +445,29 @@ impl FormService {
         // shown beside the widget and no plugin is asked.
         if self.human_check.applies(&form_state.form_id, &state.user) {
             let client = crate::services::audit::AuditActor::current().ip;
-            if let Err(message) = self
-                .human_check
-                .verify(
-                    &self.dispatcher,
-                    state,
-                    &form_state.form_id,
-                    |field| posted.get(field).map(str::to_string),
-                    &client,
-                )
-                .await
-            {
+            // The names the form held when it was built; a form that was
+            // built without a usable widget recorded none and is refused.
+            let taken: Option<Vec<&str>> = form_state
+                .extra
+                .get(crate::services::human_check::TAKEN_NAMES)
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect());
+            let checked = match &taken {
+                None => Err(crate::services::human_check::TRY_AGAIN.to_string()),
+                Some(taken) => {
+                    self.human_check
+                        .verify(
+                            &self.dispatcher,
+                            state,
+                            &form_state.form_id,
+                            taken,
+                            |field| posted.get(field).map(str::to_string),
+                            &client,
+                        )
+                        .await
+                }
+            };
+            if let Err(message) = checked {
                 errors.push(ValidationError::field(
                     crate::services::human_check::ELEMENT,
                     message,

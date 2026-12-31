@@ -2906,6 +2906,37 @@ mod tests {
         assert!(!html.contains("checked"), "{html}");
     }
 
+    /// A human check description with no attributes is valid, and its widget
+    /// renders as a bare `div` with the script beside it.
+    #[test]
+    fn a_human_check_widget_without_attributes_renders() {
+        use crate::form::{Form, FormElement};
+        use trovato_sdk::types::{HumanCheckCsp, HumanCheckDescription, HumanCheckElement};
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let widget = crate::services::human_check::validate(HumanCheckDescription {
+            script: "https://challenges.example.com/api.js".to_string(),
+            element: HumanCheckElement {
+                tag: "div".to_string(),
+                attributes: Default::default(),
+            },
+            token_field: "challenge-token".to_string(),
+            csp: HumanCheckCsp::default(),
+        })
+        .unwrap();
+        let form = Form::new("probe")
+            .element("human_check", FormElement::human_check(Some(&widget)))
+            .element("op", FormElement::submit("Send"));
+        let html = engine.render_form(&form).unwrap();
+        assert!(html.contains("<div></div>"), "{html}");
+        assert!(
+            html.contains(
+                r#"<script src="https://challenges.example.com/api.js" async defer></script>"#
+            ),
+            "{html}"
+        );
+    }
+
     #[test]
     fn test_is_admin_path() {
         assert!(ThemeEngine::is_admin_path("/admin"));

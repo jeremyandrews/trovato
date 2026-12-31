@@ -122,6 +122,9 @@ fn build_set_form(token: &str, min_length: &str) -> crate::form::Form {
 #[derive(Debug, Deserialize)]
 pub struct SetPasswordInput {
     pub password: String,
+    /// Every other field, where a client sends the human check token.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Whether the request body is JSON.
@@ -226,6 +229,7 @@ async fn request_reset(
         // comes in the body.
         if let Err(refused) = super::auth::json_human_check(
             &state,
+            &session,
             "user_password_reset_request",
             &input.extra,
             &client_ip.0,
@@ -502,6 +506,7 @@ async fn validate_token(
 /// POST /user/password-reset/{token}
 async fn set_password(
     State(state): State<AppState>,
+    axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     session: Session,
     Path(token): Path<String>,
     request: Request,
@@ -511,6 +516,20 @@ async fn set_password(
             Ok(input) => input,
             Err(rejection) => return rejection.into_response(),
         };
+        // It stands for `user_password_reset`, which an operator may mark:
+        // the human check token comes in the body, checked before the link
+        // is spent.
+        if let Err(refused) = super::auth::json_human_check(
+            &state,
+            &session,
+            "user_password_reset",
+            &input.extra,
+            &client_ip.0,
+        )
+        .await
+        {
+            return refused.into_response();
+        }
         if let Err(msg) = validate_password(&state, &input.password).await {
             return AppError::bad_request(msg).into_response();
         }

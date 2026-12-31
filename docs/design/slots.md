@@ -419,7 +419,9 @@ for byte what it was.
 `services::human_check::DEFAULT_FORMS` (`comment_form`, `user_register`,
 `user_password_reset_request`, `trovato_contact_message`), or, when the
 operator sets `HUMAN_CHECK_FORMS` (comma separated form ids), in that list
-instead. Only an anonymous viewer is challenged; a signed in viewer never is.
+instead; a value naming no form id (commas only) refuses to start. Only an
+anonymous viewer is challenged; a signed in viewer never is, on a page or in a
+JSON request, whose viewer is its session's.
 Sign in (`user_login`) is left out by default: its lockout already limits
 guessing, and a check there would stand in front of everyone signing in. An
 operator who wants it adds it to `HUMAN_CHECK_FORMS`. Anonymous visitors cannot
@@ -440,6 +442,14 @@ types are `HumanCheckRequest`, `HumanCheckDescription` and `HumanCheckVerdict`.
 are `class` and `data-*` (lowercase letters, digits and dashes) only, at most
 16, each value at most 512 bytes with no control character. `token_field` is 1
 to 64 of `[A-Za-z0-9_-]` and does not start with `_`, the kernel's own fields.
+It must also name no element of the form it is read from: the kernel keeps the
+base name of every element a marked form holds (passwords included) with the
+form's state, and a token field among them refuses the submission without
+reading the field, so a provider is never handed a password or another input.
+The JSON requests read the token only from the body fields the request does
+not read itself. `human_check` is the widget's name and is reserved on a marked
+form: a form that holds an element of that name keeps it, gets no widget and
+refuses every anonymous submission, logged at error level.
 Every CSP source is a bare `https://host[:port]` origin: never
 `'unsafe-inline'`, a wildcard, a scheme alone or a path; at most 8 a directive.
 A description that breaks any rule is refused whole, logged, and the form fails
@@ -454,8 +464,9 @@ button, rendered by `templates/form/human_check.html`: the validated `div` and
 one `<script src=... async defer>`. The script is not one of the pinned
 libraries of `form::assets`, and carries no integrity hash, because a challenge
 vendor changes it without notice. No inline script, style or handler. The
-description is cached per site for 60 seconds; saving a plugin variable drops
-the cache on that server at once (`site_config::bump_for_key`, the one place
+description is cached per site for 60 seconds; saving one of the provider
+plugin's own variables drops the cache on that server at once
+(`site_config::bump_for_key`, the one place
 every `site_config` write passes), and another server sees it when its copy
 expires.
 
@@ -467,7 +478,8 @@ submission, after the CSRF token and the saved form state and before
 `tap_form_validate` and any submit handler. Every route that takes such a form
 goes through `process`, directly or through `admin_form::check_as`. The JSON
 requests that stand for a marked form (`/user/register/json`, the JSON
-password reset request, `/user/login/json` when `user_login` is marked) ask the
+password reset request, the JSON set-password request when `user_password_reset`
+is marked, `/user/login/json` when `user_login` is marked) ask the
 same check through `FormService::human_check_values`, with the token in the
 body under `token_field`. Only `pass` lets the submission go on. A missing or
 empty token is refused with "Complete the human check before sending the
@@ -491,6 +503,8 @@ and answers a verdict; it reaches its vendor over `http`.
 
 The fixture provider is `plugins/test_human_check`, which verifies against a
 mock on `127.0.0.1`; the suite is `crates/kernel/tests/human_check_slot_test.rs`.
+The operator's page is
+[docs/deployment/human-check-slot.md](../deployment/human-check-slot.md).
 
 ## Planned slots
 

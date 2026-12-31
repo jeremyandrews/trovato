@@ -7,7 +7,9 @@
 //! `describe` answers a fixed description of a challenge on
 //! `https://challenge.human-check.test`. The site variable `describe` makes it
 //! answer a description the kernel must refuse instead: `http_script`,
-//! `bad_tag`, `bad_attr`, `bad_field` or `bad_csp`.
+//! `bad_tag`, `bad_attr`, `bad_field` or `bad_csp`; `password_field` names the
+//! form's own `password` input as its token field, which the kernel must
+//! never read for it.
 //!
 //! `verify` posts the token, the client address and the form id to the site
 //! variable `verify_url` (a mock on `127.0.0.1` in the tests) with a one second
@@ -62,6 +64,8 @@ fn describe() -> Value {
         "bad_attr" => d["element"]["attributes"]["onload"] = json!("steal()"),
         "bad_field" => d["token_field"] = json!("token field!"),
         "bad_csp" => d["csp"]["frame_src"] = json!(["https://*.human-check.test"]),
+        // A valid description whose token field is a form input of its own.
+        "password_field" => d["token_field"] = json!("password"),
         _ => {}
     }
     d

@@ -657,7 +657,8 @@ pub enum ElementType {
         script: Option<String>,
         /// The element's `class` and `data-*` attributes (apart from the
         /// form element's own `attributes`, which the wrapper carries).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        /// Always written, even empty: the template walks it.
+        #[serde(default)]
         widget_attributes: Vec<(String, String)>,
     },
 }

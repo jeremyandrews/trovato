@@ -57,6 +57,11 @@ const WRONG: &str = "The fixture says this token is wrong.";
 /// in every process.
 static TURN: common::SiteLock = common::SiteLock::new("human_check_slot_test");
 
+/// The provider app's `HUMAN_CHECK_FORMS`: the default four forms and the
+/// set-password form, which only an operator's list marks.
+const MARKED: &str = "comment_form,user_register,user_password_reset_request,\
+     trovato_contact_message,user_password_reset";
+
 /// Item type the comment cases post to.
 const ITEM_TYPE: &str = "human_check_slot_test";
 const TYPE_SEED_LOCK: i64 = 0x_B317_A000_0001;
@@ -156,6 +161,8 @@ async fn build_provider_app() -> TestApp {
         TestApp::with_config(|c| {
             c.plugins_dirs = vec![common::project_root().join("plugins")];
             c.slots = chosen();
+            c.human_check_forms =
+                trovato_kernel::services::human_check::forms_from_setting(Some(MARKED)).unwrap();
         })
         .await
     })
@@ -299,8 +306,37 @@ async fn item_for_comments(app: &TestApp) -> Uuid {
             .bind(id)
             .execute(&pool)
             .await;
+        // The type goes too once no item of it is left; the lock keeps a
+        // test seeding it at the same time from losing it.
+        if let Ok(mut tx) = pool.begin().await {
+            let _ = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(TYPE_SEED_LOCK)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query(
+                "DELETE FROM item_type WHERE type = $1 \
+                 AND NOT EXISTS (SELECT 1 FROM item WHERE type = $1)",
+            )
+            .bind(ITEM_TYPE)
+            .execute(&mut *tx)
+            .await;
+            let _ = tx.commit().await;
+        }
     });
     id
+}
+
+/// Whether `html` is the reset request page's answer, the step after the
+/// check: the generic answer, or the one a site without mail gives.
+fn reset_answered(html: &str) -> bool {
+    html.contains(r#"role="status">If an account with that email exists"#)
+        || html.contains(r#"role="status">This site cannot send email right now"#)
+}
+
+/// Whether `html` is what the contact plugin's submit handler answers: the
+/// message sent, or (on a site without mail) the error it gives after trying.
+fn contact_answered(html: &str) -> bool {
+    html.contains("contact-sent") || html.contains("contact-error")
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +474,7 @@ const CONTACT_FORM: PublicForm = PublicForm {
     path: "/contact",
     fields: &[
         ("name", "B317a visitor"),
-        ("mail", "{n}@example.com"),
+        ("email", "{n}@example.com"),
         ("subject", "Hello"),
         ("message", "A message from the human check test."),
     ],
@@ -642,7 +678,15 @@ fn a_valid_token_passes_and_the_provider_hears_the_form_and_address() {
 
         // The other forms pass with the same token.
         for form in [&RESET, &CONTACT_FORM] {
-            let (_, html) = post_public(app, form, &name, Some(GOOD)).await;
+            let (status, html) = post_public(app, form, &name, Some(GOOD)).await;
+            // Past the check, the handler answered: the reset request's
+            // answer page, the contact plugin's own answer.
+            if form.form_id == RESET.form_id {
+                assert_eq!(status, StatusCode::OK, "{html}");
+                assert!(reset_answered(&html), "the reset was asked: {html}");
+            } else {
+                assert!(contact_answered(&html), "the message was handled: {html}");
+            }
             assert!(!html.contains(WRONG), "{}: {html}", form.form_id);
             assert!(
                 !html.to_lowercase().contains("complete the human check"),
@@ -684,10 +728,11 @@ fn a_missing_empty_or_wrong_token_is_refused_beside_the_widget_and_nothing_is_sa
 
             let (_, html) = post_public(app, &CONTACT_FORM, &name, token).await;
             assert_refused_beside_widget(&html, "trovato_contact_message", words);
-            assert!(!html.contains("Message sent"), "{token:?}: {html}");
+            assert!(!contact_answered(&html), "{token:?}: {html}");
 
             let (_, html) = post_public(app, &RESET, &name, token).await;
             assert_refused_beside_widget(&html, "user_password_reset_request", words);
+            assert!(!reset_answered(&html), "{token:?}: the reset was asked");
         }
     });
 }
@@ -754,6 +799,10 @@ fn a_signed_in_viewer_is_never_challenged() {
             .await;
         assert!(!answer.contains("human-check"), "{answer}");
         assert!(!answer.to_lowercase().contains("complete the human check"));
+        assert!(
+            contact_answered(&answer),
+            "the message was handled: {answer}"
+        );
 
         let item = item_for_comments(app).await;
         let (_, _, page) = member.get(app, &format!("/item/{item}")).await;
@@ -923,5 +972,194 @@ fn a_refused_description_at_startup_adds_nothing_to_the_policy() {
         let (status, csp, _) = visitor.get(&app, "/user/password-reset").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(csp, TODAYS_CSP);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// JSON requests, a form only the operator's list marks, and the token field
+// ---------------------------------------------------------------------------
+
+/// POST `body` as JSON to `path` from `visitor`: the status and the body.
+async fn post_json(
+    app: &TestApp,
+    visitor: &Visitor,
+    path: &str,
+    body: Value,
+) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json")
+                .header("x-forwarded-for", &visitor.ip)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            &visitor.cookies,
+        )
+        .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[test]
+fn a_json_reset_request_is_checked_for_an_anonymous_caller_only() {
+    run_test(async {
+        TURN.hold().await;
+        let app = provider_app();
+        let mock = mock();
+        verify_at(&app.db, &mock.url).await;
+        let email = format!("{}@example.com", common::username("b317a-json"));
+
+        let anonymous = Visitor::anonymous("json-reset");
+        let before = mock.requests().len();
+        let (status, body) = post_json(
+            app,
+            &anonymous,
+            "/user/password-reset",
+            json!({"email": email}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Complete the human check"), "{body}");
+        assert_eq!(mock.requests().len(), before, "no token, nothing asked");
+
+        let (status, body) = post_json(
+            app,
+            &anonymous,
+            "/user/password-reset",
+            json!({"email": email, TOKEN_FIELD: GOOD}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""success":true"#), "{body}");
+        let asked = mock.requests();
+        assert_eq!(asked.len(), before + 1);
+        assert_eq!(asked.last().unwrap()["form_id"], RESET.form_id);
+
+        // A caller the session signs in sends no token and is not asked.
+        let member = Visitor::signed_in(app).await;
+        let before = mock.requests().len();
+        let (status, body) = post_json(
+            app,
+            &member,
+            "/user/password-reset",
+            json!({"email": email}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            mock.requests().len(),
+            before,
+            "a signed in caller is not checked"
+        );
+    });
+}
+
+#[test]
+fn a_form_the_operators_list_marks_is_checked_as_a_page_and_as_json() {
+    run_test(async {
+        TURN.hold().await;
+        let app = provider_app();
+        let mock = mock();
+        verify_at(&app.db, &mock.url).await;
+        let name = common::username("b317a-setpw");
+        app.create_test_user(
+            &name,
+            "b317a-Old-Password-1!",
+            &format!("{name}@example.com"),
+        )
+        .await;
+        forget_account(&app.db, &name);
+        let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let (_, token) =
+            trovato_kernel::models::password_reset::PasswordResetToken::create(&app.db, user)
+                .await
+                .unwrap();
+        let link = format!("/user/password-reset/{token}");
+
+        // `user_password_reset` is not a default form; the list marks it.
+        let mut visitor = Visitor::anonymous("set-password");
+        let (status, csp, html) = visitor.get(app, &link).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_widget(&html, "user_password_reset");
+        assert_sources(&csp);
+
+        // As JSON: refused without a token, and the link is not spent.
+        let password = "b317a-New-Password-2!";
+        let (status, body) = post_json(app, &visitor, &link, json!({"password": password})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Complete the human check"), "{body}");
+        let (status, body) = post_json(
+            app,
+            &visitor,
+            &link,
+            json!({"password": password, TOKEN_FIELD: GOOD}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the link still works: {body}");
+        assert!(body.contains("Password has been reset"), "{body}");
+    });
+}
+
+#[test]
+fn a_token_field_naming_one_of_the_forms_inputs_is_never_read() {
+    run_test(async {
+        TURN.hold().await;
+        let app = provider_app();
+        let mock = mock();
+        verify_at(&app.db, &mock.url).await;
+        open_registration(&app.db).await;
+        set_variable(&app.db, "describe", "password_field").await;
+
+        // The page: no widget to fill, the form refused.
+        let mut visitor = Visitor::anonymous("password-field");
+        let (status, _, html) = visitor.get(app, "/user/register").await;
+        assert_eq!(status, StatusCode::OK);
+        let form = common::form_in(&html, "user_register").unwrap();
+        assert!(form.contains("form-item--human-check"), "{form}");
+        assert!(!form.contains("<script"), "{form}");
+
+        // A registration whose password is a token the verifier would pass:
+        // never sent to the provider, and refused.
+        let before = mock.requests().len();
+        let name = common::username("b317a-pwfield");
+        forget_account(&app.db, &name);
+        let mail = format!("{name}@example.com");
+        let fields = [
+            ("username", name.as_str()),
+            ("mail", mail.as_str()),
+            ("password", GOOD),
+            ("confirm_password", GOOD),
+        ];
+        let (_, answer) = visitor
+            .post(app, "/user/register", &html, "user_register", &fields)
+            .await;
+        assert_refused_beside_widget(&answer, "user_register", TRY_AGAIN);
+        assert!(!account_exists(&app.db, &name).await);
+
+        // As JSON: the request reads its own password, so the token field
+        // finds nothing.
+        let (status, body) = post_json(
+            app,
+            &Visitor::anonymous("password-field-json"),
+            "/user/register/json",
+            json!({"username": name, "mail": mail, "password": GOOD, "confirm_password": GOOD}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Complete the human check"), "{body}");
+        assert!(!account_exists(&app.db, &name).await);
+        assert_eq!(
+            mock.requests().len(),
+            before,
+            "nothing, the password least of all, reached the provider"
+        );
     });
 }
