@@ -24,6 +24,7 @@ use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::display::store;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::search::weights;
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -335,10 +336,18 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
 }
 
 /// What a plugin ships is copied to nobody by the upgrade, where that can be
-/// told: a later version of the plugin still reaches every site.
+/// told: a later version of the plugin still reaches every site. So is one that an
+/// earlier `config import` of the install's own export wrote again, its defaults
+/// filled in.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_copies_no_shipped_lens() {
     let _turn = LENSES.lock().await;
+    for rewritten in [false, true] {
+        copies_no_shipped_lens(rewritten).await;
+    }
+}
+
+async fn copies_no_shipped_lens(rewritten: bool) {
     let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_shipped").await);
     let pool = install.db.pool().clone();
     migrate_to_before(&pool).await;
@@ -360,6 +369,27 @@ async fn the_upgrade_copies_no_shipped_lens() {
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     }
+    if rewritten {
+        let rows: Vec<(String, Value)> =
+            sqlx::query_as("SELECT item_type::text, config FROM lens_config")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (kind, config) in rows {
+            let read: trovato_kernel::display::lens::LensConfig =
+                serde_json::from_value(config.clone()).unwrap();
+            let written = serde_json::to_value(&read).unwrap();
+            assert_ne!(written, config, "nothing was filled in");
+            sqlx::query("UPDATE lens_config SET config = $2, changed = $3 WHERE item_type = $1")
+                .bind(kind)
+                .bind(written)
+                .bind(chrono::Utc::now().timestamp())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
     trovato_kernel::db::run_migrations(&pool)
         .await
         .expect("the upgrade");
@@ -367,7 +397,10 @@ async fn the_upgrade_copies_no_shipped_lens() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(copies, 0, "a shipped lens was copied");
+    assert_eq!(
+        copies, 0,
+        "a shipped lens was copied, rewritten: {rewritten}"
+    );
     store::reload(&pool).await.unwrap();
     for (tenant, kind) in [(DEFAULT_TENANT_ID, "media"), (one, "landing_page")] {
         let drawn = tenant_scope::scope(scope_of(tenant), async {
@@ -376,4 +409,405 @@ async fn the_upgrade_copies_no_shipped_lens() {
         .await;
         assert!(!drawn, "{kind} is drawn without the shipped lens");
     }
+}
+
+/// A site made after the upgrade draws a type an operator had stored a lens for as
+/// the type comes, though no site had the type when the upgrade ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operators_lens_of_a_type_no_site_had_reaches_no_later_type() {
+    let _turn = LENSES.lock().await;
+    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_later").await);
+    let pool = install.db.pool().clone();
+    migrate_to_before(&pool).await;
+    // An operator's weight has no such gap: it goes with its type.
+    ship_lens(&pool, "later", "full", only("second")).await;
+    ship_lens(&pool, "later", "old_listing", only("second")).await;
+    let refused = sqlx::query(
+        "INSERT INTO search_field_config (id, bundle, field_name, weight) \
+         VALUES (gen_random_uuid(), 'later', 'second', 'B')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(refused.is_err(), "a weight of no type was stored");
+
+    trovato_kernel::db::run_migrations(&pool)
+        .await
+        .expect("the upgrade");
+    let site = bare_site(&pool, "new").await;
+    sqlx::query(
+        "INSERT INTO site_item_type (tenant_id, type, label, has_title, plugin, settings, kind) \
+         VALUES ($1, 'later', 'Later', true, 'core', $2, 'content')",
+    )
+    .bind(site)
+    .bind(settings())
+    .execute(&pool)
+    .await
+    .expect("the site makes a type of the name");
+    store::reload(&pool).await.unwrap();
+    for lens in ["full", "old_listing"] {
+        let generated = tenant_scope::scope(scope_of(site), async {
+            store::resolve("later", lens, &definitions()).generated
+        })
+        .await;
+        assert!(
+            generated,
+            "the new type is drawn with the operator's {lens}"
+        );
+    }
+}
+
+/// A lens of a type that a plugin outside the repository brings may be the
+/// plugin's, whatever time it carries: each site keeps what it draws, and a later
+/// site draws it too. One an operator set for a type of their own is still theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outside_plugins_lens_stays_shared_whatever_its_time() {
+    let _turn = LENSES.lock().await;
+    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_outside").await);
+    let pool = install.db.pool().clone();
+    migrate_to_before(&pool).await;
+    let one = bare_site(&pool, "one").await;
+    sqlx::raw_sql(
+        "INSERT INTO plugin_status (name, status, version, installed_at, updated_at) \
+             VALUES ('acme_shop', 1, '1.0.0', 1700000000, 1790000000); \
+         INSERT INTO plugin_migration (plugin, migration, applied_at) \
+             VALUES ('acme_shop', '001_lenses.sql', 1790000000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // `ware`'s lens was written at the plugin's first install, which a reinstall
+    // forgot; `offer`'s carries a date written in the migration. `notice` is
+    // the operator's own type.
+    for (kind, plugin, changed) in [
+        ("ware", "acme_shop", 1_700_000_005_i64),
+        ("offer", "acme_shop", 1_735_689_600),
+        ("notice", "core", 1_750_000_000),
+    ] {
+        shipped(&pool, kind, plugin).await;
+        ship_lens(&pool, kind, "full", only("second")).await;
+        sqlx::query("UPDATE lens_config SET changed = $2 WHERE item_type = $1")
+            .bind(kind)
+            .bind(changed)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    trovato_kernel::db::run_migrations(&pool)
+        .await
+        .expect("the upgrade");
+    let new = bare_site(&pool, "new").await;
+    store::reload(&pool).await.unwrap();
+    for (site, kind, stored) in [
+        (one, "ware", true),
+        (one, "offer", true),
+        (one, "notice", true),
+        (new, "ware", true),
+        (new, "offer", true),
+        (new, "notice", false),
+    ] {
+        let generated = tenant_scope::scope(scope_of(site), async {
+            store::resolve(kind, "full", &definitions()).generated
+        })
+        .await;
+        assert_eq!(!generated, stored, "{kind}, the new site: {}", site == new);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The command line, whose process has loaded no lens
+// ---------------------------------------------------------------------------
+
+/// `trovato config import <dir> <args>` on `db`, in a process of its own: whether
+/// it succeeded, and what it said.
+async fn import_command(
+    db: &trovato_test_utils::ScratchDb,
+    plugins: &Path,
+    dir: &Path,
+    args: &[&str],
+) -> (bool, String) {
+    let root = common::project_root();
+    let work = tempfile::tempdir().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+        .env_clear()
+        .current_dir(work.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("DATABASE_URL", db.url())
+        .env("REDIS_URL", trovato_test_utils::env::redis_url())
+        .env("DATABASE_MAX_CONNECTIONS", "5")
+        .env("PLUGINS_DIR", plugins)
+        .env("TEMPLATES_DIR", root.join("templates"))
+        .env("STATIC_DIR", root.join("static"))
+        .env("UPLOADS_DIR", work.path().join("uploads"))
+        .env("THEMES_DIR", work.path().join("themes"))
+        .env("COOKIE_SECURE", "never")
+        .args(["config", "import"])
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run trovato");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), said)
+}
+
+/// The file of an item type whose field `rel` names an item of the type `aa_card`.
+fn type_file(name: &str) -> String {
+    format!(
+        "type: {name}\nlabel: {name}\ndescription: null\nhas_title: true\ntitle_label: null\n\
+         plugin: core\nsettings:\n  fields:\n  - field_name: rel\n    field_type:\n      \
+         RecordReference: aa_card\n    label: Rel\n    required: false\n    cardinality: 1\n    \
+         settings: {{}}\n"
+    )
+}
+
+/// The file of `lens` of `kind`, which draws `rel` through the lens `through`.
+fn lens_file(kind: &str, lens: &str, through: Option<&str>) -> String {
+    let rel = through.map_or(String::new(), |through| {
+        format!("  - field: rel\n    look: reference_lens\n    settings:\n      lens: {through}\n")
+    });
+    format!("item_type: {kind}\nlens: {lens}\nfields:\n  - field: title\n{rel}")
+}
+
+/// The stored lenses of the types of these sets, by id, as the main site has them.
+async fn main_lenses(pool: &PgPool) -> BTreeMap<String, Value> {
+    sqlx::query_as::<_, (String, Value)>(
+        "SELECT item_type || '.' || lens, config FROM site_lens_config \
+         WHERE tenant_id = $1 AND item_type IN ('aa_card', 'zz_page')",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
+/// A database at this release, or one that was upgraded to it from the one before
+/// with a lens an operator had set.
+async fn new_or_upgraded(upgraded: bool) -> trovato_test_utils::ScratchDb {
+    if !upgraded {
+        return common::migrated_db::migrated_scratch_db("bg57s11_command").await;
+    }
+    let db = trovato_test_utils::ScratchDb::create("bg57s11_command").await;
+    migrate_to_before(db.pool()).await;
+    shipped(db.pool(), "ops", "core").await;
+    ship_lens(db.pool(), "ops", "full", only("second")).await;
+    trovato_kernel::db::run_migrations(db.pool())
+        .await
+        .expect("the upgrade");
+    db
+}
+
+/// The command imports a set in which one lens draws a reference through another,
+/// whichever comes first and as often as it is run; one that names a lens neither
+/// stored nor in the set is refused before anything is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_imports_a_lens_that_names_another_of_the_set() {
+    let set = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("item_type.aa_card.yml", type_file("aa_card")),
+        ("item_type.zz_page.yml", type_file("zz_page")),
+        ("lens.aa_card.mini.yml", lens_file("aa_card", "mini", None)),
+        (
+            "lens.zz_page.full.yml",
+            lens_file("zz_page", "full", Some("mini")),
+        ),
+        // Named by a file that comes before it.
+        (
+            "lens.aa_card.full.yml",
+            lens_file("aa_card", "full", Some("wide")),
+        ),
+        ("lens.zz_page.wide.yml", lens_file("zz_page", "wide", None)),
+    ] {
+        std::fs::write(set.path().join(name), text).unwrap();
+    }
+    // Set aside: a name stored already, and one nobody has.
+    let (stored, unknown) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(
+        stored.path().join("lens.zz_page.full.yml"),
+        lens_file("zz_page", "full", Some("wide")),
+    )
+    .unwrap();
+    std::fs::write(
+        unknown.path().join("lens.aa_card.mini.yml"),
+        lens_file("aa_card", "mini", Some("wide")),
+    )
+    .unwrap();
+    std::fs::write(
+        unknown.path().join("lens.zz_page.full.yml"),
+        lens_file("zz_page", "full", Some("nowhere")),
+    )
+    .unwrap();
+    let plugins = tempfile::tempdir().unwrap();
+
+    for (upgraded, skip) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = new_or_upgraded(upgraded).await;
+        let run = async |dir: &Path, dry: bool| {
+            let mut args = Vec::new();
+            args.extend(dry.then_some("--dry-run"));
+            args.extend(skip.then_some("--skip-unchanged"));
+            import_command(&db, plugins.path(), dir, &args).await
+        };
+        let which = format!("upgraded: {upgraded}, --skip-unchanged: {skip}");
+        for round in 0..2 {
+            for dry in [true, false] {
+                let (ok, said) = run(set.path(), dry).await;
+                assert!(ok, "{which}, round {round}, dry run {dry}:\n{said}");
+                let held = main_lenses(db.pool()).await.len();
+                let expected = if dry && round == 0 { 0 } else { 4 };
+                assert_eq!(held, expected, "{which}, round {round}, dry run {dry}");
+            }
+        }
+        let (ok, said) = run(stored.path(), false).await;
+        assert!(ok, "{which}, a stored name:\n{said}");
+        let before = main_lenses(db.pool()).await;
+        assert_eq!(
+            before["zz_page.full"]["fields"][1]["settings"]["lens"],
+            "wide"
+        );
+        for dry in [true, false] {
+            let (ok, said) = run(unknown.path(), dry).await;
+            assert!(!ok, "{which}, dry run {dry}: an unknown name passed");
+            assert!(said.contains("lens.zz_page.full"), "{which}:\n{said}");
+            assert!(said.contains("nowhere"), "{which}:\n{said}");
+        }
+        assert_eq!(
+            main_lenses(db.pool()).await,
+            before,
+            "{which}: half of a refused set was written"
+        );
+    }
+}
+
+/// The command knows the looks and layouts the enabled plugins declare, those the
+/// set enables among them, and refuses one of a plugin that is not enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_knows_the_looks_plugins_declare() {
+    let plugins = tempfile::tempdir().unwrap();
+    let dir = plugins.path().join("acme_look");
+    std::fs::create_dir_all(dir.join("looks")).unwrap();
+    std::fs::create_dir_all(dir.join("templates/looks")).unwrap();
+    std::fs::write(
+        dir.join("acme_look.info.toml"),
+        "name = \"acme_look\"\ndescription = \"probe\"\nversion = \"1.0.0\"\n\
+         default_enabled = false\n[taps]\nimplements = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("acme_look.wasm"),
+        "(module (memory (export \"memory\") 1))",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("looks/acme_loud.look.toml"),
+        "label = \"Loud\"\naccepts = [\"text\"]\ntemplate = \"looks/acme_loud.html\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("templates/looks/acme_loud.html"),
+        "<strong>{{ value }}</strong>",
+    )
+    .unwrap();
+
+    let set = tempfile::tempdir().unwrap();
+    std::fs::write(
+        set.path().join("item_type.aa_card.yml"),
+        "type: aa_card\nlabel: Card\ndescription: null\nhas_title: true\ntitle_label: null\n\
+         plugin: core\nsettings:\n  fields:\n  - field_name: note\n    field_type:\n      Text:\n        \
+         max_length: null\n    label: Note\n    required: false\n    cardinality: 1\n    settings: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        set.path().join("lens.aa_card.full.yml"),
+        "item_type: aa_card\nlens: full\nfields:\n  - field: note\n    look: acme_loud\n",
+    )
+    .unwrap();
+
+    let db = new_or_upgraded(false).await;
+    let (ok, said) = import_command(&db, plugins.path(), set.path(), &["--dry-run"]).await;
+    assert!(!ok && said.contains("acme_loud"), "not enabled:\n{said}");
+    std::fs::write(
+        set.path().join("plugin_status.acme_look.yml"),
+        "name: acme_look\nenabled: true\n",
+    )
+    .unwrap();
+    for args in [
+        &["--dry-run"][..],
+        &[],
+        &["--dry-run"],
+        &["--skip-unchanged"],
+    ] {
+        let (ok, said) = import_command(&db, plugins.path(), set.path(), args).await;
+        assert!(ok, "{args:?}:\n{said}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The order of the locks
+// ---------------------------------------------------------------------------
+
+/// A change of a weight or a lens waits for a deletion of sites that is running
+/// before it locks a row, as every write of a type does. On a database of its own:
+/// any other write of a site waits for the same lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_for_a_deletion_of_sites() {
+    let _turn = LENSES.lock().await;
+    let db = common::migrated_db::migrated_scratch_db("bg57s11_locks").await;
+    let pool = db.pool().clone();
+    let site = bare_site(&pool, "one").await;
+    for kind in ["set", "restored"] {
+        shipped(&pool, kind, "core").await;
+    }
+    weights::set(&pool, site, "restored", "first", 'B')
+        .await
+        .unwrap();
+    let mut deletion = pool.begin().await.unwrap();
+    // What `tenant_delete_waits_for_grants` takes.
+    sqlx::query("SELECT pg_advisory_xact_lock(96, 1)")
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let config = serde_json::from_value(only("second")).unwrap();
+    let fields = definitions();
+    let writes = async {
+        tokio::join!(
+            weights::set(&pool, site, "set", "first", 'B'),
+            weights::restore(&pool, site, "restored"),
+            tenant_scope::scope(
+                scope_of(site),
+                store::save(&pool, "set", "full", &config, &fields)
+            ),
+        )
+    };
+    let watch = async {
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+                   AND classid = 96 AND objid = 1 \
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(&mut *deletion)
+            .await
+            .unwrap();
+            if waiting == 3 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < bound,
+                "{waiting} of the three changes wait for the deletion"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        deletion.rollback().await.unwrap();
+    };
+    let ((set, restored, saved), ()) = tokio::join!(writes, watch);
+    assert!(set.unwrap() && restored.unwrap());
+    saved.unwrap().unwrap();
 }

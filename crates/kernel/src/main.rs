@@ -2836,6 +2836,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .with_files(files)
         .with_plugins(plugins)
         .with_themes(config.themes_dirs.clone())
+        .for_command()
         // Feed paths are compared per site only where sites are served apart.
         .with_host_mode(matches!(
             config.runtime.tenant_resolution,

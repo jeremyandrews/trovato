@@ -111,8 +111,9 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/migrations/20270102114713_search_weights_and_lenses_per_site.sql",
-                4,
-                "whether a site has the type it weights or draws, checked and locked in a trigger",
+                5,
+                "whether a site has the type it weights or draws, checked and locked in a trigger, \
+                 and at the upgrade the plugin that brings a type, which is the shared row's",
             ),
             (
                 "crates/kernel/src/display/store.rs",

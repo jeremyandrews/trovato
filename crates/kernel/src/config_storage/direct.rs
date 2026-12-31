@@ -45,6 +45,8 @@ struct ComingItems {
     /// What was not stored as its file said
     /// ([`ConfigStorage::take_warnings`]).
     warnings: Vec<String>,
+    /// The names of the lenses it brings, which another of them may name.
+    lenses: std::collections::BTreeSet<String>,
 }
 
 /// Direct database implementation of ConfigStorage.
@@ -78,6 +80,9 @@ pub struct DirectConfigStorage {
     /// they are stored. Of one import, which forgets its own when it ends
     /// (`forget_items`). Shared by every clone.
     coming_items: Arc<std::sync::Mutex<ComingItems>>,
+    /// Whether a command's process holds this, where no server has loaded what the
+    /// plugins declare for the display ([`Self::for_command`]).
+    command: bool,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -260,6 +265,7 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            command: false,
             lifecycle: None,
             file_alts: Arc::default(),
             coming_items: Arc::default(),
@@ -352,6 +358,13 @@ impl DirectConfigStorage {
     /// gathers' feed paths per site, as the live routes serve them.
     pub fn with_host_mode(mut self, host_mode: bool) -> Self {
         self.host_mode = host_mode;
+        self
+    }
+
+    /// The same storage, for a command: an import loads the looks and layouts the
+    /// enabled plugins declare before it checks a lens. A server has them.
+    pub fn for_command(mut self) -> Self {
+        self.command = true;
         self
     }
 
@@ -587,12 +600,14 @@ impl DirectConfigStorage {
         if held.is_some_and(|held| held.config == lens.config()) {
             return Ok(());
         }
-        match crate::display::store::save(
+        let coming = self.coming().lenses.clone();
+        match crate::display::store::save_beside(
             &self.pool,
             &lens.item_type,
             &lens.lens,
             &lens.config(),
             &fields,
+            &coming,
         )
         .await?
         {
@@ -2854,6 +2869,25 @@ impl ConfigStorage for DirectConfigStorage {
         let mut coming = self.coming();
         Arc::make_mut(&mut coming.ids).retain(|id| !items.contains(id));
         coming.unchecked.retain(|(item, _)| !items.contains(item));
+    }
+
+    async fn expect_lenses(
+        &self,
+        coming: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<()> {
+        crate::display::store::reload(&self.pool).await?;
+        if self.command
+            && let Some(plugins) = &self.plugins
+        {
+            crate::display::plugin_defs::load_for_command(&plugins.dirs_of(enabled));
+        }
+        self.coming().lenses.extend(coming.iter().cloned());
+        Ok(())
+    }
+
+    fn forget_lenses(&self, coming: &std::collections::BTreeSet<String>) {
+        self.coming().lenses.retain(|name| !coming.contains(name));
     }
 
     // Not an `async fn`: see `crate::shallow`.

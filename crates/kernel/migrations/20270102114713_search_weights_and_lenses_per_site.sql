@@ -12,13 +12,14 @@
 --   1. The two tables, and the triggers that keep their rows to the types their
 --      site has.
 --   2. Copies each weight and lens an operator had set to every site that has
---      the type, so that no site's search or pages change, and marks the row it
---      copied: it was never shipped.
+--      the type, so that no site's search or pages change, and marks the shared
+--      row: it was never shipped.
 --   3. `search_weights_of`, and `item_search_vector` reading the weights
 --      through it.
 --
--- It only adds, so the previous release can run beside this one: that reads the
--- marked rows as before, and does not know the mark.
+-- It only adds, so it needs no planned downtime: an old server reads the marked
+-- rows as before, and does not know the mark. A weight it writes reaches no
+-- search where the sites have copies.
 
 -- An old server's write of a weight or lens waits for the copies.
 LOCK TABLE search_field_config, lens_config IN SHARE ROW EXCLUSIVE MODE;
@@ -108,7 +109,7 @@ CREATE TRIGGER site_type_settings_go_with_the_type
 -- ---------------------------------------------------------------------------
 
 -- True for a row an operator had set, which every site that read it has its own
--- copy of: only the previous release still reads it. A later release drops these
+-- copy of: only an old server still reads it. A later release drops these
 -- rows and the columns.
 ALTER TABLE search_field_config ADD COLUMN superseded BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE lens_config ADD COLUMN superseded BOOLEAN NOT NULL DEFAULT FALSE;
@@ -123,6 +124,8 @@ DECLARE
     outside BOOLEAN := EXISTS (SELECT 1 FROM plugin_migration
                                WHERE plugin NOT LIKE 'trovato\_%' AND plugin NOT LIKE 'test\_%'
                                  AND plugin NOT IN ('goose', 'ritrovo_importer'));
+    -- As a lens an operator's `config import` wrote has them.
+    defaults JSONB := '{"layout": "stack", "groups": []}';
 BEGIN
     CREATE TEMPORARY TABLE set_lens ON COMMIT DROP AS
     SELECT l.item_type, l.lens,
@@ -130,13 +133,23 @@ BEGIN
            -- this install has the plugin.
            CASE WHEN EXISTS (SELECT 1 FROM plugin_migration m WHERE m.plugin = s.plugin)
                 THEN s.config END AS shipped,
-           -- Written within a minute of a migration of an outside plugin, or at
-           -- a time no server's clock gives: perhaps shipped.
-           (s.config IS NULL AND outside
-            AND (l.changed < 1000000000
-                 OR EXISTS (SELECT 1 FROM plugin_migration m
-                            WHERE abs(m.applied_at - l.changed) <= 60
-                              AND m.plugin NOT LIKE 'trovato\_%'))) AS unsure
+           -- Of a type such a plugin brings, or written within a minute of a
+           -- migration of one, or at a time no server's clock gives: perhaps
+           -- shipped. For such a type the time tells nothing: a migration may write
+           -- any, and a plugin installed again has a later one than its rows.
+           (s.config IS NULL
+            AND (EXISTS (SELECT 1 FROM item_type t
+                         WHERE t.type = l.item_type
+                           AND t.plugin NOT LIKE 'trovato\_%' AND t.plugin NOT LIKE 'test\_%'
+                           AND t.plugin NOT IN ('goose', 'ritrovo_importer')
+                           AND (EXISTS (SELECT 1 FROM plugin_status p WHERE p.name = t.plugin)
+                                OR EXISTS (SELECT 1 FROM plugin_migration m
+                                           WHERE m.plugin = t.plugin)))
+                 OR (outside
+                     AND (l.changed < 1000000000
+                          OR EXISTS (SELECT 1 FROM plugin_migration m
+                                     WHERE abs(m.applied_at - l.changed) <= 60
+                                       AND m.plugin NOT LIKE 'trovato\_%'))))) AS unsure
     FROM lens_config l
     LEFT JOIN (VALUES
         ('media', 'full', 'trovato_media',
@@ -145,7 +158,7 @@ BEGIN
          '{"fields":[{"field":"layout","label":"hidden"}]}'::jsonb)
     ) AS s (item_type, lens, plugin, config)
         ON s.item_type = l.item_type AND s.lens = l.lens
-    WHERE l.config IS DISTINCT FROM s.config;
+    WHERE (defaults || l.config) IS DISTINCT FROM (defaults || s.config);
 
     INSERT INTO site_lens_config (tenant_id, item_type, lens, config, changed)
     SELECT t.id, l.item_type, l.lens, l.config, l.changed
@@ -154,12 +167,10 @@ BEGIN
     CROSS JOIN tenant t
     WHERE EXISTS (SELECT 1 FROM item_type_of(t.id, l.item_type));
 
-    -- One of a type no site has stays as it is.
+    -- One of a type no site has too: a type made later is not drawn with it.
     UPDATE lens_config l SET superseded = TRUE, shipped = s.shipped
     FROM set_lens s
-    WHERE l.item_type = s.item_type AND l.lens = s.lens AND NOT s.unsure
-      AND EXISTS (SELECT 1 FROM site_lens_config o
-                  WHERE o.item_type = l.item_type AND o.lens = l.lens);
+    WHERE l.item_type = s.item_type AND l.lens = s.lens AND NOT s.unsure;
 
     -- The weights of a type are copied as the set the site read. The kernel
     -- gives a weight an id of version 7.
@@ -175,8 +186,7 @@ BEGIN
     WHERE EXISTS (SELECT 1 FROM item_type_of(t.id, c.bundle));
 
     UPDATE search_field_config c SET superseded = TRUE
-    WHERE NOT (outside AND substr(c.id::text, 15, 1) <> '7')
-      AND EXISTS (SELECT 1 FROM site_search_field_config o WHERE o.item_type = c.bundle);
+    WHERE NOT (outside AND substr(c.id::text, 15, 1) <> '7');
 END;
 $$;
 

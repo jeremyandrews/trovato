@@ -37,7 +37,7 @@
 //! as a failure (so the caller exits non-zero), but earlier writes stand; the
 //! fix is to re-run the import, which converges because save is an upsert.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -872,6 +872,47 @@ impl Drop for BroughtFiles<'_> {
     }
 }
 
+/// Tells the storage that the import of the lenses it was told of has ended,
+/// however it does ([`ConfigStorage::forget_lenses`]).
+struct ComingLenses<'a> {
+    storage: &'a dyn ConfigStorage,
+    names: BTreeSet<String>,
+}
+
+impl Drop for ComingLenses<'_> {
+    fn drop(&mut self) {
+        self.storage.forget_lenses(&self.names);
+    }
+}
+
+/// Load what checking the lenses of `parsed` reads, which a command's process has
+/// not, and tell the storage their names, until the answer is dropped: one may
+/// name another, in any order.
+async fn expect_lenses<'a>(
+    storage: &'a dyn ConfigStorage,
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+) -> Result<ComingLenses<'a>> {
+    let all = |entity_type: &str| parsed.get(entity_type).into_iter().flatten();
+    let names: BTreeSet<String> = all(entity_types::LENS)
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Lens(lens) => Some(lens.lens.clone()),
+            _ => None,
+        })
+        .collect();
+    if !names.is_empty() {
+        let statuses: Vec<_> = all(entity_types::PLUGIN_STATUS)
+            .filter_map(|pe| match &pe.entity {
+                ConfigEntity::PluginStatus(status) => Some(status.clone()),
+                _ => None,
+            })
+            .collect();
+        let enabled = plugin_config::enabled_after(pool, &statuses).await?;
+        storage.expect_lenses(&names, &enabled).await?;
+    }
+    Ok(ComingLenses { storage, names })
+}
+
 /// The import itself; `skip_unchanged` leaves out what is stored already
 /// ([`import_changed_config`]).
 async fn import_set(
@@ -928,7 +969,16 @@ async fn import_set(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
-    validate_lenses(storage, pool, &mut parsed, &mut result, &mut failures).await?;
+    let coming_lenses = expect_lenses(storage, pool, &parsed).await?;
+    validate_lenses(
+        storage,
+        pool,
+        &coming_lenses.names,
+        &mut parsed,
+        &mut result,
+        &mut failures,
+    )
+    .await?;
     validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
@@ -1047,6 +1097,14 @@ async fn import_set(
         let Some(entities) = parsed.get(entity_type) else {
             continue;
         };
+        // Again, for the plugins as the set left them: a tap called meanwhile had
+        // loaded those of before.
+        if entity_type == entity_types::LENS && !entities.is_empty() {
+            let enabled = plugin_config::enabled_after(pool, &[]).await?;
+            storage
+                .expect_lenses(&coming_lenses.names, &enabled)
+                .await?;
+        }
         // The taps a tag, a stage or a translation calls are loaded before the
         // first one is written; when they cannot be, those files are not
         // written.
@@ -2152,12 +2210,14 @@ fn validate_record_gather_fields(
 }
 
 /// Refuse, before anything is written, a lens of a type neither the set nor the
-/// site has, and one the type's fields, as the set leaves them, do not allow. A
-/// plugin ships a lens for a type a site need not have, which an export of the
-/// site holds: such a file, as it was written, is passed over with a warning.
+/// site has, and one the type's fields, as the set leaves them, do not allow; it
+/// may name one of the lenses `coming` with it. A lens stored as its file says is
+/// not judged, for its type may have changed since; without a type, for a plugin
+/// ships a lens for a type a site need not have, it is passed over with a warning.
 async fn validate_lenses(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
+    coming: &BTreeSet<String>,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     result: &mut ConfigOpResult,
     failures: &mut Vec<ConfigImportFailure>,
@@ -2180,28 +2240,32 @@ async fn validate_lenses(
             Some(_) => None,
             None => crate::models::ItemType::find_by_type(pool, &lens.item_type).await?,
         };
+        let held = storage.load(entity_types::LENS, &pe.entity.id()).await?;
+        let unchanged = same_as_stored(pool, held.as_ref(), &pe).await?;
         let problem = match in_set.or(stored.as_ref()) {
+            Some(_) if unchanged => None,
             Some(item_type) => super::field_definitions(item_type).map_or_else(
                 |e| Some(format!("{e:#}")),
                 |fields| {
-                    let errors =
-                        crate::display::lens::validate(&lens.lens, &lens.config(), &fields);
+                    let errors = crate::display::lens::validate_beside(
+                        &lens.lens,
+                        &lens.config(),
+                        &fields,
+                        coming,
+                    );
                     (!errors.is_empty()).then(|| lens.refusal(&errors))
                 },
             ),
-            None => {
-                let held = storage.load(entity_types::LENS, &pe.entity.id()).await?;
-                if same_as_stored(pool, held.as_ref(), &pe).await? {
-                    result.warnings.push(format!(
-                        "skipped {}: there is no item type '{}', and the lens is stored as the \
-                         file says",
-                        pe.filename, lens.item_type
-                    ));
-                    result.skipped += 1;
-                    continue;
-                }
-                Some(lens.unknown_type())
+            None if unchanged => {
+                result.warnings.push(format!(
+                    "skipped {}: there is no item type '{}', and the lens is stored as the \
+                     file says",
+                    pe.filename, lens.item_type
+                ));
+                result.skipped += 1;
+                continue;
             }
+            None => Some(lens.unknown_type()),
         };
         if let Some(error) = problem {
             failures.push(ConfigImportFailure {

@@ -844,6 +844,21 @@ pub trait ConfigStorage: Send + Sync {
     /// default.
     fn forget_items(&self, _items: &[Uuid]) {}
 
+    /// An import is about to check and save lenses, those of the names `coming`:
+    /// load what the checks read, which only a server has loaded, and let one name
+    /// another before that is stored. `enabled` is every plugin, and
+    /// whether the import leaves it enabled. A no-op by default.
+    async fn expect_lenses(
+        &self,
+        _coming: &std::collections::BTreeSet<String>,
+        _enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The import that brought the lenses `coming` has ended. A no-op by default.
+    fn forget_lenses(&self, _coming: &std::collections::BTreeSet<String>) {}
+
     /// Whether the install this storage writes resolves sites by host
     /// (`host` mode), where each site's own gathers are served apart: what
     /// config import compares feed paths by. `false` (a single site, every

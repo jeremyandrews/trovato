@@ -167,6 +167,18 @@ pub fn stored_lens_names() -> BTreeSet<String> {
         .collect()
 }
 
+/// Every lens name of a configuration the request's site draws with: a shipped
+/// one's, or its own.
+pub fn drawn_lens_names() -> BTreeSet<String> {
+    let held = snapshot();
+    let own = held.own.get(&write_tenant());
+    held.shipped
+        .keys()
+        .chain(own.into_iter().flat_map(|own| own.keys()))
+        .map(|(_, lens)| lens.clone())
+        .collect()
+}
+
 /// Every stored configuration the request's site draws `item_type` with, by
 /// lens.
 pub fn stored_for_type(item_type: &str) -> Vec<StoredLens> {
@@ -328,13 +340,35 @@ pub async fn save(
     config: &LensConfig,
     fields: &[FieldDefinition],
 ) -> Result<std::result::Result<(), Vec<LensError>>> {
-    let errors = lens::validate(lens_name, config, fields);
+    save_beside(pool, item_type, lens_name, config, fields, &BTreeSet::new()).await
+}
+
+/// [`save`], for one of the lenses `coming` that an import brings, which may name
+/// another of them before that is stored ([`lens::validate_beside`]).
+///
+/// # Errors
+///
+/// As [`save`].
+pub(crate) async fn save_beside(
+    pool: &PgPool,
+    item_type: &str,
+    lens_name: &str,
+    config: &LensConfig,
+    fields: &[FieldDefinition],
+    coming: &BTreeSet<String>,
+) -> Result<std::result::Result<(), Vec<LensError>>> {
+    let errors = lens::validate_beside(lens_name, config, fields, coming);
     if !errors.is_empty() {
         return Ok(Err(errors));
     }
     let key = (item_type.to_string(), lens_name.to_string());
     let shipped = shipped(pool).await?.remove(&key);
     let now = chrono::Utc::now().timestamp();
+    let mut tx = pool
+        .begin()
+        .await
+        .context("failed to begin a transaction")?;
+    crate::models::ItemType::wait_for_site_deletions(&mut tx).await?;
     sqlx::query(
         "INSERT INTO site_lens_config AS l (tenant_id, item_type, lens, config, changed) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -347,9 +381,12 @@ pub async fn save(
     .bind(serde_json::to_value(config).context("failed to serialise the lens configuration")?)
     // Another version than the shipped one's, which a feed may have answered with.
     .bind(shipped.map_or(now, |s| now.max(s.changed + 1)))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("failed to save the lens configuration")?;
+    tx.commit()
+        .await
+        .context("failed to save the lens configuration")?;
     changed(pool, item_type, lens_name).await;
     Ok(Ok(()))
 }

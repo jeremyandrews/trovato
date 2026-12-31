@@ -83,6 +83,7 @@ pub async fn is_own(pool: &PgPool, site: Uuid, item_type: &str) -> Result<bool> 
 /// shipped ones when it had none, and locked, so that two changes take turns.
 /// Whether it had none.
 async fn open_in(conn: &mut sqlx::PgConnection, site: Uuid, item_type: &str) -> Result<bool> {
+    crate::models::ItemType::wait_for_site_deletions(conn).await?;
     // `xmax` is 0 on a row this statement inserted.
     let opened: bool = sqlx::query_scalar(
         "INSERT INTO site_search_field_config (tenant_id, item_type, field_name) \
@@ -219,6 +220,7 @@ async fn remove_in(
 /// When a statement fails.
 pub async fn restore(pool: &PgPool, site: Uuid, item_type: &str) -> Result<bool> {
     let mut tx = pool.begin().await.context("failed to begin")?;
+    crate::models::ItemType::wait_for_site_deletions(&mut tx).await?;
     let dropped = drop_in(&mut tx, site, item_type).await?;
     if dropped {
         changed_in(&mut tx, site, item_type).await?;

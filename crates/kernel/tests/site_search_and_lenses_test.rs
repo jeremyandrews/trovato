@@ -1226,3 +1226,147 @@ fn a_lens_of_an_unknown_type_is_refused_before_anything_is_written() {
         }
     });
 }
+
+/// Take the field `second` from the shipped type `kind`.
+async fn lose_second(kind: &str) {
+    sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+        .bind(kind)
+        .bind(json!({ "fields": [text_field("first")] }))
+        .execute(&app().db)
+        .await
+        .unwrap();
+}
+
+/// A stored lens may name a field its type has lost since. An export that holds it
+/// goes back in, whether the unchanged files are left out or not; a lens changed in
+/// the set is still judged.
+#[test]
+fn an_unchanged_lens_of_a_lost_field_stops_no_import() {
+    run_test(async {
+        let kind = shipped_type("gamma").await;
+        let site = seed_site("s11gamma").await;
+        for site in [&site, &main_site()] {
+            set_lens(site, &kind, "full", "second").await;
+        }
+        lose_second(&kind).await;
+        for site in [&site, &main_site()] {
+            let dir = files_of(site, &kind).await;
+            for skip in [false, true] {
+                for dry_run in [true, false] {
+                    let storage = DirectConfigStorage::new(app().db.clone()).with_host_mode(true);
+                    let done = tenant_scope::scope(scope_of(site.tenant), async {
+                        if skip {
+                            config_yaml::import_changed_config(
+                                &storage,
+                                &app().db,
+                                dir.path(),
+                                dry_run,
+                            )
+                            .await
+                        } else {
+                            config_yaml::import_config(&storage, &app().db, dir.path(), dry_run)
+                                .await
+                        }
+                    })
+                    .await;
+                    if let Err(e) = done {
+                        panic!("{}, skip {skip}, dry run {dry_run}: {e:#}", site.machine);
+                    }
+                }
+            }
+            let file = dir.path().join(format!("lens.{kind}.full.yml"));
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("second"), "{text}");
+            std::fs::write(&file, text.replace("label: hidden", "label: above")).unwrap();
+            let refused = import(site, dir.path(), true).await;
+            let message = format!("{:#}", refused.expect_err("a changed lens is judged"));
+            assert!(message.contains("second"), "{message}");
+        }
+    });
+}
+
+/// The lists of lenses to choose from hold what is shipped and what the site has
+/// of its own: neither another site's names nor those the operator used before each
+/// site had its own, which a stored setting may still name.
+#[test]
+fn the_lists_of_lenses_offer_no_name_of_another_site() {
+    run_test(async {
+        let (site, other) = (seed_site("s11list").await, seed_site("s11other").await);
+        let kind = shipped_type("choice").await;
+        let name = |what: &str| format!("{what}_{}", suffix());
+        let (shipped, own, others, old, chosen) = (
+            name("shipped"),
+            name("own"),
+            name("others"),
+            name("old"),
+            name("chosen"),
+        );
+        ship_lens(&app().db, &kind, &shipped, only("first")).await;
+        for lens in [&old, &chosen] {
+            sqlx::query(
+                "INSERT INTO lens_config (item_type, lens, config, changed, superseded) \
+                 VALUES ($1, $2, $3, 1, true)",
+            )
+            .bind(&kind)
+            .bind(lens)
+            .bind(only("first"))
+            .execute(&app().db)
+            .await
+            .unwrap();
+        }
+        set_lens(&site, &kind, &own, "first").await;
+        set_lens(&other, &kind, &others, "first").await;
+        store::reload(&app().db).await.unwrap();
+
+        // A listing drawn through an old name keeps it, and shows it.
+        let id = format!("s11_chosen_{}", suffix());
+        let query = serde_json::from_value(json!({
+            "query_id": id, "label": "Chosen", "description": null,
+            "definition": { "base_table": "item", "item_type": kind },
+            "display": { "format": "list", "row": { "lens": chosen } },
+            "plugin": "core",
+        }))
+        .unwrap();
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app().state.gather().register_query(query),
+        )
+        .await
+        .expect("save the listing");
+
+        let owner = Browser::owner_of(&site).await;
+        let editor = |page: String| {
+            [&shipped, &own, &others, &old, &chosen]
+                .map(|lens| page.contains(&format!("\"lens:{lens}\"")))
+        };
+        assert_eq!(
+            editor(owner.page("/admin/gather/create").await),
+            [true, true, false, false, false],
+            "a new listing's rows"
+        );
+        assert_eq!(
+            editor(owner.page(&format!("/admin/gather/{id}/edit")).await),
+            [true, true, false, false, true],
+            "a stored listing's rows"
+        );
+        let components = owner.page("/api/v1/page-builder/components").await;
+        let components: Value = serde_json::from_str(&components).unwrap();
+        let offered: BTreeSet<&str> = components["lenses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            [&shipped, &own, &others, &old].map(|lens| offered.contains(lens.as_str())),
+            [true, true, false, false],
+            "a component's references"
+        );
+        // A stored setting that names one is as good as before.
+        let known = tenant_scope::scope(scope_of(site.tenant), async {
+            trovato_kernel::display::lens::lens_names()
+        })
+        .await;
+        assert!(known.contains(&old) && !known.contains(&others));
+    });
+}
