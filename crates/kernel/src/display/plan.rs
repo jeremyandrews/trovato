@@ -150,6 +150,9 @@ pub struct ItemMeta {
     /// The search excerpt with the matches highlighted: markup the snippet
     /// renderer built from text it escaped once (`crate::search::snippet`).
     pub excerpt: Option<String>,
+    /// Whether it is a comment, for one a field points at: drawn as
+    /// [`Context::every_value`] says.
+    pub comment: bool,
 }
 
 /// An item's author as a byline shows it.
@@ -1198,13 +1201,24 @@ fn plan_target(
         }
     };
     let visibility = FieldVisibility::of_filtered(&target.fields);
+    // By the rules of its own kind, whatever kind it is drawn in.
+    let own;
+    let context = if input.context.every_value == target.meta.comment {
+        input.context
+    } else {
+        own = Context {
+            every_value: target.meta.comment,
+            ..input.context.clone()
+        };
+        &own
+    };
     let nested = DisplayInput {
         item: target,
         lens: resolved,
         visibility: &visibility,
         locale: input.locale,
         support: input.support,
-        context: input.context,
+        context,
         path: input.path.enter(step),
     };
     Target::Lens {

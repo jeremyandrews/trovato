@@ -125,6 +125,7 @@ impl Row {
                 author,
                 type_label: None,
                 excerpt: None,
+                comment: false,
             },
             files,
             media_read: true,

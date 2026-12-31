@@ -418,6 +418,7 @@ pub(crate) async fn load_targets(
                         changed: Some(item.changed),
                         // Only content has a page to link to.
                         url: (item.kind != crate::content::kind::CONTENT_CODE).then(String::new),
+                        comment: item.kind == crate::content::kind::COMMENT_CODE,
                         ..super::plan::ItemMeta::default()
                     },
                 },
