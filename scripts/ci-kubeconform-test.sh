@@ -26,8 +26,53 @@ expect() {
     fi
 }
 
+# bounded <seconds> <command...>: the command in a process group of its own,
+# with 2 GB of memory where the system allows a limit, and the whole group
+# killed past the time, with exit 124. macOS has no timeout(1) and ships bash
+# 3.2; a function that calls itself recurses in a subshell of the pipeline, so
+# killing only the script would leave it running.
+bounded() {
+    local limit="$1" pid n=0 status=0
+    shift
+    set -m
+    (ulimit -v 2000000 2>/dev/null || true; exec "$@") </dev/null &
+    pid=$!
+    set +m
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$n" -ge $((limit * 10)) ]; then
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            echo "still running after ${limit}s: killed"
+            return 124
+        fi
+        sleep 0.1
+        n=$((n + 1))
+    done
+    wait "$pid" || status=$?
+    return "$status"
+}
+
 check="$ROOT/scripts/kubeconform.sh"
 job="$ROOT/deploy/kubernetes/migrate-job.yaml"
+
+# With KUBECONFORM unset, or the bare name, the script runs the kubeconform on
+# PATH and not itself (B575bg). A stand in that prints its arguments, so CI,
+# which has the real one only at the path in KUBECONFORM, runs this too.
+mkdir "$WORK/fake"
+cat >"$WORK/fake/kubeconform" <<'SH'
+#!/usr/bin/env bash
+echo "the kubeconform on PATH ran with: $*"
+echo "Summary: 1 resource found in 1 file - Valid: 1, Invalid: 0, Errors: 0, Skipped: 0"
+SH
+chmod +x "$WORK/fake/kubeconform"
+ran="the kubeconform on PATH ran with: -strict -schema-location $ROOT/deploy/kubernetes-schemas/"
+expect "with KUBECONFORM unset, the kubeconform on PATH runs" 0 "$ran" \
+    bounded 10 env -u KUBECONFORM PATH="$WORK/fake:$PATH" "$check" "$job"
+expect "with the arguments it was given" 0 "-summary $job" \
+    bounded 10 env -u KUBECONFORM PATH="$WORK/fake:$PATH" "$check" "$job"
+expect "with KUBECONFORM=kubeconform, the kubeconform on PATH runs" 0 "$ran" \
+    bounded 10 env KUBECONFORM=kubeconform PATH="$WORK/fake:$PATH" "$check" "$job"
+
 expect "a valid manifest passes with no network" 0 "Valid: 1, Invalid: 0, Errors: 0, Skipped: 0" "$check" "$job"
 
 awk '{ print } /^spec:/ { print "  notAField: true" }' "$job" >"$WORK/unknown-field.yaml"
