@@ -530,6 +530,7 @@ pub(crate) async fn import_from<R: BufRead>(
     if let Some(warning) = alias::unserved_redirects_warning(
         redirects.created + redirects.updated + redirects.unchanged,
         state.is_plugin_enabled(crate::plugin::names::REDIRECTS),
+        dry_run,
     ) {
         run.warnings.push(warning);
     }

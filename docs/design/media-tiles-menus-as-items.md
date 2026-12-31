@@ -2101,15 +2101,26 @@ store), BG11u (stages for non content kinds).
     Waits on: nothing. Unblocks: BG15y, pattern redirects and the URL tester,
     the trailing slash setting.
     What landed: `20270102075740_redirect_kernel_table.sql` makes the table
-    (or adds the four columns to the plugin's), rewrites sources without a
-    trailing slash (each row dropped is a `NOTICE` in the migration's log);
+    (or adds the four columns to the plugin's);
     `20270102083923_redirect_target_item_index.sql` builds the partial
-    `idx_redirect_target_item` concurrently. The plugin's `004` adds its
+    `idx_redirect_target_item` concurrently;
+    `20270102084842_redirect_source_trailing_slash.sql` rewrites sources
+    without a trailing slash under row locks alone, ranking only the rows a
+    slash makes collide (each row dropped is a `NOTICE` in the migration's
+    log). A table the plugin made before its `004` gets its unique key from
+    that `004`, when the plugin next runs, as before; until then the exact
+    lookup takes the newest of any duplicate. A redirect to an item answers
+    `Cache-Control: private, no-cache`, since it is decided per request; an
+    edit that keeps the destination `/item/{id}` the form shows keeps the
+    item, and any other destination replaces it; `trovato import` refuses an
+    item of another site as it refuses a missing one. The plugin's `004` adds its
     constraint in a `DO` block, only when it is missing: the plugin runner
     records files by name and never rechecks their content, so no `005` was
     needed. The plugin keeps `[config] tables = ["redirect"]` through an
     `EXCEPTIONS` entry (`plugin/db_policy.rs`), so config export and import
-    carry every column. Serving stays gated on the plugin being enabled, as
+    carry every column. Config import reads a redirect row as the other
+    writers store it: its source canonicalized, and a column the file leaves
+    out at its default. Serving stays gated on the plugin being enabled, as
     B371 made it: the kernel stores and finds rows without it, `trovato
     import` stores them and warns that none is served, and enabling the
     plugin serves them. A request path is looked up without its trailing

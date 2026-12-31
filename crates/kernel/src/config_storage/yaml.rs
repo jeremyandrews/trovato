@@ -4354,9 +4354,14 @@ impl ParsedFile {
 fn deserialize_plugin_row(table: &str, id: &str, content: &str) -> Result<ParsedFile> {
     let value: serde_json::Value =
         serde_yml::from_str(content).with_context(|| format!("invalid {table} YAML"))?;
-    let serde_json::Value::Object(row) = value else {
+    let serde_json::Value::Object(mut row) = value else {
         anyhow::bail!("a {table} file must be a map of column to value");
     };
+    // The kernel's own table (BG15w): stored as its other writers store it.
+    if table == "redirect" {
+        crate::services::redirect::complete_config_row(&mut row)
+            .with_context(|| format!("invalid {table} file {id}"))?;
+    }
     Ok(ParsedFile::plain(ConfigEntity::PluginRow(PluginRow {
         table: table.to_string(),
         id: id.to_string(),
@@ -5005,6 +5010,53 @@ mod tests {
             Some(("redirect", "0193a5b0-7000-7000-8000-000000000001"))
         );
         assert_eq!(parse_config_filename("redirect.x.yml", &[]), None);
+    }
+
+    /// A redirect row of a set exported before sources lost their trailing
+    /// slash, and before the table had its later columns, is read as the
+    /// kernel stores a redirect now: the source without its slash, and each
+    /// missing column at its default, so it replaces a stored row's values.
+    #[test]
+    fn an_old_redirect_row_is_read_in_the_stored_form() {
+        let parsed = deserialize_plugin_row(
+            "redirect",
+            "0193a5b0-7000-7000-8000-000000000001",
+            "id: 0193a5b0-7000-7000-8000-000000000001\nsource: /old/?b=2&a=1\n\
+             destination: /new\nstatus_code: 301\nlanguage: ''\ncreated: 0\n",
+        )
+        .expect("parse the row");
+        let ConfigEntity::PluginRow(row) = parsed.entity else {
+            panic!("a plugin row");
+        };
+        assert_eq!(row.row["source"], json!("/old?a=1&b=2"));
+        assert_eq!(row.row["match_kind"], json!(0));
+        assert_eq!(row.row["weight"], json!(0));
+        assert_eq!(row.row["target_item_id"], serde_json::Value::Null);
+        assert_eq!(row.row["origin"], json!(0));
+
+        let kept = deserialize_plugin_row(
+            "redirect",
+            "0193a5b0-7000-7000-8000-000000000002",
+            "source: /p\ndestination: ''\nweight: 4\nmatch_kind: 1\n\
+             target_item_id: 0193a5b0-7000-7000-8000-0000000000ff\n",
+        )
+        .expect("parse the row");
+        let ConfigEntity::PluginRow(row) = kept.entity else {
+            panic!("a plugin row");
+        };
+        assert_eq!(
+            (&row.row["weight"], &row.row["match_kind"]),
+            (&json!(4), &json!(1)),
+            "a value the file names is kept"
+        );
+        assert_eq!(
+            row.row["target_item_id"],
+            json!("0193a5b0-7000-7000-8000-0000000000ff")
+        );
+        assert!(
+            deserialize_plugin_row("redirect", "x", "source: /old#top\n").is_err(),
+            "a fragment is refused, as every writer refuses it"
+        );
     }
 
     #[tokio::test]

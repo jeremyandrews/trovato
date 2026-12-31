@@ -21,6 +21,9 @@
 --   (written by a later part).
 --
 -- `tenant_id` is added too, for a table the plugin made before its 004.
+--
+-- Sources lose their trailing slash in a later file of their own
+-- (`redirect_source_trailing_slash`), which takes only the rows' locks.
 CREATE TABLE IF NOT EXISTS redirect (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     source VARCHAR(2048) NOT NULL,
@@ -44,38 +47,3 @@ ALTER TABLE redirect
     ADD COLUMN IF NOT EXISTS target_item_id UUID REFERENCES item(id) ON DELETE CASCADE,
     ADD COLUMN IF NOT EXISTS origin SMALLINT NOT NULL DEFAULT 0;
 
--- A source is stored without a trailing slash, the root aside, as every
--- writer now stores it (`services::redirect::canonicalize_source`): the
--- slashes at the end of the path go, and a query after them is kept as it is
--- (`/old/?a=1` is `/old?a=1`; a slash inside the query stays). Where two rows
--- of one site and language then name one source, the newest is kept, as
--- the plugin's 004 kept the newest of a duplicated pair (two of one second:
--- the higher id), and each row dropped is written to the migration's log.
-DO $$
-DECLARE
-    gone RECORD;
-BEGIN
-    FOR gone IN
-        DELETE FROM redirect
-         WHERE id IN (
-            SELECT id FROM (
-                SELECT id, row_number() OVER (
-                           PARTITION BY tenant_id,
-                                        regexp_replace(source, '^([^?]+?)/+(\?.*)?$', '\1\2'),
-                                        language
-                           ORDER BY created DESC, id DESC) AS rank
-                  FROM redirect
-            ) ranked
-            WHERE rank > 1
-         )
-        RETURNING id, source, destination
-    LOOP
-        RAISE NOTICE 'redirect % (% -> %) removed: a newer redirect has the same source once trailing slashes are dropped',
-            gone.id, gone.source, gone.destination;
-    END LOOP;
-
-    UPDATE redirect
-       SET source = regexp_replace(source, '^([^?]+?)/+(\?.*)?$', '\1\2')
-     WHERE source ~ '^[^?]+?/+(\?.*)?$'
-       AND source <> regexp_replace(source, '^([^?]+?)/+(\?.*)?$', '\1\2');
-END $$;

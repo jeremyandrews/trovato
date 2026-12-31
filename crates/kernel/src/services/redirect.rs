@@ -475,6 +475,33 @@ pub fn canonicalize_source(source: &str) -> Result<String> {
     Ok(normalize_source(without_trailing_slash(path), query))
 }
 
+/// A destination in the form a source is stored in, so it can be compared
+/// with one: a local path is canonicalized as [`canonicalize_source`] does
+/// (its fragment, which never reaches the server, dropped); an absolute URL,
+/// or anything that is not a local path, is returned as it is.
+fn as_source(destination: &str) -> String {
+    let base = destination.split('#').next().unwrap_or(destination);
+    if !base.starts_with('/') || base.starts_with("//") {
+        return base.to_string();
+    }
+    canonicalize_source(base).unwrap_or_else(|_| base.to_string())
+}
+
+/// Whether a redirect stored for `source` would answer its request with
+/// itself: `source` names no query, and `destination` is a local path with
+/// no query of its own that names `source` once trailing slashes are dropped
+/// (the request's own query, forwarded, would bring the same request back). A
+/// row written before sources lost their trailing slash (`/old` to `/old/`)
+/// is the case this catches; the writers refuse it ([`Redirect::detect_loop`]).
+pub fn sends_to_itself(source: &str, destination: &str) -> bool {
+    let base = destination.split('#').next().unwrap_or(destination);
+    base.starts_with('/')
+        && !base.starts_with("//")
+        && !base.contains('?')
+        && !source.contains('?')
+        && without_trailing_slash(base) == without_trailing_slash(source)
+}
+
 /// Validate that a redirect destination is safe.
 ///
 /// Permits:
@@ -499,7 +526,44 @@ pub fn validate_redirect_destination(destination: &str) -> bool {
     false
 }
 
+/// Complete one `redirect` row of a config set as every writer stores it: its
+/// `source` canonicalized ([`canonicalize_source`]), and each column added
+/// since the set may have been exported (`match_kind`, `weight`,
+/// `target_item_id`, `origin`) given its default when the file leaves it
+/// out, so a row read over an existing one replaces those values rather than
+/// keeping them.
+///
+/// # Errors
+///
+/// When `source` is not a string, or names a fragment.
+pub fn complete_config_row(row: &mut serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    if let Some(source) = row.get("source") {
+        let source = source
+            .as_str()
+            .context("a redirect's source must be a string")?;
+        let source = canonicalize_source(source)?;
+        row.insert("source".to_string(), serde_json::Value::String(source));
+    }
+    for (column, default) in [
+        ("match_kind", serde_json::json!(EXACT)),
+        ("weight", serde_json::json!(0)),
+        ("target_item_id", serde_json::Value::Null),
+        ("origin", serde_json::json!(ORIGIN_PERSON)),
+    ] {
+        row.entry(column).or_insert(default);
+    }
+    Ok(())
+}
+
 impl Redirect {
+    /// The destination as a person reads and edits it: the stored one, or,
+    /// for a redirect to an item, the item's own address `/item/{id}`, which
+    /// [`Redirect::update`] reads back as "keep the item".
+    pub fn shown_destination(&self) -> String {
+        self.target_item_id
+            .map_or_else(|| self.destination.clone(), |item| format!("/item/{item}"))
+    }
+
     /// Find the exact redirect (`match_kind` 0) of a source path: a probe of
     /// the `(tenant_id, source, language)` unique key. A prefix or pattern
     /// row is never what this answers.
@@ -584,6 +648,11 @@ impl Redirect {
     /// Update an existing redirect's source, destination, status code and
     /// language. `source` is canonicalized exactly as [`create`](Self::create) does.
     ///
+    /// A redirect to an item is shown with the item's own address as its
+    /// destination ([`Redirect::shown_destination`]): written back unchanged,
+    /// the redirect keeps its item; any other destination replaces the item,
+    /// so the row never holds a destination that serving would not use.
+    ///
     /// Returns `Ok(None)` when `id` does not name a redirect.
     pub async fn update(
         pool: &PgPool,
@@ -609,7 +678,12 @@ impl Redirect {
         let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
             UPDATE redirect
-            SET source = $2, destination = $3, status_code = $4, language = $5
+            SET source = $2,
+                destination = CASE WHEN $3 = '/item/' || target_item_id::text
+                                   THEN '' ELSE $3 END,
+                target_item_id = CASE WHEN $3 = '/item/' || target_item_id::text
+                                      THEN target_item_id END,
+                status_code = $4, language = $5
             WHERE id = $1{tenant}
             RETURNING id, source, destination, status_code, language, created,
                    match_kind, weight, target_item_id, origin
@@ -676,12 +750,15 @@ impl Redirect {
         destination: &str,
         language: &str,
     ) -> Result<bool> {
+        // A destination is compared, and followed, in the form a source is
+        // stored and looked up in: `/old/` reaches the redirect of `/old`.
+        let destination = as_source(destination);
         if destination == source {
             return Ok(true);
         }
 
         // Follow the chain from destination to see if it leads back to source
-        let mut current = destination.to_string();
+        let mut current = destination;
         let mut depth = 0;
         const MAX_DEPTH: u32 = 10;
 
@@ -698,7 +775,7 @@ impl Redirect {
             .await
             .context("failed to check redirect chain")?;
 
-            match next {
+            match next.map(|dest| as_source(&dest)) {
                 Some(dest) if dest == source => return Ok(true),
                 Some(dest) => {
                     current = dest;

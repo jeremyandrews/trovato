@@ -174,9 +174,23 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     }
     // A redirect to an item has no destination of its own: it sends to the
     // item's address at the time of the request.
-    if r.target_item_id.is_some() {
+    if let Some(item) = r.target_item_id {
         if !r.destination.is_empty() {
             anyhow::bail!("a redirect to an item (target_item_id) has an empty destination");
+        }
+        // The item is one of the site imported into. The foreign key names
+        // the item alone, so it is checked here, and an item of another site
+        // is refused in the words of one that does not exist.
+        let ours: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2)",
+        )
+        .bind(item)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to look for the redirect's target item")?;
+        if !ours {
+            anyhow::bail!("target_item_id {item} names no item of this site");
         }
     } else if !validate_redirect_destination(&r.destination) {
         anyhow::bail!("invalid redirect destination: must be a relative path or http(s) URL");
@@ -273,14 +287,20 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
 
 /// The one warning of a run that stored `stored` redirects on a site where
 /// `trovato_redirects` is not enabled: they are kept, and none is served
-/// until it is. `None` when there is nothing to say.
-pub(crate) fn unserved_redirects_warning(stored: usize, plugin_enabled: bool) -> Option<String> {
+/// until it is. A `dry_run` stores nothing, and says what it would store.
+/// `None` when there is nothing to say.
+pub(crate) fn unserved_redirects_warning(
+    stored: usize,
+    plugin_enabled: bool,
+    dry_run: bool,
+) -> Option<String> {
     if stored == 0 || plugin_enabled {
         return None;
     }
     let noun = if stored == 1 { "redirect" } else { "redirects" };
+    let verb = if dry_run { "would be stored" } else { "stored" };
     Some(format!(
-        "{stored} {noun} stored, but not served: the trovato_redirects plugin is not enabled \
+        "{stored} {noun} {verb}, but not served: the trovato_redirects plugin is not enabled \
          on this site. Enable it with `trovato plugin enable trovato_redirects` (on a site of \
          a host install, `trovato site plugin enable <site> trovato_redirects`)."
     ))
@@ -294,12 +314,14 @@ mod tests {
 
     #[test]
     fn the_warning_counts_what_is_not_served() {
-        assert_eq!(unserved_redirects_warning(0, false), None);
-        assert_eq!(unserved_redirects_warning(3, true), None);
-        let one = unserved_redirects_warning(1, false).unwrap();
+        assert_eq!(unserved_redirects_warning(0, false, false), None);
+        assert_eq!(unserved_redirects_warning(3, true, false), None);
+        let one = unserved_redirects_warning(1, false, false).unwrap();
         assert!(one.starts_with("1 redirect stored"), "{one}");
-        let three = unserved_redirects_warning(3, false).unwrap();
+        let three = unserved_redirects_warning(3, false, false).unwrap();
         assert!(three.starts_with("3 redirects stored"), "{three}");
         assert!(three.contains("trovato plugin enable trovato_redirects"));
+        let dry = unserved_redirects_warning(2, false, true).unwrap();
+        assert!(dry.starts_with("2 redirects would be stored,"), "{dry}");
     }
 }

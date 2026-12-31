@@ -747,21 +747,77 @@ fn the_exact_lookup_and_the_item_delete_use_their_indexes() {
             "the exact lookup probes the unique index: {plan}"
         );
 
-        // What `ON DELETE CASCADE` runs for each item removed: EXPLAIN of the
-        // item's own DELETE does not show the trigger's statement.
-        let cascade = "DELETE FROM ONLY redirect WHERE target_item_id = $1::uuid";
-        let plan = plan_of(&pool, cascade, &[&Uuid::now_v7().to_string()]).await;
+        // A redirect to an item of the database's own, then the statement
+        // `ON DELETE CASCADE` runs for each item removed, as Postgres's
+        // referential trigger writes it: EXPLAIN of the item's own DELETE
+        // does not show the trigger's statement.
+        let item = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, created, changed) \
+             SELECT $1, (SELECT type FROM item_type ORDER BY type LIMIT 1), 'BG15w plan', \
+                    '00000000-0000-0000-0000-000000000000', 0, 0",
+        )
+        .bind(item)
+        .execute(&pool)
+        .await
+        .expect("an item");
+        sqlx::query(
+            "INSERT INTO redirect (source, destination, language, target_item_id) \
+             VALUES ('/bg15w-plan/item', '', '', $1)",
+        )
+        .bind(item)
+        .execute(&pool)
+        .await
+        .expect("a redirect to it");
+        let cascade =
+            "DELETE FROM ONLY public.redirect WHERE $1::uuid OPERATOR(pg_catalog.=) target_item_id";
+        let plan = plan_of(&pool, cascade, &[&item.to_string()]).await;
         assert!(
             plan.contains("idx_redirect_target_item"),
             "the cascade from an item finds its redirects by index: {plan}"
         );
-        let plan = plan_of(
-            &pool,
-            "DELETE FROM item WHERE id = $1::uuid",
-            &[&Uuid::now_v7().to_string()],
+
+        // And the item's own delete takes that index: its scans, counted
+        // before and after, on a database nothing else uses.
+        let scans = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT idx_scan FROM pg_stat_user_indexes \
+                 WHERE indexrelname = 'idx_redirect_target_item'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = scans(pool.clone()).await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET enable_seqscan = off; SET enable_bitmapscan = off")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(item)
+            .execute(&mut *conn)
+            .await
+            .expect("delete the item");
+        sqlx::raw_sql(
+            "RESET enable_seqscan; RESET enable_bitmapscan; SELECT pg_stat_force_next_flush()",
         )
-        .await;
-        assert!(plan.contains("Index Scan"), "{plan}");
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM redirect WHERE target_item_id = $1")
+                .bind(item)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "the redirect went with its item");
+        let after = scans(pool.clone()).await;
+        assert!(
+            after > before,
+            "deleting the item scanned idx_redirect_target_item ({before} then {after})"
+        );
         drop(pool);
         drop(db);
     });
@@ -919,5 +975,286 @@ fn an_import_reads_the_new_keys_and_their_defaults() {
                 1
             )
         );
+    });
+}
+
+/// A published `conference` item on `app` by `author`, removed when the test
+/// ends.
+async fn published_item(app: &TestApp, title: &str, author: Uuid) -> Uuid {
+    app.ensure_conference_type().await;
+    let item = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: title.to_string(),
+                author_id: author,
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(common::with_conference_dates(json!({}))),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &admin(),
+        )
+        .await
+        .expect("create the item")
+        .id;
+    let state = app.state.clone();
+    defer_cleanup(move || async move {
+        let _ = state.items().delete(item, &admin()).await;
+    });
+    item
+}
+
+/// A redirect stored for `source` straight into the table, as a row written
+/// before this change or by a later part may be, removed when the test ends.
+async fn stored_redirect(
+    pool: &PgPool,
+    source: &str,
+    destination: &str,
+    target: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    forget_redirect(pool, id);
+    sqlx::query(
+        "INSERT INTO redirect (id, source, destination, status_code, language, created, \
+         target_item_id) VALUES ($1, $2, $3, 301, '', 0, $4)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(destination)
+    .bind(target)
+    .execute(pool)
+    .await
+    .expect("store the redirect");
+    id
+}
+
+/// A destination that differs from its source only by a trailing slash is a
+/// loop now that `/old/` is looked up as `/old`: the writers refuse it, also
+/// two hops away, and a row stored before the change is not served rather
+/// than sending a visitor round in a circle.
+#[test]
+fn a_redirect_to_its_own_source_with_a_slash_is_a_loop() {
+    run_test(async {
+        let app = enabled_app().await;
+        let m = marker();
+        let redirects = app.state.redirects();
+        let own = format!("/bg15w-self-{m}");
+        let refused = redirects
+            .create(&own, &format!("{own}/"), 301, "")
+            .await
+            .expect_err("a redirect to its own source with a slash is refused");
+        assert!(format!("{refused:#}").contains("loop"), "{refused:#}");
+
+        let (a, b) = (format!("/bg15w-a-{m}"), format!("/bg15w-b-{m}"));
+        let first = redirects.create(&a, &b, 301, "").await.expect("a to b");
+        forget_redirect(&app.db, first.id);
+        let refused = redirects
+            .create(&format!("{b}/"), &format!("{a}/"), 301, "")
+            .await
+            .expect_err("b back to a, slashes aside, is refused");
+        assert!(format!("{refused:#}").contains("loop"), "{refused:#}");
+
+        let old = format!("/bg15w-old-loop-{m}");
+        stored_redirect(&app.db, &old, &format!("{old}/"), None).await;
+        assert_eq!(
+            follow(app, &old).await,
+            (StatusCode::OK, None),
+            "a stored row that would answer its own request is not served"
+        );
+        assert_eq!(
+            follow(app, &format!("{old}/")).await,
+            (StatusCode::OK, None)
+        );
+    });
+}
+
+/// A redirect to an item is edited through the destination the form and the
+/// API show for it, the item's own address: saved unchanged it keeps its
+/// item, and any other destination replaces the item and is what is served.
+/// Its answer tells every cache to ask again; an ordinary redirect's does not
+/// change.
+#[test]
+fn a_redirect_to_an_item_is_edited_through_the_items_address() {
+    run_test(async {
+        let app = enabled_app().await;
+        let m = marker();
+        let item = published_item(app, &format!("BG15w edit target {m}"), Uuid::nil()).await;
+        let source = format!("/bg15w-edit-item/{m}");
+        let id = stored_redirect(&app.db, &source, "", Some(item)).await;
+        let shown = Redirect::find_by_id(&app.db, id)
+            .await
+            .unwrap()
+            .expect("the redirect")
+            .shown_destination();
+        assert_eq!(shown, format!("/item/{item}"));
+
+        let redirects = app.state.redirects();
+        let kept = redirects
+            .update(id, &source, &shown, 302, "")
+            .await
+            .expect("save it unchanged")
+            .expect("the redirect is there");
+        assert_eq!(
+            (
+                kept.destination.as_str(),
+                kept.target_item_id,
+                kept.status_code
+            ),
+            ("", Some(item), 302),
+            "it keeps its item"
+        );
+        let router = redirect_router(app).await;
+        let response = router
+            .clone()
+            .oneshot(Request::get(&source).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache"),
+            "a redirect decided per request is not reused unasked"
+        );
+
+        let elsewhere = format!("/bg15w-edit-elsewhere-{m}");
+        let moved = redirects
+            .update(id, &source, &elsewhere, 301, "")
+            .await
+            .expect("send it elsewhere")
+            .expect("the redirect is there");
+        assert_eq!(
+            (moved.destination.as_str(), moved.target_item_id),
+            (elsewhere.as_str(), None),
+            "the new destination replaces the item"
+        );
+        let response = router
+            .clone()
+            .oneshot(Request::get(&source).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(elsewhere.as_str()),
+            "and is what is served"
+        );
+        assert!(
+            response.headers().get(header::CACHE_CONTROL).is_none(),
+            "an ordinary redirect's answer is unchanged"
+        );
+    });
+}
+
+/// A dry run without the plugin stores nothing, and its warning says what it
+/// would store rather than that it stored it.
+#[test]
+fn a_dry_run_import_without_the_plugin_says_what_it_would_store() {
+    run_test(async {
+        install_query_listener();
+        let app = TestApp::new().await;
+        app.state.set_plugin_enabled(PLUGIN, false);
+        let id = Uuid::now_v7();
+        forget_redirect(&app.db, id);
+        let line = json!({"type": "redirect", "id": id,
+                          "source": format!("/bg15w-import-dry/{}", id.simple()),
+                          "destination": "/bg15w-import-new", "created": 1_420_070_400});
+        let text = format!("{line}\n");
+        let report = trovato_kernel::import::import(&app.state, text.as_bytes(), true)
+            .await
+            .expect("the dry run");
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM redirect WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "a dry run stores nothing");
+        let unserved: Vec<&String> = report
+            .warnings
+            .iter()
+            .filter(|w| is_unserved_warning(w))
+            .collect();
+        assert_eq!(unserved.len(), 1, "one warning: {:?}", report.warnings);
+        assert!(
+            unserved[0].starts_with("1 redirect would be stored,"),
+            "{}",
+            unserved[0]
+        );
+    });
+}
+
+/// An import into one site refuses a redirect to another site's item, in the
+/// words it refuses an item that does not exist, so it tells nothing of
+/// another site's items.
+#[test]
+fn an_import_refuses_an_item_of_another_site() {
+    run_test(async {
+        let app = enabled_app().await;
+        let m = marker();
+        let theirs = published_item(app, &format!("BG15w other site {m}"), Uuid::nil()).await;
+        let site = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(format!("bg15w_{}", site.simple()))
+            .execute(&app.db)
+            .await
+            .expect("a site");
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM redirect WHERE tenant_id = $1")
+                .bind(site)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(site)
+                .execute(&pool)
+                .await;
+        });
+        let record = Uuid::now_v7();
+        forget_redirect(&app.db, record);
+        let refusal = |target: Uuid| {
+            let line = json!({"type": "redirect", "id": record,
+                              "source": format!("/bg15w-import-foreign/{m}"),
+                              "destination": "", "target_item_id": target,
+                              "created": 1_420_070_400});
+            let state = app.state.clone();
+            async move {
+                let text = format!("{line}\n");
+                let error = trovato_kernel::tenant_scope::scope(
+                    trovato_kernel::tenant_scope::Scope {
+                        tenant: site,
+                        network_host: false,
+                    },
+                    trovato_kernel::import::import(&state, text.as_bytes(), false),
+                )
+                .await
+                .expect_err("the import is refused");
+                format!("{error:#}").replace(&target.to_string(), "<id>")
+            }
+        };
+        let foreign = refusal(theirs).await;
+        assert!(foreign.contains("names no item of this site"), "{foreign}");
+        assert_eq!(
+            foreign,
+            refusal(Uuid::now_v7()).await,
+            "another site's item is refused as a missing one is"
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM redirect WHERE tenant_id = $1")
+            .bind(site)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "nothing was stored on the site");
     });
 }
