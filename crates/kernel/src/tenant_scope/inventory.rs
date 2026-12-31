@@ -180,11 +180,27 @@ pub const TABLES: &[TableEntry] = &[
         name: "audit_log",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V29"),
+        violation: None,
+        lists: Lists::NONE,
+    },
+    // Who acted in a row a network administrator left on a site: the
+    // operator's, so it stays when the site moves (S26).
+    TableEntry {
+        name: "audit_network_actor",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
         lists: Lists {
             network_only: true,
             ..Lists::NONE
         },
+    },
+    TableEntry {
+        name: "audit_placing",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
     },
     TableEntry {
         name: "b71_form_submits",
@@ -360,9 +376,12 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "erased_account",
         kind: TableKind::Site,
-        export: ExportKey::OwnTenantIdToAdd,
-        violation: Some("V3"),
-        lists: Lists::NONE,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            network_only: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "external_identity",
@@ -1108,9 +1127,12 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "tool_invocation",
         kind: TableKind::Site,
-        export: ExportKey::ViaUser,
-        violation: Some("V29"),
-        lists: Lists::NONE,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            network_only: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "tool_proposal",
@@ -1806,10 +1828,10 @@ mod tests {
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
         // `item_translation` is a view since BG167. S4 added `template_origin`
         // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
-        // (operator).
+        // (operator), S26 `audit_network_actor` and `audit_placing` (operator).
         assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 22);
+        assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

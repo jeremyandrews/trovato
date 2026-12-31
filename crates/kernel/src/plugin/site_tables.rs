@@ -243,6 +243,15 @@ pub async fn assign_to_site(
     if tables.is_empty() {
         bail!("plugin '{plugin}' declares no table per site (site_tables)");
     }
+    if let Some(table) = tables
+        .iter()
+        .find(|t| crate::tenant_scope::READ_ONLY_ON_A_SITE.contains(&t.as_str()))
+    {
+        bail!(
+            "the kernel records the site of each row of '{table}': what the main site's own \
+             rows say was done there stays there"
+        );
+    }
     let site = crate::services::site_roles::find_site(pool, machine_name).await?;
 
     let mut tx = pool.begin().await?;

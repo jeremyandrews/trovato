@@ -517,6 +517,17 @@ async fn adopt_item_type(
         crate::search::reindexed(tenant);
     }
     site_roles::roles_changed(tenant);
+    let (action, details) = match &done {
+        Adopted::Replaced { added, removed } => (
+            "update",
+            serde_json::json!({ "name": name, "added": added, "removed": removed }),
+        ),
+        _ => ("create", serde_json::json!({ "name": name })),
+    };
+    AuditTrail::offline(pool.clone())
+        .await
+        .record_on(tenant, action, "item_type", name, None, details)
+        .await;
     Ok(done)
 }
 
@@ -573,12 +584,15 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         weights::copy_from_main_in(&mut tx, &given, name).await?;
         store::copy_from_main_in(&mut tx, &given, name).await?;
         // Only where a copy was made now: another site's owner may have taken
-        // the grant for the site's own type back.
+        // the grant for the site's own type back. Each role is locked as it is
+        // read, so one deleted meanwhile is passed over and does not fail the
+        // whole on its foreign key.
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, 'create ' || s.type || ' content' FROM site_item_type s \
              JOIN roles r ON r.tenant_id = s.tenant_id AND r.machine_name = 'system' \
              WHERE s.type = $1 AND s.tenant_id = ANY($2) \
+             FOR KEY SHARE OF r \
              ON CONFLICT DO NOTHING",
         )
         .bind(name)
@@ -625,8 +639,8 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     if let Some(added) = copy_role_in(&mut tx, &audit, tenant, &template, &permissions).await? {
         tx.commit().await?;
         site_roles::roles_changed(tenant);
-        record_role(&audit, "create", added.role.id, &added.role.name).await;
-        record_grants(&audit, added.role.id, &added.role.name, &added.diff).await;
+        record_role(&audit, tenant, "create", added.role.id, &added.role.name).await;
+        record_grants(&audit, tenant, added.role.id, &added.role.name, &added.diff).await;
         return Ok(Adopted::Copied {
             holds: permissions.iter().map(|p| (*p).to_string()).collect(),
         });
@@ -666,7 +680,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     .await?;
     tx.commit().await?;
     site_roles::roles_changed(tenant);
-    record_grants(&audit, existing.id, &existing.name, &diff).await;
+    record_grants(&audit, tenant, existing.id, &existing.name, &diff).await;
     Ok(Adopted::Replaced {
         added: diff.granted,
         removed: diff.revoked,

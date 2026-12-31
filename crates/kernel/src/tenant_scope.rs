@@ -315,8 +315,13 @@ pub fn declare_plugin_site_tables<S: AsRef<str>>(tables: impl IntoIterator<Item 
     }
 }
 
-/// Whether a loaded plugin declares `table` per site.
+/// Whether a loaded plugin declares `table` per site. The audit trail
+/// ([`READ_ONLY_ON_A_SITE`]) always is, its plugin loaded or not: another
+/// plugin that names it must not find it unscoped.
 pub fn is_declared_site_table(table: &str) -> bool {
+    if READ_ONLY_ON_A_SITE.contains(&table) {
+        return true;
+    }
     DECLARED_SITE_TABLES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -339,10 +344,20 @@ pub fn is_scoped_on_site_host(table: &str) -> bool {
         || is_declared_site_table(table)
 }
 
-/// Network tables that record every site's activity but carry no
-/// `tenant_id` yet: in `host` mode nothing over them answers on a site host,
-/// so a site's admin cannot read another site's titles from them.
-pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
+/// The kernel's own records that answer on the network only: in `host` mode
+/// no gather and no plugin's call over them answers on a site host.
+///
+/// The tool invocations (`tool_invocation`), which a site's owner reads on
+/// the kernel's own report, the ledger of erased accounts
+/// (`erased_account`), and who acted in a row a network administrator left
+/// on a site (`audit_network_actor`), which is the operator's alone.
+pub const NETWORK_ONLY_TABLES: &[&str] =
+    &["tool_invocation", "erased_account", "audit_network_actor"];
+
+/// A plugin's table whose rows the kernel alone writes and that a site may
+/// read but never change: the audit trail. On a site's own host a plugin's
+/// write over it is refused, whichever plugin asks.
+pub const READ_ONLY_ON_A_SITE: &[&str] = &["audit_log"];
 
 /// The site of a request on a site's own host, `None` on the network host
 /// and outside a scope: what a read of rows that name their site (where

@@ -2082,6 +2082,62 @@ fn a_new_shipped_type_gives_no_grant_over_a_sites_own() {
     });
 }
 
+/// A template is given to every site while one site's `system` role is being
+/// deleted: that site's grant is passed over, and every other site has its own.
+#[test]
+fn a_role_deleted_meanwhile_does_not_stop_a_template_given_to_every_site() {
+    run_test(async {
+        let (losing, plain) = (seed_site("s26losing").await, seed_site("s26plain").await);
+        let name = type_name("voucher");
+        app()
+            .state
+            .content_types()
+            .create(&name, "Voucher", None, json!({ "fields": [] }))
+            .await
+            .expect("the main site writes a type");
+        let mut deleting = app().db.begin().await.unwrap();
+        // As an import that gives the role a new id does.
+        sqlx::query("SELECT set_config('trovato.role_rekey', 'on', true)")
+            .execute(&mut *deleting)
+            .await
+            .unwrap();
+        let gone =
+            sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = 'system'")
+                .bind(losing.tenant)
+                .execute(&mut *deleting)
+                .await
+                .unwrap();
+        assert_eq!(gone.rows_affected(), 1);
+        let me: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *deleting)
+            .await
+            .unwrap();
+        let (given, ()) = tokio::join!(
+            site_templates::give_item_types(&app().db, std::slice::from_ref(&name)),
+            async {
+                // Until it waits for the delete.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(me)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+                {
+                    assert!(std::time::Instant::now() < deadline, "nothing waited");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                deleting.commit().await.unwrap();
+            }
+        );
+        given.expect("the template is given to every site");
+        assert!(system_creates(&plain, &name).await);
+        assert!(!system_creates(&losing, &name).await);
+    });
+}
+
 /// Every list of a site's types is by label, then machine name.
 #[test]
 fn the_types_are_listed_by_label_then_name() {

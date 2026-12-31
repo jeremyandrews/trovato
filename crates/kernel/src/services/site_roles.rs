@@ -122,6 +122,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site settings",
     "administer site tiles",
     "administer site menus",
+    "view site audit trail",
     "use filtered_html",
     "use page builder",
 ];
@@ -588,9 +589,9 @@ pub async fn add_role_counted(
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
     if created {
-        record_role(&audit, "create", role.id, &role.name).await;
+        record_role(&audit, tenant.id, "create", role.id, &role.name).await;
     }
-    record_grants(&audit, role.id, &role.name, &diff).await;
+    record_grants(&audit, tenant.id, role.id, &role.name, &diff).await;
     Ok(RoleGrantsAdded {
         id: role.id,
         added: diff.granted.len() as u64,
@@ -710,7 +711,7 @@ async fn delete_in(
         .await?;
     tx.commit().await?;
     roles_changed(tenant);
-    record_role(audit, "delete", role.id, &role.name).await;
+    record_role(audit, tenant, "delete", role.id, &role.name).await;
     Ok(())
 }
 
@@ -739,7 +740,7 @@ pub async fn remove_permissions(
         return Ok(0);
     }
     roles_changed(tenant.id);
-    record_grants(&audit, role.id, &role.name, &diff).await;
+    record_grants(&audit, tenant.id, role.id, &role.name, &diff).await;
     Ok(diff.revoked.len() as u64)
 }
 
@@ -922,7 +923,7 @@ pub async fn create_site_role_requiring(
     }
     tx.commit().await?;
     roles_changed(tenant);
-    record_role(audit, "create", role.id, &role.name).await;
+    record_role(audit, tenant, "create", role.id, &role.name).await;
     Ok(role)
 }
 
@@ -1030,7 +1031,7 @@ pub async fn update_site_role(
     audit.security_in(&mut tx, event).await?;
     tx.commit().await?;
     roles_changed(tenant);
-    record_role(audit, "update", role.id, &role.name).await;
+    record_role(audit, tenant, "update", role.id, &role.name).await;
     Ok(role)
 }
 
@@ -1070,7 +1071,7 @@ pub async fn set_site_role_grants(
         roles_changed(tenant);
     }
     for (role, diff) in &changes {
-        record_grants(audit, role.id, &role.name, diff).await;
+        record_grants(audit, tenant, role.id, &role.name, diff).await;
     }
     Ok(())
 }
@@ -1865,6 +1866,9 @@ mod tests {
                     // Granted to existing sites' owners by BG79's migration,
                     // which `tests/site_main_menu_test.rs` runs.
                     .filter(|p| **p != crate::services::site_menu::ADMINISTER_SITE_MENUS)
+                    // Granted to existing sites' owners by BG57s26's migration,
+                    // which `tests/site_audit_test.rs` runs.
+                    .filter(|p| **p != crate::models::role::VIEW_SITE_AUDIT_TRAIL)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -1891,6 +1895,7 @@ mod tests {
             crate::services::site_settings::ADMINISTER_SITE_SETTINGS,
             crate::services::tile_edit::ADMINISTER_SITE_TILES,
             crate::services::site_menu::ADMINISTER_SITE_MENUS,
+            crate::models::role::VIEW_SITE_AUDIT_TRAIL,
         ] {
             for (role, permissions) in SEEDED_ROLES {
                 assert_eq!(permissions.contains(&own), *role == OWNER, "{role} {own}");

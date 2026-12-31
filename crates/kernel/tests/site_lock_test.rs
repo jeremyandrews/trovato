@@ -335,3 +335,90 @@ fn a_shared_content_type_says_what_it_could_not_do() {
         assert!(free_elsewhere(name).await, "its lock is not");
     });
 }
+
+/// Whoever waits for a lock that is held while an app boots, or while a
+/// plugin's tables are made, holds no snapshot: the audit log plugin builds its
+/// index with `CREATE INDEX CONCURRENTLY`, which waits for every older one, and
+/// two copies of one target on a fresh database would wait for each other.
+#[test]
+fn a_waiting_fixture_does_not_hold_up_an_index() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::owned_name("s26_fixture_lock");
+        let table = common::owned_name("s26_lock").replace('-', "_");
+        let named: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let (db, dropped) = (app.db.clone(), table.clone());
+        common::defer_cleanup(move || async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS {dropped}"
+            )))
+            .execute(&db)
+            .await
+            .expect("drop the table");
+        });
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {table} (x INT)")))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        type Wait = Box<dyn FnOnce() + Send>;
+        let runtime = common::shared_runtime_handle();
+        let boots = runtime.clone();
+        let db = app.db.clone();
+        let waits: [(&str, i64, Wait); 3] = [
+            (
+                "hold_across_processes",
+                named,
+                Box::new(move || runtime.block_on(common::hold_across_processes(&db, &name))),
+            ),
+            (
+                "ensure_plugin_tables",
+                common::TRANSLATION_MIGRATION_LOCK,
+                Box::new(move || common::ensure_plugin_tables(app, "trovato_audit_log")),
+            ),
+            (
+                "boot_with_plugins_enabled",
+                common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY,
+                Box::new(move || {
+                    boots.block_on(common::boot_with_plugins_enabled(&[], |_| {}));
+                }),
+            ),
+        ];
+        let mut held_up = Vec::new();
+        for (what, key, wait) in waits {
+            let mut holder = advisory_session().await;
+            while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(&mut holder)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let waiter = std::thread::spawn(wait);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let mut builder = advisory_session().await;
+            // The server ends the build, so a red run leaves none waiting.
+            sqlx::query("SET statement_timeout = '10s'")
+                .execute(&mut builder)
+                .await
+                .unwrap();
+            let built = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE INDEX CONCURRENTLY {table}_{} ON {table} (x)",
+                held_up.len() + usize::try_from(key.unsigned_abs() % 1_000_000).unwrap()
+            )))
+            .execute(&mut builder)
+            .await;
+            if built.is_err() {
+                held_up.push(what);
+            }
+            holder.close().await.unwrap();
+            builder.close().await.unwrap();
+            waiter.join().expect("the waiter goes on");
+        }
+        assert!(held_up.is_empty(), "an index waited for {held_up:?}");
+    });
+}
