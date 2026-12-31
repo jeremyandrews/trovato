@@ -642,10 +642,7 @@ fn an_entry_carries_its_creator_categories_summary_and_a_uuid_id() {
             rss.contains("<description>A hand-written teaser.</description>"),
             "the summary field wins over the body: {rss}"
         );
-        assert!(
-            summaries.iter().all(|s| !s.contains("Not this.")),
-            "{rss}"
-        );
+        assert!(summaries.iter().all(|s| !s.contains("Not this.")), "{rss}");
         assert!(
             rss.contains("<content:encoded>"),
             "a feed without the setting carries the full text: {rss}"

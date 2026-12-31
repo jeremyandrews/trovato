@@ -62,10 +62,10 @@
 //!   (by default the item's summary field when it has one, otherwise its body
 //!   with the markup stripped, cut at a word boundary near 300 characters),
 //!   the rest the content, with every address in it absolute and nothing in
-//!   it that only works on the site ([`for_reader`]).
+//!   it that only works on the site (`for_reader`).
 //!
 //! An entry is drawn from its whole item, whatever columns the gather lists:
-//! an item gather is fetched without its field list ([`entry_query`]), its
+//! an item gather is fetched without its field list (`entry_query`), its
 //! filters, order, size, stage, item access and field access unchanged, so
 //! each row carries its type, its fields as this viewer may see them, and
 //! each text's format.
@@ -1497,9 +1497,7 @@ impl Entry {
             .collect();
         // Read outside the site: its addresses absolute, against the entry's
         // own link, and nothing in it that only works on the site.
-        let content_html = text
-            .content_html
-            .and_then(|html| for_reader(&html, &link));
+        let content_html = text.content_html.and_then(|html| for_reader(&html, &link));
 
         Entry {
             id,
