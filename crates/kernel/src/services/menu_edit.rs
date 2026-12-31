@@ -20,9 +20,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::content::field_values::InvalidFieldValues;
+use crate::content::menu_tree::DEPTH_LIMIT;
 use crate::i18n::UiMessage;
 use crate::menu::link_path;
-use crate::models::menu::{MenuUses, is_standard};
+use crate::models::menu::{MenuUses, Relabelled, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
 use crate::models::menu_link_store::PathTaken;
 use crate::models::stage::LIVE_STAGE_ID;
@@ -75,6 +76,10 @@ pub struct MenuFields {
     /// visitors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// How many levels its links may nest, from 1 to 16. 9 for a new menu that
+    /// does not say. Refused when the menu's links are deeper already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<i32>,
 }
 
 /// What a link is to become. A field left out stays as it is, or takes its
@@ -85,8 +90,8 @@ pub struct LinkFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Where it leads: a path of this site beginning with one slash, such as
-    /// /about, or a whole address beginning with https://, http:// or
-    /// mailto:. Required for a new link.
+    /// /about, or a whole address beginning with https://, http://, mailto:
+    /// or tel:. Required for a new link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// The id of the link of the same menu it nests under. "" for the top
@@ -192,6 +197,7 @@ pub async fn create_menu_problems(
         problems.push(name_taken(name));
     }
     problems.extend(description_problem(fields));
+    problems.extend(depth_problem(fields));
     Ok(problems)
 }
 
@@ -200,7 +206,34 @@ pub fn update_menu_problems(fields: &MenuFields) -> Vec<Problem> {
     let mut problems = Vec::new();
     problems.extend(fields.label.as_deref().and_then(label_problem));
     problems.extend(description_problem(fields));
+    problems.extend(depth_problem(fields));
     problems
+}
+
+fn depth_problem(fields: &MenuFields) -> Option<Problem> {
+    let refused = fields.max_depth?;
+    (!(1..=DEPTH_LIMIT).contains(&refused)).then(depth_out_of_range)
+}
+
+/// The refusal of a number of levels no menu may have, which a form also gives a
+/// value that is no number.
+pub fn depth_out_of_range() -> Problem {
+    problem(
+        "max_depth",
+        UiMessage::new("A menu has from 1 to {most} levels.").arg("most", DEPTH_LIMIT.to_string()),
+    )
+}
+
+/// The refusal of fewer levels than the menu's links have.
+fn too_shallow(levels: i32) -> Problem {
+    problem(
+        "max_depth",
+        UiMessage::new(
+            "This menu's links are {levels} levels deep. Move the deepest ones up first, or \
+             allow {levels} levels or more.",
+        )
+        .arg("levels", levels.to_string()),
+    )
 }
 
 fn description_problem(fields: &MenuFields) -> Option<Problem> {
@@ -235,6 +268,9 @@ pub async fn create_menu(
     }
     let mut menu = Menu::named(name, fields.label.as_deref().unwrap_or_default().trim());
     menu.description = trimmed(&fields.description);
+    if let Some(max_depth) = fields.max_depth {
+        menu.max_depth = max_depth;
+    }
     if !menu.insert(state.db()).await? {
         // Taken between the check and the write.
         return Err(MenuError::Invalid(vec![name_taken(name)]));
@@ -248,8 +284,8 @@ fn trimmed(value: &Option<String>) -> String {
     value.as_deref().unwrap_or_default().trim().to_string()
 }
 
-/// Change the label and description of the menu `name` of where the request
-/// is.
+/// Change the label, the description and the number of levels of the menu
+/// `name` of where the request is.
 ///
 /// # Errors
 ///
@@ -274,8 +310,20 @@ pub async fn update_menu(
     if fields.description.is_some() {
         menu.description = trimmed(&fields.description);
     }
-    if !Menu::relabel(state.db(), name, &menu.label, &menu.description).await? {
-        return Err(MenuError::NotFound);
+    match Menu::relabel(
+        state.db(),
+        name,
+        &menu.label,
+        &menu.description,
+        fields.max_depth,
+    )
+    .await?
+    {
+        Relabelled::Done(max_depth) => menu.max_depth = max_depth,
+        Relabelled::TooShallow(levels) => {
+            return Err(MenuError::Invalid(vec![too_shallow(levels)]));
+        }
+        Relabelled::NoMenu => return Err(MenuError::NotFound),
     }
     crate::menu::invalidate_config_menus();
     audit_menu(state, user, "update", name).await;

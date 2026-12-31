@@ -95,6 +95,8 @@ struct MenuOutput {
     label: String,
     /// What it is for.
     description: String,
+    /// How many levels its links may nest.
+    max_depth: i32,
 }
 
 impl From<Menu> for MenuOutput {
@@ -103,6 +105,7 @@ impl From<Menu> for MenuOutput {
             name: menu.name,
             label: menu.label,
             description: menu.description,
+            max_depth: menu.max_depth,
         }
     }
 }
@@ -267,8 +270,8 @@ fn menu_update() -> Tool {
     Tool::new(
         MENU_UPDATE,
         "Change a menu",
-        "Change the label or the description of a menu of this site. A field left out stays as \
-         it is. The machine name never changes.",
+        "Change the label, the description or the number of levels of a menu of this site. A \
+         field left out stays as it is. The machine name never changes.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: MenuInput| async move {
@@ -344,7 +347,7 @@ fn menu_link_create() -> Tool {
         "Add a menu link",
         "Add a link to a menu of this site, on the live site. The title and the path are \
          required. The path is a path of this site beginning with one slash, or a whole address \
-         beginning with https://, http:// or mailto:.",
+         beginning with https://, http://, mailto: or tel:.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: LinkCreateInput| async move {

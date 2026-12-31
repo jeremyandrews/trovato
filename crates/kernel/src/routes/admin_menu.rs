@@ -29,6 +29,7 @@ use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::menu_tree::DEPTH_LIMIT;
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -433,7 +434,7 @@ fn unsaved(error: &ToolError, what: &'static str) -> Result<Vec<ValidationError>
     match error {
         ToolError::NotFound { .. } => Err(render_not_found()),
         ToolError::Conflict { message, .. } => Ok(vec![ValidationError::form(message.clone())]),
-        _ => web_tool::form_errors(error).ok_or_else(|| {
+        _ => web_tool::named_errors(error).ok_or_else(|| {
             tracing::error!(error = %error, "{what}");
             web_tool::failure(error, what)
         }),
@@ -553,19 +554,32 @@ async fn list_menus(
 }
 
 /// What the form of a menu shows in its fields.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct MenuValues {
     label: String,
     machine_name: String,
     description: String,
+    /// The number of levels as typed; `None` when the form had no such field.
+    max_depth: Option<String>,
 }
 
 impl MenuValues {
+    /// The values of a menu not yet made.
+    fn blank() -> Self {
+        Self {
+            max_depth: Some(Menu::named("", "").max_depth.to_string()),
+            label: String::new(),
+            machine_name: String::new(),
+            description: String::new(),
+        }
+    }
+
     fn of(menu: &Menu) -> Self {
         Self {
             label: menu.label.clone(),
             machine_name: menu.name.clone(),
             description: menu.description.clone(),
+            max_depth: Some(menu.max_depth.to_string()),
         }
     }
 
@@ -575,14 +589,21 @@ impl MenuValues {
             label: value("label"),
             machine_name: value("machine_name").trim().to_string(),
             description: value("description"),
+            max_depth: posted.get("max_depth").map(str::to_string),
         }
     }
 
-    fn fields(&self) -> MenuFields {
-        MenuFields {
+    /// What they ask for, and what is wrong with the number of levels when it is no
+    /// number.
+    fn fields(&self) -> (MenuFields, Option<Problem>) {
+        let levels = self.max_depth.as_deref().map(|typed| typed.trim().parse());
+        let fields = MenuFields {
             label: Some(self.label.clone()),
             description: Some(self.description.clone()),
-        }
+            max_depth: levels.clone().and_then(Result::ok),
+        };
+        let bad = matches!(levels, Some(Err(_))).then(menu_edit::depth_out_of_range);
+        (fields, bad)
     }
 }
 
@@ -643,6 +664,20 @@ async fn render_menu_form(
                 .weight(2),
         )
         .element(
+            "max_depth",
+            FormElement::input("number")
+                .title("Most levels")
+                .description(
+                    "How many levels deep links may nest, from 1 to 16. A menu with one level is \
+                     a flat list.",
+                )
+                .default_value(values.max_depth.clone().unwrap_or_default())
+                .attribute("min", "1")
+                .attribute("max", DEPTH_LIMIT.to_string())
+                .attribute("step", "1")
+                .weight(3),
+        )
+        .element(
             "op",
             FormElement::submit(if editing.is_some() {
                 "Save changes"
@@ -678,7 +713,7 @@ async fn add_menu_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_menu_form(&state, &session, &user, None, &MenuValues::default(), &[]).await
+    render_menu_form(&state, &session, &user, None, &MenuValues::blank(), &[]).await
 }
 
 /// Save the form of a menu: `editing`, or a new one.
@@ -689,19 +724,22 @@ async fn save_menu(
     editing: Option<&Menu>,
     posted: &PostedForm,
 ) -> Response {
-    const FIELDS: [&str; 3] = ["label", "machine_name", "description"];
+    const FIELDS: [&str; 4] = ["label", "machine_name", "description", "max_depth"];
     let mut values = MenuValues::posted(posted);
     if let Some(menu) = editing {
         // The name is shown and never changes, whatever was posted.
         values.machine_name.clone_from(&menu.name);
     }
-    let fields = values.fields();
+    let (fields, no_number) = values.fields();
     let problems = match editing {
         Some(_) => Ok(menu_edit::update_menu_problems(&fields)),
         None => menu_edit::create_menu_problems(state.db(), &values.machine_name, &fields).await,
     };
     let errors = match problems {
-        Ok(problems) => in_order(as_errors(state, user, problems).await, &FIELDS),
+        Ok(mut problems) => {
+            problems.extend(no_number);
+            in_order(as_errors(state, user, problems).await, &FIELDS)
+        }
         Err(e) => return unread(&e),
     };
     let form_state =
@@ -761,7 +799,7 @@ async fn require_stored_menu(
     }
 }
 
-/// The form that changes a menu's label and description.
+/// The form that changes a menu.
 ///
 /// GET /admin/structure/menus/{menu}/edit
 async fn edit_menu_form(
@@ -777,7 +815,7 @@ async fn edit_menu_form(
     render_menu_form(&state, &session, &user, Some(&menu), &values, &[]).await
 }
 
-/// Change a menu's label and description.
+/// Change a menu.
 ///
 /// POST /admin/structure/menus/{menu}/edit
 async fn edit_menu_submit(
@@ -974,6 +1012,30 @@ async fn cancel_link(state: &AppState, user: &User, href: &str) -> String {
     )
 }
 
+/// The links beside the controls of a link's form, as HTML.
+struct FormLinks {
+    /// Back to the menu, beside the button.
+    cancel: String,
+    /// To the menu's own form, where its levels are set, beside the parent.
+    settings: String,
+}
+
+/// How many levels `menu` has and the way to its form, which sets them.
+async fn settings_link(state: &AppState, user: &User, menu: &Menu) -> String {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+    let levels = menu.max_depth.to_string();
+    format!(
+        r#"<p class="form-item__description">{} <a href="{BASE}/{}/edit">{}</a></p>"#,
+        text.html(
+            "Most levels in this menu: {levels}.",
+            &[("levels", &levels)]
+        ),
+        tera::escape_html(&menu.name),
+        text.html("Menu settings", &[])
+    )
+}
+
 /// The add and edit form, filled with `values`. `parents` are the links the
 /// parent select offers, already without the edited link's own subtree.
 fn link_form(
@@ -981,7 +1043,7 @@ fn link_form(
     editing: bool,
     parents: Vec<(String, String)>,
     values: &LinkValues,
-    cancel: String,
+    links: FormLinks,
 ) -> crate::form::Form {
     // The empty choice is the top level. The select draws its own empty
     // choice too, since the field is optional; both post the same value.
@@ -1004,8 +1066,8 @@ fn link_form(
                 .title("Path")
                 .description(
                     "A path of this site beginning with /, such as /about, or a whole address \
-                     beginning with https://, http:// or mailto:. A path that does not resolve \
-                     is saved and returns 404 when followed, so check it.",
+                     beginning with https://, http://, mailto: or tel:. A path that does not \
+                     resolve is saved and returns 404 when followed, so check it.",
                 )
                 .default_value(values.path.clone())
                 .attribute("spellcheck", "false")
@@ -1022,6 +1084,7 @@ fn link_form(
                      its own descendants are not offered.",
                 )
                 .default_value(values.parent_id.clone())
+                .suffix(links.settings)
                 .weight(2),
         )
         .element(
@@ -1051,7 +1114,7 @@ fn link_form(
             } else {
                 "Create link"
             })
-            .suffix(cancel)
+            .suffix(links.cancel)
             .weight(10),
         )
 }
@@ -1083,8 +1146,11 @@ async fn render_form(
         .into_iter()
         .map(|p| (p.id.to_string(), p.label))
         .collect();
-    let cancel = cancel_link(state, user, &format!("/admin/structure/menus/{menu_name}")).await;
-    let form = link_form(&action, link_id.is_some(), parents, values, cancel);
+    let links = FormLinks {
+        cancel: cancel_link(state, user, &format!("/admin/structure/menus/{menu_name}")).await,
+        settings: settings_link(state, user, menu).await,
+    };
+    let form = link_form(&action, link_id.is_some(), parents, values, links);
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
