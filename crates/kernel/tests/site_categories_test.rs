@@ -1342,8 +1342,7 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
         a.on(app().state.gather().register_query(query.clone()))
             .await
             .expect("register the gather");
-        let router =
-            trovato_kernel::routes::feed::build_feed_router(std::slice::from_ref(&query));
+        let router = trovato_kernel::routes::feed::build_feed_router(std::slice::from_ref(&query));
         for path in ["feed.xml", "feed.atom"] {
             let (status, body) = serve(&a, router.clone(), &format!("/s8feed{m}/{path}")).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
@@ -1382,7 +1381,12 @@ fn about_tags_of(answer: &str, site: &Site) -> String {
         .split("\", \"")
         .filter(|w| w.contains(&site.machine) && w.contains("tag"))
         .collect();
-    assert_eq!(said.len(), 1, "one warning about {}: {answer}", site.machine);
+    assert_eq!(
+        said.len(),
+        1,
+        "one warning about {}: {answer}",
+        site.machine
+    );
     said[0].to_string()
 }
 
@@ -1465,10 +1469,7 @@ fn an_old_set_imported_without_a_site_leaves_other_sites_tags_alone() {
         .await;
 
         // Since then everybody renamed, and B took the parent away.
-        for (site, tag, label) in [
-            (&network, on_main, "Main now"),
-            (&b, theirs, "B now"),
-        ] {
+        for (site, tag, label) in [(&network, on_main, "Main now"), (&b, theirs, "B now")] {
             site.on(app().state.categories().update_tag(
                 tag,
                 UpdateTag {
@@ -1481,7 +1482,9 @@ fn an_old_set_imported_without_a_site_leaves_other_sites_tags_alone() {
             .await
             .unwrap();
         }
-        b.on(Tag::set_parents(&app().db, theirs, &[])).await.unwrap();
+        b.on(Tag::set_parents(&app().db, theirs, &[]))
+            .await
+            .unwrap();
         app().state.clear_local_caches().await;
 
         for dry_run in [true, false] {
@@ -1578,17 +1581,16 @@ fn a_set_naming_a_category_the_site_lacks_says_how_to_give_it() {
             .await
             .expect_err("the site has no such category")
             .to_string();
-        let command = format!(
-            "trovato site adopt-template {} category {id}",
-            site.machine
-        );
+        let command = format!("trovato site adopt-template {} category {id}", site.machine);
         assert!(refused.contains(&command), "{refused}");
         // Doing what it says is enough.
         site_templates::adopt(&app().db, &site.machine, "category", &id, false)
             .await
             .expect("adopt it");
         app().state.clear_local_caches().await;
-        import(&site, set.path(), false).await.expect("now it loads");
+        import(&site, set.path(), false)
+            .await
+            .expect("now it loads");
         assert_eq!(tags_on(&site, &id).await, ["Old"]);
         // A category nobody has is not to be adopted.
         let refused = import(&site, tag_file(&format!("no_{id}")).path(), false)

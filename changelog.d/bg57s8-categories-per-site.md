@@ -12,8 +12,12 @@ cannot change its category `stages`.
 **Breaking:** this upgrade needs planned downtime and a backup first: see
 `UPGRADING.md`. Every site shows after it what it showed before. SQL of your own
 that finds a category by its machine name alone has to name the site.
-`trovato config export` without `--site` writes the main site's categories and tags
-only.
+
+**`trovato config export` without `--site` writes the main site's content only**, of
+every kind: it wrote every site's items, aliases, menu links, tiles and files, and no
+install could load the set. It names each other site with the command that exports it.
+An install of one site exports what it did. `trovato config import` without `--site`
+leaves a tag stored on another site as it is, with a warning for each site.
 
 A config import that would give two tags of a category one slug is refused before
 it writes anything, dry run included. It used to stop half way with an error of the

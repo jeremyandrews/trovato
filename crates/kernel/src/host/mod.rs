@@ -32,6 +32,7 @@ pub mod user;
 mod variables;
 pub mod vocabulary;
 pub mod vote;
+mod with_names;
 
 use std::ops::Range;
 

@@ -97,7 +97,7 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/host/sql_scope_tests.rs",
-                3,
+                2,
                 "the statements the host rewrites to the site's own types",
             ),
             (
@@ -153,13 +153,9 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/config_storage/yaml.rs",
-                1,
-                "the names of an import that only other sites have, for a warning",
-            ),
-            (
-                "crates/kernel/src/routes/lock.rs",
-                1,
-                "whether the request's site has the category, by its tenant id",
+                2,
+                "the names of an import that only other sites have, for a warning; and the main \
+                 site's, for the command that copies one",
             ),
             (
                 "crates/kernel/src/host/db.rs",
@@ -168,7 +164,7 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/host/sql_scope_tests.rs",
-                7,
+                8,
                 "the statements the host rewrites to one site's categories",
             ),
             (

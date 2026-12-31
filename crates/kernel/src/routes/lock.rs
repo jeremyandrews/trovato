@@ -23,8 +23,9 @@ pub struct LockRequest {
 /// Allowed entity types for content locking.
 ///
 /// Prevents arbitrary strings from being used as entity types, which could
-/// pollute the editing_lock table or be used for denial-of-service.
-const ALLOWED_ENTITY_TYPES: &[&str] = &["item", "category", "comment", "media"];
+/// pollute the editing_lock table or be used for denial-of-service. Each is an
+/// item, whose id names one thing on the whole install: a lock names no site.
+const ALLOWED_ENTITY_TYPES: &[&str] = &["item", "comment", "media"];
 
 /// Maximum length for entity_id to prevent storage abuse.
 const MAX_ENTITY_ID_LENGTH: usize = 200;
@@ -152,7 +153,7 @@ async fn break_lock(
 
     // On a site's own host the permission reaches that site's locks: the lock
     // of something that is not there answers as one that is not held.
-    match belongs_here(&state, &payload.entity_type, &payload.entity_id).await {
+    match belongs_here(&state, &payload.entity_id).await {
         Ok(true) => {}
         Ok(false) => {
             return AppError::with_status(StatusCode::NOT_FOUND, "No lock found").into_response();
@@ -180,23 +181,20 @@ async fn break_lock(
 
 /// Whether the entity a lock names is the request's site's: always so off a
 /// site's own host. A media item and a comment are items.
-async fn belongs_here(state: &AppState, entity_type: &str, id: &str) -> anyhow::Result<bool> {
+async fn belongs_here(state: &AppState, id: &str) -> anyhow::Result<bool> {
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(true);
     };
-    let query = if entity_type == "category" {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM category WHERE id = $1 AND tenant_id = $2)",
-        )
-        .bind(id.to_string())
-    } else {
-        let Ok(id) = id.parse::<uuid::Uuid>() else {
-            return Ok(false);
-        };
+    let Ok(id) = id.parse::<uuid::Uuid>() else {
+        return Ok(false);
+    };
+    Ok(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2)")
             .bind(id)
-    };
-    Ok(query.bind(site).fetch_one(state.db()).await?)
+            .bind(site)
+            .fetch_one(state.db())
+            .await?,
+    )
 }
 
 /// Whether the request body is a URL-encoded form (ignoring a `charset` parameter).
@@ -306,7 +304,14 @@ mod tests {
             );
         }
         // A category's name repeats between sites and a lock names no site.
-        for invalid in &["", "admin", "../../etc", "user", "category", "anything_else"] {
+        for invalid in &[
+            "",
+            "admin",
+            "../../etc",
+            "user",
+            "category",
+            "anything_else",
+        ] {
             assert!(
                 !ALLOWED_ENTITY_TYPES.contains(invalid),
                 "{invalid} should be rejected"

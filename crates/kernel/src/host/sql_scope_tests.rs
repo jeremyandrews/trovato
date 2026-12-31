@@ -449,10 +449,7 @@ fn off_a_site_host_only_the_categories_are_one_sites() {
             "{write}"
         );
     }
-    for refused in [
-        "TABLE category",
-        "UPDATE category SET tenant_id = $1",
-    ] {
+    for refused in ["TABLE category", "UPDATE category SET tenant_id = $1"] {
         assert!(scope_categories(refused, SITE).is_err(), "{refused}");
     }
 }
@@ -475,7 +472,13 @@ fn a_name_a_with_query_defines_is_not_the_table() {
         Ok(Scoped::Rewritten { sql, .. }) => Some(sql),
         Err(e) => panic!("refused ({e}): {sql}"),
     };
-    for name in ["category", "category_tag", "item_type", "item", "group_stats"] {
+    for name in [
+        "category",
+        "category_tag",
+        "item_type",
+        "item",
+        "group_stats",
+    ] {
         for shape in [
             "WITH NAME AS (SELECT 1 AS id) SELECT id FROM NAME",
             "WITH NAME AS (SELECT 1 AS id) SELECT n.id FROM (SELECT id FROM NAME) AS n",

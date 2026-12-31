@@ -987,7 +987,16 @@ one on every site that has it, and each is the site's alone.
   tags. `stages` is not replaced, and a category that belongs to a group is not
   copied.
 - **Commands without a site mean the main site's.** `trovato config export` writes
-  the main site's categories and tags; each site's are exported with `--site`.
+  the main site's content of every kind and names each other site with the command
+  that exports it; `trovato config import` leaves a tag of another site as it is, with
+  a warning. Give each site its own folder:
+
+  ```sh
+  trovato config export config
+  trovato config export config-jibnotes --site jibnotes
+  ```
+
+  Neither is a backup of the install: that is a copy of the database and the files.
 - **Deleting a site** takes its categories along. It is refused, as before, while
   the site has an item, and a tag is one.
 

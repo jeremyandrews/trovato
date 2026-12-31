@@ -53,6 +53,7 @@ use super::{
 };
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::tile::Tile;
 use crate::models::tile_store;
 use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
@@ -489,7 +490,9 @@ async fn clean_stale_yml_files(
     Ok(())
 }
 
-/// Export all config entities to YAML files in the given directory.
+/// Export config entities to YAML files in the given directory: in a site's scope
+/// that site's own, and otherwise the main site's and the network's, with a warning
+/// for each other site naming the command that exports it.
 ///
 /// All exported files use the `.yml` extension. When `clean` is true, removes
 /// stale config files (both `.yml` and `.yaml`) from the directory *after*
@@ -538,7 +541,8 @@ pub async fn export_config(
     // rows warns once.
     let mut undeclared: HashSet<(String, String)> = HashSet::new();
 
-    // An export of one site (`--site`) writes that site's own rows alone.
+    // An export of one site (`--site`) writes that site's own rows alone, and
+    // any other the main site's.
     let site = crate::tenant_scope::site_host_tenant();
     for entity_type in &order {
         let entity_type = entity_type.as_str();
@@ -556,6 +560,8 @@ pub async fn export_config(
                 &mut result.warnings,
             )
             .await?;
+        } else {
+            entities = of_the_main_site(storage, pool, entity_type, entities).await?;
         }
 
         let mut count = 0usize;
@@ -694,6 +700,12 @@ pub async fn export_config(
         result
             .warnings
             .push(format!("failed to clean stale files: {e}"));
+    }
+
+    if site.is_none() {
+        result
+            .warnings
+            .extend(exports_of_other_sites(pool, dir).await?);
     }
 
     if result.total() == 0 {
@@ -917,6 +929,8 @@ async fn import_set(
     if let Some(site) = site {
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
+    } else {
+        leave_other_sites_tags(pool, dir, &mut parsed, &mut result.warnings).await?;
     }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
@@ -2016,6 +2030,103 @@ async fn site_rows(
         .collect())
 }
 
+/// Of `entities`, the ones an export of no named site writes: the main site's rows
+/// and the network's, never one another site holds. What they refer to is among
+/// them, so that a fresh install takes the set.
+async fn of_the_main_site(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    entity_type: &str,
+    entities: Vec<ConfigEntity>,
+) -> Result<Vec<ConfigEntity>> {
+    if entities.is_empty() || super::site::network_only(entity_type).is_some() {
+        return Ok(entities);
+    }
+    let keys: Vec<String> = entities.iter().map(ConfigEntity::id).collect();
+    let held = super::site::holders(storage, pool, entity_type, DEFAULT_TENANT_ID, &keys).await?;
+    Ok(entities
+        .into_iter()
+        .filter(|entity| !held.other_site.contains(&entity.id()))
+        .collect())
+}
+
+/// One line for each site but the main one, with the command that exports it: every
+/// site has content, its categories at least, and `dir` holds none of it.
+async fn exports_of_other_sites(pool: &PgPool, dir: &Path) -> Result<Vec<String>> {
+    let sites: Vec<String> =
+        sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id <> $1 ORDER BY machine_name")
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_all(pool)
+            .await
+            .context("failed to list the other sites")?;
+    let folder = dir
+        .file_name()
+        .map_or_else(|| "config".into(), |name| name.to_string_lossy());
+    Ok(sites
+        .into_iter()
+        .map(|site| {
+            let into = dir.with_file_name(format!("{folder}-{site}"));
+            format!(
+                "nothing of the site '{site}' is in this export: `trovato config export {} \
+                 --site {site}` exports it",
+                into.display()
+            )
+        })
+        .collect())
+}
+
+/// Take the tags stored on another site than the main one out of a set imported
+/// without `--site`, with a warning for each site: they stay as they are, as that
+/// site's categories do. A set holds such a tag when it was exported while every
+/// site's were in one list.
+async fn leave_other_sites_tags(
+    pool: &PgPool,
+    dir: &Path,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let Some(tags) = parsed.get_mut(entity_types::TAG) else {
+        return Ok(());
+    };
+    let ids: Vec<Uuid> = tags
+        .iter()
+        .filter_map(|pe| Some(pe.entity.as_tag()?.id))
+        .collect();
+    let elsewhere: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT tag.id, site.machine_name FROM category_tag_rows tag \
+         JOIN tenant site ON site.id = tag.tenant_id \
+         WHERE tag.id = ANY($1) AND tag.tenant_id <> $2",
+    )
+    .bind(&ids)
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites have the tags of the set")?
+    .into_iter()
+    .collect();
+    let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+    tags.retain(|pe| {
+        let site = pe.entity.as_tag().and_then(|tag| elsewhere.get(&tag.id));
+        if let Some(site) = site {
+            *left.entry(site).or_default() += 1;
+        }
+        site.is_none()
+    });
+    for (site, count) in left {
+        let (tags, stay) = if count == 1 {
+            ("tag", "stays as it is")
+        } else {
+            ("tags", "stay as they are")
+        };
+        warnings.push(format!(
+            "{count} {tags} of the set stored on the site '{site}' {stay}: `trovato config \
+             import {} --site {site}` imports that site's",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a gather in the set whose feed path, or derived Atom path, another
 /// gather's feed already declares or derives: the check the admin form runs
 /// ([`crate::gather::GatherService::feed_path_refusals`]), against the
@@ -2312,6 +2423,29 @@ async fn warn_of_other_sites_categories(
     Ok(())
 }
 
+/// The command that gives the site imported into a copy of the main site's category
+/// `id`: `None` for an import into no site, and when the main site has none, or one
+/// that belongs to an owner, which no site copies.
+async fn give_the_category(pool: &PgPool, id: &str) -> Option<String> {
+    let site = crate::tenant_scope::site_host_tenant()?;
+    let there: std::result::Result<bool, _> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM category \
+         WHERE tenant_id = $1 AND id = $2 AND owner_type IS NULL)",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .bind(id)
+    .fetch_one(pool)
+    .await;
+    if !there.unwrap_or(false) {
+        return None;
+    }
+    let names = site_machine_names(pool, &[site]).await;
+    Some(format!(
+        "trovato site adopt-template {} category {id}",
+        names.get(&site)?
+    ))
+}
+
 /// Resolve every reference the import set makes, against the set and then the
 /// database. Reads only — this runs before the first write so that an
 /// unresolvable reference aborts the whole import instead of silently skipping
@@ -2358,10 +2492,17 @@ async fn validate_references(
                     Ok(Some(_)) => {}
                     Ok(None) => failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),
-                        error: format!(
-                            "category '{}' not found in import set or database",
-                            tag.category_id
-                        ),
+                        error: match give_the_category(pool, &tag.category_id).await {
+                            Some(command) => format!(
+                                "the site has no category '{}', and the main site has one: give \
+                                 the site a copy with `{command}`, then import again",
+                                tag.category_id
+                            ),
+                            None => format!(
+                                "category '{}' not found in import set or database",
+                                tag.category_id
+                            ),
+                        },
                     }),
                     Err(e) => failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),

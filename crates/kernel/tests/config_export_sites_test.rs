@@ -318,26 +318,31 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
             String::from_utf8_lossy(bytes)
         );
     }
-    let about: Vec<&String> = said
-        .warnings
-        .iter()
-        .filter(|line| line.contains("--site harbour"))
-        .collect();
-    assert_eq!(about.len(), 1, "{:?}", said.warnings);
-    assert!(
-        about[0].contains("trovato config export "),
-        "it names the command: {about:?}"
-    );
+    assert_eq!(said.warnings.len(), 2, "{:?}", said.warnings);
+    for (line, site) in said.warnings.iter().zip(["harbour", "quiet"]) {
+        assert!(
+            line.contains("trovato config export ") && line.contains(&format!("--site {site}`")),
+            "it names the command: {line}"
+        );
+    }
 
     // The other site's own export has a row of every kind.
     let (_, own) = install.export(Some("harbour")).await;
     for name in &theirs {
         assert!(own.contains_key(name), "{name} is not in the site's export");
     }
-    assert_eq!(marked(&own, "main"), Vec::<String>::new());
+    // Beside them only what a new site is given: its copy of the main site's type.
+    assert_eq!(marked(&own, "main"), ["item_type.w2_main.yml"]);
 
-    // A fresh install takes the set and gives it back.
+    // A fresh install with the plugin enabled, whose permissions a role of the set
+    // holds, takes the set and gives it back.
     let fresh = Install::new("w2_fresh").await;
+    let status = format!("plugin_status.{PLUGIN}.yml");
+    let plugin = write_files(&BTreeMap::from([(status.clone(), after[&status].clone())]));
+    fresh
+        .import(plugin.path(), None)
+        .await
+        .expect("enable the plugin");
     let set = write_files(&after);
     fresh
         .import(set.path(), None)

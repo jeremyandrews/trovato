@@ -769,7 +769,11 @@ async fn run_files_command(action: FilesAction) -> Result<()> {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Export all config to YAML files.
+    /// Export the main site's config, or one site's, to YAML files.
+    ///
+    /// Without `--site` it writes the main site's content of every kind and
+    /// what the network has for every site, and names each other site with the
+    /// command that exports it. It is no backup of an install of several sites.
     Export {
         /// Output directory.
         #[arg(default_value = "config")]
@@ -3454,6 +3458,10 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         kind.1,
                         if replace {
                             String::new()
+                        } else if kind.0 == TemplateKind::Category && id == "stages" {
+                            " It holds the workflow stages, which are the main site's: no \
+                             command changes it."
+                                .to_string()
                         } else {
                             format!(" With --replace it is given the template's {parts}.")
                         }

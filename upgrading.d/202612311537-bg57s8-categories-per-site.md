@@ -1,5 +1,12 @@
 ## Every site has its own categories
 
+**`trovato config export` without `--site` no longer holds every site.** It writes the
+main site's content, of every kind. If you keep its output as a copy of an install of
+several sites, change that now: a database backup is the copy, and each site is
+exported with `--site`, into a folder of its own. The command prints one line for each
+other site, with the command that exports it. `--clean` removes from the folder what an
+earlier export wrote there for other sites. An install of one site exports what it did.
+
 **Who this affects:** every install. This upgrade needs **planned downtime**, and
 there is no way back without a backup. A single site install looks and works as
 before afterwards.
@@ -30,29 +37,40 @@ every site at once. Now each site has its own:
   `trovato site adopt-template <site> category <id>`.
 - The workflow stages are the main site's, as before. A site cannot change or delete
   its category `stages`.
-- **`trovato config export` without `--site` writes the main site's categories and
-  tags only.** It wrote the tags of every site before. Export each site with `--site`.
-  A set exported before this release still imports: a tag stored on a site is
-  changed there, and a category that only another site has is made on the main site,
-  with a warning.
-- A config import that would give two tags of one category the same slug stops before
-  it writes anything, and names the file.
 - Deleting a category deletes the tags that site has in it. On the main site it took
   every site's before.
+- A config import that would give two tags of one category the same slug stops before
+  it writes anything, and names the file.
 
-**What happens to what you have.** Each site gets its own copy of every category it
-could use: those of the main site with no owner, and one that belongs to a group when
-the site has tags in it or the group is the site's. A site that has a category of the
-name keeps its own. Machine names, tags, items, gathers and stages do not change, and
-every page shows what it showed.
+**Sets exported before this release** still import:
 
-The migration checks first that every tag is in a category of its own site or of the
-main site, and stops with a list of those that are not, with nothing changed. No
-screen makes such a tag. With the version you had, delete each one or move it to a
-category of its site, and migrate again.
+- Without `--site`, the main site's tags are written. A tag stored on another site
+  stays as it is, with one warning for each site that says how many. It was changed
+  before. `--site` imports a site's tags into it. A category that only another site has
+  is made on the main site, with a warning.
+- With `--site`, into a site made after this upgrade, a set may name a category that
+  only the main site has now. The import stops before it writes anything and names the
+  command that gives the site the category:
+  `trovato site adopt-template <site> category <id>`. Run it and import again.
 
-**A plugin or script of your own** that reads the table `category` has to name the
-site: join a tag to its category by `tenant_id` and `category_id`, and write
-`ON CONFLICT (tenant_id, id)` in a plugin's migration. SQL a plugin runs through the
-host needs no change: it is answered with the site's categories, and off a site's
-host with the main site's.
+**What happens to what you have.** Machine names, tags, items, gathers and stages do
+not change, and every page shows what it showed. A site that has a category of a name
+keeps its own. Each site gets its own copy of:
+
+- every category of the main site that belongs to nobody;
+- a category of the main site that belongs to a group, when the site has a tag in it or
+  the group is the site's. **It does not get one that belongs to a group of another
+  site and holds none of its tags**; that stays on the main site alone;
+- a category that only another site has, when one of the site's own tags is in it. A
+  `config import` without `--site` could make such a tag, and no page of the site
+  showed it. The copy belongs to nobody when the group is another site's.
+
+**A plugin or script of your own.** A plugin cannot read or write the table `category`
+through the host, before or now, so a plugin's code needs no change. Its migrations and
+your own scripts can:
+
+- To add a category in a plugin's migration, write `ON CONFLICT DO NOTHING`. It works on
+  this release and on the ones before. `ON CONFLICT (id)` fails now, and
+  `ON CONFLICT (tenant_id, id)` works from this release on.
+- To join a tag to its category, compare `tenant_id` and `category_id` both. A
+  category's machine name alone finds one of each site.
