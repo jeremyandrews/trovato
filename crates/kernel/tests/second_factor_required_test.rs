@@ -586,7 +586,12 @@ fn an_expired_password_comes_before_the_factor() {
         browser.get("/").await.goes_to(TWO_FACTOR);
         browser.get("/user/profile").await.goes_to(TWO_FACTOR);
         assert!(is_held(&browser).await);
-        register_passkey(&mut browser).await;
+        // The proof is the password it has now (B674).
+        register_passkey_with(
+            &mut browser,
+            json!({"current_password": "a-brand-new-password-99"}),
+        )
+        .await;
         assert!(browser.signed_in().await);
         assert_eq!(browser.get("/").await.status, StatusCode::OK);
     });
@@ -925,8 +930,9 @@ fn the_last_app_stays_while_a_role_requires_a_factor() {
         assert_eq!(blocked.len(), 1);
         assert_eq!(blocked[0]["reason"], "second_factor_required");
 
-        // A passkey that works here is another one, so the app may go.
-        let passkey = register_passkey(&mut browser).await;
+        // A passkey that works here is another one, so the app may go. It is
+        // added with a code of the app (B674).
+        let passkey = register_passkey_with(&mut browser, json!({"code": factor.code(0)})).await;
         drop(passkey);
         let page = browser.get(TWO_FACTOR).await.html;
         let form = common::form_fields(&page, REMOVE_FORM);
@@ -1002,8 +1008,10 @@ fn two_removals_at_once_leave_a_factor() {
         // Two passkeys.
         let (account, _) = bound(app, "b353_race").await;
         let mut first = held(&account).await;
-        register_passkey(&mut first).await;
-        register_passkey(&mut first).await;
+        let mut passkey = register_passkey(&mut first).await;
+        // The role requires the first one now: it proves the account (B674).
+        let proof = passkey_proof(&mut first, &mut passkey, "add_passkey").await;
+        register_passkey_with(&mut first, json!({"passkey": proof})).await;
         let ids = passkey_ids(&account).await;
         assert_eq!(ids.len(), 2);
         let mut second = first.clone();

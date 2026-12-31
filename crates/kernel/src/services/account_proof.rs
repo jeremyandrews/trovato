@@ -402,9 +402,7 @@ pub fn required_message(proofs: &[ProofKind]) -> String {
             "Enter a code from your authenticator app, or a recovery code, to confirm that this \
              is your account.",
         ),
-        [ProofKind::Password] => {
-            text("Enter your current password to confirm that this is your account.")
-        }
+        [ProofKind::Password] => text("Current password is required."),
         [ProofKind::Password, ProofKind::Passkey] => text(
             "Enter your current password, or confirm with one of your passkeys, to show that \
              this is your account.",
@@ -499,10 +497,10 @@ async fn check_inner(
                 Err(refuse(Why::SignInAgain))
             };
         }
-        return Err(refuse(Why::Required));
+        return Err(refuse(required(state, user, &proofs).await));
     };
     if !proofs.contains(&kind) {
-        return Err(refuse(Why::Required));
+        return Err(refuse(required(state, user, &proofs).await));
     }
     match kind {
         ProofKind::Password => check_password(state, user, asking, &given.password)
@@ -522,6 +520,19 @@ async fn check_inner(
         ProofKind::RecentSignIn => return Err(refuse(Why::Required)),
     }
     Ok(proven(kind))
+}
+
+/// Why a request without the proof the account gives is refused. Where that
+/// proof is typed, the request counts in the account's `password` limit as a
+/// wrong one would: a missing password is a guess too.
+async fn required(state: &AppState, user: &User, proofs: &[ProofKind]) -> Why {
+    let typed = proofs
+        .iter()
+        .any(|p| matches!(p, ProofKind::Password | ProofKind::Code));
+    if typed && let Err(why) = count_attempt(state, user).await {
+        return why;
+    }
+    Why::Required
 }
 
 /// Count one typed password or code in the account's `password` limit, which
@@ -548,7 +559,7 @@ async fn refused_by_lock(state: &AppState, names: &[&str], ip: &str) -> Result<(
         if let Some(secs) = remaining {
             let minutes = (secs / 60 + 1).to_string();
             return Err(Why::Locked(crate::i18n::text(
-                "Too many wrong attempts. Try again in {minutes} minutes.",
+                "Account temporarily locked. Try again in {minutes} minutes.",
                 &[("minutes", &minutes)],
             )));
         }
@@ -570,8 +581,8 @@ async fn count_failure(state: &AppState, names: &[&str], ip: &str, kind: ProofKi
     }
     if locked {
         Why::Locked(crate::i18n::text(
-            "Too many wrong attempts. Try again in {minutes} minutes.",
-            &[("minutes", "15")],
+            "Account temporarily locked due to too many failed attempts.",
+            &[],
         ))
     } else {
         Why::Wrong(kind)
