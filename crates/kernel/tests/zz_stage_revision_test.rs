@@ -21,10 +21,12 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 mod common;
+use common::menu_links::{self, Link};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
 
 use trovato_kernel::gather::types::GatherQuery;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, Item, UpdateItem};
 use trovato_kernel::stage::review::resolution_from;
 use trovato_kernel::stage::{ConflictResolution, ConflictType};
@@ -2535,5 +2537,115 @@ fn the_latest_revision_reads_a_bounded_number_of_revisions() {
         }
         let read = revision_rows(&plan[0]["Plan"]);
         assert!(read <= 4.0, "{read} revision rows read: {plan:#}");
+    });
+}
+
+/// A stage converted after menu links are items: its link to a copy leads to the
+/// original, in the item, its revision and the reference index; its link to a
+/// copy it deletes goes, and what was under that one is at the top level. A link
+/// of another stage to the same copy keeps its address, as it did in the table.
+#[test]
+fn a_stage_converted_late_keeps_its_menu_links() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441ml").await;
+        let (user, _) = admin(app, "b441ml").await;
+        let now = chrono::Utc::now().timestamp();
+        let marker = unique();
+        let menu = format!("b441ml_{marker}");
+        let kept = page(app, LIVE_STAGE_ID, user, "b441 link kept").await;
+        let kept_copy = insert_copy(app, s, kept.id, user, "b441 link kept copy", now + 5).await;
+        let dropped = page(app, LIVE_STAGE_ID, user, "b441 link dropped").await;
+        let dropped_copy =
+            insert_copy(app, s, dropped.id, user, "b441 link dropped copy", now).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, 'item', $2, $3)",
+        )
+        .bind(s)
+        .bind(dropped_copy.to_string())
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let link = |path: String, stage_id: Uuid, parent_id: Option<Uuid>| Link {
+            parent_id,
+            stage_id,
+            ..Link::new(DEFAULT_TENANT_ID, &menu, &path, "b441 staged link")
+        };
+        let to_kept = link(format!("/item/{kept_copy}"), s, None);
+        // Written without dashes, so it is kept as an address.
+        let to_kept_plain = link(format!("/item/{}", kept_copy.simple()), s, None);
+        let elsewhere = link(format!("/item/{kept_copy}"), LIVE_STAGE_ID, None);
+        let to_dropped = link(format!("/item/{dropped_copy}"), s, None);
+        let under = link("/b441-under".to_string(), s, Some(to_dropped.id));
+        let pool = app.db.clone();
+        let name = menu.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE kind = 7 AND menu_name = $1",
+                "DELETE FROM menu WHERE name = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&name).execute(&pool).await;
+            }
+        });
+        menu_links::put(
+            &app.db,
+            &[
+                to_kept.clone(),
+                to_kept_plain.clone(),
+                elsewhere.clone(),
+                to_dropped.clone(),
+                under.clone(),
+            ],
+        )
+        .await;
+
+        let _: serde_json::Value =
+            sqlx::query_scalar("SELECT stage_set_aside_unconvertible_copies($1)")
+                .bind(s)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let report: serde_json::Value = sqlx::query_scalar("SELECT stage_retire_item_copies($1)")
+            .bind(s)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(report["menu_links_repointed"], 2, "{report}");
+
+        let stored: std::collections::BTreeMap<Uuid, (String, Option<Uuid>, bool)> =
+            sqlx::query_as::<_, (Uuid, String, Option<Uuid>, bool)>(menu_links::sql(
+                "SELECT l.id, l.written_path, l.parent_id, r.fields = i.fields \
+                 FROM {links} l JOIN item i ON i.id = l.id \
+                 JOIN item_revision r ON r.id = i.current_revision_id WHERE l.menu_name = $1",
+            ))
+            .bind(&menu)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, path, parent, same)| (id, (path, parent, same)))
+            .collect();
+        let original = format!("/item/{}", kept.id);
+        let expected = std::collections::BTreeMap::from([
+            (to_kept.id, (original.clone(), None, true)),
+            (to_kept_plain.id, (original, None, true)),
+            (elsewhere.id, (elsewhere.path.clone(), None, true)),
+            (under.id, (under.path.clone(), None, true)),
+        ]);
+        assert_eq!(stored, expected);
+        let mut refer: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT source_id FROM item_reference WHERE target_id = $1 AND field = 'link'",
+        )
+        .bind(kept.id)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        refer.sort();
+        let mut both = vec![to_kept.id, to_kept_plain.id];
+        both.sort();
+        assert_eq!(refer, both, "the original knows the links that lead to it");
     });
 }

@@ -20,13 +20,13 @@ sql = "select f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.
 count = 1
 sql = 'select count(*) from "item" where "item"."status" = ? and (((item.kind = ? and item.status = ?) or (item.kind = ? and exists (select ? from item_reference r join item src on src.id = r.source_id where r.target_id = item.id and r.tenant_id = item.tenant_id and src.tenant_id = item.tenant_id and r.stage_id = ? and src.stage_id = ? and not exists (select ? from group_type gt where gt.machine_name = src.type) and not exists (select ? from group_relationship gc where gc.target_type = ? and gc.target_id = src.id and gc.kind = ?) and (src.fields -> r.field -> ?) is null and (src.kind = ? and src.status = ?))))) and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ?'
 
-["spread_photo_grid_5.anonymous.cold".statements."select:menu_link:d2763d45"]
-count = 1
-sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || path)::uuid) order by menu_name asc, weight asc, title asc"
-
 ["spread_photo_grid_5.anonymous.cold".statements."select:role_permissions:fd553152"]
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
+
+["spread_photo_grid_5.anonymous.cold".statements."select:select:42b4dbac"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from (select l.id, l.menu_name, case when l.target_id is null then coalesce(l.uri, l.own_path, ?) when l.own_path = ? || l.target_id or exists (select ? from url_alias a where a.tenant_id = l.tenant_id and a.alias = l.own_path and a.stage_id = ? and a.source = ? || l.target_id) then l.own_path else coalesce((select a.alias from url_alias a where a.source = ? || l.target_id and a.tenant_id = l.tenant_id and a.stage_id = ? order by (a.language = (select g.id from language g where g.is_default)) desc, a.created desc, a.id desc limit ?), ? || l.target_id) end as path, l.title, l.parent_id, l.weight, l.hidden, l.plugin, l.stage_id, l.created, l.changed, l.tenant_id, coalesce(l.own_path, l.uri, ? || l.target_id, ?) as written_path, l.target_id, l.fields from (select i.id, i.menu_name, i.title, i.stage_id, i.created, i.changed, i.tenant_id, i.fields, i.status <> ? as hidden, i.fields->>? as own_path, i.fields->?->>? as uri, coalesce(i.fields->>?) as plugin, case when i.fields->?->>? ~* ? then (i.fields->?->>?)::uuid end as target_id, case when coalesce(i.fields->>?, i.fields->>?) ~ ? then coalesce(i.fields->>?, i.fields->>?)::uuid end as parent_id, coalesce(least(greatest(trunc(trovato_field_numeric(coalesce(i.fields->?->?, i.fields->?))), -?), ?), ?)::int as weight from item i where i.kind = ?) l) menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || written_path)::uuid) order by menu_name asc, weight asc, title asc, id asc"
 
 ["spread_photo_grid_5.anonymous.cold".statements."select:select:7a4936fa"]
 count = 1

@@ -15120,7 +15120,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
         for sql in [
             "UPDATE item SET title = 'edited on A' WHERE id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
-            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2 AND parent_id IS NOT NULL",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2 AND fields ? 'parent'",
             "DELETE FROM item WHERE kind = 7 AND tenant_id = $2",
             "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",
@@ -15213,9 +15213,9 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
-        // Its tiles are items too, in files of their own.
+        // Its tiles and menu links are items too, in files of their own.
         let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (6, 7)")
                 .bind(tenant_b)
                 .fetch_all(&app.db)
                 .await
@@ -15287,7 +15287,7 @@ fn an_import_with_no_site_keeps_every_id() {
             drop_items_of_type(&db, &format!("bg43b_type_{suffix}")).await;
             for sql in [
                 "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
-                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
+                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1 AND fields ? 'parent'",
                 "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1",
                 "DELETE FROM item WHERE id IN (SELECT media_id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
                 "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
@@ -15334,7 +15334,7 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
         let before = starter_ids(app, tenant_b).await;
         for sql in [
             "DELETE FROM url_alias WHERE tenant_id = $1",
-            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND parent_id IS NOT NULL",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND fields ? 'parent'",
             "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",

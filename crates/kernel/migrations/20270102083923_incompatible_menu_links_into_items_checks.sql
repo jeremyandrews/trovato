@@ -300,3 +300,71 @@ BEGIN
     RETURN TRUE;
 END;
 $$ LANGUAGE plpgsql;
+
+-- ---------------------------------------------------------------------------
+-- A stage that is converted late
+-- ---------------------------------------------------------------------------
+
+-- `stage_retire_item_copies` and `stage_set_aside_unconvertible_copies`
+-- (20261224000102, 20261224000100) are kept so that one stage can be converted
+-- again, and each has a statement on `menu_link`: the first leads the stage's
+-- links to an old copy to its original, the second takes them away. They do the
+-- same to the items, a link that changes with a new revision as every item, and
+-- nothing else in the two changes.
+DO $$
+DECLARE
+    body TEXT := pg_get_functiondef('stage_retire_item_copies(uuid)'::regprocedure);
+    old TEXT := substring(body FROM '        UPDATE menu_link SET path = original_path[^;]*;');
+BEGIN
+    IF old IS NULL THEN
+        RAISE EXCEPTION 'stage_retire_item_copies() is not the function this upgrade changes';
+    END IF;
+    -- The count is the links'.
+    EXECUTE replace(body, old, $new$        INSERT INTO item_reference (target_id, source_id, field, stage_id,
+                                    source_live_published, tenant_id)
+        SELECT original, l.id, 'link', l.stage_id, FALSE, l.tenant_id
+        FROM item l
+        WHERE l.kind = 7 AND l.tenant_id = c.tenant_id AND l.stage_id = c.stage_id
+          AND menu_link_written(l.fields) = ANY(copy_paths)
+        ON CONFLICT DO NOTHING;
+        WITH made AS (
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log,
+                                       tenant_id, retention_days)
+            SELECT gen_random_uuid(), l.id, l.author_id, l.title, l.status,
+                   l.fields || jsonb_build_object(
+                       'link', jsonb_build_object('target_item', original), '_path', original_path),
+                   EXTRACT(EPOCH FROM NOW())::BIGINT,
+                   'It leads to the original of a stage copy', l.tenant_id, l.retention_days
+            FROM item l
+            WHERE l.kind = 7 AND l.tenant_id = c.tenant_id AND l.stage_id = c.stage_id
+              AND menu_link_written(l.fields) = ANY(copy_paths)
+            RETURNING id, item_id, fields, created
+        )
+        UPDATE item l SET fields = made.fields, changed = made.created, current_revision_id = made.id
+        FROM made WHERE l.id = made.item_id;$new$);
+
+    body := pg_get_functiondef('stage_set_aside_unconvertible_copies(uuid)'::regprocedure);
+    old := substring(body FROM '            DELETE FROM menu_link WHERE[^;]*;');
+    IF old IS NULL THEN
+        RAISE EXCEPTION 'stage_set_aside_unconvertible_copies() is not the function this upgrade changes';
+    END IF;
+    -- What was under such a link is at the top level then, as the table had it.
+    EXECUTE replace(body, old, $new$            WITH made AS (
+                INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created,
+                                           log, tenant_id, retention_days)
+                SELECT gen_random_uuid(), l.id, l.author_id, l.title, l.status,
+                       l.fields - 'parent' - '_under', EXTRACT(EPOCH FROM NOW())::BIGINT,
+                       'The link it was under is deleted', l.tenant_id, l.retention_days
+                FROM item l JOIN item gone ON gone.id = menu_link_above(l.fields)
+                WHERE l.kind = 7 AND l.tenant_id = c.tenant_id
+                  AND gone.kind = 7 AND gone.tenant_id = c.tenant_id AND gone.stage_id = c.stage_id
+                  AND menu_link_written(gone.fields) = ANY(copy_paths)
+                RETURNING id, item_id, fields, created
+            )
+            UPDATE item l SET fields = made.fields, changed = made.created, current_revision_id = made.id
+            FROM made WHERE l.id = made.item_id;
+            DELETE FROM item
+            WHERE kind = 7 AND tenant_id = c.tenant_id AND stage_id = c.stage_id
+              AND menu_link_written(fields) = ANY(copy_paths);$new$);
+END
+$$;

@@ -1341,10 +1341,10 @@ fn the_generated_site_is_what_was_asked_for() {
         assert_eq!(
             count(
                 "SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
-                 WHERE i.kind <> 6"
+                 WHERE i.kind NOT IN (6, 7)"
             )
             .await,
-            // One of each post and one of each comment, beside the menu tiles'.
+            // One of each post and one of each comment, beside the menu tiles' and links'.
             i64::try_from(options.items + options.comments).unwrap()
         );
         assert_eq!(
