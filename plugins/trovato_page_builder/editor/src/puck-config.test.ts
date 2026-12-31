@@ -42,7 +42,7 @@ describe("the standard components, built from the registry", () => {
     expect(keys("Cta")).toEqual([
       "heading", "body", "buttonText", "buttonUrl", "variant", "background", "headingLevel", "lang",
     ]);
-    expect(keys("CardGrid")).toEqual(["columns", "variant", "cardHeadingLevel", "cards", "lang"]);
+    expect(keys("CardGrid")).toEqual(["columns", "variant", "cardHeadingLevel", "lens", "cards", "listing", "lang"]);
     expect(keys("Accordion")).toEqual(["allowMultiple", "items", "lang"]);
     expect(keys("ContentFeature")).toEqual([
       "title", "body", "imageUrl", "imageAlt", "imagePosition", "linkUrl", "linkText", "headingLevel", "lang",
@@ -66,7 +66,7 @@ describe("the standard components, built from the registry", () => {
     ]);
     const cards = (config.components.CardGrid.fields as Record<string, any>).cards;
     expect(cards.type).toBe("array");
-    expect(Object.keys(cards.arrayFields)).toEqual(["title", "body", "image_url", "image_alt", "link_url", "link_text"]);
+    expect(Object.keys(cards.arrayFields)).toEqual(["item", "title", "body", "image_url", "image_alt", "link_url", "link_text"]);
     expect(cards.arrayFields.body).toEqual({ type: "textarea" });
     expect(cards.defaultItemProps).toEqual({ title: "Card Title", body: "Card description." });
     expect(cards.getItemSummary).toBeUndefined();
@@ -88,7 +88,7 @@ describe("the standard components, built from the registry", () => {
     expect(d("Hero")).toEqual({ title: "Hero Title", variant: "standard", background: "", headingLevel: 2 });
     expect(d("Columns")).toEqual({ layout: "1/2+1/2", gapSize: "default" });
     expect(d("TextBlock")).toEqual({ content: "Write **Markdown** here." });
-    expect(d("CardGrid")).toEqual({ columns: 3, variant: "standard", cardHeadingLevel: 3, cards: [] });
+    expect(d("CardGrid")).toEqual({ columns: 3, variant: "standard", cardHeadingLevel: 3, lens: "card", cards: [] });
     expect(d("Cta")).toEqual({ heading: "Call to Action", variant: "inline", background: "", headingLevel: 2 });
     expect(d("Accordion")).toEqual({ allowMultiple: false, items: [] });
     expect(d("ContentFeature")).toEqual({ imagePosition: "left", headingLevel: 2 });

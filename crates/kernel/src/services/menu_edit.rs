@@ -19,10 +19,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::content::field_values::InvalidFieldValues;
 use crate::i18n::UiMessage;
 use crate::menu::link_path;
 use crate::models::menu::{MenuUses, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
+use crate::models::menu_link_store::PathTaken;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateMenuLink, Menu, MenuLink, UpdateMenuLink};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
@@ -361,7 +363,7 @@ pub async fn delete_menu(
     let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
     // A link being written holds the record until it is committed, so this
     // waits for it, and one written after waits for this and makes the record
-    // again (`menu_link_has_a_menu`).
+    // again (`menu_link_store::hold_menus`).
     let deleted = sqlx::query("DELETE FROM menu WHERE tenant_id = $1 AND name = $2")
         .bind(crate::tenant_scope::write_tenant())
         .bind(name)
@@ -549,17 +551,21 @@ fn write_error(error: anyhow::Error) -> MenuError {
     if let Some(why) = ParentProblem::of_error(&error) {
         return MenuError::Invalid(vec![parent_refused(why)]);
     }
-    let taken = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error)
-            .is_some_and(|e| e.is_unique_violation())
-    });
-    if taken {
-        MenuError::Invalid(vec![path_taken()])
-    } else {
-        MenuError::Failed(error)
+    if let Some(refused) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<InvalidFieldValues>())
+    {
+        // The tree: its menu allows no more levels, or no more links.
+        let problems = refused.0.iter().map(|e| Problem {
+            field: "parent_id",
+            message: e.message.clone().into(),
+        });
+        return MenuError::Invalid(problems.collect());
     }
+    if error.downcast_ref::<PathTaken>().is_some() {
+        return MenuError::Invalid(vec![path_taken()]);
+    }
+    MenuError::Failed(error)
 }
 
 /// Whether there is a menu `name` for a link to go in. On a site's own host it

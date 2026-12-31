@@ -200,10 +200,17 @@ pub(crate) async fn revoke_everywhere_in(
     Ok(revoked)
 }
 
-/// Record a committed role write as a content audit row.
-pub(super) async fn record_role(audit: &AuditTrail, action: &str, role_id: Uuid, name: &str) {
+/// Record a committed write to a role of `site` as a content audit row there.
+pub(super) async fn record_role(
+    audit: &AuditTrail,
+    site: Uuid,
+    action: &str,
+    role_id: Uuid,
+    name: &str,
+) {
     audit
-        .record(
+        .record_on(
+            site,
             action,
             "role",
             role_id,
@@ -213,14 +220,21 @@ pub(super) async fn record_role(audit: &AuditTrail, action: &str, role_id: Uuid,
         .await;
 }
 
-/// Record a committed change to a role's grants as a content audit row,
-/// unless it changed nothing.
-pub(super) async fn record_grants(audit: &AuditTrail, role_id: Uuid, name: &str, diff: &GrantDiff) {
+/// Record a committed change to the grants of a role of `site` as a content
+/// audit row there, unless it changed nothing.
+pub(super) async fn record_grants(
+    audit: &AuditTrail,
+    site: Uuid,
+    role_id: Uuid,
+    name: &str,
+    diff: &GrantDiff,
+) {
     if diff.is_empty() {
         return;
     }
     audit
-        .record(
+        .record_on(
+            site,
             "permissions",
             "role",
             role_id,
@@ -265,7 +279,14 @@ impl RoleService {
 
     /// Record a committed role write as a content audit row.
     async fn record_role(&self, action: &str, role_id: Uuid, name: &str) {
-        record_role(&self.inner.audit, action, role_id, name).await;
+        record_role(
+            &self.inner.audit,
+            crate::tenant_scope::write_tenant(),
+            action,
+            role_id,
+            name,
+        )
+        .await;
     }
 
     /// Write `role.permissions_changed` for `diff` (what a write on `tx`
@@ -295,7 +316,14 @@ impl RoleService {
     /// Record a committed change to a role's grants as a content audit row.
     async fn record_grants(&self, role_id: Uuid, change: Option<GrantChange>) {
         let Some(change) = change else { return };
-        record_grants(&self.inner.audit, role_id, &change.name, &change.diff).await;
+        record_grants(
+            &self.inner.audit,
+            crate::tenant_scope::write_tenant(),
+            role_id,
+            &change.name,
+            &change.diff,
+        )
+        .await;
     }
 
     /// Change a role's grants with `apply`, on one transaction that also
@@ -331,7 +359,14 @@ impl RoleService {
         self.inner.permissions.invalidate_all();
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         for role in roles {
-            record_grants(&self.inner.audit, role.role_id, &role.name, &role.diff).await;
+            record_grants(
+                &self.inner.audit,
+                crate::tenant_scope::write_tenant(),
+                role.role_id,
+                &role.name,
+                &role.diff,
+            )
+            .await;
         }
     }
 

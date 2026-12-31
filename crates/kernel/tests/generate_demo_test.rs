@@ -54,7 +54,7 @@ async fn site(pool: &sqlx::PgPool, host: &str) -> Site {
            count(*) FILTER (WHERE i.fields ?& ARRAY['field_place', 'field_conditions', \
              'field_position']), \
            count(*) FILTER (WHERE i.sticky = 1), \
-           (SELECT count(*) FROM category_tag t WHERE t.tenant_id = d.tenant_id), \
+           (SELECT count(*) FROM category_tag_rows t WHERE t.tenant_id = d.tenant_id), \
            COALESCE((SELECT max(c.depth) FROM comment c WHERE c.tenant_id = d.tenant_id), 0)::int, \
            COALESCE((SELECT max(a.value) FROM item_aggregate a JOIN item h ON h.id::text = a.key \
              WHERE a.name = 'comments' AND a.scope = 'public' \
@@ -182,7 +182,7 @@ fn the_demo_writes_seven_sites_once() {
             "{magazine:?}"
         );
         let misplaced: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM category_tag t JOIN category_tag_hierarchy h ON h.tag_id = t.id \
+            "SELECT count(*) FROM category_tag_rows t JOIN category_tag_hierarchy h ON h.tag_id = t.id \
              WHERE t.category_id = 'tags' AND h.tenant_id <> t.tenant_id",
         )
         .fetch_one(pool)
@@ -221,13 +221,13 @@ fn the_demo_writes_seven_sites_once() {
         );
 
         // The project site: a ten page `docs` menu and its three docs tiles.
-        let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM menu_link m WHERE m.tenant_id = d.tenant_id \
+        let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(common::menu_links::sql(
+            "SELECT (SELECT count(*) FROM {links} m WHERE m.tenant_id = d.tenant_id \
                AND m.menu_name = 'docs'), \
                (SELECT count(*) FROM tile_placement p JOIN item i ON i.id = p.tile_id \
                WHERE p.tenant_id = d.tenant_id AND i.fields->>'menu' = 'docs') \
              FROM tenant_domain d WHERE d.hostname = 'progetto.demo.test'",
-        )
+        ))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -292,8 +292,18 @@ fn the_demo_refuses_a_database_it_did_not_write() {
             ),
             (
                 "demorefusetag",
-                "INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
-                 VALUES (gen_random_uuid(), 'tags', 'Harbour', 0, 0, 0)",
+                "WITH r AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                                       created, log) \
+                            VALUES ('0b11b130-0000-7000-8000-000000000002', \
+                                    '0b11b130-0000-7000-8000-000000000001', \
+                                    '00000000-0000-0000-0000-000000000000', 'Harbour', 1, \
+                                    '{\"weight\": 0}', 0, 'seeded')) \
+                 INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
+                                   created, changed, fields, language, item_group_id, category_id) \
+                 VALUES ('0b11b130-0000-7000-8000-000000000001', \
+                         '0b11b130-0000-7000-8000-000000000002', 'tag', 'Harbour', \
+                         '00000000-0000-0000-0000-000000000000', 1, 0, 0, '{\"weight\": 0}', 'en', \
+                         '0b11b130-0000-7000-8000-000000000001', 'tags')",
             ),
         ] {
             let (_db, _uploads, app) = app(label).await;

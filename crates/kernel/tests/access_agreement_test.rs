@@ -379,7 +379,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                        WHERE group_id = ANY($2) OR target_id = ANY($2) \
                      UNION ALL SELECT 'stage_config', COUNT(*) FROM stage_config \
                        WHERE tag_id = ANY($2) \
-                     UNION ALL SELECT 'category_tag', COUNT(*) FROM category_tag \
+                     UNION ALL SELECT 'category_tag', COUNT(*) FROM category_tag_rows \
                        WHERE id = ANY($2) \
                      UNION ALL SELECT 'users', COUNT(*) FROM users WHERE id = ANY($2)",
                 )
@@ -1331,11 +1331,14 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
 
 /// The site rule's SQL and the group predicate agree with the rule on every
 /// kind (BG11 part 6): an item of a kind other than content is denied to
-/// every viewer the bypass does not admit, by the Kind step and by
+/// every viewer the bypass does not admit (but a profile, below), by the Kind step and by
 /// `access::sql::site_rule_sql` with the group predicate alike, whatever role
 /// grant for content the viewer holds and whatever a group grants them;
 /// content is decided as before. The items no one wrote are listed in a
 /// public group whose outsiders may view, update and delete its content.
+/// A profile (BG11 part 14) has a rule of its own, which those grants and that
+/// group open nothing of: its person sees and writes it, `administer users`
+/// does too, and `access user profiles` reads an active account's.
 /// Each item is loaded through `Item::find_by_ids`, so its facts carry the
 /// kind the database copied onto the row; the facts are gathered as
 /// `check_access` gathers them, and `check_access` is asked too.
@@ -1353,7 +1356,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let sfx = &sfx[sfx.len() - 10..];
         let made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
         // A type of each kind the registry seeds: content, comment, tag, form
-        // and profile.
+        // and profile, of which there is the installed type alone.
         let kinds: Vec<(String, i16)> = sqlx::query_as(
             "SELECT name, code FROM item_kind WHERE code BETWEEN 0 AND 4 ORDER BY code",
         )
@@ -1363,12 +1366,17 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         assert_eq!(kinds.len(), 5, "the five seeded kinds: {kinds:?}");
         let types: Vec<String> = kinds
             .iter()
-            .map(|(_, code)| format!("b6k{code}{sfx}"))
+            .map(|(_, code)| match code {
+                4 => "profile".to_string(),
+                _ => format!("b6k{code}{sfx}"),
+            })
             .collect();
         let group_t = format!("b6gr{sfx}");
         {
             let db = app.db.clone();
-            let mut all_types = types.clone();
+            // The accounts take their profiles along.
+            let mut all_types: Vec<String> =
+                types.iter().filter(|t| *t != "profile").cloned().collect();
             all_types.push(group_t.clone());
             let made = made.clone();
             let registry = Arc::clone(app.state.content_types());
@@ -1424,7 +1432,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                 assert!(failed.is_empty(), "cleanup failed:\n{}", failed.join("\n"));
             });
         }
-        for ((kind, _), t) in kinds.iter().zip(&types) {
+        for ((kind, _), t) in kinds.iter().zip(&types).filter(|(_, t)| *t != "profile") {
             ItemType::create(
                 &app.db,
                 CreateItemType {
@@ -1445,6 +1453,18 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let author = real_user(app, &made).await;
         let now = chrono::Utc::now().timestamp();
         let mut ids = Vec::new();
+        // An account has one profile: the viewers' own, two active accounts' and a
+        // blocked one's.
+        let (reader, writer) = (real_user(app, &made).await, real_user(app, &made).await);
+        let blocked = real_user(app, &made).await;
+        sqlx::query(
+            "UPDATE users SET status = CASE WHEN id = $2 THEN 0 ELSE 1 END WHERE id = ANY($1)",
+        )
+        .bind(vec![author, reader, writer, blocked])
+        .bind(blocked)
+        .execute(&app.db)
+        .await
+        .expect("block one account");
         // A comment is on an item, here one nobody but the administrator may
         // view (a tag, which no rule opens), so it is closed to them all; the
         // comments are made last, when there is one.
@@ -1453,6 +1473,12 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         for (kind, t) in comment_last {
             for status in [0_i16, 1] {
                 for by in [author, Uuid::nil()] {
+                    let by = match (kind, status, by.is_nil()) {
+                        (4, 0, false) => reader,
+                        (4, 0, true) => blocked,
+                        (4, _, true) => writer,
+                        _ => by,
+                    };
                     let id = Uuid::now_v7();
                     sqlx::query(
                         "INSERT INTO item (id, type, title, status, author_id, created, changed, \
@@ -1503,11 +1529,27 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                 "delete any content",
             ],
         )];
+        // No service puts a profile in a group, so the rows that say one is are
+        // written by hand: the rule must not go by them.
+        let whole = serde_json::to_value(&group_type.content_types).unwrap();
+        group_type
+            .content_types
+            .retain(|c| c.item_type != "profile");
         let groups = app.state.groups();
         groups
             .save_type(&group_type)
             .await
             .expect("save the group type");
+        sqlx::query(
+            "UPDATE group_type SET config = jsonb_set(config, '{content_types}', $2) \
+             WHERE machine_name = $1",
+        )
+        .bind(&group_t)
+        .bind(whole)
+        .execute(&app.db)
+        .await
+        .expect("list profiles in the group type");
+        app.state.items().group_rules().reload().await.unwrap();
         let group = groups
             .create_group(
                 &group_t,
@@ -1519,12 +1561,30 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
             .expect("create the group")
             .id;
         let mut grouped = BTreeSet::new();
-        for item in items.iter().filter(|i| i.author_id.is_nil()) {
+        // Every profile but the viewers' own is listed too.
+        let listed = |i: &&Item| i.author_id.is_nil() || (i.kind == 4 && i.author_id != author);
+        let (profiles, others): (Vec<_>, Vec<_>) =
+            items.iter().filter(listed).partition(|i| i.kind == 4);
+        for item in others {
             groups
                 .add_content(group, item.id)
                 .await
                 .expect("list the item in the group");
             grouped.insert(item.id);
+        }
+        for profile in profiles {
+            let listed = sqlx::query(
+                "INSERT INTO group_relationship SELECT (jsonb_populate_record(r, \
+                 jsonb_build_object('id', gen_random_uuid(), 'target_id', $2::uuid))).* \
+                 FROM group_relationship r WHERE group_id = $1 AND kind = 'content' LIMIT 1",
+            )
+            .bind(group)
+            .bind(profile.id)
+            .execute(&app.db)
+            .await
+            .expect("list the profile in the group");
+            assert_eq!(listed.rows_affected(), 1);
+            grouped.insert(profile.id);
         }
 
         let perms = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1591,11 +1651,22 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
             "the administrator",
             UserContext::administrator(author, Vec::new()),
         ));
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = perms(&["access user profiles"]);
+        viewers.push(("a visitor who reads profiles", visitor));
+        for permission in ["access user profiles", "administer users"] {
+            viewers.push((
+                permission,
+                UserContext::authenticated(author, perms(&[permission]))
+                    .with_roles(vec![AUTH.to_string()]),
+            ));
+        }
 
         let service = app.state.items();
         let mut failures = Vec::new();
         let mut checked = 0;
         let mut allowed_content = 0;
+        let mut allowed_profiles = 0;
         for (name, ctx) in &viewers {
             let viewer = ViewerFacts::of(ctx);
             for op in ["view", "edit", "update", "delete"] {
@@ -1610,6 +1681,12 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                 {
                     Some(group) => group.deciding_governed_rows(site.as_sql()),
                     None => format!("({})", site.as_sql()),
+                };
+                // Profiles are listed by a part of their own, which no group
+                // decides, where a listing asks for them.
+                let rule = match site.profile_sql() {
+                    Some((profiles, _)) => format!("({rule} OR {profiles})"),
+                    None => rule,
                 };
                 let admitted: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM item WHERE id = ANY($1) AND {rule} \
@@ -1655,7 +1732,19 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                             grouped.contains(&item.id)
                         ));
                     }
-                    if kind_code != 0 && !ctx.is_admin() && decided.allowed {
+                    if kind_code == 4 && !ctx.is_admin() {
+                        let opens = (ctx.authenticated && item.author_id == author)
+                            || *name == "administer users"
+                            || (op == "view"
+                                && item.author_id != blocked
+                                && ctx.permissions.iter().any(|p| p == "access user profiles"));
+                        if decided.allowed != opens {
+                            failures.push(format!(
+                                "{name}, {op} on a profile: {decided:?}, expected {opens}"
+                            ));
+                        }
+                        allowed_profiles += usize::from(decided.allowed);
+                    } else if kind_code != 0 && !ctx.is_admin() && decided.allowed {
                         failures.push(format!(
                             "{name}, {op}: an item of kind {kind_code} was allowed ({decided:?})"
                         ));
@@ -1671,6 +1760,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         // Content is still allowed where a grant reaches it, so the agreement
         // is not won by denying everything; the group's grant among them.
         assert!(allowed_content > 0, "no content item was allowed to anyone");
+        assert!(allowed_profiles > 0, "no profile was allowed to anyone");
         let listed_content = items
             .iter()
             .find(|i| i.kind == 0 && i.author_id.is_nil() && i.status == 0)

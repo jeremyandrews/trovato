@@ -25,6 +25,8 @@ CI, so trust them over your memory of the API.
 - `templates/` and `static/`: Tera templates and assets.
 - `docs/`: everything else; `docs/design/` holds the design records.
 - `changelog.d/`: one changelog fragment per pull request.
+- `upgrading.d/`: one file per upgrade note, until a release folds them into
+  `UPGRADING.md`.
 - `scripts/`: the local gate and the CI scripts.
 
 ## Commands
@@ -127,7 +129,8 @@ never a hand merge. The detail is in
 | `crates/kernel/tests/fixtures/stock_gather_sql.txt` | generated | Take `main`'s, then `UPDATE_GOLDEN=1 cargo test -p trovato-kernel --test gather_stock_sql_test`. |
 | `Cargo.lock` | generated | Take `main`'s, then `cargo update --workspace`. |
 | `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` `main`'s newest `suite` line stays last, and no number is raised ([rule](#hard-rules)). |
-| `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
+| `upgrading.d/` | append only | Cannot conflict: a new upgrade note is a file of its own ([rule](CONTRIBUTING.md#upgrade-notes)). |
+| `UPGRADING.md` | hand written | Move your branch's own entry to a note in `upgrading.d/`, then take `main`'s ([rule](CONTRIBUTING.md#when-you-merge-main)). |
 | `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
 | `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
 | `crates/kernel/src/tenant_scope/inventory.rs` | hand written | Keep both sides' entries, sorted by name, then `cargo test -p trovato-kernel --lib inventory`. |
@@ -147,6 +150,12 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
 - Every pull request adds one fragment under `changelog.d/`, never an edit to
   `CHANGELOG.md`, and writes `none` in it when no entry is needed
   ([CONTRIBUTING.md](CONTRIBUTING.md#changelog-entries)).
+- A change that an operator has to know about before upgrading adds a note under
+  `upgrading.d/`, never an entry in `UPGRADING.md`
+  ([CONTRIBUTING.md](CONTRIBUTING.md#upgrade-notes)).
+- An entry in `KNOWN-ISSUES.md` says what the problem is, who it affects and what
+  to do about it, in a few plain sentences. Leave out history, evidence and the
+  reasons for past decisions. Delete an entry when its problem is fixed.
 - A test owns whatever it creates and removes it, registering cleanup with
   `common::defer_cleanup` where it creates the thing, because the suite runs
   twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
@@ -259,7 +268,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `variables`: `get`, `set`
   - `vocabulary`: `add-tag`, `create-owned`, `find-tags`, `list-owned`
   - `vote`: `cast`, `retract`
-- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-file-scan`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-slot-text-translate`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
+- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-file-scan`, `tap-slot-form-human-check`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-slot-text-translate`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
 - Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `site_tables`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`

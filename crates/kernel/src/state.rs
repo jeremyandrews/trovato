@@ -1576,11 +1576,17 @@ impl AppState {
         let theme = Arc::new(theme);
 
         // Create form service
-        let forms = Arc::new(FormService::new(
-            db.clone(),
-            tap_dispatcher.clone(),
-            theme.clone(),
+        // The `form.human_check` slot (B317a): which forms ask an anonymous
+        // visitor for the check, and the provider that describes and verifies
+        // it. With the built in provider no form is marked.
+        let human_check = Arc::new(services::human_check::HumanCheck::new(
+            &config.slots,
+            config.human_check_forms.clone(),
         ));
+        let forms = Arc::new(
+            FormService::new(db.clone(), tap_dispatcher.clone(), theme.clone())
+                .with_human_check(human_check.clone()),
+        );
 
         // Create cache layer (Moka L1 + Redis L2)
         let cache = CacheLayer::new(redis.clone(), metrics.clone());
@@ -1650,6 +1656,31 @@ impl AppState {
         tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
+        // The human check provider's sources join the policy once, now that
+        // its plugin is loaded: a provider whose sources change needs a
+        // restart. A description the kernel refuses adds nothing, and the
+        // marked forms then refuse every anonymous submission.
+        let mut runtime = config.runtime.clone();
+        if human_check.provider().is_some() {
+            let asking = crate::tap::RequestState::new(
+                crate::tap::UserContext::anonymous(),
+                tap_services.clone(),
+            );
+            match human_check.describe(&tap_dispatcher, &asking).await {
+                Ok(widget) => {
+                    runtime.security_headers = runtime
+                        .security_headers
+                        .with_sources("script-src", &widget.csp.script_src)
+                        .with_sources("frame-src", &widget.csp.frame_src)
+                        .with_sources("connect-src", &widget.csp.connect_src);
+                }
+                Err(why) => warn!(
+                    reason = %why,
+                    "the human check provider gave no usable description at startup: the policy gains no sources"
+                ),
+            }
+        }
+
         // Create item service (needs tap_services for presave/insert/update taps).
         let items = Arc::new(ItemService::new(
             db.clone(),
@@ -1667,6 +1698,23 @@ impl AppState {
             groups.set_email(email.clone());
         }
         items.set_page_builder_components(page_builder_components.clone());
+        // A page builder gather reference's arguments are checked on save
+        // against the gather's own (B540), for a gather the writer may run:
+        // one they may not is treated as one that does not exist. Weak: the
+        // gather service holds the item service, so a strong handle here
+        // would keep both alive.
+        {
+            let gather = Arc::downgrade(&gather);
+            items.set_gather_arguments(Arc::new(
+                move |id: &str, writer: &crate::tap::UserContext| {
+                    gather
+                        .upgrade()?
+                        .get_query(id)
+                        .filter(|query| crate::gather::authorize_gather(writer, query).is_ok())
+                        .map(|query| query.definition.declared_arguments())
+                },
+            ));
+        }
         items.set_audit_trail(audit_trail.clone());
         items.set_field_kinds(field_kinds.clone());
         items.set_content_types((*content_types).clone());
@@ -2105,7 +2153,7 @@ impl AppState {
 
         let state = Self {
             inner: Arc::new(AppStateInner {
-                runtime: config.runtime.clone(),
+                runtime,
                 db,
                 db_pool_max_connections: config.database_max_connections,
                 probes: Arc::new(crate::routes::health::Probes::new(

@@ -11,7 +11,7 @@
 //! - `tap_categories_term_insert`, `_update` and `_delete` append
 //!   `{tap, term, committed}` to the `t.<id>` variable (the id without its
 //!   dashes: a `site_config` key holds 64 characters), where `committed`
-//!   says whether `category_tag` already held the write when the tap ran: the
+//!   says whether the tag item was already stored when the tap ran: the
 //!   tag with its label after an insert or update, no row after a delete.
 
 use serde_json::{Value, json};
@@ -74,15 +74,18 @@ pub fn tap_uninstall() -> Result<(), String> {
     lifecycle("uninstall")
 }
 
-/// The label `category_tag` holds for `id` now, `None` when it holds no row.
+/// The label tag `id` holds now, `None` when there is no such tag: the title
+/// of its tag item (BG11 part 13), or the label of a workflow stage, which
+/// stays a row of `category_tag`.
 fn stored_label(id: &str) -> Option<String> {
-    let raw = host::query_raw(
-        "SELECT label FROM category_tag WHERE id = $1::uuid",
-        &[json!(id)],
-    )
-    .ok()?;
-    let rows: Vec<Value> = serde_json::from_str(&raw).ok()?;
-    rows.first()?.get("label")?.as_str().map(str::to_string)
+    let read = |sql: &str| -> Option<String> {
+        let raw = host::query_raw(sql, &[json!(id)]).ok()?;
+        let rows: Vec<Value> = serde_json::from_str(&raw).ok()?;
+        rows.first()?.get("label")?.as_str().map(str::to_string)
+    };
+    read("SELECT title AS label FROM item WHERE id = $1::uuid AND kind = 2").or_else(|| {
+        read("SELECT label FROM category_tag WHERE id = $1::uuid AND category_id = 'stages'")
+    })
 }
 
 /// The variable a tag's calls are recorded in.

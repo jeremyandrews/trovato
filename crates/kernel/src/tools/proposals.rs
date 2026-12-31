@@ -24,6 +24,7 @@ use super::definition::Effect;
 use super::error::ToolError;
 use super::invoke::{Origin, declared_descriptor_of, invoke_origin, resolve_user};
 use super::principal::{Channel, Credential, Mode, Principal};
+use crate::access::profile::ADMINISTER_USERS;
 use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -117,6 +118,11 @@ pub struct Proposal {
     pub conversation_id: Option<Uuid>,
     pub scope: Option<String>,
     pub scope_id: Option<String>,
+    /// The profile it is about, itself or by a translation: its values are not for
+    /// everyone who reviews proposals. The database fills it in, and the row goes with
+    /// the profile.
+    #[serde(skip)]
+    pub profile_id: Option<Uuid>,
 }
 
 /// `SELECT <columns> FROM tool_proposal p JOIN users u ON u.id = p.user_id` and
@@ -127,7 +133,8 @@ macro_rules! select_proposal {
             "SELECT p.id, p.tool, p.input, p.user_id, u.name AS requester, p.credential_id, \
              p.credential_kind, p.channel, p.summary, p.details, p.effect, p.state, p.outcome, \
              p.created, p.decided_by, p.decided_at, p.expires, p.claimed_at, p.conversation_id, \
-             p.scope, p.scope_id FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
+             p.scope, p.scope_id, p.profile_id \
+             FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
             $tail
         )
     };
@@ -160,9 +167,22 @@ impl Proposal {
         }
     }
 
+    /// [`Self::display_input`] as the row of `person`'s decision keeps it.
+    fn recorded_input(&self, state: &AppState, person: Uuid) -> audit::Input {
+        audit::Input::new(
+            declared_descriptor_of(state, &self.tool)
+                .as_ref()
+                .map(|tool| &tool.input_schema),
+            self.display_input(state),
+            Some(person),
+        )
+    }
+
     /// Whether `viewer` may see, apply and reject this proposal: the person
     /// who asked, or anyone holding [`REVIEW_PERMISSION`]. An Assistant
     /// proposal belongs to its conversation's owner alone.
+    /// One about a profile is reviewed by who administers accounts, whom alone the
+    /// profile's values are for besides the person.
     pub fn reviewable_by(&self, viewer: &UserContext) -> bool {
         if !viewer.authenticated {
             return false;
@@ -170,7 +190,9 @@ impl Proposal {
         if self.user_id == viewer.id {
             return true;
         }
-        self.conversation_id.is_none() && viewer.can(REVIEW_PERMISSION)
+        self.conversation_id.is_none()
+            && viewer.can(REVIEW_PERMISSION)
+            && (self.profile_id.is_none() || viewer.can(ADMINISTER_USERS))
     }
 }
 
@@ -199,7 +221,7 @@ pub struct NewProposal<'a> {
     pub tool: &'a str,
     pub input: &'a Value,
     /// The input as the audit row may keep it (sensitive values replaced).
-    pub audit_input: Value,
+    pub audit_input: audit::Input,
     pub principal: &'a Principal,
     pub channel: Channel,
     pub summary: &'a str,
@@ -227,8 +249,8 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     sqlx::query(
         "INSERT INTO tool_proposal (id, tool, input, user_id, credential_id, credential_kind, \
          channel, summary, details, effect, state, created, expires, conversation_id, scope, \
-         scope_id, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'proposed', $11, \
-         $12, $13, $14, $15, $16)",
+         scope_id, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+         'proposed', $11, $12, $13, $14, $15, $16)",
     )
     .bind(new.id)
     .bind(new.tool)
@@ -301,11 +323,14 @@ pub struct Filter {
 /// The listing's `WHERE`, as one static string.
 macro_rules! proposal_filter {
     () => {
-        "WHERE ($1::text IS NULL OR p.state = $1) \
+        concat!(
+            "WHERE ($1::text IS NULL OR p.state = $1) \
          AND ($2::text IS NULL OR p.tool = $2) \
          AND ($3::text IS NULL OR p.channel = $3) \
          AND ($4::text IS NULL OR u.name ILIKE '%' || $4 || '%') \
-         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL))/*TENANT*/"
+         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL \
+              AND ($7 OR p.profile_id IS NULL)))/*TENANT*/"
+        )
     };
 }
 
@@ -330,13 +355,14 @@ pub async fn list(
     .bind(&filter.requester)
     .bind(viewer.id)
     .bind(all)
+    .bind(viewer.can(ADMINISTER_USERS))
     .fetch_one(pool)
     .await
     .context("failed to count proposals")?;
     let rows = sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(concat!(
         select_proposal!(""),
         proposal_filter!(),
-        " ORDER BY p.created DESC, p.id DESC LIMIT $7 OFFSET $8"
+        " ORDER BY p.created DESC, p.id DESC LIMIT $8 OFFSET $9"
     ))))
     .bind(&filter.state)
     .bind(&filter.tool)
@@ -344,6 +370,7 @@ pub async fn list(
     .bind(&filter.requester)
     .bind(viewer.id)
     .bind(all)
+    .bind(viewer.can(ADMINISTER_USERS))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -361,11 +388,12 @@ pub async fn list(
 pub async fn tool_names(pool: &PgPool, viewer: &UserContext) -> Result<Vec<String>> {
     sqlx::query_scalar(AssertSqlSafe(scoped(
         "SELECT DISTINCT p.tool FROM tool_proposal p \
-         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL))/*TENANT*/ \
-         ORDER BY p.tool LIMIT 500",
+         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL \
+                AND ($3 OR p.profile_id IS NULL)))/*TENANT*/ ORDER BY p.tool LIMIT 500",
     )))
     .bind(viewer.id)
     .bind(viewer.can(REVIEW_PERMISSION))
+    .bind(viewer.can(ADMINISTER_USERS))
     .fetch_all(pool)
     .await
     .context("failed to list the proposals' tools")
@@ -686,7 +714,7 @@ pub async fn reject(
         credential_id: None,
         credential_kind: Credential::Session.kind().to_string(),
         oauth_client_id: None,
-        input: proposal.display_input(state),
+        input: proposal.recorded_input(state, person),
         outcome: "rejected".to_string(),
         proposal_id: Some(proposal.id),
         duration_ms: 0,
@@ -730,7 +758,7 @@ pub async fn discard_open(state: &AppState, conversation_id: Uuid, by: Uuid) -> 
             credential_id: None,
             credential_kind: Credential::Session.kind().to_string(),
             oauth_client_id: None,
-            input: proposal.display_input(state),
+            input: proposal.recorded_input(state, by),
             outcome: "rejected".to_string(),
             proposal_id: Some(proposal.id),
             duration_ms: 0,

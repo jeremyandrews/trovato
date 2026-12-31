@@ -87,11 +87,7 @@ async fn build_app() -> TestApp {
     // so this order cannot deadlock with them.
     let mut lock = pool.begin().await.expect("begin fixture lock");
     for key in [BOOT_PLUGIN_LOCK, DENY_FIXTURE_LOCK] {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(key)
-            .execute(&mut *lock)
-            .await
-            .expect("take the fixture lock");
+        common::wait_for_key_in(&mut lock, key).await;
     }
     for plugin in [DENY_PLUGIN, GRANT_PLUGIN] {
         trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")

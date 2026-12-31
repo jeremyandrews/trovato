@@ -654,10 +654,10 @@ as navigation.
 ### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
-`menu_link` row of the stage, one resolves every link path's alias source, and
+menu link of the stage (an item of kind `menu_link`), one resolves every link path's alias source, and
 for a non-default language one more reads the translated and default titles. The
 result is held in a `moka` cache with a five-minute TTL, keyed by stage and
-language. A warm render runs no `menu_link`, `url_alias` or `item_translation`
+language. A warm render runs no menu link, `url_alias` or `item_translation`
 query; the per-viewer filter and the active flag are computed in memory.
 
 Every in-process write that changes the answer clears it: menu link create,
@@ -782,5 +782,5 @@ same macros as the hand written admin forms so the two cannot differ.
 The tap contract also declares `tap_theme` and `tap_preprocess_item`, which
 would let a plugin add template variables. The kernel does not dispatch either
 one. ROADMAP.md records them in its plugin served routes entry, and
-KNOWN-ISSUES.md gives the reason. Today a plugin adds to a page through its
+`crates/wit/kernel.wit` gives the reason. Today a plugin adds to a page through its
 `tap_item_view` output, through tiles, or through a gather.

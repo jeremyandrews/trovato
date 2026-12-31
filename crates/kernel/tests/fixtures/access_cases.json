@@ -4495,6 +4495,141 @@
     }
   },
   {
+    "name": "staged_link_hidden_from_who_may_follow_it",
+    "why": "A link on a stage is hidden from a signed in viewer who may view the page it names: its title is not public until it is published.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "review",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "link_on_a_public_stage_hidden_from_visitors",
+    "why": "The same on a stage anyone may preview: only Live opens a link to who may follow it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "preview",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "staged_link_seen_by_a_menu_editor",
+    "why": "The holder of the permission that changes the site's menus sees its staged links too.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 7,
+        "menu_permission": "administer site menus"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "review",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "link_administer"
+    }
+  },
+  {
     "name": "no_content_grant_changes_a_link",
     "why": "No grant on content reaches a menu link, not one named for its type.",
     "facts": {
@@ -5704,6 +5839,545 @@
     "expected": {
       "allowed": false,
       "step": "tile_deny"
+    }
+  },
+  {
+    "name": "profile_seen_by_its_person",
+    "why": "A person sees their own profile with no permission at all.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_own"
+    }
+  },
+  {
+    "name": "profile_of_a_blocked_account_seen_by_its_person",
+    "why": "A blocked account closes its profile to readers, not to the person it is of.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 4
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_own"
+    }
+  },
+  {
+    "name": "profile_edited_by_its_person",
+    "why": "A person changes their own profile.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_own"
+    }
+  },
+  {
+    "name": "profile_seen_by_a_reader_of_profiles",
+    "why": "access user profiles opens the profile of an active account, as it opens the account's page.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access user profiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_view"
+    }
+  },
+  {
+    "name": "profile_seen_by_a_visitor_who_may",
+    "why": "A site may give access user profiles to visitors.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access user profiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_view"
+    }
+  },
+  {
+    "name": "profile_of_a_blocked_account_closed_to_readers",
+    "why": "A blocked account's page is closed to a holder of access user profiles, and so is its profile.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access user profiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "profile_deny"
+    }
+  },
+  {
+    "name": "profile_not_edited_by_a_reader",
+    "why": "access user profiles reads and never writes.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access user profiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "profile_deny"
+    }
+  },
+  {
+    "name": "profile_of_a_blocked_account_seen_by_who_administers_accounts",
+    "why": "administer users opens every account's profile, a blocked one's included.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer users"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_administer"
+    }
+  },
+  {
+    "name": "profile_deleted_by_who_administers_accounts",
+    "why": "Who may delete the account may delete its profile, which goes with it.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer users"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "profile_administer"
+    }
+  },
+  {
+    "name": "profile_created_by_nobody",
+    "why": "The kernel makes a profile with its account; no permission creates one.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer users",
+          "create profile content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "profile_deny"
+    }
+  },
+  {
+    "name": "profile_content_grants_reach_no_profile",
+    "why": "A profile is no content: neither the grants of content nor a plugin's grant opens one.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "view any profile",
+          "view profile content",
+          "administer content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "profile_deny"
+    }
+  },
+  {
+    "name": "profile_on_an_internal_stage_closed_to_visitors",
+    "why": "The stage step holds first, as for content.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access user profiles",
+          "administer users"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "item_type": "profile",
+        "author_id": "00000000-0000-7000-8000-000000000010",
+        "published": true,
+        "kind": 4,
+        "account_active": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "profile_deny"
     }
   }
 ]

@@ -363,7 +363,49 @@ pub(crate) async fn plugin_data(context: &ExportContext<'_>, user_id: Uuid) -> P
         };
         errors.push(json!({"plugin": plugin, "error": reason}));
     }
+    add_rows_on_sites(context, user_id, &mut data, &mut errors).await;
     (data, errors)
+}
+
+/// Add to the audit log's data the rows the account left on sites as a network
+/// administrator. The rows themselves name nobody, so the plugin, which reads by
+/// account, does not find them; who left them is the kernel's own record, which
+/// no plugin reads. They are left out of an archive asked for on a site's own host:
+/// nobody is told there.
+async fn add_rows_on_sites(
+    context: &ExportContext<'_>,
+    user_id: Uuid,
+    data: &mut serde_json::Map<String, Value>,
+    errors: &mut Vec<Value>,
+) {
+    use crate::services::audit::AUDIT_LOG_PLUGIN;
+    let Some(Value::Array(sets)) = data.get_mut(AUDIT_LOG_PLUGIN) else {
+        return;
+    };
+    if crate::tenant_scope::write_tenant() != crate::models::tenant::DEFAULT_TENANT_ID {
+        return;
+    }
+    let rows: sqlx::Result<Vec<Value>> = sqlx::query_scalar(
+        "SELECT to_jsonb(e) FROM ( \
+           SELECT r.id, r.action, r.entity_type, n.entity_id, n.user_id, n.ip_address, \
+                  n.details, r.created \
+           FROM audit_network_actor n JOIN audit_log r ON r.id = n.row_id \
+           WHERE n.user_id = $1 ORDER BY r.created DESC, r.id) e",
+    )
+    .bind(user_id)
+    .fetch_all(&context.services.db)
+    .await;
+    match rows {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => sets.push(json!({"data_type": "audit_log", "records": rows})),
+        Err(error) => {
+            tracing::error!(%error, "failed to read a network administrator's rows on sites");
+            errors.push(json!({
+                "plugin": AUDIT_LOG_PLUGIN,
+                "error": "the rows left on sites could not be read",
+            }));
+        }
+    }
 }
 
 /// Write the version two document, fetching authored content one row at a time.
@@ -448,7 +490,14 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND /*NO_PROFILE*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+        ),
+        (
+            // What the person says about themselves, and in which languages.
+            "profile_fields",
+            "SELECT to_jsonb(entry) FROM (SELECT id,changed,language,fields FROM item WHERE ((author_id=$1 AND kind=4) \
+             OR (kind=8 AND host_id=(SELECT p.id FROM item p WHERE p.author_id=$1 AND p.kind=4))) \
+             AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY kind,language) entry",
         ),
         ("comments", crate::models::comment::EXPORT_SQL),
         (
@@ -464,6 +513,10 @@ pub(crate) async fn write_document(
         let query = query
             .replace("/*FILES*/", &crate::content::references::files_of("item"))
             .replace("/*WORDS*/", crate::content::kind::not_comment_predicate())
+            .replace(
+                "/*NO_PROFILE*/",
+                crate::content::profile_kind::NO_PROFILE_SQL,
+            )
             .replace(
                 "/*ON_SITE_COMMENT*/",
                 crate::models::comment::VOTE_IS_ON_SITE_SQL,
@@ -495,7 +548,7 @@ pub(crate) async fn write_document(
 }
 
 #[derive(Serialize, Deserialize)]
-struct Part {
+pub(crate) struct Part {
     uri: String,
     size: u64,
 }

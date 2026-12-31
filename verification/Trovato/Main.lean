@@ -17,7 +17,8 @@ item the viewer may view uses, or the comment rule's grant of a view of a
 published comment, or of their own to its signed in author, on an item the
 viewer may view, or its plugin's grant, or the menu link rule's grant of a
 view of an enabled link to who may follow it, or the translation rule's grants
-to who may view, edit or delete the original). The permission the menu link rule
+to who may view, edit or delete the original, or the profile rule's grant to the
+signed in person whose profile it is). The permission the menu link rule
 reads is the one the link itself names, and the one the translation rule reads
 itself is `translate content`.
 -/
@@ -86,6 +87,8 @@ def stepReads (op itemType : String) : AccessStep → String → Prop
   | .TagTermPermission, perm => tagTermReads op perm
   | .TileAdminister, perm => perm = ADMINISTER_SITE_TILES ∨ perm = ADMINISTER_SITE
   | .TranslationTranslate, perm => perm = TRANSLATE_CONTENT
+  | .ProfileAdminister, perm => perm = ADMINISTER_USERS
+  | .ProfileView, perm => perm = ACCESS_USER_PROFILES
   | _, _ => False
 
 /-- A media step reads only its own operation's permission: a delete allowed by the any step read `delete any media`, never `edit any media`, and an update allowed by the own step read `edit own media`, never `delete own media`. -/
@@ -229,12 +232,13 @@ def OriginalGrant (f : AccessFacts) (step : AccessStep) : Prop :=
     ∨ (step = .TranslationDelete ∧ f.operation = "delete" ∧ o.deletable = true))
 
 /-- When the menu link rule allows, either the viewer holds the permission the
-link names, or it is a view of an enabled link they may follow. -/
+link names, or it is a view of an enabled link on Live they may follow. -/
 theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
     ((step_link f).step = .LinkAdminister ∧ ∃ perm, f.item.menu_permission = some perm
         ∧ has_permission f.viewer perm = true)
     ∨ ((step_link f).step = .LinkFollow ∧ f.operation = "view"
-        ∧ f.item.published = true ∧ f.item.target_viewable = true) := by
+        ∧ f.item.published = true ∧ f.item.target_viewable = true
+        ∧ f.stage.is_live = true) := by
   unfold step_link at h ⊢
   split at h
   · simp [AccessDecision.deny] at h
@@ -252,7 +256,7 @@ theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
           split at h
           · rename_i hf; simp only [hf, ite_true]
             simp only [Bool.and_eq_true, beq_iff_eq] at hf
-            exact Or.inr ⟨rfl, hf.1.1, hf.1.2, hf.2⟩
+            exact Or.inr ⟨rfl, hf.1.1.1, hf.1.1.2, hf.1.2, hf.2⟩
           · simp [AccessDecision.deny] at h
 
 /-- When the tile rule allows, the step read a site permission the viewer
@@ -306,6 +310,34 @@ theorem step_translation_reads (f : AccessFacts) (h : (step_translation f).allow
             exact Or.inr ⟨o, ho, Or.inr (Or.inr ⟨rfl, hd.1, hd.2⟩)⟩
           · simp [AccessDecision.deny] at h
 
+/-- When the profile rule allows, either the step read a site permission the
+viewer holds, `administer users` or `access user profiles`, or it is the rule's
+one grant that reads none: the signed in person whose profile it is. -/
+theorem step_profile_reads (f : AccessFacts) (h : (step_profile f).allowed = true) :
+    (∃ perm, stepReads f.operation f.item.item_type (step_profile f).step perm
+        ∧ has_permission f.viewer perm = true)
+    ∨ ((step_profile f).step = .ProfileOwn
+        ∧ viewer_is_author f.viewer f.item.author_id = true) := by
+  unfold step_profile at h ⊢
+  split at h
+  · simp [AccessDecision.deny] at h
+  · rename_i hs; simp only [hs, Bool.false_eq_true, ite_false]
+    split at h
+    · simp [AccessDecision.deny] at h
+    · rename_i hop; simp only [hop, Bool.false_eq_true, ite_false]
+      split at h
+      · rename_i ho; simp only [ho, ite_true]; exact Or.inr ⟨rfl, trivial⟩
+      · rename_i ho; simp only [ho, Bool.false_eq_true, ite_false]
+        split at h
+        · rename_i ha; simp only [ha, ite_true]
+          exact Or.inl ⟨ADMINISTER_USERS, rfl, ha⟩
+        · rename_i ha; simp only [ha, Bool.false_eq_true, ite_false]
+          split at h
+          · rename_i hg; simp only [hg, ite_true]
+            simp only [Bool.and_eq_true] at hg
+            exact Or.inl ⟨ACCESS_USER_PROFILES, rfl, hg.2⟩
+          · simp [AccessDecision.deny] at h
+
 theorem viewer_has {p : Principal} {g : RoleGrants} {f : AccessFacts} {perm : String}
     (h : has_permission (f.for_principal p g).viewer perm = true) :
     perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
@@ -326,7 +358,7 @@ theorem any_held {p : Principal} {g : RoleGrants} {f : AccessFacts} {own : Bool}
   obtain ⟨gr, ⟨hm, ho⟩, hh⟩ := h
   exact ⟨_, ⟨gr, hm, ho, rfl⟩, viewer_has hh⟩
 
-/-- When a principal is allowed an item, either the one administrator bypass applied, or a group role or a plugin granted it, or the media rule granted the signed in author their own media item or an item using it that the viewer may view, or the comment rule granted a view of a published comment, or of their own to its signed in author, on an item the viewer may view, or a plugin's grant of another operation on a comment, or the tag rule granted a view of a published tag of a site wide category, a grant through the permission its category's owner declares or the owner plugin's grant, or the menu link rule granted the holder of the permission the link names, which the principal's roles grant within its token's scope, or a view of an enabled link to who may follow it, or the translation rule granted what the viewer may do with the original, or the step that allowed read a site permission that the principal's roles grant within its token's scope and that `may` allows. -/
+/-- When a principal is allowed an item, either the one administrator bypass applied, or a group role or a plugin granted it, or the media rule granted the signed in author their own media item or an item using it that the viewer may view, or the comment rule granted a view of a published comment, or of their own to its signed in author, on an item the viewer may view, or a plugin's grant of another operation on a comment, or the tag rule granted a view of a published tag of a site wide category, a grant through the permission its category's owner declares or the owner plugin's grant, or the menu link rule granted the holder of the permission the link names, which the principal's roles grant within its token's scope, or a view of an enabled link to who may follow it, or the translation rule granted what the viewer may do with the original, or the profile rule granted the signed in person their own profile, or the step that allowed read a site permission that the principal's roles grant within its token's scope and that `may` allows. -/
 theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) (facts : AccessFacts)
     (allowed : (decide p g facts).allowed = true) :
     ((decide p g facts).step = .Bypass ∧ p.bypassesAccess = true)
@@ -350,8 +382,11 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
     ∨ ((decide p g facts).step = .LinkAdminister ∧ ∃ perm, facts.item.menu_permission = some perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
     ∨ ((decide p g facts).step = .LinkFollow ∧ facts.operation = "view"
-        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
     ∨ OriginalGrant facts (decide p g facts).step
+    ∨ ((decide p g facts).step = .ProfileOwn
+        ∧ viewer_is_author (facts.for_principal p g).viewer facts.item.author_id = true)
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide p g facts).step perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
   let f := facts.for_principal p g
@@ -381,17 +416,20 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           ∧ ∃ perm, facts.item.menu_permission = some perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
       ∨ ((decide_item_access f).step = .LinkFollow ∧ facts.operation = "view"
-          ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+          ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
       ∨ OriginalGrant facts (decide_item_access f).step
+      ∨ ((decide_item_access f).step = .ProfileOwn
+          ∧ viewer_is_author f.viewer facts.item.author_id = true)
       ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide_item_access f).step perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true :=
     fun perm hs hh =>
-      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
-        ⟨perm, hs, viewer_has hh⟩))))))))))))))
+      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, hs, viewer_has hh⟩)))))))))))))))
   rw [allowed_iff_step] at allowed
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
   · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
-      | ⟨hdec, _⟩ | ⟨hdec, _⟩
+      | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
     · rw [hdec] at allowed; cases allowed
     · have hm : (step_media f).allowed = true := by
         rw [step_media_allowing, ← hdec]; exact allowed
@@ -436,6 +474,12 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
       rcases step_translation_reads f hm with ⟨perm, hs, hh⟩ | ho
       · rw [← hdec] at hs ⊢; exact site perm hs hh
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ho)))))))))))))
+    · have hm : (step_profile f).allowed = true := by
+        rw [step_profile_allowing, ← hdec]; exact allowed
+      rw [hdec]
+      rcases step_profile_reads f hm with ⟨perm, hs, hh⟩ | ho
+      · rw [← hdec] at hs ⊢; exact site perm hs hh
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ho))))))))))))))
   · obtain ⟨hdec, hadmin⟩ := step_bypass_some h
     exact Or.inl ⟨by rw [hdec]; rfl, hadmin⟩
   · rcases step_stage_some h with hdec | hdec <;> rw [hdec] at allowed <;> cases allowed
@@ -456,16 +500,16 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ha
       obtain ⟨perm, hs, hv⟩ := any_held ha'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
-        ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, by rw [hr]; exact hs, hv⟩)))))))))))))))
     · have ho' : (ROLE_GRANTS.filter (fun gr => gr.own == true)).any (fun gr =>
           has_permission f.viewer (gr.permission f.operation f.item.item_type)) = true := by
         have e : (fun gr : RoleGrant => gr.own == true) = (fun gr => gr.own) := by
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ho
       obtain ⟨perm, hs, hv⟩ := any_held ho'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
-        ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, by rw [hr]; exact hs, hv⟩)))))))))))))))
     · exact site VIEW_OWN_UNPUBLISHED (by rw [hr]; rfl) hv
     · rw [hr] at allowed; cases allowed
 
@@ -486,7 +530,8 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkAdminister
         ∧ ∃ perm, facts.item.menu_permission = some perm ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID)
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkFollow
-        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
     ∨ OriginalGrant facts (decide ⟨.Anonymous, t⟩ g facts).step
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide ⟨.Anonymous, t⟩ g facts).step perm
         ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID := by
@@ -494,6 +539,7 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     ⟨_, hb⟩ | ⟨hs, _⟩ | ⟨hs, _⟩ | ⟨_, _, ha⟩ | ⟨hs, _⟩ | ⟨hs, _, hh, hp⟩ | ⟨_, _, _, ha⟩
     | ⟨hs, hv, _⟩ | ⟨hs, _, hp, ho⟩ | ⟨hs, ho⟩ | ⟨hs, hg⟩ | ⟨hs, perm, hp, hu, _⟩ | ⟨hs, _, hp, ht⟩
     | ho
+    | ⟨_, ha⟩
     | ⟨perm, hs, hu, _⟩
   · simp [Principal.bypassesAccess, Principal.isAdmin, Principal.isAdminKind] at hb
   · exact Or.inl hs
@@ -510,6 +556,7 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     simpa [roleUnion, Principal.roles] using hu
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hp, ht⟩)))))))))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ho))))))))))
+  · simp [AccessFacts.for_principal, viewer_of, viewer_is_author] at ha
   · refine .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (⟨perm, hs, ?_⟩)))))))))))
     simpa [roleUnion, Principal.roles] using hu
 

@@ -28,10 +28,6 @@ sql = "select r.id, r.host_id, r.type as item_type, r.author_id, r.title, r.fiel
 count = 1
 sql = "select own, not own and exists (select ? from item_type c where c.type = $? and c.template) as template, type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings, kind from item_type_of($?)"
 
-["media_field_page.anonymous.cold".statements."select:menu_link:d2763d45"]
-count = 1
-sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || path)::uuid) order by menu_name asc, weight asc, title asc"
-
 ["media_field_page.anonymous.cold".statements."select:role_permissions:fd553152"]
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
@@ -39,6 +35,10 @@ sql = "select permission from role_permissions where role_id = $?"
 ["media_field_page.anonymous.cold".statements."select:select:821185de"]
 count = 1
 sql = "select * from (select p.id, p.machine_name, i.title as label, p.region, p.weight, (p.status = ? and i.status = ?)::int as status, i.stage_id, i.created, i.changed, p.tenant_id, p.tile_id, p.theme, p.conditions, i.type as item_type, i.fields, t.settings->?->>? as renderer from tile_placement p join item i on i.id = p.tile_id join lateral item_type_of(i.tenant_id, i.type) t on true) tile where theme in (?) and stage_id = $? and status = ? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || machine_name)::uuid) order by weight asc, label asc, id asc"
+
+["media_field_page.anonymous.cold".statements."select:select:8e1777e8"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from (select l.id, l.menu_name, case when l.target_id is null then coalesce(l.uri, l.own_path, ?) when l.own_path = ? || l.target_id or exists (select ? from url_alias a where a.tenant_id = l.tenant_id and a.alias = l.own_path and a.stage_id = ?) then l.own_path else coalesce((select a.alias from url_alias a where a.source = ? || l.target_id and a.tenant_id = l.tenant_id and a.stage_id = ? order by (a.language = (select g.id from language g where g.is_default)) desc, a.created desc, a.id desc limit ?), ? || l.target_id) end as path, l.title, l.parent_id, l.weight, l.hidden, l.plugin, l.stage_id, l.created, l.changed, l.tenant_id, coalesce(l.own_path, l.uri, ? || l.target_id, ?) as written_path, l.target_id, l.fields from (select i.id, i.menu_name, i.title, i.stage_id, i.created, i.changed, i.tenant_id, i.fields, i.status <> ? as hidden, i.fields->>? as own_path, i.fields->?->>? as uri, coalesce(i.fields->>?) as plugin, case when i.fields->?->>? ~* ? then (i.fields->?->>?)::uuid end as target_id, case when coalesce(i.fields->>?, i.fields->>?) ~ ? then coalesce(i.fields->>?, i.fields->>?)::uuid end as parent_id, coalesce(least(greatest(trunc(trovato_field_numeric(coalesce(i.fields->?->?, i.fields->?))), -?), ?), ?)::int as weight from item i where i.kind = ?) l) menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || written_path)::uuid) order by menu_name asc, weight asc, title asc, id asc"
 
 ["media_field_page.anonymous.cold".statements."select:select:94335ec2"]
 count = 1

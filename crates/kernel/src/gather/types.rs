@@ -352,6 +352,48 @@ impl QueryDefinition {
                 .any(|r| r.conditions.iter().any(names_item))
     }
 
+    /// The arguments this gather declares: every name a filter (top level
+    /// or grouped) or a relationship's condition reads as
+    /// [`ContextualValue::UrlArg`], the places a read resolves them. What a
+    /// page builder gather reference may give it (B540).
+    pub fn declared_arguments(&self) -> std::collections::BTreeSet<String> {
+        self.all_filters()
+            .into_iter()
+            .chain(self.relationships.iter().flat_map(|r| r.conditions.iter()))
+            .filter_map(|filter| match &filter.value {
+                FilterValue::Contextual(ContextualValue::UrlArg(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The ids an "as listed" sort orders by: the values of the first top
+    /// level `id` "in" filter on the base table, in their order, once each.
+    /// `None` when the gather has no such filter; read after contextual
+    /// values are resolved, so a contextual list gives its resolved ids.
+    pub fn listed_ids(&self) -> Option<Vec<Uuid>> {
+        let filter = self.filters.iter().find(|f| {
+            f.field == "id" && f.operator == FilterOperator::In && f.table_alias.is_none()
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        Some(
+            filter
+                .value
+                .as_uuid_list()
+                .into_iter()
+                .filter(|id| seen.insert(*id))
+                .collect(),
+        )
+    }
+
+    /// Whether the gather has the `id` "in" filter an "as listed" sort reads
+    /// ([`Self::listed_ids`]), its values fixed or contextual.
+    pub fn has_listed_ids(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| f.field == "id" && f.operator == FilterOperator::In && f.table_alias.is_none())
+    }
+
     /// Every filter, top level and grouped, to rewrite in place.
     pub fn all_filters_mut(&mut self) -> Vec<&mut QueryFilter> {
         let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
@@ -874,6 +916,13 @@ pub struct QuerySort {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_alias: Option<String>,
+
+    /// Order by position in the gather's `id` "in" filter values (fixed or
+    /// contextual) rather than by the field's value: a hand picked list in
+    /// the order its editor chose. Only with `field: "id"`; a gather with no
+    /// such filter is refused at save (`GatherService::validate_definition`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_listed: bool,
 }
 
 /// Sort direction.
@@ -1625,12 +1674,22 @@ pub const RECORD_GATHER_BASELINE_PERMISSION: &str = "access content";
 pub struct GatherEntityTable {
     /// The table a definition names in `base_table`.
     pub table: &'static str,
-    /// The permission a viewer needs to read it.
+    /// The permission a viewer needs to read it, off a site's own host
+    /// ([`Self::permission_here`]).
     pub permission: &'static str,
     /// Whether the table has a `stage_id` column. A table without one is read
     /// whole, whatever the definition's `stage_aware` says, as a plugin's own
     /// table is.
     pub staged: bool,
+}
+
+impl GatherEntityTable {
+    /// The permission a viewer needs to read it here: on a site's own host the
+    /// site's counterpart of the network's, as its admin screen takes there
+    /// ([`crate::models::role::permission_here`]).
+    pub fn permission_here(&self) -> &'static str {
+        crate::models::role::permission_here(self.permission)
+    }
 }
 
 /// Every [`GatherEntityTable`]. `GATHER_DENIED_TABLES` still wins over this list.
@@ -1690,7 +1749,7 @@ impl GatherQuery {
             .and_then(|access| access.permission.as_deref())
             .map(str::trim)
             .filter(|permission| !permission.is_empty());
-        let entity = gather_entity_table(&self.definition).map(|entity| entity.permission);
+        let entity = gather_entity_table(&self.definition).map(GatherEntityTable::permission_here);
         declared.or(entity).or_else(|| {
             let reads_items =
                 self.definition.record_type.is_none() && self.definition.base_table == "item";
@@ -2045,6 +2104,29 @@ mod tests {
         assert!(parsed.is_null());
     }
 
+    /// A gather's arguments are every `url_arg` a read resolves: in its
+    /// filters and in its relationships' conditions.
+    #[test]
+    fn declared_arguments_include_relationship_conditions() {
+        let query = gather(serde_json::json!({
+            "base_table": "item",
+            "filters": [
+                { "field": "status", "operator": "equals", "value": { "url_arg": "status" } }
+            ],
+            "relationships": [{
+                "name": "author",
+                "target_table": "users",
+                "local_field": "author_id",
+                "foreign_field": "id",
+                "conditions": [
+                    { "field": "name", "operator": "equals", "value": { "url_arg": "author" } }
+                ]
+            }]
+        }));
+        let names: Vec<String> = query.definition.declared_arguments().into_iter().collect();
+        assert_eq!(names, ["author", "status"]);
+    }
+
     #[test]
     fn filter_value_null_in_filter_deserializes() {
         // Matches the exact JSON from audit_log and comments plugin migrations
@@ -2265,6 +2347,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

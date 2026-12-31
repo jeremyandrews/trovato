@@ -898,8 +898,9 @@ parent lookup that a JSON array cannot give.
   `apply_row_effects` for every writer of a tag row, as the field index is
   written from `filter_values`. It is an index of the field, not a second
   source of truth: it can be recomputed from the fields, though no command
-  rebuilds it yet. Part 13 moves
-  the rows of `category_tag_hierarchy` into it and drops that table.
+  rebuilds it yet. Part 13 moved
+  the rows of `category_tag_hierarchy` into it and dropped that table, leaving
+  a view of that name over it.
 - The slug stays unique per category: a unique partial index on
   `(category_id, tenant_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
   `WHERE category_id IS NOT NULL` (only a tag has a category), reading both stored shapes (a bare value and the older
@@ -936,32 +937,79 @@ and field access for free, which fields on the account row do not.
 
 ### Shape
 
-- A profile is an item of the one type of kind `profile`, `profile`; a site
-  adds fields to it. A second type of kind `profile` is refused, so a user
-  has one profile, not one per type.
+- A profile is an item of the one type of kind `profile` its site has, `profile`.
+  The kernel ships the type, so every site has it, a site made later too, and it
+  is owned and edited as every shipped type is ([hosted
+  tenancy](hosted-tenancy.md), "What S5 built"): a site that adds a field, on
+  the screens or with a config import, gets a copy that is that site's alone. The
+  kernel's six notification fields stay in each copy. A second type of kind
+  `profile` is refused, in the catalogue and on a site, so a user has one
+  profile, not one per type.
 - It belongs to its user through `item.author_id`, with
   `UNIQUE (author_id) WHERE kind = 4`: exactly one profile per user. No new
   column.
-- Profiles are network wide, like the accounts they belong to: a profile
-  item is written with the network's default `tenant_id` and read through an
-  explicit network scope (`tenant_scope::network`), never the request's site
-  filter, so a user who registered on site A has the same profile on site B
-  and the unique index above holds network wide. A per site profile, if ever
-  wanted, is a later addition (a `tenant_id` in the key), not this part. `{op} own` permissions then mean what
-  they should: a user edits their own profile.
-- Created with the account, in the same transaction as the `users` row, by
-  `UserService::create_in` (registration, admin creation, bulk creation,
-  import, external login). The profile migration creates one for every
-  existing account, batched.
+- A profile belongs to its account's site: it carries the account's `tenant_id`
+  and is read with the ordinary site filter, like every item, so a profile
+  never shows on another site. An account belongs to one site too, so the
+  unique index above still means one profile per person. An account a new site
+  takes over takes its profile along, with all it holds: a value of a field the new
+  site's type does not have stays unread. (An earlier version of this page made
+  profiles network wide; that was written before accounts had a site.)
+- Created with the account, in the same transaction as the `users` row, by one
+  database function, `create_profiles`, which every statement that inserts an
+  account calls (`User::create` for registration, the installer, admin and bulk
+  creation and external login; the importer; the first account of a new site;
+  `trovato generate` and its demo site). A test reads the kernel's source and
+  fails on an insert into `users` without it. A service account and the
+  anonymous one have none. The profile migration makes one for every existing
+  account, 10,000 at a time. An account a server of the previous release made
+  during the upgrade gets its profile when its person opens
+  `/user/profile`, or from `CALL profiles_for_accounts(10000);`; a read by
+  anybody else never writes one.
+- No screen, tool, import or plugin makes, copies or deletes a profile by
+  itself, and its author never changes.
 - `display_name`, `timezone` and `language` stay on `users`: they are read on
   every request to render the account, and a profile field must not be on that
   path. The profile type may show them on its form as account elements, not
   fields.
-- Deleted with the account in the same transaction; erasure deletes it and
-  its revisions.
+- As old as its account: `created` and `changed` start at the account's own date.
+- Listings that show no profile read none, however many accounts there are: the
+  indexes that order them leave profiles out (`idx_item_no_profile_created` and
+  its siblings, `profile_items_plan_test`).
+- A gather that joins `item` or `item_translation`, or asks whether a row of them
+  exists, never reaches a profile or a translation of one, for any viewer. A
+  gather that lists profiles, or translations, and filters or orders by a field
+  leaves out the profiles whose fields the viewer is not shown, and the options
+  of an exposed filter never come from them: which rows match, their order and
+  their number would tell what the field holds. Every filter that is not a
+  comparison of a plain column counts as one by a field, the tag, search and
+  plugin operators under any name. `profile_gather_shapes_test` and
+  `profile_gather_joins_test` run every shape of a gather with other values in the
+  hidden fields and compare the answers: a new operator, place or relationship mode
+  goes into their lists.
+- No group holds a profile, and no import record changes one, takes the
+  kernel's own fields off its type, names a field of it twice, or lets one of the
+  kernel's hold more than the kernel reads from it.
+- A cached page that lists profiles carries a cache tag of its own, `profiles`,
+  which a change of an account's state purges. Every other listing stays cached.
+- Made while the account moves to another site, it ends on that site:
+  `create_profiles` holds the account as a reference does, and a change of
+  `users.tenant_id` waits for that.
+- Deleted with the account in the same transaction, with its revisions and
+  translations, also when the account's posts are kept under another name. A
+  trigger on `users` does the same for a statement that knows no profiles.
 - `/user/{id}` and `/users/{name}` render the account with its profile item
   through the profile type's lens; `/user/profile` is the profile item's edit
   form built by `FormBuilder`, with the account elements beside it.
+
+**Built (BG11 part 14, first pull request):** the type, the migration, creation
+and deletion with the account, the rule of the Kind step
+(`crate::access::profile`, its SQL form and the Lean model), the section
+`profile_fields` of the person's data export, and `tap_user_update` for a save.
+`/user/{id}` and `/user/profile` do not show the fields yet, and every field
+of a profile is closed to everybody but its person and holders of
+`administer users`, whatever `settings.visibility` says: the second pull
+request reads that setting and builds the pages.
 
 ### Field access per field
 
@@ -1151,7 +1199,7 @@ test covers it.
 | comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
 | tag | today's category rule: a published tag of a site wide category is seen by anyone, with no permission read; an owned category's by `administer categories`, the owner's declared permission or its `tap_vocabulary_owner_access` grant | `administer categories`; on a site wide category the term permission (`create category terms`); on an owned one the owner's answer or declared permission, never to the anonymous visitor | same, with `edit category terms` and `delete category terms` |
 | form submission | holders of `view <type> submissions` (on that site), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
-| profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
+| profile | the profile item: own, `administer users`, or `access user profiles` while the account is active, as its page `/user/{id}`; each field: its `visibility` | the kernel only, with the account | own, or `administer users`; it is deleted only with the account |
 
 The role grants that open content (`view any content`, `edit any content`,
 `{op} any {type}`) never apply to a non-content kind, because the Kind step
@@ -1170,8 +1218,8 @@ and private profile fields (field access).
 
 Cross site: every new table and column is per site (`item_unique` keys on
 `tenant_id`, `item_aggregate` keys on per site items and tags or on
-`<tenant_id>:<type>`, the new item columns live on per site rows; profiles
-are the one network kind, below), and the comment, tag and
+`<tenant_id>:<type>`, the new item columns live on per site rows, profiles
+among them), and the comment, tag and
 profile rules read the host, category or account within the request's site
 through `tenant_scope`, as today. A comment's host and a reply's parent must
 be in the comment's site; a tag's parent in its category's site.
@@ -1271,7 +1319,7 @@ only in a 2.0.
   that names `comment`, beside the comment taps. It is not indexed, shown or
   altered before its save through an item tap.
 - `tap_user_register`, `_update`, `_delete` are unchanged; a profile edit fires
-  `tap_user_update` as an edit on `/user/profile` does today, and
+  `tap_user_update` once, as an edit on `/user/profile` does today, and
   `tap_item_update` only for plugins that list `profile`.
 - A plugin that declared `db_tables = ["comment"]` (in tree, only
   `trovato_spam`, which moves to `item-api`) reads a view `comment` with the
@@ -1281,8 +1329,11 @@ only in a 2.0.
   with `ERR_SQL_FAILED` and never reaches `item` past the taps, counts and
   claims. Kernel table shapes are not part of the frozen
   contract, the manifest's meaning is, and a refused write is what an
-  undeclared table already gives. No plugin declares `category_tag`, so it
-  gets no view.
+  undeclared table already gives. Two plugins declared `category_tag`:
+  `test_lifecycle_taps`, which reads its tags through `item-api` since part 13,
+  and the external `ritrovo_importer`, which finds a topic by its label there.
+  The table keeps the stages, so a plugin's raw SQL over it reads no tag after
+  the move; `category_tag_rows` has them under the old columns.
 
 ## Upgrades
 
@@ -1829,6 +1880,30 @@ every kind is an item.
     Depends on: 1, 5, 6, 7.
 
 13. **Tags move (BG11n).**
+    **Built, first half (BG11p13):** the move, in the three
+    `*_incompatible_tags_into_items*` migrations, and every reader and writer of
+    tags but the tag admin forms. Differs from the scope below in four ways.
+    `category_tag_hierarchy` is dropped, not renamed: nothing reads it for the
+    stages, which have no parents. A view of that name and its columns over
+    `item_tag_parent` takes its place, a root with one row of no parent, and
+    `category_tag` keeps the stage rows alone (a check refuses any other). A
+    gather, a `query.run` and the `category_term` record type that name
+    `category_tag` read `category_tag_rows`, a view of the tag items and the
+    stages under the old columns (`gather::joinable::sql_table`), rather than
+    a rewrite to a gather over the items: the stored definitions, the old
+    column names and the stages all answer through it. The release before
+    stored a parent link without a cycle check, so the move cuts the link that
+    closes each cycle (walking up from each tag in id order, the link back to a
+    tag of the walk), lists it in a notice and in the tag's revision log, and
+    moves every other link as it is, a parent in another category or in a flat
+    category included: `row_effects` judges a parent field only when a write
+    changes it. And the tag items are written by `CategoryService`, config
+    import and `trovato generate` through one core in `content::tag_kind`
+    (`insert_tag_item`, `edit_tag_item`, `delete_tag_items`), the one
+    `ItemService`'s tag writes use once they have judged the writer, so a
+    category's delete takes its tags in one transaction with the tag delete's
+    code. The tag admin forms on `FormBuilder`, the `/item/{id}` redirect to
+    the category page and the guide are the second half.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows
@@ -1849,7 +1924,7 @@ every kind is an item.
 
 14. **Profiles as items (BG11o).**
     Scope: the `profile` type seeded with the notification preference fields;
-    created in `UserService::create_in`'s transaction; the batched migration
+    created in the account's own transaction; the batched migration
     creating one per existing account; `settings.visibility` per field in
     field access, gathers, search, the API, MCP and the data export;
     `/user/{id}`, `/users/{name}` and `/user/profile` on the profile item;
@@ -1864,8 +1939,8 @@ every kind is an item.
     `profile`, are refused; profiles never appear in search; a `private` field is
     absent for another viewer on the page, in a gather row, in search, in the
     API and in MCP and present for the owner; `digest_frequency` saves from
-    `/user/profile`; a user who registered on one site sees and edits the same
-    profile on a second site; erasure leaves no profile revision. Fails on
+    `/user/profile`; a profile never shows on another site than its
+    account's; erasure leaves no profile revision. Fails on
     `main`.
     Depends on: 1, 3, 5, 6.
 

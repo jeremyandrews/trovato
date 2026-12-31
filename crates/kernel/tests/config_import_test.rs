@@ -271,10 +271,8 @@ async fn import_fails_when_a_reference_cannot_be_resolved() {
 /// The repair half: the tutorial's own config set must import clean against a
 /// fresh database.
 ///
-/// Roles and stages are asserted as rows on purpose. `KNOWN-ISSUES.md` records
-/// that neither has an admin form, so `config import` is their only management
-/// path — a silently skipped file there means an entity that never arrives and
-/// nothing that says why.
+/// Roles and stages are asserted as rows on purpose: a silently skipped file
+/// means an entity that never arrives and nothing that says why.
 #[tokio::test]
 async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     let db = ScratchDb::new("fixtureset").await;
@@ -363,7 +361,7 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     .expect("failed to count tiles");
     assert_eq!(tiles, 1, "the fixture's tile should have landed");
 
-    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")
+    let links: i64 = sqlx::query_scalar(common::menu_links::sql("SELECT COUNT(*) FROM {links} l"))
         .fetch_one(db.pool())
         .await
         .expect("failed to count menu links");
@@ -431,14 +429,14 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
     .await
     .expect("failed to add the landing page type");
     let snapshot = || async {
-        sqlx::query_scalar::<_, serde_json::Value>(
+        sqlx::query_scalar::<_, serde_json::Value>(common::menu_links::sql(
             "SELECT jsonb_build_array( \
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
                (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
                (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile_placement t), \
-               (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
-        )
+               (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM {links} m))",
+        ))
         .fetch_one(db.pool())
         .await
         .expect("failed to read what the import wrote")
@@ -683,13 +681,14 @@ async fn menu_link_import_binds_parent_hidden_plugin_and_stage() {
         panic!("the menu tree must import clean: {e:#}");
     }
 
-    let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, bool, String, uuid::Uuid)> = sqlx::query_as(
-        "SELECT id, parent_id, hidden, plugin, stage_id FROM menu_link \
+    let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, bool, String, uuid::Uuid)> =
+        sqlx::query_as(common::menu_links::sql(
+            "SELECT id, parent_id, hidden, plugin, stage_id FROM {links} l \
          WHERE menu_name = 'roundtrip' ORDER BY weight",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("failed to read imported menu links");
+        ))
+        .fetch_all(db.pool())
+        .await
+        .expect("failed to read imported menu links");
 
     let root_id: uuid::Uuid = root.parse().unwrap();
     let child_id: uuid::Uuid = child.parse().unwrap();
@@ -1138,7 +1137,7 @@ async fn menu_link_import_fails_when_the_parent_does_not_exist() {
         failed.failures[0].error
     );
 
-    let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link")
+    let landed: i64 = sqlx::query_scalar(common::menu_links::sql("SELECT COUNT(*) FROM {links} l"))
         .fetch_one(db.pool())
         .await
         .unwrap();
@@ -1237,9 +1236,9 @@ async fn import_links(
 
 /// Every stored link and its parent, as text.
 async fn stored_links(db: &ScratchDb) -> Vec<(String, Option<String>)> {
-    sqlx::query_as(
-        "SELECT id::text, parent_id::text FROM menu_link WHERE menu_name = 'roundtrip' ORDER BY id",
-    )
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT id::text, parent_id::text FROM {links} l WHERE menu_name = 'roundtrip' ORDER BY id",
+    ))
     .fetch_all(db.pool())
     .await
     .unwrap()
@@ -1346,9 +1345,9 @@ async fn menu_link_import_may_turn_a_stored_tree_around() {
         ],
     )
     .await;
-    let stages: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT stage_id::text FROM menu_link WHERE menu_name = 'roundtrip'",
-    )
+    let stages: Vec<(String,)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT DISTINCT stage_id::text FROM {links} l WHERE menu_name = 'roundtrip'",
+    ))
     .fetch_all(db.pool())
     .await
     .unwrap();
@@ -2197,7 +2196,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
     for (what, sql) in [
         (
             "tag",
-            "SELECT created FROM category_tag WHERE label = 'Rust' AND category_id = 'notimestamps_topics'",
+            "SELECT created FROM category_tag_rows WHERE label = 'Rust' AND category_id = 'notimestamps_topics'",
         ),
         (
             "url alias",
@@ -2205,7 +2204,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "stage",
-            "SELECT t.created FROM category_tag t JOIN stage_config s ON s.tag_id = t.id \
+            "SELECT t.created FROM category_tag_rows t JOIN stage_config s ON s.tag_id = t.id \
              WHERE s.machine_name = 'roundtrip_review'",
         ),
         (
@@ -2215,7 +2214,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "menu link",
-            "SELECT created FROM menu_link WHERE path = '/notimestamps'",
+            "SELECT created FROM item WHERE kind = 7 AND fields->'link'->>'uri' = '/notimestamps'",
         ),
     ] {
         let created: i64 = sqlx::query_scalar(sql)

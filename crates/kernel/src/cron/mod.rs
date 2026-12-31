@@ -237,6 +237,8 @@ enum JobOutcome {
     Retried,
     /// Worker failed at `max_attempts`; the row was dead-lettered.
     DeadLettered,
+    /// A later release wrote the job; it was given back for that release.
+    Left,
 }
 
 impl JobOutcome {
@@ -247,6 +249,7 @@ impl JobOutcome {
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
+            Self::Left => "left",
         }
     }
 }
@@ -271,6 +274,7 @@ impl QueueDrainStats {
             JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
+            JobOutcome::Left => {}
         }
     }
 
@@ -949,11 +953,42 @@ async fn record_job_failure(
     }
 }
 
+/// How long a job a later release wrote waits before it is offered again.
+const LEFT_JOB_RETRY_SECS: i64 = 60;
+
+/// Give back a claimed job a later release wrote, unrun and its attempt not
+/// counted (`$1` id, `$2` when it is due again, `$3` attempts as claimed).
+/// Only while the claim is still the one taken: a claim whose lease ran out
+/// and was taken again counts one more attempt, and a finished job is no
+/// longer `claimed`. Public so a test can run exactly this statement.
+pub const QUEUE_LEAVE_SQL: &str = "UPDATE plugin_queue \
+     SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
+         next_attempt_at = $2, locked_until = 0, \
+         last_error = 'written by a later release: left for its workers' \
+     WHERE id = $1 AND status = 'claimed' AND attempts = $3";
+
+/// Give back a job a later release wrote ([`QUEUE_LEAVE_SQL`]) for a server
+/// of that release to claim.
+async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
+    sqlx::query(QUEUE_LEAVE_SQL)
+        .bind(job.id)
+        .bind(chrono::Utc::now().timestamp() + LEFT_JOB_RETRY_SECS)
+        .bind(job.attempts)
+        .execute(pool)
+        .await
+        .context("failed to give back a later release's job")?;
+    debug!(
+        row_id = job.id,
+        "job written by a later release; left for it"
+    );
+    Ok(JobOutcome::Left)
+}
+
 /// How many batch jobs the kernel batch arm runs at once.
 const KERNEL_BATCH_CONCURRENCY: usize = 2;
 
 /// The batch a kernel batch job payload names.
-fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
+pub(crate) fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
     payload
         .get("batch_id")
         .and_then(|v| v.as_str())
@@ -972,6 +1007,9 @@ async fn run_batch_job(
     executor: Arc<crate::batch::BatchExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let batch_id = batch_id_of(&job.payload);
     let Some(batch_id) = batch_id else {
         // A kernel-produced payload is always well-formed; discard the rest.
@@ -1016,6 +1054,9 @@ async fn run_gather_export_job(
     executor: Arc<crate::batch::GatherExportExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Some((export_id, part)) = crate::batch::job_of(&job.payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(
@@ -1055,6 +1096,9 @@ async fn run_comment_delete_job(
     items: Arc<ItemService>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
     let Ok(delete) = serde_json::from_value(job.payload.clone()) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(
@@ -2119,6 +2163,24 @@ impl CronService {
             _ => {}
         }
 
+        // Give audit rows that name no site theirs, where it is certain
+        // (BG57s26), a bounded number per run.
+        match bounded(
+            "audit_rows_placed",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.audit_rows_placed(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "gave older audit rows their site");
+                tasks_run.push(format!("audit_rows_placed: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to give older audit rows their site"),
+            _ => {}
+        }
+
         // Dispatch tap_cron to all plugins that implement it
         if let Some(ref dispatcher) = self.tap_dispatcher {
             let expected = dispatcher.registry().handler_count("tap_cron");
@@ -3134,18 +3196,22 @@ impl CronService {
             processed += claimed.len() as i64;
             for job in claimed {
                 let tenant = job.tenant_id;
-                let done = crate::tenant_scope::for_job(
-                    tenant,
-                    Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
-                )
-                .await;
-                let outcome = match done {
-                    Ok(()) => mark_job_succeeded(&self.pool, job.id)
-                        .await
-                        .map(|()| JobOutcome::Succeeded),
-                    Err(e) => {
-                        let err = format!("search vector job failed: {e:#}");
-                        mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                let outcome = if crate::batch::is_later_job(&job.payload) {
+                    leave_job(&self.pool, &job).await
+                } else {
+                    let done = crate::tenant_scope::for_job(
+                        tenant,
+                        Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
+                    )
+                    .await;
+                    match done {
+                        Ok(()) => mark_job_succeeded(&self.pool, job.id)
+                            .await
+                            .map(|()| JobOutcome::Succeeded),
+                        Err(e) => {
+                            let err = format!("search vector job failed: {e:#}");
+                            mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                        }
                     }
                 };
                 match outcome {

@@ -26,7 +26,7 @@ answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
 kind but content is decided by its kind's rule alone: a media item by the
 media rule of BG15 part 4, a comment by the comment rule of BG11 part 8, a menu
 link by the menu link rule of BG15 part 18, a translation by the translation rule
-of BG167, every other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
+of BG167, a profile by the profile rule of BG11 part 14, every other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
 `tap_item_access` answers, and the site role permissions. An item's kind is its
 code (`item.kind`), an `Int` in the model; content is 0.
 
@@ -126,19 +126,19 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    corollaries hold unchanged.
 
 8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
-   but content, media, comment, menu link and translation is denied, at the Kind step, to every viewer but the
+   but content, media, comment, menu link, translation and profile is denied, at the Kind step, to every viewer but the
    administrator: whatever they hold, no role grant for content (`view any
    content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
    stage reaches it, and the background principal is no exception. So a form
    submission is never visible to a viewer without a grant on its form, the
-   administrator aside (no kind but media, comment, menu link and translation has a grant yet). Its corollary
+   administrator aside (no kind but media, comment, menu link, translation and profile has a grant yet). Its corollary
    (`allowed_only_admin_or_content`): whatever is allowed is the
    administrator's, a content item's, a media item's, a comment's, a menu
-   link's or a translation's; and on a content item
+   link's, a translation's or a profile's; and on a content item
    the Kind step decides nothing (`content_passes_the_kind_step`), so theorems
    1 to 7 are about content as they were. Where one of them speaks of every
-   kind, it states the media rule's, the comment rule's, the menu link rule's and
-   the translation rule's cases too: default
+   kind, it states the media rule's, the comment rule's, the menu link rule's,
+   the translation rule's and the profile rule's cases too: default
    deny lists their grants, the Internal stage theorem holds
    for an item of theirs by their rules' own stage steps,
    `unpublished_view` adds the four rules as a seventh to a tenth way in, and `private_groups` is about items none of them decides
@@ -172,8 +172,8 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     link rule alone (`link_decided_by_its_rule`). It is visible only to the
     administrator, a holder of the permission the link names
     (`menu_permission`, the one that changes the menus of its site), or a viewer
-    who may follow it (`target_viewable`) when it is enabled
-    (`link_visible_only_if`), and on a stage the viewer may read those facts are
+    who may follow it (`target_viewable`) when it is enabled and on Live
+    (`link_visible_only_if`), and on Live those facts are
     enough (`link_visible_when`). Only the holder of that permission and the
     administrator change it (`link_changed_only_by_menu_editors`), and a link of
     another site, which names no permission, is closed to everybody but the
@@ -208,6 +208,16 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     whatever the host). A tile of another site names none and is closed to
     everybody but the administrator. Which permission that is, is a fact the
     kernel gathers.
+
+14. **The profile rule** (BG11 part 14). A profile is decided by the profile rule
+    alone (`profile_decided_by_its_rule`). It is visible only to the person it is
+    of, to holders of `administer users` and, while its account is active, to
+    holders of `access user profiles` (`profile_visible_only_if`), so a blocked
+    account's profile is hidden from everybody else (`blocked_profile_hidden`).
+    It is changed only by its person or by `administer users`, and created by
+    nobody (`profile_changed_only_by`); no other grant, group standing or plugin
+    answer reaches it (`no_other_grant_reaches_a_profile`). Whether the account is
+    active is a fact the kernel gathers.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -712,7 +722,7 @@ modeled: only the step from scope to permissions.
   operation on a comment that no plugin denies (`CommentPluginGrant`), or the
   menu link rule granted the holder of the permission the link names, which one
   of the principal's roles grants within its token's scope (`LinkAdminister`),
-  or a view of an enabled link to who may follow it (`LinkFollow`), or the
+  or a view of an enabled link on Live to who may follow it (`LinkFollow`), or the
   translation rule granted what the viewer may do with the original
   (`OriginalGrant`: a view of a published translation, `TranslationPublished`,
   the view and the writes to who may edit it, `TranslationEdit`, the deletion to
@@ -829,9 +839,12 @@ all of it.
   (`crates/kernel/src/stage/execute.rs`) read, under the locks that keep it so
   until the commit.
 - **The menu is a tree, and a link's parent is on Live or on the link's own
-  stage** (`MenuRules`). The constraint trigger `menu_link_parent` (migration
-  `20270101000854_menu_link_parent_rule`) enforces it for every writer. Data
-  from before that migration may break it; the plan then holds the links back,
+  stage** (`MenuRules`). The constraint trigger `item_menu_link_stage`
+  (migration `20270102131531_incompatible_menu_links_into_items_checks`)
+  enforces the second half for every writer. The first half, no loop, is kept by
+  the kernel: each of its writes of a link holds the lock on the menu and checks
+  the tree (`crates/kernel/src/content/menu_tree.rs`). Data
+  from before that rule may break it; the plan then holds the links back,
   which the differential test covers, and the theorems say nothing of it.
 - **A row is one row** (`Storable`): on one stage, read once, with an alias path
   that starts with a slash (`normalize_path` in

@@ -141,10 +141,10 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 137 tables: 92 site, 23 both, 22 operator (comment_link_name, BG11 part 10; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 53 of them carry an
+**Counts.** 139 tables: 92 site, 23 both, 24 operator (comment_link_name, BG11 part 10; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 50 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-S4 closed V6 and S5 closed V7, so 27 are open.
+S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
 
 ### Tables
 
@@ -158,7 +158,9 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `ai_provider_key` | both | `tenant_id` | `tenant_id`, resealed | V31 | sealed under `ENCRYPTION_KEY`, bound to the site and the provider's address (B607) |
 | `ai_usage_log` | site | `tenant_id` | `tenant_id` | - | AI spend; each site's budgets read its own rows (B607) |
 | `api_tokens` | site | `user_id` | via user | - | moves with its account |
-| `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
+| `audit_log` | site | `tenant_id` (nullable) | `tenant_id` | - | plugin `trovato_audit_log`; a row with no site is the operator's and is not exported; a site reads and never writes it (S26) |
+| `audit_network_actor` | operator | `tenant_id` | - | - | who acted in a row a network administrator left on a site; stays with the operator when the site moves (S26) |
+| `audit_placing` | operator | none | - | - | how far the task that finds the site of older audit rows has read (S26) |
 | `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
 | `site_item_type` | site | `tenant_id` | `tenant_id` | - | every site's own types, the main site's copies of catalogue types included (S5) |
 | `site_text_format` | site | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
@@ -181,7 +183,7 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `doc_ingest_status` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
 | `editing_lock` | site | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
 | `email_verification_tokens` | site | `user_id` | not exported | - | transient; reissued |
-| `erased_account` | site | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its site is not known |
+| `erased_account` | site | `tenant_id` (nullable) | `tenant_id` | - | the account row is gone; an entry from before S26 names no site and is not exported |
 | `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
 | `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix, with `public_path` (S16) | V23 | main site files have no prefix |
 | `form_state_cache` | operator | none | - | - | transient form state |
@@ -219,7 +221,6 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `mail_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `mail_suppression` | operator | none | - | - | deliverability, by address |
 | `menu` | site | `tenant_id` | `tenant_id` | - | keyed by site and name |
-| `menu_link` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `message_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `not_found_log` | site | `tenant_id` | `tenant_id` | - | B585 |
 | `oauth_client` | site | none | `tenant_id` | V26 | plugin `trovato_oauth2` |
@@ -268,7 +269,7 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `tenant_domain` | site | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
 | `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every site |
 | `tile_placement` | site | `tenant_id` | `tenant_id` | - | BG15 part 14: where a tile item is drawn; only the kernel writes it |
-| `tool_invocation` | site | none | via user | V29 | assistant tool calls |
+| `tool_invocation` | site | `tenant_id` (nullable) | `tenant_id` | - | tool calls; a row with no site is the operator's and is not exported (S26) |
 | `tool_proposal` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `trovato_release` | operator | none | - | - | the release each completed migration run brought the schema to |
 | `url_alias` | site | `tenant_id` | `tenant_id` | - | part 3 |
@@ -448,16 +449,15 @@ within each group by what breaks a move.
   account belongs to another tenant is signed out on that host. Part S1
   (BG56). Sessions are still never exported: a moved site's people sign in
   again.
-- **V3. The erasure ledger cannot name its site.** Account data keyed by
+- **V3. The erasure ledger could not name its site. Closed by S26:** a
+  deletion records the account's `tenant_id` beside its id. Entries from
+  before stay without one, and a replay erases both kinds. Before it, account data keyed by
   user (`api_tokens`, `webauthn_credentials`, `user_totp`,
   `user_recovery_codes`, `recovery_codes`, `user_mail_preference`,
   `user_subscriptions`, `admin_preference`) follows its account since BG56
-  and is exported through it. `erased_account` cannot be: it holds only the
-  deleted account's `user_id` and `erased_at`
-  (`20261231001800_erased_account.sql`), and `models/user.rs` deletes the
-  `users` row, so nothing says which site the erasure was on. It needs the
-  account's tenant recorded when the account is erased, so a moved site
-  keeps replaying its own erasures on a restored backup. Part S26.
+  and was exported through it, while `erased_account` held only the deleted
+  account's `user_id` and `erased_at`, and the `users` row was gone. Part
+  S26.
 - **V4. Network assignments applied on every site. Closed by BG56:**
   `models/role.rs` `Role::get_user_permissions` still reads `user_roles` with
   no site filter, and `permissions.rs` honours a network role's `is_admin`
@@ -587,11 +587,10 @@ within each group by what breaks a move.
   components, plugin tools, admin navigation, record types, plugin
   templates, and the API description `routes/api_v1.rs` serves). Part S25
   (BG50's list).
-- **V29. Logs without a site.** `audit_log` (`trovato_audit_log`, kept off
-  site hosts by `tenant_scope::NETWORK_ONLY_TABLES`) and
-  `tool_invocation` have no `tenant_id`, so a site's audit trail
-  cannot move with it. `ai_usage_log` names its site since B607. `system_log` and `security_audit_log` stay operator
-  logs. Part S26.
+- **V29. Logs without a site. Closed by S26:** `audit_log` and
+  `tool_invocation` name the site each row is of, and a site's owner reads the
+  site's own ("What S26 built"). `ai_usage_log` names its site since B607.
+  `system_log` and `security_audit_log` stay operator logs.
 - **V30. Links and origins from `SITE_URL`.** Account mail links
   (`routes/password_reset.rs`, `routes/auth.rs`) name the site's own address
   since BG56 (`AppState::base_url`). Still open: the WebAuthn relying party
@@ -1209,7 +1208,7 @@ written work it continues, replaces or must merge beside.
 | S23 | Request path fairness per site | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per site | as its prompt says | - | written prompt | is BG62 |
 | S25 | Startup registries filtered per site, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per site from the routes that site serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/site_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per site route choice of BG53 (merged) decides which plugin route the description lists |
-| S26 | Logs and usage per site: `audit_log`, `tool_invocation` name their site (`ai_usage_log` and AI budgets per site are done, B607); a site's owner reads its own audit trail; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
+| S26 | Logs and usage per site: `audit_log`, `tool_invocation` name their site (`ai_usage_log` and AI budgets per site are done, B607); a site's owner reads its own audit trail; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | landed | is BG57s26: see "What S26 built" |
 | S27 | Links, origins and account secrets per site: the form action origin per site; passkeys as BG40 decides, rewritten for accounts per site (mail links landed with BG56); each account's recovery code hashes keyed by a random per account key stored sealed, so a move can carry them (V30, V31) | `content/filter.rs`, `services/totp.rs`, `models/user_recovery_code.rs`, a migration (existing codes keep verifying under the install key until the account next makes codes), with BG40 | S1 | 1.5 h | BG40 (its prompt assumes network wide accounts); BG39's mail links landed with BG56 |
 | S28 | Read only window and the site's end: `trovato site freeze` (close to new work, drain queued and running jobs, due timers and outboxes, expire members' data exports, then pause), `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_site`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | under 2 h | BG58 decisions 6 and 7 |
 | S29 | `trovato site export`: manifest (with the effective plugin set and `GATHER_MAX_PAGE_SIZE`), rows in Inventory order, files, plugin rows, theme, resealed secrets and recovery code keys; refuses a table not yet per site (V31, V32) | new `site_move` module, `main.rs` | S1, S3, S16, S27, S28 | under 2 h | BG58 decisions 1 to 3 |
@@ -1223,7 +1222,7 @@ BG54b, BG66b, BG66a and BG62. BG52a, BG52b, BG53, BG54a, BG55 and BG68 are
 merged and each part above that builds on one says so. BG58 as written is one prompt for
 S28 to S31, more than two hours; it is replaced by those four parts.
 
-**Order.** S1, S4 and S5 have landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
+**Order.** S1, S4, S5 and S26 have landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
 definitions (S5 to S15). S16 opens files and the look (S17 to S19). The move
 (S28 to S30) can be built as soon as S3, S16, S27 and S28 land: until the
 other parts land, the export names the site data it cannot yet read and
@@ -1841,7 +1840,7 @@ another site's, and rolls back and refuses with `item-access-denied` if one is
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role`, `item_aggregate` (no site column) and `audit_log` (the network only);
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role`, `item_aggregate` (no site column), `tool_invocation`, `erased_account` and `audit_network_actor` (the network only), and any write to `audit_log`, which a site may only read;
 a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
@@ -2057,7 +2056,8 @@ with roles and assignments optionally scoped to a site:
   (everything on the site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
   the site's own settings (BG146), `administer site tiles` for its own tiles
-  (BG151), `administer site menus` for its own menus (BG79), and `administer site group
+  (BG151), `administer site menus` for its own menus (BG79), `view site audit
+  trail` for its own audit trail (S26), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
   site). `author` (`create {type} content` for each network content type there
@@ -2448,9 +2448,9 @@ gives jobs a tenant.
 - **Gathers** over a per site table add the request's site to the base
   table and to every join onto another per site table (the join condition,
   not the `WHERE`, so a left join to another site's row comes back empty
-  rather than dropping the row). A gather over the network's `audit_log`,
-  which has no `tenant_id` yet and records every site's titles, is not
-  served on a site host at all, and nor is `/admin/reports/audit`.
+  rather than dropping the row). A gather over `audit_log` lists the site's
+  own rows on a site host (S26); before S26 the table named no site, and
+  neither the gather nor `/admin/reports/audit` was served there.
   `GET /api/v1/query/{id}/execute` now answers `404` for a gather it does
   not know, or one not served on this host, as `GET /api/v1/query/{id}`
   already did (it answered `500` before).
@@ -3598,8 +3598,9 @@ A hosted site without a `main` menu drew the network's plugin root entries as
 its navigation, whatever the operator had enabled, and its owner could not
 change that: only `administer site` opened the menu screens. Now:
 
-- **A menu is its links.** There is no menu row: a site has a `main` menu when
-  it has a `menu_link` row of that name. `seed_site_main_menu(site)`, a
+- **A menu is its links.** There was no menu row then: a site had a `main` menu when
+  it had a link in a menu of that name. (A menu is a record since BG100, and a link
+  an item since BG15u: [menus.md](menus.md).) `seed_site_main_menu(site)`, a
   database function, gives a site without one Home, the posts' page where the
   site runs `trovato_blog`, and a `menu` tile in the `navigation` region.
   Site creation calls it in its transaction, the migration `site_main_menu`
@@ -3620,8 +3621,9 @@ change that: only `administer site` opened the menu screens. Now:
 - **The seed yields.** Its links have ids made from the site and the path, so
   an import that brings `main` links takes away exactly those
   (`services::site_menu::Replacement`).
-- **Deleting a site.** `menu_link`, `tile` and `site_config` rows cascade from
-  `tenant`, as the other per site tables do, since every site has some now.
+- **Deleting a site.** `site_config` rows cascade from `tenant`, as the other per site
+  tables do, since every site has some now. Menu links and tiles did too; they are items
+  since, and a site's items do not cascade.
 
 **What BG100 changed of this.** A menu is a record ([menus.md](menus.md)). The
 seeded tile shows the menu as a navigation bar (`display: main_nav`). Whether a
@@ -3666,3 +3668,92 @@ table of their own; and the upload list refuses SVG and markdown on purpose, so
 they have a list of their own, open to the operator's command only. S18 and S19
 are unchanged.
 
+## What S26 built: each site's own audit trail
+
+`audit_log` and `tool_invocation` recorded what was done on every site and did
+not say on which, so a site's owner could be shown neither.
+
+**A row names its site.** Both tables have a `tenant_id`, and every writer
+stores the site of the request or job, the main site outside one. What the
+network's own screens and the command line do to a site is written to that
+site's trail (`AuditTrail::record_on`): its domains, its members, its plugins,
+its state, its roles, and an account's password, lock and second factor.
+
+**The column may be empty.** The release before goes on writing during a deploy
+and names no site. Such a row is the operator's and nobody else's, never the
+main site's own: every reader on a site asks for `tenant_id` equal to the site,
+which an empty one is not. The column has no default, so the plugin table helper
+(`plugin/site_tables.rs`), which gives a table without the column one that
+defaults to the main site, finds it there and leaves it, and
+`trovato plugin site-tables --assign` refuses the audit log.
+
+**A network administrator's row names nobody.** An account of the main site acts
+as the network on every other, and so do the network's own screens and the command
+line. (An account that is gone does too, for nobody can vouch for it. One of a third
+site is a visitor, and is recorded as nobody.) Such a row on a site is stored with
+`by_network`, no account and no address. The person is taken out when the row is
+written and not when it is read, because the rows have many readers (the report, its
+filter, sort and count, gathers, the API, a data export, a plugin's own SQL) and one
+that forgot would tell.
+
+**What else goes is never decided by comparing text with the person's name.** A
+value left out because it was the name would answer whether a guess is the name. So:
+
+| Row | What the site's row keeps |
+|---|---|
+| `audit_log`, from the network's screens or the command line | all of it: the kernel makes its details, and puts no person in |
+| any other of `audit_log` | all but what is under a key that holds an account's name, address or IP (`name` of an account, `mail`, `username`, `ip_address` and so on, `PERSON_KEYS` in `services/audit.rs`), at any depth |
+| `tool_invocation` | ids, numbers and booleans under the names the tool's schema gives them; every other text reads `[redacted]`. No credential, OAuth client or proposal id, and not the name of a tool that does not exist |
+
+The acting account's own id goes from all of them: an id cannot be guessed. A write
+service that adds a person's name, address or IP to a row puts it under one of those
+keys.
+
+**Who it was, and the whole of the row,** is in `audit_network_actor`, written by the
+same statement. The operator reads it in the two reports, in a gather over
+`audit_log` on the network host (`gather/query_builder.rs` reads the two tables as
+one there), and in their own data export, where the kernel and not the plugin adds
+the rows. No plugin may read the table, and a site's host never joins it.
+
+**The reports.** `/admin/reports/audit` and `/admin/reports/tools` are on every
+host. A site's own shows its rows for `view site audit trail`, which every site's
+`owner` role holds and any role of the site may. The network host keeps
+`view audit log` and `administer site`, shows every row, and has a Site column
+and a filter by site, the rows of no site included. A single site's reports are
+as they were. The Tool filter on a site offers the kernel's tools, those of the
+plugins the site runs that the viewer may use, and what the site's own rows name; a
+name it does not offer is answered with no rows, whether or not another site has it. A page in the later half is read from the far end, so the last
+page costs what the first one does.
+
+**Older rows.** The cron task `audit_rows_placed` reads both tables from the
+oldest row, a thousand at a time, and gives a row its site when that is certain:
+the site of the item or comment it is about, or else of the account that acted. The
+account says so only for a row written after the migration that gave every account
+a site of its own (`20261231002300_user_tenant`, by its time in `_sqlx_migrations`)
+and not before that site was made: one account wrote on every site until then. Where
+item and account differ, where neither says, where the account is gone, and where
+an erasure took it out of the row, the row stays the operator's. A tool call that failed does not place its row by the item it asked
+for. `audit_placing` keeps the place reached.
+
+**Nobody changes a trail from a site.** There is no screen for it, and on a site's
+own host a plugin's write to `audit_log` is refused, raw or structured. Retention
+is the operator's setting for all sites, and a site's rows go with the site by
+foreign key.
+
+**The erasure ledger** records the site of each erased account. A replay takes
+entries with a site and without one.
+
+**Plugin migrations.** The columns of `audit_log` are added by the kernel's
+migration where the table is there, and by the plugin's too, so a server runs with a
+plugins directory of the release before. `audit_log` is a plugin's table with many
+rows, and an index on it may not block writes. A plugin's migration file whose first line is
+`-- no-transaction` now runs outside a transaction, as the kernel's do.
+
+Such a build waits for every older snapshot in the database, and a session blocked in
+`pg_advisory_lock` holds one. So whoever waits for a lock that is held while a plugin's
+migrations run asks with `pg_try_advisory_lock` and sleeps between two asks: the
+migration lock (`migrate.rs`) and the lock of a plugin's enable, disable and uninstall
+(`plugin/lifecycle.rs`, `db::wait_for_advisory_lock`). An import of a site's static
+files waits the same way, since the one before it may take minutes. The other advisory
+locks are of one transaction, whose holder waits for no migration: a build may wait
+for them, and ends.

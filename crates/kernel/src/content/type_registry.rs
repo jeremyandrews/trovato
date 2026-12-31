@@ -1708,6 +1708,12 @@ impl ContentTypeRegistry {
         let opened = ItemType::open_for_write(&mut tx, type_name)
             .await?
             .with_context(|| format!("content type '{type_name}' not found"))?;
+        if opened.row.kind == crate::content::kind::PROFILE_KIND {
+            crate::content::profile_kind::refuse_changing_own_fields(&opened.row.settings, &patch)
+                .map_err(|e| CreateContentTypeError::InvalidRules {
+                    problem: format!("{e}."),
+                })?;
+        }
         let target = WriteTarget::of(&opened);
         let patch_sql = format!(
             "jsonb_build_object('fields', {})",

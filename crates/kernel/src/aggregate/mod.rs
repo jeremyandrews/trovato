@@ -515,8 +515,9 @@ pub async fn rebuild(
             let mut keys = 0u64;
             loop {
                 let tags: Vec<Uuid> = sqlx::query_scalar(
-                    "SELECT id FROM category_tag \
-                     WHERE ($1::uuid IS NULL OR id > $1) AND ($2::uuid IS NULL OR tenant_id = $2) \
+                    "SELECT id FROM item \
+                     WHERE category_id IS NOT NULL AND ($1::uuid IS NULL OR id > $1) \
+                       AND ($2::uuid IS NULL OR tenant_id = $2) \
                      ORDER BY id LIMIT $3",
                 )
                 .bind(after)
@@ -539,7 +540,7 @@ pub async fn rebuild(
                 // A key whose tag is gone: its count names nothing.
                 let gone = sqlx::query(
                     "DELETE FROM item_aggregate a WHERE a.name = $1 AND NOT EXISTS \
-                     (SELECT 1 FROM category_tag t WHERE t.id::text = a.key)",
+                     (SELECT 1 FROM item t WHERE t.id::text = a.key AND t.category_id IS NOT NULL)",
                 )
                 .bind(TAGGED)
                 .execute(pool)

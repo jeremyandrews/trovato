@@ -10,7 +10,7 @@
 //! aliases as part of an item write, inside `ItemService`.
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::models::Item;
@@ -124,20 +124,8 @@ impl UrlAliasService {
     /// edit in a stage clears, so Live's address and other stages' stay.
     pub async fn clear_for_item_on_its_stage(&self, item: &Item) -> Result<u64> {
         let source = format!("/item/{}", item.id);
-        // This site's aliases only: another site's alias naming this item's
-        // path is that site's row.
-        let removed = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM url_alias WHERE source = $1 AND stage_id = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(&source)
-        .bind(item.stage_id)
-        .execute(&self.pool)
-        .await
-        .context("failed to delete the stage's url aliases")?
-        .rows_affected();
+        let removed = UrlAlias::delete_by_source_on(&self.pool, &source, item.stage_id).await?;
         if removed > 0 {
-            crate::menu::invalidate_config_menus();
             self.audit
                 .record(
                     "delete",

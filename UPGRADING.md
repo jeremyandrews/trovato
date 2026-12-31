@@ -4,71 +4,79 @@ What an operator has to know or do before moving a running site to a newer
 version. Only versions that need something are listed; a version that is not
 here needs nothing beyond the ordinary upgrade.
 
+Notes for changes not yet released are in [upgrading.d/](upgrading.d/), one file
+each. If you run a build of `main` rather than a release, read those as well:
+every one of them applies. A release moves them into this file.
+
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## Comments can have fields of their own
+## Tags are items: planned downtime
 
-**Who this affects:** installs with a client that writes comments through the JSON
-API, a `comments.html` template of a site's own, exported configuration kept in
-files, or a limit on who may see the body of a comment. Nothing else changes: a
-comment type that adds no field gives the pages it gave.
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back: only a backup taken before it
+can. A site with no tags needs the stop too, and it is over at once.
 
-- **The JSON API refuses a name it does not know in `fields`.** Creating or
-  changing a comment with a name in `fields` that is no field its type adds is
-  answered with 400 and saves nothing. The API ignored `fields` before. Look for
-  a client that sends it.
-- **Every config export has the comment type.** `item_type.comment.yml` is in
-  each export from now on, and importing it changes the type to what it says, the
-  fields you gave it included. Take a new export after the upgrade if you compare
-  exports or keep them in version control.
-- **An export from an older release puts the comment type back.** Its content
-  types name no comment type, which means `comment`. Importing such a file over a
-  content type you gave another comment type sets it back to `comment`. Comments
-  that exist keep the type they have; new ones get `comment`. Export again
-  once you have chosen comment types.
-- **A site's own `comments.html` shows no added field until it prints it.** Add
-  `{{ comment.fields_html | safe }}` after the body. A template that is not
-  changed goes on working and leaves the fields out.
-- **A limit on the body of a comment does nothing on a page.** The Field access
-  screen of the type `comment` used to offer its `body`. Only listings made with
-  Gather and the item tools (the MCP server's and an AI assistant's) obeyed such a
-  limit: the thread, the comment's own page, the JSON API and the moderation screen
-  showed the body to everybody who may read the comment, and saving there did not
-  ask. The screen no longer offers it, and a limit set before stays in effect where
-  it was: in Gather listings and in the item tools. In a listing over every site it is
-  the main site's limit that holds, for the comments of that type on every site. A
-  limit that another site has in its own comment type is not asked there, as before.
-- **To remove such a limit, import the type without it.** No screen removes it, and
-  a fresh export of your own is refused as it is, because it carries the limit. Run
-  `trovato config export <directory>` and open `item_type.comment.yml`. If the field
-  `body` has `access` under its `settings` with `view: true` or `edit: true`, delete
-  those lines and run `trovato config import <directory>`. An import is refused, with
-  a message that names the field, while `parent`, `body` or `tombstone` has a limit.
-- **Comments leave the site's search if their type said they have a page.** A
-  comment type has no pages of its own, so `has_page` is false in it. A type of
-  comments whose `has_page` is true or not there is set to false the first time it
-  is saved or imported, and its comments then leave the search results at the next
-  index run. The thread under each item, and the search of the item itself, stay as
-  they are.
-- **A value whose field was deleted is no longer shown on a comment.** The JSON API,
-  Gather listings and the item tools leave out what a comment holds under a name its
-  type has no field of, for an administrator too. The value is kept: add a field of
-  that name to the comment type and it shows again. Content is as it was.
-- **A name a comment type has used for a link field takes only a link field.** Another
-  kind of field under it, also after the link field is deleted, is refused on the
-  screen, by a config import and in every other way, with a message that says so. So
-  is one under a name by which a comment held a link to an item before the upgrade.
-  Choose another name. The upgrade reads every comment once for this, about two
-  seconds for a million comments with a past version each.
-- **A link of a comment to an item is empty for a gather's filters and sorts.** A
-  gather cannot ask there who may open the item. So a link field of a comment that
-  names an item reads as empty for everybody, an administrator too, in filters,
-  sorts, parts of the value, joins and filter choices. The row of the comment
-  itself shows the link to everybody who may open the item.
-- **An exported gather leaves out links to items its reader may not open.** The
-  background export gave them with their text, of content too, where the page did
-  not. A saved export file from before the upgrade still has them.
+**What changed:**
+
+- Every tag but the workflow stages is an item of the category's tag type
+  (`tag` unless you named another), with the id, the label, the description, the
+  slug, the weight, the dates, the site and the parents it had, and one revision.
+  Its pages, its addresses, the category and tag API, autocomplete, your stored
+  gathers and every post that holds it are the same.
+- `category_tag` keeps the workflow stages alone and refuses any other row.
+  SQL of your own that reads tags reads the view `category_tag_rows`, which has
+  the old columns and the stages too. A gather that names `category_tag`, and a
+  plugin's read of it, read that view by themselves. A plugin's raw SQL may
+  not name a `WITH` query of its own `category_tag`: it is refused.
+- `category_tag_hierarchy` is a view of the same columns over the tags'
+  parents. Its `id` column is empty. Nothing can be written through it: a tag's
+  parents are written with the tag.
+- The release before let a tag be its own ancestor through its parents. The
+  upgrade cuts the link that closes each such loop, the same link however often
+  it runs, and keeps every other link as it was, a parent in another category
+  or in a flat category included.
+
+**Before you upgrade:** look for a tag that has the id of an item, which can
+happen where both were imported with their ids:
+
+```sql
+SELECT t.id FROM category_tag t JOIN item i ON i.id = t.id
+WHERE t.category_id <> 'stages';
+```
+
+A row here stops the upgrade with "tag(s) have the id of an item", followed by
+the ids. Nothing is changed then, and the version you run keeps running. Give
+that tag or that item another id, or delete it, and start the upgrade again.
+
+A plugin that saved a tag through the item API may have made a tag item with
+the slug of a tag of the same category on the same site. Look for one:
+
+```sql
+SELECT t.id, t.category_id, t.slug FROM category_tag t
+JOIN item i ON i.category_id = t.category_id AND i.tenant_id = t.tenant_id
+ AND COALESCE(i.fields->'slug'->>'value', i.fields->>'slug') = t.slug
+WHERE t.category_id <> 'stages' AND i.id <> t.id;
+```
+
+A row here stops the upgrade with "tag(s) have the slug of a tag item", followed
+by the tags. Nothing is changed then either. Give one of the two another slug,
+and start the upgrade again.
+
+**What the notices mean:** each link the upgrade cut is printed as a notice,
+"the link of tag A to its parent B closed a cycle and is cut", and written in
+the log of tag A's one revision (`item_revision.log`), each cut of a tag after
+the one before. Put the link back by
+hand, at the place in the tree you meant, if you want it.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. 100,000 tags, with 99,000
+links to their parents, took two minutes on an eight core workstation (four
+seconds to prepare, a minute and a half to move, twenty seconds to check). Tags
+move 10,000 at a time, then their links 10,000 at a time, and an upgrade that is
+interrupted goes on where it stopped when you start it again. Leave free disk
+space of about ten times the size of the `category_tag` table, for the items,
+their revisions and their indexes.
 
 ## Every site has its own item types
 
@@ -160,7 +168,6 @@ Delete such items, or give the site the type, before you upgrade. When the
 migration has stopped already, it changed nothing itself, but the migrations
 before it in the same run are committed: do the same and run the migrations
 again, or restore the backup to go back to the previous release.
-
 
 ## The media library takes `/media` and `/admin/content/media`
 
@@ -916,14 +923,45 @@ release does not start until the rest have run. No content is lost, but the site
 is down until you have renamed the type.
 
 ```sql
-SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+SELECT 'network' AS owner, i.type, i.label FROM item_type i
+WHERE i.type = 'translation' AND COALESCE(to_jsonb(i) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+JOIN tenant t ON t.id = s.tenant_id
+WHERE s.type = 'translation' AND COALESCE(to_jsonb(s) ->> 'kind', 'content') = 'content'
+UNION ALL
+SELECT COALESCE(t.machine_name, 'network'), g.machine_name, 'group type: ' || g.label
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
+WHERE g.machine_name = 'translation'
+   OR g.config -> 'content_types' @> '[{"item_type": "translation"}]'
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'groups with no group type'
+FROM item i JOIN tenant t ON t.id = i.tenant_id
+WHERE EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM group_type g WHERE g.machine_name = i.type
+                  AND (g.tenant_id IS NULL OR g.tenant_id = i.tenant_id))
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'items not listed by the group type: ' || g.machine_name
+FROM group_relationship r JOIN item i ON i.id = r.target_id JOIN tenant t ON t.id = i.tenant_id
+JOIN item o ON o.id = r.group_id
+JOIN group_type g ON g.machine_name = o.type AND (g.tenant_id IS NULL OR g.tenant_id = o.tenant_id)
+WHERE r.kind = 'content' AND NOT COALESCE(g.config -> 'content_types', '[]')
+      @> jsonb_build_array(jsonb_build_object('item_type', i.type));
 ```
 
 When this prints nothing, you have nothing to do. Otherwise rename the type, as
-below, before you upgrade.
+below, before you upgrade. A group type and the item type of its groups have one
+name, and one run of the script renames both. A group type with another name is
+printed when its groups hold items of the type, and the same run changes its list.
+
+**If you renamed such a type with a copy of the script from before it knew of group
+types**, and the query prints a group type and no item type, the groups of that name,
+or the renamed items in groups that list the old one, follow no group's rules now, so
+what is private is open to everybody with `access content`. Run the script of this
+release with the same names, also after the upgrade: it puts the group types right and
+leaves the rest alone. Where a group type of the network was for several sites, read
+this **first**, also when the query prints an item type:
+[Types renamed to several names](#types-renamed-to-several-names).
 
 **What changed:** the kernel adds the item kind and the item type `translation`,
 where the words of an item in another language will be kept. No translation has
@@ -943,12 +981,18 @@ their translations and their addresses are kept.
 1. Back up the database. Where the site has many items of the type, choose a quiet
    hour: each of them is written once, and searched anew.
 2. Take [`scripts/upgrade/rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql)
-   from the new release, put the new name and the site in its two `SET LOCAL`
+   from the new release, put the new name and the site in its `SET LOCAL`
    lines, and run it, once for each line the query above printed:
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
    one transaction, and also renames what else holds the type's name: its unique
    values, search weights, lenses, permissions, the fields that refer to it,
-   gathers, tiles, group types, address patterns and document ingest mappings.
+   gathers, tiles, the group type of the name, the group types that hold it,
+   address patterns and document ingest mappings. Two sites may give their types one
+   new name: search weights, lenses and ingest mappings are kept once for all sites,
+   and stay as the first run wrote them. Where a group type of the network governs
+   groups of the old name on another site too, or would govern those of a type with
+   the new name there, or was for types that have several new names already, or the new
+   name is taken by a group type, it stops, says so and changes nothing.
 3. Run `trovato cache clear`, when the site is running.
 4. Ask what still names the type, and correct it by hand: a listing that filters on
    it, a block on a page, a change waiting in a stage. A line may also be the same
@@ -959,7 +1003,8 @@ SELECT 'gather ' || query_id AS what FROM gather_query
     WHERE definition::text || display::text LIKE '%"translation"%'
 UNION ALL SELECT 'tile ' || machine_name FROM tile
     WHERE config::text || visibility::text LIKE '%"translation"%'
-UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type
+    WHERE machine_name = 'translation' OR config::text LIKE '%"translation"%'
 UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
@@ -1010,6 +1055,35 @@ replacement is ready.
 wants still answers the same, but no longer uses the indexes that serve listings
 (by date, title, fields, search text or author), because those leave translations
 out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
+
+### Types renamed to several names
+
+The script of an earlier build of this release renamed a type `translation` and left the
+group types behind. Where one group type of the network was for the types of several
+sites, do this before you run any script again, **also when a site still has its type
+`translation`**:
+
+1. Write down the new name on each site where the script was run. The query of this
+   entry, under "Check before you upgrade", does not print a site whose groups are
+   empty, so look at every one.
+2. One name is left for step 3: that of a site that still has a type `translation`, or
+   else any for which no site has a group type of its own. For **every other name**, take
+   [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
+   new release, put the name in its second `SET LOCAL` line, and run it:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`. The type gets a copy
+   of the group type `translation`, and its place on every list that has `translation`.
+   It says on which sites. A site that always had a type of that name is one of them.
+3. Run the rename script for the name that is left, with its site, or with none where
+   several sites have that name or still have a type `translation`: those get one name.
+   Where a group type of a site's own is still printed, run it for that site too. If no
+   name could be left, because a site has a group type of its own for each, leave out
+   the rename for the network: its group type `translation` stays, is printed, and
+   governs nothing.
+4. Run `trovato cache clear`, when the site is running, and that query again. A
+   group or an item that it still prints follows no group's rules.
+
+If you find another name after that, run the copy script for it with the name of step 3
+in its first `SET LOCAL` line, and clear the cache again.
 
 ## The development database role is not a superuser
 

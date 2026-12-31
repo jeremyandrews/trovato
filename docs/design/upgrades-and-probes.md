@@ -106,8 +106,10 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   Without it, an `ALTER TABLE` waiting behind a long read blocks every later
   read of that table, which takes the site down. The default is one second, so
   that is the longest any query queues behind a migration waiting for its
-  lock. It bounds the wait, not the hold: once a statement has its lock, the
-  table waits for the rest of its transaction (a plugin's pending files share
+  lock. A migration may let one statement wait longer where its lock stops no
+  read or write, as an `ANALYZE` of a table that an autovacuum is likely to
+  hold does. The timeout bounds the wait, not the hold: once a statement has
+  its lock, the table waits for the rest of its transaction (a plugin's pending files share
   one), so the work done under an exclusive lock must be short, and a backfill
   is a batched job rather than part of the migration. On timeout the
   statement's transaction rolls back and it is tried again in a fresh one, up
@@ -123,8 +125,10 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   holder's query is cut at its first literal value, which can be a secret, and
   when the connection cannot be made the error is the timeout alone. Nothing of
   that file is recorded, and the Job's `backoffLimit` is the last backstop.
-  A `-- no-transaction` kernel migration runs with the timeout cleared, and
-  only that file: each pending kernel migration runs on its own.
+  A `-- no-transaction` migration runs with the timeout cleared, and only that
+  file: each pending kernel migration runs on its own, and a plugin's such
+  file splits its transaction in two, with what came before it committed and
+  recorded first. It has no statement time limit either.
 - **Which plugins.** The same set `serve` would run: plugins enabled in
   `plugin_status`, plus discovered plugins not yet in `plugin_status` that
   `serve` would auto-enable (`default_enabled`, not in `DISABLED_PLUGINS`). The
@@ -183,8 +187,8 @@ Allowed at any time ("expand"):
 - new tables, new views, new functions;
 - new nullable columns, or columns with a `DEFAULT`;
 - non-unique indexes on existing tables built `CONCURRENTLY`, each as the only
-  statement of a kernel file whose first line is `-- no-transaction` (sqlx's
-  directive). `CONCURRENTLY` cannot run in a transaction block, and Postgres
+  statement of a file whose first line is `-- no-transaction` (sqlx's
+  directive, which the plugin runner follows too). `CONCURRENTLY` cannot run in a transaction block, and Postgres
   runs a string of several statements, which is how sqlx sends such a file, as
   one. `IF NOT EXISTS` is refused: a failed or cancelled build leaves an
   INVALID index under its name, and the retry must fail on it loudly (fix:
@@ -418,6 +422,112 @@ one process.
 | `MIGRATE_ON_START` | `true` | migrate at start (`serve` and subcommands) |
 | `SHUTDOWN_DRAIN_SECS` | 5 under Kubernetes, else 0 | serve this long after SIGTERM while not ready |
 | `HEALTH_TOKEN` | unset | bearer token (32 characters or more) that sees health details from anywhere |
+
+## Shared state across releases (B553)
+
+Expand then contract covers the schema. During a rolling upgrade two releases
+also share everything else they put in Redis and Postgres: sessions, cache
+entries, queued jobs. Each shared format belongs to one of three classes, and
+each class has one rule.
+
+1. **Cache entries.** Every value the kernel writes to the shared cache
+   (`cache::CacheLayer`) or the page cache starts with its format,
+   `v1:` (`cache::VALUE_FORMAT`). A value without one was written before
+   formats were numbered and is format 1. A reader meets another format as a
+   miss, logged at DEBUG, and its write never replaces an entry in a later
+   format (one Lua script reads the prefix and sets: one round trip, as the
+   `SETEX` it replaces was, once the script is loaded; the first call on a
+   Redis that does not hold it yet loads it, one round trip more). So a newer server's entries stand while an
+   older server runs beside it, and the older one computes what it needs.
+   Keys never carry the release. Raise `VALUE_FORMAT` when any cached
+   encoding changes in a way the previous release would misread. Two kinds
+   of value carry no prefix (`CacheLayer::set_plain`): a plugin's own, whose
+   format is the plugin's, and the group grant epochs, which are signals, so
+   a write never refuses them and neither release drops the other's
+   invalidation.
+2. **Sessions and other short lived state** (CSRF tokens, WebAuthn
+   challenges, recovery flows, OAuth codes, the device registry). Both
+   releases must read what either writes, so these change by addition only:
+   a new field is optional with a default, an unknown field is ignored (no
+   `deny_unknown_fields`), nothing is renamed and no type changes. A
+   revocation or a logout is a deletion (the session record, the device's
+   registry entry), the same in every release, so each honours the other's.
+3. **Jobs.** A kernel job payload and a mail secret reference carry `"v"`
+   (missing means 1). A worker that meets a later `v` gives the job back
+   without counting an attempt, while the claim is still the one it took, and
+   looks again in a minute, so a server of the later release runs it; mail it
+   gives back spends none of the site's limit; a later release reads every earlier `v`. A
+   kernel timer this server has no handler for is left the same way. A queue
+   with no worker on this server is not claimed at all.
+
+**Golden samples.** One encoded sample of each format below is committed under
+`crates/kernel/tests/fixtures/state-formats/`, and the unit test
+`state_formats` decodes each with the code that reads it in production (the
+session record, which only the store can decode, is read in
+`state_formats_test`). Every file there must have a reader in that test and
+every reader a file. A change that can no longer read a committed sample
+fails; a format changes only by adding a sample for its new version beside
+the old one, which stays readable for one release.
+
+### Inventory
+
+Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
+`CacheLayer::tenant_stage_key` adds. "Additive" means rule 2. Plugin owned data
+(plugin tables, a plugin's own cache values and job payloads) is out of scope.
+
+| Format | Where written | Where read | Encoding | How it evolves | Sample |
+|---|---|---|---|---|---|
+| Shared cache values: `search_settings`, `sitemap:items:…`, `search_expand:…`, `group:grants:…` | `cache::CacheLayer::set` | `CacheLayer::get`, `get_many` | `v1:` then JSON (`SearchSettings`, `BoundaryList`, `Vec<String>`, `TypeGrants`) | rule 1 | `cache-value.txt`, `cache-value-unnumbered.txt`, `search-settings.json`, `sitemap-boundaries.json`, `group-grants.json` |
+| Group grant epochs `group:grants:epoch:…` | `group::rules` `forget_user`, `forget_type` (`CacheLayer::set_plain`) | `group::rules` `epochs` (`get_many_plain`) | a random UUID, no prefix | a signal, not an encoding: written whatever the key holds, so neither release drops the other's invalidation | none |
+| Plugin cache values `plugin:{plugin}:{bin}:{key}` | `host::cache` `set` (`CacheLayer::set_plain`) | `host::cache` `get` (`get_plain`) | the plugin's string, no prefix | plugin owned: the kernel adds nothing, so neither release hands a plugin the other's envelope | none |
+| Cache tags `tag:{tag}` | `CacheLayer::set` | `CacheLayer::invalidate_tag` | set of key names | names only | none |
+| Page cache entries `page:v1:e:{hash}` | `cache::page::PageCache::store` | `PageCache::lookup` | `v1:` then JSON `page::Entry` | rule 1 (`page:v1:` names the key layout; an `Entry` change raises `VALUE_FORMAT`) | `page-entry.txt`, `page-entry-unnumbered.txt` |
+| Page cache versions `page:v1:tags`, `page:v1:purges` | `cache::page::invalidate` | `PageCache::lookup`, `store` | integers; `~epoch` a UUID | a field nobody reads is ignored | none |
+| Cache generations `cache:gen` | `cache::generation` (`queue_bumps`, `bump_now`) | `generation` `poll` | integer per `CacheKind` name, `_epoch`, `_scoped_seq` | a field this release does not know is ignored | none |
+| Site scoped generations, stream `cache:gen:scoped` | `generation` `queue_bumps` | `generation` `poll`, `parse_entry` | entry fields `k` (kind) and `t` (site), no `v` | an unknown field is ignored, and an entry it cannot read clears every cache: for an invalidation, doing more than asked is the safe reading, so it needs no version |  `cache-generation-entry.json` |
+| Geocode answers, `geocode_cache.answer` (Postgres) | `services::geo` `cache_put` | `services::geo` `cache_get` | JSON `GeocodeResponse`; the key hashes `geo.geocode/1` | the format is in the key, so two formats never meet | `geocode-answer.json` |
+| Session record `{session id}` | `tower_sessions_redis_store::RedisStore` | the same store | MessagePack `Record { id, data, expiry_date }`, `data` a map of JSON values | the crate's format, pinned by `Cargo.lock`; the sample fails a bump that changes it | `session-record.msgpack` |
+| Session values: `user_id`, `tenant_id`, `device_id` (UUIDs), `session_registered`, `remember_me`, `password_change_required`, `second_factor_required`, `second_factor_setup_required` (booleans), `active_stage`, `active_language`, `login_notice`, `recovery_flow`, `external_login_binding` (strings), `delete_reauth_at` | `routes::auth`, `middleware::session_tracking`, `routes::recovery`, `routes::external_login`, `routes::user_delete` | the same modules | one JSON value per key inside the record | additive: a new key, never a new type for a key | `session-record.msgpack` holds those of a signed in session; the structured values have their own rows |
+| CSRF tokens, session key `csrf_tokens` | `form::csrf::generate_csrf_token` | `verify_csrf_token` | JSON list of `{hex}:{unix}` | additive; an entry in another shape is skipped and kept | `csrf-tokens.json` |
+| Status messages, session key `messages` | `routes::flash::set` | `routes::flash` `stored` | JSON `Vec<flash::Message>` | additive | `flash-messages.json` |
+| Chat history, session key `chat_history` | `routes::api_chat` | `routes::api_chat` | JSON `Vec<ai_chat::ChatTurn>` | additive | `chat-history.json` |
+| WebAuthn challenges, session keys `webauthn_reg`, `webauthn_auth`, `delete_webauthn_auth` | `routes::webauthn`, `routes::user_delete` | the same | JSON `PendingRegistration`, `PendingAuthentication` around webauthn-rs state | additive; the inner state is webauthn-rs's, pinned by `Cargo.lock` | `webauthn-registration.json`, `webauthn-authentication.json` |
+| Recovery grant, session key `recovery_grant` | `routes::recovery` | `routes::recovery` | JSON `RecoveryGrant` | additive | `recovery-grant.json` |
+| External login wait, session key `external_login_pending` | `routes::external_login` | `routes::external_login` | JSON `Pending` with `external_identity::Identity` | additive | `external-login-pending.json` |
+| Sign in waiting for a code, session key `pending_sign_in` | `routes::sign_in` | `routes::sign_in` | JSON `sign_in::Waiting` with its `Asked` flattened in | additive | `sign-in-pending.json` |
+| Admin screens' one request notes (`admin_confirm_pending`, `theme_preview.{site}`, `webhook_new_secret`, `admin_people_notice` and like keys) | the admin routes | the same | JSON | additive; a value that does not read is no value, and the screen starts again | `admin-confirm-pending.json` |
+| Device registry `user_sessions:{user}` | `services::session_registry::SessionRegistry::put` | `SessionRegistry::get`, `list` | hash, device id to JSON `SessionEntry` | additive. A missing entry is a revocation in every release | `session-registry-entry.json` |
+| OAuth codes `oauth:code:{id}`, replay marks `oauth:used:{id}` | `services::oauth` `issue_code`, `TAKE_CODE` | `services::oauth` `exchange_code` | JSON `CodeData`; a family UUID or `used twice` | additive | `oauth-code.json` |
+| Recovery flows `recovery_flow:{id}` | `services::recovery_flow::RecoveryFlowStore::put` | `RecoveryFlowStore::get` | JSON `RecoveryFlow` | additive | `recovery-flow.json` |
+| External login ceremonies `oidc:{state}` | `routes::external_login` `begin` | `routes::external_login` `finish` | JSON `Ceremony` | additive | `oidc-ceremony.json` |
+| Batch operations `batch:{id}` | `batch::BatchService::save` | `BatchService::get` | JSON `BatchOperation` | additive | `batch-operation.json` |
+| Last cron run `cron:last_run`, resume list `cron:tap_cron_resume` | `cron` `record_run`, `save_tap_cron_resume` | `cron` `last_run`, `tap_cron_resume` | JSON `LastCronRun`; JSON list of UUIDs | additive | `cron-last-run.json`, `cron-tap-cron-resume.json` |
+| MCP sessions `mcp:session:{id}` | `mcp::session_store` `store` | `mcp::session_store` `load` | JSON of rmcp's `SessionState` | rmcp's format, pinned by `Cargo.lock` | `mcp-session.json` |
+| Form state, `form_state_cache.state` (Postgres) | `form::FormService::save_state` | `FormService::load_state` | JSON `FormState` | additive | `form-state.json` |
+| Passkeys, `webauthn_credentials.passkey_json` (Postgres) | `models::webauthn_credential` | the same | JSON webauthn-rs `Passkey` | webauthn-rs's format, pinned by `Cargo.lock` | `webauthn-passkey.json` |
+| Import reports, `import_job.report` (Postgres) | `import::job` `report_to_json` | `import::job` `report_from_json` | JSON `StoredReport` | additive | `import-report.json` |
+| Stage publish records, `stage_publish` `counts`, `items`, `groups`, `undo` (Postgres) | `stage::StageService` publish | `stage::service` `record_of` | JSON `PublishRecordCounts`, `Vec<PublishedItem>`, `Vec<ReviewGroup>`, `Vec<UndoEntry>` | additive; an undo entry of a kind this release lacks is refused, not guessed | `stage-publish-record.json` |
+| Export parts, `data_export_job.parts` and `gather_export_job.parts` (Postgres) | `services::data_export`, `batch::gather_export` `step` | `data_export` `remove_parts`, `gather_export` `uris_of` | JSON lists of `{uri, size}` and `{uri, rows, skipped, bytes}` | additive | `data-export-parts.json`, `gather-export-parts.json` |
+| Kernel jobs, `plugin_queue.payload` of `__kernel_batch`, `__kernel_gather_export`, `__kernel_comment_delete` and `__kernel_search_vectors` | `batch::BatchExecutor::submit`, `batch::gather_export`, `content::comment_kind`, `services::catalogue_split` | `cron` `run_batch_job`, `run_gather_export_job`, `run_comment_delete_job`, `drain_search_vectors` | JSON `{"v": 1, "batch_id"}`, `{"v": 1, "export_id", "part"}`, `{"v": 1, "host", "key"}` (`comment_kind::DeleteJob`), `{"v": 1, "type"}` | rule 3 | `kernel-batch-job.json`, `kernel-batch-job-unnumbered.json`, `gather-export-job.json`, `gather-export-job-unnumbered.json`, `comment-delete-job.json`, `comment-delete-job-unnumbered.json`, `search-vectors-job.json`, `search-vectors-job-unnumbered.json` |
+| Jobs of a queue with no worker here (a later release's `__kernel_*`, a plugin not enabled here) | any producer | `cron` `drain_plugin_queues` | the row | never claimed, so never failed | none |
+| Mail secret references, `mail_outbox.secret` | `services::email::EmailService` `queue` | `services::mail_worker::MailWorker` `outgoing` | JSON `{"v": 1, "kind", …}` (`MailSecret`) | rule 3 | `mail-secret.json`, `mail-secret-unnumbered.json` |
+| Mail attachments, `mail_outbox.attachments` | `services::email` | `mail_worker` `decode_attachments` | JSON list of `{filename, content_type, bytes_base64}` | additive, read field by field | `mail-attachments.json` |
+| Inbound events, `inbound_event` rows and the `{"event": id}` job each routed plugin's worker gets | `inbound::intake` | the plugins' `tap_queue_worker`, through the plugin contract | JSON `headers`, `detail`, `routed_by`; the job a JSON object | additive, frozen with the plugin contract | none: read by plugins |
+| Text messages `message_outbox`, search index changes `search_index_queue` | `services::message`, `search::index_queue` | their workers | columns only | the schema rule (section 3) | none |
+| Kernel timers, `scheduled_timer` rows owned by `kernel` | `timer::set` | `timer::TimerService` `fire` | columns; the payload goes to the handler | rule 3: no handler here means a later release's timer, left for it | none |
+| Lockout, rate limit and limit event counters: `lockout:*`, `rate:*`, `limit_events:{hour}` | `lockout`, `middleware::rate_limit`, `services::limit_events` | the same | integers, `locked`, sets of addresses | counters have no encoding to drift; a field it does not know is skipped | none |
+| Markers: `cron:lock`, `cron:search_analytics_prune`, `mail_webhook:token:{token}`, `sign_in:used:{nonce}`, `sign_in:released:{digest}` | `cron`, `routes::mail_webhook`, `routes::sign_in` | the same | strings compared exactly or by presence | none to drift | none |
+| Postgres `NOTIFY` channels `trovato_timer`, `trovato_import_job` | `timer`, `import::job` | their `listen` loops | a time in milliseconds, a job id: both only wake a loop, which then reads the table | a payload it cannot parse still wakes it | none |
+
+There is no Redis pub/sub channel: `redis_conn` refuses one, and servers tell
+each other through the generation hash and stream above. What a server hands
+its own plugins as a tap's input (`tap_cache_purge`'s `{tags, all}` and the
+rest) never crosses to the other release; the plugin contract freezes it.
+
+**Follow ups.** Configuration stored as JSON (`gather_query.definition`,
+`vote_kind.config`, `site_config` values) is shared too, and parts of it refuse
+unknown fields. It changes when an administrator saves, not on every request,
+and is left to the configuration schema work.
 
 ## What this does not build, and why
 

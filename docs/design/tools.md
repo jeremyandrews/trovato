@@ -120,7 +120,8 @@ from the review page (a session and a form token), never from a token or MCP.
 **Reviewing** is `/admin/proposals` (the list: state, tool, channel and
 requester filters) and `/admin/proposals/{id}` (summary, details, input with
 sensitive values replaced, risk, Apply and Reject). A person sees their own
-proposals, and everyone's with the permission `apply proposals`. `destructive`
+proposals, and everyone's with the permission `apply proposals` (one about a
+profile only with `administer users` too; it is deleted with the profile). `destructive`
 is high risk and its Apply needs a confirmation box. Every proposal and every
 decision is a `tool_invocation` row with the proposal id: `proposal` when it is
 stored, `ok` or the refusal's kind when applied, `rejected` when rejected.
@@ -202,12 +203,20 @@ input with `x-sensitive` values replaced by `"[redacted]"`, outcome (`ok`,
 `preview` for a describe call that changed nothing, `proposal`, or the error
 kind), proposal id, and duration.
 
+A person's profile is for them and holders of `administer users`, and a row has other
+readers. So `item_update` and `item_translation_save` keep the values they were
+given only where `id` names an item of the site that is no profile: otherwise, also where the
+caller named the account in its place, the row has the ids and the language alone.
+`item_create` of a profile, which is refused and never a proposal, keeps no value
+either.
+
 Writes, proposals, applies and denials are recorded on every surface. Reads are
 recorded for every caller that is not an interactive browser session. A call to a
 tool that does not exist is a denial too: it is recorded with effect `unknown`
 and no input.
 Retention is site config (`tools.audit_retention_days`, default 90 days),
-pruned by cron. `/admin/reports/tools` lists and filters it. The existing
+pruned by cron. Each row names its site. `/admin/reports/tools` lists and filters
+it, on a hosted site's own host that site's rows alone (`view site audit trail`). The existing
 `AuditTrail` content history stays as it is.
 
 ## 6. Surfaces are projections

@@ -110,12 +110,12 @@ exits 0, or exits nonzero on any failure.
 - `--lock-timeout <SECONDS>` (default 1; 0 waits forever): how long one
   statement may wait for a table lock before it is cancelled and its
   transaction rolls back. It does not apply to the wait for another run, which polls
-  the lock. A `-- no-transaction` kernel migration (a concurrent index build)
+  the lock. A `-- no-transaction` migration (a concurrent index build)
   runs without it, and it is put back for every other migration.
 - One statement of a plugin's migration may run for 30 minutes
   (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`); past that the plugin's migrations
-  roll back and the command fails. The kernel's own migrations have no such
-  limit.
+  roll back and the command fails. The kernel's own migrations, and a plugin's
+  `-- no-transaction` one, have no such limit.
 - `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try
@@ -694,7 +694,7 @@ dates, authors and tags all come from the seed and the row number. It writes:
   in ten published as decorative without it and one in ten unpublished
   without it. It needs `trovato_media` installed and enabled.
 - `--menu-links` menu link items (default 0) in the `main` menu, each with one
-  revision. No page draws them yet: menus still come from the `menu_link` table.
+  revision. Pages draw them.
 - `--tiles` tile items (default 0), one of each of the eight tile types in
   turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
   `search_form`, `section_menu`, `chat`), each published on Live with one

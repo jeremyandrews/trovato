@@ -180,11 +180,27 @@ pub const TABLES: &[TableEntry] = &[
         name: "audit_log",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V29"),
+        violation: None,
+        lists: Lists::NONE,
+    },
+    // Who acted in a row a network administrator left on a site: the
+    // operator's, so it stays when the site moves (S26).
+    TableEntry {
+        name: "audit_network_actor",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
         lists: Lists {
             network_only: true,
             ..Lists::NONE
         },
+    },
+    TableEntry {
+        name: "audit_placing",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
     },
     TableEntry {
         name: "b71_form_submits",
@@ -283,16 +299,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "category_tag_hierarchy",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "comment_link_name",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -370,9 +376,12 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "erased_account",
         kind: TableKind::Site,
-        export: ExportKey::OwnTenantIdToAdd,
-        violation: Some("V3"),
-        lists: Lists::NONE,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            network_only: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "external_identity",
@@ -675,16 +684,6 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "menu",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
-        name: "menu_link",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
@@ -1098,9 +1097,12 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "tool_invocation",
         kind: TableKind::Site,
-        export: ExportKey::ViaUser,
-        violation: Some("V29"),
-        lists: Lists::NONE,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            network_only: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "tool_proposal",
@@ -1284,8 +1286,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "book_page",
     "category",
     "category_tag",
-    "category_tag_hierarchy",
     "language",
+    "menu",
     "item",
     "config_revision",
     "config_stage_association",
@@ -1324,8 +1326,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "lens_config",
     "locale_string",
     "mail_outbox",
-    "menu",
-    "menu_link",
     "message_outbox",
     "not_found_log",
     "oauth_client",
@@ -1387,6 +1387,10 @@ pub const EXPORT_ORDER: &[&str] = &[
 /// and set after both tables exist: `item.current_revision_id` references
 /// `item_revision`, which references `item`.
 pub const DEFERRED_REFERENCES: &[(&str, &str)] = &[("item", "item_revision")];
+
+/// References a trigger checks and no foreign key declares, which a move has to
+/// keep all the same: a menu link item is refused where its menu is not.
+pub const TRIGGER_REFERENCES: &[(&str, &str)] = &[("item", "menu")];
 
 /// The registry entry of `table`, if it is named.
 pub fn entry(table: &str) -> Option<&'static TableEntry> {
@@ -1687,7 +1691,12 @@ mod tests {
 
     #[test]
     fn the_export_order_holds_the_site_and_both_tables_parents_first() {
-        let (_, refs) = scan();
+        let mut refs = scan().1.clone();
+        for (table, target) in TRIGGER_REFERENCES {
+            refs.entry((*table).to_owned())
+                .or_default()
+                .insert((*target).to_owned());
+        }
         let exported: BTreeSet<&str> = TABLES
             .iter()
             .filter(|e| matches!(e.kind, TableKind::Site | TableKind::Both))
@@ -1705,7 +1714,7 @@ mod tests {
         );
         // A parent outside the order is accepted only when the install
         // supplies it before any site data: an operator or fixture table.
-        let problems = order_problems(EXPORT_ORDER, refs, DEFERRED_REFERENCES, &|t| {
+        let problems = order_problems(EXPORT_ORDER, &refs, DEFERRED_REFERENCES, &|t| {
             entry(t).is_some_and(|e| matches!(e.kind, TableKind::Operator | TableKind::Fixture))
         });
         assert!(
@@ -1790,17 +1799,19 @@ mod tests {
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
-        // beside `menu_link`; `write_probe` and `trovato_release` (B552) are
+        // too, and `menu_link` went with BG15 part 20; `write_probe` and `trovato_release` (B552) are
         // operator tables; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
-        // `item_translation` is a view since BG167. S4 added `template_origin`
-        // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
-        // (operator). `comment_link_name` (BG11 part 10) is a both table.
-        assert_eq!(count(TableKind::Site), 91);
+        // `item_translation` is a view since BG167, and `category_tag_hierarchy`
+        // one since BG11 part 13. S4 added `template_origin` (site) and
+        // `catalogue_definition` (operator), S5 `catalogue_split` (operator),
+        // S26 `audit_network_actor` and `audit_placing` (operator).
+        // `comment_link_name` (BG11 part 10) is a both table.
+        assert_eq!(count(TableKind::Site), 89);
         assert_eq!(count(TableKind::Both), 23);
-        assert_eq!(count(TableKind::Operator), 22);
+        assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

@@ -158,7 +158,6 @@ Migrations in `crates/kernel/migrations/` run at startup under a lock. Each leav
 | `comment` | Comments on items |
 | `file_managed` | Uploaded files, each with the media item it belongs to (`item_reference` says where they are used) |
 | `url_alias` | Path aliases |
-| `menu_link` | Menu links |
 | `tile_placement` | Where each tile (an item of a type of kind `tile`) is drawn: theme, region, weight, conditions |
 | `text_format` | Text formats and the tags each allows |
 | `language` | Enabled languages |

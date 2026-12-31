@@ -898,7 +898,11 @@ pub(crate) async fn remove_in(
             &mut *conn,
             QUEUE_PLUGIN,
             QUEUE_NAME,
-            &serde_json::to_value(DeleteJob { host, key })?,
+            &serde_json::to_value(DeleteJob {
+                v: crate::batch::JOB_FORMAT,
+                host,
+                key,
+            })?,
             0,
             0,
         )
@@ -1245,15 +1249,18 @@ pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<(
 /// at the first a visitor sees; a reply's parents are a range of
 /// `idx_item_comment_thread`.
 pub fn last_activity_sql(item: &str) -> String {
+    // `item` may be what a gather calls a table it joins: letters, digits and
+    // underscores, so it is never the name of the comment read for it.
+    let c = "\"the comment\"";
     format!(
-        "GREATEST({item}.changed, COALESCE((SELECT _c.created FROM item _c \
-         WHERE _c.host_id = {item}.id AND _c.kind = {COMMENT_CODE} AND _c.status = {published} \
-         AND (strpos(_c.thread, '.') = 0 OR \
-         (SELECT count(*) FROM item _a WHERE _a.host_id = _c.host_id AND _a.kind = {COMMENT_CODE} \
-         AND _a.status = {published} AND _a.thread >= split_part(_c.thread, '.', 1) \
-         AND _a.thread < _c.thread AND starts_with(_c.thread, _a.thread || '.')) \
-         = length(_c.thread) - length(replace(_c.thread, '.', ''))) \
-         ORDER BY _c.created DESC, _c.id DESC LIMIT 1), 0))",
+        "GREATEST({item}.changed, COALESCE((SELECT {c}.created FROM item {c} \
+         WHERE {c}.host_id = {item}.id AND {c}.kind = {COMMENT_CODE} AND {c}.status = {published} \
+         AND (strpos({c}.thread, '.') = 0 OR \
+         (SELECT count(*) FROM item _a WHERE _a.host_id = {c}.host_id AND _a.kind = {COMMENT_CODE} \
+         AND _a.status = {published} AND _a.thread >= split_part({c}.thread, '.', 1) \
+         AND _a.thread < {c}.thread AND starts_with({c}.thread, _a.thread || '.')) \
+         = length({c}.thread) - length(replace({c}.thread, '.', ''))) \
+         ORDER BY {c}.created DESC, {c}.id DESC LIMIT 1), 0))",
         published = CommentStatus::Published.as_i16()
     )
 }
@@ -1647,6 +1654,9 @@ async fn read_visible(
 /// A delete the queue finishes: everything under `key` on `host`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct DeleteJob {
+    /// [`crate::batch::JOB_FORMAT`]; a job queued before it was numbered is 1.
+    #[serde(default = "crate::batch::first_job_format")]
+    v: u64,
     host: Uuid,
     key: String,
 }
@@ -2477,6 +2487,7 @@ impl ItemService {
             Some(&check),
             None,
             expected,
+            None,
             None,
         )
         .await?;

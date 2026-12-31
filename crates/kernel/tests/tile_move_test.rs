@@ -16,6 +16,7 @@
 //! test's database is its own and is dropped when the test ends.
 
 mod common;
+mod upgrade_notes;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -126,7 +127,7 @@ async fn refused(pool: &PgPool) -> String {
 
 /// The tiles that UPGRADING.md's queries find before the upgrade, by id.
 async fn asked(pool: &PgPool) -> Vec<Uuid> {
-    let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let guide = upgrade_notes::all();
     let entry = guide
         .split("\n## ")
         .find(|entry| entry.starts_with("Tiles are items"))

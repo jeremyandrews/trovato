@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use serde::{Deserialize, Serialize};
 
+use crate::content::page_builder_components::ReferenceTarget;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, User};
 use crate::routes::auth::SESSION_USER_ID;
@@ -480,7 +481,7 @@ async fn inject_site_context_with_sections_boxed(
     // theme has always had keeps its shape; `menus_by_name` and
     // `menus_by_parent` are the same links as trees.
     //
-    // `main_menu_owned` says whether the site has a `menu_link` main menu at
+    // `main_menu_owned` says whether the site has a `main` menu of its own at
     // all, which is what decides that the plugin menu is not drawn. Without it
     // a viewer who may follow none of the links would get the plugin menu the
     // site replaced, rather than the site's menu with nothing in it.
@@ -2137,20 +2138,33 @@ pub async fn apply_translation_overlay(
     }
 }
 
-/// The most references one page resolves; any beyond are left unresolved,
-/// so a page cannot turn one view into an unbounded number of queries.
-const MAX_PAGE_REFERENCES: usize = 20;
+/// The item a page builder field belongs to, as the viewer sees it: what a
+/// gather reference's `{ "from": "item.<field>" }` arguments read. Its fields
+/// are already cut by the item's field access filter, so a field the viewer
+/// may not see reads as empty. The default (no item: the editor's preview of
+/// an unsaved page) gives every `from` argument nothing to read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageItem<'a> {
+    /// The item's id.
+    pub id: Option<Uuid>,
+    /// Its fields, after its field access filter.
+    pub fields: Option<&'a serde_json::Value>,
+}
 
 /// Render a page builder field's value for `viewer`, with its reference
 /// fields resolved as that viewer sees them.
 ///
-/// An item reference resolves to `{ id, title, type, url }` if the item exists
-/// and `viewer` may view it; a gather reference to `{ id, label, url, total,
-/// rows, html }` (the first page, the field's `limit` rows fetched and no
-/// more, each with its `url`; `html` the rows drawn through the gather's
-/// spread) if the gather exists and `viewer` may run it. Anything else is left
-/// out, and the template renders without it. The item page, the front page and
-/// the revision preview all render through here.
+/// An item reference resolves to `{ id, title, type, url, rendered }` if the
+/// item exists and `viewer` may view it, `rendered` the item drawn through
+/// the reference's lens by the display plan with the item's field access
+/// applied; every item reference of the page is loaded, checked and drawn in
+/// one batch ([`resolve_page_references`]). A gather reference resolves to
+/// `{ id, label, url, total, rows, html }` (the first page, the field's
+/// `limit` rows fetched and no more, each with its `url`; `html` the rows
+/// drawn through the gather's spread) if the gather exists and `viewer` may
+/// run it, its arguments read from the reference and from `item`. Anything
+/// else is left out, and the template renders without it. The item page, the
+/// front page and the revision preview all render through here.
 ///
 /// A component that cannot be drawn hides only itself; a viewer who may
 /// compose layouts sees a placeholder naming it.
@@ -2158,13 +2172,14 @@ pub async fn render_page_builder_field(
     state: &AppState,
     viewer: &UserContext,
     value: &serde_json::Value,
+    item: PageItem<'_>,
 ) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
     use crate::content::page_builder::PuckPage;
     use anyhow::Context as _;
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
-    let references = resolve_page_references(state, viewer, &page).await;
+    let references = resolve_page_references(state, viewer, &page, item).await;
     // Every reference resolved was this page's, in its order: its spreads
     // are all of them, so the page is not parsed or walked again.
     let keys: Vec<&crate::content::page_builder::ReferenceKey> =
@@ -2179,7 +2194,7 @@ pub async fn render_page_builder_field(
 pub struct PageReferences {
     /// What each reference resolved to.
     pub resolved: crate::content::page_builder::ResolvedReferences,
-    /// Each resolved gather reference's stylesheets and modules.
+    /// Each resolved reference's stylesheets and modules.
     spreads: Vec<(
         crate::content::page_builder::ReferenceKey,
         Vec<String>,
@@ -2187,17 +2202,29 @@ pub struct PageReferences {
     )>,
 }
 
-/// Resolve `page`'s references as `viewer` sees them, at most
-/// `MAX_PAGE_REFERENCES` (20), each once: see [`render_page_builder_field`].
+/// Resolve `page`'s references as `viewer` sees them, each once: at most
+/// [`crate::content::page_builder::MAX_ITEM_REFERENCES`] item references,
+/// in one batch whatever their number, and at most
+/// [`crate::content::page_builder::MAX_GATHER_REFERENCES`] gather
+/// references, each its own query. See [`render_page_builder_field`].
 pub async fn resolve_page_references(
     state: &AppState,
     viewer: &UserContext,
     page: &crate::content::page_builder::PuckPage,
+    item: PageItem<'_>,
 ) -> PageReferences {
+    let (keys, over) = references_within_limits(state, page);
+    let mut items = resolve_item_references(state, viewer, &keys).await;
     let mut out = PageReferences::default();
-    for key in collect_references_capped(state, page) {
-        let resolution = resolve_reference(state, viewer, &key).await;
+    for key in keys {
+        let resolution = match key.target {
+            ReferenceTarget::Item => items.remove(&key),
+            ReferenceTarget::Gather => resolve_gather_key(state, viewer, &key, item).await,
+        };
         record(&mut out, key, resolution);
+    }
+    for key in over {
+        out.resolved.insert_over_limit(&key);
     }
     out
 }
@@ -2208,46 +2235,68 @@ pub async fn resolve_page_references(
 type Resolution = Option<(serde_json::Value, Option<(Vec<String>, Vec<String>)>)>;
 
 /// The references one preview request has resolved, each by its whole key
-/// (a gather's row limit included), a miss as well as a hit, so a batch
-/// resolves each reference at most once however many components hold it.
+/// (a gather's row limit and arguments, an item's lens included), a miss as
+/// well as a hit, so a batch resolves each reference at most once however
+/// many components hold it.
 #[derive(Debug, Default)]
 pub struct ReferenceCache(
     std::collections::HashMap<crate::content::page_builder::ReferenceKey, Resolution>,
 );
 
-/// Resolve `page`'s references, at most `MAX_PAGE_REFERENCES` (20) of them
-/// as a page does, taking each `cache` already holds from it and adding the
-/// rest: the preview resolves each batched component as it would be alone.
+/// Resolve `page`'s references within the page's limits as a page does,
+/// taking each `cache` already holds from it and adding the rest (the item
+/// references among them in one batch): the preview resolves each batched
+/// component as it would be alone. The preview has no saved item, so a
+/// `from` argument lists nothing there.
 pub async fn resolve_page_references_cached(
     state: &AppState,
     viewer: &UserContext,
     page: &crate::content::page_builder::PuckPage,
     cache: &mut ReferenceCache,
 ) -> PageReferences {
+    let (keys, over) = references_within_limits(state, page);
+    let unknown: Vec<crate::content::page_builder::ReferenceKey> = keys
+        .iter()
+        .filter(|k| k.target == ReferenceTarget::Item && !cache.0.contains_key(*k))
+        .cloned()
+        .collect();
+    let mut items = resolve_item_references(state, viewer, &unknown).await;
+    for key in unknown {
+        let resolution = items.remove(&key);
+        cache.0.insert(key, resolution);
+    }
     let mut out = PageReferences::default();
-    for key in collect_references_capped(state, page) {
+    for key in keys {
         let resolution = match cache.0.get(&key) {
             Some(known) => known.clone(),
             None => {
-                let resolution = resolve_reference(state, viewer, &key).await;
+                let resolution = resolve_gather_key(state, viewer, &key, PageItem::default()).await;
                 cache.0.insert(key.clone(), resolution.clone());
                 resolution
             }
         };
         record(&mut out, key, resolution);
     }
+    for key in over {
+        out.resolved.insert_over_limit(&key);
+    }
     out
 }
 
-/// `page`'s references, at most `MAX_PAGE_REFERENCES`, in page order.
-fn collect_references_capped(
+/// `page`'s references in page order, cut to the page's limits, and the
+/// gather references past them
+/// ([`crate::content::page_builder::within_limits`]).
+fn references_within_limits(
     state: &AppState,
     page: &crate::content::page_builder::PuckPage,
-) -> Vec<crate::content::page_builder::ReferenceKey> {
-    let mut keys =
-        crate::content::page_builder::collect_references(page, state.theme().components());
-    keys.truncate(MAX_PAGE_REFERENCES);
-    keys
+) -> (
+    Vec<crate::content::page_builder::ReferenceKey>,
+    Vec<crate::content::page_builder::ReferenceKey>,
+) {
+    crate::content::page_builder::within_limits(crate::content::page_builder::collect_references(
+        page,
+        state.theme().components(),
+    ))
 }
 
 /// Add `key`'s resolution to `out`.
@@ -2265,58 +2314,178 @@ fn record(
     }
 }
 
-/// Resolve one reference as `viewer` sees it.
-async fn resolve_reference(
+/// Resolve one gather reference as `viewer` sees it, on the page of `item`.
+async fn resolve_gather_key(
     state: &AppState,
     viewer: &UserContext,
     key: &crate::content::page_builder::ReferenceKey,
+    item: PageItem<'_>,
 ) -> Resolution {
-    use crate::content::page_builder_components::ReferenceTarget;
+    let reference =
+        resolve_gather_reference_with(state, viewer, &key.id, key.limit, &key.args, item).await?;
+    Some((
+        reference.value,
+        Some((reference.stylesheets, reference.scripts)),
+    ))
+}
 
-    match key.target {
-        ReferenceTarget::Item => {
-            let id = Uuid::parse_str(&key.id).ok()?;
-            let item = state.items().load_shown(id).await.ok()??;
-            if !state
-                .items()
-                .check_access(&item, "view", viewer)
-                .await
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            let language =
-                crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-            let id_string = id.to_string();
-            let urls = crate::models::UrlAlias::canonical_urls_for_ids(
-                state.db(),
-                std::slice::from_ref(&id_string),
-                &[LIVE_STAGE_ID],
+/// The item references among `keys`, resolved for `viewer` in one batch:
+/// the items loaded in one statement, their access decided for the batch
+/// (`ItemService::filter_viewable`, the decision `check_access` makes, each
+/// item cut by its field access filter as on its own page), their addresses
+/// read in one query, their authors in one lookup, then drawn by the display
+/// plan in one batch, each through its reference's lens
+/// ([`crate::display::listing::render`]), never a statement per reference
+/// or per lens. Each entry carries the stylesheets and modules its lens
+/// needs. An item that is gone, or that `viewer` may not view, has no entry.
+async fn resolve_item_references(
+    state: &AppState,
+    viewer: &UserContext,
+    keys: &[crate::content::page_builder::ReferenceKey],
+) -> std::collections::HashMap<
+    crate::content::page_builder::ReferenceKey,
+    (serde_json::Value, Option<(Vec<String>, Vec<String>)>),
+> {
+    use crate::content::page_builder::DEFAULT_REFERENCE_LENS;
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut out = HashMap::new();
+    let wanted: Vec<(&crate::content::page_builder::ReferenceKey, Uuid)> = keys
+        .iter()
+        .filter(|k| k.target == ReferenceTarget::Item)
+        .filter_map(|k| Some((k, Uuid::parse_str(&k.id).ok()?)))
+        .collect();
+    if wanted.is_empty() {
+        return out;
+    }
+    let ids: Vec<Uuid> = wanted.iter().map(|(_, id)| *id).collect();
+    let loaded = match state.items().load_many(&ids).await {
+        // As `ItemService::load_shown` decides for a single item.
+        Ok(items) => items
+            .into_iter()
+            .filter(|item| crate::content::kind::shown_alone(item.kind))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load a page's referenced items");
+            return out;
+        }
+    };
+    let visible = state.items().filter_viewable(loaded, viewer, "view").await;
+    if visible.is_empty() {
+        return out;
+    }
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id_strings: Vec<String> = visible.iter().map(|item| item.id.to_string()).collect();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        &id_strings,
+        &[LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    let author_ids: Vec<Uuid> = visible.iter().map(|item| item.author_id).collect();
+    let authors = state.users().author_views(&author_ids, viewer).await;
+    let url_of = |id: Uuid| {
+        urls.get(&id.to_string())
+            .cloned()
+            .unwrap_or_else(|| format!("/item/{id}"))
+    };
+
+    // Every (lens, item) pair in use is one row of one batch, each row
+    // through its own lens ([`crate::display::listing::Options::row_lenses`]):
+    // the lookups the lenses need are made once however many lenses the
+    // page uses.
+    let pairs: Vec<(&str, Uuid)> = wanted
+        .iter()
+        .map(|(k, id)| (k.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS), *id))
+        .filter(|(_, id)| visible.iter().any(|item| item.id == *id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let row_lenses: Vec<&str> = pairs.iter().map(|(lens, _)| *lens).collect();
+    let rows: Vec<crate::display::listing::Row> = pairs
+        .iter()
+        .filter_map(|(_, id)| visible.iter().find(|item| item.id == *id))
+        .map(|item| crate::display::listing::Row {
+            id: Some(item.id),
+            meta: crate::display::plan::ItemMeta {
+                url: Some(url_of(item.id)),
+                created: Some(item.created),
+                changed: Some(item.changed),
+                author: authors
+                    .get(&item.author_id)
+                    .map(|a| crate::display::plan::Author {
+                        name: a.name.clone(),
+                        url: a.url.clone(),
+                    }),
+                type_label: None,
+                excerpt: None,
+                comment: item.kind == crate::content::kind::COMMENT_CODE,
+            },
+            item_type: item.item_type.clone(),
+            title: item.title.clone(),
+            fields: item.fields.clone(),
+            files: HashMap::new(),
+            media_read: false,
+            comments: None,
+            comment_mode: item.comment_mode.clone(),
+        })
+        .collect();
+    let listing = crate::display::listing::render(
+        state,
+        viewer,
+        rows,
+        crate::display::listing::Options {
+            row_lenses: &row_lenses,
+            ..crate::display::listing::Options::new(
+                DEFAULT_REFERENCE_LENS,
                 &language,
+                &[LIVE_STAGE_ID],
             )
-            .await;
-            let url = urls
-                .get(&id_string)
-                .cloned()
-                .unwrap_or_else(|| format!("/item/{id}"));
-            Some((
+        },
+    )
+    .await;
+    // Each drawn row with its pair, matched in order (a row the listing
+    // skips leaves its pair undrawn), and the stylesheets and modules its
+    // lens needs, which the page links as it links a spread's.
+    let mut drawn: HashMap<(&str, Uuid), (String, Vec<String>, Vec<String>)> = HashMap::new();
+    let mut remaining = pairs.iter();
+    for row in listing.rows {
+        let Some(id) = row.id else { continue };
+        let Some((lens, _)) = remaining.by_ref().find(|(_, pair_id)| *pair_id == id) else {
+            break;
+        };
+        drawn.insert(
+            (lens, id),
+            (
+                row.html,
+                row.tree.stylesheets.iter().cloned().collect(),
+                crate::display::behaviour::scripts(&row.tree.behaviours),
+            ),
+        );
+    }
+
+    for (key, id) in wanted {
+        let Some(item) = visible.iter().find(|item| item.id == id) else {
+            continue;
+        };
+        let lens = key.lens.as_deref().unwrap_or(DEFAULT_REFERENCE_LENS);
+        let (rendered, sheets, scripts) = drawn.get(&(lens, id)).cloned().unwrap_or_default();
+        out.insert(
+            key.clone(),
+            (
                 serde_json::json!({
                     "id": item.id,
                     "title": item.title,
                     "type": item.item_type,
-                    "url": url,
+                    "url": url_of(item.id),
+                    "rendered": rendered,
                 }),
-                None,
-            ))
-        }
-        ReferenceTarget::Gather => {
-            let reference = resolve_gather_reference(state, viewer, &key.id, key.limit).await?;
-            Some((
-                reference.value,
-                Some((reference.stylesheets, reference.scripts)),
-            ))
-        }
+                Some((sheets, scripts)),
+            ),
+        );
     }
+    out
 }
 
 /// Render a page builder value (a whole page, or a page of one component
@@ -2333,19 +2502,19 @@ pub fn render_page_builder_with(
     references: &PageReferences,
     canvas: bool,
 ) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
-    use crate::content::page_builder::{PuckPage, collect_references};
+    use crate::content::page_builder::PuckPage;
     use anyhow::Context as _;
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
-    let keys = collect_references(&page, state.theme().components());
+    let (keys, _) = references_within_limits(state, &page);
     render_with_spreads(
         state,
         viewer,
         value,
         references,
         canvas,
-        keys.iter().take(MAX_PAGE_REFERENCES).collect(),
+        keys.iter().collect(),
     )
 }
 
@@ -2399,6 +2568,51 @@ fn render_with_spreads(
     Ok(rendered)
 }
 
+/// A page field's stored value as plain values a gather filter compares:
+/// text, a number or a boolean as text; a reference's id (`{ "target_id" }`,
+/// `{ "id" }`) or a wrapped value (`{ "value" }`); a list of those, one
+/// value being that value alone. `None` when nothing usable is left: an
+/// empty or absent field.
+fn argument_value(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    fn scalar(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Object(map) => ["target_id", "id", "value"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(scalar)),
+            _ => None,
+        }
+    }
+    match value {
+        Value::Array(items) => {
+            let mut values: Vec<String> = items.iter().filter_map(scalar).collect();
+            match values.len() {
+                0 => None,
+                1 => values.pop().map(Value::String),
+                _ => Some(Value::Array(
+                    values.into_iter().map(Value::String).collect(),
+                )),
+            }
+        }
+        other => scalar(other).map(Value::String),
+    }
+}
+
+/// Whether `operator` compares with a list of values, so a `from` field
+/// holding several may fill it.
+fn takes_a_list(operator: &crate::gather::FilterOperator) -> bool {
+    use crate::gather::FilterOperator;
+    matches!(
+        operator,
+        FilterOperator::In
+            | FilterOperator::NotIn
+            | FilterOperator::HasAnyTag
+            | FilterOperator::HasAllTags
+    )
+}
 /// A page builder gather reference resolved: what its template receives,
 /// and what the page attaches for its spread.
 #[derive(Debug, Clone)]
@@ -2425,18 +2639,104 @@ pub async fn resolve_gather_reference(
     query_id: &str,
     limit: u32,
 ) -> Option<GatherReference> {
+    resolve_gather_reference_with(
+        state,
+        viewer,
+        query_id,
+        limit,
+        &std::collections::BTreeMap::new(),
+        PageItem::default(),
+    )
+    .await
+}
+
+/// [`resolve_gather_reference`], with the reference's `args`, on the page of
+/// `item`.
+///
+/// A fixed argument reaches the gather as the URL argument of its name would.
+/// A `{ "from": "item.<field>" }` argument reads `item`'s field after its
+/// field access filter, as the gather's own "this item's field" value does:
+/// a field that is empty there, or hidden from `viewer`, makes the listing
+/// show its empty text, never every row. An argument the gather does not
+/// declare is not passed (the save refuses one). The values travel as any
+/// URL argument's do: typed filter values the query builder writes as
+/// escaped SeaQuery literals, never text spliced into SQL.
+pub async fn resolve_gather_reference_with(
+    state: &AppState,
+    viewer: &UserContext,
+    query_id: &str,
+    limit: u32,
+    args: &std::collections::BTreeMap<String, crate::content::page_builder::GatherArgument>,
+    item: PageItem<'_>,
+) -> Option<GatherReference> {
+    use crate::content::page_builder::GatherArgument;
+    use crate::gather::{ContextualValue, FilterValue};
+
     let query = state.gather().get_query(query_id)?;
     if crate::gather::authorize_gather(viewer, &query).is_err() {
         return None;
     }
+    let mut shown = query.clone();
+    let mut url_args = std::collections::HashMap::new();
+    let mut reads_item = false;
+    // What each `from` field gives, reduced to plain values, only when every
+    // filter it fills can use it: anything else is left out, so the filter
+    // finds the field empty and the listing shows nothing.
+    let mut from_values = serde_json::Map::new();
+    if !args.is_empty() {
+        let declared = query.definition.declared_arguments();
+        let mut unusable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (name, argument) in args {
+            if !declared.contains(name) {
+                continue;
+            }
+            match argument {
+                GatherArgument::Fixed(value) => {
+                    url_args.insert(name.clone(), value.clone());
+                }
+                GatherArgument::From { .. } => {
+                    let field = argument.from_field().unwrap_or_default().to_string();
+                    reads_item = true;
+                    let value = item
+                        .fields
+                        .and_then(|fields| fields.get(&field))
+                        .and_then(argument_value);
+                    for filter in shown.definition.filters_and_conditions_mut() {
+                        if matches!(&filter.value,
+                            FilterValue::Contextual(ContextualValue::UrlArg(arg)) if arg == name)
+                        {
+                            if value
+                                .as_ref()
+                                .is_none_or(|v| v.is_array() && !takes_a_list(&filter.operator))
+                            {
+                                unusable.insert(field.clone());
+                            }
+                            filter.value = FilterValue::Contextual(
+                                ContextualValue::CurrentItemField(field.clone()),
+                            );
+                        }
+                    }
+                    if let Some(value) = value {
+                        from_values.insert(field, value);
+                    }
+                }
+            }
+        }
+        for field in unusable {
+            from_values.remove(&field);
+        }
+    }
     let context = crate::gather::QueryContext {
         current_user_id: viewer.authenticated.then_some(viewer.id),
         viewer: Some(viewer.clone()),
-        url_args: std::collections::HashMap::new(),
+        url_args,
+        // Only a `from` argument reads the page's item; without one the
+        // gather runs as it always has, with no current item.
+        current_item_id: if reads_item { item.id } else { None },
+        current_item_fields: reads_item.then_some(serde_json::Value::Object(from_values)),
         language: None,
         ..Default::default()
     };
-    let mut shown = query.clone();
     shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
     let effective = crate::display::spread::effective(&shown);
     let fetched = crate::display::spread::fetched(&shown, &effective.row);
@@ -2489,7 +2789,16 @@ pub async fn resolve_gather_reference(
             page_sizes: false,
             region: crate::display::cell_width::ContentRegion::viewport(),
             default_title: false,
-            instance: Some(format!("ref-{limit}")),
+            // Two listings of one gather on a page differ by their row limit
+            // or their arguments; each keeps ids of its own.
+            instance: Some(if args.is_empty() {
+                format!("ref-{limit}")
+            } else {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                args.hash(&mut hasher);
+                format!("ref-{limit}-{:x}", hasher.finish() & 0xffff_ffff)
+            }),
             eager_first_image: false,
         },
         &effective,

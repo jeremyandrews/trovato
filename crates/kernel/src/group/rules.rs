@@ -608,7 +608,7 @@ const OUTSIDE_SITE_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
      WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
 
 /// One expression as SQL text, its values inlined and escaped.
-fn render(expr: SimpleExpr) -> String {
+pub(crate) fn render(expr: SimpleExpr) -> String {
     let rendered = Query::select().expr(expr).to_string(PostgresQueryBuilder);
     rendered
         .strip_prefix("SELECT ")
@@ -1297,7 +1297,7 @@ impl GroupRules {
                 .map(|t| type_epoch_key(&t.machine_name, set.owner(&t.machine_name))),
         );
         let mut values = cache
-            .get_many(&keys)
+            .get_many_plain(&keys)
             .await
             .into_iter()
             .map(|v| v.unwrap_or_else(|| "0".to_string()));
@@ -1449,7 +1449,7 @@ impl GroupRules {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&user_epoch_key(user_id), &epoch, EPOCH_TTL_SECS, &[])
+                .set_plain(&user_epoch_key(user_id), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
         }
     }
@@ -1462,7 +1462,7 @@ impl GroupRules {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
+                .set_plain(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
         }
     }

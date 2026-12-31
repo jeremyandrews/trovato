@@ -316,7 +316,8 @@ pub async fn seed(
     for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
         sqlx::query(
             "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
-             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW())",
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW()) \
+             RETURNING create_profiles(ARRAY[id])",
         )
         .bind(id(&format!("user:{name}")))
         .bind(name)
@@ -437,7 +438,8 @@ pub async fn seed(
                  SELECT $1, name, display_name, pass, mail, status, created, pass_changed, $3 \
                  FROM users WHERE id = $2 \
                  ON CONFLICT (id) DO UPDATE SET pass = EXCLUDED.pass, \
-                 pass_changed = EXCLUDED.pass_changed",
+                 pass_changed = EXCLUDED.pass_changed \
+                 RETURNING create_profiles(ARRAY[id])",
             )
             .bind(own)
             .bind(source)
@@ -496,30 +498,43 @@ pub async fn seed(
         let mut tags = HashMap::new();
         for (n, label) in site.categories.iter().enumerate() {
             let tag = id(&format!("tag:{}:{label}", site.machine_name));
+            // A tag item of the site's own (BG11 part 13), Live, with its one
+            // revision, as `trovato generate` writes its tags.
+            let slug = format!(
+                "{}-{}",
+                site.machine_name,
+                label.to_lowercase().replace(' ', "-")
+            );
             sqlx::query(
-                "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug, \
-                 tenant_id) VALUES ($1, 'tags', $2, $3, 0, 0, $4, $5)",
+                "WITH made AS ( \
+                   INSERT INTO item (id, type, title, author_id, status, created, changed, \
+                                     promote, sticky, fields, language, item_group_id, \
+                                     tenant_id, category_id) \
+                   VALUES ($1, 'tag', $2, '00000000-0000-0000-0000-000000000000', 1, 0, 0, \
+                           0, 0, jsonb_build_object('weight', $3::int, 'slug', $4::text), \
+                           'en', $1, $5, 'tags') \
+                   RETURNING id, title, fields, tenant_id), \
+                 revision AS ( \
+                   INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                              created, log, tenant_id) \
+                   SELECT $6, id, '00000000-0000-0000-0000-000000000000', title, 1, fields, \
+                          0, 'Initial revision', tenant_id FROM made RETURNING id) \
+                 SELECT 1",
             )
             .bind(tag)
             .bind(label)
             .bind(i32::try_from(n)?)
-            .bind(format!(
-                "{}-{}",
-                site.machine_name,
-                label.to_lowercase().replace(' ', "-")
-            ))
+            .bind(&slug)
             .bind(tenant)
+            .bind(id(&format!("tag-revision:{}:{label}", site.machine_name)))
             .execute(pool)
             .await?;
-            sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                 VALUES ($1, NULL, $2)",
-            )
-            .bind(tag)
-            .bind(tenant)
-            .execute(pool)
-            .await?;
-            crate::gather::term_taps::inserted_id(pool, tag).await;
+            sqlx::query("UPDATE item SET current_revision_id = $2 WHERE id = $1")
+                .bind(tag)
+                .bind(id(&format!("tag-revision:{}:{label}", site.machine_name)))
+                .execute(pool)
+                .await?;
+            crate::gather::term_taps::item_inserted(pool, tag).await;
             tags.insert(label.as_str(), tag);
         }
 
@@ -757,22 +772,29 @@ pub async fn seed(
                 .apply(pool, tenant)
                 .await?;
             }
-            for (weight, link) in menu.link.iter().enumerate() {
-                sqlx::query(
-                    "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, \
-                     created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, 0, 0, $7)",
-                )
-                .bind(link_id(&link.path))
-                .bind(&menu.name)
-                .bind(&link.path)
-                .bind(&link.title)
-                .bind(link.parent.as_deref().map(link_id))
-                .bind(i32::try_from(weight)?)
-                .bind(tenant)
-                .execute(pool)
+            let links = menu
+                .link
+                .iter()
+                .enumerate()
+                .map(|(weight, link)| {
+                    Ok(crate::models::MenuLink {
+                        id: link_id(&link.path),
+                        menu_name: menu.name.clone(),
+                        path: link.path.clone(),
+                        title: link.title.clone(),
+                        parent_id: link.parent.as_deref().map(link_id),
+                        weight: i32::try_from(weight)?,
+                        hidden: false,
+                        plugin: crate::plugin::names::CORE.to_string(),
+                        stage_id: crate::models::stage::LIVE_STAGE_ID,
+                        created: 0,
+                        changed: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            crate::models::menu_link_store::add_set(pool, tenant, &menu.name, &links)
                 .await
                 .with_context(|| format!("the {} menu of {}", menu.name, site.machine_name))?;
-            }
         }
         crate::theme::default_tiles::place(pool, tenant, &site.tile).await?;
     }

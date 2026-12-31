@@ -53,6 +53,11 @@ const WRITERS: &[(&str, &str, &str)] = &[
 /// be built from it out of this guard's sight. Each was read: none writes it.
 const NAMED: &[(&str, &str, &str)] = &[
     (
+        "crates/kernel/src/content/profile_kind.rs",
+        "no_joined_profile",
+        "which condition a gather that joins it is given",
+    ),
+    (
         "crates/kernel/src/cache/generation.rs",
         "for_table",
         "which cache a plugin's write drops",

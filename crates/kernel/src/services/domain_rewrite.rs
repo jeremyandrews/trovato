@@ -47,7 +47,8 @@ struct Target {
     update: &'static str,
 }
 
-/// Every stored text, besides item fields, that can hold a link.
+/// Every stored text, besides item fields, that can hold a link. A menu link's
+/// address is one of its fields.
 const TARGETS: &[Target] = &[
     Target {
         table: "comment",
@@ -57,15 +58,6 @@ const TARGETS: &[Target] = &[
         count: crate::models::comment::LINK_COUNT_SQL,
         examples: crate::models::comment::LINK_EXAMPLES_SQL,
         update: crate::models::comment::LINK_UPDATE_SQL,
-    },
-    Target {
-        table: "menu_link",
-        column: "path",
-        text: Text::Plain,
-        optional: false,
-        count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
-        examples: "SELECT path AS text FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
     },
     Target {
         table: "site_config",
@@ -553,23 +545,32 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     }
     let mut targets = Vec::new();
 
-    let rows: i64 = sqlx::query_scalar(item_sql(ITEM_COUNT))
-        .bind(&pattern)
-        .fetch_one(&mut *tx)
-        .await?;
-    let examples = fetch_examples(
-        &mut tx,
-        item_sql(&cut_around(ITEM_EXAMPLES)),
-        &pattern,
-        rows,
-    )
-    .await?;
-    targets.push(TargetReport {
-        table: "item",
-        column: "fields (new revision)",
-        rows: usize::try_from(rows).unwrap_or(0),
-        examples,
-    });
+    // A menu link is an item, rewritten with the others, and has a line of its own.
+    for (table, column, of) in [
+        (
+            "item",
+            "fields (new revision)",
+            format!(
+                "{} AND kind <> 7",
+                crate::content::kind::not_comment_predicate()
+            ),
+        ),
+        ("menu_link", "path (new revision)", "kind = 7".to_string()),
+    ] {
+        let reported = |sql: &str| item_sql(&sql.replace("/*WORDS*/", &of));
+        let rows: i64 = sqlx::query_scalar(reported(ITEM_COUNT))
+            .bind(&pattern)
+            .fetch_one(&mut *tx)
+            .await?;
+        let examples = reported(&cut_around(ITEM_EXAMPLES));
+        let examples = fetch_examples(&mut tx, examples, &pattern, rows).await?;
+        targets.push(TargetReport {
+            table,
+            column,
+            rows: usize::try_from(rows).unwrap_or(0),
+            examples,
+        });
+    }
 
     for t in TARGETS {
         if t.optional {

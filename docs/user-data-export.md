@@ -35,6 +35,7 @@ The document is one JSON object. Its shape is fixed by
 | `plugins` | object | Data contributed by plugins, keyed by plugin name (see below) |
 | `plugin_errors` | array | `{"plugin", "error"}` for each plugin that could not contribute |
 | `items` | array | Authored items, as ActivityStreams objects |
+| `profile_fields` | array | The account's profile, and each translation of it: `id`, `changed` (Unix seconds), `language` and `fields`, the raw field values (not ActivityStreams, a Trovato record) |
 | `comments` | array | Authored comments, as ActivityStreams objects |
 | `votes` | array | The account's own votes: `kind`, `target_type`, `target_id`, `value`, `reaction`, `created`, `changed` (not ActivityStreams, a Trovato record) |
 | `not_included` | array of strings | What the export leaves out, in words. It has "Some fields of your comments." when what the person may see of them could not be decided |
@@ -83,7 +84,9 @@ list of data sets does not stop the export. It appears in `plugin_errors` with
 a short reason.
 
 The in tree plugins that hold per account rows contribute them: the audit log
-(`trovato_audit_log`, every entry made by the account), content locking
+(`trovato_audit_log`, every entry made by the account; on a hosted site's own host
+those of that site, and there none a network administrator made, whom the site is
+not told of; the kernel adds those to the export asked for on the main site), content locking
 (`trovato_content_locking`), the record reference plugin (`trovato_record_ref`,
 its event records) and external login (`trovato_oidc_login`, which provider,
 issuer and subject are linked, never the stored token).

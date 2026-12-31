@@ -439,13 +439,46 @@ impl GatherQueryBuilder {
     /// The table `name` to read rows of: for the item types, those the site
     /// reads ([`crate::models::item_type`]), which no plain read of the table
     /// answers.
+    ///
+    /// For the audit log, off a site's own host, each row with who acted: what
+    /// `audit_network_actor` keeps of a network administrator's row on a site
+    /// takes the place of what the row leaves out, as on the operator's report. A
+    /// site's host reads the table alone.
     fn table(&self, name: &str) -> TableRef {
-        if name != "item_type" {
-            return Alias::new(name).into_table_ref();
-        }
         let site = self
             .join_tenant_id
             .unwrap_or_else(crate::tenant_scope::write_tenant);
+        if name == "audit_log"
+            && site == crate::models::tenant::DEFAULT_TENANT_ID
+            && !crate::tenant_scope::on_site_host()
+        {
+            let of = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
+            let mut rows = Query::select();
+            for column in [
+                "id",
+                "action",
+                "entity_type",
+                "created",
+                "tenant_id",
+                "by_network",
+            ] {
+                rows.expr_as(of("r", column), Alias::new(column));
+            }
+            for column in ["entity_id", "user_id", "ip_address", "details"] {
+                let known = Func::coalesce([of("n", column).into(), of("r", column).into()]);
+                rows.expr_as(known, Alias::new(column));
+            }
+            rows.from_as(Alias::new(name), Alias::new("r")).join_as(
+                sea_query::JoinType::LeftJoin,
+                Alias::new("audit_network_actor"),
+                Alias::new("n"),
+                of("n", "row_id").equals((Alias::new("r"), Alias::new("id"))),
+            );
+            return TableRef::SubQuery(rows, Alias::new(name).into_iden());
+        }
+        if name != "item_type" {
+            return Alias::new(name).into_table_ref();
+        }
         TableRef::FunctionCall(
             Func::cust(Alias::new("item_types_of")).arg(site),
             Alias::new(name).into_iden(),
@@ -627,18 +660,21 @@ impl GatherQueryBuilder {
                         }
                     }
                 };
+                // Menu links and profiles by theirs, where the gather asks for them.
                 let links = rule.link_sql().filter(|_| lists.links);
-                query.and_where(Expr::cust(match links {
-                    Some((links, _)) => format!("({admitted} OR {links})"),
-                    None => admitted,
-                }));
+                let profiles = rule.profile_sql().filter(|_| lists.profiles);
+                let admitted = [links, profiles]
+                    .into_iter()
+                    .flatten()
+                    .fold(admitted, |rule, (part, _)| format!("({rule} OR {part})"));
+                query.and_where(Expr::cust(admitted));
                 return;
             }
             // A media row is decided by the media rule alone, which no group
             // and no status reaches (an unpublished media item a published
             // post uses is visible): the narrowing below is for content rows,
             // and a media row is left to the post fetch `check_access` pass, as
-            // a menu link, a comment and a translation are.
+            // a menu link, a profile, a comment and a translation are.
             let content_only = |expr: SimpleExpr| {
                 let others = [
                     (
@@ -648,6 +684,10 @@ impl GatherQueryBuilder {
                     (
                         lists.links,
                         crate::content::kind::menu_link_predicate_qualified(),
+                    ),
+                    (
+                        lists.profiles,
+                        crate::content::kind::profile_predicate_qualified(),
                     ),
                     (
                         lists.translations,
@@ -764,6 +804,58 @@ impl GatherQueryBuilder {
             &self.definition.kinds,
         )));
         self.add_comment_field_rule(query);
+        self.add_profile_field_rule(query);
+    }
+
+    /// Leave out the profiles whose fields the viewer is not shown, and the
+    /// translations of them, when the gather lists either and chooses or orders
+    /// its rows by a field: which rows match, their order and their number would
+    /// tell what the field holds. Every other row is filtered as before.
+    fn add_profile_field_rule(&self, query: &mut SelectStatement) {
+        let lists = super::access::ListedKinds::of(&self.definition);
+        if (lists.profiles || lists.translations)
+            && self.steers_by_a_field()
+            && let Some(rule) = crate::content::profile_kind::shown_fields(self.viewer.as_ref())
+        {
+            query.and_where(rule);
+        }
+    }
+
+    /// Whether a filter, a sort or a relationship reads the base item for
+    /// anything but the columns everybody who may open an item is shown
+    /// ([`PLAIN_ITEM_COLUMNS`]). A name that is not known counts, and so does
+    /// every operator that is not a comparison of a column: the tag, search and
+    /// plugin operators read a field, or what was made of the fields, whatever
+    /// name the filter gives, and so does the list a ranked filter became.
+    fn steers_by_a_field(&self) -> bool {
+        let def = &self.definition;
+        let on_base = |alias: Option<&str>| {
+            alias.is_none_or(|a| !def.relationships.iter().any(|rel| rel.name == a))
+        };
+        let reads = |name: &str| !PLAIN_ITEM_COLUMNS.contains(&name);
+        let filters = def.all_filters().into_iter().any(|f| {
+            on_base(f.table_alias.as_deref())
+                && !matches!(
+                    f.operator,
+                    FilterOperator::Exists | FilterOperator::NotExists
+                )
+                && (!f.operator.is_column_comparison() || reads(&f.field))
+                // One that is not answered is not in the statement.
+                && self.build_scoped_condition(f, None).is_some()
+        });
+        filters
+            || def.relevance_order.is_some()
+            || def
+                .sorts
+                .iter()
+                .any(|s| on_base(s.table_alias.as_deref()) && reads(&s.field))
+            || def.relationships.iter().any(|rel| {
+                (on_base(rel.local_table.as_deref()) && reads(&rel.local_field))
+                    || rel.conditions.iter().any(|c| {
+                        c.table_alias.as_deref().is_some_and(|a| on_base(Some(a)))
+                            && reads(&c.field)
+                    })
+            })
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
@@ -1212,7 +1304,7 @@ impl GatherQueryBuilder {
             if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on_condition,
                 );
@@ -1226,7 +1318,7 @@ impl GatherQueryBuilder {
                 }
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on,
                 );
@@ -1237,6 +1329,13 @@ impl GatherQueryBuilder {
                 {
                     let id = Expr::col((Alias::new(&rel.name), Alias::new("id")));
                     query.and_where(id.is_null().or(rule));
+                }
+                // The same of a profile, by its tenant.
+                if matches!(rel.join_type, JoinType::Right)
+                    && let Some(rule) = Self::no_joined_profile(rel)
+                {
+                    let tenant = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+                    query.and_where(tenant.is_null().or(rule));
                 }
             }
         }
@@ -1517,11 +1616,26 @@ impl GatherQueryBuilder {
         self.no_comment_of(&rel.name, self.comment_types_hiding(names.chain(filters)))
     }
 
+    /// That `rel` reaches no profile ([`profile_kind::no_joined_profile`]).
+    /// Said here and not in the registry of joinable tables, whose entries a
+    /// plugin may replace.
+    ///
+    /// [`profile_kind::no_joined_profile`]: crate::content::profile_kind::no_joined_profile
+    fn no_joined_profile(rel: &QueryRelationship) -> Option<SimpleExpr> {
+        if !is_safe_identifier(&rel.name) {
+            return Some(sql_false());
+        }
+        crate::content::profile_kind::no_joined_profile(&rel.target_table, &rel.name)
+    }
+
     /// The registered row scope and the `conditions` of `rel`, as predicates
     /// on its alias.
     fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
         let mut out = Vec::new();
         out.extend(self.no_hidden_comment(rel));
+        if let Some(rule) = Self::no_joined_profile(rel) {
+            out.push(rule);
+        }
         if let Some(table) = super::joinable::joinable_table(&rel.target_table)
             && let Some(scope) = &table.row_scope
         {
@@ -1565,7 +1679,10 @@ impl GatherQueryBuilder {
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
-        sub.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        sub.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         sub.and_where(
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
                 Alias::new(
@@ -1627,7 +1744,8 @@ impl GatherQueryBuilder {
                 .iter()
                 .any(|r| r.mode != RelationshipMode::Exists)
             || def.sorts.iter().any(|s| {
-                s.table_alias.is_some()
+                s.as_listed
+                    || s.table_alias.is_some()
                     || s.nulls.is_some()
                     || s.field.starts_with("fields.")
                     || !is_safe_identifier(&s.field)
@@ -1704,7 +1822,10 @@ impl GatherQueryBuilder {
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
             key.clone(),
         );
-        keys.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        keys.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         for predicate in self.relationship_predicates(rel) {
             keys.and_where(predicate);
         }
@@ -2736,7 +2857,7 @@ impl GatherQueryBuilder {
     /// the text-extraction `->>`+`IN` approach, which cannot match inside arrays.
     ///
     /// When `include_descendants = true` (i.e. `HasTagOrDescendants`), a
-    /// recursive CTE walks `category_tag_hierarchy` to find all descendant
+    /// recursive CTE walks `item_tag_parent` to find all descendant
     /// term IDs and checks whether any of them appear in the array.
     fn build_category_filter(
         &self,
@@ -2770,7 +2891,7 @@ impl GatherQueryBuilder {
         }
 
         if include_descendants {
-            // Recursive CTE: walks category_tag_hierarchy from root down to
+            // Recursive CTE: walks item_tag_parent from root down to
             // all descendants, then checks JSONB array containment.
             if tag_ids.len() == 1 {
                 Some(self.descendants_exists_expr(table, jsonb_path, tag_ids[0]))
@@ -2801,7 +2922,7 @@ impl GatherQueryBuilder {
 
     /// Build an `EXISTS` subquery that uses a recursive CTE to check whether
     /// the JSONB array field contains the given tag UUID **or any of its
-    /// descendants** in the `category_tag_hierarchy` table.
+    /// descendants** in `item_tag_parent`, one index range per tag reached.
     ///
     /// The generated SQL looks like:
     ///
@@ -2809,15 +2930,18 @@ impl GatherQueryBuilder {
     /// EXISTS (
     ///     WITH RECURSIVE td AS (
     ///         SELECT $1::uuid AS id
-    ///         UNION ALL
-    ///         SELECT h.tag_id FROM category_tag_hierarchy h
-    ///         JOIN td ON h.parent_id = td.id
+    ///         UNION
+    ///         SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e
+    ///                             WHERE e.parent_id = td.id)) FROM td
     ///     )
     ///     SELECT 1 FROM td
     ///     WHERE item.fields->'field_topics'
     ///           @> json_build_array(td.id::text)::jsonb
     /// )
     /// ```
+    ///
+    /// `UNION`, not `UNION ALL`: a tag of several parents is reached by many
+    /// paths, and is walked once.
     ///
     /// # Panics
     ///
@@ -2835,9 +2959,9 @@ impl GatherQueryBuilder {
                 "EXISTS (\
                 WITH RECURSIVE td AS (\
                     SELECT $1::uuid AS id \
-                    UNION ALL \
-                    SELECT h.tag_id FROM category_tag_hierarchy h \
-                    JOIN td ON h.parent_id = td.id\
+                    UNION \
+                    SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
+                                        WHERE e.parent_id = td.id)) FROM td\
                 ) \
                 SELECT 1 FROM td \
                 WHERE {target} \
@@ -2873,6 +2997,21 @@ impl GatherQueryBuilder {
                 SortDirection::Asc => Order::Asc,
                 SortDirection::Desc => Order::Desc,
             };
+
+            // "As listed": each row's position in the id filter's values.
+            // With no ids to place (a contextual list left unanswered, which
+            // constrains nothing) the rows are ordered by id instead, so the
+            // order stays total and pages neither repeat nor skip a row.
+            if sort.as_listed {
+                match self.definition.listed_ids().filter(|ids| !ids.is_empty()) {
+                    Some(ids) => query.order_by_expr(self.id_position(&ids), order),
+                    None => query.order_by(
+                        (Alias::new(&self.definition.base_table), Alias::new("id")),
+                        order,
+                    ),
+                };
+                continue;
+            }
 
             let null_order = sort.nulls.as_ref().map(|n| match n {
                 NullsOrder::First => sea_query::NullOrdering::First,
@@ -2961,16 +3100,27 @@ impl GatherQueryBuilder {
     /// `base_table` is a trusted config/plugin-supplied identifier, quoted the
     /// same way SeaQuery quotes it elsewhere.
     fn add_relevance_order(&self, query: &mut SelectStatement, ids: &[Uuid]) {
+        query.order_by_expr(self.id_position(ids), Order::Asc);
+    }
+
+    /// `array_position(ARRAY[...]::uuid[], <base>.id)`: each row's place in
+    /// `ids`, for the relevance order and the "as listed" sort.
+    ///
+    /// # Safety (SQL)
+    ///
+    /// As [`Self::add_relevance_order`]: the ids are typed `Uuid`, whose
+    /// `Display` is hex digits and hyphens only, and `base_table` a checked
+    /// identifier.
+    fn id_position(&self, ids: &[Uuid]) -> sea_query::SimpleExpr {
         let array_literal = ids
             .iter()
             .map(|id| format!("'{id}'"))
             .collect::<Vec<_>>()
             .join(", ");
         let id_col = format!("\"{}\".\"id\"", self.definition.base_table);
-        let expr = Expr::cust(format!(
+        Expr::cust(format!(
             "array_position(ARRAY[{array_literal}]::uuid[], {id_col})"
-        ));
-        query.order_by_expr(expr, Order::Asc);
+        ))
     }
 
     /// Extract a list of strings from a FilterValue.
@@ -3059,10 +3209,10 @@ impl CategoryHierarchyQuery {
         format!(
             r#"WITH RECURSIVE tag_descendants AS (
     SELECT '{tag_id}'::uuid as id
-    UNION ALL
-    SELECT h.tag_id
-    FROM category_tag_hierarchy h
-    INNER JOIN tag_descendants d ON h.parent_id = d.id
+    UNION
+    SELECT e.tag_id
+    FROM item_tag_parent e
+    INNER JOIN tag_descendants d ON e.parent_id = d.id
 )"#
         )
     }
@@ -3089,10 +3239,13 @@ impl CategoryHierarchyQuery {
 /// name the statement gives it, sees: `aggregate::comment_count_sql`, as an
 /// expression.
 fn comment_count_of(items: &str) -> SimpleExpr {
-    let row = |column: &str| Expr::col((Alias::new("_n"), Alias::new(column)));
+    // A relationship may be called `_n` too, and the count is then read under a
+    // name none can have.
+    let counts = if items == "_n" { "the counts" } else { "_n" };
+    let row = |column: &str| Expr::col((Alias::new(counts), Alias::new(column)));
     let count = Query::select()
-        .column((Alias::new("_n"), Alias::new("value")))
-        .from_as(Alias::new("item_aggregate"), Alias::new("_n"))
+        .column((Alias::new(counts), Alias::new("value")))
+        .from_as(Alias::new("item_aggregate"), Alias::new(counts))
         .and_where(row("name").eq(crate::aggregate::COMMENTS))
         .and_where(
             row("key")
@@ -3113,6 +3266,36 @@ fn comment_count_of(items: &str) -> SimpleExpr {
 mod tests {
     //! Tests marked `SECURITY REGRESSION TEST` verify fixes for specific security
     //! findings from Epic 27. Do not remove without security review.
+
+    /// SECURITY REGRESSION TEST (BG11 part 14): the rule that a joined row is no
+    /// profile reads the item a translation is of under a name of its own. No
+    /// relationship can have that name, so none can stand in for that item: a
+    /// definition that uses it is refused, and one that got past the check
+    /// joins nothing.
+    #[test]
+    fn no_relationship_has_the_name_the_profile_rule_reads_under() {
+        let own = crate::content::profile_kind::ORIGINAL;
+        for name in [own.to_string(), format!("\"{own}\"")] {
+            for table in ["item", "item_translation"] {
+                let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+                    "base_table": "item",
+                    "relationships": [{ "name": name, "target_table": table,
+                        "local_field": "id", "foreign_field": "host_id" }]
+                }))
+                .unwrap();
+                let errors = crate::gather::GatherService::validate_definition(&definition);
+                assert!(
+                    errors.iter().any(|e| e.contains("invalid characters")),
+                    "{name}: {errors:?}"
+                );
+                let sql = GatherQueryBuilder::new(definition, Uuid::nil()).build(1, 10);
+                assert!(
+                    sql.contains("AND FALSE") || sql.contains("AND (FALSE)"),
+                    "{sql}"
+                );
+            }
+        }
+    }
 
     use super::*;
     use crate::gather::types::{QueryField, QueryFilter, QuerySort};
@@ -3219,6 +3402,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -3294,6 +3478,7 @@ mod tests {
                 sorts: sorts
                     .into_iter()
                     .map(|(field, direction)| QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: field.to_string(),
                         direction,
@@ -3452,6 +3637,7 @@ mod tests {
             stage_aware: false,
             record_type: Some("conference".to_string()),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created_at".to_string(),
                 direction: SortDirection::Desc,
@@ -3554,6 +3740,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -3612,7 +3799,7 @@ mod tests {
 
         assert!(cte.contains("WITH RECURSIVE"));
         assert!(cte.contains("tag_descendants"));
-        assert!(cte.contains("category_tag_hierarchy"));
+        assert!(cte.contains("item_tag_parent"));
     }
 
     #[test]
@@ -3621,6 +3808,7 @@ mod tests {
             base_table: "item".to_string(),
             // A display sort is not the keyset's order.
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: crate::gather::types::SortDirection::Desc,
@@ -4242,6 +4430,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.weight".to_string(),
                 direction: SortDirection::Asc,
@@ -4268,6 +4457,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.meta.order".to_string(),
                 direction: SortDirection::Asc,
@@ -4321,6 +4511,7 @@ mod tests {
             let def = QueryDefinition {
                 base_table: "item".to_string(),
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "fields.weight".to_string(),
                     direction: SortDirection::Asc,
@@ -4340,6 +4531,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.x'; DROP TABLE item;--".to_string(),
                 direction: SortDirection::Asc,
@@ -4384,6 +4576,58 @@ mod tests {
         assert!(sql.contains("\"item\".\"id\""), "{sql}");
     }
 
+    /// B540: an "as listed" sort orders by the id filter's values, in their
+    /// order, and with no ids to place falls back to the id so the order
+    /// stays total.
+    #[test]
+    fn an_as_listed_sort_orders_by_the_id_filter_values() {
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let sort = QuerySort {
+            as_listed: true,
+            field: "id".to_string(),
+            direction: SortDirection::Asc,
+            nulls: None,
+            table_alias: None,
+        };
+        let listed = |value: FilterValue| QueryDefinition {
+            base_table: "item".to_string(),
+            filters: vec![QueryFilter {
+                field: "id".to_string(),
+                operator: FilterOperator::In,
+                value,
+                table_alias: None,
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+            }],
+            sorts: vec![sort.clone()],
+            ..Default::default()
+        };
+        let sql = GatherQueryBuilder::new(
+            listed(FilterValue::List(vec![
+                FilterValue::Uuid(c),
+                FilterValue::Uuid(a),
+                FilterValue::Uuid(b),
+            ])),
+            LIVE_STAGE_ID,
+        )
+        .build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(
+            order.contains(&format!(
+                "array_position(ARRAY['{c}', '{a}', '{b}']::uuid[]"
+            )),
+            "{sql}"
+        );
+
+        // An unanswered contextual list constrains nothing: ordered by id.
+        let sql =
+            GatherQueryBuilder::new(listed(FilterValue::Null(())), LIVE_STAGE_ID).build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(!order.contains("array_position"), "{sql}");
+        assert!(order.contains("\"item\".\"id\" ASC"), "{sql}");
+    }
+
     // PF-4.1 Task 1: an explicit gather sort overrides relevance ordering.
     #[test]
     fn explicit_sort_overrides_relevance_order() {
@@ -4392,6 +4636,7 @@ mod tests {
             base_table: "item".to_string(),
             relevance_order: Some(vec![a]),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

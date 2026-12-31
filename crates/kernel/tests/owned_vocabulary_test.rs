@@ -1198,10 +1198,7 @@ fn a_term_gather_lists_an_owned_vocabulary_to_whom_the_category_api_shows_it() {
             let (club_id, vocabulary) = (club_id.clone(), vocabulary.clone());
             common::defer_cleanup(move || async move {
                 for (sql, key) in [
-                    (
-                        "DELETE FROM category_tag WHERE category_id = $1",
-                        &vocabulary,
-                    ),
+                    ("DELETE FROM item WHERE category_id = $1", &vocabulary),
                     ("DELETE FROM category WHERE id = $1", &vocabulary),
                     ("DELETE FROM tov_manager WHERE club_id = $1", &club_id),
                     ("DELETE FROM tov_club WHERE id = $1", &club_id),

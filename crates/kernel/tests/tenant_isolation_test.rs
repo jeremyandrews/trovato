@@ -213,7 +213,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM file_managed WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             common::tiles::REMOVE_OF_SITE,
             common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
@@ -466,7 +466,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let db = app.db.clone();
     let shared = shared_category.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
             .bind(&shared)
             .execute(&db)
             .await;
@@ -545,7 +545,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .execute(&app.db)
         .await
         .expect("move category onto B");
-    sqlx::query("UPDATE category_tag SET tenant_id = $1 WHERE id = ANY($2)")
+    sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = ANY($2) AND kind = 2")
         .bind(tenant)
         .bind(&tags)
         .execute(&app.db)
@@ -1587,7 +1587,7 @@ async fn b_is_intact(app: &TestApp, b: &SiteB) -> Vec<String> {
     }
     for tag in [b.tag, b.shared_tag] {
         let label: Option<String> =
-            sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+            sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
                 .bind(tag)
                 .fetch_optional(&app.db)
                 .await
@@ -1760,7 +1760,7 @@ fn every_write_on_site_a_stores_site_a() {
         let db = app.db.clone();
         let cleanup_category = category.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+            let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                 .bind(&cleanup_category)
                 .execute(&db)
                 .await;
@@ -1814,8 +1814,12 @@ fn every_write_on_site_a_stores_site_a() {
             tag_ids.push(id);
         }
         for id in &tag_ids {
-            let tenant =
-                stored_tenant(app, "SELECT tenant_id FROM category_tag WHERE id = $1", *id).await;
+            let tenant = stored_tenant(
+                app,
+                "SELECT tenant_id FROM category_tag_rows WHERE id = $1",
+                *id,
+            )
+            .await;
             if tenant != Some(tenant_a) {
                 failures2.push(format!("tag create: stored {tenant:?}"));
             }
@@ -2025,7 +2029,7 @@ fn a_site_cannot_change_what_it_only_sees() {
         let (stage_parents, stage_label): (i64, String) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM category_tag_hierarchy \
                      WHERE tag_id = $1 AND parent_id IS NOT NULL), \
-                    (SELECT label FROM category_tag WHERE id = $1)",
+                    (SELECT label FROM category_tag_rows WHERE id = $1)",
         )
         .bind(stages[0])
         .fetch_one(&app.db)
@@ -2180,7 +2184,7 @@ fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
         let (_host_b, tenant_b) = seed_site(app, "bg4d-gb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         common::ensure_plugin_tables(app, "trovato_redirects");
-        let slug: String = sqlx::query_scalar("SELECT slug FROM category_tag WHERE id = $1")
+        let slug: String = sqlx::query_scalar("SELECT slug FROM category_tag_rows WHERE id = $1")
             .bind(b.tag)
             .fetch_one(&app.db)
             .await
@@ -2994,10 +2998,11 @@ fn menu_links_and_tiles_render_per_site() {
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for tenant in [tenant_a, tenant_b] {
-                let _ = sqlx::query("DELETE FROM menu_link WHERE tenant_id = $1")
+                sqlx::query("DELETE FROM item WHERE kind = 7 AND tenant_id = $1")
                     .bind(tenant)
                     .execute(&db)
-                    .await;
+                    .await
+                    .expect("remove the links");
                 let _ = sqlx::query(common::tiles::REMOVE_OF_SITE)
                     .bind(tenant)
                     .execute(&db)
@@ -3163,13 +3168,14 @@ fn menu_links_and_tiles_render_per_site() {
         }
 
         // The admin reads: A never lists or loads B's.
-        let b_link: Uuid =
-            sqlx::query_scalar("SELECT id FROM menu_link WHERE tenant_id = $1 AND path = $2")
-                .bind(tenant_b)
-                .bind(&shared_path)
-                .fetch_one(&app.db)
-                .await
-                .expect("B's link");
+        let b_link: Uuid = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT id FROM {links} l WHERE tenant_id = $1 AND path = $2",
+        ))
+        .bind(tenant_b)
+        .bind(&shared_path)
+        .fetch_one(&app.db)
+        .await
+        .expect("B's link");
         let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile_placement WHERE tenant_id = $1")
             .bind(tenant_b)
             .fetch_one(&app.db)
@@ -3363,7 +3369,7 @@ fn every_part_three_write_on_site_a_stores_site_a() {
             ),
             (
                 "menu_link",
-                "SELECT tenant_id FROM menu_link WHERE id = $1",
+                "SELECT tenant_id FROM item WHERE kind = 7 AND id = $1",
                 link.id,
             ),
             (
@@ -4058,7 +4064,7 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
             let db = app.db.clone();
             let category = category.clone();
             defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+                let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                     .bind(&category)
                     .execute(&db)
                     .await;
@@ -12626,10 +12632,10 @@ const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'item', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item t WHERE tenant_id = $1",
     "SELECT 'item_revision', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item_revision t WHERE tenant_id = $1",
     "SELECT 'category', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category t WHERE tenant_id = $1",
-    "SELECT 'category_tag', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category_tag t WHERE tenant_id = $1",
+    "SELECT 'category_tag', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category_tag_rows t WHERE tenant_id = $1",
     "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
     "SELECT 'menu', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.name), '')) FROM menu t WHERE tenant_id = $1",
-    "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
+    "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item t WHERE kind = 7 AND tenant_id = $1",
     "SELECT 'tile_placement', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile_placement t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
     "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
@@ -12720,7 +12726,7 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
             key: category.clone(),
             stored: "SELECT tenant_id FROM category WHERE id = $1",
             remove: &[
-                "DELETE FROM category_tag WHERE category_id = $1",
+                "DELETE FROM item WHERE category_id = $1",
                 "DELETE FROM category WHERE id = $1",
             ],
         },
@@ -12729,7 +12735,7 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
             content: json!({"id": tag, "category_id": category, "label": "BG43a tag",
                 "description": null, "slug": null, "weight": 0, "created": at, "changed": at}),
             key: tag.to_string(),
-            stored: "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+            stored: "SELECT tenant_id FROM category_tag_rows WHERE id::text = $1",
             remove: &["DELETE FROM category_tag WHERE id::text = $1"],
         },
         ConfigRow {
@@ -12778,8 +12784,8 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "title": "BG43a link", "weight": 0, "hidden": false, "plugin": "core",
                 "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
             key: link.to_string(),
-            stored: "SELECT tenant_id FROM menu_link WHERE id::text = $1",
-            remove: &["DELETE FROM menu_link WHERE id::text = $1"],
+            stored: "SELECT tenant_id FROM item WHERE kind = 7 AND id::text = $1",
+            remove: &["DELETE FROM item WHERE kind = 7 AND id::text = $1"],
         },
         ConfigRow {
             file: format!("variable.{variable}.yml"),
@@ -13372,12 +13378,12 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
         // menu the site was made with, and its copy of every template.
-        let made_with: i64 = sqlx::query_scalar(
+        let made_with: i64 = sqlx::query_scalar(common::menu_links::sql(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM {links} l WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
-        )
+        ))
         .bind(tenant_a)
         .fetch_one(&app.db)
         .await
@@ -14851,7 +14857,7 @@ async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid
         ),
         (
             "menu_link",
-            "SELECT id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+            "SELECT id FROM item WHERE kind = 7 AND tenant_id = $1 AND title LIKE 'BG43b %'",
         ),
         (
             "file_managed",
@@ -14859,7 +14865,7 @@ async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid
         ),
         (
             "category_tag",
-            "SELECT id FROM category_tag WHERE tenant_id = $1 AND label LIKE 'BG43b %'",
+            "SELECT id FROM category_tag_rows WHERE tenant_id = $1 AND label LIKE 'BG43b %'",
         ),
     ] {
         let mut ids: Vec<Uuid> = sqlx::query_scalar(sql)
@@ -14918,9 +14924,9 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         .await;
         check(format!("alias source {source}"), holder);
     }
-    let paths: Vec<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT path, parent_id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
-    )
+    let paths: Vec<(String, Option<Uuid>)> = sqlx::query_as(common::menu_links::sql(
+        "SELECT path, parent_id FROM {links} l WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+    ))
     .bind(tenant)
     .fetch_all(&app.db)
     .await
@@ -14939,7 +14945,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         check(format!("menu link path {path}"), holder);
         if let Some(parent) = parent {
             let holder = held_by(
-                "SELECT tenant_id FROM menu_link WHERE id::text = $1",
+                "SELECT tenant_id FROM item WHERE kind = 7 AND id::text = $1",
                 parent.to_string(),
             )
             .await;
@@ -14999,7 +15005,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
             check(
                 format!("tag reference {tag}"),
                 held_by(
-                    "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+                    "SELECT tenant_id FROM category_tag_rows WHERE id::text = $1",
                     tag,
                 )
                 .await,
@@ -15007,7 +15013,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         }
     }
     let parents: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT h.parent_id FROM category_tag_hierarchy h JOIN category_tag t ON t.id = h.tag_id \
+        "SELECT h.parent_id FROM category_tag_hierarchy h JOIN category_tag_rows t ON t.id = h.tag_id \
          WHERE t.tenant_id = $1 AND t.label LIKE 'BG43b %' AND h.parent_id IS NOT NULL",
     )
     .bind(tenant)
@@ -15022,7 +15028,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     }
     for parent in parents {
         let holder = held_by(
-            "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+            "SELECT tenant_id FROM category_tag_rows WHERE id::text = $1",
             parent.to_string(),
         )
         .await;
@@ -15138,8 +15144,8 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
         for sql in [
             "UPDATE item SET title = 'edited on A' WHERE id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
-            "DELETE FROM menu_link WHERE tenant_id = $2 AND parent_id IS NOT NULL",
-            "DELETE FROM menu_link WHERE tenant_id = $2",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2 AND fields ? 'parent'",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $2",
             "UPDATE item SET current_revision_id = NULL WHERE id = $1",
             "DELETE FROM item_revision WHERE item_id = $1",
             "DELETE FROM item WHERE id = $1",
@@ -15233,15 +15239,18 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
-        // Its tiles are items too, in files of their own.
-        let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
-                .bind(tenant_b)
-                .fetch_all(&app.db)
-                .await
-                .expect("B's items")
-                .into_iter()
-                .collect();
+        // Its tiles and menu links are items too, in files of their own, and a tag is one
+        // since BG11 part 13, exported and remapped as a `tag`. Its owner's profile goes with the
+        // account, which no export holds.
+        let b_items: std::collections::BTreeSet<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (2, 4, 6, 7)",
+        )
+        .bind(tenant_b)
+        .fetch_all(&app.db)
+        .await
+        .expect("B's items")
+        .into_iter()
+        .collect();
         let b_owners: i64 = sqlx::query_scalar(
             "SELECT COUNT(DISTINCT f.media_id) FROM file_managed f \
              JOIN item i ON i.id = f.media_id WHERE i.tenant_id = $1",
@@ -15307,8 +15316,8 @@ fn an_import_with_no_site_keeps_every_id() {
             drop_items_of_type(&db, &format!("bg43b_type_{suffix}")).await;
             for sql in [
                 "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
+                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1 AND fields ? 'parent'",
+                "DELETE FROM item WHERE kind = 7 AND title LIKE 'BG43b %' || $1",
                 "DELETE FROM item WHERE id IN (SELECT media_id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
                 "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
                 "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
@@ -15355,8 +15364,8 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
         let before = starter_ids(app, tenant_b).await;
         for sql in [
             "DELETE FROM url_alias WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND fields ? 'parent'",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",

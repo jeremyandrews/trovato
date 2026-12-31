@@ -9,7 +9,6 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::TestApp;
-use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::services::domain_rewrite;
 use uuid::Uuid;
 
@@ -134,7 +133,7 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         common::defer_cleanup(move || async move {
             for (sql, id) in [
                 ("DELETE FROM item WHERE id=$1", comment),
-                ("DELETE FROM menu_link WHERE id=$1", menu),
+                ("DELETE FROM item WHERE kind = 7 AND id=$1", menu),
                 (common::tiles::REMOVE, tile),
                 ("DELETE FROM item WHERE id=$1", item),
             ] {
@@ -178,8 +177,20 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         .execute(&db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
-            .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
+
+        common::menu_links::put(
+            &db,
+            &[common::menu_links::Link {
+                id: menu,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    "b392",
+                    &format!("{from}/menu"),
+                    "B392",
+                )
+            }],
+        )
+        .await;
         let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
         let stored = serde_json::json!({
             "id": tile, "machine_name": format!("b392_{tag}"), "label": "B392",
@@ -268,11 +279,14 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
                 .await
                 .unwrap();
         assert_eq!(source, format!("{to}/source"));
-        let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id=$1")
-            .bind(menu)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+
+        let path: String = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT path FROM {links} l WHERE id=$1",
+        ))
+        .bind(menu)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(path, format!("{to}/menu"));
         let tile = common::tiles::by_id(&db, tile).await.unwrap();
         let tile_cfg = tile.config.to_string();

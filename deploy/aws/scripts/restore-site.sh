@@ -51,7 +51,9 @@ case "${1:-}" in
         [[ "$others" == 0 ]] || die "$others connection(s) to $DB_NAME are open: stop the site first (nothing was changed)"
         live -c "DROP SCHEMA public CASCADE" -c "CREATE SCHEMA public"
         pg_restore -h "$LIVE_HOST" -d "$DB_NAME" --no-owner --no-acl --exit-on-error "$DUMPS/$what.dump"
-        live -c "TRUNCATE erased_account"
+        # The ledger may be of a newer release than the backup, with the site
+        # each account was of.
+        live -c "TRUNCATE erased_account" -c "ALTER TABLE erased_account ADD COLUMN IF NOT EXISTS tenant_id uuid"
         pg_restore -h "$LIVE_HOST" -d "$DB_NAME" --data-only --exit-on-error "$DUMPS/erased.dump"
         if [[ "$what" == "then" ]]; then
             live -c "DELETE FROM mail_outbox WHERE status IN ('queued', 'sending')" -c "DELETE FROM message_outbox WHERE status IN ('queued', 'sending')"

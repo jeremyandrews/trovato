@@ -53,6 +53,16 @@ def ADMINISTER_SITE_TILES : String := "administer site tiles"
 /-- `ADMINISTER_SITE`, which opens the network's and a single site's tile
 screens. -/
 def ADMINISTER_SITE : String := "administer site"
+/-- `PROFILE_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
+profile kind, decided by the profile rule (`step_profile`, BG11 part 14). -/
+def PROFILE_CODE : Int := 4
+/-- The profile rule's permissions (`crates/kernel/src/access/profile.rs`):
+`ACCESS_USER_PROFILES`, which opens other people's profiles. -/
+def ACCESS_USER_PROFILES : String := "access user profiles"
+/-- `ADMINISTER_USERS`, which administers accounts and so their profiles. -/
+def ADMINISTER_USERS : String := "administer users"
+/-- `PROFILE_WRITES`: the operations that change or delete a profile. -/
+def PROFILE_WRITES : List String := ["update", "edit", "delete"]
 /-- `COMMENT_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
 comment kind, decided by the comment rule (`step_comment`, BG11 part 8). -/
 def COMMENT_CODE : Int := 1
@@ -143,7 +153,9 @@ translation rule alone; none when it could not be read, and a missing one reads
 as none.
 `tile_permission`: the permission that opens the tile screens of the site a
 tile is on where the request is, none for a tile of a site the request is not
-on. Read by the tile rule alone; a missing one reads as none. -/
+on. Read by the tile rule alone; a missing one reads as none.
+`account_active`: the account a profile is of is active, read by the profile
+rule alone; a missing one reads as false. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -158,6 +170,7 @@ structure ItemFacts where
   target_viewable : Bool := false
   original : Option OriginalFacts := none
   tile_permission : Option String := none
+  account_active : Bool := false
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -286,6 +299,10 @@ inductive AccessStep where
   | TranslationTranslate
   | TranslationDelete
   | TranslationDeny
+  | ProfileOwn
+  | ProfileAdminister
+  | ProfileView
+  | ProfileDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -523,6 +540,12 @@ def StageFacts.is_missing : StageFacts → Bool
   | .Missing => true
   | .Found .. => false
 
+/-- `StageFacts::is_live` (`crates/kernel/src/access/decide.rs`): the Live stage,
+by its machine name, which no other stage has. -/
+def StageFacts.is_live : StageFacts → Bool
+  | .Missing => false
+  | .Found name _ => name == "live"
+
 /-- The update and delete branches of `step_media`: `administer media`, the
 operation's any permission, or its own permission for the signed in author. -/
 def media_write (facts : AccessFacts) (any own_permission : String) : AccessDecision :=
@@ -671,7 +694,7 @@ which decides a menu link in place of the Kind step's deny (BG15 part 18). The
 stage step holds first, as for content. Then only a view and the writes of
 `LINK_WRITES` are known operations; a link that names no permission, one of a
 site the request is not on, is nobody's; the holder of the permission it names
-may do any of them; and a published link is seen by who may follow it. -/
+may do any of them; and a published link on Live is seen by who may follow it. -/
 def step_link (facts : AccessFacts) : AccessDecision :=
   if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
     deny .LinkDeny
@@ -683,6 +706,7 @@ def step_link (facts : AccessFacts) : AccessDecision :=
     | some permission =>
       if has_permission facts.viewer permission then allow .LinkAdminister
       else if facts.operation == "view" && facts.item.published && facts.item.target_viewable
+          && facts.stage.is_live
       then allow .LinkFollow
       else deny .LinkDeny
 
@@ -742,11 +766,29 @@ def step_translation (facts : AccessFacts) : AccessDecision :=
       else if facts.operation == "delete" && original.deletable then allow .TranslationDelete
       else deny .TranslationDeny
 
+/-- `step_profile` (`crates/kernel/src/access/profile.rs`): the profile rule,
+which decides an account's profile in place of the Kind step's deny (BG11 part
+14). The stage step holds first, as for content. Then only a view and the
+writes of `PROFILE_WRITES` are known operations; the person it is of and the
+holder of `administer users` may do any of them; and an active account's is
+seen by the holder of `access user profiles`. -/
+def step_profile (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .ProfileDeny
+  else if !(facts.operation == "view") && !PROFILE_WRITES.contains facts.operation then
+    deny .ProfileDeny
+  else if viewer_is_author facts.viewer facts.item.author_id then allow .ProfileOwn
+  else if has_permission facts.viewer ADMINISTER_USERS then allow .ProfileAdminister
+  else if facts.operation == "view" && facts.item.account_active
+      && has_permission facts.viewer ACCESS_USER_PROFILES then allow .ProfileView
+  else deny .ProfileDeny
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
 comment by `step_comment`, a tag by `step_tag`, a menu link by `step_link`, a
-tile by `step_tile`, a translation by `step_translation`; no other kind has a
-rule yet, so each is denied, and no later step sees it. -/
+tile by `step_tile`, a translation by `step_translation`, a profile by
+`step_profile`; no other kind has a rule yet, so each is denied, and no later
+step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
@@ -755,6 +797,7 @@ def step_kind (facts : AccessFacts) : Option AccessDecision :=
   else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
   else if facts.item.kind = TILE_CODE then some (step_tile facts)
   else if facts.item.kind = TRANSLATION_CODE then some (step_translation facts)
+  else if facts.item.kind = PROFILE_CODE then some (step_profile facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/

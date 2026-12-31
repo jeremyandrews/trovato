@@ -4,7 +4,9 @@
 //! the database, and every gather, feed and item listing returns content
 //! items only unless it asks for another kind.
 //!
-//! Each test seeds one type of every kind (`content`, `comment`, `tag`,
+//! Each test seeds one type of every kind but `profile`, which has the one type
+//! the kernel installs (BG11 part 14) and two accounts of the test's own whose
+//! profiles they are (`content`, `comment`, `tag`,
 //! `form`, `profile`, `media` since BG15 part 2a, `tile` since BG15 part 13
 //! and `translation` since BG167) through `ItemType`,
 //! each with a published, promoted item and an unpublished one, and runs a
@@ -48,7 +50,8 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// One type of each kind, and two items of each type.
+/// One type of each kind (of `profile` the installed one), and two items of
+/// each type.
 struct Seed {
     stamp: String,
     /// `(kind, type name)`.
@@ -120,6 +123,29 @@ fn forget_types(app: &TestApp, names: Vec<String>) {
             .execute(&pool)
             .await;
     });
+}
+
+/// An account of `tenant` with no profile, removed when the test ends, its
+/// profile with it.
+async fn account_without_a_profile(app: &TestApp, tenant: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+         VALUES ($1, 'k5a_p_' || $1, '', $1 || '@example.invalid', 1, $2)",
+    )
+    .bind(id)
+    .bind(tenant)
+    .execute(&app.db)
+    .await
+    .expect("insert an account");
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    id
 }
 
 async fn insert_item(
@@ -227,6 +253,11 @@ async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
             .collect(),
     );
     for kind in KINDS {
+        if kind == "profile" {
+            // A second type of the kind is refused.
+            types.push((kind, "profile".to_string()));
+            continue;
+        }
         let name = format!("k5a_{kind}_{}", &stamp[stamp.len() - 12..]);
         let settings = settings_of(kind);
         ItemType::create(
@@ -272,9 +303,24 @@ async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
             }
             _ => (None, None),
         };
+        // An account has one profile: the published one is the author's own when
+        // the seed has one, in place of the one it was made with.
+        let (mut by_live, mut by_draft) = (home, home);
+        if kind == "profile" {
+            if home.1.is_nil() {
+                by_live.1 = account_without_a_profile(app, home.0).await;
+            } else {
+                sqlx::query("DELETE FROM item WHERE author_id = $1 AND kind = 4")
+                    .bind(home.1)
+                    .execute(pool)
+                    .await
+                    .expect("make room for the seeded profile");
+            }
+            by_draft.1 = account_without_a_profile(app, home.0).await;
+        }
         let (title, draft) = (seed.published(kind), seed.draft(kind));
-        let live = insert_item_on(pool, home, on_live, name, &title, 1, 1).await;
-        let draft = insert_item_on(pool, home, on_draft, name, &draft, 0, 0).await;
+        let live = insert_item_on(pool, by_live, on_live, name, &title, 1, 1).await;
+        let draft = insert_item_on(pool, by_draft, on_draft, name, &draft, 0, 0).await;
         seed.ids.push((kind, live, draft));
     }
     seed
@@ -313,6 +359,7 @@ fn gather_over_stamp(seed: &Seed, id: &str, kinds: Option<Vec<&str>>) -> GatherQ
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,
@@ -893,6 +940,10 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
         for (kind, code) in codes {
             let id = Uuid::now_v7();
             let (host, language) = seed.another_on(kind);
+            let author = match kind {
+                "profile" => account_without_a_profile(app, DEFAULT_TENANT_ID).await,
+                _ => Uuid::nil(),
+            };
             sqlx::query(
                 "INSERT INTO item (id, type, title, status, author_id, created, changed, \
                  stage_id, fields, kind, host_id, language) \
@@ -900,7 +951,7 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             )
             .bind(id)
             .bind(seed.type_of(kind))
-            .bind(Uuid::nil())
+            .bind(author)
             .bind(LIVE_STAGE_ID)
             .bind(host)
             .bind(language)
@@ -1848,10 +1899,17 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
             ("an administrator", admin_cookies.as_str()),
         ];
         let live = |kind: &str| vec![seed.published(kind)];
+        // By the whole title: the type of profiles is every test's.
+        let asked = |kind: &str| {
+            format!(
+                "type={}&q={}",
+                seed.type_of(kind),
+                seed.published(kind).replace(' ', "%20")
+            )
+        };
         for (who, cookies) in viewers {
             for kind in KINDS {
-                let got =
-                    suggested(app, cookies, &format!("type={}&q=PUB", seed.type_of(kind))).await;
+                let got = suggested(app, cookies, &asked(kind)).await;
                 let expect = if kind == "content" {
                     live("content")
                 } else {
@@ -1879,12 +1937,8 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
             .replace(&holder, &holder, None, json!({ "fields": fields }))
             .await
             .expect("make the type");
-        let ask = |kind: &str, field: &str| {
-            format!(
-                "type={}&q=PUB&item_type={holder}&field={field}",
-                seed.type_of(kind)
-            )
-        };
+        let ask =
+            |kind: &str, field: &str| format!("{}&item_type={holder}&field={field}", asked(kind));
         for (who, cookies) in viewers {
             for kind in KINDS {
                 let got = suggested(app, cookies, &ask(kind, &format!("field_{kind}"))).await;
@@ -1893,8 +1947,9 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
                     // `access media overview` browses media, as the
                     // administrator does; seeing one used is not browsing.
                     ("media", "an author" | "an administrator") => live(kind),
-                    // A translation is suggested to nobody: its original is.
-                    ("translation", _) => Vec::new(),
+                    // A translation is suggested to nobody: its original is. Nor is
+                    // a profile, which no field refers to: its account is one.
+                    ("translation" | "profile", _) => Vec::new(),
                     // The Kind step opens the rest to the administrator alone.
                     (_, "an administrator") => live(kind),
                     _ => Vec::new(),
@@ -1938,8 +1993,9 @@ async fn answer(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String,
 
 /// An item that is not content has no page of its own: 404 to a visitor, an
 /// author and the administrator, published or not, and the answer says
-/// nothing a missing item's would not. (The seeded comment, tag and profile
-/// have no page to redirect to: no host, no term, the system account.)
+/// nothing a missing item's would not. A profile's goes to its account's page
+/// for the administrator, who may see it. (The seeded comment and tag have no
+/// page to redirect to: no host, no term.)
 #[test]
 fn an_item_of_another_kind_has_no_page() {
     run_test(async {
@@ -1962,6 +2018,11 @@ fn an_item_of_another_kind_has_no_page() {
                 for id in [live, draft] {
                     let (status, location, body) =
                         answer(app, cookies, &format!("/item/{id}")).await;
+                    if kind == "profile" && who == "an administrator" {
+                        assert_eq!(status, StatusCode::MOVED_PERMANENTLY, "{body}");
+                        assert!(location.starts_with("/user/"), "{location}");
+                        continue;
+                    }
                     assert_eq!(
                         (status, location.as_str()),
                         (StatusCode::NOT_FOUND, ""),
@@ -1985,8 +2046,8 @@ fn an_item_of_another_kind_has_no_page() {
 
 /// The JSON address returns a media item to whoever may see it, as before, a
 /// tile item to who may open the tile screens (here the administrator alone,
-/// BG15 part 13), and nobody a form item, nor a tag or profile with no page to
-/// go to.
+/// BG15 part 13), and nobody a form item, nor a tag with no page to go to; a
+/// profile's sends the administrator to the account's page.
 #[test]
 fn the_json_address_returns_media_and_no_other_kind() {
     run_test(async {
@@ -2010,6 +2071,8 @@ fn the_json_address_returns_media_and_no_other_kind() {
                         || (kind == "tile" && manages_tiles)
                     {
                         StatusCode::OK
+                    } else if kind == "profile" && who == "an administrator" {
+                        StatusCode::MOVED_PERMANENTLY
                     } else {
                         StatusCode::NOT_FOUND
                     };
@@ -2206,16 +2269,19 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
         let owned = category.clone();
         common::defer_cleanup(move || async move {
             for sql in [
-                "DELETE FROM category_tag WHERE category_id = $1",
+                "DELETE FROM item WHERE category_id = $1",
                 "DELETE FROM category WHERE id = $1",
             ] {
                 let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
             }
         });
         let slug = format!("slug-{category}");
+        // The term is the tag item itself since BG11 part 13: it is put in
+        // the category, with its slug, unpublished, so that only the
+        // administrator may see it (a published tag is everyone's to see).
         sqlx::query(
-            "INSERT INTO category_tag (id, category_id, label, slug, weight, created, changed) \
-             VALUES ($1, $2, 'k5b term', $3, 0, 1, 1)",
+            "UPDATE item SET category_id = $2, status = 0, \
+             fields = fields || jsonb_build_object('slug', $3::text) WHERE id = $1",
         )
         .bind(tag)
         .bind(&category)
@@ -2254,6 +2320,15 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
             );
             for (who, cookies) in [("a visitor", ""), ("its author", author_cookies.as_str())] {
                 let (status, location, _) = answer(app, cookies, &from).await;
+                if who == "its author" && *to == profile_page {
+                    // Their own profile is at their own page.
+                    assert_eq!(
+                        (status, location.as_str()),
+                        (StatusCode::MOVED_PERMANENTLY, to.as_str()),
+                        "{who}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     (status, location.as_str()),
                     (StatusCode::NOT_FOUND, ""),
@@ -2461,8 +2536,9 @@ fn a_stage_takes_content_only() {
                 ("a move", moved.map(|_| ()).expect_err(kind)),
             ];
             let created = created.map(|_| ()).expect_err(kind);
-            // A comment is refused before its stage: it names no host.
-            if kind != "comment" {
+            // A comment is refused before its stage: it names no host. And a
+            // profile: it is made with its account alone.
+            if kind != "comment" && kind != "profile" {
                 refusals.push(("a create", created));
             }
             for (what, error) in refusals {

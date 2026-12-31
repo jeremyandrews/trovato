@@ -306,7 +306,10 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    let of_site = read_types(&scoped.sql)?;
+    // Judged as written; a table whose rows moved is read where they are,
+    // and the item types last, as the site reads them.
+    let moved = read_moved(&scoped.sql)?;
+    let of_site = read_types(&moved)?;
     run_query(db, &of_site, params).await
 }
 
@@ -435,7 +438,8 @@ async fn do_execute_raw(
         .site
         .filter(|_| !scoped.stamped.is_empty())
         .map(|site| (site, scoped.stamped.as_slice()));
-    let of_site = read_types(&scoped.sql)?;
+    let moved = read_moved(&scoped.sql)?;
+    let of_site = read_types(&moved)?;
     run_execute_checked(db, &of_site, params, stamped).await
 }
 
@@ -534,6 +538,10 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
         .into_iter()
         .filter_map(CacheKind::for_table)
         .collect();
+    // A write of an address leads the link items written with it somewhere else.
+    if kinds.contains(&CacheKind::Menus) {
+        kinds.push(CacheKind::Items);
+    }
     // Two tables of one kind are one bump.
     kinds.sort_by_key(|kind| kind.as_str());
     kinds.dedup();
@@ -599,6 +607,15 @@ fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
     }
 }
 
+/// `sql`, judged already, with a table whose rows moved read where they are
+/// ([`sql_guard::moved_relations`]).
+fn read_moved(sql: &str) -> std::result::Result<std::borrow::Cow<'_, str>, i32> {
+    sql_guard::moved_relations(sql).map_err(|reason| {
+        warn!(sql = sql, reason = %reason, "plugin raw SQL refused: the tags it reads cannot be read where they are");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    })
+}
+
 /// `sql`, judged already, with the item types it reads the request's site's
 /// ([`sql_scope::read_types_of`]). The last thing done to it: a plugin may not
 /// call the function the kernel puts there, which answers for any site.
@@ -657,7 +674,7 @@ async fn do_select(
         .where_clause
         .as_ref()
         .is_some_and(|w| w.values().any(binds_as_text));
-    let ctx = context(policy, db, &query.table, texts, false).await?;
+    let ctx = context(policy, db, &query.table, TableAccess::Read, texts, false).await?;
     let mut stmt = select_stmt(policy, query_json, &ctx)?;
     bound_rows(&mut stmt, query.limit, db.rows_to_read());
     do_query_structured(db, &stmt.sql, &stmt.params).await
@@ -697,8 +714,16 @@ fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::R
         query.columns.join(", ")
     };
 
+    // The item types as the site reads them, and a table whose rows moved
+    // where they are, as raw SQL reads both.
     let from = sql_scope::types_table(&query.table, crate::tenant_scope::write_tenant())
-        .unwrap_or_else(|| query.table.clone());
+        .unwrap_or_else(|| {
+            let table = query.table.to_ascii_lowercase();
+            match crate::gather::joinable::sql_table(&table) {
+                read if read == table => query.table.clone(),
+                read => format!("{read} AS {table}"),
+            }
+        });
     let mut sql = format!("SELECT {columns} FROM {from}");
     let mut params: Vec<serde_json::Value> = Vec::new();
 
@@ -1056,11 +1081,15 @@ fn binds_as_text(value: &serde_json::Value) -> bool {
 /// ([`crate::tenant_scope::is_scoped_on_site_host`], or declared per site by
 /// this plugin) is confined to the request's site, the network's `NULL` rows
 /// readable where its `tenant_id` may be `NULL`. A table the kernel alone
-/// writes ([`crate::tenant_scope::KERNEL_WRITTEN_TABLES`]), and one that
-/// should be scoped but has no `tenant_id`, are refused there: fail closed.
+/// writes ([`crate::tenant_scope::KERNEL_WRITTEN_TABLES`]), one that answers
+/// on the network only ([`crate::tenant_scope::NETWORK_ONLY_TABLES`]), a write
+/// to one a site may only read
+/// ([`crate::tenant_scope::READ_ONLY_ON_A_SITE`]), and one that should be
+/// scoped but has no `tenant_id`, are refused there: fail closed.
 fn scoping_for(
     policy: &DbPolicy,
     table: &str,
+    access: TableAccess,
     shape: Option<&Arc<TableShape>>,
 ) -> std::result::Result<Scoping, i32> {
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
@@ -1075,6 +1104,12 @@ fn scoping_for(
     };
     if crate::tenant_scope::KERNEL_WRITTEN_TABLES.contains(&table) {
         return Err(refused("the kernel alone writes it"));
+    }
+    if crate::tenant_scope::is_network_only_table(table) {
+        return Err(refused("it answers on the network only"));
+    }
+    if access == TableAccess::Write && crate::tenant_scope::READ_ONLY_ON_A_SITE.contains(&table) {
+        return Err(refused("a site may read it and not change it"));
     }
     if !(crate::tenant_scope::is_scoped_on_site_host(table) || policy.declares_site_table(table)) {
         return Ok(Scoping::Open);
@@ -1100,6 +1135,7 @@ async fn context(
     policy: &DbPolicy,
     db: &Db,
     table: &str,
+    access: TableAccess,
     texts: bool,
     upsert: bool,
 ) -> std::result::Result<Ctx, i32> {
@@ -1123,7 +1159,7 @@ async fn context(
     } else {
         None
     };
-    let scoping = scoping_for(policy, table, shape.as_ref())?;
+    let scoping = scoping_for(policy, table, access, shape.as_ref())?;
     Ok(Ctx { scoping, shape })
 }
 
@@ -1306,7 +1342,15 @@ async fn do_insert(
     data_json: &str,
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, db, table, any_text(data_json), false).await?;
+    let ctx = context(
+        policy,
+        db,
+        table,
+        TableAccess::Write,
+        any_text(data_json),
+        false,
+    )
+    .await?;
     check_item_site(db, &ctx, table, data_json, true).await?;
     let stmt = insert_stmt(policy, table, data_json, &ctx)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
@@ -1373,7 +1417,7 @@ async fn do_update(
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
     let texts = any_text(data_json) || any_text(where_json);
-    let ctx = context(policy, db, table, texts, false).await?;
+    let ctx = context(policy, db, table, TableAccess::Write, texts, false).await?;
     check_item_site(db, &ctx, table, data_json, false).await?;
     let stmt = update_stmt(policy, table, data_json, "{}", where_json, &ctx)?;
     do_execute_structured(db, &stmt.sql, &stmt.params).await
@@ -1513,7 +1557,15 @@ async fn do_delete(
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, db, table, any_text(where_json), false).await?;
+    let ctx = context(
+        policy,
+        db,
+        table,
+        TableAccess::Write,
+        any_text(where_json),
+        false,
+    )
+    .await?;
     let stmt = delete_stmt(policy, table, where_json, &ctx)?;
     do_execute_structured(db, &stmt.sql, &stmt.params).await
 }
@@ -1638,7 +1690,15 @@ async fn do_upsert(
     conflict_json: &str,
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, db, table, any_text(data_json), true).await?;
+    let ctx = context(
+        policy,
+        db,
+        table,
+        TableAccess::Write,
+        any_text(data_json),
+        true,
+    )
+    .await?;
     check_item_site(db, &ctx, table, data_json, true).await?;
     let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
     let rows = fetch_rows(db, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
@@ -1707,7 +1767,15 @@ async fn plan_op(
         BatchOp::Insert { table, data } => {
             let data = data.to_string();
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, db, &table, any_text(&data), false).await?;
+            let ctx = context(
+                policy,
+                db,
+                &table,
+                TableAccess::Write,
+                any_text(&data),
+                false,
+            )
+            .await?;
             check_item_site(db, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: insert_stmt(policy, &table, &data, &ctx)?,
@@ -1724,7 +1792,7 @@ async fn plan_op(
             let (set, add, where_) = (json_or(set), json_or(add), where_.to_string());
             checked_table(policy, &table, TableAccess::Write)?;
             let texts = any_text(&set) || any_text(&where_);
-            let ctx = context(policy, db, &table, texts, false).await?;
+            let ctx = context(policy, db, &table, TableAccess::Write, texts, false).await?;
             check_item_site(db, &ctx, &table, &set, false).await?;
             Planned {
                 stmt: update_stmt(policy, &table, &set, &add, &where_, &ctx)?,
@@ -1738,7 +1806,15 @@ async fn plan_op(
         } => {
             let where_ = where_.to_string();
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, db, &table, any_text(&where_), false).await?;
+            let ctx = context(
+                policy,
+                db,
+                &table,
+                TableAccess::Write,
+                any_text(&where_),
+                false,
+            )
+            .await?;
             Planned {
                 stmt: delete_stmt(policy, &table, &where_, &ctx)?,
                 answer: OpAnswer::Rows { guard },
@@ -1751,7 +1827,15 @@ async fn plan_op(
         } => {
             let (data, conflict) = (data.to_string(), conflict.to_string());
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, db, &table, any_text(&data), true).await?;
+            let ctx = context(
+                policy,
+                db,
+                &table,
+                TableAccess::Write,
+                any_text(&data),
+                true,
+            )
+            .await?;
             check_item_site(db, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: upsert_stmt(policy, &table, &data, &conflict, &ctx)?,
@@ -1900,7 +1984,15 @@ async fn do_insert_many(
     rows_json: &str,
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, db, table, any_text(rows_json), false).await?;
+    let ctx = context(
+        policy,
+        db,
+        table,
+        TableAccess::Write,
+        any_text(rows_json),
+        false,
+    )
+    .await?;
     check_item_site(db, &ctx, table, rows_json, true).await?;
     let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
     do_execute_structured(db, &stmt.sql, &stmt.params).await
@@ -3118,9 +3210,10 @@ mod tests {
             [],
         ));
         let site = on_site();
-        let scoping =
-            crate::tenant_scope::scope(site, async { scoping_for(&policy, "Item", Some(&shape)) })
-                .await;
+        let scoping = crate::tenant_scope::scope(site, async {
+            scoping_for(&policy, "Item", TableAccess::Write, Some(&shape))
+        })
+        .await;
         assert_eq!(
             scoping,
             Ok(Scoping::Site {
@@ -3797,12 +3890,22 @@ mod tests {
         let site = on_site();
         let answers = crate::tenant_scope::scope(site, async {
             (
-                scoping_for(&policy, "item", Some(&notes)),
-                scoping_for(&policy, "group_type", Some(&shared)),
-                scoping_for(&policy, "group_membership_role", Some(&untagged)),
-                scoping_for(&policy, "item_unique", Some(&notes)),
-                scoping_for(&policy, "mine", Some(&untagged)),
-                scoping_for(&policy, "item_aggregate", Some(&untagged)),
+                scoping_for(&policy, "item", TableAccess::Write, Some(&notes)),
+                scoping_for(&policy, "group_type", TableAccess::Write, Some(&shared)),
+                scoping_for(
+                    &policy,
+                    "group_membership_role",
+                    TableAccess::Write,
+                    Some(&untagged),
+                ),
+                scoping_for(&policy, "item_unique", TableAccess::Write, Some(&notes)),
+                scoping_for(&policy, "mine", TableAccess::Write, Some(&untagged)),
+                scoping_for(
+                    &policy,
+                    "item_aggregate",
+                    TableAccess::Write,
+                    Some(&untagged),
+                ),
             )
         })
         .await;
@@ -3838,7 +3941,7 @@ mod tests {
         );
         // Off a site host nothing is scoped.
         assert_eq!(
-            scoping_for(&policy, "item", Some(&notes)),
+            scoping_for(&policy, "item", TableAccess::Write, Some(&notes)),
             Ok(Scoping::Open)
         );
     }
@@ -3856,7 +3959,12 @@ mod tests {
         let policy = DbPolicy::from_parts("probe", ["bg54_unit_nullable".to_string()], false);
         let site = on_site();
         let answer = crate::tenant_scope::scope(site, async {
-            scoping_for(&policy, "bg54_unit_nullable", Some(&nullable))
+            scoping_for(
+                &policy,
+                "bg54_unit_nullable",
+                TableAccess::Write,
+                Some(&nullable),
+            )
         })
         .await;
         assert_eq!(

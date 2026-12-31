@@ -457,7 +457,7 @@ pub(crate) async fn values(
     }
     let decided = state
         .items()
-        .field_access_decisions_page(viewer, &asked, "view")
+        .field_access_decisions_page(viewer, &asked, "view", &Default::default())
         .await;
     let mut named = BTreeSet::new();
     let fields_of = |comment: &CommentItem| {

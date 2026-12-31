@@ -8,7 +8,7 @@ every custom field in one column so that loading an item never joins a table
 per field.
 
 > **Target model.** This page describes the code as it is. Comments, category
-> tags, form submissions and user profiles are moving into the item model with
+> tags and form submissions are moving into the item model with
 > fields and generic field validation, as designed in
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
@@ -97,6 +97,14 @@ items in the one `item` table, told apart by a kind. A type has a kind
 
 The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`.
 
+A **profile** (BG11 part 14) is made by the kernel with its account and deleted
+with it: every person's account has one, a service account and the anonymous one
+have none. Its type `profile` is the one type of the kind, to which a site adds
+fields. It is on its account's site, its author is the account and never changes
+(`UNIQUE (author_id) WHERE kind = 4`), and it holds no name, address, password or
+state of the account. It is never among what the account wrote: no listing,
+count, export of posts or change of author meets it.
+
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
 (`trovato import`, config import, `trovato generate`, a stage publish) cannot
@@ -115,7 +123,7 @@ filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The indexes that only serve listings
 (`idx_item_listed_*`) leave translations out: PostgreSQL uses one where the
-statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 7, 8)`, so a
+statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 4, 7, 8)`, so a
 listing always says one of them. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
 [every statement over `item`](everything-is-an-item.md#every-statement-over-item)
@@ -222,7 +230,7 @@ of an item holds the words of the comments a visitor of it sees. See part 9 of
 
 ### Tag items
 
-A category tag can be stored as an item of the kernel's type `tag` (kind
+Every category tag but the workflow stages is an item of the kernel's type `tag` (kind
 `tag`, code 2) in its category (`item.category_id`; a category names its tag
 type in `category.tag_type`, `tag` by default): its title is the label, its
 fields are `description`, `weight`, `slug` and `parent` (the tags of the same
@@ -230,9 +238,16 @@ category it is under). `ItemService::create_tag`, `update_tag`, `delete_tag`,
 `tag_by_slug`, `tags_in_order`, `tags_by_prefix`, `tag_children` and
 `tag_and_descendant_ids` (`crate::content::tag_kind`) are its operations. A
 generic create refuses the type, because a tag needs its category; a generic
-edit or delete of a tag item is the tag's. The site still reads and writes the
-tags of `category_tag`; the tags move to items in part 13 of
-[everything-is-an-item.md](everything-is-an-item.md#tags-as-items).
+edit or delete of a tag item is the tag's. `CategoryService` and the tag model
+(`models::Tag`) read and write tag items behind the signatures they had, through
+the same write (`tag_kind::insert_tag_item`, `edit_tag_item`,
+`delete_tag_items`), and deleting a category deletes its tags with it in one
+transaction. The tags of `category_tag` moved to items in part 13 of
+[everything-is-an-item.md](everything-is-an-item.md#tags-as-items), with their
+ids: `category_tag` holds the workflow stages alone, `category_tag_hierarchy` is
+a view of the tags' parents with its columns, and `category_tag_rows` a view of
+the tag items and the stages under the columns of `category_tag`, which a
+gather or a plugin's read naming `category_tag` reads.
 
 `item_tag_parent` holds one row per tag and parent, an index of the `parent`
 field written by every writer of an item row in the write's own transaction
@@ -243,7 +258,7 @@ makes a tag its own ancestor. A write that changes a tag's parents first locks
 its category's row, then reads the tree. A slug is unique in its category on
 its site (`idx_item_tag_slug`), refused as the `unique` code of the `slug`
 field. Deleting a tag leaves its children, without it as a parent, and the
-items holding it, as a delete of a `category_tag` row does. Tag items are Live
+items holding it, and its count. Tag items are Live
 only, are in no listing, and fire the category tag taps with today's payload,
 never the item taps.
 
@@ -807,7 +822,8 @@ is the answer:
    change or delete it, the viewer must hold the permission that changes the
    menus of its site (`services::site_menu::permission_here`), who also see
    every link of it; anybody else sees an enabled link they may follow, one to
-   an item they may view or to a path nothing closes to them. A translation item
+   an item they may view or to a path nothing closes to them, while it is on
+   Live. A translation item
    (kind `translation`, code 8) is decided by the translation rule (BG167,
    `crate::access::translation`), after the same two stage denials, by what the
    viewer may do with the item it is a translation of (`OriginalFacts`, which
@@ -815,7 +831,12 @@ is the answer:
    view the original; one that is not published is seen, and any is written, by
    who may translate the original, as `ItemService::may_translate` decides it
    (they may edit it, or it is content they may view and they hold `translate
-   content`); and it is deleted by who may delete the original. No
+   content`); and it is deleted by who may delete the original. A profile
+   (kind `profile`, code 4) is decided by the profile rule (BG11 part 14,
+   `crate::access::profile`), after the same two stage denials, as the
+   account's page `/user/{id}` is: its person and holders of `administer users`
+   see and change it, holders of `access user profiles` see that of an active
+   account (`ItemFacts::account_active`), and nobody creates one. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
@@ -967,8 +988,8 @@ tag with the stage's `machine_name`, its `visibility` and whether it
 
 Live is a seeded tag with the fixed id `0193a5a0-0000-7000-8000-000000000001`.
 At most one stage is the default for new content. `item.stage_id` holds the
-stage tag's UUID, and `url_alias`, `menu_link` and `tile` carry a stage the
-same way. Moves between stages follow the `workflow.editorial` variable, and
+stage tag's UUID, and `url_alias` carries a stage the
+same way; a menu link is an item, and has the item's. Moves between stages follow the `workflow.editorial` variable, and
 the whole transition rule is in [stage-workflow.md](stage-workflow.md).
 
 ### How a change is held

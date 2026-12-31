@@ -94,6 +94,11 @@ struct QuerySummary {
     label: String,
     description: Option<String>,
     plugin: String,
+    /// The arguments the gather declares (its filters' URL argument
+    /// names), which a page builder gather reference may give it; left out
+    /// when it declares none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -106,6 +111,11 @@ struct QueryResponse {
     plugin: String,
     created: i64,
     changed: i64,
+    /// The arguments the gather declares, as [`QuerySummary::arguments`]:
+    /// what the page builder editor offers for a gather it did not find in
+    /// the listed window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<String>,
 }
 
 /// A gather's page of results: the API's one list shape, and, for an access
@@ -525,6 +535,7 @@ async fn list_queries(
         .into_iter()
         .filter(|q| authorize_gather(&viewer, q).is_ok())
         .map(|q| QuerySummary {
+            arguments: q.definition.declared_arguments().into_iter().collect(),
             query_id: q.query_id,
             label: q.label,
             description: q.description,
@@ -549,6 +560,7 @@ async fn get_query(
     }
 
     Ok(Json(QueryResponse {
+        arguments: query.definition.declared_arguments().into_iter().collect(),
         query_id: query.query_id,
         label: query.label,
         description: query.description,
@@ -1348,6 +1360,7 @@ pub async fn run_gather(
         let own = std::mem::take(&mut definition.to_mut().sorts);
         let sorts = &mut definition.to_mut().sorts;
         sorts.push(crate::gather::QuerySort {
+            as_listed: false,
             table_alias: None,
             field: sort.field.clone(),
             direction: sort.direction.clone(),

@@ -173,6 +173,11 @@ pub struct Options<'a> {
     /// front page's lead stories), planned in the same batch as the rest.
     /// `None` draws every row through `lens`.
     pub lead: Option<Lead<'a>>,
+    /// Each row's own lens, by position, in place of `lens` (rows past its
+    /// end use `lens`): a page's item references, each drawn through the
+    /// lens its component names, in one batch whatever lenses they use. A
+    /// lead row keeps its lead lens.
+    pub row_lenses: &'a [&'a str],
     /// The `sizes` the rows' images are read with: the enclosing spread's
     /// cell width per breakpoint. `None` (`100vw`) outside a spread.
     pub image_sizes: Option<&'a super::cell_width::CellSizes>,
@@ -215,6 +220,7 @@ impl<'a> Options<'a> {
             categories: None,
             also_files: &[],
             lead: None,
+            row_lenses: &[],
             image_sizes: None,
             card_link: false,
             eager_first_image: false,
@@ -411,6 +417,7 @@ pub async fn render(
     let mut by_type: HashMap<String, (Vec<FieldDefinition>, ResolvedLens, Option<String>)> =
         HashMap::new();
     let mut lead_by_type: HashMap<String, ResolvedLens> = HashMap::new();
+    let mut row_lens_by_type: HashMap<(String, String), ResolvedLens> = HashMap::new();
     let lead_rows = options.lead.map_or(0, |lead| lead.rows);
     for item_type in rows
         .iter()
@@ -445,12 +452,36 @@ pub async fn render(
                 ),
             );
         }
+        for own_lens in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.item_type == item_type)
+            .filter_map(|(index, _)| options.row_lenses.get(index).copied())
+            .filter(|name| *name != options.lens)
+            .collect::<BTreeSet<_>>()
+        {
+            let mut own = with_image_rule(
+                store::resolve(&item_type, own_lens, &definitions),
+                options.image,
+                &definitions,
+            );
+            if let Some(first) = options.first_entries {
+                own.config.fields.truncate(first);
+            }
+            row_lens_by_type.insert((item_type.clone(), own_lens.to_string()), own);
+        }
         let label = state
             .content_types()
             .get(&item_type)
             .map(|ct| ct.label.clone());
         by_type.insert(item_type, (definitions, resolved, label));
     }
+    // A row's own lens ([`Options::row_lenses`]), when it names one other
+    // than the listing's.
+    let own_lens = |index: usize, item_type: &str| -> Option<&ResolvedLens> {
+        let name = options.row_lenses.get(index)?;
+        row_lens_by_type.get(&(item_type.to_string(), (*name).to_string()))
+    };
     for row in &mut rows {
         if let Some((definitions, _, _)) = by_type.get(&row.item_type) {
             alias_conventional_fields(row, definitions);
@@ -496,7 +527,7 @@ pub async fn render(
         };
         let resolved = match lead_by_type.get(&row.item_type) {
             Some(lead) if index < lead_rows => lead,
-            _ => resolved,
+            _ => own_lens(index, &row.item_type).unwrap_or(resolved),
         };
         support
             .files
@@ -635,7 +666,7 @@ pub async fn render(
         };
         let resolved = match lead_by_type.get(&row.item_type) {
             Some(lead) if index < lead_rows => lead,
-            _ => resolved,
+            _ => own_lens(index, &row.item_type).unwrap_or(resolved),
         };
         let comments = row.comments;
         // A row links to its thread by this count, so it has one only where

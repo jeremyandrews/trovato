@@ -80,11 +80,7 @@ async fn build_app() -> TestApp {
         .expect("connect for fixture setup");
 
     let mut lock = pool.begin().await.expect("begin fixture lock");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(FIXTURE_LOCK)
-        .execute(&mut *lock)
-        .await
-        .expect("take the fixture lock");
+    common::wait_for_key_in(&mut lock, FIXTURE_LOCK).await;
     trovato_kernel::plugin::status::install_plugin(&pool, FIXTURE_PLUGIN, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{FIXTURE_PLUGIN}': {e:#}"));
@@ -923,7 +919,7 @@ async fn stage() -> Uuid {
             "DELETE FROM stage_item_revision WHERE stage_id = $1",
             "DELETE FROM stage_deletion WHERE stage_id = $1",
             "DELETE FROM url_alias WHERE stage_id = $1",
-            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND stage_id = $1",
             "DELETE FROM item WHERE stage_id = $1",
             "DELETE FROM stage_publish WHERE stage_id = $1",
             "DELETE FROM stage_config WHERE tag_id = $1",

@@ -1097,7 +1097,7 @@ impl GatherService {
     /// or is in a category no route lists: it has no page of its own.
     pub async fn term_page(&self, id: Uuid, language: &str) -> Result<Option<String>> {
         let term: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT category_id, slug FROM category_tag WHERE id = $1")
+            sqlx::query_as("SELECT category_id, slug FROM category_tag_rows WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -1964,6 +1964,10 @@ impl GatherService {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
+        let lists = access::ListedKinds::of(definition);
+        if lists.profiles || lists.translations {
+            crate::edge_cache::tags::record_profiles();
+        }
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -2109,18 +2113,43 @@ impl GatherService {
             && !plain_rows
             && let (Some(items), Some(item_type)) = (
                 self.item_access.get(),
-                resolved_definition.item_type.clone(),
+                // A listing of profiles alone need not name their one type. What
+                // may list others beside them is held by the builder, row by row
+                // (`GatherQueryBuilder::add_profile_field_rule`).
+                resolved_definition.item_type.clone().or_else(|| {
+                    let kinds = &resolved_definition.kinds;
+                    (!kinds.is_empty()
+                        && kinds
+                            .iter()
+                            .all(|k| k == crate::content::kind::PROFILE_KIND))
+                    .then(|| crate::content::kind::PROFILE_TYPE.to_string())
+                }),
             )
         {
             let named = |field: &str| {
                 let path = field.strip_prefix("fields.")?;
                 Some(access::governing_field(path).to_string())
             };
+            // A tag or a plugin's operator reads the field of the name, with
+            // `fields.` before it or not. (A search or a ranked filter reads
+            // none by its name.)
+            let filtered = |filter: &QueryFilter| match filter.operator {
+                FilterOperator::HasTag
+                | FilterOperator::HasAnyTag
+                | FilterOperator::HasAllTags
+                | FilterOperator::HasTagOrDescendants
+                | FilterOperator::Custom(_) => {
+                    let path = filter.field.strip_prefix("fields.");
+                    let path = path.unwrap_or(&filter.field);
+                    Some(access::governing_field(path).to_string())
+                }
+                _ => named(&filter.field),
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
                 .filter(|f| f.exposed)
-                .filter_map(|f| named(&f.field))
+                .filter_map(filtered)
                 .chain(
                     resolved_definition
                         .sorts
@@ -2133,11 +2162,13 @@ impl GatherService {
                     .field_access_decisions(&viewer, &item_type, &asked, "view")
                     .await;
                 let denied =
-                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                    |name: Option<String>| name.is_some_and(|n| decisions.get(&n) == Some(&false));
                 resolved_definition
                     .filters
-                    .retain(|f| !(f.exposed && denied(&f.field)));
-                resolved_definition.sorts.retain(|s| !denied(&s.field));
+                    .retain(|f| !(f.exposed && denied(filtered(f))));
+                resolved_definition
+                    .sorts
+                    .retain(|s| !denied(named(&s.field)));
             }
         }
         // As above for a listing of comments, by every name an operator or an
@@ -2906,7 +2937,7 @@ impl GatherService {
                 .collect();
             if !ids.is_empty() {
                 match sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-                    "SELECT id, category_id, slug FROM category_tag WHERE id = ANY($1)",
+                    "SELECT id, category_id, slug FROM category_tag_rows WHERE id = ANY($1)",
                 )
                 .bind(&ids)
                 .fetch_all(&self.pool)
@@ -3046,6 +3077,19 @@ impl GatherService {
             || !definition.all_filters().iter().any(|f| is_url_filter(f))
         {
             return Ok(definition);
+        }
+
+        // A URL filter becomes an `id` "in" filter below. An "as listed"
+        // sort orders by the first such filter, which must stay the one the
+        // gather names its ids in: the URL filters go after the others (the
+        // filters are ANDed, so their order changes no row).
+        if definition.sorts.iter().any(|s| s.as_listed) {
+            let (urls, others): (Vec<QueryFilter>, Vec<QueryFilter>) =
+                std::mem::take(&mut definition.filters)
+                    .into_iter()
+                    .partition(is_url_filter);
+            definition.filters = others;
+            definition.filters.extend(urls);
         }
 
         let mut paths: Vec<String> = Vec::new();
@@ -3853,9 +3897,14 @@ impl GatherService {
             })
             .collect();
 
+        let rows = page
+            .items
+            .iter()
+            .map(|item| (item.id, item.item_type.as_str(), item.author_id));
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer).await;
         // A `false` decision means "drop this field".
         let mut decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view")
+            .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)
             .await;
         if crosses_sites(builder.definition()) {
             // An administrator of the network is shown the fields the site's own
@@ -4866,6 +4915,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4915,6 +4965,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4964,6 +5015,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4987,6 +5039,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "changed".to_string(),
                         direction: SortDirection::Desc,
@@ -5018,6 +5071,7 @@ impl GatherService {
                     base_table: "comment".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -5051,6 +5105,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "alias".to_string(),
                         direction: SortDirection::Asc,
@@ -5075,6 +5130,7 @@ impl GatherService {
                     base_table: "role".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "weight".to_string(),
                         direction: SortDirection::Asc,
@@ -5099,6 +5155,7 @@ impl GatherService {
                     base_table: "content_type".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "label".to_string(),
                         direction: SortDirection::Asc,
@@ -5346,6 +5403,21 @@ impl GatherService {
                     "Sort field '{}' may not be read by a gather",
                     sort.field
                 ));
+            }
+            // "As listed" orders by the id filter's values: it needs one.
+            if sort.as_listed {
+                if sort.field != "id" || sort.table_alias.is_some() {
+                    errors.push(format!(
+                        "Sort '{}' is \"in the order listed\", which orders by id only",
+                        sort.field
+                    ));
+                } else if !definition.has_listed_ids() {
+                    errors.push(
+                        "\"In the order listed\" needs a filter on id with the operator \"in\" \
+                         to list the items in order"
+                            .to_string(),
+                    );
+                }
             }
         }
 
@@ -5804,11 +5876,9 @@ impl GatherService {
                     rel.target_table
                 );
             }
-            if !viewer.can(entity.permission) {
-                return Err(anyhow::Error::new(access::denied(
-                    viewer,
-                    entity.permission,
-                )));
+            let permission = entity.permission_here();
+            if !viewer.can(permission) {
+                return Err(anyhow::Error::new(access::denied(viewer, permission)));
             }
             return Ok(Some(entity));
         }
@@ -6708,6 +6778,7 @@ mod tests {
                 base_table: "item".to_string(),
                 item_type: Some("blog".to_string()),
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
@@ -7367,6 +7438,7 @@ mod tests {
     fn validate_definition_invalid_sort_field() {
         let def = QueryDefinition {
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "bad field!".to_string(),
                 direction: SortDirection::Asc,
@@ -7641,6 +7713,7 @@ mod tests {
                     widget: Default::default(),
                 }],
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: name.to_string(),
                     direction: SortDirection::Asc,

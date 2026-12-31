@@ -7,8 +7,9 @@
 //! made by [`ItemService::create_menu_link`], edited and deleted as any item is
 //! ([`ItemService::update`], [`ItemService::delete`]), and decided by a rule of
 //! its own ([`crate::access::menu_link`]). [`crate::menu::item_links`] reads the
-//! menus made of them; no page draws one yet, the menus of a page being the rows
-//! of the `menu_link` table until their move.
+//! menus made of them for one viewer. The menus of a page, their screens, the item
+//! form, stages and config read the same items as [`crate::models::MenuLink`]s
+//! (`models::menu_link_store`).
 //!
 //! # What is checked
 //!
@@ -135,8 +136,8 @@ impl std::fmt::Display for MenuLinkRefused {
 impl std::error::Error for MenuLinkRefused {}
 
 /// Refuse an item of `kind` written by a path that cannot say where it is: a
-/// comment, which is on a host, a menu link, which is in a menu, and a
-/// translation, which is of another item.
+/// comment, which is on a host, a menu link, which is in a menu, a translation,
+/// which is of another item, and a profile, which is an account's.
 ///
 /// # Errors
 ///
@@ -146,7 +147,7 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
         Some(COMMENT_KIND) => Err(super::comment_kind::CommentRefused::NoHost.into()),
         Some(MENU_LINK_KIND) => Err(MenuLinkRefused::NoMenu.into()),
         Some(TRANSLATION_KIND) => Err(super::item_service::TranslationRefused::OfNoItem.into()),
-        _ => Ok(()),
+        kind => super::profile_kind::refuse_making(kind),
     }
 }
 

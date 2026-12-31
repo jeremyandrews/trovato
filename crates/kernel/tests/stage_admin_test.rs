@@ -249,7 +249,7 @@ fn a_stage_is_created_and_listed() {
         assert_eq!(visibility, "internal");
         assert!(!is_default, "a new stage is not the default unless asked");
 
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
             .await
@@ -292,12 +292,13 @@ fn editing_a_stage_changes_its_label_visibility_and_weight() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let (label, description, weight): (String, Option<String>, i16) =
-            sqlx::query_as("SELECT label, description, weight FROM category_tag WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let (label, description, weight): (String, Option<String>, i16) = sqlx::query_as(
+            "SELECT label, description, weight FROM category_tag_rows WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(label, "After");
         assert_eq!(description.as_deref(), Some("A described stage"));
         assert_eq!(weight, 7);
@@ -523,7 +524,7 @@ fn clearing_the_only_default_is_refused() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
             .bind(default_id)
             .fetch_one(&app.db)
             .await
@@ -702,7 +703,7 @@ fn an_unused_stage_is_deleted() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_tag WHERE id = $1")
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_tag_rows WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
             .await
@@ -786,18 +787,22 @@ fn a_stage_holding_content_is_refused_with_a_count() {
         let menu = format!("m{}", Uuid::now_v7().simple());
         common::defer_menu_cleanup(&app.db, &menu);
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, weight, hidden, plugin, stage_id, created, changed) \
-             VALUES ($1, $2, $3, 'Occupying link', 0, false, 'core', $4, $5, $5)",
+        common::menu_links::put(
+            &app.db,
+            &[common::menu_links::Link {
+                id: link_id,
+                stage_id: id,
+                created: now,
+                changed: now,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    &menu,
+                    &format!("/occupied-{}", Uuid::now_v7().simple()),
+                    "Occupying link",
+                )
+            }],
         )
-        .bind(link_id)
-        .bind(&menu)
-        .bind(format!("/occupied-{}", Uuid::now_v7().simple()))
-        .bind(id)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         let (cookies, html) = get_page(app, &cookies, "/admin/structure/stages").await;
         assert!(
@@ -838,7 +843,7 @@ fn a_stage_holding_content_is_refused_with_a_count() {
             .unwrap();
         assert_eq!(still, 1, "the stage must survive the refused delete");
 
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(link_id)
             .execute(&app.db)
             .await

@@ -79,6 +79,7 @@ pub mod update_status;
 pub mod votes;
 pub mod write_probe;
 
+mod state_formats;
 #[cfg(test)]
 mod style_src_guard_tests;
 #[cfg(test)]
