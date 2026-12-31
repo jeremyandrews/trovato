@@ -249,6 +249,18 @@ impl Language {
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
+        // The menus of its links before the language and the links, as every writer
+        // of links locks them (`content::menu_tree`).
+        sqlx::query(
+            "SELECT 1 FROM menu m WHERE (m.tenant_id, m.name) IN \
+             (SELECT l.tenant_id, l.menu_name FROM item l WHERE l.language = $1 AND l.kind = 7) \
+             ORDER BY m.tenant_id, m.name FOR NO KEY UPDATE OF m",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to lock the menus of a language's links")?;
+
         // Lock the row and check if it's the default
         let is_default: Option<bool> =
             sqlx::query_scalar("SELECT is_default FROM language WHERE id = $1 FOR UPDATE")
