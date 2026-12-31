@@ -10,6 +10,30 @@
 {% block page_title %}{{ t(s="Plugins") }}{% endblock page_title %}
 
 {% block content %}
+{% if missing_guards | length > 0 %}
+<div class="notice notice--error" role="alert" id="plugin-missing-guards">
+    <p><strong class="notice__label">{{ t(s="Every field is hidden from everyone but administrators.") }}</strong>
+    {{ t(s="A plugin that decides who may see fields is enabled and did not load, so the site cannot tell which fields to keep private. Nobody else can read or change any field of any content until this is fixed. Titles still show.") }}</p>
+    <ul>
+        {% for guard in missing_guards %}
+        <li class="plugin-refusal__reason"><code>{{ guard.plugin }}</code>: {{ guard.reason }}</li>
+        {% endfor %}
+    </ul>
+    <p>{{ t(s="Repair the plugin and restart the server. Or disable it below and restart the server: its rules then stop, and the fields it hid are shown to everyone who may see the content.") }}</p>
+</div>
+{% endif %}
+{% if silent_guards | length > 0 %}
+<div class="notice notice--error" role="alert" id="plugin-silent-guards">
+    <p><strong class="notice__label">{{ t(s="A plugin that decides who may see fields has failed to answer since this server started.") }}</strong>
+    {{ t(s="Each time it fails, every field of that page is hidden from everyone but administrators. The server log says why it failed.") }}</p>
+    <ul>
+        {% for plugin in silent_guards %}
+        <li><code>{{ plugin }}</code></li>
+        {% endfor %}
+    </ul>
+    <p>{{ t(s="Repair the plugin and restart the server. Or disable it below and restart the server: its rules then stop, and the fields it hid are shown to everyone who may see the content.") }}</p>
+</div>
+{% endif %}
 <p class="plugin-restart-notice" id="plugin-restart-notice" role="note">{{ t(s=restart_notice) }}</p>
 {% if raw_sql_count > 0 %}
 <p class="plugin-raw-sql-note" id="plugin-raw-sql-note">
@@ -70,6 +94,9 @@
                 <td>{{ plugin.dependencies }}</td>
                 <td>
                     {{ list::status(label=t(s=plugin.state.label), kind=plugin.state.kind) }}
+                    {% if plugin.failed %}
+                    <span class="plugin-refusal__reason" data-plugin-failed="{{ plugin.name }}">{{ plugin.failed }}</span>
+                    {% endif %}
                     {% if plugin.pending_restart %}
                     <span class="plugin-pending-restart" data-pending-restart="{{ plugin.name }}">{{ t(s="Waiting for restart") }}</span>
                     {% endif %}

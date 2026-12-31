@@ -1157,7 +1157,7 @@ pub struct FieldAccessBatchResult {
 // The kernel fold counts a `Verified` ONLY from the plugin owning the namespace
 // (`method_id.starts_with("<plugin_name>:")`); any owner `Rejected` fails; no
 // owner `Verified` denies; a trapped handler casts no vote. The fold is
-// **fail-closed** (the deliberate inverse of field-access's fail-open), because
+// **fail-closed** (unlike field access, where an answer of no opinion is visible), because
 // recovery is the primary auth boundary. That owner-scope is the other half of
 // the guarantee: a rogue plugin cannot forge approval on a method it does not
 // own.

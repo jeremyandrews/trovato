@@ -888,6 +888,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "search_index_incomplete",
+        kind: TableKind::Site,
+        export: ExportKey::Rebuilt,
+        violation: Some("V16"),
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "search_index_queue",
         kind: TableKind::Site,
         export: ExportKey::Rebuilt,
@@ -1339,6 +1346,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "search_daily",
     "search_field_config",
     "search_index_file",
+    "search_index_incomplete",
     "search_index_queue",
     "search_index_state",
     "search_page",
@@ -1797,7 +1805,9 @@ mod tests {
         // one since BG11 part 13. S4 added `template_origin` (site) and
         // `catalogue_definition` (operator), S5 `catalogue_split` (operator),
         // S26 `audit_network_actor` and `audit_placing` (operator).
-        assert_eq!(count(TableKind::Site), 89);
+        // `search_index_incomplete` (B663) is a site table beside
+        // `search_index_queue`.
+        assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);
