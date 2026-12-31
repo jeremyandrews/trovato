@@ -15,11 +15,15 @@ map<field, "Allow"|"Deny"|"NoOpinion"> }`. The kernel aggregates `Deny`-wins
 across all implementing plugins; a field that is absent or `NoOpinion` in a
 plugin's **answer** is visible.
 
-**It fails closed.** While this plugin is enabled and did not load, or fails to
-answer, the kernel cannot know which fields it guards and hides every field of every
-type from everyone but administrators, until the plugin is repaired or disabled and
-the server restarted. The log, **Plugins** (`/admin/plugins`) and `trovato plugin
-list` say so.
+**It fails closed**, because only the plugin knows which fields it guards:
+
+- While it is enabled and did not load, the kernel hides every field of every type
+  from everyone but administrators, until the plugin is repaired or disabled and the
+  server restarted. The log, **Plugins** (`/admin/plugins`) and `trovato plugin list`
+  say so.
+- When it loaded and fails to answer once, the kernel hides every field for the rest
+  of that request alone, and asks again on the next. The log says so, and **Plugins**
+  names it until the server restarts.
 
 This plugin implements three patterns. A decision is a pure function of the
 viewer, the type, the field, the operation and the optional `item` block (the

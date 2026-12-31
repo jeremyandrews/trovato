@@ -1896,7 +1896,8 @@ The access verdicts `AccessResult` and `FieldAccessResult` are
 `#[non_exhaustive]` for the same reason: return their variants as before and
 match them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
 variants and malformed JSON. An unreadable field vote hides that field. An
-unreadable batch hides every requested field because its coverage is unknown.
+unreadable batch is no answer at all and hides every field of the request, because
+its coverage is unknown ("Field access" below).
 These rules keep a broken or newer plugin from opening access.
 
 ### Reaching private addresses from plugins
@@ -2232,14 +2233,14 @@ guards, so when it cannot be asked the kernel hides all of them:
   tap from its manifest, else from what it stored when the plugin last loaded, and
   when neither says so it assumes it does.
 - **A plugin that fails while answering** (it traps, runs out of time or memory, or
-  returns nothing readable) hides every field asked about for that request. The
-  next request asks again.
+  returns nothing readable) hides every field for the rest of that request, those
+  asked about elsewhere on the page included. The next request asks again.
 
 Saving an item meanwhile keeps the values its author cannot see and refuses a
 change to one. No cache keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.
-The log says which plugin and why, and so do **Plugins** (`/admin/plugins`) and
-`trovato plugin list`. So return a result for every input you can parse, and
+The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
+`trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and
 answer `NoOpinion`, never a panic, for a type you do not know.
 
 See

@@ -28,7 +28,11 @@ request when the plugin fails while answering it.
   disable it, and restart.
 - **An enabled plugin whose files are gone** counts too, unless this release has loaded it
   once and stored that it guards nothing. Disable plugins you removed from the disk.
-- **The static search index** loses the fields at the first cron run of an outage and is
-  built again in full at the first one after the repair. Nothing needs to be run by hand.
+- **The static search index** is not served while such a plugin is missing: search runs on
+  the server and finds titles. It is built again in full at the first cron run after the
+  repair. Nothing needs to be run by hand, with one exception: if one of these plugins was
+  broken under the release before, the index that release built may hold what the plugin
+  guards. Once the plugin is repaired, ask for a full rebuild with `trovato search rebuild`
+  and let cron run.
 - **Migration.** One nullable column is added to `plugin_status` and one small table,
   `search_index_incomplete`. The release before works with both.
