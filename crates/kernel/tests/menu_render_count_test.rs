@@ -146,7 +146,7 @@ async fn site(count: usize) -> Site {
     });
     app.state
         .content_types()
-        .create(
+        .replace(
             &item_type,
             "BG15u page",
             None,

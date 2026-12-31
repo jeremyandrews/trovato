@@ -213,9 +213,10 @@ fn an_aliased_page_runs_one_alias_query() {
         assert_eq!(response.status(), StatusCode::OK);
         let statements = seen.lock().unwrap().clone();
         assert!(!statements.is_empty(), "the counter sees statements");
+        // The menu's own statement reads the addresses of the pages its links lead to.
         let alias_lookups: Vec<&String> = statements
             .iter()
-            .filter(|sql| sql.contains("FROM url_alias a"))
+            .filter(|sql| sql.contains("FROM url_alias a") && !sql.contains("menu_name"))
             .collect();
         assert_eq!(alias_lookups.len(), 1, "{alias_lookups:#?}");
     });

@@ -217,7 +217,7 @@ async fn page_with_link(app: &TestApp, cookies: &str, title: &str, fields: &str)
         ),
     )
     .await;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
         .bind(title)
         .fetch_one(&app.db)
         .await
@@ -525,7 +525,7 @@ fn a_link_added_while_the_form_was_open_is_left_alone() {
             ),
         )
         .await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
             .bind(&title)
             .fetch_one(&app.db)
             .await
@@ -580,7 +580,7 @@ fn a_link_written_as_an_address_is_not_the_forms_own() {
             ),
         )
         .await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
             .bind(&title)
             .fetch_one(&app.db)
             .await
@@ -772,7 +772,7 @@ fn an_author_without_the_menu_permission_gets_no_menu_settings() {
             urlencoding::encode(&title)
         );
         post(app, &cookies, "/item/add/page", body).await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
             .bind(&title)
             .fetch_one(&app.db)
             .await
