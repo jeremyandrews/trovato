@@ -423,8 +423,10 @@ pub struct PluginRuntime {
     /// Enabled plugins that may guard fields and did not load
     /// ([`super::field_guards`]).
     pub(super) missing_guards: Vec<super::field_guards::MissingGuard>,
-    /// Those that loaded and failed to answer.
-    pub(super) unanswered: super::field_guards::Unanswered,
+    /// Those that loaded and, since this server started, failed to answer.
+    pub(super) silent_guards: std::sync::RwLock<std::collections::BTreeSet<String>>,
+    /// Enabled plugins no plugin directory holds.
+    pub(super) not_found: std::collections::HashSet<String>,
     /// Resolved per-`Store` resource bounds (WASM-4), copied from the
     /// [`PluginConfig`] at construction and stamped into each call's
     /// [`PluginState::limiter`] on the dispatch hot path.
@@ -455,7 +457,8 @@ impl PluginRuntime {
             plugins: HashMap::new(),
             load_errors: Vec::new(),
             missing_guards: Vec::new(),
-            unanswered: super::field_guards::Unanswered::default(),
+            silent_guards: std::sync::RwLock::default(),
+            not_found: std::collections::HashSet::new(),
             limits: config.limits,
         })
     }
@@ -692,25 +695,7 @@ impl PluginRuntime {
 
         // Phase 3: Collect results, store successes and errors.
         for (plugin, handle) in compile_handles {
-            match handle.await {
-                Ok(Ok((name, compiled))) => {
-                    self.plugins.insert(name, compiled);
-                }
-                Ok(Err(e)) => {
-                    warn!(plugin = %plugin, error = %e, "failed to load plugin, skipping");
-                    self.load_errors.push(PluginLoadError {
-                        plugin,
-                        error: format!("{e:#}"),
-                    });
-                }
-                Err(e) => {
-                    warn!(plugin = %plugin, error = %e, "plugin compilation task panicked");
-                    self.load_errors.push(PluginLoadError {
-                        plugin,
-                        error: format!("compilation task panicked: {e}"),
-                    });
-                }
-            }
+            self.take_compiled(plugin, handle.await);
         }
 
         info!(
@@ -719,6 +704,33 @@ impl PluginRuntime {
             "loaded enabled plugins"
         );
         Ok(())
+    }
+
+    /// Keep `plugin` as its compilation task left it, or why it did not load.
+    pub(super) fn take_compiled(
+        &mut self,
+        plugin: String,
+        compiled: Result<Result<(String, Arc<CompiledPlugin>)>, tokio::task::JoinError>,
+    ) {
+        match compiled {
+            Ok(Ok((name, compiled))) => {
+                self.plugins.insert(name, compiled);
+            }
+            Ok(Err(e)) => {
+                warn!(plugin = %plugin, error = %e, "failed to load plugin, skipping");
+                self.load_errors.push(PluginLoadError {
+                    plugin,
+                    error: format!("{e:#}"),
+                });
+            }
+            Err(e) => {
+                warn!(plugin = %plugin, error = %e, "plugin compilation task panicked");
+                self.load_errors.push(PluginLoadError {
+                    plugin,
+                    error: format!("compilation task panicked: {e}"),
+                });
+            }
+        }
     }
 }
 
@@ -1151,6 +1163,22 @@ mod tests {
         };
         let runtime = PluginRuntime::new(&config);
         assert!(runtime.is_ok());
+    }
+
+    /// A module whose compilation panicked did not load, and is said not to have.
+    #[tokio::test]
+    async fn a_compilation_that_panicked_is_a_plugin_that_did_not_load() {
+        let config = PluginConfig {
+            max_instances: 1,
+            ..PluginConfig::default()
+        };
+        let mut runtime = PluginRuntime::new(&config).unwrap();
+        let task: tokio::task::JoinHandle<Result<(String, Arc<CompiledPlugin>)>> =
+            tokio::task::spawn_blocking(|| panic!("a compiler bug"));
+        runtime.take_compiled("broken".to_string(), task.await);
+        assert!(runtime.plugins().is_empty());
+        let why = runtime.why_not_loaded("broken").unwrap();
+        assert!(why.contains("panicked"), "{why}");
     }
 
     // --- DB capability coherence ---

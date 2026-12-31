@@ -15,9 +15,9 @@
 //! The answer is held in memory with the plugins themselves, so it changes as
 //! they do: on the next start.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use sqlx::PgPool;
 
@@ -31,6 +31,9 @@ pub const TAP: &str = "tap_field_access";
 pub const EFFECT: &str =
     "all fields are hidden from everyone but administrators until this is fixed";
 
+/// Why an enabled plugin with no files did not load.
+const NOT_FOUND: &str = "it was not found in the plugin directories";
+
 /// An enabled plugin that may guard fields and did not load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingGuard {
@@ -41,15 +44,54 @@ pub struct MissingGuard {
     pub reason: String,
 }
 
-/// The guards that were asked about fields and did not answer, since this server
-/// started. Held by its [`PluginRuntime`], so one server's failures are not
-/// another's.
-#[derive(Default)]
-pub(crate) struct Unanswered {
-    /// How many times it happened.
-    times: AtomicU64,
-    /// Which plugins, for the plugin page.
-    plugins: RwLock<BTreeSet<String>>,
+/// One request's, or one index read's, asking of the guards.
+struct Asked {
+    /// One of them did not answer.
+    failed: AtomicBool,
+    /// After that no field is shown or changed for the rest of it, nor is any
+    /// guard asked again.
+    closes: bool,
+}
+
+tokio::task_local! {
+    static ASKED: Arc<Asked>;
+}
+
+/// Run `f`, one request, and say whether a guard was asked in it and did not
+/// answer. From then on every field is hidden in it.
+pub(crate) async fn in_a_request<F: Future>(f: F) -> (F::Output, bool) {
+    watch(f, true).await
+}
+
+/// Run `f` and say whether a guard was asked in it and did not answer, which
+/// hides what was asked about and nothing more.
+pub(crate) async fn noting_failures<F: Future>(f: F) -> (F::Output, bool) {
+    watch(f, false).await
+}
+
+async fn watch<F: Future>(f: F, closes: bool) -> (F::Output, bool) {
+    let asked = Arc::new(Asked {
+        failed: AtomicBool::new(false),
+        closes,
+    });
+    let output = ASKED.scope(asked.clone(), f).await;
+    let failed = asked.failed.load(Ordering::SeqCst);
+    // A request made within another is part of its answer.
+    if failed {
+        note_failure();
+    }
+    (output, failed)
+}
+
+fn note_failure() {
+    let _ = ASKED.try_with(|asked| asked.failed.store(true, Ordering::SeqCst));
+}
+
+/// Whether a guard did not answer earlier in this request.
+pub(crate) fn failed_in_this_request() -> bool {
+    ASKED
+        .try_with(|asked| asked.closes && asked.failed.load(Ordering::SeqCst))
+        .unwrap_or(false)
 }
 
 /// Whether a loaded plugin guards fields.
@@ -66,13 +108,13 @@ impl PluginRuntime {
     /// response being made lacks fields it would have the next time. Why each did
     /// not was logged as its call failed.
     pub(crate) fn note_unanswered(&self, plugins: &[String]) {
-        self.unanswered.times.fetch_add(1, Ordering::SeqCst);
+        note_failure();
         tracing::error!(
             ?plugins,
             "a plugin that guards fields did not answer: every field of this request is hidden \
              from everyone but administrators"
         );
-        let silent = &self.unanswered.plugins;
+        let silent = &self.silent_guards;
         let known = {
             let silent = silent.read().unwrap_or_else(PoisonError::into_inner);
             plugins.iter().all(|plugin| silent.contains(plugin))
@@ -86,15 +128,9 @@ impl PluginRuntime {
     /// The plugins that guard fields and, at least once since this server
     /// started, were asked and did not answer, by name.
     pub fn silent_guards(&self) -> Vec<String> {
-        let silent = &self.unanswered.plugins;
+        let silent = &self.silent_guards;
         let silent = silent.read().unwrap_or_else(PoisonError::into_inner);
         silent.iter().cloned().collect()
-    }
-
-    /// The count [`Self::note_unanswered`] raises. A response made while it moved
-    /// is not shared: it may hide fields for a failure that has passed.
-    pub(crate) fn unanswered(&self) -> u64 {
-        self.unanswered.times.load(Ordering::SeqCst)
     }
 
     /// The enabled plugins that may guard fields and did not load, by name.
@@ -119,14 +155,23 @@ impl PluginRuntime {
     /// log each. Called once, after every refusal that can keep a plugin from
     /// loading. With `record`, what each loaded plugin's manifest says is
     /// stored for a start that cannot read it.
+    ///
+    /// # Errors
+    ///
+    /// When a loaded guard could not be stored as one.
     pub async fn find_missing_guards(
         &mut self,
         discovery: &Discovery,
         enabled: &HashSet<String>,
         pool: &PgPool,
         record: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         if record && let Err(e) = self.record_guards(pool).await {
+            // A record that says a guard is none would open every field the day
+            // its files cannot be read.
+            if self.plugins().values().any(|plugin| guards(plugin)) {
+                return Err(e.context("which plugins guard fields could not be stored"));
+            }
             tracing::warn!(error = %e, "which plugins guard fields was not stored");
         }
         let mut absent: Vec<&String> = enabled
@@ -135,8 +180,13 @@ impl PluginRuntime {
             .collect();
         absent.sort_unstable();
         if absent.is_empty() {
-            return;
+            return Ok(());
         }
+        self.not_found = absent
+            .iter()
+            .filter(|name| !self.load_errors().iter().any(|e| e.plugin == ***name))
+            .map(|name| (*name).clone())
+            .collect();
         // Unreadable is unknown, and unknown counts as a guard.
         let recorded = super::status::guard_records(pool, &absent)
             .await
@@ -153,10 +203,7 @@ impl PluginRuntime {
             })
             .map(|name| MissingGuard {
                 plugin: name.clone(),
-                reason: self
-                    .why_not_loaded(name)
-                    .unwrap_or("it was not found in the plugin directories")
-                    .to_string(),
+                reason: self.why_not_loaded(name).unwrap_or(NOT_FOUND).to_string(),
             })
             .collect();
         for guard in &missing {
@@ -167,14 +214,16 @@ impl PluginRuntime {
             );
         }
         self.missing_guards = missing;
+        Ok(())
     }
 
-    /// Why an enabled plugin did not load, when loading it failed.
+    /// Why a plugin enabled when this server started did not load.
     pub fn why_not_loaded(&self, plugin: &str) -> Option<&str> {
         self.load_errors()
             .iter()
             .find(|e| e.plugin == plugin)
             .map(|e| e.error.as_str())
+            .or_else(|| self.not_found.contains(plugin).then_some(NOT_FOUND))
     }
 
     async fn record_guards(&self, pool: &PgPool) -> anyhow::Result<()> {
@@ -246,21 +295,34 @@ mod tests {
         manifest_says(&discovery::discover_blocking(&path), plugin)
     }
 
-    #[test]
-    fn one_servers_unanswered_guards_are_not_anothers() {
-        // A small pool: each engine reserves its whole pool of address space.
-        let config = super::super::PluginConfig {
-            max_instances: 1,
-            ..Default::default()
-        };
-        let one = PluginRuntime::new(&config).unwrap();
-        let two = PluginRuntime::new(&config).unwrap();
-        one.note_unanswered(&["g".to_string()]);
-        one.note_unanswered(&["g".to_string()]);
-        assert_eq!(one.unanswered(), 2);
-        assert_eq!(one.silent_guards(), ["g"]);
-        assert_eq!(two.unanswered(), 0);
-        assert!(two.silent_guards().is_empty());
+    /// What happens in one request is no other's, and a request within another is
+    /// part of it.
+    #[tokio::test]
+    async fn a_failure_closes_its_own_request_alone() {
+        let ((), clean) = in_a_request(async {
+            let ((), failed) = in_a_request(async { note_failure() }).await;
+            assert!(failed && failed_in_this_request());
+        })
+        .await;
+        assert!(clean, "the outer request holds the inner one's answer");
+        let (one, two) = tokio::join!(
+            in_a_request(async {
+                note_failure();
+                tokio::task::yield_now().await;
+                failed_in_this_request()
+            }),
+            in_a_request(async {
+                tokio::task::yield_now().await;
+                failed_in_this_request()
+            }),
+        );
+        assert_eq!((one, two), ((true, true), (false, false)));
+        let read = noting_failures(async {
+            note_failure();
+            failed_in_this_request()
+        });
+        assert_eq!(read.await, (false, true), "an index read goes on");
+        assert!(!failed_in_this_request());
     }
 
     #[test]

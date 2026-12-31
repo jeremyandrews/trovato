@@ -3,8 +3,9 @@
 //!
 //! The guard is a module the test writes: it denies one field and has no
 //! opinion on the rest. The site's variable `plugin.<guard>.mode` makes it trap
-//! (`trap`) or loop until it is cut off (`spin`) instead, and a test breaks the
-//! files on the disk to keep it from loading.
+//! (`trap`), loop until it is cut off (`spin`), say something that is no answer
+//! (`junk`) or trap when it is asked about [`ZZ_TYPE`] alone (`zz`) instead, and
+//! a test breaks the files on the disk to keep it from loading.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -24,6 +25,9 @@ use super::common::{self, TestApp};
 pub const GUARD: &str = "field_guard";
 /// The type of the site's content.
 pub const TYPE: &str = "guarded_note";
+/// Another type, with the same fields ([`Site::add_type`]): its name holds the
+/// only `z` of what the guard is asked.
+pub const ZZ_TYPE: &str = "zz_note";
 /// The field the guard denies.
 pub const PRIVATE: &str = "private_note";
 /// A field the guard says nothing about.
@@ -47,11 +51,20 @@ pub fn guard_wat() -> String {
   (data (i32.const 70000) "mode")
   (data (i32.const 70010) "ok")
   (data (i32.const 71000) "{bytes}")
-  (func (export "tap_field_access") (param i32 i32) (result i64)
+  (func (export "tap_field_access") (param $at i32) (param $len i32) (result i64)
     (drop (call $get (i32.const 70000) (i32.const 4) (i32.const 70010) (i32.const 2)
       (i32.const 72000) (i32.const 64)))
     (if (i32.eq (i32.load8_u (i32.const 72000)) (i32.const 116)) (then unreachable))
     (if (i32.eq (i32.load8_u (i32.const 72000)) (i32.const 115)) (then (loop $on (br $on))))
+    (if (i32.eq (i32.load8_u (i32.const 72000)) (i32.const 106))
+      (then (return (i64.or (i64.shl (i64.const 70000) (i64.const 32)) (i64.const 4)))))
+    (if (i32.eq (i32.load8_u (i32.const 72000)) (i32.const 122))
+      (then (block $read (loop $next
+        (br_if $read (i32.eqz (local.get $len)))
+        (if (i32.eq (i32.load8_u (local.get $at)) (i32.const 122)) (then unreachable))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (local.set $len (i32.sub (local.get $len) (i32.const 1)))
+        (br $next)))))
     (i64.or (i64.shl (i64.const 71000) (i64.const 32)) (i64.const {len}))))"#,
         len = answer.len()
     )
@@ -102,7 +115,19 @@ impl Site {
         let plugins = root.path().canonicalize().unwrap().join("plugins");
         std::fs::create_dir_all(&plugins).unwrap();
         let db = common::migrated_db::migrated_scratch_file_copy(label).await;
-        let fields = json!([
+        let site = Self {
+            db: Some(db),
+            _root: root,
+            plugins,
+            running: std::sync::Mutex::new(None),
+        };
+        site.add_type(TYPE, json!({})).await;
+        site
+    }
+
+    /// Make a content type with the three fields and `settings`.
+    pub async fn add_type(&self, name: &str, mut settings: serde_json::Value) {
+        settings["fields"] = json!([
             { "field_name": PRIVATE, "field_type": { "Text": { "max_length": null } },
               "label": "Private note", "required": false, "cardinality": 1, "settings": {} },
             { "field_name": PUBLIC, "field_type": { "Text": { "max_length": null } },
@@ -114,17 +139,11 @@ impl Site {
             "INSERT INTO item_type (type, label, description, has_title, plugin, settings) \
              VALUES ($1, 'Guarded note', '', TRUE, 'core', $2)",
         )
-        .bind(TYPE)
-        .bind(json!({ "fields": fields }))
-        .execute(db.pool())
+        .bind(name)
+        .bind(settings)
+        .execute(self.pool())
         .await
         .expect("make the type");
-        Self {
-            db: Some(db),
-            _root: root,
-            plugins,
-            running: std::sync::Mutex::new(None),
-        }
     }
 
     pub fn pool(&self) -> &sqlx::PgPool {
@@ -200,7 +219,7 @@ impl Site {
         app
     }
 
-    /// Make the guard answer (`ok`), trap (`trap`) or never return (`spin`).
+    /// Make the guard answer (`ok`) or fail to: the module's docs name the ways.
     pub async fn guard_mode(&self, mode: &str) {
         SiteConfig::set(self.pool(), &format!("plugin.{GUARD}.mode"), json!(mode))
             .await
@@ -230,11 +249,16 @@ pub fn visitor() -> UserContext {
 
 /// A published note holding both values.
 pub async fn make_note(app: &TestApp, title: &str) -> Uuid {
+    make_item(app, TYPE, title).await
+}
+
+/// [`make_note`] of another type.
+pub async fn make_item(app: &TestApp, item_type: &str, title: &str) -> Uuid {
     app.state
         .items()
         .create(
             CreateItem {
-                item_type: TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: title.to_string(),
                 author_id: Uuid::nil(),
                 status: Some(1),

@@ -362,17 +362,44 @@ impl ChatService {
         // is already close to what `viewer` may see; the seam below is still
         // the authority (it also drops a plugin-tap denial this coarse
         // predicate cannot know about).
-        let visibility = items.search_visibility(viewer, &[LIVE_STAGE_ID]).await;
+        let mut visibility = items.search_visibility(viewer, &[LIVE_STAGE_ID]).await;
+        let (context, unanswered) = self
+            .context_from(query, config, viewer, items, &visibility)
+            .await;
+        if !unanswered || visibility.titles_only || viewer.is_admin() {
+            return context;
+        }
+        // A plugin that guards fields did not answer about the hits, and one may
+        // be there for a word in a field that is hidden: titles alone say which
+        // items belong.
+        visibility.titles_only = true;
+        self.context_from(query, config, viewer, items, &visibility)
+            .await
+            .0
+    }
+
+    /// The context [`Self::search_for_context`] makes of a search with
+    /// `visibility`, and whether a plugin that guards fields was asked for it
+    /// and did not answer.
+    async fn context_from(
+        &self,
+        query: &str,
+        config: &ChatConfig,
+        viewer: &UserContext,
+        items: &ItemService,
+        visibility: &crate::search::SearchVisibility,
+    ) -> (String, bool) {
+        let nothing = || (String::new(), false);
         // Unrecorded: retrieval for the chat is not a visitor's search.
         let results = match self
             .search
-            .search_unrecorded(query, &visibility, i64::from(config.rag_max_results), 0)
+            .search_unrecorded(query, visibility, i64::from(config.rag_max_results), 0)
             .await
         {
             Ok(r) => r,
             Err(e) => {
                 warn!(error = %e, "RAG search failed, continuing without context");
-                return String::new();
+                return nothing();
             }
         };
 
@@ -383,7 +410,7 @@ impl ChatService {
             .collect();
 
         if filtered.is_empty() {
-            return String::new();
+            return nothing();
         }
 
         // Load the hits, then route them through the seam: the item tier drops
@@ -396,13 +423,12 @@ impl ChatService {
                 // No snippet fallback: the snippet is built from the same field
                 // text this viewer has not been cleared for.
                 warn!(error = %e, "failed to load items for RAG context, continuing without it");
-                return String::new();
+                return nothing();
             }
         };
         let page_size = candidates.len();
-        let visible = items
-            .filter_page_for_view(candidates, viewer, "view", page_size)
-            .await;
+        let page = items.filter_page_for_view(candidates, viewer, "view", page_size);
+        let (visible, unanswered) = crate::plugin::field_guards::noting_failures(page).await;
 
         // Build a lookup from id → Item for fast access.
         let item_map: std::collections::HashMap<Uuid, &Item> =
@@ -432,9 +458,9 @@ impl ChatService {
             context.push('\n');
         }
         if shown == 0 {
-            return String::new();
+            context.clear();
         }
-        context
+        (context, unanswered)
     }
 
     // -------------------------------------------------------------------------

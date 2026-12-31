@@ -13,8 +13,9 @@ mod field_guard_site;
 use axum::body::Body;
 use axum::http::{Request, header};
 use common::{TestApp, run_test};
-use field_guard_site::{GUARD, OPEN, PRIVATE, PUBLIC, SECRET, TYPE};
-use field_guard_site::{Site, admin, get, guard_wat, make_note, manifest, may, member, visitor};
+use field_guard_site::{GUARD, OPEN, PRIVATE, PUBLIC, SECRET, TYPE, ZZ_TYPE};
+use field_guard_site::{Site, admin, get, guard_wat, make_item, make_note, manifest};
+use field_guard_site::{may, member, visitor};
 use trovato_kernel::plugin::{site_plugins, status};
 use trovato_kernel::tenant_scope::{self, Scope};
 
@@ -59,7 +60,13 @@ fn a_guard_that_fails_to_answer_hides_the_fields_of_that_request_alone() {
     run_test(async {
         let site = Site::guarded("b663_trap").await;
         let app = site.start().await;
-        for (mode, operation) in [("trap", "view"), ("trap", "edit"), ("spin", "view")] {
+        for (mode, operation) in [
+            ("trap", "view"),
+            ("trap", "edit"),
+            ("junk", "view"),
+            ("junk", "edit"),
+            ("spin", "view"),
+        ] {
             for user in [visitor(), member()] {
                 app.state.items().flush_field_access_cache();
                 site.guard_mode(mode).await;
@@ -89,6 +96,90 @@ fn a_guard_that_fails_to_answer_hides_the_fields_of_that_request_alone() {
                 );
             }
         }
+    });
+}
+
+/// The guard answers about one type of a page and not about the other: a plugin
+/// that did not answer may have hidden any field of either.
+#[test]
+fn a_page_of_two_types_shows_no_field_when_one_is_not_answered_for() {
+    run_test(async {
+        let site = Site::guarded("b663_page").await;
+        site.add_type(ZZ_TYPE, serde_json::json!({})).await;
+        let app = site.start().await;
+        let names = vec![PRIVATE.to_string(), PUBLIC.to_string()];
+        let mut rows = Vec::new();
+        for item_type in [TYPE, ZZ_TYPE] {
+            let id = make_item(&app, item_type, "A note").await;
+            rows.push((id, item_type.to_string(), names.clone()));
+        }
+        let items = app.state.items();
+        for mode in ["ok", "zz"] {
+            site.guard_mode(mode).await;
+            for _ in ["either", "first"] {
+                items.flush_field_access_cache();
+                let page = items
+                    .field_access_decisions_page(&visitor(), &rows, "view")
+                    .await;
+                assert_eq!(page.len(), 2);
+                for decided in page {
+                    assert!(!decided[PRIVATE], "{mode}: {decided:?}");
+                    assert_eq!(decided[PUBLIC], mode == "ok", "{mode}: {decided:?}");
+                }
+                rows.reverse();
+            }
+        }
+        items.flush_field_access_cache();
+        assert_eq!(may(&app, &visitor(), "view").await, (false, true));
+    });
+}
+
+/// A plugin that began to guard fields is stored as one before the server
+/// answers anyone, or there is no server: the old answer would open every field
+/// the day its files cannot be read.
+#[test]
+fn a_guard_that_cannot_be_stored_as_one_stops_the_start() {
+    run_test(async {
+        use trovato_kernel::plugin::{PluginConfig, PluginRuntime, discovery};
+        let site = Site::guarded("b663_unstored").await;
+        site.write(
+            "menu_only",
+            &manifest("menu_only", "\"tap_menu\"", ""),
+            "(module)",
+        );
+        site.enable("menu_only").await;
+        sqlx::raw_sql(
+            "UPDATE plugin_status SET guards_fields = false; \
+             CREATE FUNCTION refuse_guards() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'no'; END $$; \
+             CREATE TRIGGER refuse_guards BEFORE UPDATE OF guards_fields ON plugin_status \
+             FOR EACH ROW EXECUTE FUNCTION refuse_guards();",
+        )
+        .execute(site.pool())
+        .await
+        .unwrap();
+        let path = vec![site.plugins.clone()].as_slice().into();
+        let found = discovery::discover(&path).await;
+        let start = async |plugin: &str| {
+            let enabled = std::collections::HashSet::from([plugin.to_string()]);
+            let config = PluginConfig {
+                max_instances: 50,
+                ..PluginConfig::default()
+            };
+            let mut runtime = PluginRuntime::new(&config).unwrap();
+            runtime.load_discovered(&found, &enabled).await.unwrap();
+            runtime
+                .find_missing_guards(&found, &enabled, site.pool(), true)
+                .await
+        };
+        start("menu_only").await.expect("nothing to store of it");
+        let refused = start(GUARD).await.expect_err("the guard is not stored");
+        assert!(format!("{refused:#}").contains("could not be stored"));
+        sqlx::raw_sql("DROP TRIGGER refuse_guards ON plugin_status")
+            .execute(site.pool())
+            .await
+            .unwrap();
+        start(GUARD).await.expect("the control");
     });
 }
 
@@ -368,6 +459,12 @@ fn an_administrator_is_told_and_nobody_else() {
         let menu = manifest("menu_only", "\"tap_menu\"", "");
         site.write("menu_only", &menu, "(module");
         site.enable("menu_only").await;
+        // Known to guard nothing, and its directory is gone.
+        site.enable("gone").await;
+        sqlx::query("UPDATE plugin_status SET guards_fields = false WHERE name = 'gone'")
+            .execute(site.pool())
+            .await
+            .unwrap();
         let app = Box::pin(site.start()).await;
         let (_, cookies) = common::owned_login(&app, "guards", true).await;
         let (_, page) = get(&app, "/admin/plugins", &cookies).await;
@@ -375,10 +472,12 @@ fn an_administrator_is_told_and_nobody_else() {
             !page.contains("plugin-missing-guards"),
             "the guard is whole"
         );
-        assert!(
-            page.contains("data-plugin-failed=\"menu_only\""),
-            "the other one's row says it failed: {page}"
-        );
+        for other in ["menu_only", "gone"] {
+            assert!(
+                page.contains(&format!("data-plugin-failed=\"{other}\"")),
+                "the row of {other} says it failed: {page}"
+            );
+        }
         let list = plugin_list(&site).await;
         let line = |name: &str| {
             list.lines()
@@ -386,10 +485,9 @@ fn an_administrator_is_told_and_nobody_else() {
                 .unwrap_or_else(|| panic!("no {name} in {list}"))
         };
         assert!(!line(GUARD).contains("failed to load"), "{list}");
-        assert!(
-            line("menu_only").contains("enabled, failed to load"),
-            "{list}"
-        );
+        for other in ["menu_only", "gone"] {
+            assert!(line(other).contains("enabled, failed to load"), "{list}");
+        }
         drop(app);
 
         std::fs::write(site.guard_file("wasm"), "(module").unwrap();

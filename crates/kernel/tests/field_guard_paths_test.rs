@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use common::{TestApp, run_test};
 use field_guard_site::{OPEN, PRIVATE, PUBLIC, SECRET, Site, TYPE};
-use field_guard_site::{admin, get, make_note, member, visitor};
+use field_guard_site::{admin, get, make_item, make_note, member, visitor};
 use serde_json::{Value, json};
 use trovato_kernel::gather::types::GatherQuery;
 use trovato_kernel::models::{Item, UpdateItem};
@@ -189,6 +189,39 @@ fn no_page_list_feed_search_or_prompt_gives_a_field() {
             shown.iter().any(|w| w.starts_with("the search summary")),
             "{shown:?}"
         );
+        // The guard is there and traps: each of these requests is closed, and
+        // the first it answers again is not.
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        for (what, text) in Box::pin(everything_read(&app, note)).await {
+            holds_no_field(&format!("while the guard traps, {what}"), &text);
+        }
+        for word in [OPEN, SECRET] {
+            for path in [
+                format!("/search?q={word}"),
+                format!("/api/v1/search?q={word}"),
+            ] {
+                let found = page(&app, &path, "").await;
+                assert!(!found.contains("Findable note"), "{path}: {found}");
+                assert!(!found.contains("\"total\":1"), "{path}: {found}");
+                assert!(!found.contains(TYPE), "{path} names its type: {found}");
+            }
+            let chat = ChatConfig::default();
+            let context = app
+                .state
+                .ai_chat()
+                .search_for_context(word, &chat, &visitor(), app.state.items())
+                .await;
+            assert!(!context.contains("Findable note"), "{word}: {context}");
+        }
+        for path in ["/search?q=Findable", "/api/v1/search?q=Findable"] {
+            let found = page(&app, path, "").await;
+            assert!(found.contains("Findable note"), "{path}: {found}");
+        }
+        site.guard_mode("ok").await;
+        let whole = page(&app, &format!("/item/{note}"), "").await;
+        assert!(whole.contains(OPEN) && !whole.contains(SECRET), "{whole}");
+
         // A word of the unguarded field finds the item, and none of the other.
         assert!(
             page(&app, &format!("/search?q={OPEN}"), "")
@@ -212,6 +245,41 @@ fn no_page_list_feed_search_or_prompt_gives_a_field() {
                 .contains("Findable note"),
             "a title is still found"
         );
+        // An excluded word leaves out what has it in the title, and says nothing
+        // of what has it in a field.
+        for (word, found) in [(OPEN, true), (SECRET, true), ("note", false)] {
+            let page = page(&app, &format!("/search?q=Findable+-{word}"), "").await;
+            assert_eq!(page.contains("Findable note"), found, "-{word}: {page}");
+        }
+    });
+}
+
+/// What search leaves out by its type stays out of a search of titles alone.
+#[test]
+fn a_search_of_titles_finds_no_type_search_leaves_out() {
+    run_test(async {
+        let site = Site::guarded("b663_types").await;
+        site.add_type("left_out", json!({ "search": { "include": false } }))
+            .await;
+        site.add_type("without_page", json!({ "has_page": false }))
+            .await;
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        make_note(&app, "Findable note").await;
+        for item_type in ["left_out", "without_page"] {
+            make_item(&app, item_type, &format!("Findable {item_type}")).await;
+        }
+        for query in ["Findable", "Findable+-absent"] {
+            let found = page(&app, &format!("/api/v1/search?q={query}"), "").await;
+            let found: Value = serde_json::from_str(&found).unwrap();
+            let titles: Vec<&str> = found["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, ["Findable note"], "{query}: {found}");
+        }
     });
 }
 
@@ -291,6 +359,13 @@ fn a_save_keeps_what_its_author_cannot_see() {
         let app = Box::pin(site.start()).await;
         let note = make_note(&app, "A note").await;
         let drafted = make_note(&app, "Drafted").await;
+        // One whose published revision has no field at all.
+        let bare = make_note(&app, "Drafted from nothing").await;
+        sqlx::query("UPDATE item SET fields = '{}' WHERE id = $1")
+            .bind(bare)
+            .execute(site.pool())
+            .await
+            .unwrap();
         // The notes are moderated from here on, and one has a draft ahead of what
         // is published.
         sqlx::query(
@@ -305,11 +380,13 @@ fn a_save_keeps_what_its_author_cannot_see() {
         let app = Box::pin(site.start()).await;
         let draft =
             json!({ PRIVATE: { "value": "draft secret" }, PUBLIC: { "value": "draft open" } });
-        app.state
-            .items()
-            .update_moderated(drafted, update(draft.clone()), Some("draft"), &admin())
-            .await
-            .expect("an administrator saves a draft");
+        for id in [drafted, bare] {
+            app.state
+                .items()
+                .update_moderated(id, update(draft.clone()), Some("draft"), &admin())
+                .await
+                .expect("an administrator saves a draft");
+        }
         let (writer, _) = common::user_holding(&app, "writer", &[]).await;
         let writer = UserContext::authenticated(
             writer,
@@ -357,19 +434,18 @@ fn a_save_keeps_what_its_author_cannot_see() {
         assert_eq!(after.fields, before);
 
         // The draft: saved again as a draft, then published.
-        for state in ["draft", "published"] {
-            items
-                .update_moderated(drafted, update(json!({})), Some(state), &writer)
-                .await
-                .unwrap_or_else(|e| panic!("save the draft as {state}: {e:#}"));
-            let latest = Item::latest_revision(&app.db, drafted)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(latest.fields, draft, "the draft's values, saved as {state}");
+        for id in [drafted, bare] {
+            for state in ["draft", "published"] {
+                items
+                    .update_moderated(id, update(json!({})), Some(state), &writer)
+                    .await
+                    .unwrap_or_else(|e| panic!("save the draft as {state}: {e:#}"));
+                let latest = Item::latest_revision(&app.db, id).await.unwrap().unwrap();
+                assert_eq!(latest.fields, draft, "the draft's values, saved as {state}");
+            }
+            let after = Item::find_by_id(&app.db, id).await.unwrap().unwrap();
+            assert_eq!(after.fields, draft, "published with its own values");
         }
-        let after = Item::find_by_id(&app.db, drafted).await.unwrap().unwrap();
-        assert_eq!(after.fields, draft, "published with its own values");
     });
 }
 
@@ -395,6 +471,19 @@ fn the_edit_form_and_its_save_keep_hidden_values() {
         assert_eq!(after.fields[PRIVATE]["value"], SECRET);
         assert_eq!(after.fields[PUBLIC]["value"], OPEN);
     });
+}
+
+/// How often the server has looked a field decision up.
+fn field_lookups(app: &TestApp) -> u64 {
+    let text = app.state.metrics().encode();
+    ["cache_hits_total", "cache_misses_total"]
+        .iter()
+        .map(|series| {
+            let name = format!("{series}{{cache=\"field_access\"}} ");
+            let line = text.lines().find_map(|line| line.strip_prefix(&name));
+            line.expect("the series").parse::<u64>().unwrap()
+        })
+        .sum()
 }
 
 /// Send the edit form of `note` as `cookies`' account gets it, retitled, with
@@ -446,6 +535,18 @@ fn a_preview_shows_no_hidden_field() {
             assert!(!shown.contains(SECRET), "{shown}");
             // With the guard whole, what the form did not send is shown as stored.
             assert_eq!(shown.contains(OPEN), !broken, "{shown}");
+
+            // The preview and the form under it are decided once: the page asks
+            // no more than the same form shown again for an error does.
+            let asked = async |more: &[(&str, &str)]| {
+                let before = field_lookups(&app);
+                submit_form(&app, note, &cookies, more).await;
+                field_lookups(&app) - before
+            };
+            let refused = asked(&[("retention_days", "x"), ("title", "")]).await;
+            let previewed = asked(&[("preview", "1")]).await;
+            assert_eq!(previewed, refused, "broken: {broken}");
+            assert_eq!(refused == 0, broken, "the control: {refused}");
         }
     });
 }
@@ -594,7 +695,13 @@ fn index_text(out: &std::path::Path) -> String {
 fn the_search_index_loses_every_field_and_gets_them_back() {
     run_test(async {
         let site = Site::guarded("b663_index").await;
-        let app = Box::pin(site.start()).await;
+        let out = tempfile::tempdir().unwrap();
+        let start = async || {
+            let dir = out.path().to_path_buf();
+            Box::pin(site.start_with(|config| config.runtime.pagefind_output_dir = dir)).await
+        };
+        let entry = "/static/pagefind/pagefind-entry.json";
+        let app = start().await;
         common::ensure_plugin_tables(&app, "trovato_search");
         for field in [PRIVATE, PUBLIC] {
             app.state
@@ -604,7 +711,6 @@ fn the_search_index_loses_every_field_and_gets_them_back() {
                 .unwrap();
         }
         make_note(&app, "Findable note").await;
-        let out = tempfile::tempdir().unwrap();
         // One cron run of the index.
         let index = async |app: &TestApp| {
             let items = app.state.items();
@@ -617,10 +723,30 @@ fn the_search_index_loses_every_field_and_gets_them_back() {
 
         let whole = index(&app).await;
         assert!(whole.contains(&open) && !whole.contains(&secret), "{whole}");
+        assert_eq!(get(&app, entry, "").await.0, 200, "it is served");
+        // A mark a guard that once failed to answer left behind.
+        sqlx::query("INSERT INTO search_index_incomplete DEFAULT VALUES")
+            .execute(&app.db)
+            .await
+            .unwrap();
         drop(app);
 
         break_guard(&site);
-        let app = Box::pin(site.start()).await;
+        let app = start().await;
+        // The index from before is given to nobody, though no run has replaced
+        // it, and the search page searches on the server.
+        assert_eq!(get(&app, entry, "").await.0, 404);
+        assert!(
+            page(&app, "/search?q=Findable", "")
+                .await
+                .contains("Findable note")
+        );
+        // A run that could not publish leaves the build owed.
+        let blocked = out.path().join("a file");
+        std::fs::write(&blocked, "").unwrap();
+        trovato_kernel::cron::maybe_rebuild_index(&app.db, &blocked, app.state.items(), 100.0)
+            .await
+            .expect_err("nothing is published into a file");
         for run in ["the first", "the second"] {
             let without = index(&app).await;
             assert!(without.contains("findable"), "{without}");
@@ -630,7 +756,7 @@ fn the_search_index_loses_every_field_and_gets_them_back() {
         drop(app);
 
         site.write_guard();
-        let app = Box::pin(site.start()).await;
+        let app = start().await;
         let whole = index(&app).await;
         assert!(whole.contains(&open), "the public text is back: {whole}");
         assert!(!whole.contains(&secret), "{whole}");

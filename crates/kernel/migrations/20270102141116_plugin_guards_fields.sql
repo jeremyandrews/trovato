@@ -15,6 +15,9 @@ ALTER TABLE plugin_status ADD COLUMN guards_fields BOOLEAN;
 -- ask the plugin again builds the whole index and takes the row out.
 CREATE TABLE search_index_incomplete (
     id            BOOLEAN     PRIMARY KEY DEFAULT true CHECK (id),
+    -- While the plugin is missing: a whole build took out what the index held
+    -- of any field from before.
+    emptied       BOOLEAN     NOT NULL DEFAULT false,
     marked_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     -- Not before: a plugin that keeps failing would have the whole index built
     -- on every run.

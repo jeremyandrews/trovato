@@ -289,12 +289,18 @@ fn append_workspace_member(workspace_root: &Path, name: &str) -> Result<()> {
 
 /// List the plugins on `path` and the installed ones, saying of each enabled one
 /// that does not load why. It writes nothing, and works on a database the last
-/// release left, so it can be run before an upgrade.
+/// release left, so it can be run before an upgrade. `loaded` is the enabled
+/// plugins as a server loads them, when the caller has them; without it they are
+/// loaded here.
 ///
 /// # Errors
 ///
 /// When the stored statuses cannot be read.
-pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
+pub async fn cmd_plugin_list(
+    pool: &PgPool,
+    path: &PluginPath,
+    loaded: Option<&super::PluginRuntime>,
+) -> Result<()> {
     let discovery = discovery::discover(path).await;
     let discovered = &discovery.found;
     let statuses = status::get_all_statuses(pool).await?;
@@ -306,7 +312,7 @@ pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
         return Ok(());
     }
 
-    let failures = load_failures(pool, &discovery, &statuses).await;
+    let failures = load_failures(pool, &discovery, &statuses, loaded).await;
     let status_of = |ps: &status::PluginStatus| match ps.status {
         status::STATUS_ENABLED if failures.contains_key(&ps.name) => "enabled, failed to load",
         status::STATUS_ENABLED => "enabled",
@@ -368,12 +374,13 @@ pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
     Ok(())
 }
 
-/// Why each enabled plugin that does not load does not, by name: loads them as a
-/// server does, and calls none.
+/// Why each enabled plugin that does not load does not, by name, as `loaded` has
+/// it or by loading them as a server does. It calls none.
 async fn load_failures(
     pool: &PgPool,
     discovery: &Discovery,
     statuses: &[status::PluginStatus],
+    loaded: Option<&super::PluginRuntime>,
 ) -> std::collections::BTreeMap<String, String> {
     let enabled: std::collections::HashSet<String> = statuses
         .iter()
@@ -390,6 +397,16 @@ async fn load_failures(
             (name.clone(), why.to_string())
         })
         .collect();
+    let refused = |runtime: &super::PluginRuntime| -> Vec<(String, String)> {
+        let errors = runtime.load_errors().iter();
+        errors
+            .map(|e| (e.plugin.clone(), e.error.clone()))
+            .collect()
+    };
+    if let Some(runtime) = loaded {
+        failures.extend(refused(runtime));
+        return failures;
+    }
     if enabled.is_empty() {
         return failures;
     }
@@ -401,12 +418,7 @@ async fn load_failures(
     }
     .await;
     match loaded {
-        Ok(runtime) => failures.extend(
-            runtime
-                .load_errors()
-                .iter()
-                .map(|e| (e.plugin.clone(), e.error.clone())),
-        ),
+        Ok(runtime) => failures.extend(refused(&runtime)),
         Err(e) => println!("The enabled plugins were not tried, their manifests alone read: {e:#}"),
     }
     failures

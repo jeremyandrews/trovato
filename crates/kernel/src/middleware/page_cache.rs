@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -136,17 +137,16 @@ pub async fn page_cache_lookup(
         response.extensions_mut().insert(FieldsWithheld);
         return response;
     }
-    let runtime = state.plugin_runtime().clone();
-    let unanswered = runtime.unanswered();
     let ttl = state.runtime().page_cache.ttl_secs;
-    let mut response = if ttl == 0 {
-        next.run(request).await
+    // Boxed so the many locals of the enabled path do not enlarge the future
+    // of every request, which the nested front page probe stacks twice.
+    let answer: Pin<Box<dyn Future<Output = Response> + Send>> = if ttl == 0 {
+        Box::pin(next.run(request))
     } else {
-        // Boxed so the many locals of the enabled path do not enlarge the future
-        // of every request, which the nested front page probe stacks twice.
-        Box::pin(lookup_enabled(state, request, next, ttl)).await
+        Box::pin(lookup_enabled(state, request, next, ttl))
     };
-    if runtime.unanswered() != unanswered {
+    let (mut response, unanswered) = crate::plugin::field_guards::in_a_request(answer).await;
+    if unanswered {
         response.extensions_mut().remove::<PendingStore>();
         response.extensions_mut().insert(FieldsWithheld);
     }

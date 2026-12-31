@@ -690,7 +690,7 @@ impl AppState {
         plugin_runtime.refuse_unknown_item_kinds(&db).await?;
         plugin_runtime
             .find_missing_guards(&discovery, &enabled_set, &db, writes)
-            .await;
+            .await?;
 
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).
@@ -2663,14 +2663,7 @@ impl AppState {
     /// Why `plugin`, enabled when this server started, does not run on it. It
     /// may name a server path: for administrators only.
     pub fn why_not_loaded(&self, plugin: &str) -> Option<&str> {
-        let runtime = &self.inner.plugin_runtime;
-        runtime.why_not_loaded(plugin).or_else(|| {
-            let missing = runtime.missing_guards().iter();
-            missing
-                .filter(|guard| guard.plugin == plugin)
-                .map(|guard| guard.reason.as_str())
-                .next()
-        })
+        self.inner.plugin_runtime.why_not_loaded(plugin)
     }
 
     /// Whether `plugin` is enabled network wide, whatever the current scope:

@@ -822,23 +822,22 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         sort: crate::search::SearchSort::parse(input.sort.as_deref()),
                     };
                     let visibility = items.search_visibility(&user, &stages).await;
-                    let mut found = match search
-                        .search_unrecorded_filtered(
-                            &input.query,
-                            &visibility,
-                            &filter,
-                            limit,
-                            offset,
-                        )
-                        .await
-                    {
+                    let searched = async {
+                        let query = &input.query;
+                        let found = search
+                            .search_unrecorded_filtered(query, &visibility, &filter, limit, offset)
+                            .await?;
+                        items
+                            .shown_search_results(&search, found, &visibility, &filter, &user)
+                            .await
+                    };
+                    let found = match searched.await {
                         Ok(found) => found,
                         Err(e) => {
                             warn!(error = %e, "search-items host function failed");
                             return host_errors::ERR_SQL_FAILED;
                         }
                     };
-                    found.results = items.filter_search_results(found.results, &user).await;
                     let out = serde_json::json!({
                         "items": found.results.iter().map(|r| serde_json::json!({
                             "id": r.id,

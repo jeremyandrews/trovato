@@ -27,6 +27,7 @@ use crate::models::item::{DecidedOn, MovedSinceRead};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
+use crate::plugin::field_guards;
 use crate::tap::{RequestServices, RequestState, TapDispatcher, TapResult, UserContext};
 use trovato_sdk::types::{AccessResult, FieldAccessResult};
 
@@ -454,15 +455,20 @@ pub struct FieldAccessBatchResult {
 /// receive the block and none drops out of the vote.
 const FIELD_ACCESS_INPUT_MAX_BYTES: usize = 65536;
 
+/// A batch result whose votes are read one field at a time.
+#[derive(serde::Deserialize)]
+struct RawBatch {
+    decisions: HashMap<String, serde_json::Value>,
+}
+
+/// The decision that hides each of `names`.
+fn hidden_fields(names: &[String]) -> HashMap<String, bool> {
+    names.iter().map(|name| (name.clone(), false)).collect()
+}
+
 /// A deny or unreadable vote hides its field. An unreadable batch hides all
 /// requested fields because the kernel cannot determine which votes it contains.
 fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
-    /// A batch result whose votes are read one field at a time.
-    #[derive(serde::Deserialize)]
-    struct RawBatch {
-        decisions: HashMap<String, serde_json::Value>,
-    }
-
     let mut visible: HashMap<_, _> = fields.iter().cloned().map(|name| (name, true)).collect();
     for result in results {
         let Ok(batch) = serde_json::from_str::<RawBatch>(&result.output) else {
@@ -6051,6 +6057,42 @@ impl ItemService {
             .collect())
     }
 
+    /// What `viewer` is shown of `found`, a search made with `visibility` and
+    /// `filter`: [`Self::filter_search_results`] of it. When a plugin that guards
+    /// fields does not answer for them, a result may be there for a word in a
+    /// field that is hidden, so the search is made again on titles alone.
+    ///
+    /// # Errors
+    ///
+    /// When the second search fails.
+    pub async fn shown_search_results(
+        &self,
+        search: &crate::search::SearchService,
+        mut found: crate::search::SearchResults,
+        visibility: &crate::search::SearchVisibility,
+        filter: &crate::search::SearchFilter,
+        viewer: &UserContext,
+    ) -> Result<crate::search::SearchResults> {
+        let results = std::mem::take(&mut found.results);
+        let (shown, unanswered) =
+            field_guards::noting_failures(self.filter_search_results(results, viewer)).await;
+        found.results = shown;
+        if !unanswered || visibility.titles_only || viewer.is_admin() {
+            return Ok(found);
+        }
+        let titles = crate::search::SearchVisibility {
+            titles_only: true,
+            ..visibility.clone()
+        };
+        // The same search, so not counted a second time.
+        let (limit, offset) = (found.limit, found.offset);
+        let mut found = search
+            .search_unrecorded_filtered(&found.query, &titles, filter, limit, offset)
+            .await?;
+        found.results = self.filter_search_results(found.results, viewer).await;
+        Ok(found)
+    }
+
     /// FR-8 Story 3.7 — route search results through the shared access seam.
     ///
     /// Search's SQL decides which rows a viewer may see from
@@ -6067,6 +6109,9 @@ impl ItemService {
     /// (N+1-free): results of one type in groups where the viewer holds the same
     /// roles share a dispatch; the per-result cost is one `check_access`,
     /// bounded to the page.
+    ///
+    /// A caller whose results come from a search uses
+    /// [`Self::shown_search_results`].
     ///
     /// Per-viewer/per-tier index *scoping* (OQ-5 / Cairn — excluding a
     /// restricted field from the ranked `search_vector` itself, not just the
@@ -7450,17 +7495,11 @@ impl ItemService {
         self.inner.dispatcher.runtime().guard_missing_here()
     }
 
-    /// How often a plugin that guards fields was asked and did not answer
-    /// ([`crate::plugin::PluginRuntime::unanswered`]).
-    pub(crate) fn unanswered_field_guards(&self) -> u64 {
-        self.inner.dispatcher.runtime().unanswered()
-    }
-
-    /// Whether every field of every type is hidden from `user`, as while a plugin
-    /// that guards fields is missing: what reads fields without asking about
-    /// each one asks this. In memory.
+    /// Whether every field of every type is hidden from `user`: a plugin that
+    /// guards fields is missing, or did not answer earlier in this request.
+    /// What reads fields without asking about each one asks this. In memory.
     pub fn hides_every_field(&self, user: &UserContext) -> bool {
-        !user.is_admin() && self.field_guard_missing()
+        !user.is_admin() && (self.field_guard_missing() || field_guards::failed_in_this_request())
     }
 
     /// Whether a plugin may hide a field from `user`, one that did not load
@@ -7574,7 +7613,8 @@ impl ItemService {
     /// The group facts of every row are read once, and the tap is dispatched
     /// once per distinct `(item type, block)`, never once per row when rows
     /// share a context: rows in the same groups with the same viewer roles
-    /// share a dispatch, and each dispatch decides the union of their names.
+    /// share a dispatch, and each dispatch decides the union of their names. When
+    /// one is not answered, every field of the page is hidden.
     pub async fn field_access_decisions_page(
         &self,
         user: &UserContext,
@@ -7620,10 +7660,16 @@ impl ItemService {
         }
         let mut decided: Vec<HashMap<String, bool>> = Vec::with_capacity(contexts.len());
         for (item_type, block, names) in &contexts {
-            decided.push(
-                self.field_access_decisions_for(user, item_type, names, operation, *block)
-                    .await,
-            );
+            let answered = self
+                .answered_field_decisions(user, item_type, names, operation, *block)
+                .await;
+            let Some(decisions) = answered else {
+                return rows
+                    .iter()
+                    .map(|(_, _, names)| hidden_fields(names))
+                    .collect();
+            };
+            decided.push(decisions);
         }
         context_of_row
             .into_iter()
@@ -7656,12 +7702,12 @@ impl ItemService {
     ) -> HashMap<String, bool> {
         self.answered_field_decisions(user, item_type, field_names, operation, item)
             .await
-            .unwrap_or_else(|| field_names.iter().map(|f| (f.clone(), false)).collect())
+            .unwrap_or_else(|| hidden_fields(field_names))
     }
 
     /// [`Self::field_access_decisions_for`], or `None` when a plugin that guards
-    /// fields did not load or did not answer: nobody but an administrator may
-    /// then view or edit any of them.
+    /// fields did not load, or did not answer now or earlier in this request:
+    /// nobody but an administrator may then view or edit any of them.
     async fn answered_field_decisions(
         &self,
         user: &UserContext,
@@ -7684,7 +7730,7 @@ impl ItemService {
         // for it too, so a missing one hides from it (what it reads feeds the
         // search indexes). Before the cache, which holds what plugins said
         // when all of them answered.
-        if self.field_guard_missing() {
+        if self.hides_every_field(user) {
             return None;
         }
 
@@ -7771,19 +7817,24 @@ impl ItemService {
                     state,
                 ))
                 .await;
-                // A plugin that trapped or ran out of time cast no vote, and
-                // only it knows which fields it would have hidden.
+                // A plugin that trapped, ran out of time or said something that
+                // cannot be read cast no vote, and only it knows which fields it
+                // would have hidden.
                 silent.extend(
                     outcomes
                         .iter()
-                        .filter(|outcome| outcome.output.is_none())
+                        .filter(|outcome| {
+                            let answer = outcome.output.as_deref();
+                            answer.is_none_or(|a| serde_json::from_str::<RawBatch>(a).is_err())
+                        })
                         .map(|outcome| outcome.plugin_name.clone()),
                 );
-                outcomes
+                let results: Vec<TapResult> = outcomes
                     .into_iter()
-                    .map(crate::tap::HandlerOutcome::ok)
-                    .collect::<Option<Vec<TapResult>>>()
-                    .map(|results| aggregate_field_decisions(&missing, &results))
+                    .filter_map(crate::tap::HandlerOutcome::ok)
+                    .collect();
+                let decided = aggregate_field_decisions(&missing, &results);
+                silent.is_empty().then_some(decided)
             }
             Err(e) => {
                 // It cannot fail for these plain types; if it ever did, no
@@ -7975,7 +8026,10 @@ impl ItemService {
                 names.push(key.clone());
             }
         }
-        if names.is_empty() {
+        // With none, only a draft's own values may be at stake.
+        if names.is_empty()
+            && !(draft_obj.is_some_and(|draft| !draft.is_empty()) && self.hides_every_field(user))
+        {
             return Ok(Some(submitted.clone()));
         }
 

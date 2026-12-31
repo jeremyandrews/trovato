@@ -1685,7 +1685,7 @@ async fn add_item_form(
 
 /// The item form page, inside the site theme: the form built through the
 /// pipeline, showing `posted` and `errors` when a submission failed (422),
-/// or `posted` under `preview_html` when it asked for a preview.
+/// or `posted` under `preview` when it asked for a preview.
 #[allow(clippy::too_many_arguments)]
 async fn item_form_page(
     state: &AppState,
@@ -1695,7 +1695,7 @@ async fn item_form_page(
     item: Option<&crate::models::Item>,
     posted: Option<&crate::content::submission::PostedForm>,
     errors: &[crate::form::ValidationError],
-    preview_html: Option<String>,
+    preview: Option<super::item_form::Preview>,
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
@@ -1732,7 +1732,7 @@ async fn item_form_page(
         &action,
         extra,
         posted,
-        preview_html.is_some(),
+        preview.as_ref(),
     )
     .await
     .map_err(|e| AppError::internal_ctx(e, "build item form"))?;
@@ -1747,8 +1747,8 @@ async fn item_form_page(
     let mut context = tera::Context::new();
     context.insert("title", &heading);
     context.insert("form_html", &form_html);
-    if let Some(preview_html) = &preview_html {
-        context.insert("preview_html", preview_html);
+    if let Some(preview) = &preview {
+        context.insert("preview_html", &preview.html);
     }
     if let Some(item) = item
         && let Some(lock) = take_edit_lock(state, user, item.id).await

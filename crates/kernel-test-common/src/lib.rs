@@ -430,42 +430,43 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
-        if std::env::var("DATABASE_URL").is_ok_and(|shared| shared == database_url) {
-            record_plugins_that_guard_nothing(&pool).await;
-        }
         pool.close().await;
     }
     migrated.push(database_url.to_string());
 }
 
-/// Store, in the shared database, that a plugin nothing has loaded yet guards no
-/// field, which is what a load of it would store (B663).
+/// Store whether `plugin` guards fields as its manifest in the project says,
+/// which is what a server that loads it stores (B663).
 ///
-/// Targets that share the database enable plugins for apps that load none, and
-/// an enabled plugin nothing is known of hides every field from everyone but
-/// administrators. The two reference plugins that do guard fields store that
-/// themselves when a target loads them. A database of a test's own keeps
-/// the kernel's rule whole: unknown counts as a guard.
-async fn record_plugins_that_guard_nothing(pool: &sqlx::PgPool) {
-    let set: bool = sqlx::query_scalar(
-        "SELECT column_default IS NOT NULL FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = 'plugin_status' \
-           AND column_name = 'guards_fields'",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("read the default of plugin_status.guards_fields");
-    if set {
+/// A target that enables a plugin on the shared database loads no plugin of the
+/// project, and neither do the targets after it, for which the plugin is enabled
+/// and missing. One that nothing is known of counts as a guard, and hides every
+/// field from everyone but administrators. The row is stored with its answer
+/// before the plugin is enabled, so no other process sees it without.
+async fn note_what_a_load_would(pool: &sqlx::PgPool, plugin: &str) {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join(plugin)
+        .join(format!("{plugin}.info.toml"));
+    let Ok(info) = trovato_kernel::plugin::PluginInfo::parse(&manifest) else {
         return;
-    }
-    // One statement string, so both are one transaction.
-    sqlx::raw_sql(
-        "ALTER TABLE plugin_status ALTER COLUMN guards_fields SET DEFAULT false; \
-         UPDATE plugin_status SET guards_fields = false WHERE guards_fields IS NULL",
+    };
+    let guards = info
+        .taps
+        .implements
+        .iter()
+        .any(|tap| tap == trovato_kernel::plugin::field_guards::TAP);
+    sqlx::query(
+        "INSERT INTO plugin_status (name, status, version, installed_at, updated_at, guards_fields) \
+         VALUES ($1, 0, '1.0.0', 0, 0, $2) \
+         ON CONFLICT (name) DO UPDATE SET guards_fields = EXCLUDED.guards_fields \
+         WHERE plugin_status.guards_fields IS DISTINCT FROM EXCLUDED.guards_fields",
     )
+    .bind(plugin)
+    .bind(guards)
     .execute(pool)
     .await
-    .expect("store that the shared database's plugins guard no field");
+    .expect("store what the plugin's manifest says of its taps");
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.
@@ -1308,6 +1309,7 @@ impl TestApp {
     /// Tests that hit plugin-gated routes must call this to make the routes
     /// accessible, since CI starts with a clean database (no plugins installed).
     pub async fn ensure_plugin_enabled(&self, plugin_name: &str) {
+        note_what_a_load_would(&self.db, plugin_name).await;
         trovato_kernel::plugin::status::install_plugin(&self.db, plugin_name, "1.0.0")
             .await
             .expect("Failed to install plugin in test DB");

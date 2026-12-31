@@ -2703,7 +2703,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // Listing with a new release what would not load, before upgrading, must not
     // be the upgrade: a site behind this binary is listed as it is.
     if matches!(action, PluginAction::List) && is_behind(&pool, &config).await? {
-        plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
+        plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), None).await?;
         println!();
         println!(
             "The database has migrations to run: none were applied, and the plugins' routes \
@@ -2718,8 +2718,13 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     match action {
         PluginAction::New { .. } | PluginAction::Check => unreachable!("handled above"),
         PluginAction::List => {
-            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
-            print_skipped_plugin_routes(&config, &pool).await;
+            // Loaded once, for the listing and for the routes.
+            let state = AppState::for_inspection(&config)
+                .await
+                .context("failed to load the plugins");
+            let loaded = state.as_ref().ok().map(|state| &**state.plugin_runtime());
+            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path(), loaded).await?;
+            print_skipped_plugin_routes(state, &pool).await;
             return Ok(());
         }
         PluginAction::Install { name } => {
@@ -3960,11 +3965,16 @@ async fn plugin_routes_from_cli(
     let state = AppState::for_inspection(config)
         .await
         .context("failed to load the plugins")?;
-    let kernel = routes::kernel_router(&state).with_state(state.clone());
-    routes::live::LiveRoutes::install(&state, kernel, true)
-        .context("the gather, feed and plugin routes could not be built")?;
-    let skips = state.plugin_route_skips();
+    let skips = plugin_routes_of(&state)?;
     Ok((state, skips))
+}
+
+/// The plugin routes `trovato serve` would skip with the plugins of `state`.
+fn plugin_routes_of(state: &AppState) -> Result<Arc<routes::live::PluginRouteSkips>> {
+    let kernel = routes::kernel_router(state).with_state(state.clone());
+    routes::live::LiveRoutes::install(state, kernel, true)
+        .context("the gather, feed and plugin routes could not be built")?;
+    Ok(state.plugin_route_skips())
 }
 
 /// The part of `trovato plugin list` that needs the plugins loaded: each
@@ -3973,9 +3983,9 @@ async fn plugin_routes_from_cli(
 /// `trovato serve` finds them. Prints nothing when every route is served;
 /// says so on stderr when the plugins could not be loaded or the routes
 /// built, without failing the listing above it.
-async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
-    let skips = match plugin_routes_from_cli(config).await {
-        Ok((_, skips)) => skips,
+async fn print_skipped_plugin_routes(state: Result<AppState>, pool: &sqlx::PgPool) {
+    let skips = match state.and_then(|state| plugin_routes_of(&state)) {
+        Ok(skips) => skips,
         Err(e) => {
             eprintln!("Plugin routes not checked: {e:#}");
             return;

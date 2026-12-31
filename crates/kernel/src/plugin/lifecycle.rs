@@ -398,6 +398,7 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
     // The next start may find its files gone or broken.
     let guards = [(plugin, super::field_guards::guards(&compiled))].into();
     if let Err(e) = status::record_guards(pool, &guards).await {
+        // The server that starts next stores it, or does not start.
         tracing::warn!(plugin, error = %e, "whether the plugin guards fields was not stored");
     }
     // From here every failure puts the status back: nothing leaves a plugin
