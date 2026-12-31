@@ -15,18 +15,16 @@
 --      `profiles_for_accounts`, which calls it for the accounts there are. The
 --      next two files make the index and run it.
 --   4. Triggers that keep an account and its profile together: a profile keeps
---      its author, goes with the account and is on the account's site. They
---      hold for the statements of the release before this too, which is still
---      serving while these files run and does not know of profiles.
+--      its author, goes with the account and is on the account's site, whatever
+--      statement writes the account.
 --
--- Additive in what it stores, and a server of the release before this keeps
--- working beside it, but for two things it reads as what a person wrote, since a
--- profile is an item by the account: it makes a site for an existing account with
--- a copy of the account that has no password, where it would have given the site
--- the account itself, and its `trovato import` refuses to delete an account.
--- UPGRADING.md, "Every account has a profile item", says to do neither before
--- every server runs this release, and how to put it right. An account such a server
--- makes has no profile until its person opens their profile to edit it.
+-- Additive in what it stores. The release has planned downtime all the same, for the
+-- tags and the item types of each site (UPGRADING.md): a server of the release before
+-- this must not run beside it. One that did would take a profile for something its
+-- person wrote: it would make a site for an existing account with a copy of the account
+-- that has no password, refuse an import that deletes an account, and show everyone who
+-- reviews proposals one about a profile. An account it made has no profile until its
+-- person opens their profile to edit it.
 
 -- ---------------------------------------------------------------------------
 -- 1. What would be in the way

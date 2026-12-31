@@ -646,7 +646,7 @@ impl UserService {
         // profile's values for the person and who administers accounts alone,
         // who see a blocked one's too.)
         if user.status != before.status {
-            let mut changed = vec![crate::edge_cache::tags::PROFILES.to_owned()];
+            crate::edge_cache::purge([crate::edge_cache::tags::PROFILES]);
             // And what shows it by its id, as a reference to it does.
             let profile: Result<Option<uuid::Uuid>, _> =
                 sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
@@ -654,12 +654,13 @@ impl UserService {
                     .fetch_optional(&self.inner.pool)
                     .await;
             match profile {
-                Ok(profile) => changed.extend(profile.map(crate::edge_cache::tags::item_tag)),
+                Ok(profile) => {
+                    crate::edge_cache::purge(profile.map(crate::edge_cache::tags::item_tag));
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, user_id = %id, "pages that refer to the profile are not refreshed")
                 }
             }
-            crate::edge_cache::purge(changed);
         }
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");

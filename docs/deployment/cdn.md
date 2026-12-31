@@ -166,7 +166,7 @@ reason: a page large enough to hit this cap may have already lost its own
 | Media item unpublished or deleted, or its author's account deleted | also `/files/<path>` of each file the media item holds, which covers the file and all its derivatives |
 | File deleted in the admin | `/files/<path>` of the file |
 | Comment create, update, delete | `item:<the commented item's uuid>`, `items` |
-| Account blocked or opened | `profiles` |
+| Account blocked or opened | `profiles`, `item:<its profile's uuid>`. A response so large that its `item:` tags were left out of the header, and which refers to that profile, stays until its time is up |
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |
 | Site setting write (`site_config`), except a runtime-state key (`installed`, the update check's own state) or a plugin variable (`plugin.<name>.<key>`) | `site` |
