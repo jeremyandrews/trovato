@@ -428,9 +428,6 @@ pub struct FileService {
     /// the time it looked. Kept here, never in the shared queue, so a process
     /// with another store does not put off the one that has the object.
     not_held: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-    /// The last site whose derivative tree the stale version sweep finished,
-    /// so the next run starts after it ([`Self::sweep_stale_derivatives`]).
-    sweep_after: std::sync::Mutex<Option<Uuid>>,
     /// Whether this is a `host` mode install, where a site's files, and the
     /// derivatives of them, are under the site's prefix (hosted tenancy S16).
     /// Elsewhere a key is never read as under a prefix, whatever its first
@@ -441,6 +438,28 @@ pub struct FileService {
 /// How long a process waits before it looks again for a queued object its store
 /// did not hold.
 const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whose style tree the stale version sweep reads next on a `host` mode
+/// install: the next site after the one read last that has files, in id order
+/// and round again, with the network's own tree in the main site's place (`$1`).
+/// Found by one probe of the files' index on their site, so sites without files
+/// cost nothing. Read and moved in one statement, in the `background_turn` row
+/// every server shares, and moved before the tree is read, so a tree that cannot
+/// be listed does not keep the others from their turn.
+pub const NEXT_SWEEP_SQL: &str = "\
+    WITH last AS ( \
+        SELECT COALESCE((SELECT cursor FROM background_turn WHERE resource = 'derivative_sweep'), \
+                        '00000000-0000-0000-0000-000000000000'::uuid) AS id \
+    ) \
+    INSERT INTO background_turn (resource, cursor) \
+    SELECT 'derivative_sweep', COALESCE( \
+        LEAST((SELECT f.tenant_id FROM file_managed f WHERE f.tenant_id > last.id \
+                ORDER BY f.tenant_id LIMIT 1), \
+              CASE WHEN $1 > last.id THEN $1 END), \
+        LEAST((SELECT f.tenant_id FROM file_managed f ORDER BY f.tenant_id LIMIT 1), $1)) \
+      FROM last \
+    ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor, updated = now() \
+    RETURNING cursor";
 
 /// The first key of the advisory lock that reserves a kept storage URI for a
 /// config import ([`FileService::store_checked`]); the second is the URI's
@@ -461,7 +480,6 @@ impl FileService {
             scanner: std::sync::OnceLock::new(),
             scan_unavailable: false,
             not_held: std::sync::Mutex::default(),
-            sweep_after: std::sync::Mutex::default(),
             hosted: false,
         }
     }
@@ -1576,44 +1594,32 @@ impl FileService {
     /// release reads and writes, are left for a later release to remove.
     /// The number of directories removed.
     ///
+    /// On a `host` mode install each site has a tree of its own
+    /// (`{site}/styles/`, S16), and a call sweeps one tree, the next in turn:
+    /// each tree is a request to the file store, so a cron run that listed
+    /// them all took longer with every site, every minute, to find what only
+    /// the edit of a style leaves behind (BG178). An old directory waits as
+    /// many runs as there are trees. It costs its bytes and nothing else: no
+    /// address is served from it.
+    ///
     /// # Errors
     ///
     /// When the store cannot list its style directories; a directory that
-    /// fails to delete is logged and tried again on the next run.
+    /// fails to delete is logged and tried again when its tree is swept next:
+    /// on the next run, or on a `host` mode install at its site's next turn.
     pub async fn sweep_stale_derivatives(&self) -> Result<u64> {
-        // The network's tree, then each site's own (`{site}/styles/`, S16),
-        // one site at a time: each tree is listed and its stale directories
-        // removed before the next is listed, and the sites are walked from
-        // where the last run stopped, so a run cut short by the cron task's
-        // timeout leaves its work done and the next run goes on from there.
-        // Only a site with files can have derivatives.
+        use crate::models::tenant::DEFAULT_TENANT_ID;
         crate::services::image_style::reload(&self.pool).await?;
-        let mut removed = self.sweep_tree(None).await?;
         if !self.hosted {
-            return Ok(removed);
+            return self.sweep_tree(None).await;
         }
-        let start = *self
-            .sweep_after
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sites: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT t.id FROM tenant t WHERE t.id <> $1 \
-             AND EXISTS (SELECT 1 FROM file_managed f WHERE f.tenant_id = t.id) \
-             ORDER BY t.id > $2 DESC, t.id",
-        )
-        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .bind(start.unwrap_or(Uuid::nil()))
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list the sites")?;
-        for site in sites {
-            removed += self.sweep_tree(Some(site)).await?;
-            *self
-                .sweep_after
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(site);
-        }
-        Ok(removed)
+        let next: Uuid = sqlx::query_scalar(NEXT_SWEEP_SQL)
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_one(&self.pool)
+            .await
+            .context("failed to take the next site's turn")?;
+        self.sweep_tree(Some(next).filter(|site| *site != DEFAULT_TENANT_ID))
+            .await
     }
 
     /// [`Self::sweep_stale_derivatives`] for one tree: the network's
