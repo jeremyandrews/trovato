@@ -11,6 +11,73 @@ every one of them applies. A release moves them into this file.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Tags are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back: only a backup taken before it
+can. A site with no tags needs the stop too, and it is over at once.
+
+**What changed:**
+
+- Every tag but the workflow stages is an item of the category's tag type
+  (`tag` unless you named another), with the id, the label, the description, the
+  slug, the weight, the dates, the site and the parents it had, and one revision.
+  Its pages, its addresses, the category and tag API, autocomplete, your stored
+  gathers and every post that holds it are the same.
+- `category_tag` keeps the workflow stages alone and refuses any other row.
+  SQL of your own that reads tags reads the view `category_tag_rows`, which has
+  the old columns and the stages too. A gather that names `category_tag`, and a
+  plugin's read of it, read that view by themselves. A plugin's raw SQL may
+  not name a `WITH` query of its own `category_tag`: it is refused.
+- `category_tag_hierarchy` is a view of the same columns over the tags'
+  parents. Its `id` column is empty. Nothing can be written through it: a tag's
+  parents are written with the tag.
+- The release before let a tag be its own ancestor through its parents. The
+  upgrade cuts the link that closes each such loop, the same link however often
+  it runs, and keeps every other link as it was, a parent in another category
+  or in a flat category included.
+
+**Before you upgrade:** look for a tag that has the id of an item, which can
+happen where both were imported with their ids:
+
+```sql
+SELECT t.id FROM category_tag t JOIN item i ON i.id = t.id
+WHERE t.category_id <> 'stages';
+```
+
+A row here stops the upgrade with "tag(s) have the id of an item", followed by
+the ids. Nothing is changed then, and the version you run keeps running. Give
+that tag or that item another id, or delete it, and start the upgrade again.
+
+A plugin that saved a tag through the item API may have made a tag item with
+the slug of a tag of the same category on the same site. Look for one:
+
+```sql
+SELECT t.id, t.category_id, t.slug FROM category_tag t
+JOIN item i ON i.category_id = t.category_id AND i.tenant_id = t.tenant_id
+ AND COALESCE(i.fields->'slug'->>'value', i.fields->>'slug') = t.slug
+WHERE t.category_id <> 'stages' AND i.id <> t.id;
+```
+
+A row here stops the upgrade with "tag(s) have the slug of a tag item", followed
+by the tags. Nothing is changed then either. Give one of the two another slug,
+and start the upgrade again.
+
+**What the notices mean:** each link the upgrade cut is printed as a notice,
+"the link of tag A to its parent B closed a cycle and is cut", and written in
+the log of tag A's one revision (`item_revision.log`), each cut of a tag after
+the one before. Put the link back by
+hand, at the place in the tree you meant, if you want it.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. 100,000 tags, with 99,000
+links to their parents, took two minutes on an eight core workstation (four
+seconds to prepare, a minute and a half to move, twenty seconds to check). Tags
+move 10,000 at a time, then their links 10,000 at a time, and an upgrade that is
+interrupted goes on where it stopped when you start it again. Leave free disk
+space of about ten times the size of the `category_tag` table, for the items,
+their revisions and their indexes.
+
 ## Every site has its own item types
 
 **Who this affects:** every install. This upgrade needs **planned downtime**, and
@@ -101,7 +168,6 @@ Delete such items, or give the site the type, before you upgrade. When the
 migration has stopped already, it changed nothing itself, but the migrations
 before it in the same run are committed: do the same and run the migrations
 again, or restore the backup to go back to the previous release.
-
 
 ## The media library takes `/media` and `/admin/content/media`
 
