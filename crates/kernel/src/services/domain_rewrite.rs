@@ -33,10 +33,12 @@ use crate::content::translation::changed_words;
 pub const MAX_EXAMPLES: usize = 10;
 
 /// One stored text and the queries that count, show and rewrite it. `$1` is
-/// the match pattern, `$2` the replacement.
+/// the match pattern ([`pattern_for`] the kind of text), `$2` the replacement.
 struct Target {
     table: &'static str,
     column: &'static str,
+    /// What the queries match against.
+    text: Text,
     /// Only where the table exists (a plugin's table).
     optional: bool,
     count: &'static str,
@@ -49,6 +51,7 @@ const TARGETS: &[Target] = &[
     Target {
         table: "comment",
         column: "body",
+        text: Text::Json,
         optional: false,
         count: crate::models::comment::LINK_COUNT_SQL,
         examples: crate::models::comment::LINK_EXAMPLES_SQL,
@@ -57,6 +60,7 @@ const TARGETS: &[Target] = &[
     Target {
         table: "menu_link",
         column: "path",
+        text: Text::Plain,
         optional: false,
         count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
         examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT $2",
@@ -65,6 +69,7 @@ const TARGETS: &[Target] = &[
     Target {
         table: "site_config",
         column: "value",
+        text: Text::Json,
         optional: false,
         count: "SELECT COUNT(*) FROM site_config WHERE value::text ~* $1",
         examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT $2",
@@ -73,6 +78,7 @@ const TARGETS: &[Target] = &[
     Target {
         table: "redirect",
         column: "destination",
+        text: Text::Plain,
         optional: true,
         count: "SELECT COUNT(*) FROM redirect WHERE destination ~* $1",
         examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT $2",
@@ -405,12 +411,30 @@ fn regex_escape(text: &str) -> String {
     out
 }
 
-/// The Postgres pattern for the old origin: not inside another scheme, either
+/// What a text is stored as, which says how what stands before a link reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    /// A column of its own.
+    Plain,
+    /// A JSON value as Postgres writes it (`fields::text`), where a line break
+    /// is a backslash and the letter `n`.
+    Json,
+}
+
+/// What may not stand before a link: a character of a longer scheme.
+const NO_SCHEME_BEFORE: &str = "(?<![A-Za-z0-9+.-])";
+/// In JSON text, an escaped control character that ends just before the link.
+/// The letter of `\n` is no part of a word when the backslashes before it are
+/// odd in number; after an even number, which are backslashes of the text, it is
+/// one.
+const ESCAPE_BEFORE: &str = r"(?<=(?:^|[^\\])(?:\\\\)*\\(?:[nrtbf]|u00[01][0-9A-Fa-f]))";
+
+/// The Postgres pattern for the old origin in `text`: not inside another scheme, either
 /// scheme (just its own when only the scheme changes), the host, its default
 /// port when it names none, and a
 /// host boundary (no more host characters, no `.label`, no port unless the
 /// origin names one, no `@` after it).
-pub fn pattern_for(from: &str, to: &str) -> Result<String> {
+pub fn pattern_for(from: &str, to: &str, text: Text) -> Result<String> {
     let (from_scheme, from_rest) = split_origin(&parse_origin(from)?)?;
     let (_, to_rest) = split_origin(&parse_origin(to)?)?;
     // The same host on both sides is a change of scheme alone; matching the
@@ -431,8 +455,12 @@ pub fn pattern_for(from: &str, to: &str) -> Result<String> {
     } else {
         "(?![A-Za-z0-9_@-]|\\.[A-Za-z0-9-]|:[0-9])"
     };
+    let before = match text {
+        Text::Plain => NO_SCHEME_BEFORE.to_string(),
+        Text::Json => format!("(?:{NO_SCHEME_BEFORE}|{ESCAPE_BEFORE})"),
+    };
     Ok(format!(
-        "(?<![A-Za-z0-9+.-]){schemes}://{}{port}{boundary}",
+        "{before}{schemes}://{}{port}{boundary}",
         regex_escape(&from_rest)
     ))
 }
@@ -485,7 +513,12 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     if from.eq_ignore_ascii_case(&to) {
         bail!("--from and --to are the same origin; nothing to rewrite");
     }
-    let pattern = pattern_for(&from, &to)?;
+    let pattern = pattern_for(&from, &to, Text::Json)?;
+    let plain = pattern_for(&from, &to, Text::Plain)?;
+    let of = |t: &Target| match t.text {
+        Text::Json => &pattern,
+        Text::Plain => &plain,
+    };
     let replacement = replacement_for(&to)?;
 
     let mut tx = pool.begin().await.context("failed to start the rewrite")?;
@@ -520,11 +553,11 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
             }
         }
         let rows: i64 = sqlx::query_scalar(t.count)
-            .bind(&pattern)
+            .bind(of(t))
             .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("failed to count {}.{}", t.table, t.column))?;
-        let examples = fetch_examples(&mut tx, t.examples, &pattern, rows).await?;
+        let examples = fetch_examples(&mut tx, t.examples, of(t), rows).await?;
         targets.push(TargetReport {
             table: t.table,
             column: t.column,
@@ -587,7 +620,7 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
                 continue;
             }
             sqlx::query(t.update)
-                .bind(&pattern)
+                .bind(of(t))
                 .bind(&replacement)
                 .execute(&mut *tx)
                 .await
@@ -628,16 +661,21 @@ mod tests {
 
     #[test]
     fn pattern_names_both_schemes_and_a_boundary() {
-        let p = pattern_for("https://old.example", "https://new.example").unwrap();
+        let p = pattern_for("https://old.example", "https://new.example", Text::Plain).unwrap();
         assert!(p.contains("https?://old\\.example"), "{p}");
         assert!(p.contains(":[0-9]"), "{p}");
-        let with_port = pattern_for("https://old.example:8443", "https://new.example").unwrap();
+        let with_port = pattern_for(
+            "https://old.example:8443",
+            "https://new.example",
+            Text::Plain,
+        )
+        .unwrap();
         assert!(!with_port.contains(":[0-9]"), "{with_port}");
     }
 
     #[test]
     fn a_scheme_only_move_matches_just_the_old_scheme() {
-        let p = pattern_for("http://old.example", "https://old.example").unwrap();
+        let p = pattern_for("http://old.example", "https://old.example", Text::Json).unwrap();
         assert!(p.contains("http://old") && !p.contains("https?"), "{p}");
     }
 

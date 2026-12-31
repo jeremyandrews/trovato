@@ -362,3 +362,125 @@ fn boundary_userinfo_scheme_and_default_port_cases() {
         assert_eq!(again.total_rows(), 0, "{}", again.render());
     });
 }
+
+/// What stands before a link in stored JSON is not what stands before it in the
+/// text: a new line is a backslash and the letter n there, which is no part of a
+/// word. The count, the examples and the rewrite read it as the text has it, in a
+/// comment's body and added fields and in an item's fields; a letter that does
+/// stand before the address, or a backslash and a letter somebody wrote, is still
+/// one.
+#[test]
+fn a_link_that_starts_a_line_is_rewritten_and_one_inside_a_word_is_not() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        app.ensure_conference_type().await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let old = format!("https://old-{tag}.example");
+        let to = format!("https://new-{tag}.example.test");
+        let name = common::username("b392c");
+        app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
+            .await;
+        let author = common::user_id_of(app, &name).await;
+        let db = app.db.clone();
+        let cases = [
+            ("a new line", "\n", true),
+            ("a new line of a Windows text", "\r\n", true),
+            ("a return", "\r", true),
+            ("a tab", "\t", true),
+            ("a form feed", "\u{c}", true),
+            ("a backspace", "\u{8}", true),
+            ("another control character", "\u{1b}", true),
+            ("a quote", "\"", true),
+            ("a backslash", "\\", true),
+            ("a backslash and a new line", "\\\n", true),
+            ("two backslashes and a tab", "\\\\\t", true),
+            ("nothing", "", true),
+            ("the letter n", "n", false),
+            ("a backslash and the letter n", "\\n", false),
+            ("two backslashes and the letter t", "\\\\t", false),
+            ("a backslash and a code", "\\u001b", false),
+            ("a code", "u001b", false),
+            ("another scheme", "\ncustom-", false),
+        ];
+        let mut rows = Vec::new();
+        let mut ids: Vec<Uuid> = Vec::new();
+        for (what, before, moves) in cases {
+            for place in ["item", "body", "added"] {
+                let host = Uuid::now_v7();
+                ids.push(host);
+                sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields) VALUES ($1,'conference','B392 c',$2,1,1,1,'{}'::jsonb)")
+                    .bind(host).bind(author).execute(&db).await.unwrap();
+                let text = |origin: &str| match before {
+                    "" => format!("{origin}/a"),
+                    _ => format!("see{before}{origin}/a"),
+                };
+                let (id, path) = match place {
+                    "item" => (host, "{note}"),
+                    _ => {
+                        let id = Uuid::now_v7();
+                        common::comments::Seed {
+                            id,
+                            format: "filtered_html",
+                            created: 1,
+                            ..common::comments::Seed::new(host, author, "said")
+                        }
+                        .store(&db)
+                        .await;
+                        ids.insert(0, id);
+                        (
+                            id,
+                            if place == "body" {
+                                "{body,value}"
+                            } else {
+                                "{note}"
+                            },
+                        )
+                    }
+                };
+                sqlx::query("UPDATE item SET fields = jsonb_set(fields, $2::text[], to_jsonb($3::text)) WHERE id = $1")
+                    .bind(id).bind(path).bind(text(&old)).execute(&db).await.unwrap();
+                let wanted = text(if moves { &to } else { &old });
+                rows.push((format!("{what}, {place}"), id, path, wanted, moves));
+            }
+        }
+        let cleanup = db.clone();
+        common::defer_cleanup(move || async move {
+            for id in ids {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&cleanup)
+                    .await;
+            }
+        });
+        let moving = |place: &str| {
+            let of = |r: &&(String, Uuid, &str, String, bool)| r.4 && r.0.ends_with(place);
+            rows.iter().filter(of).count()
+        };
+
+        let report = domain_rewrite::run(&db, &old, &to, false).await.unwrap();
+        let of = |table: &str| report.targets.iter().find(|t| t.table == table).unwrap();
+        let (items, comments) = (of("item"), of("comment"));
+        assert_eq!(items.rows, moving("item"), "{}", report.render());
+        assert_eq!(comments.rows, moving("body") + moving("added"));
+        for target in [items, comments] {
+            let wanted = target.rows.min(domain_rewrite::MAX_EXAMPLES);
+            assert_eq!(target.examples.len(), wanted, "an example of each");
+            let shows = |e: &String| e.contains(&format!("old-{tag}.example"));
+            assert!(target.examples.iter().all(shows), "{:?}", target.examples);
+        }
+
+        domain_rewrite::run(&db, &old, &to, true).await.unwrap();
+        for (what, id, path, wanted, _) in &rows {
+            let got: String =
+                sqlx::query_scalar("SELECT fields #>> $2::text[] FROM item WHERE id = $1")
+                    .bind(id)
+                    .bind(path)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(&got, wanted, "{what}");
+        }
+        let again = domain_rewrite::run(&db, &old, &to, false).await.unwrap();
+        assert_eq!(again.total_rows(), 0, "{}", again.render());
+    });
+}
