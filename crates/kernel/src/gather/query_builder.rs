@@ -3350,7 +3350,7 @@ mod tests {
              FROM \"item\" \
              WHERE (COALESCE(item.fields->'mood'->>'value', item.fields->>'mood')) = 'glad' \
              AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
-             AND (item.kind <> 8 AND item.kind IN (SELECT code FROM item_kind \
+             AND (item.kind NOT IN (4, 8) AND item.kind IN (SELECT code FROM item_kind \
              WHERE name IN ('comment'))) \
              AND \"item\".\"type\" = 'review' \
              ORDER BY COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
@@ -3360,7 +3360,7 @@ mod tests {
              AND (NOT (\"item\".\"kind\" = 1 \
              AND \"item\".\"type\" NOT IN ('review'))) \
              AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
-             AND (item.kind <> 8 AND item.kind IN (SELECT code FROM item_kind \
+             AND (item.kind NOT IN (4, 8) AND item.kind IN (SELECT code FROM item_kind \
              WHERE name IN ('comment'))) \
              ORDER BY (CASE WHEN (NOT (\"item\".\"kind\" = 1 \
              AND \"item\".\"type\" NOT IN ('review'))) THEN COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') END) ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
