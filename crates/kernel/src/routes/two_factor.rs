@@ -2,9 +2,10 @@
 //!
 //! Somebody signed in sees whether their account has a second factor, sets one
 //! up with an authenticator app, and removes it. Signing in asks for its code
-//! (`routes::sign_in`), so starting a setup asks for the account's password,
-//! when it has one: somebody at an open session could otherwise enrol an app of
-//! their own and lock the owner out.
+//! (`routes::sign_in`), so starting a setup asks for the proof the account
+//! gives (`services::account_proof`, B674): its password, one of its passkeys,
+//! or a recent sign in. Somebody at an open session could otherwise enrol an
+//! app of their own and lock the owner out, or use its code to add a passkey.
 //!
 //! What a page shows once stays shown once. The key and its QR code are in the
 //! answer to the post that made them and the recovery codes in the answer to
@@ -13,7 +14,9 @@
 //! Reloading such an answer sends a spent form token, which is refused. Every
 //! answer here is `no-store`.
 //!
-//! The forms are plain posts through the one form pipeline, with no script.
+//! The forms are plain posts through the one form pipeline. The one script,
+//! `static/js/account-proof.js`, asks for a passkey before a setup is sent
+//! when that is the proof the account gives.
 //! Their ids start with `user_`, so a plugin's alteration of one is discarded,
 //! and the typed code is a `one-time-code` input, which `Form::rendered_inputs`
 //! keeps from every form tap.
@@ -21,8 +24,8 @@
 //! Every code that is checked counts in the account's `password` rate limit,
 //! one budget for both pages and the password form, keyed by the account and
 //! not by the address, and so does the password a setup asks for. A code typed
-//! here does not touch the sign in lockout; a wrong password does, as it does
-//! on the password form.
+//! to confirm or remove does not touch the sign in lockout; a wrong password
+//! for a setup does, as it does on the password form.
 
 use crate::routes::routing::{get, post};
 use axum::Router;
@@ -38,6 +41,7 @@ use crate::content::submission::PostedForm;
 use crate::form::{Form, FormElement, FormState, ValidationError};
 use crate::middleware::ClientIp;
 use crate::models::{SiteConfig, User, UserRecoveryCode, UserTotp};
+use crate::services::account_proof::{self, ProofKind, Purpose};
 use crate::services::second_factor::{self, Checked, Confirmed, Removal, Setup};
 use crate::state::AppState;
 
@@ -45,7 +49,6 @@ const PATH: &str = "/user/two-factor";
 const SETUP_FORM: &str = "user_two_factor_setup";
 const CONFIRM_FORM: &str = "user_two_factor_confirm";
 const REMOVE_FORM: &str = "user_two_factor_remove";
-const CURRENT_PASSWORD: &str = "current_password";
 
 pub(super) const WRONG_CODE: &str = "That code is not correct, or it was already used. \
      Wait for the next code in your app and try again.";
@@ -61,21 +64,12 @@ fn action(step: &str) -> String {
     format!("{}{PATH}/{step}", crate::i18n::request_language_prefix())
 }
 
-/// The current password is asked of an account that has one. An account that
-/// signs in with a provider or a passkey alone has none to give.
-fn setup_form(label: &str, user: &User) -> Form {
-    let mut form = Form::new(SETUP_FORM).action(action("setup"));
-    if !user.pass.is_empty() {
-        form = form.element(
-            CURRENT_PASSWORD,
-            FormElement::password()
-                .title("Current password")
-                .required()
-                .attribute("autocomplete", "current-password")
-                .weight(0),
-        );
-    }
-    form.element("start", FormElement::submit(label).weight(100))
+/// The proof the account gives is asked for ([`account_proof::form_fields`]):
+/// an open session could otherwise enrol an app of its own (B674).
+fn setup_form(label: &str, proofs: &[ProofKind], recent: bool) -> Form {
+    let form = Form::new(SETUP_FORM).action(action("setup"));
+    account_proof::form_fields(form, proofs, Purpose::SetUpApp, recent)
+        .element("start", FormElement::submit(label).weight(100))
 }
 
 fn confirm_form() -> Form {
@@ -266,7 +260,12 @@ async fn build(
             } else {
                 &setup_errors
             };
-            let form = draw(setup_form(label, user), shown).await?;
+            let proofs = account_proof::accepted_for(state, user.id)
+                .await
+                .map_err(failed)?
+                .unwrap_or_default();
+            let recent = account_proof::signed_in_recently(session).await;
+            let form = draw(setup_form(label, &proofs, recent), shown).await?;
             context.insert("setup_form", &form);
         }
     }
@@ -396,7 +395,7 @@ async fn count_attempt(state: &AppState, user: &User) -> Result<(), Response> {
 }
 
 /// `POST /user/two-factor/setup`: a new key, in place of an unconfirmed one,
-/// for whoever knows the account's password.
+/// for whoever gives the proof the account gives (`services::account_proof`).
 async fn setup(
     State(state): State<AppState>,
     session: Session,
@@ -408,7 +407,7 @@ async fn setup(
         Err(refusal) => return refusal,
     };
     let mut posted = PostedForm(pairs);
-    let password = take_out(&mut posted, CURRENT_PASSWORD);
+    let given = account_proof::take_given(&mut posted);
     let form = match checked(&state, &session, &user, &posted, SETUP_FORM).await {
         Ok(form) => form,
         Err(refusal) => return refusal,
@@ -425,17 +424,15 @@ async fn setup(
             ));
         }
     };
-    // With a factor on, no password starts a setup: `start` refuses it below.
-    if !on && !user.pass.is_empty() {
-        if let Err(refusal) = count_attempt(&state, &user).await {
-            return refusal;
-        }
-        if let Some(problem) =
-            super::auth::refused_current_password(&state, &user, &password, &ip.0).await
-        {
-            tracing::info!(user_id = %user.id, "refused a two factor setup: wrong password");
-            let refused = Outcome::SetupRefused(ValidationError::field(CURRENT_PASSWORD, problem));
-            return render(&state, &session, &user, refused).await;
+    // With a factor on, no proof starts a setup: `start` refuses it below.
+    if !on {
+        let asking = account_proof::Asking {
+            session: &session,
+            purpose: Purpose::SetUpApp,
+            ip: &ip.0,
+        };
+        if let Err(refused) = account_proof::check(&state, &user, asking, given).await {
+            return setup_refused(&state, &session, &user, refused).await;
         }
     }
     let started = async {
@@ -458,6 +455,31 @@ async fn setup(
         }
     };
     render(&state, &session, &user, outcome).await
+}
+
+/// The page that answers a setup whose proof was refused: the reason at the
+/// input it is about, or above the form.
+async fn setup_refused(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    refused: account_proof::Refusal,
+) -> Response {
+    use account_proof::Why;
+    match refused.why {
+        Why::Limited(retry) => never_stored(crate::middleware::rate_limit_response(retry)),
+        Why::Failed => never_stored(render_server_error(
+            "Could not start setting up two-factor authentication.",
+        )),
+        _ => {
+            let message = refused.message();
+            let problem = match refused.field() {
+                Some(field) => ValidationError::field(field, message),
+                None => ValidationError::form(message),
+            };
+            render(state, session, user, Outcome::SetupRefused(problem)).await
+        }
+    }
 }
 
 /// `POST /user/two-factor/confirm`: turn the factor on with a right code, and

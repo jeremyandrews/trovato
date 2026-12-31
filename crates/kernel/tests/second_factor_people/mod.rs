@@ -556,7 +556,8 @@ pub async fn start_passkey(
         .send(passkey_request(
             "/user/webauthn/register/start",
             &token,
-            &json!({}),
+            // The proof that the account is its owner's (B674).
+            &json!({"current_password": PASSWORD}),
         ))
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.html);

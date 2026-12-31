@@ -328,6 +328,7 @@ fn a_held_session_reaches_only_the_pages_that_set_a_factor_up() {
             (Method::POST, "/user/tokens"),
             (Method::POST, "/user/recovery-codes/generate"),
             (Method::POST, "/user/webauthn/login/start"),
+            (Method::POST, "/user/webauthn/proof/start"),
             (Method::POST, "/system/ajax"),
             (Method::GET, "/api/v1/items"),
             (Method::POST, "/api/v1/tools/user_unlock"),
@@ -442,7 +443,8 @@ fn a_hold_is_not_shed() {
             &mut browser,
             "/user/webauthn/register/start",
             &token,
-            json!({}),
+            // The proof that the account is its owner's (B674).
+            json!({"current_password": PASSWORD}),
         )
         .await;
         assert_eq!(start.status, StatusCode::OK, "{}", start.html);
@@ -484,7 +486,8 @@ fn a_held_session_ends_when_the_owner_sets_a_factor_up_first() {
             &mut thief,
             "/user/webauthn/register/start",
             &token,
-            json!({}),
+            // The proof that the account is its owner's (B674).
+            json!({"current_password": PASSWORD}),
         )
         .await;
         assert!(start.status.is_client_error(), "{}", start.html);

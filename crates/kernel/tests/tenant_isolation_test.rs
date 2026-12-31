@@ -11091,6 +11091,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/verify/bg4j-missing-token"),
     ("POST", "/user/webauthn/login/finish"),
     ("POST", "/user/webauthn/login/start"),
+    ("POST", "/user/webauthn/proof/start"),
     ("POST", "/user/webauthn/register/finish"),
     ("POST", "/user/webauthn/register/start"),
     ("GET", "/user/{none}"),

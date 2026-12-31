@@ -475,8 +475,9 @@ fn linking_a_provider_answers_with_a_page_that_moves_on() {
         let post = Request::post(path)
             .header("content-type", "application/x-www-form-urlencoded")
             .header("x-forwarded-for", &ip)
+            // The proof that the account is its owner's (B674).
             .body(Body::from(format!(
-                "{fields}&action=link&choice={provider}"
+                "{fields}&action=link&choice={provider}&current_password=test-login-password"
             )))
             .expect("link");
         let response = app.request_with_cookies(post, &cookie).await;

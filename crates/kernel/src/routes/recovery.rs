@@ -944,18 +944,36 @@ async fn sign_in_recovered(
 /// `POST /user/recovery-codes/generate` — issue a fresh batch (AC-2).
 ///
 /// Login-gated: generating codes is an operation on your own account, and the
-/// plaintext is shown exactly once.
+/// plaintext is shown exactly once. A code resets the password through
+/// `/user/recover`, so a session alone does not make them (B674): the JSON body
+/// carries the proof the account gives (`services::account_proof`), as when a
+/// passkey is added.
 async fn generate_recovery_codes(
     State(state): State<AppState>,
     session: Session,
+    axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
+    use crate::services::account_proof;
     let user = match crate::routes::helpers::require_login_json(&state, &session).await {
         Ok(u) => u,
         Err(refusal) => return refusal.into_response(),
     };
     if let Err(refusal) = require_csrf_header(&session, &headers).await {
         return refusal.into_response();
+    }
+    let given = match account_proof::given_in_json(&body) {
+        Ok(given) => given,
+        Err(refusal) => return refusal,
+    };
+    let asking = account_proof::Asking {
+        session: &session,
+        purpose: account_proof::Purpose::RecoveryCodes,
+        ip: &client_ip.0,
+    };
+    if let Err(refused) = account_proof::check(&state, &user, asking, given).await {
+        return refused.into_json();
     }
 
     match crate::services::recovery_builtins::RecoveryCodesProvider::generate(state.db(), user.id)

@@ -1,4 +1,11 @@
-/**
+      .then(function () {
+        show(window.trovatoText("Passkey registered."), true);
+        window.location.reload();
+      })
+      .catch(function (err) {
+        button.disabled = false;
+        refuse(err);
+      });/**
  * The passkeys page (/user/passkeys): rename, revoke, remove the password,
  * and register a passkey. Moved out of the template (BL-08): the site's
  * Content-Security-Policy runs no inline script, so the page did nothing.
@@ -84,11 +91,62 @@
     return window.btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
   }
 
+  // The proof that this is the account's owner (B674): the code or the
+  // password typed above the button, or else one of the account's passkeys.
+  var box = document.getElementById("passkey-register");
+  var proofs = ((box && box.getAttribute("data-proofs")) || "").split(" ");
+  var codeInput = document.getElementById("passkey-proof-code");
+  var passwordInput = document.getElementById("passkey-proof-password");
+  var secretInput = codeInput || passwordInput;
+  var errorEl = document.getElementById("passkey-proof-error");
+
+  function clearError() {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+    if (secretInput) { secretInput.removeAttribute("aria-invalid"); }
+  }
+
+  // A refusal is said at the input it is about, which is emptied and focused;
+  // the device's name stays.
+  function refuse(err) {
+    var text = err.message || window.trovatoText("Registration failed.");
+    errorEl.textContent = text;
+    errorEl.hidden = false;
+    messageEl.hidden = true;
+    if (secretInput) {
+      secretInput.value = "";
+      secretInput.setAttribute("aria-invalid", "true");
+      secretInput.focus();
+    } else {
+      button.focus();
+    }
+  }
+
+  function proof() {
+    var body = {};
+    if (codeInput && codeInput.value.trim()) {
+      body.code = codeInput.value.trim();
+    } else if (passwordInput && passwordInput.value) {
+      body.current_password = passwordInput.value;
+    } else if (proofs.indexOf("passkey") !== -1) {
+      return Trovato.passkeyProof("add_passkey").then(function (assertion) {
+        return { passkey: assertion };
+      });
+    }
+    return Promise.resolve(body);
+  }
+
   button.addEventListener("click", function () {
     button.disabled = true;
-    show("Follow your device's prompt…", true);
+    clearError();
+    show(window.trovatoText("Follow your device's prompt…"), true);
 
-    post("/user/webauthn/register/start")
+    proof()
+      .then(function (body) {
+        // Sent once: the typed secret is not kept on the page.
+        if (secretInput) { secretInput.value = ""; }
+        return post("/user/webauthn/register/start", body);
+      })
       .then(function (started) {
         var pk = started.options.publicKey;
         pk.challenge = b64urlToBuffer(pk.challenge);
@@ -116,12 +174,12 @@
         });
       })
       .then(function () {
-        show("Passkey registered.", true);
+        show(window.trovatoText("Passkey registered."), true);
         window.location.reload();
       })
       .catch(function (err) {
-        show(err.message || "Registration failed.", false);
         button.disabled = false;
+        refuse(err);
       });
   });
 })();
