@@ -301,8 +301,8 @@ async fn library(
     // The admin's table shows the uses to `administer media`, and takes rows
     // to delete from whoever may delete media (BG15 part 9).
     let admin_table = shell == Shell::Admin && display == Display::Table;
-    let show_uses = admin_table
-        && (viewer.is_admin() || viewer.can(crate::access::media::ADMINISTER_MEDIA));
+    let show_uses =
+        admin_table && (viewer.is_admin() || viewer.can(crate::access::media::ADMINISTER_MEDIA));
     let rows = match rows_of(state, &viewer, &types, &listed.ids, display, show_uses).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -320,19 +320,17 @@ async fn library(
     let add_url = (shell == Shell::Admin
         && crate::access::media::may_create_media(&crate::access::ViewerFacts::of(&viewer)))
     .then(|| "/admin/content/media/add".to_string());
-    let bulk_form = if admin_table
-        && !rows.is_empty()
-        && super::media_admin::may_delete_media(&viewer)
-    {
-        let text = AdminText::for_page(state, &viewer, &path).await;
-        let form = super::media_admin::bulk_form();
-        match super::admin_form::render_in(state, session, &viewer, &text, form, &[]).await {
-            Ok(html) => Some(html),
-            Err(refusal) => return refusal,
-        }
-    } else {
-        None
-    };
+    let bulk_form =
+        if admin_table && !rows.is_empty() && super::media_admin::may_delete_media(&viewer) {
+            let text = AdminText::for_page(state, &viewer, &path).await;
+            let form = super::media_admin::bulk_form();
+            match super::admin_form::render_in(state, session, &viewer, &text, form, &[]).await {
+                Ok(html) => Some(html),
+                Err(refusal) => return refusal,
+            }
+        } else {
+            None
+        };
     // The sorts start over at the first page.
     let sorts: HashMap<&'static str, String> = LibrarySort::ALL
         .into_iter()

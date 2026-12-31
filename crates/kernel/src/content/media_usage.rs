@@ -6,8 +6,8 @@
 //! - **May it be deleted?** Not while a published Live item uses it
 //!   ([`PUBLISHED_USE_SQL`], one probe of the partial index
 //!   `item_reference_published`) or an open stage revision does
-//!   ([`STAGED_USE_SQL`], one probe of the primary key on its target), each an
-//!   `EXISTS` under a `LIMIT 1`. A holder of `administer media` may force it.
+//!   ([`STAGED_USE_SQL`], one probe of the primary key on its target), each a
+//!   read of one row under a `LIMIT 1`. A holder of `administer media` may force it.
 //!   A use by an unpublished Live item does not block: the confirmation names
 //!   it. Neither statement carries a site filter: the media item was read on
 //!   the request's site first, and every row naming it is of that site (a row
@@ -35,19 +35,19 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-/// Whether a published Live item uses the media item `$1`.
-pub const PUBLISHED_USE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM item_reference \
-     WHERE target_id = $1 AND source_live_published LIMIT 1)";
+/// One row when a published Live item uses the media item `$1`, else none.
+pub const PUBLISHED_USE_SQL: &str = "SELECT 1 FROM item_reference \
+     WHERE target_id = $1 AND source_live_published LIMIT 1";
 
-/// Whether an open stage revision, or an item made in a stage, uses the media
-/// item `$1`; `$2` is the Live stage's id.
-pub const STAGED_USE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM item_reference \
-     WHERE target_id = $1 AND stage_id <> $2 LIMIT 1)";
+/// One row when an open stage revision, or an item made in a stage, uses the
+/// media item `$1`, else none; `$2` is the Live stage's id.
+pub const STAGED_USE_SQL: &str = "SELECT 1 FROM item_reference \
+     WHERE target_id = $1 AND stage_id <> $2 LIMIT 1";
 
-/// Whether an unpublished Live item uses the media item `$1`; `$2` is the Live
-/// stage's id.
-const UNPUBLISHED_USE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM item_reference \
-     WHERE target_id = $1 AND stage_id = $2 AND NOT source_live_published LIMIT 1)";
+/// One row when an unpublished Live item uses the media item `$1`, else none;
+/// `$2` is the Live stage's id.
+const UNPUBLISHED_USE_SQL: &str = "SELECT 1 FROM item_reference \
+     WHERE target_id = $1 AND stage_id = $2 AND NOT source_live_published LIMIT 1";
 
 /// How many rows a page of "used in" reads.
 pub const USED_IN_PER_PAGE: usize = 20;
@@ -88,27 +88,27 @@ impl Uses {
 ///
 /// A statement's failure.
 pub async fn uses(pool: &sqlx::PgPool, media: Uuid) -> Result<Uses> {
-    let published: bool = sqlx::query_scalar(PUBLISHED_USE_SQL)
+    let published: Option<i32> = sqlx::query_scalar(PUBLISHED_USE_SQL)
         .bind(media)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
         .context("failed to ask whether a published item uses a media item")?;
-    let staged: bool = sqlx::query_scalar(STAGED_USE_SQL)
+    let staged: Option<i32> = sqlx::query_scalar(STAGED_USE_SQL)
         .bind(media)
         .bind(LIVE_STAGE_ID)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
         .context("failed to ask whether a stage uses a media item")?;
-    let unpublished: bool = sqlx::query_scalar(UNPUBLISHED_USE_SQL)
+    let unpublished: Option<i32> = sqlx::query_scalar(UNPUBLISHED_USE_SQL)
         .bind(media)
         .bind(LIVE_STAGE_ID)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
         .context("failed to ask whether an unpublished item uses a media item")?;
     Ok(Uses {
-        published,
-        staged,
-        unpublished,
+        published: published.is_some(),
+        staged: staged.is_some(),
+        unpublished: unpublished.is_some(),
     })
 }
 
@@ -140,7 +140,12 @@ impl UseCursor {
 
     /// The cursor as an address carries it.
     pub fn token(&self) -> String {
-        format!("{}.{}.{}", self.source.simple(), self.stage.simple(), self.field)
+        format!(
+            "{}.{}.{}",
+            self.source.simple(),
+            self.stage.simple(),
+            self.field
+        )
     }
 }
 

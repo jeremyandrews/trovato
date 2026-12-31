@@ -2184,14 +2184,15 @@ async fn edit_media_form(
     let after = params
         .get("uses_after")
         .and_then(|token| crate::content::media_usage::UseCursor::parse(token));
-    let used_in =
-        match super::media_admin::used_in_view(&state, &user_ctx, &item, after.as_ref()).await {
-            Ok(used_in) => used_in,
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), item_id = %item_id, "failed to read a media item's uses");
-                return render_server_error("The media item's uses could not be read.");
-            }
-        };
+    let used_in = match super::media_admin::used_in_view(&state, &user_ctx, &item, after.as_ref())
+        .await
+    {
+        Ok(used_in) => used_in,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), item_id = %item_id, "failed to read a media item's uses");
+            return render_server_error("The media item's uses could not be read.");
+        }
+    };
     render_content_form_page(
         &state,
         &session,

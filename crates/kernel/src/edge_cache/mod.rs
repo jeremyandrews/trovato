@@ -121,6 +121,14 @@ pub fn everything_pending() -> bool {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).all
 }
 
+/// Whether a purge of `tag`, or of everything, is pending: for a test that
+/// must see a change queue one before any drain sends it.
+#[doc(hidden)]
+pub fn tag_pending(tag: &str) -> bool {
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.all || pending.tags.contains(tag)
+}
+
 /// Take whatever is pending, leaving the set empty.
 fn take_pending() -> Pending {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());

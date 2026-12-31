@@ -528,7 +528,11 @@ fn media_delete() -> Tool {
             .await
             .map_err(internal)?
             .ok_or_else(|| item_not_found(input.id))?;
-        let forced = if input.force { ", even if it is used" } else { "" };
+        let forced = if input.force {
+            ", even if it is used"
+        } else {
+            ""
+        };
         Ok(Description {
             summary: format!(
                 "Permanently delete the media item \"{}\" and its files{forced}.",

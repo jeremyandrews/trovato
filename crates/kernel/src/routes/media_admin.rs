@@ -21,10 +21,10 @@
 
 use std::collections::HashSet;
 
+use axum::Router;
 use axum::extract::{Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::Router;
 use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
@@ -234,7 +234,9 @@ async fn delete_gate(
         )),
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "failed to check a media delete");
-            Err(render_server_error("The media item's access could not be checked."))
+            Err(render_server_error(
+                "The media item's access could not be checked.",
+            ))
         }
     }
 }
@@ -304,10 +306,14 @@ async fn render_delete(
     context.insert("users", &users);
     context.insert("may_force", &may_force);
     context.insert("refused", &refused);
-    context.insert("used_in_url", &format!("{LIBRARY}/{}/edit#used-in", item.id));
+    context.insert(
+        "used_in_url",
+        &format!("{LIBRARY}/{}/edit#used-in", item.id),
+    );
     context.insert("form", &form_html);
     context.insert("path", &path);
-    let mut response = render_admin_template(state, viewer, "admin/media-delete.html", context).await;
+    let mut response =
+        render_admin_template(state, viewer, "admin/media-delete.html", context).await;
     if response.status() == StatusCode::OK {
         *response.status_mut() = status;
     }
@@ -326,7 +332,16 @@ async fn delete_page(
         Ok(gated) => gated,
         Err(refusal) => return refusal,
     };
-    render_delete(&state, &session, &user, &viewer, &item, StatusCode::OK, false).await
+    render_delete(
+        &state,
+        &session,
+        &user,
+        &viewer,
+        &item,
+        StatusCode::OK,
+        false,
+    )
+    .await
 }
 
 /// Delete one media item, from its confirmation's form.

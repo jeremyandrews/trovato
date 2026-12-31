@@ -88,7 +88,12 @@ pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) 
 pub(crate) async fn apply_counts(conn: &mut PgConnection, rows: &[(Uuid, i64, i64)]) -> Result<()> {
     let mut deltas = Vec::with_capacity(rows.len() * 2);
     for (media, public, all) in rows {
-        deltas.push(Delta::new(MEDIA_PUBLIC_USES, media.to_string(), ALL, *public));
+        deltas.push(Delta::new(
+            MEDIA_PUBLIC_USES,
+            media.to_string(),
+            ALL,
+            *public,
+        ));
         deltas.push(Delta::new(MEDIA_USES, media.to_string(), ALL, *all));
     }
     super::apply(conn, &deltas).await

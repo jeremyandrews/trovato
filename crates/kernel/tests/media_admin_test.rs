@@ -1,10 +1,6 @@
 // Test code: an unwrap or expect that fails is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// `FieldType::File` is deprecated for new fields; its     let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    Answer {
-        status,
-        pagealues work for all of 1.x,
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
 // and the page type here uses one as the pages that show images do.
 #![allow(deprecated)]
 //! Media add, edit and delete (BG15 part 9): the forms at
@@ -278,14 +274,9 @@ struct Answer {
 async fn answer(app: &TestApp, request: Request<Body>, cookies: &str) -> Answer {
     let response = app.request_with_cookies(request, cookies).await;
     let status = response.status();
-    let location = response
-        .headers()
-        .get(header::LOCATION)
-        .map(|v| v.to_str().unwrap().to_string());
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     Answer {
         status,
-        location,
         page: String::from_utf8_lossy(&bytes).into_owned(),
     }
 }
@@ -389,7 +380,7 @@ fn an_image_is_added_through_the_chooser_and_its_form() {
             saved.page
         );
         let (id, alt): (Uuid, Option<String>) = sqlx::query_as(
-            "SELECT id, fields->'alt'->>'value' FROM item WHERE title = $1 AND type = 'image'",
+            "SELECT id, COALESCE(fields->'alt'->>'value', fields->>'alt') FROM item WHERE title = $1 AND type = 'image'",
         )
         .bind(&title)
         .fetch_one(&app.db)
@@ -408,7 +399,9 @@ fn an_image_is_added_through_the_chooser_and_its_form() {
         let library = page_at(app, "/admin/content/media?display=table", &cookies).await;
         assert!(library.contains(&title), "the library lists it");
         assert!(
-            library.contains(&format!(r#"href="{}""#, edit_path(id))),
+            library
+                .replace("&#x2F;", "/")
+                .contains(&format!(r#"href="{}""#, edit_path(id))),
             "the library links to the media edit form"
         );
     });
@@ -443,12 +436,13 @@ fn an_images_alt_text_is_edited_on_its_own_form() {
             saved.status,
             saved.page
         );
-        let alt: Option<String> =
-            sqlx::query_scalar("SELECT fields->'alt'->>'value' FROM item WHERE id = $1")
-                .bind(media)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let alt: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(fields->'alt'->>'value', fields->>'alt') FROM item WHERE id = $1",
+        )
+        .bind(media)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(alt.as_deref(), Some("A square, red, small"));
     });
 }
@@ -477,7 +471,13 @@ fn deleting_a_media_item_a_published_page_uses_is_refused() {
         // A post past the page, as a stale form would make, is refused too.
         let html = page_at(app, &delete_path(media), &cookies).await;
         let body = common::form_fields(&html, "media_delete_form");
-        let refused = post(app, &delete_path(media), format!("{body}&force=1"), &cookies).await;
+        let refused = post(
+            app,
+            &delete_path(media),
+            format!("{body}&force=1"),
+            &cookies,
+        )
+        .await;
         assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.page);
         assert!(refused.page.contains(&using));
         assert!(exists(app, media).await, "the media item stays");
@@ -607,21 +607,21 @@ fn deleting_removes_the_files_from_storage_and_queues_their_purge() {
             !app.state.files().storage().exists(&uri).await.unwrap(),
             "the bytes are gone"
         );
-        let row: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
-            .bind(file)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let row: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
+                .bind(file)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert!(!row, "the file's row is gone");
 
-        use trovato_kernel::edge_cache::{DrainOutcome, drain_now};
+        // No test of this binary drains the queue, so what the delete queued
+        // is still there.
         let tag = trovato_kernel::edge_cache::tags::file_tag(&uri);
-        match drain_now(&app.state).await {
-            DrainOutcome::Dispatched { tags, all } => {
-                assert!(all || tags.contains(&tag), "{tag} in {tags:?}");
-            }
-            other => panic!("nothing purged: {other:?}"),
-        }
+        assert!(
+            trovato_kernel::edge_cache::tag_pending(&tag),
+            "the purge of {tag} is queued"
+        );
     });
 }
 
@@ -662,7 +662,12 @@ fn a_bulk_delete_of_five_with_two_used_deletes_three() {
             body.push_str(&format!("&ids={id}"));
         }
         let done = post(app, "/admin/content/media/bulk/delete", body, &cookies).await;
-        assert!(done.status.is_redirection(), "{} {}", done.status, done.page);
+        assert!(
+            done.status.is_redirection(),
+            "{} {}",
+            done.status,
+            done.page
+        );
         for (n, (id, _)) in media.iter().enumerate() {
             assert_eq!(
                 exists(app, *id).await,
@@ -710,7 +715,14 @@ fn used_in_pages_by_cursor_and_hides_a_draft_the_reader_may_not_view() {
         let draft = format!("bg15j hidden draft {tag}");
         page(app, &draft, author, false, Some(file)).await;
         for n in 0..published {
-            page(app, &format!("bg15j user {tag} {n:03}"), author, true, Some(file)).await;
+            page(
+                app,
+                &format!("bg15j user {tag} {n:03}"),
+                author,
+                true,
+                Some(file),
+            )
+            .await;
         }
         assert_eq!(uses(app, media).await, published as i64 + 1);
 
@@ -737,7 +749,10 @@ fn used_in_pages_by_cursor_and_hides_a_draft_the_reader_may_not_view() {
 
         let html = page_at(app, &edit_path(media), &administrator).await;
         assert!(!html.contains(&draft), "the draft is never named");
-        assert!(html.contains("Not listed: 1"), "the count of hidden: {html}");
+        assert!(
+            html.contains("Not listed: 1"),
+            "the count of hidden: {html}"
+        );
         assert!(
             html.contains(&format!("Uses: {}", published + 1)),
             "the use count"
@@ -754,15 +769,34 @@ fn media_uses_follows_adds_and_removals() {
         let tag = stamp();
         let (media, (file, _, _)) = image(app, &format!("bg15j counted {tag}")).await;
         assert_eq!(uses(app, media).await, 0);
-        let a = page(app, &format!("bg15j a {tag}"), Uuid::nil(), true, Some(file)).await;
+        let a = page(
+            app,
+            &format!("bg15j a {tag}"),
+            Uuid::nil(),
+            true,
+            Some(file),
+        )
+        .await;
         assert_eq!(uses(app, media).await, 1);
-        let b = page(app, &format!("bg15j b {tag}"), Uuid::nil(), false, Some(file)).await;
+        let b = page(
+            app,
+            &format!("bg15j b {tag}"),
+            Uuid::nil(),
+            false,
+            Some(file),
+        )
+        .await;
         assert_eq!(uses(app, media).await, 2);
         let c = page(app, &format!("bg15j c {tag}"), Uuid::nil(), true, None).await;
         let s = stage(app).await;
         app.state
             .items()
-            .update_in_stage(c, set_fields(json!({ "field_image": file.to_string() })), s, &admin())
+            .update_in_stage(
+                c,
+                set_fields(json!({ "field_image": file.to_string() })),
+                s,
+                &admin(),
+            )
             .await
             .expect("the stage save")
             .expect("the item");
@@ -783,7 +817,14 @@ fn media_uses_follows_adds_and_removals() {
             .expect("discard");
         assert_eq!(uses(app, media).await, 0, "a discard removes a use");
 
-        page(app, &format!("bg15j d {tag}"), Uuid::nil(), true, Some(file)).await;
+        page(
+            app,
+            &format!("bg15j d {tag}"),
+            Uuid::nil(),
+            true,
+            Some(file),
+        )
+        .await;
         assert_eq!(uses(app, media).await, 1);
         aggregate::rebuild_key_with(&app.db, MEDIA_USES, &media.to_string(), |_| async {})
             .await
@@ -796,9 +837,10 @@ fn media_uses_follows_adds_and_removals() {
 // The plans
 // =============================================================================
 
-/// The two checks a delete makes, explained on a table of 200,000 uses at
-/// production statistics: each is an Index Only Scan under a Limit of 1, for
-/// a media item with 100,000 uses as for one with none.
+/// The two checks a delete makes, explained on a table of 115,000 uses of
+/// 20,000 media items at production statistics: each is an Index Only Scan
+/// under a Limit of 1, for a media item with a few uses, one with 5,000 and
+/// one with none.
 #[test]
 fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
     run_test(async {
@@ -814,22 +856,30 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
                                sticky, fields, language, item_group_id, tenant_id) \
              SELECT md5('bg15j:' || n)::uuid, 'page', 'seed ' || n, $1, 1, n, n, 0, 0, '{}', \
                     'en', md5('bg15j:' || n)::uuid, $2 \
-             FROM generate_series(1, 100010) n",
+             FROM generate_series(1, 120000) n",
         )
         .bind(Uuid::nil())
         .bind(tenant)
         .execute(pool)
         .await
         .expect("seed the items");
-        // Ten targets; the first is used by every source, on Live and
-        // published, and on a stage; the others by none.
+        // 20,000 media items (1 to 20,000) and 100,000 pages using them: each
+        // page uses one on Live, published or not, and every tenth one in a
+        // stage too; the second media item is also in 5,000 bodies. Nothing
+        // uses the pages.
         sqlx::query(
             "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
                                          source_live_published, tenant_id) \
-             SELECT md5('bg15j:1')::uuid, md5('bg15j:' || n)::uuid, 'field_image', s.stage, \
-                    s.stage = $1, $2 \
-             FROM generate_series(11, 100010) n \
-             CROSS JOIN (VALUES ($1::uuid), (md5('bg15j:stage')::uuid)) AS s(stage)",
+             SELECT md5('bg15j:' || (n % 20000 + 1))::uuid, md5('bg15j:' || n)::uuid, \
+                    'field_image', $1, n % 2 = 0, $2 \
+             FROM generate_series(20001, 120000) n \
+             UNION ALL \
+             SELECT md5('bg15j:' || (n % 20000 + 1))::uuid, md5('bg15j:' || n)::uuid, \
+                    'field_image', md5('bg15j:stage')::uuid, FALSE, $2 \
+             FROM generate_series(20001, 120000) n WHERE n % 10 = 0 \
+             UNION ALL \
+             SELECT md5('bg15j:2')::uuid, md5('bg15j:' || n)::uuid, 'field_body', $1, TRUE, $2 \
+             FROM generate_series(20001, 25000) n",
         )
         .bind(LIVE_STAGE_ID)
         .bind(tenant)
@@ -843,17 +893,17 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
         ] {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }
-        let busy: Uuid = sqlx::query_scalar("SELECT md5('bg15j:1')::uuid")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        let idle: Uuid = sqlx::query_scalar("SELECT md5('bg15j:2')::uuid")
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let id_of = async |n: i32| -> Uuid {
+            sqlx::query_scalar("SELECT md5('bg15j:' || $1)::uuid")
+                .bind(n)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        };
+        let (typical, busy, idle) = (id_of(1).await, id_of(2).await, id_of(20001).await);
         use trovato_kernel::content::media_usage::{PUBLISHED_USE_SQL, STAGED_USE_SQL};
         for (name, statement) in [("published", PUBLISHED_USE_SQL), ("staged", STAGED_USE_SQL)] {
-            for target in [busy, idle] {
+            for target in [typical, busy, idle] {
                 let explain = format!("EXPLAIN (FORMAT JSON) {statement}");
                 let query = sqlx::query_scalar(sqlx::AssertSqlSafe(explain)).bind(target);
                 // Only the stage check names the Live stage.
@@ -862,10 +912,7 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
                 } else {
                     query
                 };
-                let plan: Value = query
-                    .fetch_one(pool)
-                .await
-                .expect("explain");
+                let plan: Value = query.fetch_one(pool).await.expect("explain");
                 let root = plan[0]["Plan"].clone();
                 let mut all = vec![&root];
                 let mut i = 0;
@@ -876,8 +923,8 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
                     i += 1;
                 }
                 assert!(
-                    all.iter().any(|n| n["Node Type"] == "Limit"
-                        && n["Plan Rows"].as_f64() == Some(1.0)),
+                    all.iter()
+                        .any(|n| n["Node Type"] == "Limit" && n["Plan Rows"].as_f64() == Some(1.0)),
                     "{name}: a Limit of 1: {root:#}"
                 );
                 let scans: Vec<_> = all

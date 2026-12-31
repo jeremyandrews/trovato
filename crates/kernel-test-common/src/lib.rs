@@ -692,6 +692,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::health::router())
             .merge(trovato_kernel::routes::item::router())
             .merge(trovato_kernel::routes::media_library::router())
+            .merge(trovato_kernel::routes::media_admin::router())
             .merge(trovato_kernel::routes::gather::router())
             .merge(trovato_kernel::routes::gather_admin::router())
             .merge(trovato_kernel::routes::plugin_admin::router())
