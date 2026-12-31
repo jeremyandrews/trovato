@@ -33,7 +33,8 @@
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
 # and the bash 3.2 check (scripts/ci-check-bash32.sh), and the advisory issue
-# (scripts/security-audit-issue.sh) and pin bump pull request
+# (scripts/security-audit-issue.sh), the .pot extractor (scripts/extract-pot.pl)
+# and pin bump pull request
 # (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds only the
@@ -3212,6 +3213,33 @@ else fail "watchdog: the Coverage job's limit matches timeout-minutes ($cov_limi
 }
 
 local_script_cases() {
+# ── the .pot extractor (scripts/extract-pot.pl) ─────────────────────────────
+# A string continued across lines is one msgid, without the continuation; a
+# plugin's sentences in its `mod s` and a themed title after any status are
+# extracted.
+POT="$WORK/pot"
+mkdir -p "$POT/crates/kernel/src" "$POT/plugins/trovato_x/src"
+cat > "$POT/crates/kernel/src/a.rs" <<'RS'
+fn f() {
+    x.description("Starts on one line \
+                   and ends on the next.");
+}
+RS
+cat > "$POT/plugins/trovato_x/src/lib.rs" <<'RS'
+mod s {
+    pub const GROUPS: &str = "Kept in mod s";
+}
+const PLUGIN_NAME: &str = "not a sentence of the plugin's";
+fn g(status: u16) {
+    ApiResponse::themed_with_status(status, "Titled after a status", String::new());
+}
+RS
+perl "$ROOT/scripts/extract-pot.pl" "$POT" > "$WORK/pot.out" 2>&1 || fail "pot: the extractor runs"
+has "pot: a continued string is one msgid" "$WORK/pot.out" 'msgid "Starts on one line and ends on the next."'
+has "pot: a plugin's mod s sentence" "$WORK/pot.out" 'msgid "Kept in mod s"'
+has "pot: a themed title after a status that is not a number" "$WORK/pot.out" 'msgid "Titled after a status"'
+if grep -qF "not a sentence" "$WORK/pot.out"; then fail "pot: a constant outside mod s is not extracted"; else pass "pot: a constant outside mod s is not extracted"; fi
+
 # ── the Test job's step conditions (B371) ───────────────────────────────────
 # From the unpacking of the prebuilt tests on (the plugin build, before
 # B219), no step of the Test job may take the default `success()`
