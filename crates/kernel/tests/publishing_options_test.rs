@@ -602,12 +602,14 @@ fn a_gather_filters_on_promote_and_sorts_sticky_first() {
             ],
             sorts: vec![
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "id".to_string(),
                     direction: SortDirection::Desc,
