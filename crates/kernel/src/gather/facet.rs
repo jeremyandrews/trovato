@@ -259,18 +259,38 @@ impl GatherService {
         // who is shown that field, and so do the translations of it.
         let profiles = if lists.profiles || lists.translations {
             use crate::content::profile_kind::{shown_fields, shown_open_fields};
-            let shown = match self.item_service() {
-                Some(items) => items.shown_profile_fields(viewer).await,
-                None => None,
+            let (shown, withheld) = match self.item_service() {
+                Some(items) => (
+                    items.shown_profile_fields(viewer).await,
+                    items
+                        .withholds_profile_fields(
+                            viewer,
+                            &items.profile_field_names(),
+                            "view",
+                            None,
+                        )
+                        .await,
+                ),
+                None => (None, false),
             };
             let rule = |sql| format!(" AND ({})", crate::group::rules::render(sql));
-            shown_fields(Some(viewer))
-                .zip(shown_open_fields(Some(viewer)))
-                .map(|(closed, open)| ProfileFacets {
-                    shown: shown.unwrap_or_default(),
-                    open: rule(open),
-                    closed: rule(closed),
+            if withheld {
+                // A guard of fields is missing or silent: nobody's gives one, the
+                // viewer's own neither.
+                shown_fields(None).map(|none| ProfileFacets {
+                    shown: Default::default(),
+                    open: rule(none.clone()),
+                    closed: rule(none),
                 })
+            } else {
+                shown_fields(Some(viewer))
+                    .zip(shown_open_fields(Some(viewer)))
+                    .map(|(closed, open)| ProfileFacets {
+                        shown: shown.unwrap_or_default(),
+                        open: rule(open),
+                        closed: rule(closed),
+                    })
+            }
         } else {
             None
         };

@@ -2046,6 +2046,8 @@ pub(crate) struct ProfilePage<'a> {
     pub values: Option<serde_json::Value>,
     /// The submission the profile's fields are shown again from, with it.
     pub posted: Option<&'a crate::content::submission::PostedForm>,
+    /// The fields of the profile that submission has a value of.
+    pub typed_in: &'a [String],
 }
 
 /// Render the profile page for `user`.
@@ -2073,13 +2075,20 @@ pub(crate) async fn render_profile(
         page.values.as_ref().unwrap_or(&stored),
         user.mail_address().is_some(),
     );
-    let form = super::user_profile_form::build(state, session, &user_ctx, form, page.posted)
-        .await
-        .and_then(|form| {
-            state
-                .theme()
-                .render_form_with_errors(&form, &page.profile_errors)
-        });
+    let form = super::user_profile_form::build(
+        state,
+        session,
+        &user_ctx,
+        form,
+        page.posted,
+        page.typed_in,
+    )
+    .await
+    .and_then(|form| {
+        state
+            .theme()
+            .render_form_with_errors(&form, &page.profile_errors)
+    });
     let form = match form {
         Ok(html) => html,
         Err(e) => {
@@ -2187,6 +2196,8 @@ async fn profile_update(
         form_state,
         profile,
         errors: field_errors,
+        typed_in,
+        withheld,
     } = match super::user_profile_form::check(
         &state,
         &session,
@@ -2312,6 +2323,7 @@ async fn profile_update(
                 profile_errors,
                 values: Some(form_values),
                 posted: Some(&posted),
+                typed_in: &typed_in,
                 ..Default::default()
             },
         )
@@ -2389,9 +2401,13 @@ async fn profile_update(
     match saved {
         Ok(Some(updated_user)) => {
             if let Some(form_state) = &form_state {
+                let saved = match withheld {
+                    true => &super::user_profile_form::without(&state, &posted, &typed_in),
+                    false => &posted,
+                };
                 state
                     .forms()
-                    .submitted(form_state, &posted, None, &tap_state)
+                    .submitted(form_state, saved, None, &tap_state)
                     .await;
             }
 
@@ -2454,16 +2470,18 @@ async fn profile_update(
             } else {
                 "Profile updated successfully."
             };
-            render_profile(
-                &state,
-                &session,
-                &updated_user,
-                ProfilePage {
-                    success: Some(success_msg),
-                    ..Default::default()
-                },
-            )
-            .await
+            let mut page = ProfilePage {
+                success: Some(success_msg),
+                ..Default::default()
+            };
+            if withheld {
+                let said = super::user_profile_form::WITHHELD;
+                page.profile_errors = vec![crate::form::ValidationError::form(said)];
+                page.success = email_changing.then_some(success_msg);
+                page.posted = Some(&posted);
+                page.typed_in = &typed_in;
+            }
+            render_profile(&state, &session, &updated_user, page).await
         }
         Ok(None) => {
             render_profile(
@@ -2493,6 +2511,7 @@ async fn profile_update(
                     profile_errors: refused,
                     values: Some(form_values),
                     posted: Some(&posted),
+                    typed_in: &typed_in,
                     ..Default::default()
                 },
             )

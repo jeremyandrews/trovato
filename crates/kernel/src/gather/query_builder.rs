@@ -157,6 +157,9 @@ pub struct GatherQueryBuilder {
     /// The fields of somebody else's profile the viewer is shown
     /// ([`Self::with_shown_profile_fields`]).
     shown_profile_fields: std::collections::HashSet<String>,
+    /// Whether every profile is left out of a gather steered by a field of one
+    /// ([`Self::with_profiles_withheld`]).
+    profiles_withheld: bool,
 }
 
 impl GatherQueryBuilder {
@@ -184,6 +187,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             shown_profile_fields: Default::default(),
+            profiles_withheld: false,
         }
     }
 
@@ -209,6 +213,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             shown_profile_fields: Default::default(),
+            profiles_withheld: false,
         }
     }
 
@@ -272,6 +277,14 @@ impl GatherQueryBuilder {
         shown: std::collections::HashSet<String>,
     ) -> Self {
         self.shown_profile_fields = shown;
+        self
+    }
+
+    /// Say that a plugin which guards fields is missing or does not answer
+    /// (`ItemService::withholds_profile_fields`): a gather that is steered by a field
+    /// then lists no profile, the viewer's own neither.
+    pub(crate) fn with_profiles_withheld(mut self, withheld: bool) -> Self {
+        self.profiles_withheld = withheld;
         self
     }
 
@@ -794,6 +807,8 @@ impl GatherQueryBuilder {
         }
         let rule = match self.steered_by() {
             SteeredBy::Fields(names) if names.is_empty() => None,
+            // Nobody's own is among them.
+            _ if self.profiles_withheld => shown_fields(None),
             SteeredBy::Fields(names)
                 if names.iter().all(|n| self.shown_profile_fields.contains(n)) =>
             {
@@ -806,13 +821,16 @@ impl GatherQueryBuilder {
         }
     }
 
-    /// Whether the gather lists profiles or translations and chooses or orders them by a
-    /// field, so that which fields the viewer is shown matters to its rows.
-    pub(crate) fn reads_a_profiles_fields(&self) -> bool {
+    /// What the gather chooses or orders its rows by, when it lists profiles or
+    /// translations and that is a field: which fields the viewer is shown then matters to
+    /// its rows.
+    pub(crate) fn reads_a_profiles_fields(&self) -> Option<SteeredBy> {
         let lists = super::access::ListedKinds::of(&self.definition);
-        self.is_item_table()
-            && (lists.profiles || lists.translations)
-            && matches!(self.steered_by(), SteeredBy::Fields(names) if !names.is_empty())
+        if !self.is_item_table() || !(lists.profiles || lists.translations) {
+            return None;
+        }
+        Some(self.steered_by())
+            .filter(|by| !matches!(by, SteeredBy::Fields(names) if names.is_empty()))
     }
 
     /// What of the base item a filter, a sort or a relationship reads, but for the

@@ -13,6 +13,7 @@ use tower_sessions::Session;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType, PartInput};
 use uuid::Uuid;
 
+use crate::content::FieldMode;
 use crate::content::constraints;
 use crate::content::field_kinds::{FieldKinds, part_text, posted_deltas};
 use crate::content::field_limits::FieldLimits;
@@ -397,8 +398,33 @@ fn say_who_sees(
     elements.push(("_told_of".to_string(), said));
 }
 
+/// Draw again the fields of `item` that `posted` typed in and nobody can say now whether
+/// `user` may change: a plugin that guards fields was there when they got the form, whose
+/// fields were `typed_in`, and is missing or silent as it comes back. They show what was
+/// posted and nothing of what is stored, and a save still changes none of them.
+fn keep_what_was_typed(
+    state: &AppState,
+    user: &UserContext,
+    item: &mut Item,
+    modes: &mut HashMap<String, FieldMode>,
+    typed_in: &[String],
+) {
+    if !state.items().hides_every_field(user) {
+        return;
+    }
+    for name in typed_in {
+        if modes.get(name) == Some(&FieldMode::Hidden) {
+            modes.insert(name.clone(), FieldMode::Editable);
+            if let Some(fields) = item.fields.as_object_mut() {
+                fields.insert(name.clone(), Value::Null);
+            }
+        }
+    }
+}
+
 /// `form`, the account's, with the fields of `user`'s profile after its own elements, and
-/// built: it holds what is stored, or `posted` when it is shown again.
+/// built: it holds what is stored, or `posted` when it is shown again, with the fields
+/// that were `typed_in` ([`Checked::typed_in`]).
 ///
 /// # Errors
 ///
@@ -409,6 +435,7 @@ pub(super) async fn build(
     user: &UserContext,
     form: Form,
     posted: Option<&PostedForm>,
+    typed_in: &[String],
 ) -> anyhow::Result<Form> {
     let mut form_state = FormState::new(form.form_id.clone(), "");
     form_state.user_id = Some(user.id);
@@ -419,12 +446,13 @@ pub(super) async fn build(
         ..
     }) = own(state, user).await
     {
-        if let Some(posted) = posted {
-            make_room(&mut item, &content_type, posted);
-        }
-        let modes =
+        let mut modes =
             super::item::field_modes_for(state, user, PROFILE_TYPE, &content_type, Some(&item))
                 .await;
+        if let Some(posted) = posted {
+            keep_what_was_typed(state, user, &mut item, &mut modes, typed_in);
+            make_room(&mut item, &content_type, posted);
+        }
         let builder = super::item_form::field_builder(
             state,
             session,
@@ -436,11 +464,20 @@ pub(super) async fn build(
         )
         .await?;
         let mut elements = builder.elements(Some(&item), FIRST);
-        let narrowed = state.items().field_access_is_decided();
+        // One that did not load may keep a field from more too, once it is back.
+        let items = state.items();
+        let narrowed = items.field_access_is_decided() || items.field_guard_missing();
         say_who_sees(&mut elements, &content_type, narrowed);
         for field in content_type.fields.iter().filter(|f| may_post_nothing(f)) {
+            let name = &field.field_name;
+            if !elements
+                .iter()
+                .any(|(n, _)| n == name || *n == format!("{name}--when"))
+            {
+                continue;
+            }
             let said = FormElement::hidden().default_value("1").weight(FIRST);
-            elements.push((shown(&field.field_name), said));
+            elements.push((shown(name), said));
         }
         let mut fields = Form::new(form.form_id.clone()).elements(elements);
         if let Some(posted) = posted {
@@ -471,7 +508,19 @@ pub(super) struct Checked {
     pub profile: Option<(Uuid, Map<String, Value>)>,
     /// What is wrong, each beside its field.
     pub errors: Vec<ValidationError>,
+    /// The fields of the profile that the submission has a value of, for the form when it
+    /// is shown again.
+    pub typed_in: Vec<String>,
+    /// Whether some of them were changed and stay as they are, while a plugin that guards
+    /// fields is missing or does not answer. The account is saved without them: a broken
+    /// plugin keeps nobody from their own address and name.
+    pub withheld: bool,
 }
+
+/// What the person is told when the account was saved and [`Checked::withheld`].
+pub(super) const WITHHELD: &str = "Your account was saved. The fields of your profile cannot be \
+     changed at the moment, so what you changed in them was not saved. It is still on this form: \
+     save it again later.";
 
 /// Check `posted`, a submission of the form `form_id` by `user`: its token, that the form
 /// was built for them, and each value of a profile field it showed.
@@ -491,6 +540,7 @@ pub(super) async fn check(
         own.ask_of_what_is_filled_in(posted);
     }
     let formats = permitted_text_formats(user);
+    let mut typed_in = Vec::new();
     let result = state
         .forms()
         .process(
@@ -518,6 +568,7 @@ pub(super) async fn check(
                     .filter(|f| is_said(f, all, posted, kinds))
                     .map(|f| f.field_name.clone())
                     .collect();
+                typed_in.clone_from(&said);
                 let held = &own.item.fields;
                 let whole = with_the_other_parts(posted, &own.content_type, &said, held, kinds);
                 let fields = build_item_fields_with_kinds(
@@ -550,15 +601,42 @@ pub(super) async fn check(
             },
         )
         .await;
-    match result {
-        Ok((form_state, profile)) => Ok(Checked {
+    let mut checked = match result {
+        Ok((form_state, profile)) => Checked {
             form_state: Some(form_state),
             profile,
-            errors: Vec::new(),
-        }),
-        Err(refused) => Ok(Checked {
+            ..Default::default()
+        },
+        Err(refused) => Checked {
             errors: super::admin_form::to_show_again(refused)?,
             ..Default::default()
-        }),
+        },
+    };
+    checked.typed_in = typed_in;
+    if let Some((id, changes)) = &checked.profile {
+        let names: Vec<String> = changes.keys().cloned().collect();
+        let items = state.items();
+        if items
+            .withholds_profile_fields(user, &names, "edit", Some(*id))
+            .await
+        {
+            checked.profile = None;
+            checked.withheld = true;
+        }
     }
+    Ok(checked)
+}
+
+/// `posted` without the profile's fields `names`, for whoever hears what was saved.
+pub(super) fn without(state: &AppState, posted: &PostedForm, names: &[String]) -> PostedForm {
+    let content_type = state.content_types().get(PROFILE_TYPE);
+    let all = content_type.map(|t| t.fields).unwrap_or_default();
+    let mut left = posted.clone();
+    left.0.retain(|pair| {
+        let one = PostedForm(vec![pair.clone()]);
+        !all.iter()
+            .filter(|f| names.contains(&f.field_name))
+            .any(|f| is_said(f, &all, &one, state.field_kinds()))
+    });
+    left
 }

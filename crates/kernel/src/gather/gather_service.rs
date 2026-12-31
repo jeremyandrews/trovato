@@ -14,7 +14,7 @@ use super::facet::{FacetAccess, OptionValues};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
 use super::paging;
-use super::query_builder::GatherQueryBuilder;
+use super::query_builder::{GatherQueryBuilder, SteeredBy};
 use super::ranked;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
@@ -3171,10 +3171,22 @@ impl GatherService {
                     .map(|items| items.access_field_declarations())
                     .unwrap_or_default(),
             );
-        let builder = match self.item_access.get() {
-            Some(items) if builder.reads_a_profiles_fields() => {
-                let shown = items.shown_profile_fields(viewer).await;
-                builder.with_shown_profile_fields(shown.unwrap_or_default())
+        let builder = match (self.item_access.get(), builder.reads_a_profiles_fields()) {
+            (Some(items), Some(by)) => {
+                let shown = match &by {
+                    SteeredBy::Fields(_) => items.shown_profile_fields(viewer).await,
+                    SteeredBy::Anything => None,
+                };
+                let names = match by {
+                    SteeredBy::Fields(names) => names.into_iter().collect(),
+                    SteeredBy::Anything => items.profile_field_names(),
+                };
+                let withheld = items
+                    .withholds_profile_fields(viewer, &names, "view", None)
+                    .await;
+                builder
+                    .with_shown_profile_fields(shown.unwrap_or_default())
+                    .with_profiles_withheld(withheld)
             }
             _ => builder,
         };

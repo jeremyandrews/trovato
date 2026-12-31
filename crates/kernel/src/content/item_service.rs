@@ -7819,6 +7819,42 @@ impl ItemService {
         Some(shown.map(|(name, _)| name).collect())
     }
 
+    /// The names of the fields of the site's profiles. In memory.
+    pub(crate) fn profile_field_names(&self) -> Vec<String> {
+        let of = crate::content::kind::PROFILE_TYPE;
+        let profile = self.inner.content_types.get().and_then(|t| t.get(of));
+        let fields = profile.map(|p| p.fields).unwrap_or_default();
+        fields.into_iter().map(|f| f.field_name).collect()
+    }
+
+    /// Whether `user` is shown, or may change (`operation`), nothing of their own profile
+    /// or anybody's now: a plugin that guards fields did not load, or does not answer
+    /// about `names`. For what reads a profile's fields without a decision on each, and
+    /// for the form that must save the account all the same. In memory when the answers
+    /// are kept or no plugin guards fields.
+    pub(crate) async fn withholds_profile_fields(
+        &self,
+        user: &UserContext,
+        names: &[String],
+        operation: &str,
+        profile: Option<Uuid>,
+    ) -> bool {
+        if !self.fields_may_be_hidden(user) {
+            return false;
+        }
+        if self.hides_every_field(user) {
+            return true;
+        }
+        let block = match profile {
+            Some(id) => self.field_access_block(id, user).await,
+            None => None,
+        };
+        let of = crate::content::kind::PROFILE_TYPE;
+        self.answered_field_decisions(user, of, names, operation, block.as_ref(), true)
+            .await
+            .is_none()
+    }
+
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
     pub(crate) fn field_access_is_decided(&self) -> bool {
@@ -8134,7 +8170,7 @@ impl ItemService {
                     names
                         .iter()
                         .map(|name| {
-                            let own = decided[at].get(name).copied().unwrap_or(true);
+                            let own = decided[at].get(name).copied().unwrap_or(false);
                             (name.clone(), own && also(name))
                         })
                         .collect()
