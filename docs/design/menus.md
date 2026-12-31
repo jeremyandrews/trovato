@@ -1,8 +1,7 @@
 # Menus
 
-How menus are stored, who edits them and which ones every site has. The kernel
-can store a menu link as an item too ([below](#links-stored-as-items)); moving
-the links there is a later step, planned in
+How menus are stored, who edits them and which ones every site has. A menu link is
+an item ([below](#links-are-items)); the plan is in
 [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#menu-links).
 
 ## A menu is a record
@@ -14,23 +13,21 @@ The `menu` table holds one row per menu of a site.
 | `tenant_id`, `name` | the key: the site, and the menu's machine name. The name never changes |
 | `label` | what people call it |
 | `description` | what it is for, shown to the people who edit menus |
-| `max_depth` | how deep its links may nest, 9 unless set. Stored and exported; no screen edits it and nothing enforces it yet |
+| `max_depth` | how deep its links may nest, 9 unless set. Stored and exported; no screen edits it. A link is not saved deeper than that |
 | `link_types` | the link types its links may be, empty for any. Stored and exported for the later step |
 | `settings` | anything else, empty today |
 
-The links stay in `menu_link` and name their menu in `menu_name`. There is no
+The links are items that name their menu in `item.menu_name`. There is no
 foreign key; three rules keep the two together:
 
-- **A link always has a menu, and so does a tile that shows one.** A trigger on
-  `menu_link`, and one on `tile`, makes the record when a menu without one is
-  named, whatever wrote it: a new site's
-  seed, a config import, a plugin's own statement, or the previous release
-  running beside this one during an upgrade. The label is then the name made
+- **A link always has a menu, and so does a tile that shows one.** The
+  record is made when a menu without one is named, by a new site's seed, a screen,
+  a tool or a config import. A statement that writes a link past the kernel names a
+  menu the site has, or the database refuses it. The label is then the name made
   readable: `partner_links` becomes "Partner links".
-- **A menu in use is not deleted.** While it has a link on any stage, a link
-  item, or a tile on any stage that names it, the delete is refused and the refusal says which. A
-  link or a tile being written holds the record until it is committed, so
-  neither can slip past a delete.
+- **A menu in use is not deleted.** While it has a link on any stage, or
+  a tile that names it, the delete is refused and the refusal says which. A link or
+  a tile being written holds the record until it is committed, so neither can slip past a delete.
 - **The standard menus are always there**: offered with no record, and never
   deleted.
 
@@ -42,23 +39,45 @@ An export of a whole network (without `--site`) holds the main site's menus. Its
 links and tiles name no site, so a hosted site's menus are exported with
 `--site`, like everything else that is that site's own.
 
-## Links stored as items
+## Links are items
 
-A menu link can be an item of the type `menu_link` (kind `menu_link`), in the
-menu its `item.menu_name` says. Its fields are `link` (an address, or the item it
-leads to), `parent`, `weight`, `expanded` and `description`; its title is the
-text and its status says whether it is enabled. `ItemService::create_menu_link`
-makes one, and it is edited and deleted as any item is, by the people who may
-edit the menus.
+A menu link is an item of the type `menu_link` (kind `menu_link`), in the menu its
+`item.menu_name` says. Its title is the text, and its status says whether it is
+enabled. The upgrade made one of every row of the table `menu_link`, which is gone
+([UPGRADING.md](../../UPGRADING.md)).
 
-**No page draws them yet**, and no screen, API or tool makes, shows or lists
-one: the menus of a page are the rows of `menu_link`. `menu::item_links` reads a
-menu made of link items, with one statement for the links, one for the addresses
-of the items they name and one more in another language, however many links there
-are.
+| Field | Meaning |
+|---|---|
+| `link` | where it leads: `{"target_item": id}` for a page of the site, `{"uri": address}` for anything else |
+| `parent` | the link it is under, one of the same menu |
+| `weight` | its place among its neighbours |
+| `expanded`, `description` | for the new menu screens; nothing sets them yet |
 
-Link items are not in a config export: the export of a menu is the menu's own
-record, and an exported item has no place for the menu it is in.
+Three more keys are the store's own. No form shows them, and a write of the item
+through anything but the menu's own writers keeps what is stored
+(`models::menu_link_store`):
+
+- `_path`: how a link to a page was written, `/about` or `/item/{id}`. The link is
+  drawn so for as long as that leads to its page. After that it is drawn with the
+  page's address of now, or as `/item/{id}`.
+- `_plugin`: the plugin that owns the link, when it is not the core. The screens do
+  not edit such a link.
+- `_under`: the link of another menu it was under before links were items. It is
+  drawn at the top of its own menu, and is hidden with that one.
+
+`models::MenuLink` is the link as the menu screens, the item form, the menu tools,
+stages and config see it, with the path it is drawn with. Every one of its writes
+locks the menu's record first, checks the menu's tree
+(`content::menu_tree`), and writes the item with a revision. `ItemService` writes
+links under the same lock and the same checks. `menu::navigation` draws the menus
+of a page from them, in the same number of statements as from the table, however
+many links there are. `menu::item_links` draws one menu for one viewer; no page
+uses it yet.
+
+A config export writes each link as `menu_link.<id>.yml`, in the form it had before
+links were items, so a set from before the upgrade loads after it. An import keeps
+what such a set holds: a link under one of another menu, a menu of more than
+10,000 links and one deeper than its `max_depth` are taken with a warning.
 
 ## Where a link may lead
 
@@ -70,7 +89,7 @@ import:
 
 Every other scheme is refused, and so are `//host`, a backslash (a browser
 reads `/\host` as `//host`), `..` written plainly or encoded, spaces and
-control characters. The trigger on `menu_link` refuses any other scheme too,
+control characters. A trigger on `item` refuses any other scheme too,
 for a writer that goes around the rule.
 
 A link off the site is never the current page, gets no language prefix and is
@@ -80,8 +99,9 @@ not hidden by an access check.
 
 A menu is a tree: no link is its own ancestor, however far up. A link's parent
 is on Live or on the link's own stage, so a link on Live hangs only under one
-on Live. The trigger `menu_link_parent` keeps both for every writer, plugins
-included, when the write commits; the forms and the menu tools refuse such a
+on Live. The trigger `item_menu_link_stage` keeps the rule on stages for every
+writer, plugins included, when the write commits, and the kernel keeps the tree
+free of loops under the lock on the menu; the forms and the menu tools refuse such a
 parent at its field and an import names the file. How a publish, an undo and an
 item's move to another stage keep them is in
 [stage-workflow.md](stage-workflow.md), section 9.

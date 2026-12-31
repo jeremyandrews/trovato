@@ -687,7 +687,7 @@ dates, authors and tags all come from the seed and the row number. It writes:
   in ten published as decorative without it and one in ten unpublished
   without it. It needs `trovato_media` installed and enabled.
 - `--menu-links` menu link items (default 0) in the `main` menu, each with one
-  revision. No page draws them yet: menus still come from the `menu_link` table.
+  revision. Pages draw them.
 - `--tiles` tile items (default 0), one of each of the eight tile types in
   turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
   `search_form`, `section_menu`, `chat`), each published on Live with one

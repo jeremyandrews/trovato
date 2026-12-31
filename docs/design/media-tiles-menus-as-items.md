@@ -2040,7 +2040,7 @@ store), BG11u (stages for non content kinds).
       when parts 20 and 21 open them, and must test them then.
     Waits on: BG15s. Unblocks: BG15u.
 
-20. **Menu links move (BG15u).**
+20. **Menu links move (BG15u).** **Built.**
     Scope: its first commit, on the old code: `performance_test`'s seed gains
     three links and a second language page, and the fixture records today's
     counts. Then the `_incompatible_` move of [Upgrades](#upgrades);
@@ -2058,6 +2058,26 @@ store), BG11u (stages for non content kinds).
     (two menus of 1,000 links and two of 3 give equal statement lists).
     **Split if needed**: the recorded counts and the migration first;
     navigation from link items and the `MenuLinkService` switch second.
+    As built:
+    - The recorded counts came first in a pull request of their own; the move is one
+      more, since no half of it draws every menu.
+    - `models::MenuLink` keeps its shape over the items (`models::menu_link_store`),
+      so the screens, the item form, stages, config and navigation read what they
+      read before. [menus.md](menus.md#links-are-items) has the fields and the three
+      keys only the store writes: how a link was written (`_path`), the link of
+      another menu it is under (`_under`) and the plugin that owns it (`_plugin`).
+    - A link to a page is drawn as it was written for as long as that leads to the
+      page, and else with the page's address, so no menu changed at the upgrade.
+    - A link cut out of a loop is kept and not shown: no link of a loop was ever
+      drawn.
+    - A menu deeper than it says keeps its links and gets the depth they need. An
+      import does the same, and takes more than 10,000 links and a parent in
+      another menu, each with a warning.
+    - The trigger that refused a loop went with the table. The menu's row lock and
+      the checks under it hold for every write of the kernel.
+    - A link on a stage other than Live is seen only by who may change the menus.
+    - The menu pages draw is still `menu::navigation`, with the same statements and
+      its cache; `menu::item_links` stays unused by pages.
     Waits on: BG15t. Unblocks: BG15v.
 
 21. **Menu admin, item form and deletion (BG15v).**

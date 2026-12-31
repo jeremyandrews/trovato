@@ -7,6 +7,71 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Menu links are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- Every menu link is an item of the type `menu_link`, with the id the link had.
+  Every menu looks the same, and the menu screens, the menu tools, an item's menu
+  settings, stages, `trovato import` and `menu_link.*.yml` files work as before.
+- The table `menu_link` is gone. A plugin or a script with SQL of its own on it
+  fails until it is changed. One that writes link items instead makes the menu's
+  record first: the database refuses a link that names a menu the site has not, where
+  it made one before.
+- A link to a page of the site, written `/item/{id}` or as an address the page
+  has, leads to that page by its id. It is drawn as it was written for as long as
+  that leads to the page. When the page gets another address, the link follows it,
+  where it led nowhere before. Deleting the page deletes the link, as before. Of
+  two pages with one address in two languages, only the page the link leads to
+  takes it along; deleting either one did before.
+- Every change of a link is a revision.
+- A plugin or a script that writes an item by SQL can store links that are under
+  each other in a ring. The database refused that; the kernel's own writes still
+  do. Such links are on no page, as before.
+- Rewriting the site's domain (`trovato domain rewrite-links`) can make two links
+  of a menu equal, where it stopped before.
+
+**Before you upgrade,** look for links that stop it: one with the id of an item.
+
+```sql
+SELECT l.id, l.title, l.menu_name, t.machine_name AS site
+FROM menu_link l JOIN tenant t ON t.id = l.tenant_id
+JOIN item i ON i.id = l.id;
+```
+
+A row here stops the upgrade with a message that names the link. Nothing is
+changed then, and the version you run keeps running. Give the link another id, or
+delete it and make it again, and start the upgrade again.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. A database with 10,000 links on
+100 sites took about 9 seconds on a busy workstation. Links move 10,000 at a time,
+and an upgrade that is interrupted goes on where it stopped when you start it again.
+No link is lost: the last step counts the links of every site and drops the table
+only when all are there.
+
+**What the upgrade may say.** Each is a warning in the log that names the link or
+the menu and its site. None of them changes a page.
+
+| The link or menu | What to do |
+|---|---|
+| "it was in a loop of … link(s), none of which was ever drawn" | Open the link's menu, put the link where it belongs and turn it on, or delete it. It is kept and not shown |
+| "it is under the link … of another menu … drawn at the top of its own, as before" | Nothing. To hide it apart from the other one, save it with a parent of its own menu or none |
+| "it was under the link … of another site" (or "under a link of another menu that was in a loop") | Nothing. It is at the top level, where it was drawn |
+| "has links … levels deep: it is given 16" | Nothing. Links deeper than 16 levels were never drawn, and are kept |
+| "the menu link item … was on no page before: it is kept and not shown" | Turn it on if you want it in the menu. No screen made such an item before; a plugin or `trovato generate` did |
+
+A menu whose links are deeper than its `max_depth` gets the depth they need.
+A config import does the same for a set from before the upgrade, and keeps links
+under a link of another menu and menus of more than 10,000 links, each with a
+warning.
+
+**Stages:** a link on a stage other than Live is seen only by who may change the
+site's menus. What was published before the upgrade can be undone after it.
+
 ## The media library takes `/media` and `/admin/content/media`
 
 **Who this affects:** a site with a page of its own at `/media`, and a site
