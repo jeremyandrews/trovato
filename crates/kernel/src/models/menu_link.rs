@@ -436,7 +436,7 @@ impl MenuLink {
             created: existing.created,
             changed: chrono::Utc::now().timestamp(),
         };
-        menu_link_store::store(&mut tx, &before, &link, Checks::All)
+        menu_link_store::store(&mut tx, &before, &link, None, Checks::All)
             .await
             .context("failed to update menu link")?;
         tx.commit().await.context("failed to update menu link")?;
@@ -501,7 +501,7 @@ impl MenuLink {
                     changed: chrono::Utc::now().timestamp(),
                     ..before.link.clone()
                 };
-                menu_link_store::store(&mut tx, &before, &link, Checks::All)
+                menu_link_store::store(&mut tx, &before, &link, None, Checks::All)
                     .await
                     .context("failed to move menu links")?;
                 moved += 1;
@@ -666,7 +666,7 @@ impl MenuLink {
             changed: changed.unwrap_or(before.link.changed),
             ..before.link.clone()
         };
-        menu_link_store::store(&mut *tx, &before, &link, Checks::Restoring)
+        menu_link_store::store(&mut *tx, &before, &link, None, Checks::Restoring)
             .await
             .context("failed to hang a menu link under a parent it may have")?;
         Ok(())

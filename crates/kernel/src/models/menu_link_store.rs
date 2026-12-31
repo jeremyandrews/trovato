@@ -133,6 +133,13 @@ pub(crate) struct StoredLink {
     fields: Value,
 }
 
+impl StoredLink {
+    /// The page it leads to.
+    pub(crate) fn target(&self) -> Option<Uuid> {
+        target_in(&self.fields)
+    }
+}
+
 /// Where a link leads: what its `link` field and its [`WRITTEN`] key hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadsTo {
@@ -236,19 +243,23 @@ async fn drawn(conn: &mut PgConnection, id: Uuid) -> Result<Option<StoredLink>> 
 }
 
 /// Refuse the link `id`, just stored, when another of its menu, on its stage, is
-/// drawn with its path.
+/// drawn with its path: one that `checks` lets have the same does not count.
 ///
 /// # Errors
 ///
 /// [`PathTaken`], or a statement's failure.
-pub(crate) async fn refuse_drawn_path(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+pub(crate) async fn refuse_drawn_path(
+    conn: &mut PgConnection,
+    id: Uuid,
+    checks: Checks<'_>,
+) -> Result<()> {
     if let Some(stored) = drawn(&mut *conn, id).await?
         && path_is_taken(
             conn,
             stored.tenant_id,
             &stored.link,
             target_in(&stored.fields),
-            Checks::All,
+            checks,
         )
         .await?
     {
@@ -447,6 +458,11 @@ pub(crate) async fn lead_as_written(
 }
 
 impl LeadsTo {
+    /// Whether it is the page itself, at whatever address that has.
+    fn follows(&self) -> bool {
+        self.target.is_some() && self.written.is_none()
+    }
+
     /// Put it in `fields`.
     fn put(&self, fields: &mut Value) {
         let (link, written) = match (self.target, &self.written) {
@@ -649,7 +665,8 @@ fn refuse_too_long(link: &MenuLink) -> Result<()> {
 
 /// Store the new link `link` of `tenant`, whose menu the caller holds
 /// ([`hold_menus`]). It leads where its path does, or, when `leads` says so, where
-/// it did.
+/// it did. The path of one of a set that follows its page is judged by the caller, once
+/// it is drawn ([`refuse_drawn_path`]).
 ///
 /// # Errors
 ///
@@ -681,6 +698,7 @@ pub(crate) async fn insert(
         None => leads_to(&mut *conn, tenant, &link.path).await?,
     };
     if checks != Checks::Restoring
+        && !(checks.of_a_set() && leads.follows())
         && path_is_taken(&mut *conn, tenant, link, leads.target, checks).await?
     {
         return Err(PathTaken.into());
@@ -755,8 +773,9 @@ fn put_owner(fields: &mut Value, plugin: &str) {
 
 /// Store `link` over `before`, a link held by [`lock`], with the menu it goes to
 /// held too. It gets a revision when its text, its place or what it leads to
-/// changes. The links under one that goes to another menu stay under it. Answers
-/// whether anything was written.
+/// changes. The links under one that goes to another menu stay under it. It leads where
+/// its path does, or where `leads` says ([`insert`]). Answers whether anything was
+/// written.
 ///
 /// # Errors
 ///
@@ -765,6 +784,7 @@ pub(crate) async fn store(
     conn: &mut PgConnection,
     before: &StoredLink,
     link: &MenuLink,
+    leads: Option<LeadsTo>,
     checks: Checks<'_>,
 ) -> Result<bool> {
     let was = &before.link;
@@ -776,8 +796,12 @@ pub(crate) async fn store(
     }
     let placed =
         (&link.path, &link.menu_name, link.stage_id) != (&was.path, &was.menu_name, was.stage_id);
-    // An address as it is drawn now leaves where the link leads as it is.
-    let target = if link.path == was.path {
+    let follows = leads.as_ref().is_some_and(LeadsTo::follows);
+    let target = if let Some(leads) = leads {
+        leads.put(&mut fields);
+        leads.target
+    } else if link.path == was.path {
+        // An address as it is drawn now leaves where the link leads as it is.
         target_in(&fields)
     } else {
         refuse_too_long(link)?;
@@ -785,7 +809,7 @@ pub(crate) async fn store(
         leads.put(&mut fields);
         leads.target
     };
-    if placed && path_is_taken(&mut *conn, tenant, link, target, checks).await? {
+    if placed && !follows && path_is_taken(&mut *conn, tenant, link, target, checks).await? {
         return Err(PathTaken.into());
     }
     if link.weight != was.weight {

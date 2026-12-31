@@ -888,7 +888,12 @@ impl Item {
         )
         .await?;
         if led_anew {
-            super::menu_link_store::refuse_drawn_path(tx, item_id).await?;
+            super::menu_link_store::refuse_drawn_path(
+                tx,
+                item_id,
+                super::menu_link_store::Checks::All,
+            )
+            .await?;
         }
 
         Ok(led)
@@ -1268,7 +1273,8 @@ impl Item {
         )
         .await?;
         if led_anew {
-            super::menu_link_store::refuse_drawn_path(tx, id).await?;
+            super::menu_link_store::refuse_drawn_path(tx, id, super::menu_link_store::Checks::All)
+                .await?;
         }
 
         Ok(true)
