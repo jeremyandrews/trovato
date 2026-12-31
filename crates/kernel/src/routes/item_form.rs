@@ -791,6 +791,9 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                 | ElementType::Markup { .. }
                 | ElementType::Hidden
                 | ElementType::Password => {}
+                ElementType::Checkboxes { .. } => {
+                    element.default_value = Some(serde_json::json!(posted.checkbox_values(name)));
+                }
                 // None selected posts nothing, which is what the user last saw.
                 // Those selected come first, in the order they were sent.
                 ElementType::Select {
