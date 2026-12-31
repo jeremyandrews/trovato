@@ -14,8 +14,8 @@
            {% if element.attributes['data-owner-field'] %}data-owner-field="{{ element.attributes['data-owner-field'] }}" data-owner-hint="{{ element.attributes['data-owner-hint'] }}"{% endif %}
            value="{{ element.attributes['data-display'] | default(value='') }}"
            placeholder="{% if element.attributes['data-placeholder'] %}{{ element.attributes['data-placeholder'] }}{% else %}{{ t(s='Search...') }}{% endif %}"
-           autocomplete="off"
+           autocomplete="off"{% if element.note %} aria-describedby="{{ element.note.id }}{% if field_error %} error-{{ name }}{% endif %}"{% endif %}
            {% if element.required %}required{% endif %}{% if element.disabled %} disabled{% endif %}>
     <div class="record-ref-results" id="{{ name }}_results"></div>
-    {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}
+    {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}{% if element.note %}{% include "form/note.html" %}{% endif %}
 </div>

@@ -5,7 +5,7 @@
     </span>
     {% endif %}
 
-    <div class="form-checkboxes">
+    <div class="form-checkboxes"{% if element.note %} role="group" aria-label="{{ t(s=element.title | default(value=name)) }}" aria-describedby="{% if element.description %}description-{{ name }} {% endif %}{{ element.note.id }}"{% endif %}>
         {% for option in element.options %}
         <div class="form-checkbox-wrapper">
             <input
@@ -23,6 +23,6 @@
     </div>
 
     {% if element.description %}
-    <p class="form-item__description">{{ t(s=element.description) }}</p>
-    {% endif %}
+    <p{% if element.note %} id="description-{{ name }}"{% endif %} class="form-item__description">{{ t(s=element.description) }}</p>
+    {% endif %}{% if element.note %}{% include "form/note.html" %}{% endif %}
 </div>

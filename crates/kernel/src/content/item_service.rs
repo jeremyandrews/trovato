@@ -7749,7 +7749,7 @@ impl ItemService {
 
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
-    fn field_access_is_decided(&self) -> bool {
+    pub(crate) fn field_access_is_decided(&self) -> bool {
         self.inner.dispatcher.registry().has_tap("tap_field_access")
     }
 

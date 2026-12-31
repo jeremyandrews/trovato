@@ -2581,6 +2581,9 @@ impl ThemeEngine {
         element.title = element.title.as_deref().map(mark);
         element.description = element.description.as_deref().map(mark);
         element.placeholder = element.placeholder.as_deref().map(mark);
+        if let Some(note) = &mut element.note {
+            note.text = note.text.as_deref().map(mark);
+        }
         match &mut element.element_type {
             ElementType::Submit { value } => *value = mark(value),
             ElementType::Select { options, .. }
