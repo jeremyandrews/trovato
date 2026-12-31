@@ -1,0 +1,484 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! `/user/profile` holds a person's account and their profile in one form, saved as
+//! one (BG11 part 14): what a value refused in either half does to the other, what is
+//! shown again, and what a plugin hears of the save.
+//!
+//! Requires Postgres and Redis, and the plugins of `scripts/ci-build-plugins.sh`.
+
+mod common;
+#[path = "common/profile_site.rs"]
+mod profile_site;
+#[path = "common/profiles.rs"]
+mod profiles;
+
+use axum::http::StatusCode;
+use common::run_test;
+use profile_site::{DIARY, PHONE, Person, ProfileSite, TOWN, values_of};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const PAGE: &str = "/user/profile";
+const FORM: &str = "user_profile_form";
+const SAVED: &str = "Profile updated successfully.";
+
+/// What `person`'s account holds of what the form writes.
+async fn account(site: &ProfileSite, person: &Person) -> (String, String, Option<String>) {
+    sqlx::query_as("SELECT name, display_name, timezone FROM users WHERE id = $1")
+        .bind(person.id)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap()
+}
+
+async fn save(site: &ProfileSite, person: &Person, changes: &[(&str, &str)]) -> String {
+    let (status, _, html) = site
+        .submit(&person.cookies, PAGE, FORM, PAGE, changes)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    html
+}
+
+/// The value the form on `html` holds for `name`.
+fn holds(html: &str, name: &str) -> Option<String> {
+    let form = common::form_in(html, FORM).expect("the profile form");
+    let found = values_of(form).into_iter().find(|(n, _)| n == name);
+    found.map(|(_, value)| value)
+}
+
+/// The error shown beside the field `name`.
+fn error_beside<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    let marker = html
+        .find(&format!(r#"id="error-{name}""#))
+        .or_else(|| html.find(&format!(r#"id="error-edit-{name}""#)))?;
+    let text = &html[marker..];
+    let start = text.find('>')? + 1;
+    Some(&text[start..text.find("</div>")?])
+}
+
+#[test]
+fn the_form_holds_the_account_and_the_profile() {
+    run_test(async {
+        let site = ProfileSite::new("pform").await;
+        let ada = site.person("pform").await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        for (name, value) in [
+            ("name", ada.name.as_str()),
+            ("mail", &format!("{}@example.com", ada.name)),
+            ("display_name", ""),
+            ("current_password", ""),
+            ("field_town", TOWN),
+            ("field_phone", PHONE),
+            ("field_diary", DIARY),
+            ("quiet_hours_start", ""),
+        ] {
+            assert_eq!(holds(&html, name).as_deref(), Some(value), "{name}");
+        }
+        let form = common::form_in(&html, FORM).unwrap();
+        assert!(form.contains("How often to send a digest"), "{form}");
+        // One button, after everything it saves.
+        assert_eq!(form.matches(r#"type="submit""#).count(), 1, "{form}");
+        let last = form.rfind(r#"name="field_diary""#).unwrap();
+        assert!(form.find(r#"type="submit""#).unwrap() > last);
+        // Nothing of an item's own form, whose title and state are the kernel's.
+        for name in ["title", "status", "url_alias", "log", "menu_title"] {
+            assert!(!form.contains(&format!(r#"name="{name}""#)), "{name}");
+        }
+    });
+}
+
+#[test]
+fn one_save_writes_the_account_and_the_profile() {
+    run_test(async {
+        let site = ProfileSite::new("pfsave").await;
+        let ada = site.person("pfsave").await;
+        // What the type no longer has a field for is the person's still.
+        sqlx::query("UPDATE item SET fields = fields || '{\"field_old\": \"kept\"}' WHERE id = $1")
+            .bind(ada.profile)
+            .execute(&site.app.db)
+            .await
+            .unwrap();
+        let html = save(
+            &site,
+            &ada,
+            &[
+                ("display_name", "Ada of Assen"),
+                ("timezone", "Europe/Amsterdam"),
+                ("digest_frequency", "daily"),
+                ("quiet_hours_start", "22:30"),
+                ("notify_email", ""),
+                ("field_town", "Assen"),
+                ("field_phone", ""),
+            ],
+        )
+        .await;
+        assert!(html.contains(SAVED), "{html}");
+        assert_eq!(holds(&html, "field_town").as_deref(), Some("Assen"));
+        assert_eq!(holds(&html, "digest_frequency").as_deref(), Some("daily"));
+        let (_, display_name, timezone) = account(&site, &ada).await;
+        assert_eq!(display_name, "Ada of Assen");
+        assert_eq!(timezone.as_deref(), Some("Europe/Amsterdam"));
+        let stored = site.stored(&ada).await;
+        assert_eq!(stored["digest_frequency"], "daily");
+        assert_eq!(stored["quiet_hours_start"], "22:30");
+        assert_eq!(stored["notify_email"], false);
+        assert_eq!(stored["field_town"], "Assen");
+        assert_eq!(stored["field_diary"], DIARY);
+        assert_eq!(stored["field_old"], "kept");
+        assert!(stored["field_phone"].as_str().is_none_or(str::is_empty));
+        // The title and the state are not the form's.
+        let (title, status): (String, i16) =
+            sqlx::query_as("SELECT title, status FROM item WHERE id = $1")
+                .bind(ada.profile)
+                .fetch_one(&site.app.db)
+                .await
+                .unwrap();
+        assert_eq!((title.as_str(), status), ("Profile", 1));
+    });
+}
+
+#[test]
+fn a_refused_field_value_changes_nothing_and_loses_nothing_typed() {
+    run_test(async {
+        let site = ProfileSite::new("pfbad").await;
+        let ada = site.person("pfbad").await;
+        let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
+        let html = save(
+            &site,
+            &ada,
+            &[
+                ("display_name", "Ada the Second"),
+                ("timezone", "Europe/Rome"),
+                ("quiet_hours_start", "25:99"),
+                ("quiet_hours_end", "07:15"),
+                ("digest_frequency", "weekly"),
+                ("field_town", "Gieten"),
+            ],
+        )
+        .await;
+        assert!(!html.contains(SAVED), "{html}");
+        let error = error_beside(&html, "quiet_hours_start").expect("an error beside the field");
+        assert!(!error.trim().is_empty());
+        assert_eq!(error_beside(&html, "quiet_hours_end"), None);
+        for (name, typed) in [
+            ("display_name", "Ada the Second"),
+            ("timezone", "Europe/Rome"),
+            ("quiet_hours_start", "25:99"),
+            ("quiet_hours_end", "07:15"),
+            ("digest_frequency", "weekly"),
+            ("field_town", "Gieten"),
+            ("field_diary", DIARY),
+        ] {
+            assert_eq!(holds(&html, name).as_deref(), Some(typed), "{name}");
+        }
+        assert_eq!(account(&site, &ada).await, before);
+        assert_eq!(site.stored(&ada).await, stored);
+        // The same form, put right, saves both.
+        let (_, _, html) = site
+            .submit_shown(
+                &ada.cookies,
+                &html,
+                FORM,
+                PAGE,
+                &[("quiet_hours_start", "23:00")],
+            )
+            .await;
+        assert!(html.contains(SAVED), "{html}");
+        assert_eq!(account(&site, &ada).await.1, "Ada the Second");
+        assert_eq!(site.stored(&ada).await["field_town"], "Gieten");
+    });
+}
+
+#[test]
+fn a_refused_account_value_changes_nothing_and_loses_nothing_typed() {
+    run_test(async {
+        let site = ProfileSite::new("pfacc").await;
+        let ada = site.person("pfacc").await;
+        let bert = site.newcomer("pfacc").await;
+        let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
+        for (name, value, says) in [
+            ("timezone", "Nowhere/Land", "valid timezone"),
+            ("mail", "no address", "valid email address"),
+            ("name", bert.name.as_str(), "Current password is required"),
+        ] {
+            let html = save(
+                &site,
+                &ada,
+                &[
+                    (name, value),
+                    ("field_town", "Gieten"),
+                    ("digest_frequency", "never"),
+                    ("quiet_hours_end", "later"),
+                ],
+            )
+            .await;
+            assert!(html.contains(says), "{name}: {html}");
+            assert_eq!(holds(&html, name).as_deref(), Some(value));
+            assert_eq!(holds(&html, "field_town").as_deref(), Some("Gieten"));
+            assert_eq!(holds(&html, "digest_frequency").as_deref(), Some("never"));
+            // Both halves say what is wrong with them at once.
+            assert!(error_beside(&html, "quiet_hours_end").is_some(), "{html}");
+            assert_eq!(account(&site, &ada).await, before, "{name}");
+            assert_eq!(site.stored(&ada).await, stored, "{name}");
+        }
+    });
+}
+
+/// What only the save itself can refuse, a value somebody else has, takes the
+/// account's half with it.
+#[test]
+fn a_value_refused_by_the_save_leaves_the_account_as_it_was() {
+    run_test(async {
+        let site = ProfileSite::new("pfuniq").await;
+        site.add_field("field_badge", "private").await;
+        let types = site.app.state.content_types();
+        site.within(types.set_field_setting(
+            "profile",
+            "field_badge",
+            "constraints",
+            json!({ "unique": true }),
+        ))
+        .await
+        .unwrap();
+        let bert = site.newcomer("pfuniq").await;
+        site.tell(&bert, json!({ "field_badge": "B-100" })).await;
+        let ada = site.person("pfuniq").await;
+        let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
+        let html = save(
+            &site,
+            &ada,
+            &[
+                ("display_name", "Not this time"),
+                ("field_badge", "B-100"),
+                ("field_town", "Gieten"),
+            ],
+        )
+        .await;
+        assert!(!html.contains(SAVED), "{html}");
+        assert!(error_beside(&html, "field_badge").is_some(), "{html}");
+        // Whose it is, is not said.
+        assert!(!html.contains(&bert.name) && !html.contains(&bert.profile.to_string()));
+        assert_eq!(
+            holds(&html, "display_name").as_deref(),
+            Some("Not this time")
+        );
+        assert_eq!(holds(&html, "field_town").as_deref(), Some("Gieten"));
+        assert_eq!(account(&site, &ada).await, before);
+        assert_eq!(site.stored(&ada).await, stored);
+    });
+}
+
+/// A form writes the fields it showed and no other: one added while it was open, one
+/// the person may not edit, whatever the post names.
+#[test]
+fn a_save_leaves_alone_what_the_form_did_not_show() {
+    run_test(async {
+        let site = ProfileSite::new("pfopen").await;
+        let types = site.app.state.content_types();
+        site.within(types.set_field_setting(
+            "profile",
+            "field_diary",
+            "access",
+            json!({ "edit": true }),
+        ))
+        .await
+        .unwrap();
+        let ada = site.person("pfopen").await;
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(ada.profile)
+            .bind(json!({ "field_diary": DIARY }))
+            .execute(&site.app.db)
+            .await
+            .unwrap();
+        let (_, _, open) = site.get(&ada.cookies, PAGE).await;
+        site.add_field("field_late", "public").await;
+        let typed = [
+            ("field_town", "Gieten"),
+            ("field_late", "posted"),
+            ("field_diary", "posted"),
+        ];
+        let (_, _, html) = site
+            .submit_shown(&ada.cookies, &open, FORM, PAGE, &typed)
+            .await;
+        assert!(html.contains(SAVED), "{html}");
+        let stored = site.stored(&ada).await;
+        assert_eq!(stored["field_town"], "Gieten");
+        assert_eq!(stored["field_diary"], DIARY);
+        assert_eq!(stored.get("field_late"), None);
+    });
+}
+
+/// The account's half has names of its own, which no field of a profile takes.
+#[test]
+fn a_field_cannot_take_the_name_of_the_forms_own() {
+    run_test(async {
+        let site = ProfileSite::plain("pfname").await;
+        let types = site.app.state.content_types();
+        for name in [
+            "name",
+            "mail",
+            "display_name",
+            "timezone",
+            "data_retention_days",
+            "current_password",
+        ] {
+            let added = site
+                .within(types.add_field("profile", name, name, "text"))
+                .await;
+            assert!(added.is_err(), "{name}");
+        }
+        let ada = site.newcomer("pfname").await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        let form = common::form_in(&html, FORM).unwrap();
+        assert_eq!(form.matches(r#"name="timezone""#).count(), 1);
+    });
+}
+
+/// "Add another" on the form asks the server for one more value.
+#[test]
+fn a_field_of_several_values_takes_one_more() {
+    run_test(async {
+        let site = ProfileSite::new("pfmany").await;
+        let types = site.app.state.content_types();
+        site.within(types.add_field("profile", "field_langs", "Languages", "text"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
+               SELECT jsonb_agg(CASE f->>'field_name' WHEN 'field_langs' \
+                 THEN f || '{\"cardinality\": -1}' ELSE f END) \
+               FROM jsonb_array_elements(settings->'fields') f)) \
+             WHERE tenant_id = $1 AND type = 'profile'",
+        )
+        .bind(site.site.tenant)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.within(types.reload_site(site.site.tenant))
+            .await
+            .unwrap();
+        let ada = site.person("pfmany").await;
+        site.tell(&ada, json!({ "field_langs": ["Dutch", "Drents"] }))
+            .await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        assert_eq!(holds(&html, "field_langs[0]").as_deref(), Some("Dutch"));
+        let form = common::form_in(&html, FORM).unwrap();
+        let build = common::input_value_in(form, "_form_build_id").unwrap();
+        let token = common::input_value_in(form, "_token").unwrap();
+        for (who, cookies, more) in [
+            ("the person", ada.cookies.as_str(), true),
+            ("nobody", "", false),
+        ] {
+            let request = axum::http::Request::post("/system/ajax")
+                .header("host", &site.site.host)
+                .header("content-type", "application/json")
+                .header("x-csrf-token", &token)
+                .body(axum::body::Body::from(
+                    json!({ "form_build_id": build, "_form_build_id": build,
+                        "trigger": "add_field_langs", "_token": token, "values": {} })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = site.app.request_with_cookies(request, cookies).await;
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(body.contains("field_langs[2]"), more, "{who}: {body}");
+        }
+    });
+}
+
+/// A plugin hears of a save once, as a change of the account, and of no item.
+#[test]
+fn a_save_of_both_is_told_once() {
+    run_test(async {
+        const PLUGIN: &str = "test_item_taps";
+        let app = common::boot_with_plugins_enabled(&[PLUGIN], |config| {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        })
+        .await;
+        let runtime = app.state.plugin_runtime();
+        assert!(
+            runtime.get_plugin(PLUGIN).is_some(),
+            "{:?}",
+            runtime.load_errors()
+        );
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS tit_log (id BIGSERIAL PRIMARY KEY, tap TEXT NOT NULL, \
+             item_type TEXT NOT NULL, payload TEXT NOT NULL)",
+        )
+        .execute(&app.db)
+        .await
+        .ok();
+        let name = common::username("pftap");
+        profiles::forget(&app, &name);
+        let made = app
+            .state
+            .users()
+            .create(profiles::input(&name), &profiles::admin(), "admin")
+            .await
+            .unwrap();
+        let profile = profiles::one_profile(&app.db, made.id, "a new account").await;
+        let marks = vec![made.id.to_string(), profile.to_string()];
+        profiles::forget_heard(&app.db, &marks);
+        let cookies = app.login(&name, profiles::PASSWORD).await;
+        profiles::heard_naming(&app.db, &marks).await;
+        for (what, changes) in [
+            (
+                "both halves",
+                &[("display_name", "Told once"), ("digest_frequency", "daily")][..],
+            ),
+            ("the account", &[("display_name", "Told again")][..]),
+            ("the profile", &[("digest_frequency", "weekly")][..]),
+        ] {
+            let page = app
+                .request_with_cookies(
+                    axum::http::Request::get(PAGE)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            let html = text(page).await;
+            let form = common::form_in(&html, FORM).unwrap();
+            let mut sent = values_of(form);
+            for (name, value) in changes {
+                sent.retain(|(n, _)| n != name);
+                sent.push(((*name).to_string(), (*value).to_string()));
+            }
+            let body: Vec<String> = sent
+                .iter()
+                .map(|(n, v)| format!("{}={}", urlencoding::encode(n), urlencoding::encode(v)))
+                .collect();
+            let request = axum::http::Request::post(PAGE)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body.join("&")))
+                .unwrap();
+            let html = text(app.request_with_cookies(request, &cookies).await).await;
+            assert!(html.contains(SAVED), "{what}: {html}");
+            let heard = profiles::heard_naming(&app.db, &marks).await;
+            let taps: Vec<&str> = heard.iter().map(|(tap, _)| tap.as_str()).collect();
+            assert_eq!(taps, ["user_update"], "{what}: {heard:?}");
+        }
+        let (display, fields): (String, Value) = sqlx::query_as(
+            "SELECT u.display_name, i.fields FROM users u JOIN item i ON i.author_id = u.id \
+             AND i.kind = 4 WHERE u.id = $1",
+        )
+        .bind(made.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            (display.as_str(), &fields["digest_frequency"]),
+            ("Told again", &json!("weekly"))
+        );
+        let _: Uuid = profile;
+    });
+}
+
+async fn text(response: axum::response::Response) -> String {
+    let body = axum::body::to_bytes(response.into_body(), 16 << 20)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&body).into_owned()
+}

@@ -1,0 +1,280 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Setting who sees a field of a site's profiles: on the field's form, and by a
+//! config file (BG11 part 14). What nobody opened is the person's own.
+//!
+//! Requires Postgres and Redis.
+
+mod common;
+#[path = "common/profile_site.rs"]
+mod profile_site;
+
+use std::path::Path;
+
+use axum::http::StatusCode;
+use common::run_test;
+use profile_site::{ProfileSite, TOWN, said, values_of};
+use serde_json::{Value, json};
+use trovato_kernel::config_storage::DirectConfigStorage;
+use trovato_kernel::config_storage::yaml::{export_config, import_config};
+
+const FIELDS: &str = "/admin/structure/types/profile/fields";
+const EDIT_FORM: &str = "field_edit_form";
+
+fn edit(name: &str) -> String {
+    format!("{FIELDS}/{name}/edit")
+}
+
+/// The visibility stored of each field of the site's profiles.
+async fn stored(site: &ProfileSite) -> Value {
+    let settings: Value = sqlx::query_scalar("SELECT settings FROM item_type_of($1, 'profile')")
+        .bind(site.site.tenant)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+    let mut found = json!({});
+    for field in settings["fields"].as_array().unwrap() {
+        found[field["field_name"].as_str().unwrap()] = field["settings"]["visibility"].clone();
+    }
+    found
+}
+
+/// The choice the form on `html` holds, if it offers one.
+fn choice(html: &str) -> Option<String> {
+    let form = common::form_in(html, EDIT_FORM).expect("the field's form");
+    let found = values_of(form).into_iter().find(|(n, _)| n == "visibility");
+    found.map(|(_, value)| value)
+}
+
+#[test]
+fn a_site_sets_who_sees_a_field_on_its_form() {
+    run_test(async {
+        let site = ProfileSite::plain("pfadmin").await;
+        let owner = site.owner().await;
+        let types = site.app.state.content_types();
+        site.within(types.add_field("profile", "field_town", "Town", "text"))
+            .await
+            .unwrap();
+        let ada = site.newcomer("pfadmin").await;
+        site.tell(&ada, json!({ "field_town": TOWN })).await;
+        let page = format!("/user/{}", ada.id);
+
+        let (status, _, html) = site.get(&owner.cookies, &edit("field_town")).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(choice(&html).as_deref(), Some("private"), "{html}");
+        assert_eq!(said(&site.get("", &page).await.2), [""; 0]);
+        for (to, seen) in [("public", true), ("members", false), ("private", false)] {
+            let at = edit("field_town");
+            let (status, _, html) = site
+                .submit(&owner.cookies, &at, EDIT_FORM, &at, &[("visibility", to)])
+                .await;
+            assert!(status.is_redirection(), "{to}: {html}");
+            assert_eq!(stored(&site).await["field_town"], to);
+            let (_, _, html) = site.get(&owner.cookies, &at).await;
+            assert_eq!(choice(&html).as_deref(), Some(to));
+            let (_, _, list) = site.get(&owner.cookies, FIELDS).await;
+            assert!(list.contains("Who sees it"), "{list}");
+            assert_eq!(
+                said(&site.get("", &page).await.2).len(),
+                usize::from(seen),
+                "{to}"
+            );
+        }
+        // A word that is none of the three is refused, and what was typed stays.
+        let at = edit("field_town");
+        let typed = [("visibility", "everybody"), ("label", "Home town")];
+        let (status, _, html) = site
+            .submit(&owner.cookies, &at, EDIT_FORM, &at, &typed)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("Choose who sees this field"), "{html}");
+        assert!(html.contains("Home town"), "{html}");
+        assert_eq!(stored(&site).await["field_town"], "private");
+        // A post that leaves the choice out changes nothing of it.
+        site.show_to("field_town", json!("members")).await.unwrap();
+        let (_, _, html) = site.get(&owner.cookies, &at).await;
+        let form = common::form_in(&html, EDIT_FORM).unwrap();
+        let body: Vec<String> = values_of(form)
+            .iter()
+            .filter(|(n, _)| n != "visibility")
+            .map(|(n, v)| format!("{}={}", urlencoding::encode(n), urlencoding::encode(v)))
+            .collect();
+        let request = axum::http::Request::post(at.as_str())
+            .header("host", &site.site.host)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body.join("&")))
+            .unwrap();
+        let response = site.app.request_with_cookies(request, &owner.cookies).await;
+        assert!(response.status().is_redirection());
+        assert_eq!(stored(&site).await["field_town"], "members");
+    });
+}
+
+/// How an account is told of things is its own, whoever asks: the form of such a field
+/// says so and offers no choice, and a post that names one is refused with a reason.
+#[test]
+fn the_kernels_own_fields_offer_no_choice() {
+    run_test(async {
+        let site = ProfileSite::plain("pfown").await;
+        let owner = site.owner().await;
+        let at = edit("notify_email");
+        let (status, _, html) = site.get(&owner.cookies, &at).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(choice(&html), None, "{html}");
+        assert!(
+            html.contains("Only the person and who administers accounts"),
+            "{html}"
+        );
+        for (changes, stays) in [
+            (vec![("visibility", "public")], "notify_email"),
+            (vec![("cardinality", "3")], "notify_email"),
+        ] {
+            let (status, _, html) = site
+                .submit(&owner.cookies, &at, EDIT_FORM, &at, &changes)
+                .await;
+            assert!(
+                status.is_redirection() || status == StatusCode::OK,
+                "{status} is no answer to {changes:?}: {html}"
+            );
+            assert_eq!(stored(&site).await[stays], "private", "{changes:?}");
+        }
+        // Content has no such choice.
+        let (status, _, html) = site
+            .get(
+                &owner.cookies,
+                "/admin/structure/types/page/fields/body/edit",
+            )
+            .await;
+        if status == StatusCode::OK {
+            assert_eq!(choice(&html), None);
+        }
+        let types = site.app.state.content_types();
+        let odd = site
+            .within(types.set_field_setting(
+                "profile",
+                "notify_email",
+                "visibility",
+                json!("public"),
+            ))
+            .await;
+        assert!(odd.is_err());
+    });
+}
+
+async fn export(site: &ProfileSite, dir: &Path) {
+    let storage = DirectConfigStorage::new(site.app.db.clone());
+    site.within(export_config(&storage, &site.app.db, dir, false))
+        .await
+        .expect("export the site");
+}
+
+/// `dir` holding only the site's file of its profile type, as `change` leaves it.
+async fn file_of(site: &ProfileSite, change: impl Fn(&mut serde_yml::Value)) -> tempfile::TempDir {
+    let (whole, one) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    export(site, whole.path()).await;
+    let file = std::fs::read_dir(whole.path())
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with("item_type.") && name.ends_with("profile.yml")
+        })
+        .unwrap_or_else(|| panic!("no file of the profile type: {:?}", names(whole.path())));
+    let mut held: serde_yml::Value =
+        serde_yml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    change(&mut held);
+    std::fs::write(
+        one.path().join(file.file_name().unwrap()),
+        serde_yml::to_string(&held).unwrap(),
+    )
+    .unwrap();
+    one
+}
+
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let files = std::fs::read_dir(dir).unwrap();
+    files.map(|f| f.unwrap().file_name()).collect()
+}
+
+async fn import(site: &ProfileSite, dir: &Path) -> anyhow::Result<()> {
+    let storage = DirectConfigStorage::new(site.app.db.clone());
+    let done = site
+        .within(import_config(&storage, &site.app.db, dir, false))
+        .await
+        .map(|_| ());
+    let types = site.app.state.content_types();
+    site.within(types.reload_site(site.site.tenant))
+        .await
+        .unwrap();
+    done
+}
+
+/// Set, or with `None` take away, the visibility `field` has in a file.
+fn with_visibility(file: &mut serde_yml::Value, field: &str, to: Option<serde_yml::Value>) {
+    let found = file["settings"]["fields"]
+        .as_sequence_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["field_name"] == field)
+        .expect("the field in the file");
+    let settings = found["settings"].as_mapping_mut().unwrap();
+    match to {
+        Some(value) => settings.insert("visibility".into(), value),
+        None => settings.remove("visibility"),
+    };
+}
+
+#[test]
+fn a_file_carries_a_fields_visibility_to_another_site() {
+    run_test(async {
+        let from = ProfileSite::new("pffrom").await;
+        let to = ProfileSite::plain("pfto").await;
+        let ada = to.newcomer("pfto").await;
+        let page = format!("/user/{}", ada.id);
+        let whole = file_of(&from, |_| {}).await;
+        import(&to, whole.path()).await.expect("the other site's");
+        let now = stored(&to).await;
+        for (name, visibility) in profile_site::FIELDS {
+            assert_eq!(now[name], visibility, "{name}");
+        }
+        to.tell(&ada, json!({ "field_town": TOWN })).await;
+        assert_eq!(said(&to.get("", &page).await.2), [TOWN]);
+
+        // A file that does not say keeps the field private.
+        let silent = file_of(&from, |f| with_visibility(f, "field_town", None)).await;
+        import(&to, silent.path()).await.expect("a file with none");
+        assert_eq!(said(&to.get("", &page).await.2), [""; 0]);
+
+        // One that says what the kernel does not know changes nothing.
+        import(&to, whole.path()).await.unwrap();
+        let before = stored(&to).await;
+        for odd in [
+            "Public".into(),
+            "everybody".into(),
+            true.into(),
+            serde_yml::Value::Null,
+        ] {
+            let shown = format!("{odd:?}");
+            let odd = file_of(&from, |f| {
+                with_visibility(f, "field_phone", Some(odd.clone()));
+                with_visibility(f, "field_diary", Some("public".into()));
+            })
+            .await;
+            let refused = import(&to, odd.path()).await.expect_err(&shown);
+            let why = format!("{refused:#}");
+            assert!(
+                why.contains("field_phone") && why.contains("visib"),
+                "{why}"
+            );
+            assert_eq!(stored(&to).await, before, "{shown}");
+        }
+        // And the kernel's own stay private.
+        let open = file_of(&from, |f| {
+            with_visibility(f, "notify_email", Some("public".into()));
+        })
+        .await;
+        assert!(import(&to, open.path()).await.is_err());
+        let silent = file_of(&from, |f| with_visibility(f, "notify_email", None)).await;
+        import(&to, silent.path()).await.expect("none is private");
+        assert_eq!(said(&to.get("", &page).await.2), [TOWN]);
+    });
+}

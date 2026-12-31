@@ -1,0 +1,379 @@
+//! A site of a test's own whose profile type has a field of each visibility, and
+//! people who fill theirs in. Included with `#[path]` by the tests of who sees a
+//! field of a profile (`profile_fields_test` and those named after it).
+
+#![allow(dead_code)]
+
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use serde_json::{Value, json};
+use trovato_kernel::models::{CreateUser, UpdateItem};
+use trovato_kernel::tap::UserContext;
+use trovato_kernel_test_common::TestApp;
+use trovato_kernel_test_common::own_site::{OwnSite, host_app, own_site};
+use uuid::Uuid;
+
+pub const PASSWORD: &str = "test-password-123";
+
+/// The permission that opens other people's profiles.
+pub const READS: &str = "access user profiles";
+
+/// The fields of [`ProfileSite::new`]: a name and who is shown it.
+pub const FIELDS: [(&str, &str); 3] = [
+    ("field_town", "public"),
+    ("field_phone", "members"),
+    ("field_diary", "private"),
+];
+
+/// What [`ProfileSite::person`] wrote in each of [`FIELDS`]: no other text of a
+/// page holds one of these.
+pub const TOWN: &str = "Zuidlaren";
+pub const PHONE: &str = "555-0147-88";
+pub const DIARY: &str = "wrote-this-for-myself";
+
+/// Everything one of the three fields can say.
+pub const ALL: [&str; 3] = [TOWN, PHONE, DIARY];
+
+/// One account of the site.
+#[derive(Clone)]
+pub struct Person {
+    pub id: Uuid,
+    pub profile: Uuid,
+    pub name: String,
+    pub cookies: String,
+}
+
+impl Person {
+    /// The person as a caller of a service, with what a member of the site holds.
+    pub fn context(&self) -> UserContext {
+        UserContext::authenticated(self.id, held(&[]))
+    }
+}
+
+fn held(more: &[&str]) -> Vec<String> {
+    let mut all = vec!["access content".to_string(), READS.to_string()];
+    all.extend(more.iter().map(|p| (*p).to_string()));
+    all
+}
+
+/// A member of the site nobody has an account of: may read profiles.
+pub fn member() -> UserContext {
+    UserContext::authenticated(Uuid::now_v7(), held(&[]))
+}
+
+/// A visitor of a site whose profiles are open to everybody.
+pub fn visitor() -> UserContext {
+    let mut visitor = UserContext::anonymous();
+    visitor.permissions = held(&[]);
+    visitor
+}
+
+/// Who administers accounts.
+pub fn manager() -> UserContext {
+    UserContext::authenticated(Uuid::now_v7(), held(&["administer users"]))
+}
+
+pub struct ProfileSite {
+    pub app: &'static TestApp,
+    pub site: OwnSite,
+}
+
+impl ProfileSite {
+    /// A site whose visitors and members may read profiles, which have [`FIELDS`].
+    pub async fn new(label: &str) -> Self {
+        let site = Self::plain(label).await;
+        for (name, visibility) in FIELDS {
+            site.add_field(name, visibility).await;
+        }
+        site
+    }
+
+    /// The same with the profile type as shipped.
+    pub async fn plain(label: &str) -> Self {
+        let site = Self {
+            app: host_app(),
+            site: own_site(label).await,
+        };
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, p FROM roles r, unnest($2::text[]) p \
+             WHERE r.tenant_id = $1 AND r.machine_name IN ('anonymous', 'authenticated') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(site.site.tenant)
+        .bind(held(&[]))
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.app.state.permissions().invalidate_all();
+        site
+    }
+
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        self.site.within(work).await
+    }
+
+    /// A text field of the site's profiles, shown to `visibility`.
+    pub async fn add_field(&self, name: &str, visibility: &str) {
+        let types = self.app.state.content_types();
+        self.within(types.add_field("profile", name, name, "text"))
+            .await
+            .expect("a field of the site's profiles");
+        self.show_to(name, json!(visibility)).await.expect(name);
+    }
+
+    /// Store who is shown the field `name`.
+    pub async fn show_to(&self, name: &str, visibility: Value) -> anyhow::Result<()> {
+        let types = self.app.state.content_types();
+        self.within(types.set_field_setting("profile", name, "visibility", visibility))
+            .await
+            .map(|_| ())
+    }
+
+    /// A person of the site, signed in, whose profile holds one of each.
+    pub async fn person(&self, prefix: &str) -> Person {
+        let person = self.newcomer(prefix).await;
+        self.tell(
+            &person,
+            json!({ "field_town": TOWN, "field_phone": PHONE, "field_diary": DIARY }),
+        )
+        .await;
+        person
+    }
+
+    /// A person of the site, signed in, whose profile is as it was made.
+    pub async fn newcomer(&self, prefix: &str) -> Person {
+        let name = trovato_kernel_test_common::username(prefix);
+        let input = CreateUser {
+            name: name.clone(),
+            password: PASSWORD.to_string(),
+            mail: format!("{name}@example.com"),
+            display_name: String::new(),
+        };
+        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        let made = self
+            .within(self.app.state.users().create(input, &admin, "admin"))
+            .await
+            .expect("an account of the site");
+        let profile = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+            .bind(made.id)
+            .fetch_one(&self.app.db)
+            .await
+            .expect("its profile");
+        let cookies = self.sign_in(&name).await;
+        Person {
+            id: made.id,
+            profile,
+            name,
+            cookies,
+        }
+    }
+
+    /// The owner of the site, who administers it, signed in.
+    pub async fn owner(&self) -> Person {
+        let (id, name): (Uuid, String) =
+            sqlx::query_as("SELECT id, name FROM users WHERE tenant_id = $1 AND name = 'owner'")
+                .bind(self.site.tenant)
+                .fetch_one(&self.app.db)
+                .await
+                .unwrap();
+        self.within(self.app.state.users().update_password(
+            id,
+            PASSWORD,
+            &UserContext::anonymous(),
+            "admin",
+        ))
+        .await
+        .unwrap();
+        let profile = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+            .bind(id)
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap();
+        let cookies = self.sign_in(&name).await;
+        Person {
+            id,
+            profile,
+            name,
+            cookies,
+        }
+    }
+
+    async fn sign_in(&self, name: &str) -> String {
+        let from = format!(
+            "10.81.{}.{}",
+            Uuid::new_v4().as_u128() % 250,
+            Uuid::new_v4().as_u128() % 250
+        );
+        let request = Request::post("/user/login/json")
+            .header(header::HOST, &self.site.host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", from)
+            .body(Body::from(
+                json!({ "username": name, "password": PASSWORD }).to_string(),
+            ))
+            .unwrap();
+        let response = self.app.request(request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name} signs in");
+        trovato_kernel_test_common::extract_cookies(&response)
+    }
+
+    /// `person` saves `fields` in their profile, keeping the rest.
+    pub async fn tell(&self, person: &Person, fields: Value) {
+        let mut all: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(person.profile)
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap();
+        for (name, value) in fields.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        let input = UpdateItem {
+            title: None,
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: Some(all),
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        let by = person.context();
+        let items = self.app.state.items();
+        self.within(items.update(person.profile, input, &by))
+            .await
+            .expect("a person saves their profile")
+            .expect("the profile");
+    }
+
+    /// The fields of `person`'s profile as stored.
+    pub async fn stored(&self, person: &Person) -> Value {
+        sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(person.profile)
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap()
+    }
+
+    /// A page of the site, asked for with `cookies`: its status, headers and text.
+    pub async fn get(&self, cookies: &str, path: &str) -> (StatusCode, HeaderMap, String) {
+        let request = self.site.get(path);
+        read(self.app.request_with_cookies(request, cookies).await).await
+    }
+
+    /// Submit the form `form_id` of `page`: what it holds, with `changes` typed over
+    /// it (a checkbox is unticked by an empty value).
+    pub async fn submit(
+        &self,
+        cookies: &str,
+        page: &str,
+        form_id: &str,
+        to: &str,
+        changes: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let (status, _, html) = self.get(cookies, page).await;
+        assert_eq!(status, StatusCode::OK, "{page}: {html}");
+        self.submit_shown(cookies, &html, form_id, to, changes)
+            .await
+    }
+
+    /// [`Self::submit`] of the form as it is on `html`.
+    pub async fn submit_shown(
+        &self,
+        cookies: &str,
+        html: &str,
+        form_id: &str,
+        to: &str,
+        changes: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let form = trovato_kernel_test_common::form_in(html, form_id)
+            .unwrap_or_else(|| panic!("no form {form_id} in {html}"));
+        let mut sent = values_of(form);
+        for (name, value) in changes {
+            sent.retain(|(n, _)| n != name);
+            if !(value.is_empty() && form.contains(&format!(r#"type="checkbox" name="{name}""#))) {
+                sent.push(((*name).to_string(), (*value).to_string()));
+            }
+        }
+        let body: Vec<String> = sent
+            .iter()
+            .map(|(n, v)| format!("{}={}", urlencoding::encode(n), urlencoding::encode(v)))
+            .collect();
+        let request = Request::post(to)
+            .header(header::HOST, &self.site.host)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.join("&")))
+            .unwrap();
+        read(self.app.request_with_cookies(request, cookies).await).await
+    }
+}
+
+async fn read(response: axum::response::Response) -> (StatusCode, HeaderMap, String) {
+    let (status, headers) = (response.status(), response.headers().clone());
+    let body = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body).into_owned();
+    (status, headers, text)
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("&#x2F;", "/")
+        .replace("&#x27;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    let end = tag[at..].find('"')? + at;
+    Some(unescaped(&tag[at..end]))
+}
+
+/// What a browser posts of `form` as it was served.
+pub fn values_of(form: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut rest = form;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        let end = rest.find('>').unwrap_or(rest.len() - 1);
+        let tag = &rest[..end];
+        let after = &rest[end + 1..];
+        let name = attribute(tag, "name").filter(|_| !tag.contains(" disabled"));
+        if let Some(name) = name {
+            if tag.starts_with("<input") {
+                let kind = attribute(tag, "type").unwrap_or_default();
+                let ticks = kind == "checkbox" || kind == "radio";
+                if kind != "submit" && (!ticks || tag.contains(" checked")) {
+                    let value = attribute(tag, "value");
+                    let default = if ticks { "on" } else { "" };
+                    found.push((name, value.unwrap_or_else(|| default.to_string())));
+                }
+            } else if tag.starts_with("<textarea") {
+                let close = after.find("</textarea>").unwrap_or(0);
+                found.push((name, unescaped(after[..close].trim_start_matches('\n'))));
+            } else if tag.starts_with("<select") {
+                let close = after.find("</select>").unwrap_or(0);
+                let options: Vec<&str> = after[..close].split("<option").skip(1).collect();
+                let chosen = options
+                    .iter()
+                    .find(|o| o.split('>').next().is_some_and(|t| t.contains("selected")))
+                    .or(options.first());
+                let value = chosen.and_then(|o| attribute(o.split('>').next()?, "value"));
+                found.push((name, value.unwrap_or_default()));
+            }
+        }
+        rest = after;
+    }
+    found
+}
+
+/// Which of [`ALL`] `text` says.
+pub fn said(text: &str) -> Vec<&'static str> {
+    ALL.into_iter()
+        .filter(|value| text.contains(value))
+        .collect()
+}

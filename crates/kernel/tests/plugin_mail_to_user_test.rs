@@ -662,6 +662,52 @@ fn the_profile_page_lists_opt_outs_and_resubscribes() {
     });
 }
 
+/// A member who wants no notifications by mail gets none from a plugin, which is told so;
+/// one whose profile says nothing of it, or who has no profile, is mailed as before.
+#[test]
+fn a_member_who_wants_no_mail_is_sent_none() {
+    common::run_test(async {
+        let fixture = capable();
+        let app = &fixture.app;
+        BUCKET_LOCK.hold().await;
+        let (user, _) = member(app, "bg11-notify").await;
+        let say = async |fields: serde_json::Value| {
+            sqlx::query("UPDATE item SET fields = $2 WHERE author_id = $1 AND kind = 4")
+                .bind(user)
+                .bind(fields)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        for (fields, sent) in [
+            (serde_json::json!({ "notify_email": true }), 1),
+            (serde_json::json!({ "notify_email": false }), 0),
+            (serde_json::json!({}), 1),
+            (serde_json::json!({ "notify_email": null }), 1),
+        ] {
+            reset_buckets(app, user).await;
+            say(fields.clone()).await;
+            let about = subject("Notify");
+            let (json, text) = mail_user(app, &user.to_string(), &about, "body").await;
+            assert_eq!(
+                messages_for(&fixture.sink, &about).len(),
+                sent,
+                "{fields}: {text}"
+            );
+            assert_eq!(json["sent"], sent == 1, "{fields}: {text}");
+        }
+        reset_buckets(app, user).await;
+        sqlx::query("DELETE FROM item WHERE author_id = $1 AND kind = 4")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let about = subject("Notify");
+        mail_user(app, &user.to_string(), &about, "body").await;
+        assert_eq!(messages_for(&fixture.sink, &about).len(), 1, "no profile");
+    });
+}
+
 /// Deleting a user deletes their preference rows.
 #[test]
 fn deleting_the_user_deletes_their_rows() {

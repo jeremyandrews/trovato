@@ -959,3 +959,163 @@ pub fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static s
         on(tenant, seen).await;
     });
 }
+
+/// Who a field of the site's profiles is shown to, in [`say_to_whom_it_is_shown`].
+const VISIBILITIES: [&str; 3] = ["public", "members", "private"];
+
+/// `shape` over the fields of `visibility` in place of the two it names; `None` when it
+/// reads another, or by an operator nobody can say the field of.
+fn over(shape: &Shape, visibility: &str) -> Option<Shape> {
+    let text = shape.definition.to_string();
+    let named = ["digest_frequency", "topics"]
+        .iter()
+        .any(|name| text.contains(&format!("\"fields.{name}\"")));
+    if !named || shape.may_fail || text.contains("custom") || text.contains("full_text_search") {
+        return None;
+    }
+    let renamed = |given: &str| {
+        given
+            .replace("digest_frequency", &format!("{visibility}_text"))
+            .replace("topics", &format!("{visibility}_tags"))
+    };
+    Some(Shape {
+        place: shape.place,
+        group: format!("{visibility}: {}", renamed(&shape.group)),
+        label: renamed(&shape.label),
+        definition: serde_json::from_str(&renamed(&text)).unwrap(),
+        exposed: serde_json::from_str(&renamed(&shape.exposed.to_string())).unwrap(),
+        args: shape.args.clone(),
+        may_fail: false,
+        reaches: None,
+    })
+}
+
+/// Which rows an answer has, in order, and the total.
+fn listed(answer: &Result<Value, String>) -> Value {
+    let answer = answer.as_ref().unwrap_or_else(|e| panic!("refused: {e}"));
+    let ids = answer["rows"].as_array().unwrap().iter();
+    json!([
+        ids.map(|row| row["id"].clone()).collect::<Vec<_>>(),
+        answer["total"]
+    ])
+}
+
+/// Run the shapes `make` lists over a public, a members' and a private field of a site's
+/// profiles, as each sort of viewer. Who is shown a field is listed what an administrator
+/// of accounts is; to anybody else no value of it makes a difference, though another
+/// field of the same profile is open to them.
+pub fn say_to_whom_it_is_shown(make: fn(Uuid, &mut Vec<Shape>)) {
+    run_test(async move {
+        let app = shared_app().await;
+        let (tenant, changing, _) = world(app, "bg11p14o").await;
+        let types = app.state.content_types();
+        for visibility in VISIBILITIES {
+            for name in ["text", "tags"] {
+                let name = format!("{visibility}_{name}");
+                on(tenant, types.add_field("profile", &name, &name, "text"))
+                    .await
+                    .unwrap();
+                on(
+                    tenant,
+                    types.set_field_setting("profile", &name, "visibility", json!(visibility)),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut made = Vec::new();
+        make(tag, &mut made);
+        let of = |visibility| made.iter().filter_map(move |s| over(s, visibility));
+        let shapes: Vec<(&str, Shape)> = VISIBILITIES
+            .into_iter()
+            .flat_map(|visibility| of(visibility).map(move |s| (visibility, s)))
+            .collect();
+        assert!(shapes.len() > 20, "{} shapes", shapes.len());
+        let held = |more: &[&str]| -> Vec<String> {
+            let all = ["access content", "access user profiles"];
+            all.iter().chain(more).map(|p| (*p).to_string()).collect()
+        };
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = held(&[]);
+        let viewers = [
+            ("a visitor", visitor, 1),
+            (
+                "a member",
+                UserContext::authenticated(Uuid::now_v7(), held(&[])),
+                2,
+            ),
+            (
+                "a manager",
+                UserContext::authenticated(Uuid::now_v7(), held(&["administer users"])),
+                3,
+            ),
+        ];
+        let mut answers: Vec<Vec<Vec<Result<Value, String>>>> = Vec::new();
+        for (text, tags) in [("aaa", json!([tag])), ("zzz", json!([other]))] {
+            let mut fields = json!({});
+            for visibility in VISIBILITIES {
+                fields[format!("{visibility}_text")] = json!(text);
+                fields[format!("{visibility}_tags")] = tags.clone();
+            }
+            hide(&app.db, &changing, &fields).await;
+            let mut of_state = Vec::new();
+            for (_, viewer, _) in &viewers {
+                let run = async {
+                    let (one, two) = shapes.split_at(shapes.len() / 2);
+                    let part = async |shapes: &[(&str, Shape)]| {
+                        let mut all = Vec::new();
+                        for (_, shape) in shapes {
+                            all.push(answer(app, shape, viewer).await);
+                        }
+                        all
+                    };
+                    let (mut a, b) = tokio::join!(part(one), part(two));
+                    a.extend(b);
+                    a
+                };
+                of_state.push(on(tenant, run).await);
+            }
+            answers.push(of_state);
+        }
+        let mut wrong: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (v, (who, _, sees)) in viewers.iter().enumerate() {
+            let mut told = BTreeSet::new();
+            for (i, (visibility, shape)) in shapes.iter().enumerate() {
+                let shown = VISIBILITIES[..*sees].contains(visibility);
+                let [one, two] = [0, 1].map(|state| listed(&answers[state][v][i]));
+                if shown {
+                    let managers = [0, 1].map(|state| listed(&answers[state][2][i]));
+                    if one != two {
+                        told.insert(*visibility);
+                    }
+                    if [&one, &two] != [&managers[0], &managers[1]] {
+                        let what = format!("{one} and {two}, not {managers:?}: {}", shape.label);
+                        wrong
+                            .entry(format!("{who} is not shown {}", shape.group))
+                            .or_default()
+                            .push(what);
+                    }
+                } else if one != two {
+                    let what = format!("{one} then {two}: {}", shape.label);
+                    wrong
+                        .entry(format!("{who} is told {}", shape.group))
+                        .or_default()
+                        .push(what);
+                }
+            }
+            assert_eq!(told.len(), *sees, "{who} is told of {told:?}");
+        }
+        let first = |which: &Vec<String>| which[0].chars().take(600).collect::<String>();
+        let lines: Vec<String> = wrong
+            .iter()
+            .map(|(group, which)| format!("{group}: {}, such as {}", which.len(), first(which)))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "of {} shapes:\n{}",
+            shapes.len(),
+            lines.join("\n")
+        );
+    });
+}
