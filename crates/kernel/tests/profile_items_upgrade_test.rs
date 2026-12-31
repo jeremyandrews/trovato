@@ -1419,3 +1419,73 @@ fn the_script_works_on_the_first_release_it_is_for() {
         }
     });
 }
+
+/// While the upgrade runs, a server of the build before it stores proposals too. One
+/// about a profile is marked as such whether it came before the column or after, and
+/// goes with the profile; one about a post is neither.
+#[test]
+fn a_proposal_the_build_before_stored_is_marked() {
+    run_test(async {
+        let scratch = trovato_test_utils::ScratchDb::create("bg11_p14_stored").await;
+        let db = scratch.pool();
+        migrate(db, Some(version_of("_tool_proposal_profile.sql")))
+            .await
+            .expect("the kernel before the column");
+        let person = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, 'ada', 'x', 'a@b.test')")
+            .bind(person)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("SELECT create_profiles(ARRAY[$1]::uuid[])")
+            .bind(person)
+            .execute(db)
+            .await
+            .unwrap();
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(person)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        let store = |id: String| async move {
+            sqlx::query(
+                "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
+                     summary, effect, created, expires) \
+                 VALUES (gen_random_uuid(), 'item_update', jsonb_build_object('id', $1::text), \
+                         $2, 'session', 'api', 'x', 'write', 1, 9999999999)",
+            )
+            .bind(id)
+            .bind(person)
+            .execute(db)
+            .await
+            .expect("the build before stores it");
+        };
+        let all = || async {
+            store(profile.to_string()).await;
+            store(profile.to_string().to_uppercase()).await;
+            store(Uuid::now_v7().to_string()).await;
+            store("no id".to_owned()).await;
+        };
+        let marked = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT count(*) FILTER (WHERE profile_id = $1), count(*) FROM tool_proposal",
+            )
+            .bind(profile)
+            .fetch_one(db)
+            .await
+            .unwrap()
+        };
+        all().await;
+        migrate(db, None).await.expect("the upgrade goes on");
+        assert_eq!(marked().await, (2, 4));
+        all().await;
+        assert_eq!(marked().await, (4, 8));
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(profile)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(marked().await, (0, 4));
+    });
+}

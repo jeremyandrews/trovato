@@ -2,14 +2,14 @@
 --
 -- What it would write is for the person and who administers accounts, so others who
 -- review proposals are not shown it, and it goes when the profile does: with the
--- account. Empty for every other proposal, and for those there are: no release
--- before this one has profiles.
+-- account. Empty for every other proposal.
 ALTER TABLE tool_proposal
     ADD COLUMN profile_id UUID REFERENCES item (id) ON DELETE CASCADE;
 
 -- Filled in here and not by the kernel: a server of the build before this one stores
 -- proposals too while the new one is rolled out.
-CREATE FUNCTION tool_proposal_names_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION tool_proposal_names_profile() RETURNS trigger LANGUAGE plpgsql
+SET search_path FROM CURRENT AS $$
 BEGIN
     IF NEW.input ->> 'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
         NEW.profile_id := (
@@ -21,3 +21,11 @@ END $$;
 
 CREATE TRIGGER tool_proposal_names_profile BEFORE INSERT ON tool_proposal
     FOR EACH ROW EXECUTE FUNCTION tool_proposal_names_profile();
+
+-- And those it stored since the accounts got their profiles.
+UPDATE tool_proposal t SET profile_id = p.id
+FROM item i JOIN item p ON p.id IN (i.id, i.host_id) AND p.kind = 4
+WHERE i.kind IN (4, 8)
+  AND i.id = CASE
+      WHEN t.input ->> 'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+      THEN (t.input ->> 'id')::uuid END;
