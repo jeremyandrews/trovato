@@ -1282,12 +1282,12 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
     });
 }
 
-/// Deleting a field of a network type waits for every site being made: a
-/// site's creation copies the network's roles with their field grants, which
-/// the deletion cannot see until the creation commits, so a deletion that
-/// went ahead would leave the field's grant on the new site's copy.
+/// Deleting a field of the main site's type waits for every site being made,
+/// whose creation copies the type and the roles together: the site's copy has the
+/// field then, and the grant over it is the site's own, which the main site's
+/// deletion does not take away.
 #[test]
-fn a_field_deleted_while_a_site_is_made_leaves_no_grant_on_its_copies() {
+fn a_field_deleted_while_a_site_is_made_waits_and_leaves_the_sites_own_grant() {
     run_test(async {
         let app = app();
         let site = seed_site("s4field").await;
@@ -1352,6 +1352,6 @@ fn a_field_deleted_while_a_site_is_made_leaves_no_grant_on_its_copies() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert!(!left, "the copy kept the deleted field's grant");
+        assert!(left, "the main site's deletion took the site's own grant");
     });
 }

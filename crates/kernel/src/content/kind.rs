@@ -319,10 +319,11 @@ pub async fn name_of(pool: &PgPool, code: i16) -> Result<Option<Cow<'static, str
     Ok(name.map(Cow::Owned))
 }
 
-/// The name of the kind of the type `item_type`: content for a type a site
-/// owns, which is never of another kind, and for a type that is not there.
+/// The name of the kind of the type `item_type` of the request's site: content
+/// for a type that is not there.
 pub async fn name_of_type(pool: &PgPool, item_type: &str) -> Result<Cow<'static, str>> {
-    let name = sqlx::query_scalar::<_, String>("SELECT kind FROM item_type WHERE type = $1")
+    let name = sqlx::query_scalar::<_, String>("SELECT kind FROM item_type_of($1, $2)")
+        .bind(crate::tenant_scope::write_tenant())
         .bind(item_type)
         .fetch_optional(pool)
         .await?;

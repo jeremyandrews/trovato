@@ -451,7 +451,6 @@ async fn holders(
     ids: &[Uuid],
     reference_types_only: bool,
 ) -> Result<Vec<Holder>> {
-    use crate::models::tenant::DEFAULT_TENANT_ID;
     let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
         "SELECT i.id, COALESCE(o.type, i.type), i.fields, i.tenant_id FROM item i \
          LEFT JOIN item o ON o.id = i.host_id AND i.kind = 8 \
@@ -466,9 +465,9 @@ async fn holders(
         if let std::collections::hash_map::Entry::Vacant(slot) =
             definitions.entry((*tenant, item_type.clone()))
         {
-            let site = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
             slot.insert(
-                crate::content::file_refs::load_field_definitions_on(conn, item_type, site).await?,
+                crate::content::file_refs::load_field_definitions_on(conn, item_type, *tenant)
+                    .await?,
             );
         }
     }

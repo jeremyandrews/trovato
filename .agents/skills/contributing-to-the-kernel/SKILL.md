@@ -33,8 +33,12 @@ a line.
   Redis, files, the WASM host or the HTTP surface (`docs/testing-pyramid.md`).
 - A new file in `crates/kernel/tests/` needs no list: CI finds it and gives it
   to a shard (`docs/testing-ci.md`, "Where a new test goes").
-- One test over 30 s fails CI, and so does a target, shard or suite over its
-  budget in `.config/ci-budgets.txt` (`docs/testing-ci.md`, "The budgets").
+- A test over 30 s, or a target over its limit in `.config/ci-budgets.txt`,
+  warns. It fails CI when your change touches its file and it is more than 10%
+  over, and up to that you owe a follow-up pull request that makes it faster.
+  The suite over its cap fails every pull request (`docs/testing-ci.md`, "The
+  budgets"). Never raise a number there, or write the owner's approval, on
+  your own: make tests faster, or stop and ask.
 
 ## The shared test database
 

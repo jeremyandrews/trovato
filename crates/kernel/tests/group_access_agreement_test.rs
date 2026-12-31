@@ -41,7 +41,7 @@ use trovato_kernel::group::{
     GroupContentType, GroupDecision, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, Item, ItemType};
+use trovato_kernel::models::{CreateItem, Item};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -281,7 +281,7 @@ fn group_rule_check_and_predicate_agree() {
                     failed.push(format!("delete items: {e}"));
                 }
                 for t in &types {
-                    if let Err(e) = ItemType::delete(&db, t).await {
+                    if let Err(e) = common::remove_type(&db, t).await {
                         failed.push(format!("delete item type {t}: {e:#}"));
                     }
                 }
@@ -703,7 +703,7 @@ fn group_agreement_fixture_leaves_nothing() {
             .await
             .expect("delete group item");
         groups.delete_type(&gt).await.expect("delete type");
-        ItemType::delete(&app.db, &gt)
+        common::remove_type(&app.db, &gt)
             .await
             .expect("delete item type");
 
@@ -881,7 +881,7 @@ mod every_listing_surface {
                             .await
                             .ok();
                         for t in &types {
-                            let _ = ItemType::delete(&db, t).await;
+                            let _ = common::remove_type(&db, t).await;
                         }
                         let users: Vec<Uuid> = made.lock().unwrap().clone();
                         sqlx::query("DELETE FROM item WHERE author_id = ANY($1)")
@@ -1488,7 +1488,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_sites() {
                     sqlx::query(sql).bind(&sites).execute(&db).await.ok();
                 }
                 for t in &types {
-                    ItemType::delete(&db, t).await.ok();
+                    common::remove_type(&db, t).await.ok();
                 }
                 let left: i64 = sqlx::query_scalar(
                     "SELECT (SELECT COUNT(*) FROM item WHERE type = ANY($1)) \
@@ -1510,6 +1510,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_sites() {
             .create(&doc, "BG4k doc", None, serde_json::json!({ "fields": [] }))
             .await
             .expect("create doc type");
+        common::ship_type(&app.db, &doc).await;
         let content = vec![GroupContentType {
             item_type: doc.clone(),
             cardinality: 2,

@@ -87,6 +87,9 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 # "Test the timing scripts" step). No database, no build.
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
+# No time limit, baseline or cap is raised without the owner's approval
+# (mirrors CI: the Format job; B575ch). Needs origin/main.
+run_check "No raised time limits" ./scripts/ci-check-budget-raises.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
 run_check "Lean install script" ./scripts/ci-lean-install-test.sh
 # The flake lint (mirrors CI: the Flake gate job's first step; B575n, in Rust

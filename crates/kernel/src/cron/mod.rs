@@ -2284,6 +2284,22 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "comment delete queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "search_vectors",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_search_vectors(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
+                    if stats.total() > 0 || stats.errors > 0 {
+                        tasks_run.push(format!("search_vectors: {}", stats.total()));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "search vector queue drain failed"),
+                None => {}
+            }
         }
         // Exports nobody downloaded in time lose their parts. Not a queue
         // drain, so it runs whoever owns the drains.
@@ -3096,6 +3112,54 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Build the search vectors an upgrade left to do later: the native consumer
+    /// arm for [`crate::services::catalogue_split::VECTORS_PLUGIN`], claimed as
+    /// the comment deletes are, each job one type of the site it was queued for.
+    ///
+    /// # Errors
+    ///
+    /// A failed claim. A failed job is retried by the queue.
+    pub async fn drain_search_vectors(&self) -> Result<QueueDrainStats> {
+        use crate::services::catalogue_split::{VECTORS_PLUGIN, VECTORS_QUEUE, rebuild_vectors};
+        let mut stats = QueueDrainStats::default();
+        if let Err(e) = self.reap_exhausted_jobs(VECTORS_PLUGIN).await {
+            warn!(error = %e, "failed to reap exhausted search vector queue items");
+        }
+        let mut processed: i64 = 0;
+        while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
+            let claimed = self.claim_batch(VECTORS_PLUGIN, VECTORS_QUEUE, 1).await?;
+            if claimed.is_empty() {
+                break;
+            }
+            processed += claimed.len() as i64;
+            for job in claimed {
+                let tenant = job.tenant_id;
+                let done = crate::tenant_scope::for_job(
+                    tenant,
+                    Box::pin(rebuild_vectors(&self.pool, tenant, &job.payload)),
+                )
+                .await;
+                let outcome = match done {
+                    Ok(()) => mark_job_succeeded(&self.pool, job.id)
+                        .await
+                        .map(|()| JobOutcome::Succeeded),
+                    Err(e) => {
+                        let err = format!("search vector job failed: {e:#}");
+                        mark_job_failed(&self.pool, &job, VECTORS_PLUGIN, &err).await
+                    }
+                };
+                match outcome {
+                    Ok(outcome) => stats.record(outcome),
+                    Err(e) => {
+                        warn!(error = %e, "search vector job bookkeeping failed");
+                        stats.errors += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Delete the parts of gather exports that expired or were downloaded.
     /// Returns how many exports lost their parts. A no-op when no executor is
     /// wired.
@@ -3477,6 +3541,10 @@ impl CronService {
             // And the deletes of large comment threads (BG11 part 8).
             if let Err(e) = self.drain_comment_deletes().await {
                 warn!(error = %e, "queue-runner comment delete drain failed");
+            }
+            // And the search vectors an upgrade left to do (BG57 part S5).
+            if let Err(e) = self.drain_search_vectors().await {
+                warn!(error = %e, "queue-runner search vector drain failed");
             }
         }
     }

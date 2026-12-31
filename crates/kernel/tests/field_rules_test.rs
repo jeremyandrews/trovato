@@ -921,7 +921,7 @@ fn a_type_save_refuses_rules_it_cannot_hold() {
                 .update(&good, "Good", None, patch)
                 .await;
             assert!(updated.is_err(), "{case}: the type edit must be refused");
-            let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(&good)
                 .fetch_one(&app.db)
                 .await
@@ -944,12 +944,11 @@ fn deleting_a_field_a_rule_names_is_refused() {
         ]);
         let note = rules_type(app, "fr_del", fields, title_or_body()).await;
         let names = |app: &'static TestApp, note: String| async move {
-            let settings: Value =
-                sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
-                    .bind(&note)
-                    .fetch_one(&app.db)
-                    .await
-                    .unwrap();
+            let settings: Value = sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
+                .bind(&note)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
             settings["fields"]
                 .as_array()
                 .unwrap()

@@ -122,7 +122,7 @@ fn plugin_registration_writes_the_canonical_settings_shape() {
         register_through_the_real_writer(app).await;
 
         let settings: serde_json::Value =
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(TYPE)
                 .fetch_one(&app.db)
                 .await
@@ -374,7 +374,7 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
             .expect("apply the normalization migration");
 
         let settings: serde_json::Value =
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(scratch_name)
                 .fetch_one(&mut *tx)
                 .await
@@ -406,7 +406,7 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
 /// Read `blog`'s `settings` column as the database stores it, both as text (for
 /// byte comparison between boots) and as a value.
 async fn site_settings(app: &TestApp) -> (String, serde_json::Value) {
-    let text: String = sqlx::query_scalar("SELECT settings::text FROM item_type WHERE type = $1")
+    let text: String = sqlx::query_scalar("SELECT settings::text FROM item_type_of(NULL, $1)")
         .bind(TYPE)
         .fetch_one(&app.db)
         .await
@@ -618,7 +618,7 @@ fn plugin_registration_keeps_an_admin_title_label() {
         register_through_the_real_writer(app).await;
 
         let column: Option<String> =
-            sqlx::query_scalar("SELECT title_label FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT title_label FROM item_type_of(NULL, $1)")
                 .bind(TYPE)
                 .fetch_one(&app.db)
                 .await

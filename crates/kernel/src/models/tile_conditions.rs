@@ -361,8 +361,7 @@ impl GivenConditions {
             ),
             (
                 "item_types",
-                "SELECT type::text FROM item_type WHERE kind = 'content' AND type = ANY($2) \
-                 UNION SELECT type::text FROM site_item_type WHERE tenant_id = $1 AND type = ANY($2)",
+                "SELECT type FROM item_types_of($1) WHERE kind = 'content' AND type = ANY($2)",
                 &conditions.item_types,
                 &stored.item_types,
                 "There is no content type named {name} here.",

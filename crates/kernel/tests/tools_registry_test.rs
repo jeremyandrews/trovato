@@ -139,6 +139,7 @@ fn the_kernel_registers_every_operation() {
         "category_list",
         "category_list_tags",
         "content_type_list",
+        "content_type_restore",
         "field_access_set",
         "image_set_create",
         "image_set_delete",

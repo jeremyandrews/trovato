@@ -224,6 +224,108 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
     })
 }
 
+/// The table a plugin reads the item types from, whatever its site reads.
+const ITEM_TYPE: &str = "item_type";
+
+/// `sql` with every read of `item_type` answered by the types `site` reads (its
+/// own, else the catalogue's, and the main site's templates there), through the
+/// database function `item_types_of`, which has the table's columns; `None` when
+/// it names no such table. On the main site too: its own copy of a type is not
+/// in the table.
+///
+/// # Errors
+///
+/// A [`ScopeRefusal`] when the statement cannot be read or written back.
+pub fn read_types_of(sql: &str, site: Uuid) -> Result<Option<String>, ScopeRefusal> {
+    if !sql.to_ascii_lowercase().contains(ITEM_TYPE) {
+        return Ok(None);
+    }
+    let mut statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|e| ScopeRefusal::Unparseable(e.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or(ScopeRefusal::Unsupported("no statement"))?;
+    let mut types = TypesOfSite {
+        site,
+        replaced: false,
+    };
+    if let ControlFlow::Break(refusal) = VisitMut::visit(&mut statement, &mut types) {
+        return Err(refusal);
+    }
+    if !types.replaced {
+        return Ok(None);
+    }
+    let printed = statement.to_string();
+    if !super::sql_guard::reads_as(&printed, &statement) {
+        return Err(ScopeRefusal::PrintsDifferently);
+    }
+    Ok(Some(printed))
+}
+
+/// What stands for the table `item_type` where `site`'s types are read. The
+/// site is a [`Uuid`], whose printed form is hex and hyphens.
+fn types_of(site: Uuid) -> String {
+    format!("item_types_of('{site}'::uuid) AS {ITEM_TYPE}")
+}
+
+/// What a structured select over `table` reads instead of it: `site`'s types
+/// for the item types ([`read_types_of`]), `None` for any other table.
+pub fn types_table(table: &str, site: Uuid) -> Option<String> {
+    table
+        .eq_ignore_ascii_case(ITEM_TYPE)
+        .then(|| types_of(site))
+}
+
+/// The visitor of [`read_types_of`].
+struct TypesOfSite {
+    site: Uuid,
+    replaced: bool,
+}
+
+impl VisitorMut for TypesOfSite {
+    type Break = ScopeRefusal;
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
+        let TableFactor::Table {
+            name, alias, args, ..
+        } = factor
+        else {
+            return ControlFlow::Continue(());
+        };
+        if args.is_some() || bare(name).as_deref() != Some(ITEM_TYPE) {
+            return ControlFlow::Continue(());
+        }
+        let alias = alias.take();
+        let text = types_of(self.site);
+        let read = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&text)
+            .and_then(|mut parser| parser.parse_table_factor());
+        *factor = match read {
+            Ok(read) => read,
+            Err(e) => return ControlFlow::Break(ScopeRefusal::Unparseable(e.to_string())),
+        };
+        if let (TableFactor::Table { alias: named, .. }, Some(alias)) = (factor, alias) {
+            *named = Some(alias);
+        }
+        self.replaced = true;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let hidden = query.with.as_ref().is_some_and(|with| {
+            with.cte_tables
+                .iter()
+                .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(ITEM_TYPE))
+        });
+        if hidden {
+            return ControlFlow::Break(ScopeRefusal::Unsupported(
+                "a WITH query named as the item type table",
+            ));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Finds what hides a table from the relation walk: a `TABLE name` command,
 /// and `ts_stat`, which runs the SQL text it is given.
 struct TableFinder;

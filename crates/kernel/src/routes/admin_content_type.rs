@@ -21,6 +21,7 @@ use crate::search::SearchSwitches;
 use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
+use crate::tools::content_type_ops;
 
 use super::admin_form;
 use super::admin_type_rules::{Action as RulesAction, TypeRulesForm};
@@ -70,6 +71,9 @@ const CONTENT_TYPE_FORM_ID: &str = "content_type_form";
 
 /// The form id of the field edit form.
 const FIELD_EDIT_FORM_ID: &str = "field_edit_form";
+
+/// The form id of the confirmation that puts a type back as shipped.
+const TYPE_RESTORE_FORM_ID: &str = "type_restore_form";
 
 /// The form id of the field delete confirmation.
 const FIELD_DELETE_FORM_ID: &str = "field_delete_form";
@@ -750,9 +754,15 @@ async fn list_content_types(State(state): State<AppState>, session: Session) -> 
     }
 
     let content_types = state.content_types().list_all().await;
+    let changed: Vec<&str> = content_types
+        .iter()
+        .map(|t| t.machine_name.as_str())
+        .filter(|name| state.content_types().is_changed(name))
+        .collect();
 
     let mut context = tera::Context::new();
     context.insert("content_types", &content_types);
+    context.insert("changed", &changed);
     context.insert("path", "/admin/structure/types");
 
     render_admin_template(
@@ -842,9 +852,11 @@ async fn render_content_type_form(
         Ok(html) => html,
         Err(response) => return response,
     };
+    let restore = editing.filter(|name| state.content_types().is_changed(name));
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
     context.insert("editing", &editing.is_some());
+    context.insert("restore", &restore);
     context.insert("values", values);
     context.insert("form", &form_html);
     context.insert("path", &action);
@@ -1242,11 +1254,11 @@ async fn edit_content_type_submit(
             tracing::info!(machine_name = %type_name, "content type updated");
             // `has_page` takes a type's items out of search and the sitemap
             // (or back in): only when it changed, recompute the type's vectors
-            // and queue it for the Pagefind index (`reindex_bundle` does both),
+            // and queue it for the Pagefind index (`reindex_own_type` does both),
             // as a search switches save does. Any other edit leaves the index
             // alone.
             if had_page != form.has_page.is_some()
-                && let Err(e) = state.search().reindex_bundle(&type_name).await
+                && let Err(e) = state.search().reindex_own_type(&type_name).await
             {
                 tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
             }
@@ -1296,6 +1308,117 @@ async fn edit_content_type_submit(
             render_server_error("Failed to update content type.")
         }
     }
+}
+
+// =============================================================================
+// Put a type back as shipped
+// =============================================================================
+
+/// The address of the page that puts `type_name` back.
+fn restore_path(type_name: &str) -> String {
+    format!("/admin/structure/types/{type_name}/restore")
+}
+
+/// Ask before putting a changed type back as shipped.
+///
+/// GET /admin/structure/types/{type}/restore
+async fn restore_type_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+) -> Response {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let going = match content_type_ops::restore_changes(&state, &type_name).await {
+        Ok(Some(going)) => going,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to compare the type with what is shipped");
+            return render_server_error("Failed to load the content type.");
+        }
+    };
+    let path = restore_path(&type_name);
+    let form = crate::form::Form::new(TYPE_RESTORE_FORM_ID)
+        .action(path.clone())
+        .element(
+            "op",
+            FormElement::submit("Put back as shipped")
+                .attribute("class", "button--danger")
+                .weight(10),
+        );
+    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let mut context = tera::Context::new();
+    context.insert("type_name", &type_name);
+    context.insert("going", &going);
+    context.insert("form", &form_html);
+    context.insert("path", &path);
+    render_admin_template(&state, &viewer, "admin/content-type-restore.html", context).await
+}
+
+/// Put a changed type back as shipped, through the tool
+/// [`CONTENT_TYPE_RESTORE`](content_type_ops::CONTENT_TYPE_RESTORE).
+///
+/// POST /admin/structure/types/{type}/restore
+async fn restore_type_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        TYPE_RESTORE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    let output = match super::web_tool::run(
+        &state,
+        user.id,
+        content_type_ops::CONTENT_TYPE_RESTORE,
+        serde_json::json!({ "content_type": type_name }),
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(error @ crate::tools::ToolError::Internal) => {
+            return super::web_tool::failure(&error, "The content type could not be put back.");
+        }
+        Err(error) => {
+            return super::web_tool::refusal(&error, "You cannot put this content type back.");
+        }
+    };
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
+        return render_server_error(
+            "The content type was put back, but the search index could not be rebuilt.",
+        );
+    }
+    super::flash::set(
+        &session,
+        super::flash::Level::Status,
+        "The content type is as shipped again.",
+    )
+    .await;
+    Redirect::to(&format!("/admin/structure/types/{type_name}/edit")).into_response()
 }
 
 // =============================================================================
@@ -2210,7 +2333,7 @@ async fn held_values(
     let (count, first) = translation::values_held(
         &mut conn,
         type_name,
-        crate::tenant_scope::site_host_tenant(),
+        crate::tenant_scope::write_tenant(),
         &field.field_name,
         (Part::of(field), after),
         HELD_SHOWN,
@@ -3020,7 +3143,7 @@ async fn edit_field_submit(
         Ok(labels_changed) => {
             // A List label renamed or removed: the stored search text of the
             // type's items still holds the old label until it is recomputed.
-            if labels_changed && let Err(e) = state.search().reindex_bundle(&type_name).await {
+            if labels_changed && let Err(e) = state.search().reindex_own_type(&type_name).await {
                 tracing::error!(error = %e, content_type = %type_name, "failed to reindex after a list label change");
             }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -3077,8 +3200,7 @@ async fn edit_field_submit(
 /// constraints, as now set, refuse: each judged as a new value would be
 /// ([`crate::content::constraints::check`]), an empty one not counted. An item
 /// counts once, for a value of its own or of a published translation that is
-/// shown instead of it. On a site's host the site's items alone; elsewhere
-/// every item of the type, which a network type has on every site.
+/// shown instead of it. The items of the request's site, whose type it is.
 async fn count_breaking(
     state: &AppState,
     type_name: &str,
@@ -3086,28 +3208,17 @@ async fn count_breaking(
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
     const VALUES: &str = "SELECT id, fields -> $2 FROM item \
-           WHERE type = $1 AND jsonb_exists(fields, $2) \
-         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
-           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
-           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2)";
-    const SITE_VALUES: &str = "SELECT id, fields -> $2 FROM item \
            WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $4 \
          UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
            JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
            WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2) AND i.tenant_id = $4";
     let each =
         crate::content::translation::Part::of(field) == crate::content::translation::Part::Whole;
-    let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_as::<_, (Uuid, serde_json::Value)>(SITE_VALUES)
-            .bind(type_name)
-            .bind(&field.field_name)
-            .bind(each)
-            .bind(site),
-        None => sqlx::query_as::<_, (Uuid, serde_json::Value)>(VALUES)
-            .bind(type_name)
-            .bind(&field.field_name)
-            .bind(each),
-    };
+    let query = sqlx::query_as::<_, (Uuid, serde_json::Value)>(VALUES)
+        .bind(type_name)
+        .bind(&field.field_name)
+        .bind(each)
+        .bind(crate::tenant_scope::write_tenant());
     let mut rows = query.fetch(state.db());
     let mut breaking = std::collections::HashSet::new();
     while let Some(row) = rows.next().await {
@@ -3157,8 +3268,7 @@ fn title_tightened(
 /// How many stored items of `type_name` have a title `rules` (the title's
 /// constraints) refuse, each judged as a new title would be
 /// ([`crate::content::rules::check`]). An item counts once, for its own title
-/// or that of a published translation. On a site's host the site's items
-/// alone; elsewhere every item of the type.
+/// or that of a published translation. The items of the request's site.
 async fn count_breaking_titles(
     state: &AppState,
     type_name: &str,
@@ -3166,20 +3276,13 @@ async fn count_breaking_titles(
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
     // A translation without a title shows the original's.
-    const TITLES: &str = "SELECT id, title FROM item WHERE type = $1 \
-         UNION ALL SELECT i.id, t.title FROM item i \
-           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
-           WHERE i.type = $1 AND t.title <> ''";
-    const SITE_TITLES: &str = "SELECT id, title FROM item WHERE type = $1 AND tenant_id = $2 \
+    const TITLES: &str = "SELECT id, title FROM item WHERE type = $1 AND tenant_id = $2 \
          UNION ALL SELECT i.id, t.title FROM item i \
            JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
            WHERE i.type = $1 AND i.tenant_id = $2 AND t.title <> ''";
-    let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_as::<_, (Uuid, String)>(SITE_TITLES)
-            .bind(type_name)
-            .bind(site),
-        None => sqlx::query_as::<_, (Uuid, String)>(TITLES).bind(type_name),
-    };
+    let query = sqlx::query_as::<_, (Uuid, String)>(TITLES)
+        .bind(type_name)
+        .bind(crate::tenant_scope::write_tenant());
     let empty = serde_json::Value::Object(serde_json::Map::new());
     let mut rows = query.fetch(state.db());
     let mut breaking = std::collections::HashSet::new();
@@ -3673,12 +3776,17 @@ async fn save_search_switches(
         return render_server_error("The search settings could not be saved.");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if let Err(e) = state.search().reindex_bundle(&type_name).await {
+    if let Err(e) = state.search().reindex_own_type(&type_name).await {
         tracing::error!(error = %e, content_type = %type_name, "failed to reindex after search switches");
     }
     // Every page of the type may change, or leave the index: queue them all.
-    if let Err(e) =
-        crate::search::index_queue::enqueue_type(state.db(), &type_name, "type_settings").await
+    if let Err(e) = crate::search::index_queue::enqueue_type(
+        state.db(),
+        Some(crate::tenant_scope::write_tenant()),
+        &type_name,
+        "type_settings",
+    )
+    .await
     {
         tracing::error!(error = %e, content_type = %type_name, "failed to queue the type for the search index");
     }
@@ -4120,6 +4228,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/structure/types/{type}/edit",
             get(edit_content_type_form).post(edit_content_type_submit.erased()),
+        )
+        .route(
+            "/admin/structure/types/{type}/restore",
+            get(restore_type_form).post(restore_type_submit),
         )
         .route("/admin/structure/types/{type}/fields", get(manage_fields))
         .route("/admin/structure/types/{type}/fields/add", post(add_field))

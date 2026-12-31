@@ -93,4 +93,6 @@ pub use record_type::{
     CATEGORY_TERM_RECORD_TYPE, RecordTypeDef, RecordTypeLoadError, RecordTypeRegistry,
     category_term_record_type,
 };
+pub(crate) use type_registry::definitions_of;
+pub(crate) use type_registry::normalize_label;
 pub use type_registry::{AddFieldError, ContentTypeRegistry, CreateContentTypeError, FieldEdit};
