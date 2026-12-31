@@ -2380,7 +2380,7 @@ impl GatherService {
                     &mut tx,
                     items,
                     &viewer,
-                    crosses_sites(builder.definition()),
+                    &builder,
                     &mut rows,
                     is_star,
                     &field_map,
@@ -3308,7 +3308,7 @@ impl GatherService {
             tx,
             items,
             viewer,
-            crosses_sites(builder.definition()),
+            builder,
             &mut visible,
             is_star,
             field_map,
@@ -3487,7 +3487,7 @@ impl GatherService {
                 tx,
                 items,
                 viewer,
-                crosses_sites(builder.definition()),
+                builder,
                 &mut visible,
                 is_star,
                 field_map,
@@ -3749,7 +3749,7 @@ impl GatherService {
     /// projection of the whole `fields` column is filtered like `item.*`: its
     /// nested object loses the denied keys.
     ///
-    /// Of a comment in a listing of `every_site` no field but its own is shown to
+    /// Of a comment in a listing of every site no field but its own is shown to
     /// anyone but an administrator of the network
     /// ([`Self::hidden_comment_fields`]).
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
@@ -3758,7 +3758,7 @@ impl GatherService {
         db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
-        every_site: bool,
+        builder: &GatherQueryBuilder,
         page: &mut access::ItemRows,
         is_star: bool,
         field_map: &[(String, String)],
@@ -3785,22 +3785,12 @@ impl GatherService {
         let mut decisions = items
             .field_access_decisions_page_on(db, viewer, &asked, "view")
             .await;
-        if every_site {
+        if crosses_sites(builder.definition()) {
             // An administrator of the network is shown the fields the site's own
             // type of the name may have, which the types of this request do not.
-            let any_type = if viewer.is_network_admin()
-                && page
-                    .items
-                    .iter()
-                    .any(|i| i.kind == crate::content::kind::COMMENT_CODE)
-            {
-                self.added_comment_fields(true).await.unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "the added fields of comments are withheld");
-                    Default::default()
-                })
-            } else {
-                Default::default()
-            };
+            // The builder has them: they are not read again, which would take a
+            // second connection while this one is held.
+            let sees_all = viewer.is_network_admin();
             let comments = page
                 .items
                 .iter()
@@ -3809,7 +3799,7 @@ impl GatherService {
                 decisions.iter_mut().zip(&asked).zip(comments)
             {
                 for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
-                    let shown = any_type.get(item_type).is_some_and(|f| f.contains(name));
+                    let shown = sees_all && builder.a_comment_type_adds(item_type, name);
                     decided.insert(name.clone(), shown);
                 }
             }

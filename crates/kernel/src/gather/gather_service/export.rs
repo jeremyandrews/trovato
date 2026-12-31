@@ -269,8 +269,8 @@ impl GatherService {
             &mut tx,
             items,
             &plan.viewer,
-            // An export of every site's rows is refused.
-            false,
+            // Never of every site's rows: such an export is refused.
+            &plan.builder,
             &mut kept,
             plan.is_star,
             &plan.field_map,

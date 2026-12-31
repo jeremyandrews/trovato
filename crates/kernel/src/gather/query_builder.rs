@@ -1249,6 +1249,13 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
+    /// Whether a comment type `item_type` this gather reads adds the field `name`.
+    pub(crate) fn a_comment_type_adds(&self, item_type: &str, name: &str) -> bool {
+        self.added_comment_fields
+            .get(item_type)
+            .is_some_and(|fields| fields.iter().any(|f| f == name))
+    }
+
     /// That a row of `table` is a comment whose type has no field of the name
     /// `read` reads; `None` where no row is one: of a column, of a field every
     /// comment has, of a table that holds no comments.
