@@ -763,7 +763,7 @@ fn a_component_file_still_cannot_use_a_display_kind() {
     assert!(
         format!("{err:#}").contains(
             "unknown type 'spacing' (expected text, rich_text, number, heading_level, url, image, \
-             link, select, boolean, list or reference)"
+             link, select, boolean, list, reference or lens)"
         ),
         "{err:#}"
     );

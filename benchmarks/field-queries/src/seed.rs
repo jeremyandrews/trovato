@@ -730,23 +730,29 @@ pub async fn seed(pool: &PgPool, opts: SeedOptions) -> Result<Vec<(String, f64)>
     .execute(pool)
     .await
     .context("category")?;
+    // Tag items (BG11 part 13), each with its one revision: the foreign keys
+    // between them are checked at the end of the statement.
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug) \
-         SELECT {id}, '{TAG_CATEGORY}', 'Topic ' || n, 0, {NOW}, {NOW}, 'bench-topic-' || n \
-         FROM generate_series(1, {TAGS}) n ON CONFLICT DO NOTHING",
-        id = id_sql(seed, "tag", "n")
+        "WITH rows AS ( \
+           SELECT {id} AS id, {rev} AS rev, 'Topic ' || n AS title, \
+                  jsonb_build_object('weight', 0, 'slug', 'bench-topic-' || n) AS fields \
+           FROM generate_series(1, {TAGS}) n \
+           WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = {id}) \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, '00000000-0000-0000-0000-000000000000', title, 1, fields, {NOW}, \
+                  'seeded' FROM rows \
+         ) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, fields, language, item_group_id, category_id) \
+         SELECT id, rev, 'tag', title, '00000000-0000-0000-0000-000000000000', 1, {NOW}, {NOW}, \
+                fields, 'en', id, '{TAG_CATEGORY}' FROM rows",
+        id = id_sql(seed, "tag", "n"),
+        rev = id_sql(seed, "tag_rev", "n"),
     )))
     .execute(pool)
     .await
     .context("tags")?;
-    sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO category_tag_hierarchy (tag_id, parent_id) \
-         SELECT {id}, NULL FROM generate_series(1, {TAGS}) n ON CONFLICT DO NOTHING",
-        id = id_sql(seed, "tag", "n")
-    )))
-    .execute(pool)
-    .await
-    .context("tag hierarchy")?;
 
     // Item types.
     let main = main_fields(seed, opts.other_items);

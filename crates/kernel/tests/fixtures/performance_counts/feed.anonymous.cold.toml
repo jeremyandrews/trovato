@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["feed.anonymous.cold".statements."select:category_tag:5621d87a"]
+["feed.anonymous.cold".statements."select:category_tag_rows:404f40e0"]
 count = 1
-sql = "select id, label from category_tag where id = any($?)"
+sql = "select id, label from category_tag_rows where id = any($?)"
 
 ["feed.anonymous.cold".statements."select:item:076749da"]
 count = 1

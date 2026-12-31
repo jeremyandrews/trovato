@@ -1,0 +1,53 @@
+{
+  "items": [
+    {
+      "description": null,
+      "id": "0b110001-0000-0000-0000-000000000005",
+      "slug": null,
+      "title": "Epsilon",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000005",
+      "weight": -1
+    },
+    {
+      "description": "The root",
+      "id": "0b110001-0000-0000-0000-000000000001",
+      "slug": "alpha",
+      "title": "Alpha",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000001",
+      "weight": 0
+    },
+    {
+      "description": null,
+      "id": "0b110001-0000-0000-0000-000000000006",
+      "slug": "site-topic",
+      "title": "Site topic",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000006",
+      "weight": 0
+    },
+    {
+      "description": null,
+      "id": "0b110001-0000-0000-0000-000000000002",
+      "slug": "beta",
+      "title": "Beta",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000002",
+      "weight": 1
+    },
+    {
+      "description": "Second",
+      "id": "0b110001-0000-0000-0000-000000000003",
+      "slug": "gamma",
+      "title": "Gamma",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000003",
+      "weight": 2
+    },
+    {
+      "description": null,
+      "id": "0b110001-0000-0000-0000-000000000004",
+      "slug": "delta",
+      "title": "Delta",
+      "url": "/api/v1/tag/0b110001-0000-0000-0000-000000000004",
+      "weight": 3
+    }
+  ],
+  "total": 6
+}

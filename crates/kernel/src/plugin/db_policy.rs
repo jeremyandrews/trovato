@@ -323,7 +323,9 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
     // Test plugins. `test_db_batch` is the name `plugin_db_batch_test` gives
     // its probe: a batch that writes a kernel table whose cache must clear.
     (names::TEST_DB_BATCH, "lens_config", TableAccess::Write),
-    // Whether a tag's row is there when its tap runs.
+    // Whether a tag's row is there when its tap runs: a tag item's (BG11 part
+    // 13), or a workflow stage's, which stays a row of `category_tag`.
+    (names::TEST_LIFECYCLE_TAPS, "item", TableAccess::Read),
     (
         names::TEST_LIFECYCLE_TAPS,
         "category_tag",
