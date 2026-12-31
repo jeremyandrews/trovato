@@ -118,37 +118,46 @@ async fn submit(
 }
 
 async fn links_to(app: &TestApp, id: Uuid) -> Vec<(String, String, i32)> {
-    sqlx::query_as("SELECT menu_name, title, weight FROM menu_link WHERE path = $1")
-        .bind(format!("/item/{id}"))
-        .fetch_all(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT menu_name, title, weight FROM {links} l WHERE path = $1",
+    ))
+    .bind(format!("/item/{id}"))
+    .fetch_all(&app.db)
+    .await
+    .unwrap()
 }
 
 async fn link_row(app: &TestApp, id: Uuid) -> (String, Option<Uuid>, Uuid, i64) {
-    sqlx::query_as("SELECT menu_name, parent_id, stage_id, changed FROM menu_link WHERE id = $1")
-        .bind(id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_as(common::menu_links::sql(
+        "SELECT menu_name, parent_id, stage_id, changed FROM {links} l WHERE id = $1",
+    ))
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 fn forget(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         let path = format!("/item/{id}");
-        let _ = sqlx::query("DELETE FROM menu_link WHERE path = $1")
+        sqlx::query(common::menu_links::sql(
+            "DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = $1)",
+        ))
+        .bind(&path)
+        .execute(&pool)
+        .await
+        .expect("remove the links");
+        sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(&path)
             .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(&path)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .await
+            .expect("remove the page's address");
+        sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the page");
         trovato_kernel::menu::invalidate_config_menus();
     });
 }
@@ -180,10 +189,11 @@ async fn other_link(
     let pool = app.db.clone();
     let id = link.id;
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
         trovato_kernel::menu::invalidate_config_menus();
     });
     id
@@ -211,7 +221,7 @@ async fn page_with_link(app: &TestApp, cookies: &str, title: &str, fields: &str)
         ),
     )
     .await;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
         .bind(title)
         .fetch_one(&app.db)
         .await
@@ -221,11 +231,13 @@ async fn page_with_link(app: &TestApp, cookies: &str, title: &str, fields: &str)
 }
 
 async fn item_link_id(app: &TestApp, id: Uuid) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM menu_link WHERE path = $1")
-        .bind(format!("/item/{id}"))
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT id FROM {links} l WHERE path = $1",
+    ))
+    .bind(format!("/item/{id}"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 /// A page saved with "Provide a menu link" is in the main menu; the edit form
@@ -498,6 +510,69 @@ fn a_menu_change_that_cannot_be_made_leaves_the_link_and_says_so() {
     });
 }
 
+/// A menu that has all the levels it may have takes no link under its deepest: the
+/// page is saved, and the person is told why it has no menu link.
+#[test]
+fn a_menu_at_its_limit_says_so_on_the_item_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app, "bg15u_menu_limit").await;
+        let tag = tag();
+        let first = other_link(
+            app,
+            "footer",
+            &format!("/bg15u-limit-{tag}-1"),
+            &format!("Level 1 {tag}"),
+            None,
+            0,
+        )
+        .await;
+        let levels: i32 = sqlx::query_scalar(
+            "SELECT max_depth FROM menu WHERE name = 'footer' \
+             AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let mut parent = Some(first);
+        for level in 2..=levels {
+            let link = other_link(
+                app,
+                "footer",
+                &format!("/bg15u-limit-{tag}-{level}"),
+                &format!("Level {level} {tag}"),
+                parent,
+                0,
+            )
+            .await;
+            parent = Some(link);
+        }
+        let title = format!("BG15u menu limit {tag}");
+        let (_, landing) = submit(
+            app,
+            &cookies,
+            "/item/add/page",
+            &format!(
+                "title={}&status=1&_status_rendered=1&menu_enabled=1&menu_parent=footer%3A{}",
+                urlencoding::encode(&title),
+                parent.expect("a menu has a level")
+            ),
+        )
+        .await;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .expect("the page is saved");
+        forget(app, id);
+        assert!(links_to(app, id).await.is_empty());
+        assert!(
+            landing.contains(&format!("the {levels} levels this menu has")),
+            "the reason is not given: {landing}"
+        );
+    });
+}
+
 /// The save changes only the link the form showed: a link added while the
 /// form was open is not removed by its unchecked box.
 #[test]
@@ -517,7 +592,7 @@ fn a_link_added_while_the_form_was_open_is_left_alone() {
             ),
         )
         .await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
             .bind(&title)
             .fetch_one(&app.db)
             .await
@@ -553,6 +628,85 @@ fn a_link_added_while_the_form_was_open_is_left_alone() {
     });
 }
 
+/// A link written as the item's address leads to the item, and is not the link the
+/// form shows: the form's own is written `/item/{id}`. Saving leaves it alone.
+#[test]
+fn a_link_written_as_an_address_is_not_the_forms_own() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app, "bg15u_menu_address").await;
+        let tag = tag();
+        let title = format!("BG15u address {tag}");
+        submit(
+            app,
+            &cookies,
+            "/item/add/page",
+            &format!(
+                "title={}&status=1&_status_rendered=1",
+                urlencoding::encode(&title)
+            ),
+        )
+        .await;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        forget(app, id);
+        let address = format!("/bg15u-{tag}");
+        trovato_kernel::models::UrlAlias::create(
+            &app.db,
+            trovato_kernel::models::CreateUrlAlias {
+                source: format!("/item/{id}"),
+                alias: address.clone(),
+                language: None,
+                stage_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let link = other_link(app, "main", &address, &format!("By hand {tag}"), None, 0).await;
+        let target: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT target_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(link)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(target, Some(id), "the link leads to the page");
+
+        let edit = format!("/item/{id}/edit");
+        let (_, html) = get(app, &cookies, &edit).await;
+        let form = item_form(&html);
+        let box_at = form.find(r#"name="menu_enabled""#).expect("the box");
+        let start = form[..box_at].rfind('<').unwrap();
+        let end = box_at + form[box_at..].find('>').unwrap();
+        assert!(
+            !form[start..end].contains("checked"),
+            "{}",
+            &form[start..end]
+        );
+        submit(
+            app,
+            &cookies,
+            &edit,
+            &format!(
+                "title={}&status=1&_status_rendered=1",
+                urlencoding::encode(&title)
+            ),
+        )
+        .await;
+        let kept: Option<String> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT path FROM {links} l WHERE id = $1",
+        ))
+        .bind(link)
+        .fetch_optional(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(kept.as_deref(), Some(address.as_str()), "it is left alone");
+    });
+}
+
 /// Saving the item with its menu settings as they were writes nothing to the
 /// menu, so an ordinary edit does not refresh the site's menus.
 #[test]
@@ -574,7 +728,7 @@ fn unchanged_menu_settings_write_nothing() {
         )
         .await;
         let own = item_link_id(app, id).await;
-        sqlx::query("UPDATE menu_link SET changed = 0 WHERE id = $1")
+        sqlx::query("UPDATE item SET changed = 0 WHERE id = $1")
             .bind(own)
             .execute(&app.db)
             .await
@@ -685,7 +839,7 @@ fn an_author_without_the_menu_permission_gets_no_menu_settings() {
             urlencoding::encode(&title)
         );
         post(app, &cookies, "/item/add/page", body).await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
             .bind(&title)
             .fetch_one(&app.db)
             .await

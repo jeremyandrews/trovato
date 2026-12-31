@@ -1,0 +1,19 @@
+name = "test_human_check"
+description = "B317a fixture: a form.human_check provider that verifies tokens against a mock on 127.0.0.1"
+version = "0.108.0"
+api_version = "0.108"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_form_human_check"]
+weight = 0
+
+[slots]
+provides = ["form.human_check"]
+
+# `http` to reach the verifier, `variables` for its address and for the
+# description a test asks for, `logging` for the #[plugin_tap] macro's error
+# paths. No `db` and no `mail`: the slot forbids both.
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]

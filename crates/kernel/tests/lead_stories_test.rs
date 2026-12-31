@@ -105,7 +105,7 @@ async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             common::tiles::REMOVE_OF_SITE,
             "DELETE FROM tenant WHERE id = $1",
         ] {

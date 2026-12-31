@@ -2,9 +2,9 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 114 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 117 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! fifteen by the tag rule, eleven by the menu link rule, nine by the tile
+//! fifteen by the tag rule, fourteen by the menu link rule, nine by the tile
 //! rule, ten by the translation rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
@@ -45,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 114, "the fixture holds 114 cases");
+    assert_eq!(cases.len(), 117, "the fixture holds 117 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -502,7 +502,7 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
 /// A menu link (kind 7) is decided by the menu link rule alone. Every case's
 /// facts are read as a link, by a viewer without the permission it names: the
 /// administrator is allowed, and anybody else may only view it, when it is
-/// enabled and they may follow it. With the permission they may view and change
+/// enabled, on Live, and they may follow it. With the permission they may view and change
 /// it. No content grant, group, authorship or plugin answer reaches it, the
 /// stage step holds for it as for content, and a link that names no permission
 /// is nobody's.
@@ -543,7 +543,11 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
                     .any(|p| Some(p.as_str()) == permission)
                 {
                     AccessStep::LinkAdminister
-                } else if facts.operation == "view" && published && target_viewable {
+                } else if facts.operation == "view"
+                    && published
+                    && target_viewable
+                    && facts.stage.machine_name() == Some("live")
+                {
                     AccessStep::LinkFollow
                 } else {
                     AccessStep::LinkDeny
@@ -712,4 +716,70 @@ fn a_translation_is_decided_by_the_translation_rule_alone() {
         6,
         "every answer was reached: {allowed_by:?}"
     );
+}
+
+/// What `KNOWN-ISSUES.md` tells a person who wants an item private: a private
+/// group hides it from outsiders when it is the item's only group and the
+/// group's type governs `view`. Without either condition an outsider may view
+/// it, so the page has to name both.
+#[test]
+fn the_known_issues_advice_on_private_groups_holds() {
+    let group = |private: bool, governs: &str| GroupStanding {
+        group_type: GroupTypeFacts {
+            machine_name: "team".to_string(),
+            private,
+            governs: vec![governs.to_string()],
+            roles: vec![GroupRoleFacts {
+                name: "public".to_string(),
+                scope: RoleScope::Outsider,
+                site_roles: vec!["anonymous".to_string()],
+                admin: false,
+                permissions: vec!["view content".to_string()],
+            }],
+        },
+        standing: Standing::default(),
+    };
+    let (_, cases) = cases();
+    let outsider_views = |groups: Vec<GroupStanding>| {
+        let mut facts = cases[0].facts.clone();
+        facts.operation = "view".to_string();
+        facts.viewer = ViewerFacts {
+            id: Uuid::nil(),
+            authenticated: false,
+            admin: false,
+            background: false,
+            permissions: vec!["access content".to_string()],
+            site_roles: vec!["anonymous".to_string()],
+        };
+        facts.item.kind = 0;
+        facts.item.published = true;
+        facts.stage = StageFacts::live();
+        facts.groups = GroupAccessFacts::Read {
+            own_type: None,
+            own_standing: Standing::default(),
+            listed_as_content: true,
+            groups,
+        };
+        facts.plugins = Vec::new();
+        decide_item_access(&facts).allowed
+    };
+
+    assert!(!outsider_views(vec![group(true, "view")]));
+    assert!(outsider_views(vec![
+        group(true, "view"),
+        group(false, "view")
+    ]));
+    assert!(outsider_views(vec![group(true, "update")]));
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../KNOWN-ISSUES.md");
+    let page = std::fs::read_to_string(path).expect("KNOWN-ISSUES.md");
+    for condition in [
+        "in no other group",
+        "as long as the group's type governs viewing",
+    ] {
+        assert!(
+            page.contains(condition),
+            "KNOWN-ISSUES.md must say {condition:?}"
+        );
+    }
 }

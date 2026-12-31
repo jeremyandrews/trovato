@@ -60,9 +60,8 @@ settings, palettes and tokens see [themes.md](themes.md).
 
 ## What exists today
 
-Each item here is a fact at `ddfc48d3`. The ones marked **bug** are listed in
-[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-only-partly-built) with
-the plan item that fixes them.
+Each item here is a fact at `ddfc48d3`. The image problems
+that are left are in [KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#images).
 
 ### Gather display
 
@@ -1317,17 +1316,34 @@ hides the list:
   with routes, on those and the start too ("Driving routes" below).
 - Zoom buttons, double click, pinch and the keyboard move it (Tab to the
   map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
-  and does not zoom (`scrollWheelZoom: false`).
+  and does not zoom (`scrollWheelZoom: false`); over a card too tall for the
+  map it scrolls the card first.
 - The attribution is always shown, inside the map at every width.
 - A marker is a `button` named for its place (its number shown when it has
-  one). It opens a popup holding the place's menu, a copy of the list's made
-  when the popup first opens, open, with the same links. With the menu open
-  the popup is measured again: no taller than the map (it scrolls inside
-  when it must) and moved into view. The popup's content is excluded from Leaflet's
+  one). It opens a popup, the place's card, holding the place's menu, a copy
+  of the list's made when the popup first opens, open, with the same links.
+  With the menu open the popup is measured again: no taller than the map (it
+  scrolls inside when it must) and moved into view. The popup's content is excluded from Leaflet's
   click and scroll handling (`L.DomEvent.disableClickPropagation` and
   `disableScrollPropagation`) and nothing calls `preventDefault` on a click
   in it, so its links navigate. Escape in the popup closes it and puts focus
   back on the marker; a popup opened from the keyboard takes focus.
+- **Pointing** (`drawPopups`). A mouse that rests on a marker for 100 ms opens
+  the card a click opens, and the card closes 300 ms after the mouse has left
+  both, so a visitor can move into it and use its links. One card shows at a
+  time: another marker's replaces it. A click, a tap or Enter on the marker
+  keeps the card until it is closed with its button, Escape, a click elsewhere
+  on the map or a second click; keyboard focus moved into a card keeps it too.
+  While one is kept, a marker pointed at shows its own, and the kept one is
+  back once the mouse leaves, with keyboard focus where it was in it; until
+  then focus waits on its marker. Escape closes a card without the mouse moving,
+  and it opens again only after the mouse has left the marker. A card opened by
+  pointing never takes focus, and touch opens nothing by pointing.
+- **Room for a card.** The map moves no further than it takes to have the whole
+  card inside it. The margin kept at the edge gives way before a route that is
+  wholly on show does (`moveFor`). What then lies under a mouse at rest was not
+  pointed at: it opens nothing until the mouse has moved 24 pixels away. The
+  mouse leaving the card and its marker closes the card within that too.
 - With reduced motion asked for, nothing animates: zooms, pans (the
   keyboard's and a popup's, which Leaflet would animate) and the glide after
   a drag.
@@ -1406,7 +1422,11 @@ test:webkit`) at 390 and 1440 pixels, the tile server answered by the test:
 markers, the popup and its links, the keyboard, no script and refused tiles,
 with axe on each page; and a map below the window that loads nothing until
 scrolled near, a small map's popup, a map in appended rows and reduced
-motion. Every request to another origin is answered or refused by the test. `performance_test`
+motion. Every request to another origin is answered or refused by the test.
+`tests/admin-a11y/specs/b666.spec.mjs`, the same way: a card opened by
+pointing, kept by a click, closed by Escape, at the map's edge, by touch and by
+keyboard; `static/js/test/map-card.test.js` holds how far the map moves.
+`docs/images/b666/` shows it with real tiles. `performance_test`
 (`a_page_of_maps_costs_the_same_at_5_and_20_places`) holds a page of 5 and 20
 maps to the same statements and plugin calls.
 
@@ -1647,7 +1667,8 @@ this for a map of places and for cards tied to a map.
 - **Pointing or focusing.** A pin, the card of a list's place and the popup of
   a plain map's place all stand for the place. The route shown is that of the
   one pointed at or focused, whichever came last; leaving hides it, and so
-  does Escape.
+  does Escape. On a plain map pointing opens the pin's popup ("Maps" above),
+  and the route is that of the open popup: it comes and goes with it.
 - **Tapping.** A tap on a pin or a card (not on a link or button in it) shows
   the route; a second tap there, or a tap elsewhere on the map, hides it. On a
   plain map it goes with the popup the tap opens. On a list's map the tap

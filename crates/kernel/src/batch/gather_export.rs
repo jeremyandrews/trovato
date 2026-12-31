@@ -288,7 +288,7 @@ impl GatherExportExecutor {
                 &mut *tx,
                 KERNEL_GATHER_EXPORT_PLUGIN,
                 GATHER_EXPORT_QUEUE_NAME,
-                &serde_json::json!({ "export_id": export_id, "part": 0 }),
+                &serde_json::json!({ "v": super::JOB_FORMAT, "export_id": export_id, "part": 0 }),
                 0,
                 0,
             )
@@ -426,7 +426,11 @@ impl GatherExportExecutor {
                         &mut *tx,
                         KERNEL_GATHER_EXPORT_PLUGIN,
                         GATHER_EXPORT_QUEUE_NAME,
-                        &serde_json::json!({ "export_id": export_id, "part": part + 1 }),
+                        &serde_json::json!({
+                            "v": super::JOB_FORMAT,
+                            "export_id": export_id,
+                            "part": part + 1
+                        }),
                         0,
                         0,
                     )
@@ -916,7 +920,7 @@ fn part_uri(tenant: Option<Uuid>, export_id: Uuid, part: i32, extension: &str) -
 }
 
 /// The URIs of the parts a `parts` column names, in order.
-fn uris_of(parts: &serde_json::Value) -> Vec<String> {
+pub(crate) fn uris_of(parts: &serde_json::Value) -> Vec<String> {
     parts
         .as_array()
         .map(|parts| {

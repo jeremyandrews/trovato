@@ -222,7 +222,7 @@ pub async fn item_types(
             tenant,
             VECTORS_PLUGIN,
             VECTORS_QUEUE,
-            &serde_json::json!({ "type": item_type }),
+            &serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type }),
         )
         .await
         .context("failed to queue the search vectors of a site's own type")?;
@@ -416,6 +416,11 @@ pub(crate) async fn copy_to_sites(
     .with_context(|| format!("failed to give the sites their own '{}'", source.type_name))
 }
 
+/// The item type a job of [`VECTORS_QUEUE`] names.
+pub(crate) fn vectors_job_type(payload: &serde_json::Value) -> Option<&str> {
+    payload.get("type").and_then(serde_json::Value::as_str)
+}
+
 /// Build the search vectors of the items of one site's own type again, as a job
 /// of [`VECTORS_QUEUE`] asks. In `tenant`'s scope.
 ///
@@ -427,7 +432,7 @@ pub(crate) async fn rebuild_vectors(
     tenant: Option<Uuid>,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let Some(item_type) = payload.get("type").and_then(serde_json::Value::as_str) else {
+    let Some(item_type) = vectors_job_type(payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!("malformed search vector job payload; discarding");
         return Ok(());

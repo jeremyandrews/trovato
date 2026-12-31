@@ -571,7 +571,6 @@ impl StageService {
              WHERE EXISTS (SELECT 1 FROM item WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
-             OR EXISTS (SELECT 1 FROM menu_link WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = s.id)",
         )
@@ -685,8 +684,8 @@ impl StageService {
 /// A single item's stage move (`Item::update`) calls it with the item, in the
 /// same transaction as the item row, which it has locked; a whole-stage publish
 /// moves the rows its plan names instead (`execute.rs`). Returns the number of those rows moved.
-/// A row the target already has (the same alias, or the same menu path) fails
-/// the statement on its unique constraint, which rolls back the transaction
+/// An alias the target already has fails the statement on its unique constraint,
+/// and a link its menu has there already is refused; either rolls back the transaction
 /// rather than overwriting the target's row.
 ///
 /// The item's translations go first, with their references: each is an item on
@@ -695,7 +694,7 @@ impl StageService {
 ///
 /// A menu link's parent is on Live or on the link's own stage, so a moved link
 /// whose parent stays behind, and a link left behind under a moved one, hang
-/// under their nearest ancestor there (`MenuLink::rehang_in`).
+/// under their nearest ancestor there (`MenuLink::move_to_stage_in`).
 pub async fn move_dependents(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
@@ -720,18 +719,18 @@ pub async fn move_dependents(
     .context("failed to move url aliases to the target stage")?;
     debug!(rows = %aliases.rows_affected(), target = %target, "moved url_alias");
 
-    let menus: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE menu_link SET stage_id = $1 WHERE stage_id = $2 AND ($3::text IS NULL OR path = $3) \
-         RETURNING id",
-    )
-    .bind(target)
+    let menus: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT id FROM ",
+        crate::models::menu_link_store::links!(),
+        " menu_link WHERE stage_id = $1 AND ($2::text IS NULL OR written_path = $2) ORDER BY id"
+    ))
     .bind(source)
     .bind(path.as_deref())
     .fetch_all(&mut **tx)
     .await
-    .context("failed to move menu links to the target stage")?;
-    debug!(rows = %menus.len(), target = %target, "moved menu_link");
-    crate::models::MenuLink::rehang_in(tx, &menus).await?;
+    .context("failed to find the menu links to move to the target stage")?;
+    crate::models::MenuLink::move_to_stage_in(tx, &menus, target).await?;
+    debug!(rows = %menus.len(), target = %target, "moved menu links");
 
     Ok(aliases.rows_affected() as i64 + menus.len() as i64)
 }

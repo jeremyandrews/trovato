@@ -338,7 +338,7 @@ by the screen as the boolean or number it holds.
 A `plugin.{your plugin}.{key}` your code reads or writes with no
 `[config.settings]` entry for it is your own runtime state, such as a timer's
 last fired time, and gets no screen: that is by design, the same reason there
-is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+is no generic `site_config` editor. Declare a setting
 only for a value an operator is meant to change.
 
 ### SQL Migrations
@@ -474,7 +474,7 @@ What the kernel then does for a viewer without it, before the query runs:
 | `display.routes` path with `?format=json`, `/api/v1/query/{query_id}`, `/api/v1/query/{query_id}/execute` | 403, JSON `error` | 403, JSON `error` |
 | `display.feed` path | 403 | 403 |
 | `/api/v1/queries` | the gather is left out | the gather is left out |
-| `menu_link` rows pointing at any of the addresses above | not drawn | not drawn |
+| menu links pointing at any of the addresses above | not drawn | not drawn |
 
 Administrators pass, as they do everywhere, and an anonymous visitor passes if
 the anonymous role holds the permission. Rows are still filtered by item access
@@ -487,7 +487,7 @@ permission requires `access content`, the permission the published path of
 item access already asks for, so it is never public by accident. Declare a
 permission of your own for anything more specific.
 
-A `menu_link` row has no permission of its own. It is drawn for a viewer only
+A menu link has no permission of its own. It is drawn for a viewer only
 when the address it points at is one they could open: not a gather they may not
 run, and not a plugin route whose `tap_menu` permission they lack. A link under
 one that is not drawn is not drawn either.

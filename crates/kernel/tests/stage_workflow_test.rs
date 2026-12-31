@@ -136,10 +136,11 @@ async fn stage(app: &TestApp, prefix: &str) -> Stage {
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM menu_link WHERE stage_id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND stage_id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
         let _ = sqlx::query("DELETE FROM item WHERE stage_id = $1")
             .bind(id)
             .execute(&pool)
@@ -1163,17 +1164,22 @@ fn the_items_alias_and_menu_link_move_with_it() {
         .await
         .expect("insert alias");
         let link_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) \
-             VALUES ($1, 'main', $2, 'b69 link', $3, $4, $4)",
+        common::menu_links::put(
+            &app.db,
+            &[common::menu_links::Link {
+                id: link_id,
+                stage_id: from.id,
+                created: now,
+                changed: now,
+                ..common::menu_links::Link::new(
+                    trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    "main",
+                    &source,
+                    "b69 link",
+                )
+            }],
         )
-        .bind(link_id)
-        .bind(&source)
-        .bind(from.id)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .expect("insert menu link");
+        .await;
 
         let status = move_with_the_form(app, &cookies, &item, to.id).await;
         assert!(status.is_redirection(), "the move saves, got {status}");
@@ -1183,11 +1189,13 @@ fn the_items_alias_and_menu_link_move_with_it() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        let link_stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM menu_link WHERE id = $1")
-            .bind(link_id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let link_stage: Uuid = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT stage_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(link_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(alias_stage, to.id, "the alias moved with the item");
         assert_eq!(link_stage, to.id, "the menu link moved with the item");
     });
@@ -1196,34 +1204,43 @@ fn the_items_alias_and_menu_link_move_with_it() {
 /// Insert a menu link to `path` on `stage_id` under `parent`.
 async fn link_under(app: &TestApp, stage_id: Uuid, path: &str, parent: Option<Uuid>) -> Uuid {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, stage_id, created, changed) \
-         VALUES ($1, 'main', $2, 'b400f link', $3, $4, 1, 1)",
+    common::menu_links::put(
+        &app.db,
+        &[common::menu_links::Link {
+            id,
+            parent_id: parent,
+            stage_id,
+            created: 1,
+            changed: 1,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "main",
+                path,
+                "b400f link",
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(parent)
-    .bind(stage_id)
-    .execute(&app.db)
-    .await
-    .expect("insert menu link");
+    .await;
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&db)
-            .await;
+            .await
+            .expect("remove the links");
     });
     id
 }
 
 /// The parent of a menu link.
 async fn parent_of(app: &TestApp, id: Uuid) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
-        .bind(id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_scalar(common::menu_links::sql(
+        "SELECT parent_id FROM {links} l WHERE id = $1",
+    ))
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
 }
 
 /// A menu link's parent is on Live or on the link's own stage (B400f). An item

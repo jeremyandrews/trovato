@@ -175,7 +175,7 @@ impl BatchExecutor {
             &self.pool,
             KERNEL_BATCH_PLUGIN,
             BATCH_QUEUE_NAME,
-            &serde_json::json!({ "batch_id": operation.id }),
+            &serde_json::json!({ "v": super::JOB_FORMAT, "batch_id": operation.id }),
             0,
             0,
         )
@@ -329,7 +329,7 @@ impl BatchExecutor {
 }
 
 /// The scope a batch was submitted in, `None` for a submission outside any.
-fn stored_scope(params: &serde_json::Value) -> Option<crate::tenant_scope::Scope> {
+pub(crate) fn stored_scope(params: &serde_json::Value) -> Option<crate::tenant_scope::Scope> {
     Some(crate::tenant_scope::Scope {
         tenant: serde_json::from_value(params.get("tenant")?.clone()).ok()?,
         network_host: params.get("network_host")?.as_bool()?,

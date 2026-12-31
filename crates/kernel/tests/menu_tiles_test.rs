@@ -1047,10 +1047,10 @@ fn the_upgrade_keeps_what_sites_have() {
         );
 
         let menus = |site: Uuid| async move {
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT menu_name, path FROM menu_link WHERE tenant_id = $1 \
+            sqlx::query_as::<_, (String, String)>(common::menu_links::sql(
+                "SELECT menu_name, path FROM {links} l WHERE tenant_id = $1 \
                  AND menu_name <> 'main' ORDER BY path",
-            )
+            ))
             .bind(site)
             .fetch_all(pool)
             .await
@@ -1223,9 +1223,9 @@ fn an_old_export_comes_in_under_the_new_names() {
                 .unwrap();
         assert_eq!(offered, json!(["main", "account"]));
         assert_eq!(import_into(&site.machine, dir.path()).await, 0);
-        let names: Vec<String> = sqlx::query_scalar(
-            "SELECT menu_name FROM menu_link WHERE tenant_id = $1 AND path = '/in-user'",
-        )
+        let names: Vec<String> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT menu_name FROM {links} l WHERE tenant_id = $1 AND path = '/in-user'",
+        ))
         .bind(site.tenant)
         .fetch_all(&app().db)
         .await
