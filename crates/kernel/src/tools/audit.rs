@@ -95,6 +95,19 @@ fn redact_at(root: &Value, schema: &Value, value: &Value, depth: usize) -> Value
     value
 }
 
+/// What a call was asked, as its row keeps it.
+#[derive(Debug, Clone)]
+pub struct Input {
+    full: Value,
+}
+
+impl Input {
+    /// `full`, asked by `user` of the tool with this `schema`.
+    pub fn new(_schema: Option<&Value>, full: Value, _user: Option<Uuid>) -> Self {
+        Self { full }
+    }
+}
+
 /// One row to write.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -105,7 +118,7 @@ pub struct Record {
     pub credential_id: Option<Uuid>,
     pub credential_kind: String,
     pub oauth_client_id: Option<String>,
-    pub input: Value,
+    pub input: Input,
     pub outcome: String,
     pub proposal_id: Option<Uuid>,
     pub duration_ms: i64,
@@ -119,10 +132,10 @@ pub struct Record {
 ///
 /// A database failure.
 pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
-    let input = if record.input.to_string().len() > MAX_INPUT_BYTES {
+    let input = if record.input.full.to_string().len() > MAX_INPUT_BYTES {
         serde_json::json!({"_truncated": true})
     } else {
-        record.input
+        record.input.full
     };
     let actor = AuditActor::current();
     bind_actor(

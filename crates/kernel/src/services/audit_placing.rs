@@ -102,6 +102,43 @@ const TABLES: [(&str, &str); 2] = [
 ///
 /// A database failure; the batches before it stay done.
 pub async fn place(pool: &PgPool, name: &str, size: i64, batches: usize) -> Result<u64> {
+    let divided = accounts_divided(pool).await?;
+    place_since(pool, name, size, batches, divided).await
+}
+
+/// The kernel migration that gave every account a site of its own (BG56).
+const ACCOUNTS_DIVIDED: i64 = 20_261_231_002_300;
+
+/// When the accounts were divided between the sites here. `None` when nothing
+/// says so.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn accounts_divided(pool: &PgPool) -> Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM installed_on)::bigint FROM _sqlx_migrations \
+         WHERE version = $1 AND success",
+    )
+    .bind(ACCOUNTS_DIVIDED)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read when the accounts were divided between the sites")
+}
+
+/// [`place`], where the accounts were divided between the sites at `divided`
+/// ([`accounts_divided`]).
+///
+/// # Errors
+///
+/// As [`place`].
+pub async fn place_since(
+    pool: &PgPool,
+    name: &str,
+    size: i64,
+    batches: usize,
+    _divided: Option<i64>,
+) -> Result<u64> {
     let mut placed = 0;
     for (table, sql) in TABLES {
         // The audit log's plugin may never have been installed, or not have

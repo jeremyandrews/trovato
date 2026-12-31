@@ -766,17 +766,16 @@ fn a_network_administrators_row_names_nobody_on_the_site() {
             .await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
 
-        // And as a write service records one, with everything that could name
-        // the person in it.
+        // And as a write service records one: what holds an account's name,
+        // address or IP goes by its key, the person's own id wherever it is.
         site.record(
             Some(boss.id),
             ip,
             "masked-entity",
             json!({
-                "note": format!("done by {}", boss.name),
                 "mail": boss.mail,
                 "by": boss.id,
-                "from": { "address": ip },
+                "from": { "ip_address": ip, "path": format!("/user/{}", boss.id) },
                 "kept": "plain words",
             }),
         )
@@ -852,6 +851,350 @@ fn a_network_administrators_row_names_nobody_on_the_site() {
         let calls = operator.rows(&format!("{TOOLS}?q={}", boss.name)).await;
         assert!(calls.contains(&boss.name) && calls.contains(&boss.mail));
     });
+}
+
+/// What a site keeps of a network administrator's row never depends on who the
+/// administrator is: the same change by two of them, one whose name is in what
+/// was changed, leaves equal rows. So no row answers whether a word is the name.
+#[test]
+fn a_row_does_not_tell_whether_a_word_is_the_administrators_name() {
+    run_test(async {
+        let site = seed_site("bg57s26same").await;
+        let (named, other) = (network_admin().await, network_admin().await);
+        let word = named.name.clone();
+        for boss in [&named, &other] {
+            site.record(
+                Some(boss.id),
+                "203.0.113.9",
+                &format!("{word}.example"),
+                json!({ "title": format!("About {word}"), "mail": boss.mail, "name": word }),
+            )
+            .await;
+            // An account of the site: its name goes by its key, whosever it is.
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                app().state.audit_trail().record(
+                    "update",
+                    "user",
+                    site.owner,
+                    Some(boss.id),
+                    json!({ "name": word, "changed": ["name"] }),
+                ),
+            )
+            .await;
+            let _ = site
+                .tool(
+                    boss.id,
+                    Channel::Api,
+                    "role_create",
+                    json!({ "label": word, "machine_name": "same_role" }),
+                )
+                .await;
+            // A tool nobody has, called by the word, with the word as a key.
+            let _ = site
+                .tool(boss.id, Channel::Api, &word, json!({ &*word: 1 }))
+                .await;
+            let _ = site
+                .tool(boss.id, Channel::Api, "role_create", json!({ &*word: 1 }))
+                .await;
+        }
+        let audit: Vec<Value> = cell(
+            "SELECT to_jsonb(r) - 'id' - 'created' FROM audit_log r \
+             WHERE tenant_id = $1::uuid AND by_network ORDER BY id",
+            &site.tenant.to_string(),
+        )
+        .await;
+        assert_eq!(audit.len(), 4, "{audit:?}");
+        assert_eq!(audit[..2], audit[2..]);
+        assert!(
+            audit[0]["details"]["title"] == format!("About {word}")
+                && audit[0]["entity_id"] == format!("{word}.example"),
+            "what the site shows anyway stays: {audit:?}"
+        );
+        assert!(audit[1]["details"].get("name").is_none(), "{audit:?}");
+        let calls: Vec<Value> = cell(
+            "SELECT to_jsonb(r) - 'id' - 'created' - 'duration_ms' - 'outcome' \
+             FROM tool_invocation r WHERE tenant_id = $1::uuid AND by_network ORDER BY id",
+            &site.tenant.to_string(),
+        )
+        .await;
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls[..3], calls[3..]);
+        assert!(!format!("{calls:?}").contains(&word), "{calls:?}");
+    });
+}
+
+/// A tool call of a network administrator's keeps on the site no id of the
+/// credential or proposal it came by; the operator's record has them.
+#[test]
+fn a_network_administrators_call_keeps_no_credential_on_the_site() {
+    run_test(async {
+        let site = seed_site("bg57s26cred").await;
+        let boss = network_admin().await;
+        let (credential, proposal) = (Uuid::now_v7(), Uuid::now_v7());
+        let record = tools::audit::Record {
+            tool: "role_create".to_string(),
+            effect: "write".to_string(),
+            channel: "mcp".to_string(),
+            user_id: Some(boss.id),
+            credential_id: Some(credential),
+            credential_kind: "api_token".to_string(),
+            oauth_client_id: Some("client-of-the-boss".to_string()),
+            input: tools::audit::Input::new(None, json!({}), Some(boss.id)),
+            outcome: "ok".to_string(),
+            proposal_id: Some(proposal),
+            duration_ms: 1,
+        };
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            tools::audit::write(&app().db, record),
+        )
+        .await
+        .expect("write the row");
+        let kept: Vec<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT credential_id, oauth_client_id, proposal_id FROM tool_invocation \
+             WHERE tenant_id = $1 AND by_network",
+        )
+        .bind(site.tenant)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(kept, [(None, None, None)]);
+        let whose: Vec<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT credential_id, oauth_client_id, proposal_id FROM audit_network_actor \
+             WHERE user_id = $1",
+        )
+        .bind(boss.id)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(
+            whose,
+            [(
+                Some(credential),
+                Some("client-of-the-boss".to_string()),
+                Some(proposal)
+            )]
+        );
+    });
+}
+
+/// Somebody signed in on another site is a visitor here: not a network
+/// administrator, and not named.
+#[test]
+fn a_visitor_from_another_site_is_nobody_here() {
+    run_test(async {
+        let (here, there) = (
+            seed_site("bg57s26here").await,
+            seed_site("bg57s26there").await,
+        );
+        here.record(Some(there.owner), "192.0.2.61", "from-elsewhere", json!({}))
+            .await;
+        let rows: Vec<(bool, Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT by_network, user_id, ip_address FROM audit_log \
+             WHERE tenant_id = $1 AND entity_id = 'from-elsewhere'",
+        )
+        .bind(here.tenant)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(rows, [(false, None, "192.0.2.61".to_string())]);
+        let shown = here
+            .sign_in()
+            .await
+            .rows(&format!("{AUDIT}?q=from-elsewhere"))
+            .await;
+        assert!(
+            !shown.contains(NETWORK_ADMIN) && !shown.contains(&there.owner_name),
+            "{shown}"
+        );
+    });
+}
+
+/// The stock gather over the audit log answers the operator with who acted, as
+/// the report does, and a site's host never.
+#[test]
+fn the_operators_gather_names_who_acted_and_a_sites_does_not() {
+    run_test(async {
+        let site = seed_site("bg57s26gath").await;
+        let boss = network_admin().await;
+        let kind = format!("k{}", suffix());
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            AuditActor {
+                user_id: Some(boss.id),
+                ip: "203.0.113.71".to_string(),
+                user_agent: String::new(),
+            }
+            .scope(app().state.audit_trail().record(
+                "update",
+                &kind,
+                boss.id,
+                None,
+                json!({ "mail": boss.mail, "kept": "plain words" }),
+            )),
+        )
+        .await;
+        let operator = Browser::sign_in(NETWORK_HOST, &boss.name).await;
+        let owner = site.sign_in().await;
+        for base in [API, "/gather/audit_log_admin"] {
+            let path = format!("{base}?entity_type={kind}");
+            let whole = operator.page(&path).await;
+            let masked = owner.page(&path).await;
+            assert!(whole.contains(&kind) && masked.contains(&kind), "{path}");
+            assert!(whole.contains(&boss.id.to_string()), "{path}: {whole}");
+            for secret in [
+                boss.id.to_string(),
+                boss.mail.clone(),
+                "203.0.113.71".into(),
+            ] {
+                assert!(!masked.contains(&secret), "{path} shows {secret}");
+            }
+        }
+        let whole = operator.page(&format!("{API}?entity_type={kind}")).await;
+        for shown in ["203.0.113.71", &boss.mail, "plain words"] {
+            assert!(whole.contains(shown), "{shown}: {whole}");
+        }
+    });
+}
+
+/// The Tool filter on a site offers no name the site has no part in, and the
+/// address answers the same for a tool of another site as for none.
+#[test]
+fn the_tool_filter_on_a_site_tells_nothing_of_other_sites_tools() {
+    run_test(async {
+        let (a, b) = (
+            seed_site("bg57s26tool").await,
+            seed_site("bg57s26else").await,
+        );
+        for (site, tool) in [(&a, "own_private_tool"), (&b, "their_private_tool")] {
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                tools::invoke(
+                    &app().state,
+                    &Principal::session(site.owner),
+                    Channel::Api,
+                    tool,
+                    json!({}),
+                    Mode::Execute,
+                ),
+            )
+            .await
+            .expect_err("nobody has it");
+        }
+        let owner = a.sign_in().await;
+        let html = owner.page(TOOLS).await;
+        assert!(html.contains("value=\"own_private_tool\""), "{html}");
+        assert!(html.contains("value=\"role_create\""), "the kernel's own");
+        assert!(!html.contains("their_private_tool"), "{html}");
+        assert_eq!(
+            owner.count(&format!("{TOOLS}?tool=own_private_tool")).await,
+            1
+        );
+        for tool in ["their_private_tool", "no_such_tool"] {
+            assert_eq!(
+                owner.count(&format!("{TOOLS}?tool={tool}")).await,
+                0,
+                "{tool}"
+            );
+        }
+    });
+}
+
+/// What the command line does to a site is in the site's audit log, as a
+/// network administrator's.
+#[test]
+fn the_command_lines_changes_to_a_site_are_in_its_trail() {
+    run_test(async {
+        ready().await;
+        let machine = format!("bg57s26cli-{}", suffix());
+        let hostname = format!("{machine}.example");
+        let member = format!("owner-{machine}");
+        trovato(&["site", "create", &machine, "--owner", &member]).await;
+        let tenant: Uuid = sqlx::query_scalar("SELECT id FROM tenant WHERE machine_name = $1")
+            .bind(&machine)
+            .fetch_one(&app().db)
+            .await
+            .expect("the site was made");
+        removed_at_the_end(tenant);
+        for args in [
+            vec!["site", "domain", "add", &machine, &hostname],
+            vec!["site", "domain", "primary", &machine, &hostname],
+            vec![
+                "site", "member", "add", &machine, &member, "--role", "author",
+            ],
+            vec!["site", "disable", &machine],
+            vec!["site", "enable", &machine],
+            // It is already.
+            vec!["site", "enable", &machine],
+        ] {
+            trovato(&args).await;
+        }
+        let first = sqlx::query_scalar::<_, String>(
+            "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND hostname <> $2",
+        )
+        .bind(tenant)
+        .bind(&hostname)
+        .fetch_one(&app().db)
+        .await
+        .expect("its first address");
+        trovato(&["site", "domain", "remove", &machine, &first]).await;
+        let rows: Vec<(String, String, String, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT action, entity_type, entity_id, by_network, user_id FROM audit_log \
+             WHERE tenant_id = $1 ORDER BY id",
+        )
+        .bind(tenant)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        let expected: Vec<(String, String, String, bool, Option<Uuid>)> = [
+            ("create", "site", &machine),
+            ("create", "domain", &hostname),
+            ("update", "domain", &hostname),
+            ("add_member", "site", &machine),
+            ("update", "site", &machine),
+            ("update", "site", &machine),
+            ("delete", "domain", &first),
+        ]
+        .into_iter()
+        .map(|(action, kind, id)| (action.into(), kind.into(), id.clone(), true, None))
+        .collect();
+        assert_eq!(rows, expected);
+    });
+}
+
+/// Run the command line on this database, with the audit log's plugin.
+async fn trovato(args: &[&str]) {
+    let root = common::project_root();
+    let work = tempfile::tempdir().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+        .env_clear()
+        .current_dir(work.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("DATABASE_URL", trovato_test_utils::env::database_url())
+        .env("REDIS_URL", trovato_test_utils::env::redis_url())
+        .env("DATABASE_MAX_CONNECTIONS", "5")
+        .env("RUST_LOG", "warn")
+        .env("TEMPLATES_DIR", root.join("templates"))
+        .env("STATIC_DIR", root.join("static"))
+        .env("UPLOADS_DIR", work.path().join("uploads"))
+        .env("THEMES_DIR", work.path().join("themes"))
+        .env("PLUGINS_DIR", root.join("plugins"))
+        .env("COOKIE_SECURE", "never")
+        .env("TENANT_RESOLUTION_METHOD", "host")
+        .env("NETWORK_HOST", NETWORK_HOST)
+        .env("BASE_DOMAIN", BASE_DOMAIN)
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run trovato");
+    assert!(
+        out.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// An item type given to a site from the command line is a change to that site,
@@ -1342,10 +1685,121 @@ fn a_deleted_sites_rows_go_with_it() {
 /// Run the job that places older rows, from the start, `batches` batches of
 /// `size` rows at most, keeping its place under `name`. Returns how many rows
 /// it placed.
-async fn place(name: &str, size: i64, batches: usize) -> u64 {
-    trovato_kernel::services::audit_placing::place(&app().db, name, size, batches)
+///
+/// `accounts` is since when an account's site is what it is
+/// ([`accounts_have_a_site_since`]).
+async fn place(name: &str, size: i64, batches: usize, accounts: Option<i64>) -> u64 {
+    trovato_kernel::services::audit_placing::place_since(&app().db, name, size, batches, accounts)
         .await
         .expect("the job runs")
+}
+
+/// A time `ago` seconds before now, as the time the accounts were divided
+/// between the sites (BG56). The job reads the real one from the migrations'
+/// record, which this database shares with every other test.
+async fn accounts_have_a_site_since(ago: i64) -> Option<i64> {
+    let real = trovato_kernel::services::audit_placing::accounts_divided(&app().db)
+        .await
+        .expect("read when the accounts were divided");
+    assert!(real.is_some(), "this database ran the migration");
+    Some(chrono::Utc::now().timestamp() - ago)
+}
+
+/// Make the site `tenant` as old as `ago` seconds.
+async fn created_ago(tenant: Uuid, ago: i64) {
+    sqlx::query("UPDATE tenant SET created = $2 WHERE id = $1")
+        .bind(tenant)
+        .bind(chrono::Utc::now().timestamp() - ago)
+        .execute(&app().db)
+        .await
+        .expect("age the site");
+}
+
+/// A comment by `site`'s owner on its item `item`: its id.
+async fn comment_on(site: &Site, item: &str) -> String {
+    common::comments::Seed::new(item.parse().unwrap(), site.owner, "a reply")
+        .store(&app().db)
+        .await
+        .to_string()
+}
+
+/// An account decides the site of a row only since accounts have a site of
+/// their own, and never of a row older than the site: before that it wrote on
+/// any. A row an erasure emptied of its account is not placed either, for its
+/// words may be a network administrator's.
+#[test]
+fn a_row_from_before_its_account_had_a_site_is_not_placed() {
+    run_test(async {
+        let (a, b) = (seed_site("bg57s26was").await, seed_site("bg57s26new").await);
+        let on_a = item_on(&a).await;
+        created_ago(a.tenant, 7_200).await;
+        created_ago(b.tenant, 1_800).await;
+        let divided = accounts_have_a_site_since(3_600).await;
+        let erased = older_audit(("item", &on_a), None, 60 * 5).await;
+        sqlx::query("UPDATE audit_log SET details = '{\"actor_hash\": \"x\"}' WHERE id = $1")
+            .bind(erased)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let rows = [
+            // Before the division: written on another site, for all one knows.
+            (older_audit(("role", "x"), Some(a.owner), 5_000).await, None),
+            (
+                older_tool(Some(a.owner), json!({}), "ok", 5_000).await,
+                None,
+            ),
+            // The item says so all the same.
+            (
+                older_audit(("item", &on_a), Some(a.owner), 5_000).await,
+                Some(a.tenant),
+            ),
+            // Since, and the site was there.
+            (
+                older_audit(("role", "x"), Some(a.owner), 3_000).await,
+                Some(a.tenant),
+            ),
+            // Since, on an account of a site made later.
+            (older_audit(("role", "x"), Some(b.owner), 3_000).await, None),
+            (erased, None),
+        ];
+        let name = common::owned_name("bg57s26was");
+        let (db, key) = (app().db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM audit_placing WHERE name LIKE $1 || '%'")
+                .bind(key)
+                .execute(&db)
+                .await;
+        });
+        place(&name, 500, 1_000, divided).await;
+        for (n, (id, site)) in rows.iter().enumerate() {
+            let found: Option<Uuid> = sqlx::query_scalar(
+                "SELECT tenant_id FROM audit_log WHERE id = $1 \
+                 UNION ALL SELECT tenant_id FROM tool_invocation WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+            assert_eq!(found, *site, "row {n}");
+        }
+        // With no record of the division, no account decides.
+        let row = older_audit(("role", "x"), Some(a.owner), 3_000).await;
+        let unknown = common::owned_name("bg57s26unk");
+        let (db, key) = (app().db.clone(), unknown.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM audit_placing WHERE name LIKE $1 || '%'")
+                .bind(key)
+                .execute(&db)
+                .await;
+        });
+        place(&unknown, 500, 1_000, None).await;
+        let found: Vec<Option<Uuid>> = cell(
+            "SELECT tenant_id FROM audit_log WHERE id = $1::uuid",
+            &row.to_string(),
+        )
+        .await;
+        assert_eq!(found, [None]);
+    });
 }
 
 /// An item stored on `site`, written by its owner.
@@ -1372,7 +1826,13 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
         let boss = network_admin().await;
         let (on_a, on_b) = (item_on(&a).await, item_on(&b).await);
         let nobody = Uuid::now_v7();
+        // The sites and the accounts are older than the rows.
         let ago = 3_600;
+        for tenant in [a.tenant, b.tenant] {
+            created_ago(tenant, 7_200).await;
+        }
+        let accounts = accounts_have_a_site_since(10_800).await;
+        let reply = comment_on(&a, &on_a).await;
         let main = Some(DEFAULT_TENANT_ID);
         let audit = [
             // The item and the account agree; the item alone; the account alone.
@@ -1380,7 +1840,9 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
             (("item", on_a.as_str()), None, Some(a.tenant)),
             (("role", "x"), Some(b.owner), Some(b.tenant)),
             (("role", "x"), Some(boss.id), main),
+            (("comment", reply.as_str()), Some(a.owner), Some(a.tenant)),
             // They differ, or neither says.
+            (("comment", reply.as_str()), Some(b.owner), None),
             (("item", on_a.as_str()), Some(b.owner), None),
             (("item", on_a.as_str()), Some(boss.id), None),
             (("item", nobody_text()), None, None),
@@ -1390,7 +1852,8 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
         ];
         let calls = [
             (json!({ "id": on_b }), Some(b.owner), "ok", Some(b.tenant)),
-            (json!({ "id": on_b }), None, "ok", Some(b.tenant)),
+            // It names no account, or no longer: whose words it holds is not known.
+            (json!({ "id": on_b }), None, "ok", None),
             (json!({}), Some(a.owner), "ok", Some(a.tenant)),
             (json!({ "id": on_b }), Some(a.owner), "not_found", None),
             (json!({ "id": on_b }), None, "not_found", None),
@@ -1426,9 +1889,9 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
                 .execute(&db)
                 .await;
         });
-        place(&name, 3, 1).await;
+        place(&name, 3, 1, accounts).await;
         for _ in 0..3 {
-            place(&name, 500, 1_000).await;
+            place(&name, 500, 1_000, accounts).await;
         }
         let placed = sites().await;
         for (n, (id, site)) in expected.iter().enumerate() {
@@ -1444,7 +1907,7 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
                 .execute(&db)
                 .await;
         });
-        place(&again, 500, 1_000).await;
+        place(&again, 500, 1_000, accounts).await;
         assert_eq!(sites().await, placed);
 
         // The placed rows are on their site's reports, the others on none.

@@ -157,6 +157,11 @@ async fn export_of(app: &TestApp, owner: Uuid) -> Value {
 
 /// The export document and the name of every entry in the archive.
 async fn export_with_names(app: &TestApp, owner: Uuid) -> (Value, Vec<String>) {
+    export_on(app, owner, None).await
+}
+
+/// [`export_with_names`] asked for on the site `tenant`'s own host.
+async fn export_on(app: &TestApp, owner: Uuid, tenant: Option<Uuid>) -> (Value, Vec<String>) {
     let storage = app.state.files().storage().clone();
     let worker = ArchiveWorker {
         pool: app.db.clone(),
@@ -171,9 +176,10 @@ async fn export_with_names(app: &TestApp, owner: Uuid) -> (Value, Vec<String>) {
         tap_services: app.state.tap_services().clone(),
     };
     let job = Uuid::now_v7();
-    sqlx::query("INSERT INTO data_export_job(id,user_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO data_export_job(id,user_id,tenant_id) VALUES($1,$2,$3)")
         .bind(job)
         .bind(owner)
+        .bind(tenant)
         .execute(&app.db)
         .await
         .unwrap();
@@ -293,6 +299,68 @@ fn plugins_contribute_only_the_asking_accounts_rows() {
             !export.to_string().contains(&other.to_string()),
             "another account's id must appear nowhere in the export"
         );
+    });
+}
+
+/// A network administrator's archive has the rows they left on sites, which name
+/// nobody there; one made on a site's own host has not.
+#[test]
+fn a_network_administrators_export_has_their_rows_on_sites() {
+    run_test(async {
+        let app = app().await;
+        let me = user(&app, "expboss").await;
+        let machine = format!("exp-{}", Uuid::now_v7().simple());
+        let site = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
+            .await
+            .unwrap()
+            .id;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(site)
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        let actor = trovato_kernel::services::audit::AuditActor {
+            user_id: Some(me),
+            ip: "203.0.113.88".to_string(),
+            user_agent: String::new(),
+        };
+        let audit = trovato_kernel::services::audit::AuditService::new(app.db.clone());
+        let me_there = me.to_string();
+        trovato_kernel::tenant_scope::scope(
+            trovato_kernel::tenant_scope::Scope {
+                tenant: site,
+                network_host: false,
+            },
+            actor.scope(audit.log(
+                site,
+                "update",
+                "probe",
+                &me_there,
+                Some(me),
+                "203.0.113.88",
+                serde_json::json!({ "mail": "boss@example.test" }),
+            )),
+        )
+        .await
+        .unwrap();
+
+        let of_probe = |export: &Value| -> Vec<Value> {
+            rows_of(export, "trovato_audit_log")
+                .into_iter()
+                .filter(|r| r["entity_type"] == "probe")
+                .collect()
+        };
+        let rows = of_probe(&export_of(&app, me).await);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["user_id"], me_there);
+        assert_eq!(rows[0]["entity_id"], me_there);
+        assert_eq!(rows[0]["ip_address"], "203.0.113.88");
+        assert_eq!(rows[0]["details"]["mail"], "boss@example.test");
+        let on_the_site = export_on(&app, me, Some(site)).await.0;
+        assert_eq!(of_probe(&on_the_site), Vec::<Value>::new());
     });
 }
 
