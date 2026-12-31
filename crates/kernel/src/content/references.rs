@@ -270,7 +270,7 @@ pub(crate) async fn write(
         .unzip();
     let public = crate::aggregate::media_uses::public_source("s");
     let named = crate::access::files::names_uuid("s.fields -> w.field", "t.id");
-    let moved: Vec<(Uuid, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let moved: Vec<(Uuid, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH src AS ( \
              SELECT s.id, s.tenant_id, COALESCE($2, s.stage_id) AS stage_id, s.fields, \
                     ($2::uuid IS NULL AND s.stage_id = $5 AND s.status = 1) AS published, \
@@ -316,12 +316,17 @@ pub(crate) async fn write(
                      public_use = EXCLUDED.public_use \
                  WHERE (item_reference.source_live_published, item_reference.public_use) \
                        IS DISTINCT FROM (EXCLUDED.source_live_published, EXCLUDED.public_use) \
-             RETURNING target_id, field, public_use) \
-         SELECT target_id, -1::bigint FROM gone WHERE public_use \
+             RETURNING target_id, field, public_use, xmax = 0 AS inserted) \
+         SELECT target_id, CASE WHEN public_use THEN -1 ELSE 0 END::bigint, -1::bigint \
+         FROM gone \
          UNION ALL \
-         SELECT p.target_id, CASE WHEN p.public_use THEN 1 ELSE -1 END::bigint FROM put p \
+         SELECT p.target_id, \
+                CASE WHEN p.public_use = COALESCE(w.public_use, FALSE) THEN 0 \
+                     WHEN p.public_use THEN 1 ELSE -1 END::bigint, \
+                CASE WHEN p.inserted THEN 1 ELSE 0 END::bigint \
+         FROM put p \
          LEFT JOIN was w ON w.target_id = p.target_id AND w.field = p.field \
-         WHERE p.public_use <> COALESCE(w.public_use, FALSE)",
+         WHERE p.inserted OR p.public_use <> COALESCE(w.public_use, FALSE)",
     )))
     .bind(source)
     .bind(stage)
@@ -334,7 +339,7 @@ pub(crate) async fn write(
     .fetch_all(&mut *conn)
     .await
     .context("failed to write the item's references")?;
-    crate::aggregate::media_uses::apply_moves(conn, &moved).await
+    crate::aggregate::media_uses::apply_counts(conn, &moved).await
 }
 
 /// Move the rows items `sources` hold on stage `from` to stage `to`, as their
@@ -355,7 +360,7 @@ pub(crate) async fn move_rows(
     if from == to {
         return Ok(());
     }
-    let gone: Vec<(Uuid, i64)> = sqlx::query_as(
+    let gone: Vec<(Uuid, i64, i64)> = sqlx::query_as(
         "WITH moved AS ( \
              DELETE FROM item_reference WHERE source_id = ANY($1) AND stage_id = $2 \
              RETURNING target_id, source_id, field, tenant_id, public_use), \
@@ -366,8 +371,12 @@ pub(crate) async fn move_rows(
                 ($3 = $4 AND i.stage_id = $4 AND i.status = 1), m.tenant_id \
          FROM moved m JOIN item i ON i.id = m.source_id AND i.tenant_id = m.tenant_id \
          ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
-             SET source_live_published = EXCLUDED.source_live_published) \
-         SELECT target_id, -1::bigint FROM moved WHERE public_use",
+             SET source_live_published = EXCLUDED.source_live_published \
+         RETURNING target_id, xmax = 0 AS inserted) \
+         SELECT target_id, CASE WHEN public_use THEN -1 ELSE 0 END::bigint, -1::bigint \
+         FROM moved \
+         UNION ALL \
+         SELECT target_id, 0::bigint, 1::bigint FROM put WHERE inserted",
     )
     .bind(sources)
     .bind(from)
@@ -376,7 +385,7 @@ pub(crate) async fn move_rows(
     .fetch_all(&mut *conn)
     .await
     .context("failed to move the items' references")?;
-    crate::aggregate::media_uses::apply_moves(conn, &gone).await?;
+    crate::aggregate::media_uses::apply_counts(conn, &gone).await?;
     crate::aggregate::media_uses::sync(conn, sources).await
 }
 
@@ -391,13 +400,16 @@ pub(crate) async fn drop_stage(
     sources: &[Uuid],
     stage: Uuid,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM item_reference WHERE source_id = ANY($1) AND stage_id = $2")
-        .bind(sources)
-        .bind(stage)
-        .execute(conn)
-        .await
-        .context("failed to delete a stage's references")?;
-    Ok(())
+    let gone: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "DELETE FROM item_reference WHERE source_id = ANY($1) AND stage_id = $2 \
+         RETURNING target_id, CASE WHEN public_use THEN -1 ELSE 0 END::bigint, -1::bigint",
+    )
+    .bind(sources)
+    .bind(stage)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to delete a stage's references")?;
+    crate::aggregate::media_uses::apply_counts(conn, &gone).await
 }
 
 /// The stage and field map of each open stage revision of item `id`.
@@ -536,19 +548,20 @@ pub(crate) async fn rewrite(
     for holder in holders {
         // Rows of a stage the item has no open revision on go.
         let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _)| *s).collect();
-        let gone: Vec<(Uuid, i64)> = sqlx::query_as(
+        let gone: Vec<(Uuid, i64, i64)> = sqlx::query_as(
             "WITH gone AS (DELETE FROM item_reference r USING item i \
                  WHERE r.source_id = $1 AND i.id = r.source_id \
                    AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2) \
                  RETURNING r.target_id, r.public_use) \
-             SELECT target_id, -1::bigint FROM gone WHERE public_use",
+             SELECT target_id, CASE WHEN public_use THEN -1 ELSE 0 END::bigint, -1::bigint \
+             FROM gone",
         )
         .bind(holder.id)
         .bind(&stages)
         .fetch_all(&mut *conn)
         .await
         .context("failed to delete the item's stale references")?;
-        crate::aggregate::media_uses::apply_moves(conn, &gone).await?;
+        crate::aggregate::media_uses::apply_counts(conn, &gone).await?;
         for (stage, held) in &holder.versions {
             write(conn, holder.id, *stage, held, &holder.files).await?;
         }

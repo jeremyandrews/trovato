@@ -1,0 +1,23 @@
+{% extends "page--admin.html" %}
+
+{#- Confirm deleting the media items ticked on the library's table
+    (routes::media_admin::bulk_confirm). A row in use is skipped unless a
+    holder of administer media ticks the force box. -#}
+
+{% block page_title %}{{ t(s="Delete media") }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="Delete these media items and their files? This cannot be undone.") }}</p>
+    <ul class="landing-list">
+        {% for row in rows %}
+        <li class="landing-list__item">{{ row.title }}
+            {% if row.blocked %}<p class="landing-list__description">{% if may_force %}{{ t(s="In use: skipped unless you tick the box below.") }}{% else %}{{ t(s="In use: skipped.") }}{% endif %}{% for user in row.users %} {{ user.title }}{% if not loop.last %};{% endif %}{% endfor %}</p>
+            {% elif row.unpublished %}<p class="landing-list__description">{{ t(s="Used by unpublished items:") }}{% for user in row.users %} {{ user.title }}{% if not loop.last %};{% endif %}{% endfor %}</p>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; the hidden ids are uuids the handler parsed #}
+</div>
+{% endblock content %}

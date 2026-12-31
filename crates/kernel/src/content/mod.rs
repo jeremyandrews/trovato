@@ -41,6 +41,7 @@ pub mod media;
 pub(crate) mod media_choices;
 pub mod media_field;
 pub mod media_library;
+pub mod media_usage;
 pub(crate) mod media_load;
 pub mod menu_link_kind;
 pub mod menu_tree;

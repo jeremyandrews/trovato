@@ -1,6 +1,10 @@
 // Test code: an unwrap or expect that fails is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// `FieldType::File` is deprecated for new fields; its     let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    Answer {
+        status,
+        pagealues work for all of 1.x,
 // and the page type here uses one as the pages that show images do.
 #![allow(deprecated)]
 //! Media add, edit and delete (BG15 part 9): the forms at
@@ -268,7 +272,6 @@ async fn uses(app: &TestApp, media: Uuid) -> i64 {
 
 struct Answer {
     status: StatusCode,
-    location: Option<String>,
     page: String,
 }
 

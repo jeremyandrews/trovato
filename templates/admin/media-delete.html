@@ -1,0 +1,41 @@
+{% extends "page--admin.html" %}
+
+{#- Confirm deleting one media item, or say why it may not be
+    (routes::media_admin::render_delete). `uses` says which kinds of use it
+    has, `users` names up to ten items using it that the viewer may view, and
+    `form` is the delete form: the force box for a holder of administer media,
+    the button unless the item is used and the viewer may not force it. -#}
+
+{% block page_title %}{{ t(s="Delete {title}", title=item.title) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {% if uses.published or uses.staged %}
+    <div class="messages messages--warning" role="alert">
+        {% if refused %}<p>{{ t(s="{title} was not deleted.", title=item.title) }}</p>{% endif %}
+        <p>{{ t(s="{title} is in use and cannot be deleted while it is.", title=item.title) }}</p>
+        <ul>
+            {% if uses.published %}<li>{{ t(s="A published item uses it.") }}</li>{% endif %}
+            {% if uses.staged %}<li>{{ t(s="An item in a stage uses it.") }}</li>{% endif %}
+            {% if uses.unpublished %}<li>{{ t(s="An unpublished item uses it.") }}</li>{% endif %}
+        </ul>
+        {% if may_force %}<p>{{ t(s="Tick the box below to delete it anyway. Every use named here loses it.") }}</p>{% endif %}
+    </div>
+    {% elif uses.unpublished %}
+    <p>{{ t(s="Unpublished items use {title}. Deleting it takes it out of them.", title=item.title) }}</p>
+    {% endif %}
+    {% if users %}
+    <p>{{ t(s="Used in:") }}</p>
+    <ul class="landing-list">
+        {% for user in users %}
+        <li class="landing-list__item">{% if user.link is defined %}<a href="{{ user.link }}">{{ user.title }}</a>{% else %}{{ user.title }}{% endif %}</li>
+        {% endfor %}
+    </ul>
+    <p><a href="{{ used_in_url }}">{{ t(s="Every use of {title}", title=item.title) }}</a></p>
+    {% endif %}
+    {% if not uses.published and not uses.staged %}
+    <p>{{ t(s="Delete {title}? Its files are removed too. This cannot be undone.", title=item.title) }}</p>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

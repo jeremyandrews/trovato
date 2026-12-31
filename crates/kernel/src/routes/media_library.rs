@@ -180,6 +180,18 @@ struct Library {
     clear_url: String,
     /// Whether this is an admin page, which writes times its own way.
     in_admin: bool,
+    /// The add chooser, for a viewer who may create media, in the admin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    add_url: Option<String>,
+    /// The bulk delete form the table's row boxes join, for a viewer who may
+    /// delete media, in the admin's table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bulk_form: Option<String>,
+    /// The form id the row boxes name.
+    bulk_form_id: &'static str,
+    /// Whether the table shows each row's count of uses: for `administer
+    /// media` alone.
+    show_uses: bool,
 }
 
 /// One media item as the page shows it.
@@ -213,6 +225,8 @@ struct Row {
     alt: Option<String>,
     /// Whether the viewer may read its alternative text.
     alt_shown: bool,
+    /// How many uses it has, when the page shows them (`media_uses`).
+    uses: i64,
 }
 
 /// The library in `shell`.
@@ -284,7 +298,12 @@ async fn library(
         }
     };
     let viewer = user_context_for(state, &user).await;
-    let rows = match rows_of(state, &viewer, &types, &listed.ids, display).await {
+    // The admin's table shows the uses to `administer media`, and takes rows
+    // to delete from whoever may delete media (BG15 part 9).
+    let admin_table = shell == Shell::Admin && display == Display::Table;
+    let show_uses = admin_table
+        && (viewer.is_admin() || viewer.can(crate::access::media::ADMINISTER_MEDIA));
+    let rows = match rows_of(state, &viewer, &types, &listed.ids, display, show_uses).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "failed to read a page of media");
@@ -298,6 +317,22 @@ async fn library(
         Ok(form) => context.insert("filter_form", &form),
         Err(refusal) => return refusal,
     }
+    let add_url = (shell == Shell::Admin
+        && crate::access::media::may_create_media(&crate::access::ViewerFacts::of(&viewer)))
+    .then(|| "/admin/content/media/add".to_string());
+    let bulk_form = if admin_table
+        && !rows.is_empty()
+        && super::media_admin::may_delete_media(&viewer)
+    {
+        let text = AdminText::for_page(state, &viewer, &path).await;
+        let form = super::media_admin::bulk_form();
+        match super::admin_form::render_in(state, session, &viewer, &text, form, &[]).await {
+            Ok(html) => Some(html),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
     // The sorts start over at the first page.
     let sorts: HashMap<&'static str, String> = LibrarySort::ALL
         .into_iter()
@@ -345,6 +380,10 @@ async fn library(
             filtered: asked.item_type.is_some(),
             clear_url: path,
             in_admin: shell == Shell::Admin,
+            add_url,
+            bulk_form,
+            bulk_form_id: super::media_admin::BULK_FORM_ID,
+            show_uses,
         },
     );
 
@@ -446,6 +485,7 @@ async fn rows_of(
     )],
     ids: &[Uuid],
     display: Display,
+    show_uses: bool,
 ) -> anyhow::Result<Vec<Row>> {
     let type_of: HashMap<&str, (&str, Option<&MediaTypeSettings>)> = types
         .iter()
@@ -524,6 +564,19 @@ async fn rows_of(
         items.iter().map(|item| item.author_id).collect()
     };
     let authors = state.users().find_many(&author_ids).await?;
+    // One read of the counts, by their primary key.
+    let uses = if show_uses {
+        let keys: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
+        crate::aggregate::values(
+            state.db(),
+            crate::aggregate::MEDIA_USES,
+            crate::aggregate::ALL,
+            &keys,
+        )
+        .await?
+    } else {
+        HashMap::new()
+    };
 
     let translates = super::translation_home::offered(state);
     let mut rows = Vec::with_capacity(items.len());
@@ -544,7 +597,7 @@ async fn rows_of(
             .items()
             .check_access(item, "edit", viewer)
             .await?
-            .then(|| format!("/item/{}/edit", item.id));
+            .then(|| format!("{ADMIN_PATH}/{}/edit", item.id));
         rows.push(Row {
             id: item.id,
             title: item.title.clone(),
@@ -563,6 +616,7 @@ async fn rows_of(
                 None
             },
             alt_shown,
+            uses: uses.get(&item.id.to_string()).copied().unwrap_or(0),
         });
     }
     Ok(rows)

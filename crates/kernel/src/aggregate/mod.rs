@@ -30,6 +30,11 @@
 //! uses by items every reader may view ([`media_uses`], scope [`ALL`]). The rule
 //! that serves files reads it.
 //!
+//! The fourth is [`MEDIA_USES`]: for each media item (key, its id), every row
+//! of `item_reference` that names it, whatever its source, field or stage
+//! (scope [`ALL`]). The media item's page shows it beside the list of the
+//! items using it, to holders of `administer media`.
+//!
 //! An item about to be deleted leaves the counts of tags and media uses first
 //! (`release`).
 //!
@@ -52,6 +57,10 @@ pub const TAGGED: &str = "tagged";
 /// The name of a media item's public uses, keyed by the media item's id
 /// ([`media_uses`]).
 pub const MEDIA_PUBLIC_USES: &str = "media_public_uses";
+
+/// The name of every use of a media item, one per row of `item_reference`
+/// naming it, keyed by the media item's id ([`media_uses`]).
+pub const MEDIA_USES: &str = "media_uses";
 
 /// The scope of a count of published Live content items: what a visitor may
 /// at most see.
@@ -83,6 +92,7 @@ pub const NAMES: &[(&str, &[&str])] = &[
     (TAGGED, &[PUBLISHED]),
     (COMMENTS, &[ALL, PUBLIC]),
     (MEDIA_PUBLIC_USES, &[ALL]),
+    (MEDIA_USES, &[ALL]),
 ];
 
 /// One change to one count: `amount` added to the row `(name, key, scope)`.
@@ -318,6 +328,17 @@ async fn count_source(conn: &mut PgConnection, name: &str, key: &str, scope: &st
             .await
             .context("failed to count a media item's public uses")
         }
+        (MEDIA_USES, ALL) => {
+            let Ok(media) = key.parse::<Uuid>() else {
+                return Ok(0);
+            };
+            // The source a recount reads: one key's rows, by the primary key.
+            sqlx::query_scalar("SELECT count(*) FROM item_reference WHERE target_id = $1")
+                .bind(media)
+                .fetch_one(conn)
+                .await
+                .context("failed to count a media item's uses")
+        }
         _ => bail!("no source counts the aggregate '{name}' in scope '{scope}'"),
     }
 }
@@ -506,6 +527,32 @@ pub async fn rebuild(
                 .execute(pool)
                 .await
                 .context("failed to delete the counts of deleted media items")?;
+                report.orphans += gone.rows_affected();
+            }
+        }
+        if name == MEDIA_USES {
+            let (mut after, mut keys) = (Uuid::nil(), 0u64);
+            loop {
+                let page = media_uses::used(pool, tenant, after).await?;
+                let Some(last) = page.last().copied() else {
+                    break;
+                };
+                for media in page {
+                    rebuild_key_with(pool, name, &media.to_string(), |_| async {}).await?;
+                    keys += 1;
+                }
+                after = last;
+            }
+            report.keys.insert(name.to_string(), keys);
+            if tenant.is_none() {
+                let gone = sqlx::query(
+                    "DELETE FROM item_aggregate a WHERE a.name = $1 AND NOT EXISTS \
+                     (SELECT 1 FROM item i WHERE i.id::text = a.key)",
+                )
+                .bind(name)
+                .execute(pool)
+                .await
+                .context("failed to delete the use counts of deleted items")?;
                 report.orphans += gone.rows_affected();
             }
         }

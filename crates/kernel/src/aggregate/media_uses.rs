@@ -21,12 +21,18 @@
 //! the count behind until the item is saved or the count rebuilt: too low only
 //! sends the file to the exact rule, and against one too high the file rule
 //! reads a marked row's item beside the count.
+//!
+//! The same writes move [`super::MEDIA_USES`], every row naming a media item
+//! whatever its source, field or stage ([`apply_counts`]): each statement that
+//! inserts or deletes rows returns them, and the count moves by what it
+//! returned. The parent rows that the children of a deleted menu link move to
+//! (`content::menu_tree`) name menu links, never media, and are left out.
 
 use anyhow::{Context, Result};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{ALL, Delta, MEDIA_PUBLIC_USES};
+use super::{ALL, Delta, MEDIA_PUBLIC_USES, MEDIA_USES};
 use crate::models::stage::LIVE_STAGE_ID;
 
 /// The `item` row `alias` is one every holder of `access content` may view,
@@ -69,6 +75,22 @@ pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) 
         .iter()
         .map(|(media, amount)| Delta::new(MEDIA_PUBLIC_USES, media.to_string(), ALL, *amount))
         .collect();
+    super::apply(conn, &deltas).await
+}
+
+/// Move both counts of the media items in `rows`, `(media item, change of
+/// its public uses, change of its uses)` for each row of `item_reference`
+/// written or deleted: one statement, none when nothing moved.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn apply_counts(conn: &mut PgConnection, rows: &[(Uuid, i64, i64)]) -> Result<()> {
+    let mut deltas = Vec::with_capacity(rows.len() * 2);
+    for (media, public, all) in rows {
+        deltas.push(Delta::new(MEDIA_PUBLIC_USES, media.to_string(), ALL, *public));
+        deltas.push(Delta::new(MEDIA_USES, media.to_string(), ALL, *all));
+    }
     super::apply(conn, &deltas).await
 }
 
@@ -225,11 +247,22 @@ pub(super) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
     .await
     .context("failed to release the items' uses of media")?;
     apply_moves(conn, &gone).await?;
+    // Every row the items hold goes with them, by the foreign key's cascade:
+    // each is one use less of its target, unless the target goes too.
+    let used: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT target_id, 0::bigint, -1::bigint FROM item_reference \
+         WHERE source_id = ANY($1) AND NOT target_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the items' uses of media")?;
+    apply_counts(conn, &used).await?;
     sqlx::query(
-        "DELETE FROM item_aggregate WHERE name = $1 \
+        "DELETE FROM item_aggregate WHERE name = ANY($1) \
          AND key = ANY(SELECT id::text FROM unnest($2::uuid[]) AS t(id))",
     )
-    .bind(MEDIA_PUBLIC_USES)
+    .bind([MEDIA_PUBLIC_USES, MEDIA_USES])
     .bind(ids)
     .execute(conn)
     .await
@@ -307,4 +340,29 @@ pub(super) async fn counted(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) ->
     .fetch_all(pool)
     .await
     .context("failed to read a page of media items")
+}
+
+/// The next items of the site `tenant` (every site when `None`) after `after`
+/// that something uses or that have a count of uses, by id: what a rebuild of
+/// [`MEDIA_USES`] recounts.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(super) async fn used(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT i.id FROM item i WHERE i.id > $1 AND ($2::uuid IS NULL OR i.tenant_id = $2) \
+         AND (EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = i.id) \
+              OR EXISTS (SELECT 1 FROM item_aggregate a WHERE a.name = $3 \
+                         AND a.key = i.id::text AND a.scope = $4)) \
+         ORDER BY i.id LIMIT $5",
+    )
+    .bind(after)
+    .bind(tenant)
+    .bind(MEDIA_USES)
+    .bind(ALL)
+    .bind(REBUILD_BATCH)
+    .fetch_all(pool)
+    .await
+    .context("failed to read a page of used items")
 }

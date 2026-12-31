@@ -5290,6 +5290,13 @@ impl ItemService {
                     }
                 }
             }
+            // The pages that show a media item show what it is now (BG15 part 9).
+            if i.kind == crate::content::kind::MEDIA_CODE
+                && let Err(e) = super::media_usage::purge_users(&self.inner.pool, id).await
+            {
+                warn!(item_id = %id, error = %e, "users of a media item not read; purging everything");
+                crate::edge_cache::purge_everything();
+            }
             self.profile_saved(i, user).await;
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;

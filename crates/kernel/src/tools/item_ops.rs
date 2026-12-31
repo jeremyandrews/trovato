@@ -1,6 +1,7 @@
 //! The item domain's other operations as tools (B419h): publish and
 //! unpublish, revert to a revision, delete a revision, clone, and the content
-//! list's bulk actions. `item_create`, `item_update` and `item_delete` are in
+//! list's bulk actions, and the delete of a media item with its files
+//! (`media_delete`). `item_create`, `item_update` and `item_delete` are in
 //! `builtin`. The HTML forms call these through the invoker as the signed in
 //! person, so a form and an agent make the same change and leave the same audit
 //! row.
@@ -29,6 +30,7 @@ pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(item_revision_delete())?;
     registry.register(item_clone())?;
     registry.register(item_bulk())?;
+    registry.register(media_delete())?;
     Ok(())
 }
 
@@ -457,6 +459,82 @@ fn item_bulk() -> Tool {
         Ok(Description {
             summary: format!("Run \"{}\" on {} items.", input.action, input.ids.len()),
             details: bulk_params(&input),
+        })
+    })
+}
+
+// =============================================================================
+// media_delete
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MediaDeleteInput {
+    /// The UUID of the media item.
+    id: Uuid,
+    /// Delete it even while a published item or an open stage revision uses
+    /// it; only for a holder of `administer media`. The items that use it keep
+    /// its id, which their display skips.
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct MediaDeleteOutput {
+    /// The media item that was deleted.
+    id: Uuid,
+    /// How many of its files went from storage.
+    files: usize,
+}
+
+/// The answer for a delete [`crate::content::media_usage::delete`] refused.
+fn media_refusal(refused: crate::content::media_usage::Refused, id: Uuid) -> ToolError {
+    use crate::content::media_usage::Refused;
+    match refused {
+        Refused::NotFound => ToolError::not_found(format!("media item not found: {id}")),
+        Refused::Denied => ToolError::forbidden(crate::access::media::DELETE_OWN_MEDIA),
+        Refused::Used(uses) => ToolError::conflict(
+            "The media item is in use by a published item or an open stage revision.",
+            serde_json::to_value(uses).ok(),
+        ),
+    }
+}
+
+fn media_delete() -> Tool {
+    Tool::new(
+        "media_delete",
+        "Delete a media item",
+        "Delete a media item and its files, refused while a published item or an open stage \
+         revision uses it unless forced by a holder of administer media.",
+        Effect::Destructive,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: MediaDeleteInput| async move {
+            match crate::content::media_usage::delete(&ctx.state, &ctx.user, input.id, input.force)
+                .await
+                .map_err(internal)?
+            {
+                Ok(deleted) => Ok(MediaDeleteOutput {
+                    id: deleted.id,
+                    files: deleted.files,
+                }),
+                Err(refused) => Err(media_refusal(refused, input.id)),
+            }
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: MediaDeleteInput| async move {
+        let item = ctx
+            .state
+            .items()
+            .load_for_view_filtered(input.id, &ctx.user, "delete")
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| item_not_found(input.id))?;
+        let forced = if input.force { ", even if it is used" } else { "" };
+        Ok(Description {
+            summary: format!(
+                "Permanently delete the media item \"{}\" and its files{forced}.",
+                item.title
+            ),
+            details: serde_json::json!({"id": item.id, "title": item.title, "force": input.force}),
         })
     })
 }
