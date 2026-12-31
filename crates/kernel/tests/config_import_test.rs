@@ -271,10 +271,8 @@ async fn import_fails_when_a_reference_cannot_be_resolved() {
 /// The repair half: the tutorial's own config set must import clean against a
 /// fresh database.
 ///
-/// Roles and stages are asserted as rows on purpose. `KNOWN-ISSUES.md` records
-/// that neither has an admin form, so `config import` is their only management
-/// path — a silently skipped file there means an entity that never arrives and
-/// nothing that says why.
+/// Roles and stages are asserted as rows on purpose: a silently skipped file
+/// means an entity that never arrives and nothing that says why.
 #[tokio::test]
 async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     let db = ScratchDb::new("fixtureset").await;
