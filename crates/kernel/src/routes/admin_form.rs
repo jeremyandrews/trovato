@@ -288,6 +288,7 @@ async fn check_as_boxed(
 
 /// The errors a refused submission is shown again with, or the answer to one that cannot
 /// be: its form has expired.
+#[allow(clippy::result_large_err)]
 pub(crate) fn to_show_again(refused: ProcessError) -> Result<Vec<ValidationError>, Response> {
     match refused {
         ProcessError::Csrf => Err(render_error(

@@ -2153,7 +2153,6 @@ async fn profile_form(State(state): State<AppState>, session: Session) -> Respon
         Err(resp) => return resp,
     };
 
-
     render_profile(&state, &session, &user, ProfilePage::default()).await
 }
 

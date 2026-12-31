@@ -59,8 +59,7 @@ async fn own(state: &AppState, user: &UserContext) -> Option<Own> {
     if let Some(fields) = item.fields.as_object_mut() {
         for field in &content_type.fields {
             let name = &field.field_name;
-            if profile_kind::is_yes_until_told(name)
-                && fields.get(name).is_none_or(Value::is_null)
+            if profile_kind::is_yes_until_told(name) && fields.get(name).is_none_or(Value::is_null)
             {
                 fields.insert(name.clone(), Value::Bool(true));
             }

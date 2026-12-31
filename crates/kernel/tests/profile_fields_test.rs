@@ -18,9 +18,7 @@ mod profile_site;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{defer_cleanup, run_test};
-use profile_site::{
-    ALL, DIARY, PHONE, Person, ProfileSite, TOWN, manager, member, said, visitor,
-};
+use profile_site::{ALL, DIARY, PHONE, Person, ProfileSite, TOWN, manager, member, said, visitor};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

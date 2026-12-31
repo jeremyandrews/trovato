@@ -196,7 +196,7 @@ fn a_refused_account_value_changes_nothing_and_loses_nothing_typed() {
         let bert = site.newcomer("pfacc").await;
         let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
         for (name, value, says) in [
-            ("timezone", "Nowhere/Land", "valid timezone"),
+            ("timezone", "Nowhere Land", "valid timezone"),
             ("mail", "no address", "valid email address"),
             ("name", bert.name.as_str(), "Current password is required"),
         ] {
