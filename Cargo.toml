@@ -163,6 +163,9 @@ members = [
     # with --target wasm32-wasip1.
     "plugins/test_site_tables",
     "plugins/test_text_translate",
+    # B317a fixture: a form.human_check provider; built with --target
+    # wasm32-wasip1.
+    "plugins/test_human_check",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing
 # matches a full CLI build. Its own workspace and lockfile, not a member: the
