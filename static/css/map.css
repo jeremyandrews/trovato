@@ -42,6 +42,14 @@
     to { stroke-dasharray: 1; stroke-dashoffset: 0; }
 }
 
+/* Leaflet hides a popup while it measures it. Where the page shortens every
+   transition instead of dropping it, the popup is still hidden for a moment
+   when it is due the focus of the keyboard, and cannot take it. */
+@media (prefers-reduced-motion: reduce) {
+    .map .leaflet-popup,
+    .map .leaflet-popup * { transition-property: none !important; }
+}
+
 /* The shown route's time, over the map's corner; empty, it is not drawn. */
 .map__route {
     position: absolute;
