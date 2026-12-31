@@ -143,6 +143,7 @@ fn urls(owner: &RegisteredOwner, owner_key: &str, vocabulary: &str) -> TermUrls 
         add: format!("{base}/{vocabulary}/add"),
         term_base: format!("{base}/{vocabulary}/terms"),
         offer: admin_taxonomy::TermOffer::ALL,
+        owner_key: Some(owner_key.to_string()),
     }
 }
 

@@ -151,6 +151,11 @@ struct TagExport {
     tag: Tag,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parents: Vec<Uuid>,
+    /// The fields its tag type has beyond a tag's own, only when it has any
+    /// (BG11 part 13): a file of a tag without them is as before. A file
+    /// without the key leaves the stored ones as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fields: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Gather query YAML representation.
@@ -439,11 +444,13 @@ fn serialize_role_entity(
 fn serialize_tag_entity(
     tag: &Tag,
     parent_ids: Vec<Uuid>,
+    fields: Option<serde_json::Map<String, serde_json::Value>>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     let export = TagExport {
         tag: tag.clone(),
         parents: parent_ids,
+        fields,
     };
     match serde_yml::to_string(&export) {
         Ok(yaml) => Some(yaml),
@@ -625,7 +632,16 @@ pub async fn export_config(
                             Vec::new()
                         }
                     };
-                    match serialize_tag_entity(tag, parent_ids, &mut result.warnings) {
+                    let fields = match Tag::extra_fields(pool, &[tag.id]).await {
+                        Ok(mut fields) => fields.remove(&tag.id),
+                        Err(e) => {
+                            result
+                                .warnings
+                                .push(format!("failed to get the fields of tag {id}: {e}"));
+                            None
+                        }
+                    };
+                    match serialize_tag_entity(tag, parent_ids, fields, &mut result.warnings) {
                         Some(yaml) => yaml,
                         None => continue,
                     }
@@ -998,6 +1014,8 @@ async fn import_set(
     // Phase 3: save in dependency order. Everything here has already been
     // validated, so a failure means the storage layer rejected a valid entity.
     let mut tag_parents: Vec<(String, Uuid, Vec<Uuid>)> = Vec::new();
+    let mut tag_fields: Vec<(String, Uuid, serde_json::Map<String, serde_json::Value>)> =
+        Vec::new();
     // Each imported tag, and whether it was there before the import.
     let mut saved_tags: Vec<(Uuid, bool)> = Vec::new();
     let mut role_grants: Vec<(String, Uuid, Vec<String>)> = Vec::new();
@@ -1185,6 +1203,11 @@ async fn import_set(
                 }
             }
 
+            if let Some(fields) = &pe.tag_fields
+                && let Ok(tag_id) = pe.entity.id().parse::<Uuid>()
+            {
+                tag_fields.push((pe.filename.clone(), tag_id, fields.clone()));
+            }
             if !pe.tag_parents.is_empty() {
                 match pe.entity.id().parse::<Uuid>() {
                     Ok(tag_id) => {
@@ -1256,6 +1279,16 @@ async fn import_set(
             failures.push(ConfigImportFailure {
                 filename: filename.clone(),
                 error: format!("failed to set parents for tag {tag_id}: {e:#}"),
+            });
+        }
+    }
+
+    // The fields a tag's type added, where its file names them.
+    for (filename, tag_id, fields) in &tag_fields {
+        if let Err(e) = Tag::set_extra_fields(pool, *tag_id, fields).await {
+            failures.push(ConfigImportFailure {
+                filename: filename.clone(),
+                error: format!("failed to set the fields of tag {tag_id}: {e:#}"),
             });
         }
     }
@@ -1873,7 +1906,8 @@ async fn same_as_stored(
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
         && same_bytes(stored, &pe.entity)
-        && same_parents(pool, pe).await?)
+        && same_parents(pool, pe).await?
+        && same_fields(pool, pe).await?)
 }
 
 /// An entity as its export file holds it (a tag without its parents, which
@@ -1889,6 +1923,7 @@ fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
                 ..tag.clone()
             },
             Vec::new(),
+            None,
             &mut ignored,
         ),
         // Where an export put the bytes (two files of one name take two
@@ -1914,6 +1949,19 @@ fn same_bytes(stored: &ConfigEntity, incoming: &ConfigEntity) -> bool {
         (ConfigEntity::File(a), ConfigEntity::File(b)) => a.data == b.data,
         _ => true,
     }
+}
+
+/// Whether a tag's stored fields beyond its own are the ones its file names
+/// (a file naming none leaves them as they are).
+async fn same_fields(pool: &PgPool, pe: &ParsedEntity) -> Result<bool> {
+    let (ConfigEntity::Tag(tag), Some(declared)) = (&pe.entity, &pe.tag_fields) else {
+        return Ok(true);
+    };
+    let stored = Tag::extra_fields(pool, &[tag.id])
+        .await?
+        .remove(&tag.id)
+        .unwrap_or_default();
+    Ok(&stored == declared)
 }
 
 /// Whether a tag's stored parents are the ones its file names (a file naming
@@ -4078,6 +4126,8 @@ struct ParsedEntity {
     filename: String,
     entity: ConfigEntity,
     tag_parents: Vec<Uuid>,
+    /// A tag's `fields`, `None` when its file has no such key.
+    tag_fields: Option<serde_json::Map<String, serde_json::Value>>,
     /// A role's declared permissions. `None` when the file omits the key, which
     /// means "leave this role's grants alone" rather than "revoke them all".
     role_permissions: Option<Vec<String>>,
@@ -4253,6 +4303,7 @@ async fn read_and_validate_files_within(
             filename,
             entity: parsed.entity,
             tag_parents: parsed.tag_parents,
+            tag_fields: parsed.tag_fields,
             role_permissions: parsed.role_permissions,
         });
     }
@@ -4343,6 +4394,8 @@ struct ParsedFile {
     entity: ConfigEntity,
     /// A tag's `parents`.
     tag_parents: Vec<Uuid>,
+    /// A tag's `fields`, `None` when the file has no such key.
+    tag_fields: Option<serde_json::Map<String, serde_json::Value>>,
     /// A role's `permissions`; `None` when the file omits the key.
     role_permissions: Option<Vec<String>>,
 }
@@ -4353,6 +4406,7 @@ impl ParsedFile {
         Self {
             entity,
             tag_parents: Vec::new(),
+            tag_fields: None,
             role_permissions: None,
         }
     }
@@ -4407,6 +4461,7 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             Ok(ParsedFile {
                 entity: ConfigEntity::Tag(export.tag),
                 tag_parents: export.parents,
+                tag_fields: export.fields,
                 role_permissions: None,
             })
         }
@@ -4473,6 +4528,7 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             Ok(ParsedFile {
                 entity: ConfigEntity::Role(export.role),
                 tag_parents: Vec::new(),
+                tag_fields: None,
                 role_permissions: export.permissions,
             })
         }
@@ -4881,6 +4937,7 @@ mod tests {
         let export = TagExport {
             tag: tag.clone(),
             parents: vec![parent_id],
+            fields: None,
         };
 
         let yaml = serde_yml::to_string(&export).unwrap();
@@ -4895,6 +4952,38 @@ mod tests {
         assert_eq!(parsed.tag.label, "Rust");
         assert_eq!(parsed.parents.len(), 1);
         assert_eq!(parsed.parents[0], parent_id);
+    }
+
+    #[test]
+    fn tag_export_yaml_carries_added_fields_only_when_given() {
+        let tag = Tag {
+            id: Uuid::parse_str("019483a7-b1c2-7def-8012-abcdef123456").unwrap(),
+            category_id: "topics".to_string(),
+            label: "Rust".to_string(),
+            description: None,
+            slug: Some("rust".to_string()),
+            weight: 0,
+            created: 1708000000,
+            changed: 1708000000,
+        };
+        let mut warnings = Vec::new();
+        let plain = serialize_tag_entity(&tag, Vec::new(), None, &mut warnings).unwrap();
+        assert!(!plain.contains("fields"), "{plain}");
+        let parsed: TagExport = serde_yml::from_str(&plain).unwrap();
+        assert!(
+            parsed.fields.is_none(),
+            "a file without the key says nothing"
+        );
+
+        let mut fields = serde_json::Map::new();
+        fields.insert("field_colour".to_string(), serde_json::json!("teal"));
+        let with =
+            serialize_tag_entity(&tag, Vec::new(), Some(fields.clone()), &mut warnings).unwrap();
+        assert!(with.contains("fields:\n  field_colour: teal"), "{with}");
+        let parsed: TagExport = serde_yml::from_str(&with).unwrap();
+        assert_eq!(parsed.fields, Some(fields));
+        assert_eq!(parsed.tag.label, "Rust");
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -4913,6 +5002,7 @@ mod tests {
         let export = TagExport {
             tag,
             parents: vec![],
+            fields: None,
         };
 
         let yaml = serde_yml::to_string(&export).unwrap();
@@ -5323,7 +5413,7 @@ parents:
         let parent_id = Uuid::parse_str("019483a7-b1c2-7def-8012-aaa111111111").unwrap();
 
         let mut warnings = Vec::new();
-        let yaml = serialize_tag_entity(&tag, vec![parent_id], &mut warnings).unwrap();
+        let yaml = serialize_tag_entity(&tag, vec![parent_id], None, &mut warnings).unwrap();
         assert!(yaml.contains("parents:"));
         assert!(yaml.contains("aaa111111111"));
         assert!(warnings.is_empty());
@@ -5616,6 +5706,7 @@ parents:
                 enabled: true,
             }),
             tag_parents: Vec::new(),
+            tag_fields: None,
             role_permissions: None,
         }
     }
@@ -5724,6 +5815,7 @@ parents:
                 filename: format!("redirect.{}.yml", row.id),
                 entity: ConfigEntity::PluginRow(row),
                 tag_parents: Vec::new(),
+                tag_fields: None,
                 role_permissions: None,
             })
             .collect();

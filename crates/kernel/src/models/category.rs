@@ -769,6 +769,7 @@ impl Tag {
             weight: input.weight,
             parent_ids: input.parent_ids.unwrap_or_default(),
             owner_key: None,
+            fields: serde_json::Map::new(),
         };
         crate::content::tag_kind::create_kernel_tag(pool, id, &new, choose_slug)
             .await
@@ -846,6 +847,7 @@ impl Tag {
             weight: input.weight,
             parent_ids: None,
             owner_key: None,
+            fields: None,
         };
         if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await?
             && !Self::update_stage_row(
@@ -909,6 +911,52 @@ impl Tag {
     pub async fn set_parents(pool: &PgPool, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
         let change = crate::content::tag_kind::TagChange {
             parent_ids: Some(parent_ids.to_vec()),
+            ..Default::default()
+        };
+        if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await? {
+            anyhow::bail!("tag not found: {id}");
+        }
+        Ok(())
+    }
+
+    /// The fields beyond a tag's own of each tag item in `ids` on this
+    /// request's site, as stored, by tag id: the ones its tag type added
+    /// ([`crate::content::tag_kind::extra_fields`]). A tag with none, and a
+    /// workflow stage, is not in the map. One query.
+    pub async fn extra_fields(
+        pool: &PgPool,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, serde_json::Map<String, serde_json::Value>>> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, fields FROM item WHERE id = ANY($1) AND kind = $2 \
+             AND category_id IS NOT NULL{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(ids)
+        .bind(crate::content::kind::TAG_CODE)
+        .fetch_all(pool)
+        .await
+        .context("failed to read the tags' fields")?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, fields)| (id, crate::content::tag_kind::extra_fields(&fields)))
+            .filter(|(_, extra)| !extra.is_empty())
+            .collect())
+    }
+
+    /// Set the fields beyond a tag's own of the tag item `id`, all of them:
+    /// one stored and not in `fields` is removed. The tag's own values stay
+    /// as they are.
+    pub async fn set_extra_fields(
+        pool: &PgPool,
+        id: Uuid,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let change = crate::content::tag_kind::TagChange {
+            fields: Some(fields.clone()),
             ..Default::default()
         };
         if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await? {

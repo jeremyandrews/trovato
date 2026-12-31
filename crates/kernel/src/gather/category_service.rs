@@ -310,6 +310,21 @@ impl CategoryService {
         Ok(tag)
     }
 
+    /// After `ItemService` wrote the tag `id` of `category_id` (its
+    /// `create_tag` or `update_tag`, which tell plugins): the category's
+    /// tag lists cleared here and the write audited, as this service's own
+    /// tag writes are. `action` is `create` or `update`.
+    pub async fn tag_written(&self, action: &str, id: Uuid, category_id: &str, label: &str) {
+        self.invalidate_cache(category_id);
+        self.audit(
+            action,
+            "tag",
+            id,
+            serde_json::json!({ "category": category_id, "label": label }),
+        )
+        .await;
+    }
+
     /// After a change of `tag`, as stored now: its category's cache cleared,
     /// `tap_categories_term_update` sent and the change audited.
     async fn announce_change(&self, tag: &Tag) {

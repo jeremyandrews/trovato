@@ -642,6 +642,7 @@ fn a_copy_keeps_its_kind() {
                         weight: None,
                         parent_ids: Vec::new(),
                         owner_key: None,
+                        fields: Default::default(),
                     },
                     &who,
                 )

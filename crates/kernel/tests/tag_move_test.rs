@@ -2326,8 +2326,10 @@ fn a_field_on_the_tag_type_shows_on_the_tag_form_is_checked_and_saves() {
             input_named(form, "field_colour").contains(r#"value="teal""#),
             "{form}"
         );
+        // The page escapes the slashes of an address in an attribute.
         assert!(
-            html.contains(&format!(r#"href="/item/{id}/revisions""#)),
+            html.replace("&#x2F;", "/")
+                .contains(&format!(r#"href="/item/{id}/revisions""#)),
             "the tag's revisions are a link away: {html}"
         );
         let (status, _, page) = post_form(
