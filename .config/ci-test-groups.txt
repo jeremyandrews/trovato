@@ -1,0 +1,22 @@
+# Groups of small integration targets that CI runs together in one process, so
+# they share one app instead of each starting its own (B575ci). Read by
+# scripts/ci-test-shard.sh; docs/testing-ci.md, "Groups of small targets", says
+# which targets may join and how to add one.
+#
+#   <package>::<target> <group>
+#
+# A target that is not named here runs in a process of its own. A name that is
+# no target of the kernel's bundle fails the script.
+trovato-kernel::gather_builder_shapes_test gather
+trovato-kernel::gather_builder_value_roundtrip_test gather
+trovato-kernel::gather_capability_audit_test gather
+trovato-kernel::gather_current_item_test gather
+trovato-kernel::gather_list_filter_test gather
+trovato-kernel::gather_pager_test gather
+trovato-kernel::gather_permission_test gather
+trovato-kernel::gather_relationship_sql_test gather
+trovato-kernel::gather_row_url_test gather
+trovato-kernel::gather_sort_test gather
+trovato-kernel::gather_table_format_test gather
+trovato-kernel::gather_translation_overlay_test gather
+trovato-kernel::gather_wrapped_field_values_test gather
