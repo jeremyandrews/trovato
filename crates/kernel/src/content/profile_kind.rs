@@ -67,11 +67,14 @@
 //! save of one is told to plugins as a change of the account, by
 //! `tap_user_update`.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result};
 use sea_query::{Alias, Expr, Query, SelectStatement, SimpleExpr};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
+use super::field_limits::FieldLimits;
 use super::kind::{PROFILE_CODE, PROFILE_KIND, PROFILE_TYPE, TRANSLATION_CODE};
 use crate::access::profile::ADMINISTER_USERS;
 use crate::models::Item;
@@ -286,16 +289,64 @@ pub(crate) const UNIQUE_AND_CLOSED: &str = "Only a field that everybody who may 
      sees can be unique: a refused value tells whoever typed it that somebody has it. Take the \
      unique rule away, or let everybody who may see the profile see the field.";
 
-/// Whether the settings `next` make a field unique that not everybody sees, by either of
-/// the two, which the settings it has, `stored`, did not already.
+/// Whether the settings `next` make a field unique that not everybody sees, by the rule,
+/// by who sees it or by a limit on who views it, which the settings it has, `stored`, did
+/// not already.
 pub(crate) fn makes_closed_unique(
     stored: Option<&serde_json::Value>,
     next: &serde_json::Value,
 ) -> bool {
     let is = |settings: &serde_json::Value| {
-        super::unique::is_declared(settings) && Visibility::of(settings) != Visibility::Public
+        super::unique::is_declared(settings)
+            && (Visibility::of(settings) != Visibility::Public
+                || FieldLimits::from_settings(settings).view)
     };
     is(next) && !stored.is_some_and(is)
+}
+
+/// Where `field`, as a type stores it, holds a picture or another file: in itself, and in
+/// the parts of its sections.
+fn file_parts(field: &serde_json::Value) -> HashSet<String> {
+    fn walk(field: &serde_json::Value, at: &str, found: &mut HashSet<String>) {
+        if matches!(field["field_type"].as_str(), Some("Media" | "File")) {
+            found.insert(at.to_string());
+        }
+        let sections = field["settings"]["section_types"].as_array();
+        for section in sections.into_iter().flatten() {
+            for part in section["fields"].as_array().into_iter().flatten() {
+                let [section, part_name] = [&section["machine_name"], &part["field_name"]]
+                    .map(|name| name.as_str().unwrap_or_default());
+                walk(part, &format!("{at}/{section}/{part_name}"), found);
+            }
+        }
+    }
+    let mut found = HashSet::new();
+    walk(field, "", &mut found);
+    found
+}
+
+/// Whether `field` holds a picture or another file.
+pub(crate) fn holds_a_file(field: &trovato_sdk::types::FieldDefinition) -> bool {
+    serde_json::to_value(field).is_ok_and(|field| !file_parts(&field).is_empty())
+}
+
+/// The fields `stored` with `changes` laid over them, each a value or, for one that is
+/// taken away, null.
+pub(crate) fn lay_over(
+    stored: &serde_json::Value,
+    changes: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut fields = stored.as_object().cloned().unwrap_or_default();
+    if let Some(serde_json::Value::Object(changes)) = changes {
+        for (name, value) in changes {
+            if value.is_null() {
+                fields.remove(&name);
+            } else {
+                fields.insert(name, value);
+            }
+        }
+    }
+    serde_json::Value::Object(fields)
 }
 
 /// Whether the settings of the kernel's field `name` still hold it to what the
@@ -319,8 +370,9 @@ fn holds_to(name: &str, settings: &serde_json::Value) -> bool {
 /// Refuse to replace the `stored` settings of the profile type with `incoming`,
 /// a config file's, when that names a field twice, or drops one of the kernel's
 /// own fields, changes what it holds, lets it hold more or lets more people see
-/// it, or makes a field unique that not everybody sees. Fields beside them are the
-/// site's.
+/// it, makes a field unique that not everybody sees, or adds one that holds a file: who
+/// may open a file follows from the content that shows it, and never from a profile.
+/// Fields beside them are the site's.
 pub(crate) fn refuse_changing_own_fields(
     stored: &serde_json::Value,
     incoming: &serde_json::Value,
@@ -330,7 +382,7 @@ pub(crate) fn refuse_changing_own_fields(
     };
     let (stored, incoming) = (fields(stored), fields(incoming));
     // Which of two a reader takes is not the same everywhere.
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
     for field in &incoming {
         if !names.insert(field["field_name"].as_str().unwrap_or_default()) {
             anyhow::bail!(
@@ -362,6 +414,13 @@ pub(crate) fn refuse_changing_own_fields(
                 "field '{name}' of the item type '{PROFILE_TYPE}' cannot be unique as it is shown. \
                  {}",
                 UNIQUE_AND_CLOSED.trim_end_matches('.')
+            );
+        }
+        let had = held.as_ref().map(file_parts).unwrap_or_default();
+        if !file_parts(field).is_subset(&had) {
+            anyhow::bail!(
+                "field '{name}' of the item type '{PROFILE_TYPE}' cannot hold a picture or file: \
+                 who may open the file would not follow who sees the field on the profile"
             );
         }
         // One it has already stays, though the form leaves it out: only a new one is

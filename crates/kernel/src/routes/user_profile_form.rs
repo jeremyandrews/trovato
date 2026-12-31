@@ -6,14 +6,17 @@
 //! half is [`super::auth`]'s, and both are saved as one
 //! ([`crate::content::ItemService::update_with_account`]).
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use tower_sessions::Session;
-use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
+use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType, PartInput};
 use uuid::Uuid;
 
 use crate::content::constraints;
-use crate::content::field_kinds::FieldKinds;
+use crate::content::field_kinds::{FieldKinds, part_text, posted_deltas};
 use crate::content::field_limits::FieldLimits;
+use crate::content::field_value;
 use crate::content::kind::PROFILE_TYPE;
 use crate::content::profile_kind::{self, Visibility};
 use crate::content::submission::{
@@ -31,11 +34,43 @@ const FIRST: i32 = 10;
 struct Own {
     /// The profile. A way of being told it does not name is on, which it means.
     item: Item,
-    /// Its type, without the fields the form cannot hold. A required field nobody filled
-    /// in asks for nothing here: it would keep the person from the rest of their account.
+    /// Its type, without the fields the form cannot hold. A field nobody filled in asks
+    /// for nothing here, neither for a value nor for a number of sections: it would keep
+    /// the person from the rest of their account.
     content_type: ContentTypeDefinition,
+    /// The least number of sections of each of those that asks for some.
+    least: HashMap<String, usize>,
     /// The fields as they are stored.
     stored: Value,
+}
+
+impl Own {
+    /// Ask for all its sections of each field `posted` fills in.
+    fn ask_of_what_is_filled_in(&mut self, posted: &PostedForm) {
+        for field in &mut self.content_type.fields {
+            let given = posted
+                .get(&field.field_name)
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            if let FieldType::Compound { min_items, .. } = &mut field.field_type
+                && !holds_nothing(given.as_ref())
+            {
+                *min_items = min_items.or(self.least.get(&field.field_name).copied());
+            }
+        }
+    }
+}
+
+/// Whether `value` holds nothing that a person gave: what the form posts of a field of
+/// sections, or of a laid out page, that has nothing in it as well.
+fn holds_nothing(value: Option<&Value>) -> bool {
+    let without = |list: &str| {
+        let held = value.and_then(|v| v.get(list)).and_then(Value::as_array);
+        held.is_some_and(Vec::is_empty)
+    };
+    let title = || value.and_then(|v| v.get("root")?.get("title"));
+    constraints::is_empty(value)
+        || without("sections")
+        || (without("content") && constraints::is_empty(title()))
 }
 
 /// `user`'s own profile, made now for an account that a server of the release before
@@ -60,8 +95,17 @@ async fn own(state: &AppState, user: &UserContext) -> Option<Own> {
         }
     };
     let stored = item.fields.clone();
+    let mut least = HashMap::new();
     for field in &mut content_type.fields {
-        field.required &= !constraints::is_empty(stored.get(&field.field_name));
+        if !holds_nothing(stored.get(&field.field_name)) {
+            continue;
+        }
+        field.required = false;
+        if let FieldType::Compound { min_items, .. } = &mut field.field_type
+            && let Some(asked) = min_items.take()
+        {
+            least.insert(field.field_name.clone(), asked);
+        }
     }
     if let Some(fields) = item.fields.as_object_mut() {
         for field in &content_type.fields {
@@ -75,6 +119,7 @@ async fn own(state: &AppState, user: &UserContext) -> Option<Own> {
     Some(Own {
         item,
         content_type,
+        least,
         stored,
     })
 }
@@ -121,31 +166,129 @@ fn shown(name: &str) -> String {
 }
 
 /// Whether a browser may post nothing at all of `field` though the form showed it: a box
-/// that is not ticked, a list with nothing in it.
+/// that is not ticked, that of a link among them, a list with nothing in it.
 fn may_post_nothing(field: &FieldDefinition) -> bool {
     matches!(
         field.field_type,
-        FieldType::Boolean | FieldType::Plugin { .. }
+        FieldType::Boolean | FieldType::Link | FieldType::Plugin { .. }
     ) || crate::content::field_values::stores_a_list(field)
 }
 
-/// Whether `posted` says something of `field`: it has an element of it, or says that the
-/// form showed one that may post nothing. A program that posts the account's elements, or
-/// one field's, says nothing of the others, and they stay.
-fn is_said(field: &FieldDefinition, posted: &PostedForm, kinds: &FieldKinds) -> bool {
-    let name = field.field_name.as_str();
-    let part = |rest: &str| match &field.field_type {
-        FieldType::Plugin { kind } => rest.strip_prefix('_').is_some_and(|rest| {
-            kinds
-                .get(kind)
-                .is_some_and(|held| held.kind.parts.iter().any(|p| p.name == rest))
-        }),
-        _ => false,
+/// An element of one value of a field that has more than one of them.
+struct Part {
+    /// What its name has after the value's own; nothing for the one of that name.
+    after: String,
+    /// What it shows of the value that is stored.
+    shows: String,
+    /// Whether it is a box, which a browser posts only when it is ticked.
+    is_box: bool,
+}
+
+/// The elements of a value of `field`, `held` as it is stored: none for a field with one.
+fn parts(field: &FieldDefinition, held: Option<&Value>, kinds: &FieldKinds) -> Vec<Part> {
+    let of = |after: &str, shows: String| Part {
+        after: after.to_string(),
+        shows,
+        is_box: false,
     };
+    let own = || of("", field_value::form_text(&field.field_type, held));
+    match &field.field_type {
+        FieldType::Link => {
+            let new_tab = field_value::form_link_new_tab(held);
+            vec![
+                own(),
+                of("_title", field_value::form_link_title(held)),
+                Part {
+                    is_box: true,
+                    ..of("_new_tab", if new_tab { "1" } else { "" }.to_string())
+                },
+            ]
+        }
+        FieldType::DateTime => vec![
+            own(),
+            of(
+                "_zone",
+                field_value::form_datetime_zone(held).unwrap_or_default(),
+            ),
+        ],
+        FieldType::TextLong if !crate::content::field_values::stores_a_list(field) => {
+            vec![own(), of("_format", field_value::form_format(held))]
+        }
+        FieldType::Plugin { kind } => {
+            let declared = kinds.get(kind).map(|k| k.kind.parts.as_slice());
+            let declared = declared.unwrap_or_default().iter();
+            declared
+                .map(|part| Part {
+                    is_box: matches!(part.input, PartInput::Checkbox),
+                    ..of(
+                        &format!("_{}", part.name),
+                        part_text(part, held.and_then(|v| v.get(&part.name))),
+                    )
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `posted` says something of `field`, one of `all`: it has an element of it, or
+/// says that the form showed one that may post nothing. A program that posts the account's
+/// elements, or one field's, says nothing of the others, and they stay.
+fn is_said(
+    field: &FieldDefinition,
+    all: &[FieldDefinition],
+    posted: &PostedForm,
+    kinds: &FieldKinds,
+) -> bool {
+    let name = field.field_name.as_str();
+    let parts = parts(field, None, kinds);
     posted.0.iter().any(|(key, _)| {
-        key.strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('[') || part(rest))
+        key.strip_prefix(name).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('[')
+                // The name of a part may be another field's own.
+                || (parts.iter().any(|p| p.after == rest)
+                    && !all.iter().any(|other| other.field_name == *key))
+        })
     }) || (may_post_nothing(field) && posted.contains(&shown(name)))
+}
+
+/// `posted` with the parts it leaves out of each value it has of the fields `said`, as the
+/// form shows them of `stored`: a browser posts them all, so one that is not there is not
+/// one that was emptied. A box that is not there was unticked in a form that was posted
+/// whole, which says that it showed the field.
+fn with_the_other_parts(
+    posted: &PostedForm,
+    content_type: &ContentTypeDefinition,
+    said: &[String],
+    stored: &Value,
+    kinds: &FieldKinds,
+) -> PostedForm {
+    let mut whole = posted.clone();
+    let fields = content_type.fields.iter();
+    for field in fields.filter(|f| said.contains(&f.field_name)) {
+        let name = &field.field_name;
+        let held = field_value::form_values(stored.get(name));
+        let values = if crate::content::field_values::stores_a_list(field) {
+            posted_deltas(posted.0.iter().map(|(key, _)| key.as_str()), name)
+                .into_iter()
+                .map(|at| (format!("{name}[{at}]"), held.get(at).copied()))
+                .collect()
+        } else {
+            vec![(name.clone(), held.first().copied())]
+        };
+        let whole_form = posted.contains(&shown(name));
+        for (value, held) in values {
+            for part in parts(field, held, kinds) {
+                let key = format!("{value}{}", part.after);
+                let unticked = part.is_box && (whole_form || part.shows.is_empty());
+                if !unticked && !posted.contains(&key) {
+                    whole.0.push((key, part.shows));
+                }
+            }
+        }
+    }
+    whole
 }
 
 /// The id of the sentence that says who sees the field `name`: one for all the kernel's
@@ -169,10 +312,41 @@ pub(super) fn describe(element: &mut FormElement, name: &str) {
     }
 }
 
-/// Who sees a field of `settings`, said to the person who fills it in. `narrowed` says
-/// that a plugin may keep it from more.
-fn who_sees(settings: &Value, narrowed: bool) -> &'static str {
+/// Who sees `field`, said to the person who fills it in. `narrowed` says that a plugin may
+/// keep it from more. A file is opened by a rule of its own, which asks nothing of the
+/// profile ([`crate::access::files`]), so the sentence of a field that holds one says both.
+fn who_sees(field: &FieldDefinition, narrowed: bool) -> &'static str {
+    let settings = &field.settings;
     let at_most = narrowed || FieldLimits::from_settings(settings).view;
+    if profile_kind::holds_a_file(field) {
+        return match (Visibility::of(settings), at_most) {
+            (Visibility::Public, false) => {
+                "Everybody who may see your profile sees this on it. The file itself opens for \
+                 whoever added it, for who manages media and files, and for others only where \
+                 the site's content shows it."
+            }
+            (Visibility::Public, true) => {
+                "At most everybody who may see your profile sees this on it. The file itself \
+                 opens for whoever added it, for who manages media and files, and for others \
+                 only where the site's content shows it."
+            }
+            (Visibility::Members, false) => {
+                "People who are signed in see this on your profile. The file itself opens for \
+                 whoever added it, for who manages media and files, and for others only where \
+                 the site's content shows it."
+            }
+            (Visibility::Members, true) => {
+                "At most the people who are signed in see this on your profile. The file itself \
+                 opens for whoever added it, for who manages media and files, and for others \
+                 only where the site's content shows it."
+            }
+            (Visibility::Private, _) => {
+                "Only you and who administers accounts see this on your profile. The file itself \
+                 opens for whoever added it, for who manages media and files, and for others \
+                 only where the site's content shows it."
+            }
+        };
+    }
     match (Visibility::of(settings), at_most) {
         (Visibility::Public, false) => "Everybody who may see your profile sees this.",
         (Visibility::Public, true) => "At most everybody who may see your profile sees this.",
@@ -204,7 +378,7 @@ fn say_who_sees(
         if !profile_kind::is_told_on_a_page(name) {
             first_of_kernel = Some(first_of_kernel.unwrap_or(i32::MAX).min(element.weight));
         } else if let Some(note) = &mut element.note {
-            note.text = Some(who_sees(&field.settings, narrowed).to_string());
+            note.text = Some(who_sees(field, narrowed).to_string());
         }
     }
     let Some(at) = first_of_kernel else {
@@ -288,7 +462,8 @@ pub(super) async fn build(
 pub(super) struct Checked {
     /// The form it is a submission of; `None` when something is wrong.
     pub form_state: Option<FormState>,
-    /// The profile and all its fields as they are to be stored; `None` when they stay.
+    /// The profile and those of its fields that change, null for one that is taken away;
+    /// `None` when they stay.
     pub profile: Option<(Uuid, Map<String, Value>)>,
     /// What is wrong, each beside its field.
     pub errors: Vec<ValidationError>,
@@ -307,7 +482,10 @@ pub(super) async fn check(
     posted: &PostedForm,
     form_id: &str,
 ) -> Result<Checked, axum::response::Response> {
-    let own = own(state, user).await;
+    let mut own = own(state, user).await;
+    if let Some(own) = &mut own {
+        own.ask_of_what_is_filled_in(posted);
+    }
     let formats = permitted_text_formats(user);
     let result = state
         .forms()
@@ -328,21 +506,23 @@ pub(super) async fn check(
                 let Some(own) = own.as_ref().filter(|own| own.item.id == id) else {
                     return Err(expired());
                 };
-                let said: Vec<String> = own
-                    .content_type
-                    .fields
+                let all = &own.content_type.fields;
+                let kinds = state.field_kinds();
+                let said: Vec<String> = all
                     .iter()
                     .filter(|f| form_state.rendered_fields.contains(&f.field_name))
-                    .filter(|f| is_said(f, posted, state.field_kinds()))
+                    .filter(|f| is_said(f, all, posted, kinds))
                     .map(|f| f.field_name.clone())
                     .collect();
-                let mut fields = build_item_fields_with_kinds(
-                    own.item.fields.as_object(),
+                let held = &own.item.fields;
+                let whole = with_the_other_parts(posted, &own.content_type, &said, held, kinds);
+                let fields = build_item_fields_with_kinds(
+                    held.as_object(),
                     &own.content_type,
                     &said,
-                    posted,
+                    &whole,
                     &formats,
-                    state.field_kinds(),
+                    kinds,
                 )?;
                 let errors = super::item_form::page_builder_errors(
                     state.page_builder_components(),
@@ -353,20 +533,16 @@ pub(super) async fn check(
                 if !errors.is_empty() {
                     return Err(errors);
                 }
-                // What the form filled in is said by a post of it, and by no other.
-                fields.retain(|name, _| own.stored.get(name).is_some() || said.contains(name));
                 // What was empty and is, stays in the shape it had.
-                for name in &said {
-                    let held = own.stored.get(name);
-                    if constraints::is_empty(held) && constraints::is_empty(fields.get(name)) {
-                        match held {
-                            Some(held) => fields.insert(name.clone(), held.clone()),
-                            None => fields.remove(name),
-                        };
-                    }
-                }
-                let same = own.stored.as_object() == Some(&fields);
-                Ok((!same).then_some((id, fields)))
+                let changes: Map<String, Value> = said
+                    .into_iter()
+                    .filter_map(|name| {
+                        let (held, now) = (own.stored.get(&name), fields.get(&name));
+                        let same = held == now || (holds_nothing(held) && holds_nothing(now));
+                        (!same).then(|| (name, now.cloned().unwrap_or_default()))
+                    })
+                    .collect();
+                Ok((!changes.is_empty()).then_some((id, changes)))
             },
         )
         .await;

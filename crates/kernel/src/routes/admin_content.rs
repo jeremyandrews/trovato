@@ -1226,6 +1226,11 @@ pub(crate) fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::Valida
     if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
         return Some(vec![crate::form::ValidationError::form(held.to_string())]);
     }
+    if e.is::<crate::models::item::MovedSinceRead>() {
+        return Some(vec![crate::form::ValidationError::form(
+            "Somebody else saved this at the same time. Please try again.",
+        )]);
+    }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {
             invalid

@@ -4697,7 +4697,9 @@ impl ItemService {
     }
 
     /// Save the profile `id` and what `account` writes of the account it is of, as one:
-    /// both or neither. Plugins hear of it as of any change of an account, once.
+    /// both or neither. The fields of `input` are those that change, null for one that is
+    /// taken away; the others stay as they are when the save is written, whoever saved
+    /// them meanwhile. Plugins hear of it as of any change of an account, once.
     /// `None` when there is no such profile.
     ///
     /// # Errors
@@ -4731,8 +4733,9 @@ impl ItemService {
         }
     }
 
-    /// What a save of the profile `id` with `fields` would refuse of them, for a form
-    /// that has something else to refuse and says it all at once; `None` when nothing.
+    /// What a save of the changes `fields` of the profile `id` would refuse of them
+    /// ([`Self::update_with_account`]), for a form that has something else to refuse and
+    /// says it all at once; `None` when nothing.
     /// The save decides again.
     ///
     /// # Errors
@@ -4748,7 +4751,7 @@ impl ItemService {
         let Some(stored) = stored.filter(|i| i.kind == PROFILE_CODE) else {
             return Ok(None);
         };
-        let mut fields = fields;
+        let mut fields = super::profile_kind::lay_over(&stored.fields, Some(fields));
         let checked = self
             .checked_file_references(
                 &stored.item_type,
@@ -4997,6 +5000,14 @@ impl ItemService {
         }
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
+        }
+        // A form of a person's own page says what they changed: it is laid over the fields
+        // this attempt read, and all of that is checked and written.
+        if account.is_some() && input.fields.is_some() {
+            input.fields = Some(super::profile_kind::lay_over(
+                &existing.fields,
+                input.fields.take(),
+            ));
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
@@ -5364,6 +5375,11 @@ impl ItemService {
         // save keeps the address.
         let alias = &self.address_of_update(&existing, &input, alias).await?;
         let moves = input.stage_id.is_some();
+        // Changes laid over the fields as read are written over no others. What a
+        // moderated save was decided on says that already.
+        let laid_over = (account.is_some() && decided_on.is_none())
+            .then_some(base)
+            .flatten();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -5375,10 +5391,16 @@ impl ItemService {
             decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
-            expected,
+            expected.or(laid_over),
             held_first,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            match laid_over.is_some() && e.is::<crate::models::item::RevisionChanged>() {
+                true => MovedSinceRead.into(),
+                false => e,
+            }
+        })?;
 
         if let Some(ref i) = item {
             if i.kind == crate::content::kind::MEDIA_CODE && row_status == 1 && i.status != 1 {

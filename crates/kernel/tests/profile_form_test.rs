@@ -1058,7 +1058,9 @@ fn described(html: &str, name: &str) -> Vec<String> {
         assert_eq!(form.matches(&marker).count(), 1, "{name}: {id}");
         let text = &form[form.find(&marker).unwrap()..];
         let text = &text[text.find('>').unwrap() + 1..];
-        text[..text.find('<').unwrap()].trim().to_string()
+        text[..text.find('<').unwrap()]
+            .trim()
+            .replace("&#x27;", "'")
     })
     .collect()
 }

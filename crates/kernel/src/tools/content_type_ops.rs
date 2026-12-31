@@ -28,6 +28,7 @@ use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
 use crate::content::field_limits::{self, FieldLimits};
+use crate::content::profile_kind;
 use crate::models::ItemType;
 use crate::services::people;
 use crate::services::site_roles::{self, RoleRefused};
@@ -539,17 +540,6 @@ fn field_access_set() -> Tool {
                 return Err(ToolError::invalid("/rules", message));
             }
 
-            // The grants of every limited row come first: a field is limited
-            // only once the roles that may pass the limit hold their grants,
-            // and a failure leaves the limits as they were. An open row's
-            // grants are left alone.
-            match people::site() {
-                Some(site) => {
-                    write_site_grants(&ctx, site, &type_name, &roles, &stored, &rules).await?;
-                }
-                None => write_network_grants(&ctx, &type_name, &roles, &rules).await?,
-            }
-
             // The limits, one write for the type.
             let limits: Vec<(String, FieldLimits)> = fields
                 .iter()
@@ -568,6 +558,31 @@ fn field_access_set() -> Tool {
                     )
                 })
                 .collect();
+            if type_name == crate::content::kind::PROFILE_TYPE {
+                for (field, (_, limit)) in fields.iter().zip(&limits) {
+                    let mut next = field.settings.clone();
+                    limit.store(&mut next);
+                    if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+                        let why = profile_kind::UNIQUE_AND_CLOSED;
+                        return Err(ToolError::invalid(
+                            "/rules",
+                            format!("{}: {why}", field.label),
+                        ));
+                    }
+                }
+            }
+
+            // The grants of every limited row come first: a field is limited
+            // only once the roles that may pass the limit hold their grants,
+            // and a failure leaves the limits as they were. An open row's
+            // grants are left alone.
+            match people::site() {
+                Some(site) => {
+                    write_site_grants(&ctx, site, &type_name, &roles, &stored, &rules).await?;
+                }
+                None => write_network_grants(&ctx, &type_name, &roles, &rules).await?,
+            }
+
             ctx.state
                 .content_types()
                 .set_field_limits(&type_name, &limits)

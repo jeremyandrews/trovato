@@ -1466,6 +1466,10 @@ fn field_add_form(
     // The built in kinds, then each kind an enabled plugin declares, as
     // `plugin:<kind>`, labelled with the kind's label and its plugin.
     let mut type_options = options(FIELD_TYPE_OPTIONS);
+    if type_name == PROFILE_TYPE {
+        // The type takes none (`profile_kind::refuse_changing_own_fields`).
+        type_options.retain(|(kind, _)| kind != "media");
+    }
     if page_builder_enabled {
         type_options.push(("page_builder".into(), "Page layout (page builder)".into()));
     }
