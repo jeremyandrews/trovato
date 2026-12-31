@@ -1515,8 +1515,8 @@ left=$3
 count=$4
 parts=$5" ]; then pass "admin modes: $1"; else fail "admin modes: $1"; fi
 }
-admin_modes "a list is those modes in one part, and the rest are left" "$PAIR" '["dark","narrow"]' 1 '[1]' "$PAIR" success
-admin_modes "in the order of the checks, each once" "$PAIR" '["dark","narrow"]' 1 '[1]' '["rtl","light","light"]' success
+admin_modes "a list is those modes in two parts, and the rest are left" "$PAIR" '["dark","narrow"]' 2 '[1,2]' "$PAIR" success
+admin_modes "in the order of the checks, each once" "$PAIR" '["dark","narrow"]' 2 '[1,2]' '["rtl","light","light"]' success
 admin_modes "three modes take two parts" '["light","dark","rtl"]' '["narrow"]' 2 '[1,2]' '["light","dark","rtl"]' success
 admin_modes "all is every mode in two parts" "$MODES4" '[]' 2 '[1,2]' all success
 admin_modes "a list from a changes job that failed is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" failure
