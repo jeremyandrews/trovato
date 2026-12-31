@@ -262,15 +262,30 @@ fn is(pairs: &[(&str, char)]) -> BTreeMap<String, char> {
 
 /// What cron does after a change: the vectors it queued, then the pages it
 /// purged. A purge another test queued goes too, which clears no page of this
-/// test's sites.
+/// test's sites, and a job another test's drain took is waited for.
 async fn settle() {
-    app()
-        .state
-        .cron()
-        .drain_search_vectors()
+    for _ in 0..1000 {
+        app()
+            .state
+            .cron()
+            .drain_search_vectors()
+            .await
+            .expect("build the vectors again");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM plugin_queue WHERE plugin_name = $1 AND queue_name = $2",
+        )
+        .bind(trovato_kernel::services::catalogue_split::VECTORS_PLUGIN)
+        .bind(trovato_kernel::services::catalogue_split::VECTORS_QUEUE)
+        .fetch_one(&app().db)
         .await
-        .expect("build the vectors again");
-    trovato_kernel::edge_cache::drain_now(&app().state).await;
+        .expect("count the vector jobs");
+        if left == 0 {
+            trovato_kernel::edge_cache::drain_now(&app().state).await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the vector jobs were never done");
 }
 
 async fn make_item(site: &Site, kind: &str, title: &str, first: &str, second: &str) -> Uuid {
@@ -368,6 +383,7 @@ async fn listing(site: &Site, kind: &str) -> (String, String) {
             "sorts": [{ "field": "created", "direction": "desc" }],
         },
         "display": {
+            "format": "list",
             "items_per_page": 10,
             "row": { "lens": "summary" },
             "feed": { "path": feed, "title": "Everything", "items": 10, "full_content": true },

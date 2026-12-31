@@ -59,14 +59,15 @@ fn definitions() -> Vec<trovato_sdk::types::FieldDefinition> {
 }
 
 /// A content type as a plugin's migration seeds one: every site reads it.
-async fn shipped(pool: &PgPool, name: &str) {
+async fn shipped(pool: &PgPool, name: &str, plugin: &str) {
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
-         VALUES ($1, $1, 'As shipped', true, 'Title', 'trovato_probe', $2, 'content') \
+         VALUES ($1, $1, 'As shipped', true, 'Title', $3, $2, 'content') \
          ON CONFLICT (type) DO NOTHING",
     )
     .bind(name)
     .bind(settings())
+    .bind(plugin)
     .execute(pool)
     .await
     .expect("seed a shipped type");
@@ -174,7 +175,14 @@ async fn bare_item(pool: &PgPool, tenant: Uuid, kind: &str, first: &str, second:
 
 /// What each site's visitors get: the ids each of `words` finds in order with
 /// their ranks, and a page and a listing row of its items as they are drawn.
-async fn served(pool: &PgPool, sites: &[Uuid], words: &[&str]) -> Vec<Value> {
+/// Before the upgrade, when `shared` is given, every site draws what `lens_config`
+/// holds, else the generated default.
+async fn served(
+    pool: &PgPool,
+    sites: &[Uuid],
+    words: &[&str],
+    shared: Option<&BTreeMap<(String, String), Value>>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for site in sites {
         for word in words {
@@ -193,8 +201,12 @@ async fn served(pool: &PgPool, sites: &[Uuid], words: &[&str]) -> Vec<Value> {
         let drawn = tenant_scope::scope(scope_of(*site), async {
             ["ops", "shipped"].map(|kind| {
                 ["full", "summary"].map(|lens| {
-                    let lens = store::resolve(kind, lens, &definitions());
-                    serde_json::to_value(&lens.config).unwrap()
+                    let resolved = store::resolve(kind, lens, &definitions());
+                    let held = shared.and_then(|s| s.get(&(kind.into(), lens.into())));
+                    let config = held.map_or(resolved.config, |held| {
+                        serde_json::from_value(held.clone()).unwrap()
+                    });
+                    serde_json::to_value(&config).unwrap()
                 })
             })
         })
@@ -217,7 +229,7 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
     let (one, two) = (bare_site(&pool, "one").await, bare_site(&pool, "two").await);
     let sites = [DEFAULT_TENANT_ID, one, two];
     for kind in ["ops", "shipped"] {
-        shipped(&pool, kind).await;
+        shipped(&pool, kind, "trovato_probe").await;
         for site in sites {
             bare_item(&pool, site, kind, "elder", "rowan").await;
             bare_item(&pool, site, kind, "rowan", "elder").await;
@@ -238,8 +250,16 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
     .execute(&pool)
     .await
     .unwrap();
-    store::reload(&pool).await.expect("the lenses before");
-    let before = served(&pool, &sites, &["elder", "rowan"]).await;
+    let shared = sqlx::query_as::<_, (String, String, Value)>(
+        "SELECT item_type, lens, config FROM lens_config",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(kind, lens, config)| ((kind, lens), config))
+    .collect();
+    let before = served(&pool, &sites, &["elder", "rowan"], Some(&shared)).await;
 
     trovato_kernel::db::run_migrations(&pool)
         .await
@@ -250,7 +270,7 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
     for start in 0..2 {
         let state = install.start().await;
         assert_eq!(
-            served(&pool, &sites, &["elder", "rowan"]).await,
+            served(&pool, &sites, &["elder", "rowan"], None).await,
             before,
             "after start {start}"
         );
@@ -275,8 +295,12 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
         .await
         .expect("export");
     let weights = files(dir.path(), "search_field_config.", "ops");
+    // An id that begins as a number does is quoted.
+    let weights = weights
+        .into_iter()
+        .map(|(name, text)| (name, text.replace('\'', "")));
     assert_eq!(
-        weights.into_iter().collect::<Vec<_>>(),
+        weights.collect::<Vec<_>>(),
         [(
             format!("search_field_config.{id}.yml"),
             format!("id: {id}\nbundle: ops\nfield_name: second\nweight: B\n")
@@ -303,7 +327,7 @@ async fn the_upgrade_changes_no_sites_search_or_pages() {
         .await
         .unwrap()
         .unwrap();
-    let after = served(&pool, &sites, &["elder", "rowan"]).await;
+    let after = served(&pool, &sites, &["elder", "rowan"], None).await;
     assert_ne!(after[2], before[2], "the main site draws its change");
     assert_eq!(after[3..], before[3..], "another site changed");
 }
@@ -318,19 +342,21 @@ async fn the_upgrade_copies_no_shipped_lens() {
     migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     let plugins = common::project_root().join("plugins");
-    for (kind, file) in [
-        ("media", "trovato_media/migrations/004_media_full_lens.sql"),
+    for (kind, plugin, file) in [
+        ("media", "trovato_media", "004_media_full_lens.sql"),
         (
             "landing_page",
-            "trovato_page_builder/migrations/001_landing_page_lens.sql",
+            "trovato_page_builder",
+            "001_landing_page_lens.sql",
         ),
     ] {
-        shipped(&pool, kind).await;
-        let sql = std::fs::read_to_string(plugins.join(file)).unwrap();
+        shipped(&pool, kind, plugin).await;
+        let file = plugins.join(plugin).join("migrations").join(file);
+        let sql = std::fs::read_to_string(&file).unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&pool)
             .await
-            .unwrap_or_else(|e| panic!("{file}: {e}"));
+            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     }
     trovato_kernel::db::run_migrations(&pool)
         .await

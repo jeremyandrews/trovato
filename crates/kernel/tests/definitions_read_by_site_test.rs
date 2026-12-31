@@ -35,81 +35,96 @@ struct Kind {
     allowed: &'static [(&'static str, usize, &'static str)],
 }
 
-const KINDS: &[Kind] = &[Kind {
-    tables: &["item_type", "site_item_type"],
-    instead: "In SQL over items join `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`; \
+const KINDS: &[Kind] = &[
+    Kind {
+        tables: &["item_type", "site_item_type"],
+        instead: "In SQL over items join `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`; \
               for every type a site reads select from `item_types_of(tenant)`. In Rust use \
               `ItemType::find_by_type`, `ItemType::list` or the registry (`content_types()`), \
               and change a type through `ItemType::open_for_write`.",
-    since: "20270102074703",
-    allowed: &[
-        (
-            "crates/kernel/src/models/item_type.rs",
-            27,
-            "the model: the rule itself, its writes and its reads of one table by design",
-        ),
-        (
-            "crates/kernel/src/services/catalogue_split.rs",
-            8,
-            "the first start, which divides the rows between the two tables",
-        ),
-        (
-            "crates/kernel/src/services/site_templates.rs",
-            3,
-            "whether a site wrote a type itself, and the grants of the sites given a copy",
-        ),
-        (
-            "crates/kernel/src/catalogue.rs",
-            2,
-            "the main site's definition of each catalogue type beside what is shipped",
-        ),
-        (
-            "crates/kernel/src/config_storage/site.rs",
-            1,
-            "a site's export: the types it owns, by its tenant id",
-        ),
-        (
-            "crates/kernel/src/plugin/permission_registry.rs",
-            1,
-            "the type names of every site, for the permissions they make",
-        ),
-        (
-            "crates/kernel/src/services/install.rs",
-            1,
-            "a fresh install completes the shipped page type before any site has a copy",
-        ),
-        (
-            "crates/kernel/src/services/site_roles.rs",
-            1,
-            "a new site's roles: it has every shipped type and a copy of every template",
-        ),
-        (
-            "crates/kernel/src/services/tenant_service.rs",
-            1,
-            "locks the shared types while a site is made",
-        ),
-        (
-            "crates/kernel/src/host/db.rs",
-            1,
-            "a unit test's plugin statement, which the host answers with the site's types",
-        ),
-        (
-            "crates/kernel/src/host/sql_scope_tests.rs",
-            3,
-            "the statements the host rewrites to the site's own types",
-        ),
-        (
-            "crates/kernel-test-common/src/shared_type.rs",
-            1,
-            "the row of a content type several tests share, which a test makes as shipped",
-        ),
-        (
-            "crates/kernel-test-common/src/lib.rs",
-            11,
-            "fixtures that put a type and its copies back after a test",
-        ),
-    ],
-}];
+        since: "20270102074703",
+        allowed: &[
+            (
+                "crates/kernel/src/models/item_type.rs",
+                27,
+                "the model: the rule itself, its writes and its reads of one table by design",
+            ),
+            (
+                "crates/kernel/src/services/catalogue_split.rs",
+                8,
+                "the first start, which divides the rows between the two tables",
+            ),
+            (
+                "crates/kernel/src/services/site_templates.rs",
+                3,
+                "whether a site wrote a type itself, and the grants of the sites given a copy",
+            ),
+            (
+                "crates/kernel/src/catalogue.rs",
+                2,
+                "the main site's definition of each catalogue type beside what is shipped",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "a site's export: the types it owns, by its tenant id",
+            ),
+            (
+                "crates/kernel/src/plugin/permission_registry.rs",
+                1,
+                "the type names of every site, for the permissions they make",
+            ),
+            (
+                "crates/kernel/src/services/install.rs",
+                1,
+                "a fresh install completes the shipped page type before any site has a copy",
+            ),
+            (
+                "crates/kernel/src/services/site_roles.rs",
+                1,
+                "a new site's roles: it has every shipped type and a copy of every template",
+            ),
+            (
+                "crates/kernel/src/services/tenant_service.rs",
+                1,
+                "locks the shared types while a site is made",
+            ),
+            (
+                "crates/kernel/src/host/db.rs",
+                1,
+                "a unit test's plugin statement, which the host answers with the site's types",
+            ),
+            (
+                "crates/kernel/src/host/sql_scope_tests.rs",
+                3,
+                "the statements the host rewrites to the site's own types",
+            ),
+            (
+                "crates/kernel-test-common/src/shared_type.rs",
+                1,
+                "the row of a content type several tests share, which a test makes as shipped",
+            ),
+            (
+                "crates/kernel-test-common/src/lib.rs",
+                11,
+                "fixtures that put a type and its copies back after a test",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["search_field_config", "site_search_field_config"],
+        instead: "In SQL select from `search_weights_of(site, type)`; in Rust use `search::weights`.",
+        since: "20270102082650",
+        allowed: &[],
+    },
+    Kind {
+        tables: &["lens_config", "site_lens_config"],
+        instead: "Use `display::store`: `resolve` for the request's site and `resolve_for` for a \
+                  job's.",
+        since: "20270102082650",
+        allowed: &[],
+    },
+];
 
 /// The statements of `text` that name one of `tables` after a word that takes a
 /// table. A Rust string continued on the next line is read as one line, and a

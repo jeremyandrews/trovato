@@ -8933,7 +8933,7 @@ fn a_reindex_of_a_site_type_leaves_another_sites_same_name_items_alone() {
         tenant_scope::scope(scope_of(tenant_a), async {
             app.state
                 .search()
-                .reindex_bundle(&name)
+                .reindex_own_type(&name)
                 .await
                 .expect("reindex on A");
         })
@@ -10945,6 +10945,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
+    ("GET", "/admin/structure/types/{type}/search/restore"),
+    ("POST", "/admin/structure/types/{type}/search/restore"),
     ("GET", "/admin/structure/types/{type}/search/body/delete"),
     ("GET", "/admin/system/ai"),
     ("GET", "/admin/system/ai-assistant"),

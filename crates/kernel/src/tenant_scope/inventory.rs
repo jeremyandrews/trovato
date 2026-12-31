@@ -637,9 +637,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "lens_config",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V15"),
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -876,9 +876,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "search_field_config",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V14"),
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -942,6 +942,26 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "site_item_type",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_lens_config",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_search_field_config",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
@@ -1267,6 +1287,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "api_tokens",
     "audit_log",
     "site_item_type",
+    "site_lens_config",
+    "site_search_field_config",
     "site_text_format",
     "site_theme_revision",
     "site_theme_live",
@@ -1310,7 +1332,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_tag_index",
     "item_tag_parent",
     "item_unique",
-    "lens_config",
     "locale_string",
     "mail_outbox",
     "menu",
@@ -1337,7 +1358,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "scheduled_timer",
     "search_chunk",
     "search_daily",
-    "search_field_config",
     "search_index_file",
     "search_index_queue",
     "search_index_state",

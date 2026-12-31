@@ -13,7 +13,8 @@
 //! reaches neither the network nor another site.
 //!
 //! [`TemplateKind::ItemType`] is an item type the main site wrote, which
-//! `item_type.template` marks. The copy is the whole definition, and lets the
+//! `item_type.template` marks. The copy is the whole definition, with the search
+//! weights and the lenses the main site has of its own for it, and lets the
 //! site's `system` role create items of it. A name the site has already keeps
 //! the site's own type. The types the kernel and the plugins ship are no
 //! templates: every site has them.
@@ -35,8 +36,10 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::display::store;
 use crate::models::ItemType;
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
+use crate::search::weights;
 use crate::services::audit::AuditTrail;
 use crate::services::role::{record_grants, record_role};
 use crate::services::site_roles::{self, IMPLICIT_ROLES};
@@ -309,6 +312,9 @@ async fn copy_item_type_in(
     if !ItemType::copy_to_site_in(conn, tenant, name).await? {
         return Ok(false);
     }
+    // What the main site set for searching and drawing its items comes along.
+    weights::copy_from_main_in(conn, &[tenant], name).await?;
+    store::copy_from_main_in(conn, &[tenant], name).await?;
     record_origin_in(
         conn,
         tenant,
@@ -405,7 +411,8 @@ pub enum Adopted {
 /// template `id` of `kind`. A site that has a definition of that name keeps
 /// it as it is, unless `replace`: then it is given the template's
 /// permissions, those it lacks added and those the template lacks taken
-/// away, or the item type's whole definition (its items keep what they hold).
+/// away, or the item type's whole definition with its search weights and lenses
+/// (its items keep what they hold).
 /// The copy records its origin. A role adopted or replaced writes the
 /// events every change of a site's role writes, and every server drops what
 /// it cached of the site's permissions.
@@ -457,21 +464,29 @@ async fn adopt_item_type(
     };
     let mut fields = crate::content::type_import::field_names(&template.settings);
     let mut reindexed = false;
+    let mut lenses = Vec::new();
     let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
         Adopted::Copied { holds: fields }
     } else {
         let own = ItemType::find_own(&mut *tx, tenant, name)
             .await?
             .context("the site's item type went away meanwhile")?;
-        if !replace || own.same_definition(&template) {
+        if !replace {
+            return Ok(Adopted::Unchanged);
+        }
+        let weighted = weights::follow_main_in(&mut tx, tenant, name).await?;
+        lenses = store::follow_main_in(&mut tx, tenant, name).await?;
+        if !weighted && lenses.is_empty() && own.same_definition(&template) {
             return Ok(Adopted::Unchanged);
         }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.
         if !own.indexed_as(&template) {
-            crate::search::reindex_type_in(&mut tx, Some(tenant), name).await?;
+            crate::search::reindex_type_in(&mut tx, tenant, name).await?;
             reindexed = true;
+        } else if weighted {
+            weights::changed_in(&mut tx, tenant, name).await?;
         }
         record_origin_in(
             &mut tx,
@@ -496,8 +511,10 @@ async fn adopt_item_type(
         crate::cache::generation::CacheKind::ContentTypes,
         tenant,
     );
+    crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Lenses, tenant);
+    store::purge_lenses(tenant, name, &lenses);
     if reindexed {
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        crate::search::reindexed(tenant);
     }
     site_roles::roles_changed(tenant);
     Ok(done)
@@ -553,6 +570,8 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
             crate::services::catalogue_split::copy_to_sites(&mut tx, &template.item_type, false)
                 .await?;
         copies += given.len() as u64;
+        weights::copy_from_main_in(&mut tx, &given, name).await?;
+        store::copy_from_main_in(&mut tx, &given, name).await?;
         // Only where a copy was made now: another site's owner may have taken
         // the grant for the site's own type back.
         sqlx::query(
@@ -569,6 +588,9 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         .context("failed to let the sites create items of their type")?;
     }
     tx.commit().await?;
+    if copies > 0 {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Lenses);
+    }
     Ok(copies)
 }
 

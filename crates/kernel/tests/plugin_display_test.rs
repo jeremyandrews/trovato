@@ -421,7 +421,7 @@ async fn end(app: &TestApp) {
         .execute(&app.db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM lens_config WHERE item_type = $1")
+    sqlx::query("DELETE FROM site_lens_config WHERE item_type = $1")
         .bind(PERSON)
         .execute(&app.db)
         .await
@@ -993,7 +993,7 @@ fn a_saved_lens_configuration_wins_over_the_preset() {
             .await
             .unwrap();
         let stored: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM lens_config WHERE item_type = $1 AND lens = 'card'",
+            "SELECT count(*) FROM site_lens_config WHERE item_type = $1 AND lens = 'card'",
         )
         .bind(PERSON)
         .fetch_one(&app.db)

@@ -42,7 +42,7 @@ pub mod yaml;
 
 use std::fmt;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -370,6 +370,25 @@ impl ConfigLens {
         }
     }
 
+    /// Why it is refused when the site has no such item type.
+    fn unknown_type(&self) -> String {
+        format!(
+            "lens.{}.{} names item type '{}', which does not exist",
+            self.item_type, self.lens, self.item_type
+        )
+    }
+
+    /// Why it is refused, every problem of `errors` named.
+    fn refusal(&self, errors: &[crate::display::lens::LensError]) -> String {
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        format!(
+            "invalid lens.{}.{}: {}",
+            self.item_type,
+            self.lens,
+            errors.join("; ")
+        )
+    }
+
     /// A stored configuration as a config set holds it.
     pub fn from_stored(stored: crate::display::store::StoredLens) -> Self {
         Self {
@@ -380,6 +399,16 @@ impl ConfigLens {
             groups: stored.config.groups,
         }
     }
+}
+
+/// The definitions of the fields `item_type` has.
+fn field_definitions(item_type: &ItemType) -> Result<Vec<trovato_sdk::types::FieldDefinition>> {
+    let fields = item_type.settings.get("fields").cloned();
+    Ok(fields
+        .map(serde_json::from_value)
+        .transpose()
+        .context("the item type's field definitions do not parse")?
+        .unwrap_or_default())
 }
 
 /// A configuration entity that can be stored and retrieved.
@@ -672,7 +701,8 @@ pub struct SearchFieldConfig {
     /// Field name to index (from JSONB fields).
     pub field_name: String,
 
-    /// Search weight: A (highest) to D (lowest).
+    /// Search weight: A (highest) to D (lowest), or `none` for a shipped weight
+    /// the site took away ([`crate::search::weights::REMOVED`]).
     pub weight: String,
 }
 

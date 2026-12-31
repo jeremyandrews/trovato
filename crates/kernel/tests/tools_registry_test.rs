@@ -181,6 +181,7 @@ fn the_kernel_registers_every_operation() {
         "role_permissions_set",
         "role_update",
         "search_query",
+        "search_weights_restore",
         "stage_discard",
         "stage_list",
         "site_settings_get",

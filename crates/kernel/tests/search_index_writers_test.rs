@@ -328,7 +328,7 @@ fn a_search_field_config_change_queues_every_item_of_the_type() {
             for sql in [
                 "DELETE FROM search_index_queue WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
                 "DELETE FROM item WHERE type = $1",
-                "DELETE FROM search_field_config WHERE bundle = $1",
+                "DELETE FROM site_search_field_config WHERE item_type = $1",
                 "DELETE FROM item_type WHERE type = $1",
             ] {
                 sqlx::query(sql)

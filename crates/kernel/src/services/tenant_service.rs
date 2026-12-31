@@ -438,6 +438,13 @@ async fn create_site_inner(
     tx.commit().await?;
 
     crate::menu::invalidate_config_menus();
+    // Its copies of the main site's templates.
+    for kind in [
+        crate::cache::generation::CacheKind::ContentTypes,
+        crate::cache::generation::CacheKind::Lenses,
+    ] {
+        crate::cache::generation::bump_tenant(kind, tenant.id);
+    }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
 
     Ok(CreatedSite {

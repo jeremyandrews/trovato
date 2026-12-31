@@ -3335,7 +3335,7 @@ fn e2e_admin_add_search_config() {
 
         // Verify search config was created
         let exists: bool = sqlx::query_scalar(
-        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_field_config WHERE bundle = '{type_name}' AND field_name = '{field_name}')"))
+        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_weights_of(NULL, '{type_name}') WHERE field_name = '{field_name}')"))
     )
     .fetch_one(&app.db)
     .await
@@ -3344,13 +3344,23 @@ fn e2e_admin_add_search_config() {
         assert!(exists, "Search config should exist for field {field_name}");
 
         // Clean up
-        sqlx::query("DELETE FROM search_field_config WHERE bundle = $1 AND field_name = $2")
+        forget_search_weights(app, type_name).await;
+    });
+}
+
+/// Take every search weight of `type_name` away again, the main site's own set
+/// and the shared ones.
+async fn forget_search_weights(app: &TestApp, type_name: &str) {
+    for sql in [
+        "DELETE FROM site_search_field_config WHERE item_type = $1",
+        "DELETE FROM search_field_config WHERE bundle = $1",
+    ] {
+        sqlx::query(sql)
             .bind(type_name)
-            .bind(field_name)
             .execute(&app.db)
             .await
-            .ok();
-    });
+            .expect("take the search weights away");
+    }
 }
 
 #[test]
@@ -3413,13 +3423,16 @@ fn e2e_admin_remove_search_config() {
 
         // Verify search config was deleted
         let exists: bool = sqlx::query_scalar(
-        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_field_config WHERE bundle = '{type_name}' AND field_name = '{field_name}')"))
+        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_weights_of(NULL, '{type_name}') WHERE field_name = '{field_name}')"))
     )
     .fetch_one(&app.db)
     .await
     .unwrap();
 
         assert!(!exists, "Search config should be deleted");
+
+        // Clean up
+        forget_search_weights(app, type_name).await;
     });
 }
 

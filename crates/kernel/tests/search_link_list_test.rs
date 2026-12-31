@@ -253,7 +253,7 @@ fn a_telephone_manually_configured_for_search_is_never_indexed() {
                 .bind(id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM search_field_config WHERE bundle = $1")
+            let _ = sqlx::query("DELETE FROM site_search_field_config WHERE item_type = $1")
                 .bind(&field_type)
                 .execute(&pool)
                 .await;

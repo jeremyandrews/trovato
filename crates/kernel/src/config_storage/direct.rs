@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::plugin_config::{self, PluginConfigSet};
 use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
-    SearchFieldConfig, entity_types, parse_tag_id,
+    entity_types, parse_tag_id,
 };
 use crate::content::translation::{
     Source, TranslationChange, TranslationWrite, TranslationWritten,
@@ -31,6 +31,7 @@ use crate::models::{
     Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
     UpdateTag, UrlAlias,
 };
+use crate::search::weights;
 use crate::shallow::{Shallow, shallow};
 
 /// What [`DirectConfigStorage`] knows of the items an import is saving.
@@ -578,20 +579,14 @@ impl DirectConfigStorage {
     async fn save_lens(&self, lens: &super::ConfigLens) -> Result<()> {
         let item_type = ItemType::find_by_type(&self.pool, &lens.item_type)
             .await?
-            .with_context(|| {
-                format!(
-                    "lens.{}.{} names item type '{}', which does not exist",
-                    lens.item_type, lens.lens, lens.item_type
-                )
-            })?;
-        let fields: Vec<trovato_sdk::types::FieldDefinition> = item_type
-            .settings
-            .get("fields")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .context("the item type's field definitions do not parse")?
-            .unwrap_or_default();
+            .with_context(|| lens.unknown_type())?;
+        let fields = super::field_definitions(&item_type)?;
+        // A file that says what the site draws already leaves a shipped lens
+        // shipped: importing a site's own export changes nothing.
+        let held = crate::display::store::find(&self.pool, &lens.item_type, &lens.lens).await?;
+        if held.is_some_and(|held| held.config == lens.config()) {
+            return Ok(());
+        }
         match crate::display::store::save(
             &self.pool,
             &lens.item_type,
@@ -602,16 +597,7 @@ impl DirectConfigStorage {
         .await?
         {
             Ok(()) => Ok(()),
-            Err(errors) => anyhow::bail!(
-                "invalid lens.{}.{}: {}",
-                lens.item_type,
-                lens.lens,
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
+            Err(errors) => anyhow::bail!(lens.refusal(&errors)),
         }
     }
 
@@ -749,83 +735,34 @@ impl DirectConfigStorage {
 
     // ---- SearchFieldConfig helpers ----
 
-    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let config = sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config WHERE id = $1",
-        )
-        .bind(uuid)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to fetch search field config")?;
-
-        Ok(config.map(ConfigEntity::SearchFieldConfig))
+    /// A weight's id as its config file names it.
+    fn search_config_id(id: &str) -> Result<Uuid> {
+        id.parse()
+            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))
     }
 
-    async fn save_search_field_config(&self, config: &SearchFieldConfig) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO search_field_config (id, bundle, field_name, weight)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id) DO UPDATE SET
-                bundle = EXCLUDED.bundle,
-                field_name = EXCLUDED.field_name,
-                weight = EXCLUDED.weight
-            "#,
-        )
-        .bind(config.id)
-        .bind(&config.bundle)
-        .bind(&config.field_name)
-        .bind(&config.weight)
-        .execute(&self.pool)
-        .await
-        .context("failed to save search field config")?;
-
-        Ok(())
+    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
+        let site = crate::tenant_scope::write_tenant();
+        let mut held =
+            weights::configured(&self.pool, site, None, Some(Self::search_config_id(id)?)).await?;
+        Ok(held.pop().map(ConfigEntity::SearchFieldConfig))
     }
 
     async fn delete_search_field_config(&self, id: &str) -> Result<bool> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let result = sqlx::query("DELETE FROM search_field_config WHERE id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete search field config")?;
-
-        Ok(result.rows_affected() > 0)
+        let site = crate::tenant_scope::write_tenant();
+        weights::unconfigure(&self.pool, site, Self::search_config_id(id)?).await
     }
 
     async fn list_search_field_configs(
         &self,
         filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let configs = if let Some(f) = filter {
-            if f.field.as_deref() == Some("bundle") {
-                if let Some(ref bundle) = f.value {
-                    sqlx::query_as::<_, SearchFieldConfig>(
-                        "SELECT id, bundle, field_name, weight FROM search_field_config WHERE bundle = $1 ORDER BY field_name",
-                    )
-                    .bind(bundle)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context("failed to list search field configs by bundle")?
-                } else {
-                    self.fetch_all_search_field_configs().await?
-                }
-            } else {
-                self.fetch_all_search_field_configs().await?
-            }
-        } else {
-            self.fetch_all_search_field_configs().await?
-        };
-
-        let mut entities: Vec<ConfigEntity> = configs
+        let bundle = filter
+            .filter(|f| f.field.as_deref() == Some("bundle"))
+            .and_then(|f| f.value.as_deref());
+        let site = crate::tenant_scope::write_tenant();
+        let mut entities: Vec<ConfigEntity> = weights::configured(&self.pool, site, bundle, None)
+            .await?
             .into_iter()
             .map(ConfigEntity::SearchFieldConfig)
             .collect();
@@ -841,15 +778,6 @@ impl DirectConfigStorage {
         }
 
         Ok(entities)
-    }
-
-    async fn fetch_all_search_field_configs(&self) -> Result<Vec<SearchFieldConfig>> {
-        sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config ORDER BY bundle, field_name",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list all search field configs")
     }
 
     // ---- Category helpers ----
@@ -2600,7 +2528,9 @@ impl DirectConfigStorage {
         );
         let saved = match entity {
             ConfigEntity::ItemType(t) => self.save_item_type(t).await,
-            ConfigEntity::SearchFieldConfig(f) => self.save_search_field_config(f).await,
+            ConfigEntity::SearchFieldConfig(f) => {
+                weights::configure(&self.pool, crate::tenant_scope::write_tenant(), f).await
+            }
             ConfigEntity::Category(c) => self.save_category(c).await,
             ConfigEntity::Tag(t) => self.save_tag(t).await,
             ConfigEntity::Variable { key, value } => self.save_variable(key, value).await,

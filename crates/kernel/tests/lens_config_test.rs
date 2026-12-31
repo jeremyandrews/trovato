@@ -215,7 +215,7 @@ fn a_lens_naming_a_field_the_type_lacks_is_refused_and_writes_nothing() {
         let message = format!("{err:#}");
         assert!(message.contains("field_gone"), "{message}");
         let stored: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM lens_config WHERE item_type = $1")
+            sqlx::query_scalar("SELECT count(*) FROM site_lens_config WHERE item_type = $1")
                 .bind(REFUSED_TYPE)
                 .fetch_one(&app.db)
                 .await
@@ -238,10 +238,12 @@ fn a_stored_lens_that_no_longer_parses_is_disabled_and_the_default_draws() {
 
         // A row an older or newer release wrote, which this one cannot read.
         sqlx::query(
-            "INSERT INTO lens_config (item_type, lens, config, changed) VALUES ($1, 'full', $2, 1)",
+            "INSERT INTO site_lens_config (tenant_id, item_type, lens, config, changed) \
+             VALUES ($3, $1, 'full', $2, 1)",
         )
         .bind(BROKEN_TYPE)
         .bind(serde_json::json!({ "fields": [{ "field": "field_mid" }], "spacing": "wide" }))
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&app.db)
         .await
         .expect("store a configuration this release cannot read");

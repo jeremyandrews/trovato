@@ -928,6 +928,7 @@ async fn import_set(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
+    validate_lenses(storage, pool, &mut parsed, &mut result, &mut failures).await?;
     validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
@@ -2148,6 +2149,72 @@ fn validate_record_gather_fields(
             });
         }
     }
+}
+
+/// Refuse, before anything is written, a lens of a type neither the set nor the
+/// site has, and one the type's fields, as the set leaves them, do not allow. A
+/// plugin ships a lens for a type a site need not have, which an export of the
+/// site holds: such a file, as it was written, is passed over with a warning.
+async fn validate_lenses(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let Some(lenses) = parsed.remove(entity_types::LENS) else {
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    for pe in lenses {
+        let ConfigEntity::Lens(lens) = &pe.entity else {
+            continue;
+        };
+        let in_set = parsed
+            .get(entity_types::ITEM_TYPE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.as_item_type())
+            .find(|t| t.type_name == lens.item_type);
+        let stored = match in_set {
+            Some(_) => None,
+            None => crate::models::ItemType::find_by_type(pool, &lens.item_type).await?,
+        };
+        let problem = match in_set.or(stored.as_ref()) {
+            Some(item_type) => super::field_definitions(item_type).map_or_else(
+                |e| Some(format!("{e:#}")),
+                |fields| {
+                    let errors =
+                        crate::display::lens::validate(&lens.lens, &lens.config(), &fields);
+                    (!errors.is_empty()).then(|| lens.refusal(&errors))
+                },
+            ),
+            None => {
+                let held = storage.load(entity_types::LENS, &pe.entity.id()).await?;
+                if same_as_stored(pool, held.as_ref(), &pe).await? {
+                    result.warnings.push(format!(
+                        "skipped {}: there is no item type '{}', and the lens is stored as the \
+                         file says",
+                        pe.filename, lens.item_type
+                    ));
+                    result.skipped += 1;
+                    continue;
+                }
+                Some(lens.unknown_type())
+            }
+        };
+        if let Some(error) = problem {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            });
+        }
+        kept.push(pe);
+    }
+    if !kept.is_empty() {
+        parsed.insert(entity_types::LENS.to_string(), kept);
+    }
+    Ok(())
 }
 
 /// Resolve every reference the import set makes, against the set and then the
@@ -4403,6 +4470,9 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
         entity_types::SEARCH_FIELD_CONFIG => {
             let sfc: SearchFieldConfig =
                 serde_yml::from_str(content).context("invalid search_field_config YAML")?;
+            if let Some(problem) = crate::search::weights::problem(&sfc) {
+                anyhow::bail!("invalid search_field_config: {problem}");
+            }
             Ok(ParsedFile::plain(ConfigEntity::SearchFieldConfig(sfc)))
         }
         entity_types::LANGUAGE => {

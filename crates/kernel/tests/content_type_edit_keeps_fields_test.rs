@@ -702,7 +702,7 @@ fn b83c_the_search_settings_forms_are_pipeline_forms() {
         .await;
         assert!(response.status().is_redirection());
         let left: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM search_field_config WHERE bundle = $1 AND field_name = $2",
+            "SELECT COUNT(*) FROM search_weights_of(NULL, $1) WHERE field_name = $2",
         )
         .bind(PIPELINE_SEARCH_TYPE)
         .bind("field_alpha")
