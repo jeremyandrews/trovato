@@ -145,7 +145,11 @@ async fn site(count: usize) -> Site {
             "DELETE FROM item WHERE type = $1",
             "DELETE FROM item_type WHERE type = $1",
         ] {
-            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+            sqlx::query(sql)
+                .bind(&owned)
+                .execute(&pool)
+                .await
+                .expect("remove the pages and their type");
         }
         registry.invalidate(&owned);
     });

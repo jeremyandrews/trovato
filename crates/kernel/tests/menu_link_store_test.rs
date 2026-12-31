@@ -320,10 +320,11 @@ fn a_move_to_a_stage_keeps_one_link_for_an_address() {
         let staged = site.link(&path, None, stage).await.unwrap().id;
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(vec![live, staged])
                 .execute(&pool)
-                .await;
+                .await
+                .expect("remove the links");
         });
         let moved = |to: Uuid, from: Uuid| async move {
             let mut tx = app.db.begin().await.unwrap();

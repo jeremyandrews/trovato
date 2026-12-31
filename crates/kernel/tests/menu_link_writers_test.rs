@@ -123,7 +123,6 @@ fn a_deleted_link_is_no_longer_in_the_item_cache() {
 #[test]
 fn a_language_that_only_links_and_tiles_have_can_be_deleted() {
     run_test(async {
-        let site = own_site("bg15u-lang").await;
         let db = &host_app().db;
         let language = format!("qx-{}", &Uuid::now_v7().simple().to_string()[24..]);
         Language::upsert(
@@ -146,6 +145,8 @@ fn a_language_that_only_links_and_tiles_have_can_be_deleted() {
                 .await
                 .expect("remove the language");
         });
+        // After the language, so that it goes before it, whatever fails.
+        let site = own_site("bg15u-lang").await;
         let link = link(&site, "/of-a-language").await;
         let page = Uuid::now_v7();
         for (id, kind) in [(page, "page"), (Uuid::now_v7(), "menu")] {
@@ -203,5 +204,81 @@ fn a_language_that_only_links_and_tiles_have_can_be_deleted() {
         );
         let default = Language::get_default(db).await.unwrap().unwrap().id;
         assert_eq!(kinds(default).await, [6, 7]);
+    });
+}
+
+/// A language deleted while a link is saved waits for the link's menu before it
+/// holds the language or the link, both of which that save may ask for next.
+#[test]
+fn a_deleted_language_waits_for_the_menus_of_its_links_before_it_holds_them() {
+    run_test(async {
+        let db = &host_app().db;
+        let language = format!("qx-{}", &Uuid::now_v7().simple().to_string()[24..]);
+        Language::upsert(
+            db,
+            CreateLanguage {
+                id: language.clone(),
+                label: "Of a held link".to_string(),
+                weight: None,
+                is_default: None,
+                direction: None,
+            },
+        )
+        .await
+        .expect("add a language");
+        let (db_after, owned) = (db.clone(), language.clone());
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM language WHERE id = $1")
+                .bind(owned)
+                .execute(&db_after)
+                .await
+                .expect("remove the language");
+        });
+        // After the language, so that it goes before it, whatever fails.
+        let site = own_site("bg15u-lang-lock").await;
+        let link = link(&site, "/held").await;
+        sqlx::query("UPDATE item SET language = $2 WHERE id = $1")
+            .bind(link.id)
+            .bind(&language)
+            .execute(db)
+            .await
+            .unwrap();
+
+        let mut save = db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = 'side' \
+             FOR NO KEY UPDATE",
+        )
+        .bind(site.tenant)
+        .fetch_one(&mut *save)
+        .await
+        .expect("hold the menu");
+        let (pool, id) = (db.clone(), language.clone());
+        let delete = tokio::spawn(async move { Language::delete(&pool, &id).await });
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(db)
+        .await
+        .unwrap()
+        {
+            assert!(
+                !delete.is_finished(),
+                "it changes the menu's links unlocked"
+            );
+            tokio::task::yield_now().await;
+        }
+        let free = sqlx::query(
+            "SELECT 1 FROM language g, item i WHERE g.id = $1 AND i.id = $2 \
+             FOR KEY SHARE OF g, i NOWAIT",
+        )
+        .bind(&language)
+        .bind(link.id)
+        .execute(&mut *save)
+        .await;
+        save.rollback().await.unwrap();
+        assert!(delete.await.unwrap().expect("delete the language"));
+        free.expect("the language or the link is locked by a delete that waits for the menu");
     });
 }
