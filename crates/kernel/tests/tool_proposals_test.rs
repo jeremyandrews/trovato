@@ -951,25 +951,28 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
 fn accounts_with_proposals_about_each_other_are_deleted_at_once() {
     run_test(async {
         let app = shared_app().await;
-        for _ in 0..12 {
+        for round in 0..12 {
             let mut people = Vec::new();
             for _ in 0..2 {
                 let (person, _) = common::user_holding(app, "prop_leaves", &[]).await;
                 cleanup_for(app, person);
-                let mut conn = app.db.acquire().await.unwrap();
-                trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
-                    .await
-                    .unwrap();
+                // One made by the build before profiles has none.
+                if round % 2 == 0 {
+                    let mut conn = app.db.acquire().await.unwrap();
+                    trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
+                        .await
+                        .unwrap();
+                }
                 people.push(person);
             }
             for n in 0..40 {
                 let (by, of) = (people[n % 2], people[(n / 2 + 1) % 2]);
                 sqlx::query(
                     "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, \
-                         channel, summary, effect, created, expires, decided_by, profile_id) \
-                     SELECT gen_random_uuid(), 'item_update', '{}', $1, 'session', 'api', 'x', \
-                         'write', 1, 9999999999, $2, (SELECT id FROM item \
-                          WHERE author_id = $2 AND kind = 4)",
+                         channel, summary, effect, created, expires, decided_by) \
+                     SELECT gen_random_uuid(), 'item_update', jsonb_build_object('id', \
+                         (SELECT id FROM item WHERE author_id = $2 AND kind = 4)), $1, \
+                         'session', 'api', 'x', 'write', 1, 9999999999, $2",
                 )
                 .bind(by)
                 .bind(of)

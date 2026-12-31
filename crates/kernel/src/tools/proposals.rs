@@ -119,7 +119,8 @@ pub struct Proposal {
     pub scope: Option<String>,
     pub scope_id: Option<String>,
     /// The profile it is about, itself or by a translation: its values are not for
-    /// everyone who reviews proposals. The row goes with the profile.
+    /// everyone who reviews proposals. The database fills it in, and the row goes with
+    /// the profile.
     #[serde(skip)]
     pub profile_id: Option<Uuid>,
 }
@@ -248,10 +249,8 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     sqlx::query(
         "INSERT INTO tool_proposal (id, tool, input, user_id, credential_id, credential_kind, \
          channel, summary, details, effect, state, created, expires, conversation_id, scope, \
-         scope_id, tenant_id, profile_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-         'proposed', $11, $12, $13, $14, $15, $16, \
-         (SELECT p.id FROM item i JOIN item p ON p.id IN (i.id, i.host_id) AND p.kind = 4 \
-          WHERE i.id = $17))",
+         scope_id, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+         'proposed', $11, $12, $13, $14, $15, $16)",
     )
     .bind(new.id)
     .bind(new.tool)
@@ -269,7 +268,6 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     .bind(scope)
     .bind(scope_id)
     .bind(crate::tenant_scope::write_tenant())
-    .bind(audit::named_item(new.input))
     .execute(pool)
     .await
     .context("failed to store the proposal")?;

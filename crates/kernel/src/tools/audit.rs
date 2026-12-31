@@ -201,7 +201,7 @@ fn of_profile(input: &Value) -> Value {
 const WRITE_VALUES: [&str; 2] = ["item_update", "item_translation_save"];
 
 /// The item a call names as the one it is about.
-pub(super) fn named_item(input: &Value) -> Option<Uuid> {
+fn named_item(input: &Value) -> Option<Uuid> {
     let id = input.get("id").and_then(Value::as_str)?;
     Uuid::parse_str(id).ok()
 }
@@ -229,9 +229,9 @@ pub struct Record {
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
 /// A call that gives values keeps them only where its `id` names an item of
-/// this site (of any, on the main site) that is neither a profile nor a translation of one. So a profile's are kept for no
-/// reader (`of_profile`), also where the caller named the account in its place, or
-/// the profile is gone.
+/// this site (of any, on the main site) that is neither a profile nor a translation
+/// of one. So a profile's are kept for no reader (`of_profile`), also where the
+/// caller named the account in its place, or the profile is gone.
 ///
 /// # Errors
 ///

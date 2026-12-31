@@ -9332,18 +9332,23 @@ impl ItemService {
         // write that touches this item.
         self.invalidate(item_id);
         info!(item_id = %item_id, revision_id = %revision_id, "revision deleted");
-        // A translation's words are of the kind its original is.
-        let kind: Option<i16> = sqlx::query_scalar(
-            "SELECT o.kind FROM item i JOIN item o ON o.id = i.host_id \
-             WHERE i.id = $1 AND i.kind = 8",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.inner.pool)
-        .await
-        // The version is gone: say less rather than fail.
-        .unwrap_or(Some(PROFILE_CODE));
+        // A translation's words are of the kind its original is. With no original to be
+        // found, by now gone or not read, the row says less.
+        let kind = if item.kind == super::kind::TRANSLATION_CODE {
+            sqlx::query_scalar(
+                "SELECT o.kind FROM item i JOIN item o ON o.id = i.host_id WHERE i.id = $1",
+            )
+            .bind(item_id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(PROFILE_CODE)
+        } else {
+            item.kind
+        };
         let mut details = serde_json::json!({ "revision_id": revision_id });
-        Self::audit_title(&mut details, kind.unwrap_or(item.kind), &item.title);
+        Self::audit_title(&mut details, kind, &item.title);
         self.audit("delete_revision", item_id, Some(user), details)
             .await;
         Ok(())
