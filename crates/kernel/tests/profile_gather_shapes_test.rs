@@ -802,10 +802,28 @@ fn no_gather_of_records_says_what_a_hidden_field_holds() {
 }
 
 #[test]
-fn no_join_of_a_gather_says_what_a_hidden_field_holds() {
+fn no_inner_join_of_a_gather_says_what_a_hidden_field_holds() {
     let made = |tag, shapes: &mut Vec<Shape>| {
         related(tag, shapes);
-        shapes.retain(|s| !s.group.contains("exist") && !s.group.contains("nested"));
+        shapes.retain(|s| s.group.starts_with("inner"));
+    };
+    say_nothing(made, &[]);
+}
+
+#[test]
+fn no_left_join_of_a_gather_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        related(tag, shapes);
+        shapes.retain(|s| s.group.starts_with("left"));
+    };
+    say_nothing(made, &[]);
+}
+
+#[test]
+fn no_right_join_of_a_gather_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        related(tag, shapes);
+        shapes.retain(|s| s.group.starts_with("right"));
     };
     say_nothing(made, &[]);
 }
