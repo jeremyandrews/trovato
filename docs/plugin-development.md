@@ -2667,6 +2667,58 @@ than showing the JSON, as it does for `tap_item_view` output.
 `ApiRequest::form_value` were added in 0.106.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
 
+### Your Page in the Visitor's Language
+
+Write a page's words in English. On a site with more than one language the
+kernel translates the interface text you hand it into the language the page
+is served in (`/it/contact` is Italian), through the same catalog and the
+same lookup its own words use; you call nothing. What it translates:
+
+- **The title of a themed page**, `ApiResponse::themed("Contact", ...)`: the
+  `<title>` and the page heading. On an admin path it is the viewer's admin
+  language.
+- **The words of a form you return in `ApiResponse::form`**: every element's
+  `title`, `description` and `placeholder`, a submit's `value`, the option
+  labels of a `select`, `checkboxes` or `radio`, and the form's own `title`
+  and `description`.
+- **Validation messages**: the "is required" message the kernel writes for an
+  empty required input (with your input's title translated in it), and every
+  `message` your `tap_form_validate` returns.
+
+Your English string is the msgid, exactly as written; a string the catalog
+has no translation of is shown as you wrote it. Write each one as a whole
+sentence, never one built with `format!` from pieces, or the catalog cannot
+hold it: a value filled into it (`"Your name is longer than 100
+characters."`) makes a different msgid for every value.
+
+What the kernel never translates is the site's data. A title made of an
+item's title, a group's name or anything a visitor typed is shown as it is
+only when you say so: `ApiResponse::themed(&group_name, body)
+.with_data_title()`. Option labels that are data are marked with
+`"data_options": true` on the element, as on the kernel's own forms. The body
+of your page is your own HTML and is served as you wrote it, as are status
+messages (`with_message`), which the kernel shows as plain text.
+
+**Shipping your strings.** A translator works from the gettext template
+`translations/trovato.pot`, which `scripts/extract-pot.pl` writes from the
+source tree. It picks up a plugin's `ApiResponse::themed("...")` and
+`themed_with_status(n, "...")` titles, its menu routes' `.title("...")`, and
+the `"title"`, `"description"`, `"placeholder"` and submit `"value"`
+literals of the forms it describes in JSON, and every `const` string in a
+module named `s` (`mod s { pub const GROUPS: &str = "Groups"; }`), for every
+`plugins/trovato_*` plugin in this repository. A sentence the extractor
+cannot see as a literal in one of those places, such as a validation message
+your `tap_form_validate` returns, goes in `mod s`. A plugin outside the tree
+ships its own `.pot` or `.po` beside it; a site loads the Italian one with
+`trovato locale import --language it it.po`, into the one catalog every
+string of the site is looked up in. There is no catalog per plugin.
+
+The automatic title translation and `ApiResponse::with_data_title` were added
+in 0.108.0 (B397), for a plugin whose manifest declares `api_version =
+"0.108"` or later. A plugin built for an earlier API keeps working and has
+its titles shown as written: it had no way to mark a title made of the
+site's data.
+
 ### Showing a Status Message
 
 A `tap_page` answer can carry status messages for the visitor: "Subscribed.",
