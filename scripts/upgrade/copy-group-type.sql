@@ -58,7 +58,7 @@ BEGIN
     IF main_left AND EXISTS (SELECT 1 FROM item i JOIN group_relationship r ON r.group_id = i.id
                              WHERE i.type = new AND i.tenant_id = main) THEN
         RAISE EXCEPTION 'a site has a group type "%" of its own, so the main site can have none for its groups of that type, which have no rules: what is private in them is open', new
-            USING HINT = format('A name has one group type for the network, or one for each site but the main one. To have one for all, write down the config of every row "%s" of the table group_type, delete those rows, which leaves the groups and their members, and run this again at once: all groups of the type then follow the rules of "%s". Add to the config of the new row the content types that only a deleted one listed, or items of those are open; the query of UPGRADING.md prints them. Nothing was changed.', new, old);
+            USING HINT = format('A name has one group type for the network, or one for each site but the main one. To have one for all, write down the config of every row "%s" of the table group_type, delete those rows, which leaves the groups and their members, and run this again at once: all groups of the type then follow the rules of "%s", its visibility and roles too. Add to the config of the new row the content types that only a deleted one listed, or items of those are open; the query of UPGRADING.md for the name "translation" prints them. Nothing was changed.', new, old);
     END IF;
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
             SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))

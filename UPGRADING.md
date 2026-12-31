@@ -997,8 +997,9 @@ group types behind. Where one group type of the network was for the types of sev
 sites, do this before you run any script again, **also when a site still has its type
 `translation`**:
 
-1. Write down the new name on each site where the script was run. The query above does
-   not print a site whose groups are empty, so look at every one.
+1. Write down the new name on each site where the script was run. The query of this
+   entry, under "Check before you upgrade", does not print a site whose groups are
+   empty, so look at every one.
 2. One name is left for step 3: that of a site that still has a type `translation`, or
    else any for which no site has a group type of its own. For **every other name**, take
    [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
@@ -1012,7 +1013,7 @@ sites, do this before you run any script again, **also when a site still has its
    name could be left, because a site has a group type of its own for each, leave out
    the rename for the network: its group type `translation` stays, is printed, and
    governs nothing.
-4. Run `trovato cache clear`, when the site is running, and the query above again. A
+4. Run `trovato cache clear`, when the site is running, and that query again. A
    group or an item that it still prints follows no group's rules.
 
 If you find another name after that, run the copy script for it with the name of step 3
