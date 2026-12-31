@@ -245,12 +245,16 @@ pub async fn add_for(
     }
 }
 
-/// Whether a statement met a row another one has.
+/// Whether a statement met a row another one has: a unique index's refusal,
+/// or the slug another tag of the category holds, which a tag item's write
+/// refuses as the `unique` code of its `slug` field (BG11 part 13).
 fn is_unique_violation(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<sqlx::Error>()
             .and_then(sqlx::Error::as_database_error)
             .is_some_and(|d| d.is_unique_violation())
+            || c.downcast_ref::<crate::content::InvalidFieldValues>()
+                .is_some_and(|v| v.0.iter().any(|f| f.code == crate::content::unique::UNIQUE))
     })
 }
 
