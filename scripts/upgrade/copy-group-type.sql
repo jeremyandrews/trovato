@@ -54,6 +54,12 @@ BEGIN
        AND EXISTS (SELECT 1 FROM item_type WHERE type = new
                    UNION ALL
                    SELECT 1 FROM site_item_type WHERE type = new AND tenant_id = main);
+    -- Stop before any copy is made, while there is one site to come to terms with.
+    IF main_left AND EXISTS (SELECT 1 FROM item i JOIN group_relationship r ON r.group_id = i.id
+                             WHERE i.type = new AND i.tenant_id = main) THEN
+        RAISE EXCEPTION 'a site has a group type "%" of its own, so the main site can have none for its groups of that type, which have no rules: what is private in them is open', new
+            USING HINT = format('A name has one group type for the network, or one for each site but the main one. To have one for all, delete the row of the group type "%s" in the table group_type, which leaves the groups and their members, and run this again at once: the groups of that site then follow the rules of "%s" too. Nothing was changed.', new, old);
+    END IF;
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
             SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
             FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
@@ -69,16 +75,16 @@ BEGIN
               SELECT t.id FROM tenant t WHERE own AND t.id <> main AND EXISTS (
                   SELECT 1 FROM site_item_type i WHERE i.tenant_id = t.id AND i.type = new
                   UNION ALL
-                  SELECT 1 FROM item_type i WHERE i.type = new)) s(id)
+                  SELECT 1 FROM item_type i WHERE i.type = new
+                      AND COALESCE(to_jsonb(i) ->> 'template', 'false') = 'false')) s(id)
             ON NOT EXISTS (SELECT 1 FROM group_type o WHERE o.machine_name = new
                            AND (o.tenant_id IS NULL OR o.tenant_id = s.id))
         WHERE g.machine_name = old AND g.tenant_id IS NULL;
     GET DIAGNOSTICS made = ROW_COUNT;
-    IF made + listed = 0 AND main_left THEN
-        RAISE EXCEPTION 'a site has a group type "%" of its own, so the main site can have none for its type of that name', new
-            USING HINT = 'If the query of UPGRADING.md prints groups of the main site, they have no rules: what is private in them is open. Nothing was changed.';
-    ELSIF made + listed = 0 THEN
+    IF made + listed = 0 AND NOT own THEN
         RAISE EXCEPTION 'no group type of the network has or lists "%" and not "%" too', old, new;
+    ELSIF made + listed = 0 THEN
+        RAISE EXCEPTION 'every site that can have a group type "%" for itself has one, and no list lacks it', new;
     END IF;
     IF made > 0 AND own THEN
         RAISE NOTICE 'a site has a group type "%" of its own, so % other(s) with the type got one each', new, made;
@@ -89,7 +95,7 @@ BEGIN
         RAISE NOTICE 'group types that list "%" beside "%" now: %', new, old, listed;
     END IF;
     IF main_left THEN
-        RAISE WARNING 'the main site has a type "%" too and can have no copy, since a site has a group type of the name for itself: if the query of UPGRADING.md prints groups of the main site, what is private in them is open', new;
+        RAISE WARNING 'the main site has a type "%" too, with no groups in use, and has no group type for it: a site has one of the name for itself', new;
     END IF;
 END $$;
 COMMIT;
