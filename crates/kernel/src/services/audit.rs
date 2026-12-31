@@ -19,7 +19,7 @@
 //! is in `audit_network_actor`, which the operator alone reads.
 //!
 //! A writer that puts an account's name, address or IP in a row's details does
-//! it under a key of [`PERSON_KEYS`], or as `name` on a row about an account:
+//! it under a key of `PERSON_KEYS`, or as `name` on a row about an account:
 //! that key is all that keeps it from the site.
 
 use std::collections::HashSet;

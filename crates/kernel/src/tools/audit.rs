@@ -186,7 +186,7 @@ pub struct Record {
 
 /// Write one row, of the site the request or job is on (the main site outside
 /// one). A network administrator's on a site names nobody, as an audit row
-/// does ([`crate::services::audit`]): it keeps [`bare`] input, no id of the
+/// does ([`crate::services::audit`]): it keeps an input without its text (`bare`), no id of the
 /// credential or proposal, and of a tool nobody has not the name it was called
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
