@@ -38,6 +38,11 @@ on:
         default: 20000
 
 env:
+  # Git gives up on a transfer that has nearly stopped, under 1000 bytes a
+  # second for 60 seconds, so actions/checkout's own retry starts again; one
+  # stalled for 20 to 40 minutes until the job was cancelled (B575ch).
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Kept in lock-step with ci.yml's RUST_TOOLCHAIN and rust-toolchain.toml.
