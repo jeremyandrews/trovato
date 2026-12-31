@@ -126,6 +126,18 @@ pub fn extra_definition(mut definition: ContentTypeDefinition) -> Option<Content
     (!definition.fields.is_empty()).then_some(definition)
 }
 
+/// Whether `value` is more than what an empty form gives: neither empty nor a box left
+/// unticked.
+pub(crate) fn says_something(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(values) => !values.is_empty(),
+        Value::Object(parts) => !parts.is_empty(),
+        _ => true,
+    }
+}
+
 /// What `fields`, a comment's as stored, hold beside a comment's own.
 pub fn extras_of(fields: &Value) -> Map<String, Value> {
     fields

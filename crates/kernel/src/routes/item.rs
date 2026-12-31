@@ -350,6 +350,12 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
+    // A comment's value nobody can say who is shown, while a guard of fields fails.
+    if let Some(refused @ crate::content::comment_kind::CommentRefused::Unavailable) =
+        e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
+    {
+        return AppError::with_status(StatusCode::SERVICE_UNAVAILABLE, refused.to_string());
+    }
     // An item that is not content saved in a stage, or moved to one: the
     // client's to fix.
     if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {

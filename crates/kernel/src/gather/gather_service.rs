@@ -2069,11 +2069,8 @@ impl GatherService {
             .await?;
         // While a plugin that guards fields is missing, a hidden field steers
         // nothing either (B663).
-        let fields_closed = !scope.own_base
-            && self
-                .item_access
-                .get()
-                .is_some_and(|items| items.hides_every_field(&viewer));
+        let fields_closed =
+            !scope.own_base && self.fields_closed(&resolved_definition, &viewer).await?;
         if fields_closed && self.drop_field_steering(&mut resolved_definition, context) {
             return Ok(GatherResult::empty(page, requested.min(max_page)));
         }
@@ -2293,6 +2290,7 @@ impl GatherService {
                 &viewer,
                 stage_ids,
                 context,
+                fields_closed,
             )
         })
         .await?;
@@ -3142,9 +3140,30 @@ impl GatherService {
         Ok(definition)
     }
 
+    /// Whether every field is hidden from `viewer` ([`ItemService::hides_every_field`]).
+    /// Of a gather that reaches comments the guards are asked about those first, before
+    /// a filter gets its reader's value: one that fails while it answers is then as one
+    /// that is missing.
+    async fn fields_closed(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<bool> {
+        let Some(items) = self.item_access.get().filter(|_| !viewer.is_admin()) else {
+            return Ok(false);
+        };
+        if reaches_comments(definition) && !items.hides_every_field(viewer) {
+            self.hidden_comment_fields(viewer, false).await?;
+        }
+        Ok(items.hides_every_field(viewer))
+    }
+
     /// The query builder for `builder_def`, with everything a read of it as
     /// `viewer` needs: the field kinds and indexes, the group rules and the
     /// site's walls. A page reads through it and so does a background export.
+    /// `closed` says that every field is hidden from the viewer and
+    /// [`Self::drop_field_steering`] took out what they could steer by.
+    #[allow(clippy::too_many_arguments)] // One read's every input; a struct would only rename them.
     async fn query_builder(
         &self,
         builder_def: QueryDefinition,
@@ -3153,6 +3172,7 @@ impl GatherService {
         viewer: &UserContext,
         stage_ids: &[Uuid],
         context: &QueryContext,
+        closed: bool,
     ) -> Result<(GatherQueryBuilder, HashSet<String>)> {
         // Each field read through its kind's reader, the expression its index
         // covers (B207). A record gather's fields are its own columns.
@@ -3232,14 +3252,9 @@ impl GatherService {
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
         // The fields of a joined item are decided by no pass over the rows, and
         // which comments a listing chooses by a field tells what it holds.
-        let reaches_comments = lists_comments(&builder_def)
-            || builder_def
-                .relationships
-                .iter()
-                .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
         // A plugin's own table joined to `item` too, whose rows no pass filters.
         let (hidden_comment_fields, (added_comment_fields, comment_link_fields)) =
-            if reaches_comments {
+            if reaches_comments(&builder_def) {
                 let nobody = UserContext::anonymous();
                 let every_site = crosses_sites(&builder_def);
                 let viewer = context.viewer.as_ref().unwrap_or(&nobody);
@@ -3250,6 +3265,15 @@ impl GatherService {
             } else {
                 Default::default()
             };
+        // While every field is hidden the comments' own choose rows for the gather's
+        // maker, but for one that is hidden by a limit too.
+        let mut unchosen = hidden_comment_fields.clone();
+        if closed && let Some(items) = self.item_access.get() {
+            for (name, fields) in &mut unchosen {
+                let limited = items.limited_from(viewer, name, fields, "view").await;
+                fields.retain(|f| !is_a_comments_own(f) || limited.contains(f));
+            }
+        }
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
@@ -3262,7 +3286,7 @@ impl GatherService {
             .with_language(context.language.clone())
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
-            .with_hidden_comment_fields(hidden_comment_fields)
+            .with_hidden_comment_fields(hidden_comment_fields, unchosen)
             .with_added_comment_fields(added_comment_fields)
             .with_comment_link_fields(comment_link_fields)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
@@ -6088,6 +6112,15 @@ fn lists_comments(definition: &QueryDefinition) -> bool {
             .kinds
             .iter()
             .any(|k| k == crate::content::kind::COMMENT_KIND)
+}
+
+/// Whether `definition` lists comments or may join them.
+fn reaches_comments(definition: &QueryDefinition) -> bool {
+    lists_comments(definition)
+        || definition
+            .relationships
+            .iter()
+            .any(|rel| rel.target_table.eq_ignore_ascii_case("item"))
 }
 
 /// Whether `table` is on the gather denylist.

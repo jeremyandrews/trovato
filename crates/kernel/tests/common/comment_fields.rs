@@ -335,6 +335,10 @@ pub static SETTLED: LazyLock<Vec<(regex::Regex, &str)>> = LazyLock::new(|| {
             r#"name="_form_build_id" value="[^"]*""#,
             r#"name="_form_build_id" value="BUILD""#,
         ),
+        (
+            r#"name="csrf-token" content="[^"]*""#,
+            r#"name="csrf-token" content="TOKEN""#,
+        ),
         (r"\?v=[0-9A-Za-z._-]+", "?v=VERSION"),
         (
             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",

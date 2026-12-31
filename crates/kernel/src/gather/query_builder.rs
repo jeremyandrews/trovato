@@ -147,6 +147,9 @@ pub struct GatherQueryBuilder {
     /// ([`Self::with_hidden_comment_fields`]).
     hidden_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// Those of them no row is chosen by ([`Self::with_hidden_comment_fields`]).
+    unchosen_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+
     /// The fields each comment type adds, by its name
     /// ([`Self::with_added_comment_fields`]).
     added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
@@ -179,6 +182,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             hidden_comment_fields: Default::default(),
+            unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
             comment_link_fields: Default::default(),
         }
@@ -206,6 +210,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             hidden_comment_fields: Default::default(),
+            unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
             comment_link_fields: Default::default(),
         }
@@ -217,11 +222,18 @@ impl GatherQueryBuilder {
     /// The fields of a joined row are not decided one by one, as a base row's
     /// are, so what is in them, and which rows a filter on them finds, is not
     /// told at all.
+    ///
+    /// `unchosen` are those of them that choose no row either: all, but for a comment's
+    /// own fields while everything is hidden because a plugin that guards fields fails or
+    /// is missing. No filter or order of the reader's is left then, and what the gather's
+    /// maker chose by them lists as it does without a guard.
     pub(crate) fn with_hidden_comment_fields(
         mut self,
         fields: std::collections::BTreeMap<String, Vec<String>>,
+        unchosen: std::collections::BTreeMap<String, Vec<String>>,
     ) -> Self {
         self.hidden_comment_fields = fields;
+        self.unchosen_comment_fields = unchosen;
         self
     }
 
@@ -1506,15 +1518,21 @@ impl GatherQueryBuilder {
         Expr::case(comment, kept).finally(column(name)).into()
     }
 
-    /// The comment types that hide from the viewer a field one of `read` reads.
+    /// The comment types that hide from the viewer a field one of `given` gives them
+    /// or one of `chosen` chooses rows by.
     fn comment_types_hiding<'a>(
         &self,
-        read: impl Iterator<Item = super::access::Reads<'a>>,
+        given: impl Iterator<Item = super::access::Reads<'a>>,
+        chosen: impl Iterator<Item = super::access::Reads<'a>>,
     ) -> Vec<String> {
-        let read: Vec<_> = read.collect();
+        let (given, chosen): (Vec<_>, Vec<_>) = (given.collect(), chosen.collect());
         self.hidden_comment_fields
             .iter()
-            .filter(|(_, fields)| read.iter().any(|r| r.any_of(fields)))
+            .filter(|(name, fields)| {
+                let unchosen = self.unchosen_comment_fields.get(*name);
+                given.iter().any(|r| r.any_of(fields))
+                    || unchosen.is_some_and(|fields| chosen.iter().any(|r| r.any_of(fields)))
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1574,7 +1592,8 @@ impl GatherQueryBuilder {
                 .map(Reads::of_filter);
             local.into_iter().chain(conditions)
         });
-        let types = self.comment_types_hiding(filters.chain(sorts).chain(relationships));
+        let chosen = filters.chain(sorts).chain(relationships);
+        let types = self.comment_types_hiding(std::iter::empty(), chosen);
         if let Some(rule) = self.no_comment_of(&def.base_table, types) {
             query.and_where(rule);
         }
@@ -1593,7 +1612,7 @@ impl GatherQueryBuilder {
             .fields
             .iter()
             .filter(|f| of_rel(f.table_alias.as_deref()))
-            .map(|f| f.field_name.as_str());
+            .map(|f| Reads::of(&f.field_name));
         let sorts = def
             .sorts
             .iter()
@@ -1616,12 +1635,12 @@ impl GatherQueryBuilder {
             .filter(|f| of_rel(f.table_alias.as_deref()))
             .chain(conditions)
             .map(Reads::of_filter);
-        let names = std::iter::once(rel.foreign_field.as_str())
-            .chain(columns)
+        let chosen = std::iter::once(rel.foreign_field.as_str())
             .chain(sorts)
             .chain(locals)
-            .map(Reads::of);
-        self.no_comment_of(&rel.name, self.comment_types_hiding(names.chain(filters)))
+            .map(Reads::of)
+            .chain(filters);
+        self.no_comment_of(&rel.name, self.comment_types_hiding(columns, chosen))
     }
 
     /// That `rel` reaches no profile ([`profile_kind::no_joined_profile`]).

@@ -4,8 +4,8 @@
 //! The guard is a module the test writes: it denies one field and has no
 //! opinion on the rest. The site's variable `plugin.<guard>.mode` makes it trap
 //! (`trap`), loop until it is cut off (`spin`), say something that is no answer
-//! (`junk`) or trap when it is asked about [`ZZ_TYPE`] alone (`zz`) instead, and
-//! a test breaks the files on the disk to keep it from loading.
+//! (`junk`), trap when it is asked about [`ZZ_TYPE`] alone (`zz`) or about somebody
+//! who is not signed in (`anonymous`) instead, and a test breaks the files on the disk to keep it from loading.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -62,6 +62,14 @@ pub fn guard_wat() -> String {
       (then (block $read (loop $next
         (br_if $read (i32.eqz (local.get $len)))
         (if (i32.eq (i32.load8_u (local.get $at)) (i32.const 122)) (then unreachable))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (local.set $len (i32.sub (local.get $len) (i32.const 1)))
+        (br $next)))))
+    ;; `:f` is in `"authenticated":false` alone.
+    (if (i32.eq (i32.load8_u (i32.const 72000)) (i32.const 97))
+      (then (block $asked (loop $next
+        (br_if $asked (i32.lt_s (local.get $len) (i32.const 2)))
+        (if (i32.eq (i32.load16_u (local.get $at)) (i32.const 26170)) (then unreachable))
         (local.set $at (i32.add (local.get $at) (i32.const 1)))
         (local.set $len (i32.sub (local.get $len) (i32.const 1)))
         (br $next)))))

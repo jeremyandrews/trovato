@@ -6332,15 +6332,16 @@ impl ItemService {
         let decisions = self
             .field_access_decisions_page(viewer, &rows, "view", &ProfileRows::default())
             .await;
-        let redact: HashSet<Uuid> = visible
+        // By the names asked for that row: one that was not asked denies nothing.
+        let redact: HashSet<Uuid> = rows
             .iter()
             .zip(&decisions)
-            .filter(|(_, decisions)| {
-                body_names
+            .filter(|((_, _, asked), decisions)| {
+                asked
                     .iter()
                     .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(false))
             })
-            .map(|(r, _)| r.id)
+            .map(|((id, ..), _)| *id)
             .collect();
         for r in &mut visible {
             if redact.contains(&r.id) {
@@ -7710,6 +7711,31 @@ impl ItemService {
         }
     }
 
+    /// Those of `names` that a limit of the type `item_type` keeps `user` from, whatever
+    /// a plugin says: every one they hold no grant for when the type cannot be read.
+    pub(crate) async fn limited_from(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        names: &[String],
+        operation: &str,
+    ) -> Vec<String> {
+        if user.is_admin() || user.is_background() {
+            return Vec::new();
+        }
+        let limits = self.limits_of(item_type, operation).await;
+        let granted = |name: &str| {
+            let grant = crate::content::field_limits::permission(operation, item_type, name);
+            user.has_permission(&grant)
+        };
+        names
+            .iter()
+            .filter(|name| limits.as_ref().is_none_or(|limited| limited.contains(name)))
+            .filter(|name| !granted(name))
+            .cloned()
+            .collect()
+    }
+
     /// Those of `names` that are no field of the comment type `item_type`, whose
     /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
     /// none for an item of another kind.
@@ -8039,7 +8065,7 @@ impl ItemService {
     /// [`Self::field_access_decisions_on`], or `None` when a plugin that guards
     /// fields did not load, or did not answer now or earlier in this request:
     /// nobody but an administrator may then view or edit any of them.
-    async fn answered_field_decisions(
+    pub(super) async fn answered_field_decisions(
         &self,
         user: &UserContext,
         item_type: &str,
@@ -8080,11 +8106,9 @@ impl ItemService {
         // cache or plugin: a limited field the viewer holds no grant for is
         // denied whatever a plugin would say, and a plugin may still deny the
         // rest.
-        let limits = if user.is_background() {
-            Some(Vec::new())
-        } else {
-            self.limits_of(item_type, operation).await
-        };
+        let limited = self
+            .limited_from(user, item_type, field_names, operation)
+            .await;
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
         // Read before the dispatch, the epoch of the plugins each site runs
@@ -8102,12 +8126,7 @@ impl ItemService {
             if decisions.contains_key(name) {
                 continue;
             }
-            if limits.as_ref().is_none_or(|limited| limited.contains(name))
-                && !user.is_background()
-                && !user.has_permission(&crate::content::field_limits::permission(
-                    operation, item_type, name,
-                ))
-            {
+            if limited.contains(name) {
                 decisions.insert(name.clone(), false);
                 continue;
             }

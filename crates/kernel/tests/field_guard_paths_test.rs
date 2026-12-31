@@ -872,6 +872,15 @@ type Read = Vec<(String, String)>;
 /// Give the site comments whose type has the guarded field and the other one, and
 /// the plugins comments need. Before the server starts.
 async fn with_comments(site: &Site) {
+    let added = [
+        comment_fields::text(PRIVATE, "Private note"),
+        comment_fields::text(PUBLIC, "Public note"),
+    ];
+    with_comments_of(site, &added).await;
+}
+
+/// [`with_comments`], whose type adds the fields `added`.
+async fn with_comments_of(site: &Site, added: &[Value]) {
     use trovato_kernel::models::item_type::{CreateItemType, ItemType};
     let taps = common::project_root().join("plugins").join(RECORDER);
     let read = |extension: &str| {
@@ -890,12 +899,8 @@ async fn with_comments(site: &Site) {
     for plugin in [RECORDER, "trovato_comments"] {
         site.enable(plugin).await;
     }
-    let added = [
-        comment_fields::text(PRIVATE, "Private note"),
-        comment_fields::text(PUBLIC, "Public note"),
-    ];
     for (name, kind, settings) in [
-        (SAID, "comment", comment_fields::comment_settings(&added)),
+        (SAID, "comment", comment_fields::comment_settings(added)),
         (
             TALKED,
             "content",
@@ -1418,8 +1423,9 @@ fn a_save_of_a_comment_loses_no_hidden_field() {
             assert_eq!(last["body"]["value"], "Another one");
             assert!(last.get(PUBLIC).is_none_or(Value::is_null), "{last}");
         };
-        // A form opened before the guard failed and sent while it does, and the
-        // other way round: neither writes nor empties the field.
+        // A form opened before the guard failed and sent while it does says that the
+        // field cannot be emptied now and saves nothing. The other way round it never
+        // asked for the field, and saves the rest. Neither writes nor empties it.
         let own = format!("/comment/{id}/edit");
         for (opened, sent) in [("ok", "trap"), ("trap", "ok")] {
             site.guard_mode(opened).await;
@@ -1435,9 +1441,18 @@ fn a_save_of_a_comment_loses_no_hidden_field() {
                 .body(Body::from(comment_fields::encoded(start, &pairs)))
                 .unwrap();
             let answer = comment_fields::send(&app, author, request).await;
-            assert_eq!(answer.status, 303, "{opened}, {sent}: {}", answer.html);
+            let (status, words) = match opened {
+                "ok" => (422, "Said aloud"),
+                _ => (303, "Meanwhile"),
+            };
+            assert_eq!(answer.status, status, "{opened}, {sent}: {}", answer.html);
+            if opened == "ok" {
+                assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+                assert!(answer.html.contains("Meanwhile"), "{}", answer.html);
+                holds_no_field("the refusal", &answer.html);
+            }
             let now = held(&app, id).await;
-            assert_eq!(now["body"]["value"], "Meanwhile");
+            assert_eq!(now["body"]["value"], words);
             assert_eq!(
                 (&now[PUBLIC], &now[PRIVATE]),
                 (&json!(OPEN), &json!(SECRET))
@@ -1528,5 +1543,519 @@ fn public_fields_hold_nothing_a_failing_guard_may_hide() {
             };
             assert_eq!(public, &expected, "{how}: {calls}");
         }
+    });
+}
+
+/// The form `form` of the page `from`, as it is drawn for `cookies` now.
+async fn drawn(app: &TestApp, cookies: &str, from: &str, form: &str) -> String {
+    let html = page(app, from, cookies).await;
+    assert!(common::form_in(&html, form).is_some(), "{from}: {html}");
+    common::form_fields(&html, form)
+}
+
+/// Post `start`, a form drawn before, to `to` with `pairs`.
+async fn posted(
+    app: &TestApp,
+    cookies: &str,
+    to: &str,
+    start: &str,
+    pairs: &[(&str, &str)],
+) -> comment_fields::Answer {
+    let request = Request::post(to)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-forwarded-for", common::test_ip_for(cookies))
+        .body(Body::from(comment_fields::encoded(
+            start.to_string(),
+            pairs,
+        )))
+        .unwrap();
+    comment_fields::send(app, cookies, request).await
+}
+
+/// Have the guard answer (`ok`) or fail (`trap`) from now on, about everything.
+async fn guard_now(site: &Site, app: &TestApp, mode: &str) {
+    site.guard_mode(mode).await;
+    app.state.items().flush_field_access_cache();
+}
+
+/// What is typed into a field of any of the four comment forms while the guard fails
+/// between drawing and sending it is refused beside the field, with nothing saved and
+/// the words kept. What the comment holds by now is not in the answer, nor whether the
+/// words are the same: they are compared with what the form showed. A field sent back
+/// as it was shown is no change.
+#[test]
+fn a_typed_value_is_not_lost_when_the_guard_fails_before_it_is_sent() {
+    run_test(async {
+        const REFUSED: &str = "This field cannot be saved at the moment";
+        let site = Site::guarded("b663_said_typed").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        let (host, id) = (talk.host, talk.comment);
+        let (author, moderator) = (&talk.author.1, &talk.moderator.1);
+        let create = format!("/api/v1/item/{host}/comments");
+        let own = format!("/comment/{id}/edit");
+        let moderated = format!("/admin/content/comments/{id}/edit");
+        let count = async || comment_fields::stored(&app, host).await.len();
+
+        for (from, parent) in [
+            (format!("/item/{host}"), String::new()),
+            (format!("/comment/reply/{host}/{id}"), id.to_string()),
+        ] {
+            for button in [None, Some(("preview", "1"))] {
+                guard_now(&site, &app, "ok").await;
+                let form = drawn(&app, author, &from, "comment_form").await;
+                guard_now(&site, &app, "trap").await;
+                let before = count().await;
+                let mut pairs = vec![
+                    ("parent_id", parent.as_str()),
+                    ("body", "Kept words"),
+                    (PUBLIC, "Typed here"),
+                ];
+                pairs.extend(button);
+                let answer = posted(&app, author, &create, &form, &pairs).await;
+                assert_eq!(answer.status, 422, "{from}: {}", answer.html);
+                assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+                for kept in [REFUSED, "Kept words", "Typed here"] {
+                    assert!(
+                        answer.html.contains(kept),
+                        "{from}, {kept}: {}",
+                        answer.html
+                    );
+                }
+                assert!(!answer.html.contains(SECRET), "{}", answer.html);
+                assert_eq!(count().await, before, "nothing is saved");
+
+                // The answer is sent again once the guard is back.
+                if button.is_none() {
+                    guard_now(&site, &app, "ok").await;
+                    let again = common::form_fields(&answer.html, "comment_form");
+                    let sent = posted(&app, author, &create, &again, &pairs).await;
+                    assert_eq!(sent.status, 303, "{}", sent.html);
+                    let last = comment_fields::stored(&app, host).await.pop().unwrap().2;
+                    assert_eq!(last[PUBLIC], "Typed here", "{last}");
+                }
+            }
+            // One that says nothing in the field is taken without it.
+            guard_now(&site, &app, "ok").await;
+            let form = drawn(&app, author, &from, "comment_form").await;
+            guard_now(&site, &app, "trap").await;
+            let pairs = [("parent_id", parent.as_str()), ("body", "Without it")];
+            let answer = posted(&app, author, &create, &form, &pairs).await;
+            assert_eq!(answer.status, 303, "{from}: {}", answer.html);
+        }
+
+        // The admin's forms are shown again with 200.
+        for (cookies, path, name, refusal) in [
+            (author, &own, "comment_edit", 422),
+            (moderator, &moderated, "comment_edit_form", 200),
+        ] {
+            // Somebody else changes the value before the form is sent.
+            let now = "Changed since";
+            let hold = async |value: &str| {
+                sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(json!({ PUBLIC: value }))
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                app.state.items().invalidate(id);
+            };
+            let open = async || {
+                hold(OPEN).await;
+                guard_now(&site, &app, "ok").await;
+                let form = drawn(&app, cookies, path, name).await;
+                hold(now).await;
+                guard_now(&site, &app, "trap").await;
+                form
+            };
+            let mut told = Vec::new();
+            for typed in [now, "Another word", ""] {
+                let form = open().await;
+                let before = held(&app, id).await;
+                let pairs = [("body", "Edited words"), ("status", "1"), (PUBLIC, typed)];
+                let answer = posted(&app, cookies, path, &form, &pairs).await;
+                assert_eq!(answer.status, refusal, "{path}, {typed}: {}", answer.html);
+                assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+                for kept in [REFUSED, "Edited words", typed] {
+                    assert!(
+                        answer.html.contains(kept),
+                        "{path}, {kept}: {}",
+                        answer.html
+                    );
+                }
+                assert!(
+                    typed == now || !answer.html.contains(now),
+                    "{}",
+                    answer.html
+                );
+                for hidden in [SECRET, OPEN] {
+                    assert!(!answer.html.contains(hidden), "{path}: {}", answer.html);
+                }
+                assert_eq!(held(&app, id).await, before, "nothing is saved");
+                if !typed.is_empty() {
+                    told.push(comment_fields::settled(&answer.html, &[(typed, "TYPED")]));
+                }
+            }
+            assert_eq!(told[0], told[1], "a right and a wrong guess read alike");
+
+            // As it was shown, whatever is there now: no change of the field.
+            let form = open().await;
+            let pairs = [("body", "Words alone"), ("status", "1"), (PUBLIC, OPEN)];
+            let answer = posted(&app, cookies, path, &form, &pairs).await;
+            assert!(answer.status.is_redirection(), "{path}: {}", answer.html);
+            let after = held(&app, id).await;
+            assert_eq!(after["body"]["value"], "Words alone");
+            assert_eq!(
+                (&after[PUBLIC], &after[PRIVATE]),
+                (&json!(now), &json!(SECRET))
+            );
+            hold(OPEN).await;
+        }
+    });
+}
+
+/// While the guard fails or is missing, a listing of comments that its maker narrowed
+/// by a comment's own fields lists what it lists without the guard's failure, one that
+/// reads the parent of a joined comment too. One narrowed by an added field lists
+/// nothing, and nobody finds the words of a comment by a filter or an order of their
+/// own.
+#[test]
+fn a_fixed_filter_on_a_comments_own_fields_lists_while_the_guard_fails() {
+    run_test(async {
+        let site = Site::guarded("b663_said_fixed").await;
+        with_comments(&site).await;
+        let mut app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        let answer = commented(&app, talk.host, talk.author.0).await;
+        let below = commented(&app, talk.host, talk.author.0).await;
+        for (child, parent) in [(answer, talk.comment), (below, answer)] {
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(child)
+                .bind(json!({ "parent": parent,
+                              "body": { "value": "Answered aloud", "format": "plain_text" } }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(child);
+        }
+        let make = async |app: &TestApp| {
+            let fixed = |field: &str, operator: &str, value: Value| json!([{ "field": field, "operator": operator, "value": value }]);
+            let up = json!([
+                { "name": "beside", "target_table": "item", "join_type": "inner",
+                  "local_field": "host_id", "foreign_field": "host_id",
+                  "conditions": [{ "field": "fields.parent", "operator": "is_null",
+                                   "value": null }] }]);
+            let threads = json!([
+                { "name": "said", "target_table": "item", "join_type": "inner",
+                  "local_field": "id", "foreign_field": "host_id",
+                  "conditions": [{ "field": "fields.parent", "operator": "is_null",
+                                   "value": null }] }]);
+            let asked = json!([{ "field": "fields.body", "operator": "contains", "value": null,
+                                 "exposed": true }]);
+            let by_address = json!([{ "field": "fields.body", "operator": "contains",
+                                      "value": { "url_arg": "word" } }]);
+            let joined = json!([{ "field_name": "id" },
+                { "field_name": "fields.body", "table_alias": "beside", "label": "words" }]);
+            for typed in [true, false] {
+                for (name, more) in [
+                    (
+                        "top",
+                        json!({ "filters": fixed("fields.parent", "is_null", Value::Null) }),
+                    ),
+                    (
+                        "whole",
+                        json!({ "filters": fixed("fields.tombstone", "is_null", Value::Null) }),
+                    ),
+                    (
+                        "aloud",
+                        json!({ "filters": fixed("fields.body", "contains", json!("Answered")) }),
+                    ),
+                    ("beside", json!({ "relationships": up })),
+                    (
+                        "threads",
+                        json!({ "relationships": threads, "kinds": ["content"], "item_type": TALKED }),
+                    ),
+                    (
+                        "added",
+                        json!({ "filters": fixed(&format!("fields.{PUBLIC}"), "contains", json!(OPEN)) }),
+                    ),
+                    ("asked", json!({ "filters": asked })),
+                    ("address", json!({ "filters": by_address })),
+                    (
+                        "sorted",
+                        json!({ "sorts": [{ "field": "fields.body", "direction": "asc" }] }),
+                    ),
+                    (
+                        "sorted_down",
+                        json!({ "sorts": [{ "field": "fields.body", "direction": "desc" }] }),
+                    ),
+                    ("joined", json!({ "relationships": up, "fields": joined })),
+                ] {
+                    let mut definition = json!({ "base_table": "item", "kinds": ["comment"] });
+                    if typed {
+                        definition["item_type"] = json!(SAID);
+                    }
+                    for (key, value) in more.as_object().unwrap() {
+                        definition[key] = value.clone();
+                    }
+                    let id = format!("own_{name}_{typed}");
+                    let query = serde_json::from_value(json!({
+                        "query_id": id, "label": id, "definition": definition, "plugin": "core",
+                        "display": { "format": "table", "items_per_page": 10 },
+                    }))
+                    .unwrap();
+                    app.state.gather().register_query(query).await.unwrap();
+                }
+            }
+        };
+        make(&app).await;
+        for how in ["ok", "trap", "missing"] {
+            if how == "missing" {
+                drop(app);
+                break_guard(&site);
+                app = Box::pin(site.start()).await;
+                make(&app).await;
+            } else {
+                guard_now(&site, &app, how).await;
+            }
+            for typed in [true, false] {
+                let run = async |name: &str, query: &str| -> Value {
+                    if how == "trap" {
+                        // Each asks the guard itself.
+                        app.state.items().flush_field_access_cache();
+                    }
+                    let path = format!("/api/v1/query/own_{name}_{typed}/execute{query}");
+                    serde_json::from_str(&page(&app, &path, "").await).unwrap()
+                };
+                for (name, total) in [
+                    ("top", 1),
+                    ("whole", 3),
+                    ("aloud", 2),
+                    ("beside", 3),
+                    ("threads", 1),
+                ] {
+                    let found = run(name, "").await;
+                    assert_eq!(
+                        found["total"],
+                        json!(total),
+                        "{how}, {name}, {typed}: {found}"
+                    );
+                }
+                // The background export, which asks outside any request.
+                if how != "trap" {
+                    let exported = async |name: &str, word: &str| {
+                        let gathers = app.state.gather();
+                        let query = gathers.get_query(&format!("own_{name}_{typed}")).unwrap();
+                        let context = trovato_kernel::gather::QueryContext {
+                            viewer: Some(visitor()),
+                            url_args: [("word".to_string(), word.to_string())].into(),
+                            ..Default::default()
+                        };
+                        let plan = gathers.prepare_export(&query.definition, &context).await;
+                        let plan = plan.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                        let window = gathers.export_window(&plan, None, 10).await.unwrap();
+                        window.rows.len()
+                    };
+                    assert_eq!(exported("aloud", "").await, 2, "{how}, {typed}");
+                    let hits = if how == "ok" { 2 } else { 0 };
+                    assert_eq!(
+                        exported("address", "Answered").await,
+                        hits,
+                        "{how}, {typed}"
+                    );
+                    assert_eq!(exported("address", "Nothing").await, 0, "{how}, {typed}");
+                }
+                let added = run("added", "").await;
+                let open = if how == "ok" { 3 } else { 0 };
+                assert_eq!(added["total"], json!(open), "{how}, {typed}: {added}");
+                if how == "ok" {
+                    let hit = run("asked", "?fields.body=Answered").await;
+                    assert_eq!(hit["total"], json!(2), "the control: {hit}");
+                    let hit = run("address", "?word=Answered").await;
+                    assert_eq!(hit["total"], json!(2), "the control: {hit}");
+                    let whole = run("joined", "").await.to_string();
+                    assert!(whole.contains("aloud"), "the control: {whole}");
+                    continue;
+                }
+                let hit = run("asked", "?fields.body=Answered").await;
+                let miss = run("asked", "?fields.body=Nothing").await;
+                assert_eq!(hit["total"], json!(3), "{how}, {typed}: {hit}");
+                assert_eq!(hit["total"], miss["total"], "{how}, {typed}");
+                let hit = run("address", "?word=Answered").await;
+                let miss = run("address", "?word=Nothing").await;
+                assert_eq!(hit["total"], miss["total"], "{how}, {typed}");
+                let order = |found: Value| -> Vec<Value> {
+                    let rows = found["data"].as_array().unwrap().iter();
+                    rows.map(|row| row["id"].clone()).collect()
+                };
+                let (up, down) = (run("sorted", "").await, run("sorted_down", "").await);
+                assert_eq!(order(up), order(down), "{how}, {typed}");
+                let words = run("joined", "").await.to_string();
+                assert!(!words.contains("aloud"), "{how}, {typed}: {words}");
+            }
+        }
+    });
+}
+
+/// While a required field is hidden from everybody by a guard that fails or is missing,
+/// a new comment is refused with the words that say so, by the form and by the API, and
+/// not for a field that is not there to fill in. A field somebody just left empty is
+/// still asked for.
+#[test]
+fn a_hidden_required_field_says_that_comments_cannot_be_taken() {
+    run_test(async {
+        const CLOSED: &str = "Comments cannot be taken at the moment";
+        let site = Site::guarded("b663_said_required").await;
+        with_comments_of(&site, &[comment_fields::rating(true)]).await;
+        let mut app = Box::pin(site.start()).await;
+        let (_, author) = common::user_holding(&app, "said", comment_fields::COMMENTER).await;
+        let host = comment_fields::host_of(&app, TALKED, "Rated").await;
+        let api = format!("/api/v1/item/{host}/comments");
+        for how in ["ok", "trap", "missing"] {
+            if how == "missing" {
+                drop(app);
+                break_guard(&site);
+                app = Box::pin(site.start()).await;
+            } else {
+                guard_now(&site, &app, how).await;
+            }
+            let fails = how != "ok";
+            let form = comment_fields::say(&app, &author, host, &[("body", "Unrated")]).await;
+            assert_eq!(form.status, 422, "{how}: {}", form.html);
+            assert!(form.html.contains("Unrated"), "{}", form.html);
+            assert_eq!(form.html.contains(CLOSED), fails, "{how}: {}", form.html);
+            let asked = "Rating is required";
+            assert_eq!(form.html.contains(asked), !fails, "{how}: {}", form.html);
+            for fields in [json!({}), json!({ "rating": 4 })] {
+                let filled = fields.get("rating").is_some();
+                if filled && !fails {
+                    continue;
+                }
+                let sent = json!({ "body": "Unrated", "fields": fields });
+                let answer = comment_fields::send_json(&app, &author, "POST", &api, &sent).await;
+                let status = if fails { 503 } else { 422 };
+                assert_eq!(answer.status, status, "{how}: {}", answer.html);
+                assert_eq!(
+                    answer.html.contains(CLOSED),
+                    fails,
+                    "{how}: {}",
+                    answer.html
+                );
+            }
+            assert!(comment_fields::stored(&app, host).await.is_empty(), "{how}");
+        }
+        // An administrator is shown the field, and may comment.
+        let (_, boss) = common::owned_login(&app, "guards", true).await;
+        let form = page(&app, &format!("/item/{host}"), &boss).await;
+        assert!(form.contains("name=\"rating\""), "{form}");
+    });
+}
+
+/// A new value of a comment is not saved while nobody can say whether everybody is
+/// shown it: the guard answers about the writer, or its answer was remembered, and
+/// fails when it is asked about a visitor. What a plugin judges (`public_fields`) would
+/// lack the value, which the next page shows. Without a new value the save goes on.
+#[test]
+fn no_value_is_saved_that_the_spam_check_would_miss() {
+    run_test(async {
+        const CLOSED: &str = "Comments cannot be taken at the moment";
+        let site = Site::guarded("b663_said_judged").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        let (host, id, author) = (talk.host, talk.comment, &talk.author.1);
+        let own = format!("/comment/{id}/edit");
+        let create = format!("/api/v1/item/{host}/comments");
+        let one = format!("/api/v1/comment/{id}");
+        let start = async || {
+            guard_now(&site, &app, "anonymous").await;
+            let new = drawn(&app, author, &format!("/item/{host}"), "comment_form").await;
+            let edit = drawn(&app, author, &own, "comment_edit").await;
+            (new, edit)
+        };
+        let count = async || comment_fields::stored(&app, host).await.len();
+        let (new, edit) = start().await;
+        let (before, held_before) = (count().await, held(&app, id).await);
+        let typed = [("body", "Judged"), (PUBLIC, "Unjudged")];
+        for (to, form) in [(&create, &new), (&own, &edit)] {
+            let answer = posted(&app, author, to, form, &typed).await;
+            assert_eq!(answer.status, 422, "{to}: {}", answer.html);
+            for kept in [CLOSED, "Judged", "Unjudged"] {
+                assert!(answer.html.contains(kept), "{to}, {kept}: {}", answer.html);
+            }
+        }
+        let sent = json!({ "body": "Judged", "fields": { PUBLIC: "Unjudged" } });
+        for (method, to) in [("POST", &create), ("PUT", &one)] {
+            let answer = comment_fields::send_json(&app, author, method, to, &sent).await;
+            assert_eq!(answer.status, 503, "{to}: {}", answer.html);
+            assert!(answer.html.contains(CLOSED), "{to}: {}", answer.html);
+        }
+        // An item save by an administrator, whom the guard is not asked about.
+        let mut whole = held_before.clone();
+        whole[PUBLIC] = json!("Unjudged");
+        let change = serde_json::from_value(json!({ "fields": whole })).unwrap();
+        let refused = app.state.items().update(id, change, &admin()).await;
+        assert!(refused.unwrap_err().to_string().contains(CLOSED));
+        assert_eq!(count().await, before, "nothing is saved");
+        assert_eq!(held(&app, id).await, held_before, "nothing is saved");
+
+        // Nothing new for a plugin to judge.
+        let (new, edit) = start().await;
+        let answer = posted(&app, author, &create, &new, &[("body", "Words alone")]).await;
+        assert_eq!(answer.status, 303, "{}", answer.html);
+        let pairs = [("body", "Words alone"), (PUBLIC, OPEN)];
+        let answer = posted(&app, author, &own, &edit, &pairs).await;
+        assert_eq!(answer.status, 303, "{}", answer.html);
+        // And with the guard back the value is taken.
+        guard_now(&site, &app, "ok").await;
+        let answer = comment_fields::send_json(&app, author, "PUT", &one, &sent).await;
+        assert_eq!(answer.status, 200, "{}", answer.html);
+        assert_eq!(held(&app, id).await[PUBLIC], "Unjudged");
+    });
+}
+
+/// A limit on the words of comments, from a release that offered one, goes on keeping a
+/// listing narrowed by them empty while the guard is missing.
+#[test]
+fn a_limit_on_the_words_holds_while_the_guard_is_missing() {
+    run_test(async {
+        let site = Site::guarded("b663_said_limit").await;
+        with_comments(&site).await;
+        let limited = async |on: bool| {
+            sqlx::query(
+                "UPDATE item_type SET settings = jsonb_set(settings, '{fields,0,settings}', $2) \
+                 WHERE type = $1",
+            )
+            .bind(SAID)
+            .bind(json!({ "access": { "view": on } }))
+            .execute(site.pool())
+            .await
+            .unwrap();
+        };
+        let mut told = Vec::new();
+        for (on, broken) in [(false, false), (true, false), (false, true), (true, true)] {
+            limited(on).await;
+            if broken {
+                break_guard(&site);
+            }
+            let app = Box::pin(site.start()).await;
+            let author = common::user_holding(&app, "said", comment_fields::COMMENTER).await;
+            let host = comment_fields::host_of(&app, TALKED, "Talked about").await;
+            commented(&app, host, author.0).await;
+            let query = serde_json::from_value(json!({
+                "query_id": "own_words", "label": "own_words", "plugin": "core",
+                "definition": { "base_table": "item", "kinds": ["comment"], "item_type": SAID,
+                    "filters": [{ "field": "host_id", "operator": "equals", "value": host },
+                        { "field": "fields.body", "operator": "contains", "value": "aloud" }] },
+                "display": { "format": "table", "items_per_page": 10 },
+            }))
+            .unwrap();
+            app.state.gather().register_query(query).await.unwrap();
+            let found = page(&app, "/api/v1/query/own_words/execute", "").await;
+            let found: Value = serde_json::from_str(&found).unwrap();
+            told.push(found["total"].clone());
+        }
+        assert_eq!(told, [1, 0, 1, 0].map(|n| json!(n)));
     });
 }

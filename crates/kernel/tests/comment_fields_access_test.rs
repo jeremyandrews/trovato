@@ -1442,3 +1442,145 @@ fn a_comment_with_broken_fields_is_exported_with_the_others() {
         assert!(export.to_string().contains(&made.word), "{export}");
     });
 }
+
+/// Who may edit a comment is let into its form whether or not they may see the item it
+/// is on: an author whose comment is on an item since unpublished, who may edit any
+/// comment, and who administers comments. Nothing of that item is told, neither by the
+/// form nor by where the save leads. Who may not edit gets the answer of a comment that
+/// is not there.
+#[test]
+fn a_comment_is_edited_by_who_may_though_its_item_is_hidden() {
+    run_test(async {
+        let app = shared_app().await;
+        let kind = comment_type(app, &[text("mood", "Mood")]).await;
+        let host_name = host_type(app, Some(&kind)).await;
+        let title = format!("Hidden{}", suffix());
+        let host = host_of(app, &host_name, &title).await;
+        let alias = format!("/secret-place-{}", suffix());
+        sqlx::query("INSERT INTO url_alias (id, source, alias, created) VALUES ($1, $2, $3, 0)")
+            .bind(Uuid::now_v7())
+            .bind(format!("/item/{host}"))
+            .bind(&alias)
+            .execute(&app.db)
+            .await
+            .expect("name the item's address");
+        let author = account(app, "bg11p10-author", COMMENTER).await;
+        let any = &["access content", "edit any comment"];
+        let any = account(app, "bg11p10-any", any).await;
+        let chief = &["access content", "administer comments"];
+        let chief = account(app, "bg11p10-chief", chief).await;
+        let stranger = account(app, "bg11p10-other", COMMENTER).await;
+        let made = say(app, &author.1, host, &[("body", "First"), ("mood", "calm")]).await;
+        assert_eq!(made.status, StatusCode::SEE_OTHER, "{}", made.html);
+        let id = stored(app, host).await[0].0;
+        let edit = format!("/comment/{id}/edit");
+        let state = async |host_status: i16, status: i16| {
+            for (item, status) in [(host, host_status), (id, status)] {
+                sqlx::query("UPDATE item SET status = $2 WHERE id = $1")
+                    .bind(item)
+                    .bind(status)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                app.state.items().invalidate(item);
+            }
+        };
+        let told = [title.clone(), alias, host.to_string()];
+
+        for (who, cookies, host_status, status) in [
+            ("its author", &author.1, 0, 1),
+            ("who edits any", &any.1, 0, 1),
+            ("who edits any, held", &any.1, 0, 2),
+            ("who edits any, held on an open item", &any.1, 1, 2),
+            ("who administers", &chief.1, 0, 1),
+        ] {
+            state(host_status, status).await;
+            // Where main's own form was.
+            let from = get(app, cookies, &format!("/item/{id}/edit")).await;
+            assert_eq!(from.location, edit, "{who}");
+            let form = page(app, cookies, &edit).await;
+            assert!(form.contains("calm"), "{who}: {form}");
+            let refused = submit(
+                app,
+                cookies,
+                &edit,
+                "comment_edit",
+                &edit,
+                &[("body", ""), ("mood", "calm")],
+            )
+            .await;
+            assert_eq!(refused.status, 422, "{who}: {}", refused.html);
+            let word = format!("By {who}");
+            let pairs = [("body", word.as_str()), ("mood", "calm")];
+            let saved = submit(app, cookies, &edit, "comment_edit", &edit, &pairs).await;
+            assert_eq!(saved.status, StatusCode::SEE_OTHER, "{who}: {}", saved.html);
+            let kept = stored(app, host).await[0].2.clone();
+            assert_eq!(kept["body"]["value"], word, "{who}");
+            assert_eq!(kept["mood"], "calm", "{who}");
+            let to = saved.location.split('#').next().unwrap();
+            let after = page(app, cookies, to).await;
+            let shown = host_status == 1;
+            assert_eq!(form.contains(&title), shown, "{who}: {form}");
+            assert_eq!(after.contains(&title), shown, "{who}: {after}");
+            if !shown {
+                assert!(after.contains("has been updated"), "{who}: {after}");
+                for text in [&form, &refused.html, &saved.location, &after] {
+                    for word in &told {
+                        assert!(!text.contains(word), "{who}, {word}: {text}");
+                    }
+                }
+            }
+        }
+
+        // Who may not edit it, and who may not see it.
+        let missing = Uuid::now_v7();
+        let none = get(app, &stranger.1, &format!("/comment/{missing}/edit")).await;
+        assert_eq!(none.status, StatusCode::NOT_FOUND);
+        let plain = |html: &str, id: Uuid| settled(&html.replace(&id.to_string(), "ID"), &[]);
+        for (host_status, status) in [(0, 1), (1, 2), (0, 2)] {
+            state(host_status, status).await;
+            let shut = get(app, &stranger.1, &edit).await;
+            assert_eq!(shut.status, StatusCode::NOT_FOUND);
+            assert_eq!(plain(&shut.html, id), plain(&none.html, missing));
+            let request = axum::http::Request::post(&edit)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(&stranger.1))
+                .body(axum::body::Body::from("body=Forged"))
+                .unwrap();
+            let shut = send(app, &stranger.1, request).await;
+            assert_eq!(shut.status, StatusCode::NOT_FOUND);
+            assert_eq!(plain(&shut.html, id), plain(&none.html, missing));
+        }
+        state(1, 1).await;
+        let shut = get(app, &stranger.1, &edit).await;
+        assert_eq!(shut.status, StatusCode::FORBIDDEN, "they see it");
+    });
+}
+
+/// The words a search found in a comment are kept: its type has no field of the other
+/// name a body goes by, which nobody is shown, and it was not asked about it. No search
+/// finds a comment today, so this asks the check itself.
+#[test]
+fn a_found_comment_keeps_the_words_it_was_found_by() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string()];
+        let found = trovato_kernel::search::SearchResult {
+            id: s.comment,
+            item_type: s.comments.clone(),
+            title: String::new(),
+            rank: 1.0,
+            snippet: Some("I <mark>feel</mark>".to_string()),
+            created: 0,
+        };
+        let shown = app
+            .state
+            .items()
+            .filter_search_results(vec![found], &visitor)
+            .await;
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].snippet.as_deref(), Some("I <mark>feel</mark>"));
+    });
+}

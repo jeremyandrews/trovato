@@ -125,6 +125,12 @@ impl GatherService {
         let resolved = self
             .resolve_exposed_filters(definition.clone(), HashMap::new())
             .await?;
+        // As on a page: a listing of comments by their own fields stays one while every
+        // field is hidden, once nothing its reader gave chooses by them.
+        let mut resolved = resolved;
+        let closed = super::lists_comments(&resolved)
+            && self.fields_closed(&resolved, &viewer).await?
+            && !self.drop_field_steering(&mut resolved, context);
         let (resolved, missing_current_item) = Self::resolve_contextual_values(resolved, context);
         if missing_current_item {
             return unsupported("This gather needs the item of the page it is shown on.");
@@ -152,7 +158,15 @@ impl GatherService {
             ..resolved
         };
         let (builder, _tag_fields) = self
-            .query_builder(builder_def, None, false, &viewer, &stage_ids, context)
+            .query_builder(
+                builder_def,
+                None,
+                false,
+                &viewer,
+                &stage_ids,
+                context,
+                closed,
+            )
             .await?;
         Ok(ExportPlan {
             builder,

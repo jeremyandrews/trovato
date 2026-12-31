@@ -2268,10 +2268,21 @@ guards, so when it cannot be asked the kernel hides all of them:
 Saving an item meanwhile keeps the values its author cannot see and refuses a
 change to one. The fields a site adds to its comments follow the same rule, on every
 page, form and answer that has a comment, and `public_fields` in a comment tap is
-then empty. The words of a comment stay on its pages: like a title, they are shown by
-the rules of the comment, and this tap is not asked about them there. Only listings
-made with Gather, the item tools and the version screens, which do ask about `body`,
-leave them out. No cache keeps a page made without its fields. The static search
+then empty. A comment that gives a field a new value is refused meanwhile where a
+plugin hears of it by a comment tap, because `public_fields` could not say what
+everybody is shown of it. So is every new comment of a type with a required field that
+is hidden, from everyone but administrators. Both say that comments cannot be taken at
+the moment. A comment form that was open when the plugin failed is refused too when
+something was typed into such a field, and keeps what was typed.
+
+The words of a comment stay on its pages: like a title, they are shown by
+the rules of the comment, and this tap is not asked about them there. What does ask
+about `body` leaves them out: listings made with Gather, the item tools, the version
+screens and the host functions that give a plugin an item. JSON sent to
+`/item/{id}/edit` with another `body` is refused. A gather whose own filter reads the
+`body`, `parent` or `tombstone` of comments lists as before while a plugin fails; a
+filter its reader fills in, and an order, by one of them is left out. No cache
+keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.
 The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
 `trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and

@@ -16,7 +16,7 @@ use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::FieldMode;
-use crate::content::comment_fields;
+use crate::content::comment_fields::{self, says_something};
 use crate::content::comment_kind::{CommentFields, CommentItem};
 use crate::content::field_value::{form_link_new_tab, form_link_title, form_text, is_truthy};
 use crate::content::submission::{
@@ -73,6 +73,14 @@ pub(crate) struct FieldForm {
     drawn: Option<FormState>,
     /// The comment edited, `None` on a new one's form.
     comment: Option<Uuid>,
+    /// The other values an edit form shows to fill in, or showed when it was drawn as
+    /// posted.
+    shown: Map<String, Value>,
+    /// The fields the form `posted` was drawn with that the viewer may not write now,
+    /// where they say something other than what the form showed
+    /// ([`Self::says_more_than_was_shown`]): a guard failed since, or somebody limited
+    /// the field.
+    unsaved: Vec<String>,
 }
 
 /// The entry of a form's saved state that names its [`FieldForm::comment`].
@@ -80,6 +88,9 @@ const COMMENT: &str = "comment";
 
 /// The entry of a form's saved state that holds its [`FieldForm::links`].
 const LINKS: &str = "comment_links";
+
+/// The entry of a form's saved state that holds its [`FieldForm::shown`].
+const SHOWN: &str = "comment_values";
 
 impl FieldForm {
     /// The fields a new comment of `item_type` asks `viewer` for, or asked them for
@@ -187,7 +198,20 @@ impl FieldForm {
                 }
             }
         }
-        Self {
+        let shown = match (&drawn, &stored) {
+            (Some(drawn), _) => drawn.extra.get(SHOWN).and_then(Value::as_object).cloned(),
+            (None, Some(stored)) => Some(
+                stored
+                    .iter()
+                    .filter(|(name, _)| modes.get(*name) == Some(&FieldMode::Editable))
+                    .filter(|(name, _)| !links.contains_key(*name))
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+            ),
+            (None, None) => None,
+        }
+        .unwrap_or_default();
+        let mut form = Self {
             item_type: item_type.to_string(),
             definition,
             modes,
@@ -195,6 +219,83 @@ impl FieldForm {
             links,
             drawn,
             comment,
+            shown,
+            unsaved: Vec::new(),
+        };
+        if let Some(posted) = posted {
+            form.keep_what_is_typed(state, viewer, posted);
+        }
+        form
+    }
+
+    /// Find the fields of [`Self::unsaved`] in `posted`, to be drawn again as they were
+    /// sent, with nothing of what is stored.
+    fn keep_what_is_typed(&mut self, state: &AppState, viewer: &UserContext, posted: &PostedForm) {
+        let Some(definition) = &self.definition else {
+            return;
+        };
+        let lost = definition
+            .fields
+            .iter()
+            .filter(|f| offered(self.drawn.as_ref(), &f.field_name))
+            .filter(|f| self.modes.get(&f.field_name) != Some(&FieldMode::Editable))
+            .filter(|f| self.says_more_than_was_shown(definition, f, posted, state, viewer))
+            .map(|f| f.field_name.clone());
+        self.unsaved = lost.collect();
+        for name in &self.unsaved {
+            self.modes.insert(name.clone(), FieldMode::Editable);
+            if let Some(stored) = &mut self.stored {
+                stored.remove(name);
+            }
+        }
+    }
+
+    /// Whether `posted` gives `field` another value than the form showed: on a new
+    /// comment's, any but an empty one. What the comment holds now is not asked, so
+    /// the answer says nothing of it to somebody who may no longer see it.
+    fn says_more_than_was_shown(
+        &self,
+        definition: &ContentTypeDefinition,
+        field: &FieldDefinition,
+        posted: &PostedForm,
+        state: &AppState,
+        viewer: &UserContext,
+    ) -> bool {
+        let editing = self.comment.is_some();
+        let shown = editing.then_some(&self.shown);
+        let asked = self.drawn.iter().flat_map(|drawn| &drawn.rendered_fields);
+        let asked: Vec<String> = asked.cloned().collect();
+        if !is_visible(field, definition, shown, &asked, Some(posted)) {
+            return false;
+        }
+        let name = &field.field_name;
+        if editing && matches!(field.field_type, FieldType::Link) {
+            return !same_link(field, self.links.get(name), posted);
+        }
+        let mut alone = definition.clone();
+        alone.fields = vec![field.clone()];
+        for field in &mut alone.fields {
+            field.required = false;
+            if let Some(settings) = field.settings.as_object_mut() {
+                settings.remove("visible_when");
+            }
+        }
+        let formats = permitted_text_formats(viewer);
+        let said = |posted: &PostedForm| {
+            let kinds = state.field_kinds();
+            let rendered = std::slice::from_ref(name);
+            build_item_fields_with_kinds(shown, &alone, rendered, posted, &formats, kinds)
+                .map(|mut built| built.remove(name).filter(says_something))
+        };
+        let before = if editing {
+            Ok(self.shown.get(name).cloned().filter(says_something))
+        } else {
+            said(&PostedForm(Vec::new()))
+        };
+        match (said(posted), before) {
+            (Ok(now), Ok(before)) => now != before,
+            (Err(_), Err(_)) => false,
+            _ => true,
         }
     }
 
@@ -267,6 +368,7 @@ impl FieldForm {
         if let Some(comment) = self.comment {
             state.insert(COMMENT.to_string(), json!(comment));
             state.insert(LINKS.to_string(), Value::Object(self.links.clone()));
+            state.insert(SHOWN.to_string(), Value::Object(self.shown.clone()));
         }
         state
     }
@@ -280,19 +382,9 @@ impl FieldForm {
         };
         let name = &field.field_name;
         let shown = self.links.get(name);
-        let text = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
-        let (address, drawn) = (text(name), form_text(&field.field_type, shown));
-        // No address is no link, whatever else is said of it, and takes away only the
-        // one that was shown.
-        if address.is_empty() {
-            return drawn.trim().is_empty() || stored.get(name) != shown;
-        }
-        address == drawn.trim()
-            && text(&format!("{name}_title")) == form_link_title(shown).trim()
-            && posted
-                .get(&format!("{name}_new_tab"))
-                .is_some_and(is_truthy)
-                == form_link_new_tab(shown)
+        // One left empty takes away only the link that was shown.
+        let gone = posted.get(name).unwrap_or_default().trim().is_empty();
+        same_link(field, shown, posted) || (gone && stored.get(name) != shown)
     }
 
     /// The links the edit form shows, or showed when it was drawn: a save that changes
@@ -308,7 +400,8 @@ impl FieldForm {
     ///
     /// # Errors
     ///
-    /// What is wrong with each value, beside its field.
+    /// What is wrong with each value, beside its field, and each that was typed into a
+    /// field that cannot be written any more ([`Self::unsaved`]).
     pub(crate) async fn read(
         &self,
         state: &AppState,
@@ -327,6 +420,22 @@ impl FieldForm {
             .map(|f| f.field_name.clone())
             .filter(|name| offered(self.drawn.as_ref(), name))
             .filter(|name| self.modes.get(name) == Some(&FieldMode::Editable))
+            .filter(|name| !self.unsaved.contains(name))
+            .collect();
+        let unsaved: Vec<ValidationError> = definition
+            .fields
+            .iter()
+            .filter(|field| self.unsaved.contains(&field.field_name))
+            .map(|field| {
+                let label = &field.label;
+                ValidationError::field(
+                    &field.field_name,
+                    format!(
+                        "{label}: This field cannot be saved at the moment. Nothing was saved, \
+                         and what you typed is still here."
+                    ),
+                )
+            })
             .collect();
         // A link whose text alone was changed still names the item it was shown with,
         // which may be hidden by now.
@@ -347,14 +456,19 @@ impl FieldForm {
             .filter(shown)
             .map(|f| f.field_name.clone())
             .collect();
-        let mut built = build_item_fields_with_kinds(
+        let built = build_item_fields_with_kinds(
             stored.as_ref(),
             &definition,
             &offered,
             posted,
             &permitted_text_formats(viewer),
             state.field_kinds(),
-        )?;
+        );
+        let mut built = match built {
+            Ok(built) if unsaved.is_empty() => built,
+            Ok(_) => return Err(unsaved),
+            Err(errors) => return Err(errors.into_iter().chain(unsaved).collect()),
+        };
         Ok(Some(
             sent.into_iter()
                 .map(|name| {
@@ -384,6 +498,19 @@ impl FieldForm {
 /// Whether the form `drawn` had the field `name` to fill in.
 fn offered(drawn: Option<&FormState>, name: &str) -> bool {
     drawn.is_some_and(|drawn| drawn.rendered_fields.iter().any(|field| field == name))
+}
+
+/// Whether `posted` has `field`, a link, as a form showed `shown`: no address is no link,
+/// whatever else is said of it.
+fn same_link(field: &FieldDefinition, shown: Option<&Value>, posted: &PostedForm) -> bool {
+    let name = &field.field_name;
+    let text = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+    let (address, drawn) = (text(name), form_text(&field.field_type, shown));
+    let new_tab = posted.get(&format!("{name}_new_tab"));
+    address == drawn.trim()
+        && (address.is_empty()
+            || (text(&format!("{name}_title")) == form_link_title(shown).trim()
+                && new_tab.is_some_and(is_truthy) == form_link_new_tab(shown)))
 }
 
 /// `form` with `elements` after its subject and body: whatever it has between
