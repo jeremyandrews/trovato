@@ -11,6 +11,11 @@ be rolled back by image: stop every server, run `trovato migrate`, then start
 the new release. From 1.0.0 on there is no such release and no downtime path;
 see [no downtime from 1.0.0](#from-100-every-change-is-staged).
 
+A build of `main` has changes that are not released yet. Their notes are in
+[upgrading.d/](../../upgrading.d/), one file each. Read those as well, oldest
+first by the time in the name, wherever this page says to read the release's
+`UPGRADING.md` entry.
+
 ## On one server: nothing changes
 
 With the default settings (`MIGRATE_ON_START` unset, or `true`):

@@ -102,6 +102,35 @@ shared_files_check() {
 }
 shared_files_check
 
+# AN ENTRY ADDED TO UPGRADING.md BY HAND WARNS, IT NEVER FAILS (B575cj). Every
+# such entry goes in at the same line, so two branches with one conflict; a note
+# goes in a file of its own (upgrading.d/README.md). Entries are counted by
+# their `## ` titles, outside code blocks and without release headings: more
+# titles that are new than titles that are gone is an entry added, and as many
+# is an edit. The title of a note this branch deletes from upgrading.d/ came
+# with the fold (scripts/upgrading-fold.sh) and is not counted.
+titles() {
+    awk '/^ *```/ { code = !code; next }
+        !code && /^## / && !/^## (v[0-9]|Unreleased)/' | LC_ALL=C sort
+}
+hand_written_entry_check() {
+    local before after folded new gone branch note
+    [[ $'\n'"$changed_no_renames"$'\n' == *$'\n'UPGRADING.md$'\n'* ]] || return 0
+    before="$(git show "$merge_base:UPGRADING.md" 2> /dev/null | titles)"
+    after="$(git show HEAD:UPGRADING.md 2> /dev/null | titles)"
+    folded="$(git diff --name-only --no-renames --diff-filter=D "$merge_base" HEAD -- upgrading.d |
+        while IFS= read -r note; do git show "$merge_base:$note"; echo; done | titles)"
+    new="$(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") |
+        LC_ALL=C comm -23 - <(printf '%s\n' "$folded") | grep -c . || true)"
+    gone="$(LC_ALL=C comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep -c . || true)"
+    [ "$new" -gt "$gone" ] || return 0
+    branch="${SHARED_FILES_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
+    note="upgrading.d/$(date -u +%Y%m%d%H%M)-$(printf '%s' "$branch" | tr '/' '-').md"
+    [ "${GITHUB_ACTIONS:-}" != true ] || printf '::warning file=UPGRADING.md::'
+    echo "changelog-check: this branch adds an entry to UPGRADING.md by hand, where every other branch's entry conflicts with it. Move it to a file of its own, $note (upgrading.d/README.md). This is a warning only."
+}
+hand_written_entry_check || true
+
 # A RELEASE FOLD ADDS NO FRAGMENT, BY CONSTRUCTION. The release branch runs
 # scripts/changelog-fold.sh, which deletes every fragment, and it touches the
 # watched paths (the version sweep rewrites every plugin manifest), so without
