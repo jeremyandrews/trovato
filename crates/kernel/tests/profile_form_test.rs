@@ -477,3 +477,138 @@ async fn text(response: axum::response::Response) -> String {
         .unwrap();
     String::from_utf8_lossy(&body).into_owned()
 }
+
+/// What describes the input `name` of the form on `html`, in its order: what a screen
+/// reader says after its label.
+fn described(html: &str, name: &str) -> Vec<String> {
+    let form = common::form_in(html, FORM).expect("the profile form");
+    let at = form
+        .find(&format!(r#" name="{name}""#))
+        .unwrap_or_else(|| panic!("no input {name}"));
+    let start = form[..at].rfind('<').unwrap();
+    let tag = &form[start..start + form[start..].find('>').unwrap()];
+    let Some((_, ids)) = tag.split_once(r#"aria-describedby=""#) else {
+        return Vec::new();
+    };
+    let ids = ids.split('"').next().unwrap().split_whitespace();
+    ids.map(|id| {
+        let marker = format!(r#" id="{id}""#);
+        assert_eq!(form.matches(&marker).count(), 1, "{name}: {id}");
+        let text = &form[form.find(&marker).unwrap()..];
+        let text = &text[text.find('>').unwrap() + 1..];
+        text[..text.find('<').unwrap()].trim().to_string()
+    })
+    .collect()
+}
+
+const PUBLIC: &str = "Everybody who may see your profile sees this.";
+const MEMBERS: &str = "People who are signed in see this.";
+const PRIVATE: &str = "Only you and who administers accounts see this.";
+const NOTIFICATIONS: &str =
+    "Only you and who administers accounts see how you want to be told of things.";
+
+/// Under each field of the site's own a person reads who sees what they type, beside the
+/// field's help text and its error, and once who sees how they are told of things.
+#[test]
+fn the_form_says_who_sees_each_field() {
+    run_test(async {
+        let site = ProfileSite::new("pfsays").await;
+        let types = site.app.state.content_types();
+        site.within(types.add_field("profile", "field_photo", "Photo", "media"))
+            .await
+            .unwrap();
+        let ada = site.person("pfsays").await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        for (name, says) in [
+            ("field_town", PUBLIC),
+            ("field_phone", MEMBERS),
+            ("field_diary", PRIVATE),
+        ] {
+            assert_eq!(described(&html, name), [says], "{name}");
+        }
+        // A field with a help text says both, and who sees it last.
+        let photo = described(&html, "field_photo");
+        assert_eq!(photo.len(), 2, "{photo:?}");
+        assert!(!photo[0].is_empty());
+        assert_eq!(photo[1], PRIVATE);
+        assert_eq!(html.matches(NOTIFICATIONS).count(), 1, "{html}");
+        for name in ["notify_email", "digest_frequency", "quiet_hours_end"] {
+            assert_eq!(described(&html, name), [NOTIFICATIONS], "{name}");
+        }
+        assert!(html.find(NOTIFICATIONS) < html.find(r#"name="notify_email""#));
+        assert_eq!(described(&html, "timezone"), [""; 0], "the account's");
+
+        // Set while the form is open: it still saves, and says it as it is now.
+        site.show_to("field_town", json!("private")).await.unwrap();
+        let (_, _, html) = site
+            .submit_shown(
+                &ada.cookies,
+                &html,
+                FORM,
+                PAGE,
+                &[("quiet_hours_end", "later"), ("field_town", "Gieten")],
+            )
+            .await;
+        assert_eq!(holds(&html, "field_town").as_deref(), Some("Gieten"));
+        assert_eq!(described(&html, "field_town"), [PRIVATE]);
+        assert_eq!(described(&html, "field_phone"), [MEMBERS]);
+        let end = described(&html, "quiet_hours_end");
+        assert_eq!((end.len(), end[0].as_str()), (2, NOTIFICATIONS), "{end:?}");
+        assert!(end[1].contains("required format"), "{end:?}");
+        assert_eq!(html.matches(NOTIFICATIONS).count(), 1, "{html}");
+        let (_, _, html) = site
+            .submit_shown(
+                &ada.cookies,
+                &html,
+                FORM,
+                PAGE,
+                &[("quiet_hours_end", "07:00")],
+            )
+            .await;
+        assert!(html.contains(SAVED), "{html}");
+        assert_eq!(site.stored(&ada).await["field_town"], "Gieten");
+    });
+}
+
+/// A limit of the field's own can only keep it from more, so the sentence says no more
+/// than that.
+#[test]
+fn a_limited_field_says_who_sees_it_at_most() {
+    run_test(async {
+        let site = ProfileSite::new("pfmost").await;
+        let types = site.app.state.content_types();
+        for name in ["field_town", "field_phone", "field_diary"] {
+            let limit = json!({ "view": true });
+            site.within(types.set_field_setting("profile", name, "access", limit))
+                .await
+                .unwrap();
+        }
+        let ada = site.person("pfmost").await;
+        // Who may see a limited field is given by its own permission.
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, 'view field profile ' || f FROM roles r, \
+               unnest(ARRAY['field_town', 'field_phone', 'field_diary']) f \
+             WHERE r.tenant_id = $1 AND r.machine_name = 'authenticated' \
+             ON CONFLICT DO NOTHING",
+        )
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.app.state.permissions().invalidate_all();
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        for (name, says) in [
+            (
+                "field_town",
+                "At most everybody who may see your profile sees this.",
+            ),
+            (
+                "field_phone",
+                "At most the people who are signed in see this.",
+            ),
+            ("field_diary", PRIVATE),
+        ] {
+            assert_eq!(described(&html, name), [says], "{name}");
+        }
+    });
+}
