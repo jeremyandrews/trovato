@@ -23,6 +23,7 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test};
+use trovato_kernel::file::FileStorage;
 use trovato_kernel::services::image_set;
 use trovato_kernel::services::image_style;
 use uuid::Uuid;
@@ -1324,5 +1325,192 @@ fn the_tool_and_the_screen_store_the_same_style() {
             screen.parsed_effects().unwrap(),
             "a refused update changes nothing"
         );
+    });
+}
+
+/// The `background_turn` row the hosted sweep takes turns with is one for the
+/// database, so the tests that move it take turns too.
+static SWEEP_TURN: common::SiteLock = common::SiteLock::new("derivative_sweep_turn");
+
+/// A directory store that remembers each style tree it was asked to list (`""`
+/// for the network's), and refuses to list `broken`'s.
+struct Listings {
+    inner: trovato_kernel::file::LocalFileStorage,
+    listed: std::sync::Mutex<Vec<String>>,
+    broken: String,
+}
+
+impl Listings {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.listed.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl FileStorage for Listings {
+    async fn write(&self, uri: &str, data: &[u8]) -> anyhow::Result<()> {
+        self.inner.write(uri, data).await
+    }
+    async fn read(&self, uri: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.read(uri).await
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.inner.delete(uri).await
+    }
+    async fn exists(&self, uri: &str) -> anyhow::Result<bool> {
+        self.inner.exists(uri).await
+    }
+    async fn stored_styles(&self) -> anyhow::Result<Vec<String>> {
+        self.listed.lock().unwrap().push(String::new());
+        self.inner.stored_styles().await
+    }
+    async fn stored_site_styles(&self, site: &str) -> anyhow::Result<Vec<String>> {
+        self.listed.lock().unwrap().push(site.to_string());
+        anyhow::ensure!(site != self.broken, "the bucket did not answer");
+        self.inner.stored_site_styles(site).await
+    }
+    async fn delete_site_style(&self, site: &str, style: &str) -> anyhow::Result<()> {
+        self.inner.delete_site_style(site, style).await
+    }
+    fn public_url(&self, uri: &str) -> String {
+        self.inner.public_url(uri)
+    }
+    fn scheme(&self) -> &'static str {
+        "local"
+    }
+    async fn check_usable(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        "listings".into()
+    }
+}
+
+/// Put the sweep's turn at `after`: the next tree is the first one past it.
+async fn set_sweep_turn(db: &sqlx::PgPool, after: Uuid) {
+    sqlx::query(
+        "INSERT INTO background_turn (resource, cursor) VALUES ('derivative_sweep', $1) \
+         ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor",
+    )
+    .bind(after)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// On a hosted network a cron run lists one style tree, however many sites
+/// there are, and the runs go round (BG178). Each listing is a request to the
+/// bucket: one after another for every site, every minute, they were a third
+/// of a second of each run with ten sites, and grew with every site.
+///
+/// The three sites here have neighbouring ids, so nothing another test makes
+/// comes between them.
+#[test]
+fn a_hosted_sweep_lists_one_tree_a_run_and_goes_round() {
+    run_test(async {
+        SWEEP_TURN.hold().await;
+        let app = ready();
+        let before_first = Uuid::from_u128(Uuid::now_v7().as_u128() & !0xff);
+        let sites: Vec<Uuid> = (1..=3)
+            .map(|n| Uuid::from_u128(before_first.as_u128() + n))
+            .collect();
+        let owner = Uuid::now_v7();
+        let owned = sites.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM file_managed WHERE tenant_id = ANY($1)",
+                "DELETE FROM tenant WHERE id = ANY($1)",
+            ] {
+                sqlx::query(sql)
+                    .bind(&owned)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM background_turn WHERE resource = 'derivative_sweep'")
+                .execute(&app.db)
+                .await
+                .unwrap();
+        });
+        sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, $2, 'x', $3)")
+            .bind(owner)
+            .bind(format!("sweep_{}", owner.simple()))
+            .bind(format!("sweep_{}@example.test", owner.simple()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Listings {
+            inner: trovato_kernel::file::LocalFileStorage::new(dir.path(), "/files"),
+            listed: std::sync::Mutex::default(),
+            broken: sites[1].simple().to_string(),
+        });
+        // A derivative of a style that no longer exists, in the last site's tree.
+        let stale = format!(
+            "local://{}/styles/bg178_gone.0123abcd/a.png",
+            sites[2].simple()
+        );
+        for site in &sites {
+            sqlx::query(
+                "INSERT INTO tenant (id, name, machine_name, created) VALUES ($1, $2, $2, 0)",
+            )
+            .bind(site)
+            .bind(format!("sweep-{}", site.simple()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO file_managed \
+                     (id, owner_id, filename, uri, filemime, filesize, status, created, changed, tenant_id) \
+                 VALUES ($1, $2, 'a.png', $3, 'image/png', 1, 1, 0, 0, $4)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(owner)
+            .bind(format!("local://{}/a.png", site.simple()))
+            .bind(site)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        let files =
+            trovato_kernel::file::FileService::new(app.db.clone(), store.clone()).with_hosted(true);
+        store.inner.write(&stale, b"x").await.unwrap();
+
+        set_sweep_turn(&app.db, before_first).await;
+        let first = files.sweep_stale_derivatives().await;
+        assert_eq!(
+            store.take(),
+            vec![sites[0].simple().to_string()],
+            "one run lists one tree"
+        );
+        first.unwrap();
+
+        // A tree that cannot be listed says so, and does not keep the turn.
+        files.sweep_stale_derivatives().await.unwrap_err();
+        assert_eq!(store.take(), vec![sites[1].simple().to_string()]);
+        assert!(store.inner.exists(&stale).await.unwrap());
+        assert_eq!(files.sweep_stale_derivatives().await.unwrap(), 1);
+        assert_eq!(store.take(), vec![sites[2].simple().to_string()]);
+        assert!(
+            !store.inner.exists(&stale).await.unwrap(),
+            "the old derivatives go on their site's turn"
+        );
+
+        // The network's own tree has its turn, in the main site's place.
+        let main = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        set_sweep_turn(&app.db, Uuid::from_u128(main.as_u128() - 1)).await;
+        files.sweep_stale_derivatives().await.unwrap();
+        assert_eq!(store.take(), vec![String::new()]);
+
+        // After the last tree comes the first.
+        set_sweep_turn(&app.db, Uuid::max()).await;
+        files.sweep_stale_derivatives().await.unwrap();
+        assert_eq!(store.take().len(), 1, "the turn goes round");
     });
 }
