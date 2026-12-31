@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "category_id": "bg11p13_topics",
+      "description": "The root",
+      "id": "0b110002-0000-0000-0000-000000000001",
+      "title": "Alpha",
+      "url": "/api/v1/tag/0b110002-0000-0000-0000-000000000001"
+    }
+  ],
+  "total": 1
+}

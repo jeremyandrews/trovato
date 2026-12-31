@@ -926,9 +926,14 @@ impl DirectConfigStorage {
     }
 
     async fn save_tag(&self, tag: &Tag) -> Result<()> {
-        // Check if exists
+        // A workflow stage is saved as a stage, its own entity: its row in a
+        // tag export is what the stage holds already.
+        if tag.category_id == "stages" {
+            return Ok(());
+        }
+        // A tag is a tag item (BG11 part 13), written as every tag write
+        // writes one, with the id the file gives it, and announced to plugins.
         let exists = Tag::find_by_id(&self.pool, tag.id).await?.is_some();
-
         if exists {
             Tag::update(
                 &self.pool,
@@ -942,47 +947,19 @@ impl DirectConfigStorage {
             )
             .await?;
         } else {
-            // Insert directly with the provided ID to preserve it
-            // (Tag::create() generates a new UUID, which breaks round-trip)
-            let now = Utc::now().timestamp();
-
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .context("failed to start transaction")?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed, tenant_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                "#,
+            Tag::create_kept(
+                &self.pool,
+                tag.id,
+                crate::models::CreateTag {
+                    category_id: tag.category_id.clone(),
+                    label: tag.label.clone(),
+                    description: tag.description.clone(),
+                    slug: tag.slug.clone(),
+                    weight: Some(tag.weight),
+                    parent_ids: None,
+                },
             )
-            .bind(tag.id)
-            .bind(&tag.category_id)
-            .bind(&tag.label)
-            .bind(&tag.description)
-            .bind(&tag.slug)
-            .bind(tag.weight)
-            .bind(now)
-            .bind(now)
-            .bind(crate::tenant_scope::write_tenant())
-            .execute(&mut *tx)
-            .await
-            .context("failed to insert tag")?;
-
-            // Insert as root tag (no parent hierarchy)
-            sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                 VALUES ($1, NULL, $2)",
-            )
-            .bind(tag.id)
-            .bind(crate::tenant_scope::write_tenant())
-            .execute(&mut *tx)
-            .await
-            .context("failed to insert root hierarchy")?;
-
-            tx.commit().await.context("failed to commit transaction")?;
+            .await?;
         }
 
         Ok(())
@@ -990,11 +967,8 @@ impl DirectConfigStorage {
 
     async fn delete_tag(&self, id: &str) -> Result<bool> {
         let uuid = parse_tag_id(id)?;
-        let deleted = Tag::delete(&self.pool, uuid).await?;
-        if deleted {
-            crate::gather::term_taps::deleted(uuid).await;
-        }
-        Ok(deleted)
+        // Its taps are sent by the delete.
+        Tag::delete(&self.pool, uuid).await
     }
 
     async fn list_tags(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
@@ -1029,7 +1003,7 @@ impl DirectConfigStorage {
 
     async fn fetch_all_tags(&self) -> Result<Vec<Tag>> {
         sqlx::query_as::<_, Tag>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag ORDER BY category_id, weight, label"
+            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag_rows ORDER BY category_id, weight, label, id"
         )
         .fetch_all(&self.pool)
         .await
@@ -2256,7 +2230,7 @@ impl DirectConfigStorage {
     /// every stage the site had added.
     async fn save_stage(&self, stage: &crate::models::Stage) -> Result<()> {
         let existing_tag_category: Option<String> =
-            sqlx::query_scalar("SELECT category_id FROM category_tag WHERE id = $1")
+            sqlx::query_scalar("SELECT category_id FROM category_tag_rows WHERE id = $1")
                 .bind(stage.id)
                 .fetch_optional(&self.pool)
                 .await
