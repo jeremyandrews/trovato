@@ -1316,7 +1316,8 @@ hides the list:
   with routes, on those and the start too ("Driving routes" below).
 - Zoom buttons, double click, pinch and the keyboard move it (Tab to the
   map, then the arrow keys, `+` and `-`). The mouse wheel scrolls the page
-  and does not zoom (`scrollWheelZoom: false`).
+  and does not zoom (`scrollWheelZoom: false`); over a card too tall for the
+  map it scrolls the card first.
 - The attribution is always shown, inside the map at every width.
 - A marker is a `button` named for its place (its number shown when it has
   one). It opens a popup, the place's card, holding the place's menu, a copy
