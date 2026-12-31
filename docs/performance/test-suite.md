@@ -1,8 +1,8 @@
 # Fast test runs for agents (B274)
 
 Every number on this page comes from runs made in this task's sessions on one
-pod, with three exceptions named where they appear: the `config_storage_test`
-pool timeout output (the first run, on the tree before the fix), the 20 minute
+pod, with four exceptions named where they appear: the times of an app start on
+CI (B575ci), the `config_storage_test` pool timeout output (the first run, on the tree before the fix), the 20 minute
 redirect inner loop timing (an earlier session), and the cache generation
 probe below (this session). The pod:
 8 vCPU (`DO-Premium-AMD`), 31 GiB RAM, a 387 GiB work disk, PostgreSQL 16
@@ -99,16 +99,42 @@ in "Slowest tests".
 
 ### One app start
 
-A `TestApp` start is cheap here: a whole process of one test that starts one
-app (`plugin_mail_to_user_cron_test`) takes 285 to 335 ms from exec to exit, so
-an app start in that one process is at most 0.3 s. Extrapolated to 337
-binaries that is at most 100 s of app starts, about 4 percent of the serial
-run, but only for binaries that start one app like the sampled one: 46 files
-build further apps of their own (`TestApp::new` and the like), and neither
-those nor every binary's start was timed, so this is an estimate from one
-sample, not a measured suite total. The phases inside the start (WASM compile, template parse,
-migration check) were not split further: the cache experiment below bounds
-the WASM share, and nothing in these numbers makes the rest worth splitting.
+An app start is most of a small target. On CI's hosted runners, with four
+cores, the start of `shared_app()` took a median of 1.35 s over 358 starts, each
+in a process that starts one app (run 52867848495, 2026-12-31, B575ci). Three
+ordinary targets of the same run:
+
+| Target | App start | The whole process |
+|---|---|---|
+| `gather_pager_test` | 1.29 s | 1.63 s |
+| `gather_current_item_test` | 1.40 s | 1.65 s |
+| `gather_translation_overlay_test` | 1.45 s | 1.59 s |
+
+The parts, medians over the 358 starts:
+
+| Part | Milliseconds |
+|---|---|
+| Opening the fixture's 25 connections (`pool warm`) | 587 |
+| Reading and parsing the templates | 357 |
+| Hashing the static files | 56 |
+| Permissions, admin navigation and tools | 49 |
+| Registering the tools | 43 |
+| Creating the SQL functions | 41 |
+| Redis, limits and services | 34 |
+| Checking the migrations | 32 |
+| Seeding the languages | 28 |
+| The kernel's own pool | 26 |
+| Router | 20 |
+| Everything else, each under 15 ms | about 75 |
+
+Compiling the plugins is not in the list, because an app compiles only the
+plugins the database has enabled, and for most targets that is none. An app that
+starts with the in tree plugins enabled spends about 2 s more on it. The first
+start on an empty database also applies the migrations, about 3 s.
+
+This record used to say that a start is at most 0.3 s, about 100 s for the
+suite. That came from one target on this pod and did not hold on CI. "Groups of
+small targets" in `docs/testing-ci.md` is what CI does about it.
 
 ### Sinks, ranked
 
@@ -119,7 +145,7 @@ For the 4451 s warm cycle:
 | Building and linking the test binaries | 1993 | 45% |
 | Running binaries one after another: the tests' own time | about 2190 | 49% |
 | of which `field_index_test` alone | 347 | 8% |
-| App starts (upper bound) | about 100 | 2% |
+| App starts (on this pod, an upper bound from one target; CI is slower, "One app start" above) | about 100 | 2% |
 | Process start, binaries' output, the remainder | about 270 | 6% |
 | Pool timeouts and failures | 0 (the two failures are not timeouts) | 0% |
 
@@ -246,7 +272,7 @@ now 61 percent of the cycle.
 ## Cuts not made, and why
 
 - **Integration targets under nextest.** Only worth trying once an app start is
-  expensive. It is not: at most 0.3 s a binary here, so one process per test
+  cheap. It is not (1.35 s on CI, "One app start" above), so one process per test
   would pay it per test and lose, as the comment in `ci-test-shard.sh` records.
   Not rerun; the number above is the reason.
 - **Fewer test binaries (step 16).** Building and linking is 61 percent of the
@@ -258,7 +284,7 @@ now 61 percent of the cycle.
   profile shrinks the 180 MB binaries and their link time; it touches
   `Cargo.toml`, which the task leaves to another run.
 - **A migrated template database.** Migrations are checked once per binary and
-  the check is part of the 0.3 s app start, so they cannot be 5 percent of
+  the check is about 0.03 s of the app start, so they cannot be 5 percent of
   anything.
 
 ## Failures that depend on how the suite is run
