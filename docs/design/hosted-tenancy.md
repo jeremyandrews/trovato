@@ -1303,7 +1303,7 @@ V11 is closed: every site has its own categories. A site's owner renames, reorde
 - **Caches.** The category service keeps each site's rows apart, and a change clears that site's entries alone, on every server; a change of a stage clears every site's.
 - **A guard.** `category` is an entry of `KINDS` in `definitions_read_by_site_test`.
 
-**Measured.** On a database with 100 sites beside the main one, 10 categories of the main site and 100,000 tags, the migration took 0.18 s and the whole `trovato migrate` 6 s. It made 1,000 copies, and no row of `item` changed. The tag list of a category and the lookup of a tag's address read the tags through `idx_item_tag_prefix` and `idx_item_tag_slug` alone (1 ms and less); the stages beside them are one small table with an index for each, which the planner reads whole while it holds a few rows.
+**Measured.** On a database with 100 sites beside the main one, 10 categories of the main site and 100,000 tags, the migration took 0.18 s and the whole `trovato migrate` 6 s. It made 1,000 copies, and no row of `item` changed. With 297 of the tags on 94 sites in a category that only another site has, it made 179 copies more and took as long (0.17 s, 0.09 s of it for those copies). The tag list of a category and the lookup of a tag's address read the tags through `idx_item_tag_prefix` and `idx_item_tag_slug` alone (1 ms and less); the stages beside them are one small table with an index for each, which the planner reads whole while it holds a few rows.
 
 ## Design decisions
 
