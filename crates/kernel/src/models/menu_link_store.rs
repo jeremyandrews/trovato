@@ -18,7 +18,7 @@
 //!
 //! [`links!`] gives every reader the rows the `menu_link` table had, with the
 //! same names. It names no site: every statement keeps its own filter on
-//! `tenant_id`. `20270102081034_incompatible_menu_links_into_items.sql` made the
+//! `tenant_id`. `20270102120505_incompatible_menu_links_into_items.sql` made the
 //! items of the links there were; `menu_move_test` holds the two together.
 //!
 //! `menu_link_page(site, fields)` is the page a link leads to. The page its

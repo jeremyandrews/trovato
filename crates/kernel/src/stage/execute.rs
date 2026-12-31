@@ -463,7 +463,7 @@ async fn load_live(
         lock,
         ..Default::default()
     };
-    let deleted: Vec<Uuid> = deleted.iter().copied().collect();
+    let deleted: Vec<Uuid> = deleted.to_vec();
     let mut links = if deleted.is_empty() {
         Vec::new()
     } else {

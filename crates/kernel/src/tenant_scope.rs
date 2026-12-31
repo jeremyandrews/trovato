@@ -176,7 +176,6 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "item_revision",
     "category",
     "category_tag",
-    "category_tag_hierarchy",
     "url_alias",
     "menu",
     "tile_placement",
@@ -186,9 +185,16 @@ pub const PER_SITE_TABLES: &[&str] = &[
 
 /// The views over a per site table that keep the name and the columns of a
 /// table that went: `comment` shows the comment items, `item_translation` the
-/// published translations. Read by site as their table is, and not in the table inventory, which
-/// lists what stores rows.
-pub const PER_SITE_VIEWS: &[&str] = &["comment", "item_translation"];
+/// published translations, `category_tag_hierarchy` the tag items' parents
+/// and `category_tag_rows` the tag items and the stages under the columns of
+/// `category_tag` (BG11 part 13). Read by site as their table is, and not in
+/// the table inventory, which lists what stores rows.
+pub const PER_SITE_VIEWS: &[&str] = &[
+    "comment",
+    "item_translation",
+    "category_tag_hierarchy",
+    "category_tag_rows",
+];
 
 /// Kernel tables whose rows name their site in `tenant_id` but which no
 /// plugin reads by site: the job queue (`NULL` for a network wide job) and

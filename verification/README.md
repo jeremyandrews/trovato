@@ -830,7 +830,7 @@ all of it.
   until the commit.
 - **The menu is a tree, and a link's parent is on Live or on the link's own
   stage** (`MenuRules`). The constraint trigger `item_menu_link_stage`
-  (migration `20270102083923_incompatible_menu_links_into_items_checks`)
+  (migration `20270102131531_incompatible_menu_links_into_items_checks`)
   enforces the second half for every writer. The first half, no loop, is kept by
   the kernel: each of its writes of a link holds the lock on the menu and checks
   the tree (`crates/kernel/src/content/menu_tree.rs`). Data

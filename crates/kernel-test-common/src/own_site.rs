@@ -112,7 +112,6 @@ pub const SITE_ROWS: &[&str] = &[
     "DELETE FROM file_managed WHERE tenant_id = $1",
     "DELETE FROM config_revision WHERE tenant_id = $1",
     "DELETE FROM site_config WHERE tenant_id = $1",
-    "DELETE FROM category_tag_hierarchy WHERE tenant_id = $1",
     "DELETE FROM category_tag WHERE tenant_id = $1",
     "DELETE FROM category WHERE tenant_id = $1",
     "DELETE FROM site_text_format WHERE tenant_id = $1",

@@ -16,9 +16,9 @@ sql = "commit"
 count = 1
 sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $?"
 
-["references_depth_3_20.anonymous.cold".statements."select:category_tag:7218de29"]
+["references_depth_3_20.anonymous.cold".statements."select:category_tag_rows:e5f0d207"]
 count = 1
-sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where id = any($?)"
+sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag_rows where id = any($?)"
 
 ["references_depth_3_20.anonymous.cold".statements."select:item:c0efed0c"]
 count = 1
@@ -68,6 +68,6 @@ sql = "select * from users where id = $?"
 count = 1
 sql = "set local statement_timeout = ?"
 
-["references_depth_3_20.anonymous.cold".statements."with:category_tag:470e691d"]
+["references_depth_3_20.anonymous.cold".statements."with:category_tag_rows:12191f71"]
 count = 1
-sql = "with recursive ancestors as ( select h.tag_id as origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, ? as depth from category_tag t inner join category_tag_hierarchy h on t.id = h.parent_id where h.tag_id = any($?) and h.parent_id is not null union all select a.origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, a.depth + ? from category_tag t inner join category_tag_hierarchy h on t.id = h.parent_id inner join ancestors a on h.tag_id = a.id where h.parent_id is not null ) select distinct origin, id, category_id, label, description, slug, weight, created, changed, depth from ancestors order by origin, depth desc, weight, label"
+sql = "with recursive ancestors as ( select h.tag_id as origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, ? as depth from category_tag_rows t inner join category_tag_hierarchy h on t.id = h.parent_id where h.tag_id = any($?) and h.parent_id is not null union all select a.origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, a.depth + ? from category_tag_rows t inner join category_tag_hierarchy h on t.id = h.parent_id inner join ancestors a on h.tag_id = a.id where h.parent_id is not null ) select distinct origin, id, category_id, label, description, slug, weight, created, changed, depth from ancestors order by origin, depth desc, weight, label"

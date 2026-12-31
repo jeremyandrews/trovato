@@ -54,6 +54,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
+use super::sql_scope::ScopeRefusal;
 use super::{sql_functions, sql_text};
 use crate::plugin::DbPolicy;
 use crate::plugin::db_policy::{TableAccess, is_protected_table};
@@ -315,6 +316,95 @@ pub fn relations(sql: &str) -> Vec<String> {
         ControlFlow::<()>::Continue(())
     });
     names
+}
+
+/// The table whose tags are items since BG11 part 13.
+const CATEGORY_TAG: &str = "category_tag";
+
+/// A statement `sql` the guard has judged, with every read of a table
+/// whose rows moved read from the view that holds them under its columns:
+/// `category_tag` is read as `category_tag_rows`, the tag items and the
+/// stages. A plugin that declared the table reads what it read before. The
+/// statement as it is when it names none of them, or writes the table.
+///
+/// # Errors
+///
+/// A [`ScopeRefusal`] when the statement cannot be read or written back, and
+/// for a `WITH` query named as the table: the guard takes a name for such a
+/// query without asking the plugin's tables, so it must never become the view.
+pub fn moved_relations(sql: &str) -> Result<std::borrow::Cow<'_, str>, ScopeRefusal> {
+    /// Reads every table `category_tag` of a statement from its view, under
+    /// the table's own name when it had no alias: a column the statement or
+    /// the site's filter (`sql_scope`) qualifies with the table's name still
+    /// names it.
+    struct Moved(bool);
+    impl sqlparser::ast::VisitorMut for Moved {
+        type Break = ScopeRefusal;
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            let hidden = query.with.as_ref().is_some_and(|with| {
+                with.cte_tables
+                    .iter()
+                    .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(CATEGORY_TAG))
+            });
+            if hidden {
+                return ControlFlow::Break(ScopeRefusal::Unsupported(
+                    "a WITH query named as the tag table",
+                ));
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(
+            &mut self,
+            factor: &mut sqlparser::ast::TableFactor,
+        ) -> ControlFlow<Self::Break> {
+            if let sqlparser::ast::TableFactor::Table { name, alias, .. } = factor
+                && last_ident(name).as_deref() == Some(CATEGORY_TAG)
+            {
+                let own = name.0.last().and_then(|part| part.as_ident()).cloned();
+                if alias.is_none()
+                    && let Some(own) = own
+                {
+                    *alias = Some(sqlparser::ast::TableAlias {
+                        explicit: true,
+                        name: own,
+                        columns: Vec::new(),
+                        at: None,
+                    });
+                }
+                *name = ObjectName::from(vec![sqlparser::ast::Ident::new("category_tag_rows")]);
+                self.0 = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if !sql.to_ascii_lowercase().contains(CATEGORY_TAG) {
+        return Ok(std::borrow::Cow::Borrowed(sql));
+    }
+    let mut statement = parse_one(sql)
+        .map_err(|_| ScopeRefusal::Unparseable("the tag table's read".to_string()))?;
+    // A write of the table itself is the table's: only the stages are there.
+    let writes_it = write_targets(&statement).is_some_and(|targets| {
+        targets
+            .iter()
+            .any(|target| last_ident(target).as_deref() == Some(CATEGORY_TAG))
+    });
+    if writes_it {
+        return Ok(std::borrow::Cow::Borrowed(sql));
+    }
+    let mut moved = Moved(false);
+    if let ControlFlow::Break(refusal) = sqlparser::ast::VisitMut::visit(&mut statement, &mut moved)
+    {
+        return Err(refusal);
+    }
+    if !moved.0 {
+        return Ok(std::borrow::Cow::Borrowed(sql));
+    }
+    let printed = statement.to_string();
+    if !reads_as(&printed, &statement) {
+        return Err(ScopeRefusal::PrintsDifferently);
+    }
+    Ok(std::borrow::Cow::Owned(printed))
 }
 
 /// What `execute-raw` will carry: one INSERT, UPDATE or DELETE and nothing
@@ -727,11 +817,118 @@ fn last_ident(name: &ObjectName) -> Option<String> {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_reserved_words_are_sorted() {
         assert!(RESERVED.is_sorted(), "binary_search needs them so");
+    }
+
+    #[test]
+    fn a_read_of_the_moved_tags_reads_where_they_are() {
+        let sql =
+            "SELECT id::text AS id FROM category_tag WHERE category_id = $1 AND label = $2 LIMIT 1";
+        let moved = moved_relations(sql).unwrap();
+        assert!(
+            moved.contains("FROM category_tag_rows AS category_tag WHERE"),
+            "{moved}"
+        );
+        assert!(moved.contains("label = $2"), "{moved}");
+        let joined = moved_relations(
+            "SELECT t.label FROM category_tag AS t JOIN category_tag_hierarchy AS h ON h.tag_id = t.id",
+        )
+        .unwrap();
+        assert!(joined.contains("FROM category_tag_rows AS t"), "{joined}");
+        assert!(
+            joined.contains("JOIN category_tag_hierarchy AS h"),
+            "{joined}"
+        );
+        // Unaliased, and qualified by its name: the view keeps the name.
+        let named = moved_relations("SELECT category_tag.label FROM category_tag").unwrap();
+        assert!(
+            named.contains("FROM category_tag_rows AS category_tag"),
+            "{named}"
+        );
+        let other = "SELECT label FROM category_tag_hierarchy";
+        assert!(matches!(
+            moved_relations(other),
+            Ok(std::borrow::Cow::Borrowed(_))
+        ));
+    }
+
+    /// A `WITH` query named as the tag table is judged by its name alone, so
+    /// it is refused and never read from the view of the tags: a plugin that
+    /// did not declare the table would read them through it.
+    #[test]
+    fn a_with_query_named_as_the_tag_table_is_refused() {
+        for sql in [
+            "WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
+            "WITH Category_Tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
+            "SELECT * FROM (WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag) q",
+            "INSERT INTO note (id) WITH category_tag AS (SELECT 1 AS id) SELECT id FROM category_tag",
+        ] {
+            assert!(
+                matches!(moved_relations(sql), Err(ScopeRefusal::Unsupported(_))),
+                "{sql}"
+            );
+        }
+        // Another name, over the table, reads the view.
+        let other =
+            moved_relations("WITH t AS (SELECT id FROM category_tag) SELECT id FROM t").unwrap();
+        assert!(
+            other.contains("FROM category_tag_rows AS category_tag"),
+            "{other}"
+        );
+    }
+
+    /// A write that reads the tags reads them where they are; a write of the
+    /// table itself stays the table's.
+    #[test]
+    fn a_write_reads_the_moved_tags_and_writes_the_table() {
+        for sql in [
+            "INSERT INTO note (id) SELECT id FROM category_tag",
+            "UPDATE note SET label = t.label FROM category_tag t WHERE t.id = note.id",
+            "DELETE FROM note WHERE id IN (SELECT id FROM category_tag)",
+        ] {
+            assert!(
+                moved_relations(sql).unwrap().contains("category_tag_rows"),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "INSERT INTO category_tag (id) VALUES ($1)",
+            "UPDATE category_tag SET label = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            assert_eq!(moved_relations(sql).unwrap(), sql);
+        }
+    }
+
+    /// On a site's host the site's filter names an unaliased table by its
+    /// name; the read of the moved tags still parses there and keeps it.
+    #[test]
+    fn a_site_hosts_read_of_the_moved_tags_keeps_its_filter() {
+        let site = uuid::Uuid::from_u128(0x0b11_0013);
+        let Ok(crate::host::sql_scope::Scoped::Rewritten { sql: scoped, .. }) =
+            crate::host::sql_scope::scope(
+                "SELECT id, label FROM category_tag WHERE weight > 0",
+                site,
+            )
+        else {
+            panic!("category_tag is a table of sites' rows");
+        };
+        let moved = moved_relations(&scoped).unwrap();
+        assert!(
+            moved.contains("FROM category_tag_rows AS category_tag"),
+            "{moved}"
+        );
+        assert!(
+            moved.contains(&site.to_string()),
+            "the site's filter stays: {moved}"
+        );
+        assert!(parse_one(&moved).is_ok(), "{moved}");
     }
 }

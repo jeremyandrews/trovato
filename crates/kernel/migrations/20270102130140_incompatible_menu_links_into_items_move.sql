@@ -1,7 +1,7 @@
 -- no-transaction
 -- Menu links become items, 2 of 3: the move itself (BG15 part 20).
 --
--- Runs the procedure of `20270102081034_incompatible_menu_links_into_items.sql`,
+-- Runs the procedure of `20270102120505_incompatible_menu_links_into_items.sql`,
 -- 10,000 links a batch, each batch committed on its own. A procedure may commit
 -- only when nothing holds a transaction around it, so this `CALL` is alone in a
 -- file that sqlx runs outside one.

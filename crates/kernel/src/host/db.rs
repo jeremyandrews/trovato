@@ -306,7 +306,10 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    let of_site = read_types(&scoped.sql)?;
+    // Judged as written; a table whose rows moved is read where they are,
+    // and the item types last, as the site reads them.
+    let moved = read_moved(&scoped.sql)?;
+    let of_site = read_types(&moved)?;
     run_query(db, &of_site, params).await
 }
 
@@ -435,7 +438,8 @@ async fn do_execute_raw(
         .site
         .filter(|_| !scoped.stamped.is_empty())
         .map(|site| (site, scoped.stamped.as_slice()));
-    let of_site = read_types(&scoped.sql)?;
+    let moved = read_moved(&scoped.sql)?;
+    let of_site = read_types(&moved)?;
     run_execute_checked(db, &of_site, params, stamped).await
 }
 
@@ -603,6 +607,15 @@ fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
     }
 }
 
+/// `sql`, judged already, with a table whose rows moved read where they are
+/// ([`sql_guard::moved_relations`]).
+fn read_moved(sql: &str) -> std::result::Result<std::borrow::Cow<'_, str>, i32> {
+    sql_guard::moved_relations(sql).map_err(|reason| {
+        warn!(sql = sql, reason = %reason, "plugin raw SQL refused: the tags it reads cannot be read where they are");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    })
+}
+
 /// `sql`, judged already, with the item types it reads the request's site's
 /// ([`sql_scope::read_types_of`]). The last thing done to it: a plugin may not
 /// call the function the kernel puts there, which answers for any site.
@@ -701,8 +714,16 @@ fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::R
         query.columns.join(", ")
     };
 
+    // The item types as the site reads them, and a table whose rows moved
+    // where they are, as raw SQL reads both.
     let from = sql_scope::types_table(&query.table, crate::tenant_scope::write_tenant())
-        .unwrap_or_else(|| query.table.clone());
+        .unwrap_or_else(|| {
+            let table = query.table.to_ascii_lowercase();
+            match crate::gather::joinable::sql_table(&table) {
+                read if read == table => query.table.clone(),
+                read => format!("{read} AS {table}"),
+            }
+        });
     let mut sql = format!("SELECT {columns} FROM {from}");
     let mut params: Vec<serde_json::Value> = Vec::new();
 

@@ -1578,8 +1578,9 @@ fn the_generated_site_is_what_was_asked_for() {
                  WHERE i.kind NOT IN (6, 7)"
             )
             .await,
-            // One of each post and one of each comment, beside the menu tiles' and links'.
-            i64::try_from(options.items + options.comments).unwrap()
+            // One of each post, one of each comment, and one of each tag, which
+            // is an item since BG11 part 13, beside the menu tiles' and links'.
+            i64::try_from(options.items + options.comments + options.tags).unwrap()
         );
         assert_eq!(
             count("SELECT count(*) FROM comment").await,
@@ -1629,10 +1630,11 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 6, 7))"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 2, 6, 7))"
             )
             .await,
-            REVISION_DIGEST
+            REVISION_DIGEST,
+            "the posts' revisions (a tag's, BG11 part 13, is counted above)"
         );
         assert_eq!(
             digest(
@@ -1676,7 +1678,7 @@ fn generate_refuses_a_database_it_did_not_generate() {
         assert!(err.to_string().contains("did not write"), "{err}");
         let written: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM users WHERE name LIKE 'gen\\_%') \
-             + (SELECT count(*) FROM category_tag WHERE slug LIKE 'topic-%')",
+             + (SELECT count(*) FROM category_tag_rows WHERE slug LIKE 'topic-%')",
         )
         .fetch_one(db.pool())
         .await
@@ -2752,7 +2754,7 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
         {
             let pool = app.db.clone();
             common::defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+                let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                     .bind(CHAIN_TOPICS)
                     .execute(&pool)
                     .await;

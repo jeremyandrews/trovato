@@ -75,8 +75,8 @@ async fn vocabulary(app: &TestApp) -> String {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM item_aggregate WHERE name = 'tagged' AND key IN \
-             (SELECT id::text FROM category_tag WHERE category_id = $1)",
-            "DELETE FROM category_tag WHERE category_id = $1",
+             (SELECT id::text FROM category_tag_rows WHERE category_id = $1)",
+            "DELETE FROM item WHERE category_id = $1",
             "DELETE FROM category WHERE id = $1",
         ] {
             let _ = sqlx::query(sql).bind(&category).execute(&pool).await;
@@ -257,12 +257,13 @@ async fn site(app: &TestApp, label: &str) -> (Uuid, String) {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM url_alias WHERE tenant_id = $1",
+            // The counts of its tags first: the tags are items, and go below.
+            "DELETE FROM item_aggregate WHERE name = 'tagged' AND key IN \
+             (SELECT id::text FROM category_tag_rows WHERE tenant_id = $1)",
             "DELETE FROM stage_item_revision WHERE item_id IN \
              (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
-            "DELETE FROM item_aggregate WHERE name = 'tagged' AND key IN \
-             (SELECT id::text FROM category_tag WHERE tenant_id = $1)",
             "DELETE FROM category_tag WHERE tenant_id = $1",
             "DELETE FROM category WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
@@ -1345,22 +1346,20 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
         .execute(pool)
         .await
         .expect("seed the vocabulary");
-        let t: Uuid = sqlx::query_scalar(
-            "INSERT INTO category_tag (id, category_id, label, weight, created, changed, tenant_id) \
-             VALUES (md5('bg11p7:tag')::uuid, 'bg11p7', 'Busy', 0, 0, 0, $1) RETURNING id",
-        )
-        .bind(tenant)
-        .fetch_one(pool)
-        .await
-        .expect("seed the tag");
-        let other: Uuid = sqlx::query_scalar(
-            "INSERT INTO category_tag (id, category_id, label, weight, created, changed, tenant_id) \
-             VALUES (md5('bg11p7:other')::uuid, 'bg11p7', 'Other', 0, 0, 0, $1) RETURNING id",
-        )
-        .bind(tenant)
-        .fetch_one(pool)
-        .await
-        .expect("seed the other tag");
+        // Two tag items of the site (BG11 part 13).
+        let t: Uuid = sqlx::query_scalar("SELECT md5('bg11p7:tag')::uuid")
+            .fetch_one(pool)
+            .await
+            .expect("the tag's id");
+        let other: Uuid = sqlx::query_scalar("SELECT md5('bg11p7:other')::uuid")
+            .fetch_one(pool)
+            .await
+            .expect("the other tag's id");
+        for (id, label) in [(t, "Busy"), (other, "Other")] {
+            let mut tag = common::tags::SeedTag::new(id, "bg11p7", label);
+            tag.tenant = tenant;
+            common::tags::insert_tag(pool, tag).await;
+        }
         sqlx::query("ALTER TABLE item DISABLE TRIGGER USER")
             .execute(pool)
             .await

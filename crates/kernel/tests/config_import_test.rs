@@ -2198,7 +2198,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
     for (what, sql) in [
         (
             "tag",
-            "SELECT created FROM category_tag WHERE label = 'Rust' AND category_id = 'notimestamps_topics'",
+            "SELECT created FROM category_tag_rows WHERE label = 'Rust' AND category_id = 'notimestamps_topics'",
         ),
         (
             "url alias",
@@ -2206,7 +2206,7 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "stage",
-            "SELECT t.created FROM category_tag t JOIN stage_config s ON s.tag_id = t.id \
+            "SELECT t.created FROM category_tag_rows t JOIN stage_config s ON s.tag_id = t.id \
              WHERE s.machine_name = 'roundtrip_review'",
         ),
         (

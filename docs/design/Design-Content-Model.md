@@ -153,7 +153,7 @@ of an item holds the words of the comments a visitor of it sees. See part 9 of
 
 ### Tag items
 
-A category tag can be stored as an item of the kernel's type `tag` (kind
+Every category tag but the workflow stages is an item of the kernel's type `tag` (kind
 `tag`, code 2) in its category (`item.category_id`; a category names its tag
 type in `category.tag_type`, `tag` by default): its title is the label, its
 fields are `description`, `weight`, `slug` and `parent` (the tags of the same
@@ -161,9 +161,16 @@ category it is under). `ItemService::create_tag`, `update_tag`, `delete_tag`,
 `tag_by_slug`, `tags_in_order`, `tags_by_prefix`, `tag_children` and
 `tag_and_descendant_ids` (`crate::content::tag_kind`) are its operations. A
 generic create refuses the type, because a tag needs its category; a generic
-edit or delete of a tag item is the tag's. The site still reads and writes the
-tags of `category_tag`; the tags move to items in part 13 of
-[everything-is-an-item.md](everything-is-an-item.md#tags-as-items).
+edit or delete of a tag item is the tag's. `CategoryService` and the tag model
+(`models::Tag`) read and write tag items behind the signatures they had, through
+the same write (`tag_kind::insert_tag_item`, `edit_tag_item`,
+`delete_tag_items`), and deleting a category deletes its tags with it in one
+transaction. The tags of `category_tag` moved to items in part 13 of
+[everything-is-an-item.md](everything-is-an-item.md#tags-as-items), with their
+ids: `category_tag` holds the workflow stages alone, `category_tag_hierarchy` is
+a view of the tags' parents with its columns, and `category_tag_rows` a view of
+the tag items and the stages under the columns of `category_tag`, which a
+gather or a plugin's read naming `category_tag` reads.
 
 `item_tag_parent` holds one row per tag and parent, an index of the `parent`
 field written by every writer of an item row in the write's own transaction
@@ -174,7 +181,7 @@ makes a tag its own ancestor. A write that changes a tag's parents first locks
 its category's row, then reads the tree. A slug is unique in its category on
 its site (`idx_item_tag_slug`), refused as the `unique` code of the `slug`
 field. Deleting a tag leaves its children, without it as a parent, and the
-items holding it, as a delete of a `category_tag` row does. Tag items are Live
+items holding it, and its count. Tag items are Live
 only, are in no listing, and fire the category tag taps with today's payload,
 never the item taps.
 

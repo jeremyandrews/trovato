@@ -32,7 +32,7 @@ def Up (t : Uuid → Option LinkRow) (i p : Uuid) : Prop := ∃ row, t i = some 
 /-- The two rules every writer of a menu link keeps: a link's parent is on Live
 or on the link's own stage, and no link is above itself. The first is
 enforced by the deferred constraint trigger `item_menu_link_stage`
-(`crates/kernel/migrations/20270102083923_incompatible_menu_links_into_items_checks.sql`),
+(`crates/kernel/migrations/20270102131531_incompatible_menu_links_into_items_checks.sql`),
 the second by the kernel, whose every write of a link checks the tree while it
 holds the lock on the menu (`crates/kernel/src/models/menu_link_store.rs`,
 `crates/kernel/src/content/menu_tree.rs`): a menu link is an item, and a write

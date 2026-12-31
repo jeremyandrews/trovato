@@ -299,16 +299,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "category_tag_hierarchy",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists {
-            per_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "config_revision",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1285,7 +1275,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "book_page",
     "category",
     "category_tag",
-    "category_tag_hierarchy",
     "language",
     "menu",
     "item",
@@ -1804,10 +1793,11 @@ mod tests {
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
-        // `item_translation` is a view since BG167. S4 added `template_origin`
-        // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
-        // (operator), S26 `audit_network_actor` and `audit_placing` (operator).
-        assert_eq!(count(TableKind::Site), 90);
+        // `item_translation` is a view since BG167, and `category_tag_hierarchy`
+        // one since BG11 part 13. S4 added `template_origin` (site) and
+        // `catalogue_definition` (operator), S5 `catalogue_split` (operator),
+        // S26 `audit_network_actor` and `audit_placing` (operator).
+        assert_eq!(count(TableKind::Site), 89);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);

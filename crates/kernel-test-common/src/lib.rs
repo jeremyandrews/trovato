@@ -33,6 +33,7 @@ pub mod semantic;
 pub mod shared_type;
 pub mod site_lock;
 pub mod smtp_sink;
+pub mod tags;
 pub mod tiles;
 pub mod triggers;
 

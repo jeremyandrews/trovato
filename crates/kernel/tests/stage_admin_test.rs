@@ -249,7 +249,7 @@ fn a_stage_is_created_and_listed() {
         assert_eq!(visibility, "internal");
         assert!(!is_default, "a new stage is not the default unless asked");
 
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
             .await
@@ -292,12 +292,13 @@ fn editing_a_stage_changes_its_label_visibility_and_weight() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let (label, description, weight): (String, Option<String>, i16) =
-            sqlx::query_as("SELECT label, description, weight FROM category_tag WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let (label, description, weight): (String, Option<String>, i16) = sqlx::query_as(
+            "SELECT label, description, weight FROM category_tag_rows WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(label, "After");
         assert_eq!(description.as_deref(), Some("A described stage"));
         assert_eq!(weight, 7);
@@ -523,7 +524,7 @@ fn clearing_the_only_default_is_refused() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
             .bind(default_id)
             .fetch_one(&app.db)
             .await
@@ -702,7 +703,7 @@ fn an_unused_stage_is_deleted() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_tag WHERE id = $1")
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM category_tag_rows WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
             .await

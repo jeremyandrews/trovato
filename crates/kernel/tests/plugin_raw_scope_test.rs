@@ -139,6 +139,11 @@ fn probe_wat(func: &str, args: &[&str], kind: Kind) -> String {
 }
 
 async fn call(app: &TestApp, func: &str, args: &[&str], kind: Kind) -> Answer {
+    call_as(app, FIXTURE, func, args, kind).await
+}
+
+/// [`call`] by `plugin`, under what its own manifest allows it.
+async fn call_as(app: &TestApp, plugin: &str, func: &str, args: &[&str], kind: Kind) -> Answer {
     let engine = Engine::new(&wasmtime::Config::new()).unwrap();
     let mut linker: Linker<PluginState> = Linker::new(&engine);
     host::register_all(&mut linker).expect("register host functions");
@@ -146,8 +151,8 @@ async fn call(app: &TestApp, func: &str, args: &[&str], kind: Kind) -> Answer {
     let request = RequestState::new(UserContext::anonymous(), app.state.tap_services().clone());
     let state = PluginState::with_db_policy(
         request,
-        FIXTURE.to_string(),
-        Arc::new(policy_of(FIXTURE)),
+        plugin.to_string(),
+        Arc::new(policy_of(plugin)),
         ResourceLimits::default(),
     );
     let mut store = Store::new(&engine, state);
@@ -1080,5 +1085,85 @@ fn raw_sql_off_a_site_host_runs_unchanged() {
                 "{sql}: {answer:?}"
             );
         }
+    });
+}
+
+/// A plugin that declared `category_tag` reads a tag item through it with a
+/// structured select as with raw SQL, by a value of its own columns, and on a
+/// site's host only that site's.
+#[test]
+fn a_select_of_the_tag_table_reads_the_tag_items() {
+    const READER: &str = "test_lifecycle_taps";
+    run_test(async {
+        let app = host_app();
+        let run = Uuid::now_v7().simple().to_string()[20..].to_string();
+        let category = format!("bg11p13_sel_{run}");
+        sqlx::query(
+            "INSERT INTO category (id, label, hierarchy, weight) VALUES ($1, 'BG11p13', 0, 0)",
+        )
+        .bind(&category)
+        .execute(&app.db)
+        .await
+        .expect("a category");
+        {
+            let db = app.db.clone();
+            let category = category.clone();
+            defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM item WHERE category_id = $1",
+                    "DELETE FROM category WHERE id = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(&category).execute(&db).await;
+                }
+            });
+        }
+        let tag = Uuid::now_v7();
+        let slug = format!("bg11p13-{run}");
+        common::tags::insert_tag(
+            &app.db,
+            common::tags::SeedTag {
+                slug: Some(&slug),
+                ..common::tags::SeedTag::new(tag, &category, "Read by a plugin")
+            },
+        )
+        .await;
+        let structured = json!({
+            "table": "category_tag",
+            "columns": ["id", "label", "slug"],
+            "where": { "id": tag, "category_id": category },
+        })
+        .to_string();
+        let raw = format!("SELECT id, label, slug FROM category_tag WHERE id = '{tag}'");
+        let expected = json!([{ "id": tag, "label": "Read by a plugin", "slug": slug }]);
+        let selected = call_as(app, READER, "select", &[&structured], Kind::Out).await;
+        assert_eq!(selected.body, expected, "{selected:?}");
+        let queried = call_as(app, READER, "query-raw", &[&raw, "[]"], Kind::Out).await;
+        assert_eq!(queried.body, expected, "{queried:?}");
+        // The tag is the network's, and another site's host does not read it.
+        let elsewhere = tenant_scope::scope(
+            on_host_of(Uuid::now_v7()),
+            call_as(app, READER, "select", &[&structured], Kind::Out),
+        )
+        .await;
+        assert_eq!(elsewhere.body, json!([]), "{elsewhere:?}");
+    });
+}
+
+/// A plugin that did not declare the tag table reads no tag through a `WITH`
+/// query of its name.
+#[test]
+fn a_with_query_named_as_the_tag_table_reads_no_tag() {
+    run_test(async {
+        let app = host_app();
+        let answer = raw(
+            app,
+            None,
+            false,
+            "WITH category_tag AS (SELECT 1 AS weight) SELECT weight FROM category_tag",
+            &json!([]),
+        )
+        .await;
+        assert_eq!(answer.code, i64::from(ERR_TABLE_NOT_DECLARED), "{answer:?}");
+        assert_eq!(answer.body, Value::Null);
     });
 }

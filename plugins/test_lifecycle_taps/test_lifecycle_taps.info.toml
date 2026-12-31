@@ -18,12 +18,13 @@ implements = [
 weight = 0
 
 # `variables` is where each tap records its call, so the suite reads it back
-# (per site); `db` and `raw_sql` read `category_tag` to see whether a tag write
-# had committed when its tap ran; `logging` is referenced by the macros' error
-# paths.
+# (per site); `db` and `raw_sql` read its own table, `tlt_marker`, and the row of
+# a tag, to see whether a tag write had committed when its tap ran: a tag is an
+# item since BG11 part 13, and a workflow stage still a row of `category_tag`;
+# `logging` is referenced by the macros' error paths.
 [capabilities]
 host_interfaces = ["variables", "db", "logging"]
-db_tables = ["category_tag"]
+db_tables = ["item", "category_tag"]
 raw_sql = true
 
 # One table of its own, so an uninstall has a table to drop.

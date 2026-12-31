@@ -1055,7 +1055,7 @@ impl UrlAlias {
     }
 
     /// [`Self::delete`] inside the caller's transaction, which has locked the menus
-    /// first ([`Self::hold_menus_in`]). The caller
+    /// first (`hold_menus_in`). The caller
     /// invalidates the navigation cache once the transaction commits.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

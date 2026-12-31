@@ -335,7 +335,7 @@ back as a missing target.
 is on Live or on the link's own stage, so a Live link's parent is on Live.
 The rule on stages is kept in the database, below every writer, by the deferred
 constraint trigger `item_menu_link_stage` (migration
-`20270102083923_incompatible_menu_links_into_items_checks`): what a transaction
+`20270102131531_incompatible_menu_links_into_items_checks`): what a transaction
 commits is checked, not what it passes through. A commit that hangs a link takes
 one advisory lock before it looks. That no link is its own ancestor is kept by the
 kernel since links are items (BG15 part 20): every write of a link holds the lock
