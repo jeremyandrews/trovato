@@ -493,6 +493,7 @@ async fn adopt_item_type(
         .execute(&mut *tx)
         .await
         .context("failed to wait for the item types")?;
+    ItemType::wait_for_site_deletions(&mut tx).await?;
     // Held, so that the copy is of the template as it is when this commits.
     let template = match ItemType::hold_shared(&mut tx, name).await? {
         Some(row) if row.template => row.item_type,

@@ -57,8 +57,10 @@ comment type that adds no field gives the pages it gave.
   that name to the comment type and it shows again. Content is as it was.
 - **A name a comment type has used for a link field takes only a link field.** Another
   kind of field under it, also after the link field is deleted, is refused on the
-  screen, by a config import and in every other way, with a message that says so.
-  Choose another name.
+  screen, by a config import and in every other way, with a message that says so. So
+  is one under a name by which a comment held a link to an item before the upgrade.
+  Choose another name. The upgrade reads every comment once for this, about two
+  seconds for a million comments with a past version each.
 - **A link of a comment to an item is empty for a gather's filters and sorts.** A
   gather cannot ask there who may open the item. So a link field of a comment that
   names an item reads as empty for everybody, an administrator too, in filters,

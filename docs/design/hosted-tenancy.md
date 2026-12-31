@@ -171,7 +171,7 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
-| `comment_link_name` | both | `tenant_id` | `tenant_id` | - | the names a comment type has used for links, `NULL` for the type every site reads; a trigger on both type tables writes and reads it, so a move writes the names before the types (BG11 part 10) |
+| `comment_link_name` | both | `tenant_id` | `tenant_id` | - | the names a comment type has used for links, `NULL` for a type every site reads, the main site for a template; a trigger on both type tables writes and reads it, so a move writes the names before the types (BG11 part 10) |
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |

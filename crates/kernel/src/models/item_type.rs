@@ -540,6 +540,7 @@ impl ItemType {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
+        Self::wait_for_site_deletions(&mut tx).await?;
         let row = Self::upsert_in(&mut tx, input, site, set_kind, false).await?;
         tx.commit()
             .await
@@ -629,8 +630,9 @@ impl ItemType {
     /// on write). A template of the main site's is changed in place.
     ///
     /// The row of `item_type` is locked before the site's own
-    /// (`hold_shared`), a template on the main site for the change and any
-    /// other `FOR SHARE`: a plugin's declaration waits, and no other site's item
+    /// (`hold_shared`), after the deletions of sites under way (what remembers the
+    /// names of links locks the site's row), a template on the main site for the
+    /// change and any other `FOR SHARE`: a plugin's declaration waits, and no other site's item
     /// save or change does. Of two first changes on one site the second waits at
     /// the copy, for the row the first wrote.
     ///
@@ -642,6 +644,7 @@ impl ItemType {
         type_name: &str,
     ) -> Result<Option<OpenedItemType>> {
         let tenant = crate::tenant_scope::write_tenant();
+        Self::wait_for_site_deletions(conn).await?;
         let shared = Self::hold_for_site(conn, tenant, type_name).await?;
         if let Some(row) = Self::lock_own(conn, tenant, type_name).await? {
             return Ok(Some(OpenedItemType {
