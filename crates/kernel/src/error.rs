@@ -337,8 +337,7 @@ impl AppError {
                 retry_after_secs,
                 category,
             } => {
-                let msg =
-                    format!("Rate limit exceeded for {category}. Retry after {retry_after_secs}s.");
+                let msg = rate_limited_message(category, *retry_after_secs);
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg, None)
             }
             AppError::PayloadTooLarge { max_bytes } => {
@@ -419,6 +418,29 @@ fn status_code_name(status: StatusCode) -> &'static str {
     }
 }
 
+/// The message of [`AppError::RateLimited`], as an interface sentence: the
+/// JSON body fills it in English, the error page in the page's language.
+pub const RATE_LIMITED_MESSAGE: &str =
+    "Rate limit exceeded for {category}. Retry after {retry_after_secs}s.";
+
+/// The placeholders of [`RATE_LIMITED_MESSAGE`] and their values: what both
+/// of its renderings fill it with.
+fn rate_limited_args(category: &str, retry_after_secs: u64) -> Vec<(String, String)> {
+    vec![
+        ("category".to_string(), category.to_string()),
+        ("retry_after_secs".to_string(), retry_after_secs.to_string()),
+    ]
+}
+
+/// [`RATE_LIMITED_MESSAGE`] filled in English, the JSON body's message.
+fn rate_limited_message(category: &str, retry_after_secs: u64) -> String {
+    rate_limited_args(category, retry_after_secs)
+        .iter()
+        .fold(RATE_LIMITED_MESSAGE.to_string(), |msg, (name, value)| {
+            msg.replace(&format!("{{{name}}}"), value)
+        })
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let body = self.body();
@@ -457,9 +479,19 @@ impl IntoResponse for AppError {
 
         // Add Retry-After header for rate limiting
         if let AppError::RateLimited {
-            retry_after_secs, ..
+            retry_after_secs,
+            category,
         } = &self
         {
+            // The message as a sentence with placeholders, so the error page
+            // shows it in the page's language; the JSON body keeps the
+            // English text above.
+            response
+                .extensions_mut()
+                .insert(crate::middleware::error_page::ErrorPageText {
+                    source: RATE_LIMITED_MESSAGE,
+                    args: rate_limited_args(category, *retry_after_secs),
+                });
             // Infallible: numeric string is always a valid header value
             response.headers_mut().insert(
                 "Retry-After",
@@ -608,6 +640,36 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("60")
         );
+    }
+
+    /// The JSON body and the error page fill one sentence: the body's
+    /// English is the sentence filled, and the page fills every placeholder
+    /// the sentence has.
+    #[test]
+    fn rate_limited_renders_one_sentence_both_ways() {
+        let err = AppError::RateLimited {
+            retry_after_secs: 60,
+            category: "login".to_string(),
+        };
+        assert_eq!(
+            err.body().message,
+            "Rate limit exceeded for login. Retry after 60s."
+        );
+        let response = err.into_response();
+        let text = response
+            .extensions()
+            .get::<crate::middleware::error_page::ErrorPageText>()
+            .expect("the error page's sentence");
+        assert_eq!(text.source, RATE_LIMITED_MESSAGE);
+        let mut named: Vec<&str> = text.args.iter().map(|(k, _)| k.as_str()).collect();
+        named.sort_unstable();
+        let mut placeholders: Vec<&str> = RATE_LIMITED_MESSAGE
+            .split('{')
+            .skip(1)
+            .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+            .collect();
+        placeholders.sort_unstable();
+        assert_eq!(named, placeholders);
     }
 
     #[test]

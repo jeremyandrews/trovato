@@ -2210,9 +2210,26 @@ pub struct ApiResponse {
     pub theme: bool,
     /// Page title for a themed response: the `<title>` and the page heading.
     ///
+    /// Interface text in English, which the kernel translates into the
+    /// language the page is served in, through the site's catalog, as it
+    /// does its own titles: the English string is the msgid, and a string
+    /// with no translation shows as written. A title built from the site's
+    /// data (an item's or a group's name) is not interface text: say so with
+    /// [`Self::with_data_title`], and it is shown as it is. Translated for a
+    /// plugin declaring `api_version = "0.108"` or later.
+    ///
     /// Ignored unless [`Self::theme`] is set.
     #[serde(default)]
     pub title: String,
+    /// [`Self::title`] is the site's data, never looked up in the catalog.
+    /// Set it with [`Self::with_data_title`].
+    ///
+    /// Added in 0.108.0 (B397); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with it `false`. The kernel
+    /// translates titles only for a plugin declaring `api_version = "0.108"`
+    /// or later, so such a plugin's titles are shown as written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub title_is_data: bool,
     /// A form for the kernel to build, render and check, shown after
     /// [`Self::body`].
     ///
@@ -2360,6 +2377,10 @@ impl StatusMessage {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn default_api_content_type() -> String {
     "application/json".to_string()
 }
@@ -2381,6 +2402,7 @@ impl ApiResponse {
             content_type: default_api_content_type(),
             theme: false,
             title: String::new(),
+            title_is_data: false,
             form: None,
             messages: None,
             headers: HashMap::new(),
@@ -2422,6 +2444,19 @@ impl ApiResponse {
             status,
             ..Self::themed(title, body)
         }
+    }
+
+    /// Mark [`Self::title`] as the site's data (an item's title, a group's
+    /// name, a name a visitor typed), so the kernel shows it as it is rather
+    /// than looking it up as interface text to translate.
+    ///
+    /// ```ignore
+    /// ApiResponse::themed(group_name, body).with_data_title()
+    /// ```
+    #[must_use]
+    pub fn with_data_title(mut self) -> Self {
+        self.title_is_data = true;
+        self
     }
 
     /// A `303 See Other` to `location`, the answer to a POST; see the
