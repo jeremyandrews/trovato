@@ -102,7 +102,8 @@
     {% else %}
     {# Off #}
     <p{% if removed %} role="status"{% endif %}><strong>{{ t(s="Two-factor authentication is off.") }}</strong></p>
-    <p>{{ t(s="You need an authenticator app, such as the one in your password manager or on your phone.") }}</p>
+    <p>{{ t(s="You need an authenticator app, such as the one in your password manager or on your phone.") }}
+    {{ t(s="If you have none, install one from your phone's app store (search for authenticator), then type your password here, choose Set up, and scan the code on the next page.") }}</p>
     {{ setup_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
     {% endif %}
 

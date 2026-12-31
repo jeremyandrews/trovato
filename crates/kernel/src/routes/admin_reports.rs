@@ -1211,7 +1211,7 @@ async fn second_factor_requirement(state: &AppState) -> Requirement {
         (true, true) => Requirement::new(TITLE, "Authenticator apps and passkeys", "ok"),
         (true, false) => Requirement::new(TITLE, "Authenticator apps", "ok"),
         (false, true) => Requirement::new(TITLE, "Passkeys only", "ok").because(
-            "ENCRYPTION_KEY is not set, so nobody can set up an authenticator app. Set it, for example to the output of `openssl rand -hex 32`, and restart the server.",
+            "ENCRYPTION_KEY is not set, so nobody can set up an authenticator app. Set it, for example to the output of openssl rand -hex 32, and restart the server.",
         ),
         (false, false) => {
             let unasked = crate::services::second_factor::defaults_unasked(state.db(), here)

@@ -126,7 +126,7 @@ pub async fn defaults_unasked(pool: &PgPool, here: Here<'_>) -> Result<bool> {
 /// What the warnings say when [`defaults_unasked`] is true.
 pub const DEFAULTS_UNASKED: &str = "Nobody can set up a second factor on this server, so the \
      second factor that administrators and site owners need by default is not asked for. Set \
-     ENCRYPTION_KEY (for example to the output of `openssl rand -hex 32`) and restart the \
+     ENCRYPTION_KEY (for example to the output of openssl rand -hex 32) and restart the \
      server, or serve the site over HTTPS so that passkeys work.";
 
 /// What a role that requires a second factor asks of an account that has no
