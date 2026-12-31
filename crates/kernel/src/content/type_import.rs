@@ -43,24 +43,12 @@ pub fn removed_fields(stored: &Value, incoming: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The values the items of a type (`$1`) hold in any of the fields `$2`,
+/// The values the items of a type (`$1`) of a site (`$3`) hold in any of the
+/// fields `$2`,
 /// one row per live item and per open stage revision that has one of those
 /// keys: the item's id, and its fields cut down to those keys. One pass for
 /// every field asked about.
 const HELD: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
-        FROM jsonb_each(i.fields) AS e WHERE e.key = ANY($2)) \
-     FROM item i WHERE i.type = $1 \
-        AND jsonb_typeof(i.fields) = 'object' AND jsonb_exists_any(i.fields, $2) \
-     UNION ALL \
-     SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
-        FROM jsonb_each(r.fields) AS e WHERE e.key = ANY($2)) \
-     FROM stage_item_revision s JOIN item_revision r ON r.id = s.revision_id \
-        JOIN item i ON i.id = s.item_id \
-     WHERE i.type = $1 \
-        AND jsonb_typeof(r.fields) = 'object' AND jsonb_exists_any(r.fields, $2)";
-
-/// [`HELD`] on one site (`$3`).
-const HELD_ON_SITE: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
         FROM jsonb_each(i.fields) AS e WHERE e.key = ANY($2)) \
      FROM item i WHERE i.type = $1 AND i.tenant_id = $3 \
         AND jsonb_typeof(i.fields) = 'object' AND jsonb_exists_any(i.fields, $2) \
@@ -84,29 +72,14 @@ const HELD_TRANSLATED: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.va
             ((SELECT jsonb_object_agg(p.key, p.value -> 'title') FROM jsonb_each( \
                 CASE jsonb_typeof(t.fields -> '_words') WHEN 'object' \
                 THEN t.fields -> '_words' END) AS p))) AS w(held) \
-     WHERE i.type = $1 \
-        AND CASE WHEN jsonb_typeof(w.held) = 'object' \
-            THEN jsonb_exists_any(w.held, $2) ELSE FALSE END";
-
-/// [`HELD_TRANSLATED`] on one site (`$3`).
-const HELD_TRANSLATED_ON_SITE: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
-        FROM jsonb_each(w.held) AS e WHERE e.key = ANY($2)) \
-     FROM item i JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
-        CROSS JOIN LATERAL (VALUES (t.fields), \
-            ((SELECT jsonb_object_agg(p.key, p.value -> 'title') FROM jsonb_each( \
-                CASE jsonb_typeof(t.fields -> '_words') WHEN 'object' \
-                THEN t.fields -> '_words' END) AS p))) AS w(held) \
      WHERE i.type = $1 AND i.tenant_id = $3 \
         AND CASE WHEN jsonb_typeof(w.held) = 'object' \
             THEN jsonb_exists_any(w.held, $2) ELSE FALSE END";
 
-/// Lock every item of a type (`$1`) until the transaction ends: a write to
+/// Lock every item of a type (`$1`) of a site (`$2`) until the transaction ends: a write to
 /// one, or a new revision of one (whose foreign key shares the item's lock),
 /// waits for the import, and a new item waits on the type's own lock.
-const LOCK_ITEMS: &str = "SELECT i.id FROM item i WHERE i.type = $1 ORDER BY i.id FOR UPDATE";
-
-/// [`LOCK_ITEMS`] on one site (`$2`).
-const LOCK_ITEMS_ON_SITE: &str =
+const LOCK_ITEMS: &str =
     "SELECT i.id FROM item i WHERE i.type = $1 AND i.tenant_id = $2 ORDER BY i.id FOR UPDATE";
 
 /// Add each item of `rows` that holds a value in a field to that field's
@@ -114,17 +87,15 @@ const LOCK_ITEMS_ON_SITE: &str =
 async fn gather_held(
     conn: &mut sqlx::PgConnection,
     sql: &'static str,
-    site: Option<Uuid>,
+    site: Uuid,
     item_type: &str,
     fields: &[String],
     held: &mut BTreeMap<String, HashSet<Uuid>>,
 ) -> Result<()> {
-    let mut query = sqlx::query_as::<_, (Uuid, Option<Value>)>(sql)
+    let query = sqlx::query_as::<_, (Uuid, Option<Value>)>(sql)
         .bind(item_type)
-        .bind(fields);
-    if let Some(site) = site {
-        query = query.bind(site);
-    }
+        .bind(fields)
+        .bind(site);
     let mut rows = query.fetch(&mut *conn);
     while let Some(row) = rows.next().await {
         let (id, values) = row.context("failed to read the values of removed fields")?;
@@ -145,9 +116,8 @@ async fn gather_held(
 }
 
 /// How many items of `item_type` hold a value in each of `fields`, in their
-/// live row, in a stage's open revision or in a translation: on `site` alone
-/// for a site's own type, on every site for a network type (whose items are
-/// on every site, and whose name no site's own type may take). Every field
+/// live row, in a stage's open revision or in a translation, on the site `site`,
+/// whose type it is. Every field
 /// asked about is in the map, 0 when no item holds it; the items are read
 /// once for all of them.
 ///
@@ -156,7 +126,7 @@ async fn gather_held(
 /// When the values cannot be read.
 pub async fn count_holding(
     conn: &mut sqlx::PgConnection,
-    site: Option<Uuid>,
+    site: Uuid,
     item_type: &str,
     fields: &[String],
 ) -> Result<BTreeMap<String, i64>> {
@@ -165,12 +135,16 @@ pub async fn count_holding(
     if fields.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let (live, translated) = match site {
-        Some(_) => (HELD_ON_SITE, HELD_TRANSLATED_ON_SITE),
-        None => (HELD, HELD_TRANSLATED),
-    };
-    gather_held(&mut *conn, live, site, item_type, fields, &mut held).await?;
-    gather_held(&mut *conn, translated, site, item_type, fields, &mut held).await?;
+    gather_held(&mut *conn, HELD, site, item_type, fields, &mut held).await?;
+    gather_held(
+        &mut *conn,
+        HELD_TRANSLATED,
+        site,
+        item_type,
+        fields,
+        &mut held,
+    )
+    .await?;
     Ok(held
         .into_iter()
         .map(|(field, items)| (field, i64::try_from(items.len()).unwrap_or(i64::MAX)))
@@ -184,7 +158,7 @@ pub async fn count_holding(
 /// When no connection is free or the values cannot be read.
 pub async fn count_holding_in(
     pool: &sqlx::PgPool,
-    site: Option<Uuid>,
+    site: Uuid,
     item_type: &str,
     fields: &[String],
 ) -> Result<BTreeMap<String, i64>> {
@@ -236,7 +210,7 @@ pub fn held_at_write_message(item_type: &str, field: &str, count: i64) -> String
 /// The refusal, or a failed lock or count.
 pub async fn refuse_dropping_held(
     conn: &mut sqlx::PgConnection,
-    site: Option<Uuid>,
+    site: Uuid,
     stored: &ItemType,
     incoming: &Value,
 ) -> Result<()> {
@@ -244,22 +218,12 @@ pub async fn refuse_dropping_held(
     if removed.is_empty() {
         return Ok(());
     }
-    let locked = match site {
-        Some(site) => {
-            sqlx::query(LOCK_ITEMS_ON_SITE)
-                .bind(&stored.type_name)
-                .bind(site)
-                .execute(&mut *conn)
-                .await
-        }
-        None => {
-            sqlx::query(LOCK_ITEMS)
-                .bind(&stored.type_name)
-                .execute(&mut *conn)
-                .await
-        }
-    };
-    locked.context("failed to lock the type's items")?;
+    sqlx::query(LOCK_ITEMS)
+        .bind(&stored.type_name)
+        .bind(site)
+        .execute(&mut *conn)
+        .await
+        .context("failed to lock the type's items")?;
     let counts = count_holding(&mut *conn, site, &stored.type_name, &removed).await?;
     for field in &removed {
         let count = counts.get(field).copied().unwrap_or(0);

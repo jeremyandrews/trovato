@@ -8,7 +8,7 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test};
-use trovato_kernel::models::{ItemType, Role};
+use trovato_kernel::models::Role;
 use uuid::Uuid;
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -38,7 +38,7 @@ impl Screen {
         let t = type_name.clone();
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = ItemType::delete(&db, &t).await;
+            let _ = common::remove_type(&db, &t).await;
         });
         let fields: Vec<_> = ["note", "budget"]
             .iter()

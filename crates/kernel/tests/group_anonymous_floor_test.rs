@@ -25,7 +25,7 @@ use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::models::{CreateItem, User};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -161,7 +161,7 @@ impl Fixture {
             .await
             .ok();
         for t in &self.types {
-            let _ = ItemType::delete(&self.db, t).await;
+            let _ = common::remove_type(&self.db, t).await;
         }
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)

@@ -28,7 +28,7 @@ use trovato_kernel::group::{
     RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, Item, ItemType};
+use trovato_kernel::models::{CreateItem, Item};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -91,7 +91,7 @@ async fn setup(
             .await
             .ok();
         for t in [&doc, &group] {
-            let _ = ItemType::delete(&db, t).await;
+            let _ = common::remove_type(&db, t).await;
         }
         let users: Vec<Uuid> = created.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")

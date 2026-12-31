@@ -33,7 +33,7 @@ use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::models::{CreateItem, User};
 use trovato_kernel::tap::UserContext;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
@@ -260,7 +260,7 @@ impl Fixture {
             .await
             .ok();
         for t in [&self.doc, &self.group_type] {
-            let _ = ItemType::delete(db, t).await;
+            let _ = common::remove_type(db, t).await;
         }
         let stage = *self.stage.lock().unwrap();
         if let Some(stage) = stage {

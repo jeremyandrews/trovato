@@ -610,9 +610,7 @@ fn group_members_are_read_from_both_background_paths() {
             .await
             .unwrap();
         groups.delete_type(&name).await.ok();
-        trovato_kernel::models::ItemType::delete(&app.db, &name)
-            .await
-            .ok();
+        common::remove_type(&app.db, &name).await.ok();
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&app.db)

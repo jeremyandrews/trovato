@@ -235,7 +235,7 @@ impl CacheKind {
                 CacheKind::Permissions
             }
             "item" | "item_revision" | "item_translation" => CacheKind::Items,
-            "item_type" => CacheKind::ContentTypes,
+            "item_type" | "site_item_type" => CacheKind::ContentTypes,
             "category" | "category_tag" | "category_tag_hierarchy" => CacheKind::Categories,
             "gather_query" => CacheKind::Gather,
             "redirect" => CacheKind::Redirects,

@@ -11,6 +11,12 @@
 //!
 //! [`super::discovery`] applies the rules where plugins are found.
 
+/// `name` without the `trovato_` a bundled plugin's name may start with, which a
+/// row's `plugin` column may leave out.
+pub fn unprefixed(name: &str) -> &str {
+    name.strip_prefix("trovato_").unwrap_or(name)
+}
+
 // --- Names the kernel uses for itself: no plugin may have one ---
 
 /// The owner of what belongs to the kernel where a plugin's name would stand:
@@ -34,6 +40,8 @@ pub const KERNEL_BATCH: &str = "__kernel_batch";
 pub const KERNEL_GATHER_EXPORT: &str = "__kernel_gather_export";
 /// The queue owner of a comment kind's deletion.
 pub const KERNEL_COMMENT_DELETE: &str = "__kernel_comment_delete";
+/// The queue owner of the search vectors an upgrade builds again.
+pub const KERNEL_SEARCH_VECTORS: &str = "__kernel_search_vectors";
 /// The visitor chat, where AI use is counted by plugin.
 pub const KERNEL_CHAT: &str = "kernel_chat";
 /// The administrators' assistant, where AI use is counted by plugin.
@@ -260,6 +268,7 @@ mod tests {
             KERNEL_BATCH,
             KERNEL_GATHER_EXPORT,
             KERNEL_COMMENT_DELETE,
+            KERNEL_SEARCH_VECTORS,
             crate::models::user::SYSTEM_ACCOUNT_NAME,
             crate::models::role::well_known::SYSTEM_MACHINE_NAME,
         ] {

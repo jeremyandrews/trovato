@@ -145,15 +145,6 @@ impl std::fmt::Display for TypeChange {
     }
 }
 
-/// The type of the import's scope with `incoming`'s machine name: the site's
-/// own on a site's host, the network's elsewhere.
-async fn stored_type(pool: &PgPool, incoming: &ItemType) -> Result<Option<ItemType>> {
-    match crate::tenant_scope::site_host_tenant() {
-        Some(site) => ItemType::find_own(pool, site, &incoming.type_name).await,
-        None => ItemType::find_network(pool, &incoming.type_name).await,
-    }
-}
-
 /// The fields of a type's `settings`, by machine name, in order.
 fn fields_by_name(settings: &Value) -> Vec<(String, Value)> {
     settings
@@ -177,14 +168,14 @@ fn fields_by_name(settings: &Value) -> Vec<(String, Value)> {
 ///
 /// When the stored type or a count of values cannot be read.
 pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec<TypeChange>> {
-    let Some(stored) = stored_type(pool, incoming).await? else {
+    let Some(stored) = ItemType::find_by_type(pool, &incoming.type_name).await? else {
         return Ok(vec![TypeChange {
             item_type: incoming.type_name.clone(),
             change: Change::NewType,
         }]);
     };
-    let site = crate::tenant_scope::site_host_tenant();
-    let mut changes = changes_between(&stored, incoming, site.is_none());
+    let site = crate::tenant_scope::write_tenant();
+    let mut changes = changes_between(&stored, incoming);
     let removed: Vec<String> = changes
         .iter()
         .filter_map(|c| match &c.change {
@@ -205,10 +196,8 @@ pub async fn item_type_changes(pool: &PgPool, incoming: &ItemType) -> Result<Vec
 }
 
 /// The changes replacing `stored` with `incoming` makes, each removed field
-/// with a count of 0 for the caller to fill in. `network`: the write is a
-/// network type's, which also replaces the kind (a site's own type keeps
-/// its kind).
-fn changes_between(stored: &ItemType, incoming: &ItemType, network: bool) -> Vec<TypeChange> {
+/// with a count of 0 for the caller to fill in.
+fn changes_between(stored: &ItemType, incoming: &ItemType) -> Vec<TypeChange> {
     let change = |change: Change| TypeChange {
         item_type: incoming.type_name.clone(),
         change,
@@ -219,7 +208,7 @@ fn changes_between(stored: &ItemType, incoming: &ItemType, network: bool) -> Vec
     declared::strip_type_settings(&mut file);
     let mut changes = Vec::new();
 
-    let mut own = vec![
+    let own = vec![
         (
             "label",
             Some(Value::from(stored.label.as_str())),
@@ -240,14 +229,12 @@ fn changes_between(stored: &ItemType, incoming: &ItemType, network: bool) -> Vec
             stored.title_label.as_deref().map(Value::from),
             incoming.title_label.as_deref().map(Value::from),
         ),
-    ];
-    if network {
-        own.push((
+        (
             "kind",
             Some(Value::from(stored.kind.as_str())),
             Some(Value::from(incoming.kind.as_str())),
-        ));
-    }
+        ),
+    ];
     for (key, from, to) in own {
         if from != to {
             changes.push(change(Change::Setting {
@@ -353,7 +340,7 @@ mod tests {
 
         let mut untitled = event(fields.clone());
         untitled.has_title = false;
-        let changes = changes_between(&stored, &untitled, true);
+        let changes = changes_between(&stored, &untitled);
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(
             changes[0].to_string(),
@@ -362,19 +349,15 @@ mod tests {
 
         let mut media = event(fields.clone());
         media.kind = "media".into();
-        let changes = changes_between(&stored, &media, true);
+        let changes = changes_between(&stored, &media);
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(
             changes[0].to_string(),
             "event: kind \"content\" becomes \"media\""
         );
-        assert!(
-            changes_between(&stored, &media, false).is_empty(),
-            "a site's own type keeps its kind"
-        );
 
         let reordered = event(json!({ "fields": [{ "field_name": "b" }, { "field_name": "a" }] }));
-        let changes = changes_between(&stored, &reordered, true);
+        let changes = changes_between(&stored, &reordered);
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(
             changes[0].to_string(),
@@ -383,7 +366,7 @@ mod tests {
 
         let added = event(json!({ "fields": [
             { "field_name": "a" }, { "field_name": "c" }, { "field_name": "b" } ] }));
-        let changes = changes_between(&stored, &added, true);
+        let changes = changes_between(&stored, &added);
         assert_eq!(
             changes.len(),
             1,

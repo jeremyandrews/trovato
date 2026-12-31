@@ -282,7 +282,7 @@ impl Menu {
                    WHERE i.tenant_id = $1 AND i.menu_name = $2 AND i.kind = 7 \
                    ORDER BY 1) AS stages, \
              ARRAY(SELECT i.title::text FROM tile_placement p JOIN item i ON i.id = p.tile_id \
-                   JOIN item_type t ON t.type = i.type \
+                   JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE \
                    WHERE p.tenant_id = $1 AND t.settings->'tile'->>'renderer' = 'menu' \
                    AND COALESCE(NULLIF(COALESCE(i.fields->'menu'->>'value', i.fields->>'menu'), ''), \
                                 'main') = $2 \
