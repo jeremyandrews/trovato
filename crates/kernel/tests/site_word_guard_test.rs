@@ -12,7 +12,8 @@
 //! 2. the admin templates and the translation template;
 //! 3. the kernel migrations after the one that did the rename;
 //! 4. the plugin manifest keys, in the parser and in every manifest;
-//! 5. `docs/`;
+//! 5. `docs/`, and the documents at the root, `UPGRADING.md` with the notes
+//!    waiting for it in `upgrading.d/` among them;
 //! 6. the kernel's, SDK's and in-tree plugins' shipped sources (a Rust file
 //!    up to its unit tests), the WIT contract, templates, scripts, deploy
 //!    and CI, and every file name under them, test files' included, so no
@@ -616,6 +617,12 @@ fn the_docs_never_call_a_site_a_blog() {
     }
     let mut all = files;
     all.extend(more);
+    // The upgrade notes waiting for UPGRADING.md. Their README is not one.
+    all.extend(
+        files_under("upgrading.d", &[".md"])
+            .into_iter()
+            .filter(|f| f != "upgrading.d/README.md"),
+    );
     fail_on("the docs", &scan(&all));
 }
 

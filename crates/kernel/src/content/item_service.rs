@@ -195,6 +195,10 @@ pub(super) struct ItemServiceInner {
     /// ([`crate::theme::uploads`]). Set once at startup; a service built
     /// without it serves no file for a theme.
     theme: std::sync::OnceLock<Arc<crate::theme::ThemeEngine>>,
+    /// The arguments each gather declares, by query id, which a page builder
+    /// gather reference's `args` are checked against on save (B540). Set once
+    /// by `AppState`; a service built without it checks no argument names.
+    gather_arguments: std::sync::OnceLock<GatherArguments>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -743,6 +747,13 @@ impl From<moderation::Refusal> for WriteDenied {
     }
 }
 
+/// The arguments a gather declares, by its query id, for a writer: `None`
+/// when no gather has that id or the writer may not run it, alike, so a
+/// save tells nothing of a gather the writer may not see
+/// ([`ItemService::set_gather_arguments`]).
+pub type GatherArguments =
+    Arc<dyn Fn(&str, &UserContext) -> Option<std::collections::BTreeSet<String>> + Send + Sync>;
+
 /// A write refused because a page builder field holds a page the component
 /// registry does not accept: an unknown component, a value outside its
 /// field's type or limits, an image without alt text.
@@ -1108,6 +1119,7 @@ impl ItemService {
                 path_gate: std::sync::OnceLock::new(),
                 file_storage: std::sync::OnceLock::new(),
                 theme: std::sync::OnceLock::new(),
+                gather_arguments: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -1125,6 +1137,15 @@ impl ItemService {
             .view_counter
             .record(&self.inner.pool, item_id)
             .await
+    }
+
+    /// Set what a gather reference's `args` are checked against on save: the
+    /// arguments each gather declares, `None` for a gather that does not
+    /// exist.
+    pub fn set_gather_arguments(&self, lookup: GatherArguments) {
+        if self.inner.gather_arguments.set(lookup).is_err() {
+            warn!("gather arguments were already set; keeping the first lookup");
+        }
     }
 
     /// Validate saved pages against `components` (the standard set plus the
@@ -1381,8 +1402,25 @@ impl ItemService {
             let Some(value) = value.filter(|value| !value.is_null()) else {
                 continue;
             };
-            for error in registry.validate_page(value) {
+            let errors = registry.validate_page(value);
+            let valid = errors.is_empty();
+            for error in errors {
                 refused.push((name.clone(), error));
+            }
+            // A valid page's gather arguments, against the gathers the
+            // writer may run and this type's fields.
+            if valid && let Some(declared) = self.inner.gather_arguments.get() {
+                let item_fields: Vec<&str> =
+                    definitions.iter().map(|d| d.field_name.as_str()).collect();
+                let declared = |id: &str| declared(id, user);
+                for error in super::page_builder::gather_argument_errors(
+                    value,
+                    &registry,
+                    &declared,
+                    &item_fields,
+                ) {
+                    refused.push((name.clone(), error));
+                }
             }
         }
         if refused.is_empty() {
@@ -8216,13 +8254,13 @@ impl ItemService {
                     Ok(true) => {
                         outcome.revisions += 1;
                         self.invalidate(item_id);
-                        self.audit(
+                        let row = self.audit(
                             "delete_revision",
                             item_id,
                             Some(&system),
                             serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
-                        )
-                        .await;
+                        );
+                        crate::tenant_scope::for_job(site, row).await;
                     }
                     Ok(false) => failed_revisions.push(revision_id),
                     Err(error) => {

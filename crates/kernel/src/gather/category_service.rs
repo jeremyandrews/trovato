@@ -148,20 +148,10 @@ impl CategoryService {
 
     /// Delete a category.
     pub async fn delete_category(&self, id: &str) -> Result<bool> {
-        // Its tags go with it: each is announced deleted.
-        let tags: Vec<Uuid> = if super::term_taps::delete_wanted() {
-            sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1")
-                .bind(id)
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            Vec::new()
-        };
-        let deleted = Category::delete(&self.pool, id).await?;
+        // Its tags go with it, in the same transaction, each as a tag delete
+        // takes one, and each is announced deleted.
+        let deleted = Tag::delete_category(&self.pool, id).await?.is_some();
         if deleted {
-            for tag in tags {
-                super::term_taps::deleted(tag).await;
-            }
             if crate::tenant_scope::tenant().is_some() {
                 self.category_cache.invalidate_all();
                 self.tag_cache.invalidate_all();
@@ -208,7 +198,7 @@ impl CategoryService {
 
     /// The terms of `vocabularies` whose name starts with `prefix`, ignoring
     /// case, ordered by name, at most `limit`: what a term reference field's
-    /// autocomplete offers. Reads each vocabulary's cached term list.
+    /// autocomplete offers. One range of `idx_item_tag_prefix` per vocabulary.
     pub async fn search_tags(
         &self,
         vocabularies: &[String],
@@ -219,14 +209,25 @@ impl CategoryService {
         if prefix.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        // Each vocabulary's first `limit` by label: one range of its prefix
+        // index, then the best of them all.
         let mut found = Vec::new();
         for vocabulary in vocabularies {
-            found.extend(
-                self.list_tags(vocabulary)
+            for t in
+                crate::content::tag_kind::tags_by_prefix_in(&self.pool, vocabulary, &prefix, limit)
                     .await?
-                    .into_iter()
-                    .filter(|t| t.label.to_lowercase().starts_with(&prefix)),
-            );
+            {
+                found.push(Tag {
+                    id: t.id,
+                    category_id: t.category_id,
+                    label: t.label,
+                    description: t.description,
+                    slug: t.slug,
+                    weight: t.weight,
+                    created: t.created,
+                    changed: t.changed,
+                });
+            }
         }
         found.sort_by(|a, b| {
             a.label
@@ -246,7 +247,8 @@ impl CategoryService {
         Tag::list_with_depth(&self.pool, category_id).await
     }
 
-    /// Create a new tag.
+    /// Create a new tag: a tag item ([`Tag::create`]), which plugins hear of
+    /// through `tap_categories_term_insert`.
     pub async fn create_tag(&self, input: CreateTag) -> Result<Tag> {
         let category_id = input.category_id.clone();
         let tag = Tag::create(&self.pool, input).await?;
@@ -262,26 +264,29 @@ impl CategoryService {
         Ok(tag)
     }
 
-    /// Update a tag.
+    /// Update a tag ([`Tag::update`]): `tap_categories_term_update` runs
+    /// once, after the write.
     pub async fn update_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
-        let tag = self.write_tag(id, input).await?;
-        if let Some(ref t) = tag {
-            super::term_taps::updated(&self.pool, t).await;
-        }
-        Ok(tag)
+        let Some(tag) = Tag::update(&self.pool, id, input).await? else {
+            return Ok(None);
+        };
+        self.announce_change(&tag).await;
+        Ok(Some(tag))
     }
 
     /// Update a tag and, with `parent_ids`, set its parents too, as one
     /// change: `tap_categories_term_update` runs once, after both writes.
     /// Parents are left as they are for a tag this request may not
-    /// re-parent ([`Self::set_parents`]).
+    /// re-parent ([`Self::set_parents`]). A re-parent refused after the
+    /// fields were stored reports its error, and the stored change is
+    /// announced.
     pub async fn update_tag_with_parents(
         &self,
         id: Uuid,
         input: UpdateTag,
         parent_ids: Option<&[Uuid]>,
     ) -> Result<Option<Tag>> {
-        let Some(tag) = self.write_tag(id, input).await? else {
+        let Some(tag) = Tag::update(&self.pool, id, input).await? else {
             return Ok(None);
         };
         if let Some(parent_ids) = parent_ids {
@@ -289,61 +294,42 @@ impl CategoryService {
                 if let Err(e) = Tag::set_parents(&self.pool, id, parent_ids).await {
                     // The fields were stored: that change is announced, and
                     // the failed re-parent reported.
+                    self.invalidate_cache(&tag.category_id);
                     super::term_taps::updated(&self.pool, &tag).await;
                     return Err(e);
                 }
-                self.invalidate_cache(&tag.category_id);
             } else {
                 tracing::warn!(%id, "tag parents not set: not this site's tag");
             }
         }
-        super::term_taps::updated(&self.pool, &tag).await;
-        Ok(Some(tag))
-    }
-
-    /// [`Self::update_tag`] without its tap.
-    async fn write_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
-        // Get current tag to know which category cache to invalidate
-        let current = Tag::find_by_id(&self.pool, id).await?;
-        let tag = Tag::update(&self.pool, id, input).await?;
-
-        if let Some(ref c) = current {
-            self.invalidate_cache(&c.category_id);
+        // Read again: a re-parent changes the tag too.
+        let tag = Tag::find_by_id(&self.pool, id).await?;
+        if let Some(tag) = &tag {
+            self.announce_change(tag).await;
         }
-        if let Some(ref t) = tag {
-            self.audit(
-                "update",
-                "tag",
-                id,
-                serde_json::json!({ "category": t.category_id, "label": t.label }),
-            )
-            .await;
-        }
-
         Ok(tag)
     }
 
-    /// Delete a tag.
+    /// After a change of `tag`, as stored now: its category's cache cleared,
+    /// `tap_categories_term_update` sent and the change audited.
+    async fn announce_change(&self, tag: &Tag) {
+        self.invalidate_cache(&tag.category_id);
+        super::term_taps::updated(&self.pool, tag).await;
+        self.audit(
+            "update",
+            "tag",
+            tag.id,
+            serde_json::json!({ "category": tag.category_id, "label": tag.label }),
+        )
+        .await;
+    }
+
+    /// Delete a tag ([`Tag::delete`]): its children lose it as a parent, and
+    /// plugins hear of the delete and of each child's change.
     pub async fn delete_tag(&self, id: Uuid) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
-        // Its children lose it as a parent: each is announced changed.
-        let children: Vec<Uuid> = if super::term_taps::update_wanted() {
-            sqlx::query_scalar("SELECT tag_id FROM category_tag_hierarchy WHERE parent_id = $1")
-                .bind(id)
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            Vec::new()
-        };
         let deleted = Tag::delete(&self.pool, id).await?;
-        if deleted {
-            super::term_taps::deleted(id).await;
-            for child in children {
-                super::term_taps::updated_id(&self.pool, child).await;
-            }
-        }
-
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
             if deleted {

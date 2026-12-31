@@ -2163,6 +2163,24 @@ impl CronService {
             _ => {}
         }
 
+        // Give audit rows that name no site theirs, where it is certain
+        // (BG57s26), a bounded number per run.
+        match bounded(
+            "audit_rows_placed",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.audit_rows_placed(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "gave older audit rows their site");
+                tasks_run.push(format!("audit_rows_placed: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to give older audit rows their site"),
+            _ => {}
+        }
+
         // Dispatch tap_cron to all plugins that implement it
         if let Some(ref dispatcher) = self.tap_dispatcher {
             let expected = dispatcher.registry().handler_count("tap_cron");

@@ -132,6 +132,17 @@ impl JoinableTable {
     }
 }
 
+/// The table or view a joinable name is read from. `category_tag` keeps its
+/// name in a gather, but its tags are items since BG11 part 13: the name reads
+/// `category_tag_rows`, the tag items and the workflow stages under the old
+/// columns. (`category_tag_hierarchy` is a view of that name.)
+pub fn sql_table(name: &str) -> &str {
+    match name {
+        "category_tag" => "category_tag_rows",
+        other => other,
+    }
+}
+
 /// The seven tables joinable before the registry existed.
 const BUILT_IN: &[&str] = &[
     "item",

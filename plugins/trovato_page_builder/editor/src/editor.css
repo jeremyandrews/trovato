@@ -47,3 +47,7 @@
 [data-puck-dragging] * {
   user-select: none !important;
 }
+/* Puck's inputs set a white background and no text colour, so under a dark
+   site scheme their text inherits the page's light colour, about 1.2:1 on
+   white (WCAG 1.4.3): they take Puck's own text colour. */
+.pb-editor [class*="_Input-input_"] { color: var(--puck-color-black, #000); }

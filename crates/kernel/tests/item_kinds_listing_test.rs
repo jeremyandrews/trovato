@@ -313,6 +313,7 @@ fn gather_over_stamp(seed: &Seed, id: &str, kinds: Option<Vec<&str>>) -> GatherQ
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,
@@ -2203,16 +2204,19 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
         let owned = category.clone();
         common::defer_cleanup(move || async move {
             for sql in [
-                "DELETE FROM category_tag WHERE category_id = $1",
+                "DELETE FROM item WHERE category_id = $1",
                 "DELETE FROM category WHERE id = $1",
             ] {
                 let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
             }
         });
         let slug = format!("slug-{category}");
+        // The term is the tag item itself since BG11 part 13: it is put in
+        // the category, with its slug, unpublished, so that only the
+        // administrator may see it (a published tag is everyone's to see).
         sqlx::query(
-            "INSERT INTO category_tag (id, category_id, label, slug, weight, created, changed) \
-             VALUES ($1, $2, 'k5b term', $3, 0, 1, 1)",
+            "UPDATE item SET category_id = $2, status = 0, \
+             fields = fields || jsonb_build_object('slug', $3::text) WHERE id = $1",
         )
         .bind(tag)
         .bind(&category)

@@ -92,7 +92,7 @@
 //! change through an edit to the item, which is the same write that bumps
 //! `changed`, so `changed` already stands in for them exactly. An author's
 //! account name and a term's label are edited on a different row (`users`,
-//! `category_tag`) that an entry's `changed` knows nothing about, which is
+//! a tag item) that an entry's `changed` knows nothing about, which is
 //! what B172 fixed: the author name actually fetched for the entry goes into
 //! the hash, and so does each printed term's id and label, read in one
 //! batched query for the whole response before the `304` check (never one
@@ -1238,7 +1238,7 @@ async fn load_term_labels(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, Strin
         return HashMap::new();
     }
     let rows: Result<Vec<(Uuid, String)>, _> =
-        sqlx::query_as("SELECT id, label FROM category_tag WHERE id = ANY($1)")
+        sqlx::query_as("SELECT id, label FROM category_tag_rows WHERE id = ANY($1)")
             .bind(ids)
             .fetch_all(state.db())
             .await;
@@ -2629,7 +2629,7 @@ mod tests {
         );
     }
 
-    /// A term's label lives on `category_tag`, not on the item, so relabelling
+    /// A term's label lives on its tag item, not on the entry, so relabelling
     /// one moves neither the entry's `changed` nor its term ids: the label
     /// itself has to be in the hash.
     #[test]

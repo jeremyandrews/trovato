@@ -80,7 +80,7 @@ Run after a bump; takes no arguments, because there is nothing to tell it that
 | `docs/RELEASING.md` | the worked `git tag` example |
 | `SECURITY.md` | the supported-versions table |
 | `.github/ISSUE_TEMPLATE/config.yml` | the line naming the current release |
-| `crates/kernel/src/release.rs`, `Dockerfile` | the releases before this one (from the tags), the rollback floors (from `UPGRADING.md`), and the image labels |
+| `crates/kernel/src/release.rs`, `Dockerfile` | the releases before this one (from the tags), the rollback floors (from `UPGRADING.md` and `upgrading.d/`), and the image labels |
 | `AGENTS.md` | the kernel version and plugin API lines of the generated facts block |
 
 In the Markdown files the generated text sits between a `version:begin` and a
@@ -107,9 +107,10 @@ to leave as literals.
 
 ## Still a human act
 
-`CHANGELOG.md` gets a new section per release, and `UPGRADING.md` closes its
-`## Unreleased` heading when the release has operator notes. Both are writing,
-not bookkeeping, and neither is generated.
+`CHANGELOG.md` gets a new section per release. `scripts/upgrading-fold.sh` moves
+the notes of `upgrading.d/` into `UPGRADING.md`, and when the release has
+operator notes, its `## vX.Y.Z` heading is written above them there. Both are
+writing, not bookkeeping, and neither is generated.
 
 ## Deliberately not the project version
 
