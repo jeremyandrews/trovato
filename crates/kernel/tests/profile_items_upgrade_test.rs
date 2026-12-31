@@ -895,7 +895,10 @@ fn a_list_left_behind_is_put_right(own: bool, named: bool, upgraded: bool) {
         )
         .await;
         let found = texts(db, &check_query("profile")).await;
-        assert_eq!(found.len(), 1 + usize::from(named), "{what}: {found:?}");
+        // The item that is open is named beside what is to be put right.
+        assert_eq!(found.len(), 2 + usize::from(named), "{what}: {found:?}");
+        let open = |row: &String| row.contains("does not list") && row.contains("people");
+        assert!(found.iter().any(open), "{found:?}");
         assert!(found.iter().any(|row| row.contains("club")), "{found:?}");
         if upgraded {
             migrate(db, None).await.expect("the upgrade goes on");
@@ -964,4 +967,145 @@ fn a_main_sites_list_is_put_right_after_the_upgrade() {
 #[test]
 fn a_sites_list_is_put_right_after_the_upgrade() {
     a_list_left_behind_is_put_right(true, false, true);
+}
+
+/// A group of the type `kind` on `site` that holds one item of the type `holds`.
+fn a_group(site: Uuid, kind: &str, holds: &str) -> String {
+    let (group, item) = (Uuid::now_v7(), Uuid::now_v7());
+    let nobody = Uuid::nil();
+    format!(
+        "INSERT INTO item (id, type, title, author_id, created, changed, tenant_id) \
+         VALUES ('{group}', '{kind}', 'Group', '{nobody}', 1, 1, '{site}'), \
+                ('{item}', '{holds}', 'Held', '{nobody}', 1, 1, '{site}'); \
+         INSERT INTO group_relationship \
+             (id, group_id, kind, target_type, target_id, created, tenant_id) \
+         VALUES (gen_random_uuid(), '{group}', 'content', 'item', '{item}', 1, '{site}')"
+    )
+}
+
+/// What a group type of the network lists, in order.
+const LISTED: &str = "SELECT v ->> 'item_type' FROM group_type, \
+     jsonb_array_elements(config -> 'content_types') v WHERE machine_name = 'club' ORDER BY 1";
+
+/// An older copy of the script gave the types of two sites two names, and left
+/// the old one in what a group type of the network holds. Each run puts its own
+/// name beside what is there; the old name, and the line of the query that finds
+/// what is open, stay until the last.
+fn two_new_names_are_both_listed(upgraded: bool) {
+    run_test(async move {
+        let (scratch, one, two) = two_sites(PROFILES).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "club", "profile")).await;
+        run(db, &a_type(None, "club")).await;
+        for (site, name) in [(one, "people"), (two, "members")] {
+            run(db, &a_type(Some(site), name)).await;
+            run(db, &a_group(site, "club", name)).await;
+        }
+        if upgraded {
+            migrate(db, None).await.expect("the upgrade");
+        }
+        let open = texts(db, &check_query("profile")).await.join("\n");
+        for name in ["club", "people", "members"] {
+            assert!(open.contains(name), "{name}: {open}");
+        }
+        run(db, &rename("profile", "people", "one")).await;
+        assert_eq!(texts(db, LISTED).await, ["people", "profile"]);
+        let open = texts(db, &check_query("profile")).await.join("\n");
+        assert!(
+            open.contains("members") && !open.contains("people"),
+            "{open}"
+        );
+        run(db, &rename("profile", "members", "two")).await;
+        assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+        assert!(texts(db, &check_query("profile")).await.is_empty());
+    });
+}
+
+#[test]
+fn two_new_names_are_both_listed_before_the_upgrade() {
+    two_new_names_are_both_listed(false);
+}
+
+#[test]
+fn two_new_names_are_both_listed_after_the_upgrade() {
+    two_new_names_are_both_listed(true);
+}
+
+/// A group type of the network that was for the groups of two types, which an
+/// older copy of the script gave two names, can have one of them only: the script
+/// stops, names both and says what to do, and the notes' statement does it.
+#[test]
+fn a_group_type_of_types_with_two_new_names_is_not_given_to_one() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(PROFILES).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "profile", "page")).await;
+        for (site, name) in [(one, "people"), (two, "members")] {
+            run(db, &a_type(Some(site), name)).await;
+            run(db, &a_group(site, name, "page")).await;
+        }
+        let open = texts(db, &check_query("profile")).await.join("\n");
+        for name in ["profile", "people", "members"] {
+            assert!(open.contains(name), "{name}: {open}");
+        }
+        let was = all_of_it(db).await;
+        for (new, site) in [("people", "one"), ("members", "two"), ("people", "")] {
+            let told = attempt(db, &rename("profile", new, site))
+                .await
+                .expect_err("one name for two");
+            for name in [
+                "\"people\" of the site \"one\"",
+                "\"members\" of the site \"two\"",
+            ] {
+                assert!(told.contains(name), "{told}");
+            }
+            assert_eq!(all_of_it(db).await, was, "nothing is changed");
+        }
+        let notes = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+        let copy = notes
+            .split("```sql\n")
+            .find(|sql| sql.starts_with("INSERT INTO group_type"))
+            .and_then(|sql| sql.split("```").next())
+            .expect("the statement that copies a group type");
+        run(db, &copy.replace("OTHER_NAME", "members")).await;
+        run(db, &rename("profile", "people", "one")).await;
+        assert_eq!(
+            texts(db, "SELECT machine_name FROM group_type ORDER BY 1").await,
+            ["members", "people"]
+        );
+        assert!(texts(db, &check_query("profile")).await.is_empty());
+    });
+}
+
+/// The three lines are edited by hand, or by replacing them: nothing else in the
+/// script has their text.
+#[test]
+fn the_scripts_own_words_hold_no_line_to_edit() {
+    let path = common::project_root().join("scripts/upgrade/rename-translation-type.sql");
+    let script = std::fs::read_to_string(path).unwrap();
+    for line in ["rename.old =", "rename.new =", "rename.site ="] {
+        assert_eq!(script.matches(line).count(), 1, "{line}");
+    }
+}
+
+/// On 0.107.0, the first release the notes give the script for, whose types have
+/// no kind yet: the query and the script both run.
+#[test]
+fn the_script_works_on_the_first_release_it_is_for() {
+    run_test(async {
+        let (scratch, one, _) = two_sites("_item_kinds.sql").await;
+        let db = scratch.pool();
+        for (site, new, of) in [(Some(one), "people", "one"), (None, "rooms", "")] {
+            for old in ["profile", "translation"] {
+                let no_kind = a_type(site, old)
+                    .replace(", kind)", ")")
+                    .replace(", 'content')", ")");
+                run(db, &no_kind).await;
+                run(db, &a_group_type(site, old, "page")).await;
+                assert!(!texts(db, &check_query(old)).await.is_empty(), "{old}");
+                run(db, &rename(old, &format!("{new}_{old}"), of)).await;
+                assert!(texts(db, &check_query(old)).await.is_empty(), "{old}");
+            }
+        }
+    });
 }

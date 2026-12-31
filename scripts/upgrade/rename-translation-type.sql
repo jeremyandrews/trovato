@@ -38,11 +38,15 @@ DECLARE
     of   CONSTANT TEXT := current_setting('rename.site');
     site UUID;  -- NULL: the main site's type, so every site's rows and copies
     n    BIGINT;
-    -- `old` is the kernel's own type already, so no site's to rename.
-    kernels CONSTANT BOOLEAN := EXISTS (SELECT 1 FROM item_type WHERE type = old AND kind <> 'content');
+    -- `old` is the kernel's own type already, so no site's to rename. (0.107.0 has
+    -- no kinds.)
+    kernels CONSTANT BOOLEAN := EXISTS (
+        SELECT 1 FROM item_type t WHERE type = old AND to_jsonb(t) ->> 'kind' <> 'content');
     old_here BOOLEAN;  -- the type has its old name here
     left_behind BOOLEAN;  -- it has the new one, and a group type has or lists the old one
     whose TEXT;
+    several BOOLEAN;
+    waiting TEXT[];  -- the group types that go on listing the old name
 BEGIN
     IF old NOT IN ('translation', 'profile') THEN
         RAISE EXCEPTION 'this renames a type named "translation" or "profile", not "%"', old;
@@ -62,7 +66,7 @@ BEGIN
     IF site IS NOT NULL
        AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
        AND ((NOT kernels AND EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND tenant_id <> site))
-            OR EXISTS (SELECT 1 FROM item_type WHERE type = old AND kind = 'content')) THEN
+            OR (NOT kernels AND EXISTS (SELECT 1 FROM item_type WHERE type = old))) THEN
         RAISE EXCEPTION 'the group type "%" is the network''s and governs the groups of other sites too: renamed for the site "%" alone, its groups there or those of the others would lose their rules', old, of
             USING HINT = 'Rename or delete the type of that name on the other sites by hand first, with their groups in mind; nothing was changed.';
     END IF;
@@ -76,8 +80,25 @@ BEGIN
             JOIN tenant t ON t.id = s.tenant_id WHERE s.type = new AND s.tenant_id <> site) o(w);
         IF whose IS NOT NULL THEN
             RAISE EXCEPTION 'the group type "%" is the network''s and would govern the groups of a type "%" that is not the one renamed here, of %', old, new, whose
-                USING HINT = 'Choose a new name that no other site has. Where an earlier copy of this script gave the types of several sites this name, and the group type was for all of them, run this one for the main site (rename.site = ''''). Nothing was changed.';
+                USING HINT = 'Choose a new name that no other site has. Where an earlier copy of this script gave the types of several sites this name, and the group type was for all of them, run this one for the main site, with nothing between the quotes of the site''s line. Nothing was changed.';
         END IF;
+    END IF;
+    -- Nor can it go with one type where earlier copies gave the types it was for
+    -- several names: groups of each have no group type now.
+    SELECT string_agg(DISTINCT format('"%s" of %s', i.type, CASE WHEN t.is_main THEN 'the main site'
+               ELSE format('the site "%s"', t.machine_name) END), ', '), bool_or(i.type <> new)
+        INTO whose, several
+        FROM group_type g
+        JOIN item i ON i.tenant_id = COALESCE(g.tenant_id, i.tenant_id) AND i.type <> old
+        JOIN (SELECT id, machine_name, id = '0193a5a0-0001-7000-8000-000000000001' FROM tenant) t(id, machine_name, is_main)
+            ON t.id = i.tenant_id
+        WHERE g.machine_name = old AND (site IS NULL OR g.tenant_id IS NULL OR g.tenant_id = site)
+          AND EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
+          AND NOT EXISTS (SELECT 1 FROM group_type o WHERE o.machine_name = i.type
+                          AND (o.tenant_id IS NULL OR o.tenant_id = i.tenant_id));
+    IF several THEN
+        RAISE EXCEPTION 'the group type "%" can be renamed to "%" only, and there are groups with no group type of the types %', old, new, whose
+            USING HINT = 'Give each of the other types a copy of the group type under its own name first, as UPGRADING.md says under "Types renamed to several names", then run this again. Nothing was changed.';
     END IF;
     -- An earlier copy of this script renamed the type, and left the group type, or
     -- the old name in what a group type holds: that alone is done, below.
@@ -223,9 +244,24 @@ BEGIN
     END IF;
 
     -- What the group types hold. One of the network goes on listing the old name
-    -- while another site has a type of it, with the new one beside it, or its
-    -- groups here lose what they hold; one that lists both when the last such type
-    -- goes keeps the new.
+    -- while another site has a type of it, or has items in its groups of a type it
+    -- does not list, which an earlier copy of this script may have renamed: the new
+    -- name comes beside it, or the groups here lose what they hold. One that lists
+    -- both when the last such type is done keeps the new.
+    SELECT string_agg(DISTINCT format('"%s" of the site "%s"', i.type, t.machine_name), ', '),
+           array_agg(DISTINCT g.machine_name::text)
+        INTO whose, waiting
+        FROM group_type g
+        JOIN item o ON o.type = g.machine_name
+        JOIN group_relationship r ON r.group_id = o.id AND r.kind = 'content'
+        JOIN item i ON i.id = r.target_id AND i.type NOT IN (old, new)
+        JOIN tenant t ON t.id = i.tenant_id
+        WHERE g.tenant_id IS NULL
+          AND g.config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
+          AND NOT g.config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', i.type));
+    IF whose IS NOT NULL THEN
+        RAISE NOTICE 'group types go on listing "%" for the items in their groups of the types %: run this for each that was renamed from it, or take "%" off the list when none was', old, whose, old;
+    END IF;
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (
             SELECT jsonb_agg(CASE WHEN v ->> 'item_type' = old
                 THEN jsonb_set(v, '{item_type}', to_jsonb(new)) ELSE v END ORDER BY i)
@@ -233,18 +269,17 @@ BEGIN
             WHERE v ->> 'item_type' <> old
                OR NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new))))
         WHERE config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
+          AND (tenant_id IS NOT NULL OR machine_name <> ALL (COALESCE(waiting, '{}')))
           AND (site IS NULL OR tenant_id = site
                OR (tenant_id IS NULL AND (kernels OR NOT EXISTS (
                    SELECT 1 FROM site_item_type WHERE type = old
                    UNION ALL SELECT 1 FROM item_type WHERE type = old))));
-    IF site IS NOT NULL THEN
-        UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
-                SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
-                FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
-            WHERE tenant_id IS NULL
-              AND config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
-              AND NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new));
-    END IF;
+    UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
+            SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
+            FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
+        WHERE tenant_id IS NULL
+          AND config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
+          AND NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new));
     IF left_behind THEN
         RAISE NOTICE 'the group types that had or listed "%" have "%" now, as the type has already', old, new;
         RETURN;

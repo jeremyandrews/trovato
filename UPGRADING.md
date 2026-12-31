@@ -40,23 +40,44 @@ own with that name. The migrations before it are already in the database then, a
 the new release does not start until the rest have run. This finds such a type:
 
 ```sql
-SELECT 'item type' AS what, 'network' AS owner, type, label FROM item_type WHERE type = 'profile'
+SELECT 'item type' AS what, 'network' AS owner, i.type, i.label FROM item_type i
+WHERE i.type = 'profile' AND COALESCE(to_jsonb(i) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT 'item type', t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'profile'
+JOIN tenant t ON t.id = s.tenant_id
+WHERE s.type = 'profile' AND COALESCE(to_jsonb(s) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT 'group type', COALESCE(t.machine_name, 'network'), g.machine_name, g.label
 FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
 WHERE g.machine_name = 'profile'
-   OR g.config -> 'content_types' @> '[{"item_type": "profile"}]';
+   OR g.config -> 'content_types' @> '[{"item_type": "profile"}]'
+UNION ALL
+SELECT DISTINCT 'groups with no group type', t.machine_name, i.type, ''
+FROM item i JOIN tenant t ON t.id = i.tenant_id
+WHERE EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM group_type g WHERE g.machine_name = i.type
+                  AND (g.tenant_id IS NULL OR g.tenant_id = i.tenant_id))
+UNION ALL
+SELECT DISTINCT 'items a group type does not list', t.machine_name, i.type, g.machine_name
+FROM group_relationship r JOIN item i ON i.id = r.target_id JOIN tenant t ON t.id = i.tenant_id
+JOIN item o ON o.id = r.group_id
+JOIN group_type g ON g.machine_name = o.type AND (g.tenant_id IS NULL OR g.tenant_id = o.tenant_id)
+WHERE r.kind = 'content' AND NOT COALESCE(g.config -> 'content_types', '[]')
+      @> jsonb_build_array(jsonb_build_object('item_type', i.type));
 ```
 
 A group type has the name of the item type of its groups, so the two are renamed
 together, by one run of the script, and so is the name in the list of what other group
 types hold. Where the main site has a type of the name, one run for the main site
-renames the types of that name on the other sites with it, as they are copies of it. A
-group type printed with no item type was left behind by an earlier rename, and what is
-private in it is open: run the script with the names of that rename.
+renames the types of that name on the other sites with it, as they are copies of it.
+
+A group type printed with no item type was left behind by an earlier rename, and what
+is private in it is open: run the script with the names of that rename. The last two
+kinds of line name what follows no group's rules now: groups whose type has no group
+type, and items of a type that the group type of their group does not list. Where
+several sites renamed such a type, read
+[Types renamed to several names](#types-renamed-to-several-names) before you run the
+script again. The query says the same after the upgrade.
 
 When this prints nothing, you have nothing to do. Otherwise rename the type with the
 script that renames a type `translation`, as [below](#renaming-the-type) in every step,
@@ -944,15 +965,30 @@ release does not start until the rest have run. No content is lost, but the site
 is down until you have renamed the type.
 
 ```sql
-SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+SELECT 'network' AS owner, i.type, i.label FROM item_type i
+WHERE i.type = 'translation' AND COALESCE(to_jsonb(i) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation'
+JOIN tenant t ON t.id = s.tenant_id
+WHERE s.type = 'translation' AND COALESCE(to_jsonb(s) ->> 'kind', 'content') = 'content'
 UNION ALL
 SELECT COALESCE(t.machine_name, 'network'), g.machine_name, 'group type: ' || g.label
 FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
 WHERE g.machine_name = 'translation'
-   OR g.config -> 'content_types' @> '[{"item_type": "translation"}]';
+   OR g.config -> 'content_types' @> '[{"item_type": "translation"}]'
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'groups with no group type'
+FROM item i JOIN tenant t ON t.id = i.tenant_id
+WHERE EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM group_type g WHERE g.machine_name = i.type
+                  AND (g.tenant_id IS NULL OR g.tenant_id = i.tenant_id))
+UNION ALL
+SELECT DISTINCT t.machine_name, i.type, 'items not listed by the group type: ' || g.machine_name
+FROM group_relationship r JOIN item i ON i.id = r.target_id JOIN tenant t ON t.id = i.tenant_id
+JOIN item o ON o.id = r.group_id
+JOIN group_type g ON g.machine_name = o.type AND (g.tenant_id IS NULL OR g.tenant_id = o.tenant_id)
+WHERE r.kind = 'content' AND NOT COALESCE(g.config -> 'content_types', '[]')
+      @> jsonb_build_array(jsonb_build_object('item_type', i.type));
 ```
 
 When this prints nothing, you have nothing to do. Otherwise rename the type, as
@@ -965,7 +1001,8 @@ types**, and the query prints a group type and no item type, the groups of that 
 or the renamed items in groups that list the old one, follow no group's rules now, so
 what is private is open to everybody with `access content`. Run the script of this
 release with the same names, also after the upgrade: it puts the group types right and
-leaves the rest alone.
+leaves the rest alone. When sites gave their types different names, first read
+[Types renamed to several names](#types-renamed-to-several-names).
 
 **What changed:** the kernel adds the item kind and the item type `translation`,
 where the words of an item in another language will be kept. No translation has
@@ -995,8 +1032,8 @@ their translations and their addresses are kept.
    new name: search weights, lenses and ingest mappings are kept once for all sites,
    and stay as the first run wrote them. Where a group type of the network governs
    groups of the old name on another site too, or would govern those of a type with
-   the new name there, or the new name is taken by a group type, it stops, says so
-   and changes nothing.
+   the new name there, or was for types that have several new names already, or the new
+   name is taken by a group type, it stops, says so and changes nothing.
 3. Run `trovato cache clear`, when the site is running.
 4. Ask what still names the type, and correct it by hand: a listing that filters on
    it, a block on a page, a change waiting in a stage. A line may also be the same
@@ -1059,6 +1096,31 @@ replacement is ready.
 wants still answers the same, but no longer uses the indexes that serve listings
 (by date, title, fields, search text or author), because those leave translations
 out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
+
+### Types renamed to several names
+
+An older copy of the script may have given the types of two sites two names, while one
+group type of the network was for both. **Before you run the script again, check every
+site where it was run**: write down the new name each site chose, and look for each in
+what the query above prints. A site whose groups are empty is not printed.
+
+- **A group type that only lists the old name** gets each new name beside the others:
+  run the script once for each site, with that site's new name. The old name stays on
+  the list, and the query goes on printing the group type, until the last is done. If
+  an item it waits for never had the old name, take the old name off the list yourself.
+- **A group type that has the old name** can take one new name only. The script stops,
+  names every type whose groups have no group type, and changes nothing. Give each of
+  the other types a copy of the group type under its own name, as below, and then run
+  the script for the one that is left.
+
+This makes the copy. Put the type's new name for `OTHER_NAME`, and `translation` for
+`profile` where that is the old name:
+
+```sql
+INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id)
+SELECT 'OTHER_NAME', label, config, created, changed, tenant_id
+FROM group_type WHERE machine_name = 'profile';
+```
 
 ## The development database role is not a superuser
 
