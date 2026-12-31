@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 136 tables: 92 site, 22 both, 22 operator (catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 53 of them carry an
+**Counts.** 137 tables: 92 site, 23 both, 22 operator (comment_link_name, BG11 part 10; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 53 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 S4 closed V6 and S5 closed V7, so 27 are open.
@@ -171,6 +171,7 @@ S4 closed V6 and S5 closed V7, so 27 are open.
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `comment_link_name` | both | `tenant_id` | `tenant_id` | - | the names a comment type has used for links, `NULL` for the type every site reads; a trigger on both type tables writes and reads it, so a move writes the names before the types (BG11 part 10) |
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |

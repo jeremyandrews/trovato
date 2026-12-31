@@ -12,7 +12,6 @@
 //! says nothing. A comment is of the type its item's type named when it was
 //! written, and stays of it.
 
-use anyhow::Context;
 use serde_json::{Map, Value, json};
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
@@ -104,70 +103,13 @@ pub fn definitions_problem(definitions: &[FieldDefinition]) -> Option<String> {
         })
 }
 
-/// A comment type was to get a field that is no `Link` under a name its comments
-/// still hold links to items by. Whoever reads the field would be shown them, and
-/// nothing decides who may see the items.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Comments still hold links under the name {0}, from an earlier field. Choose another name for \
-     the new field."
-)]
-pub struct LinksLeft(String);
-
-/// The first of the names `$3` by which a comment of the type `$1`, now or in a
-/// past version, holds a link to an item, alone or in a list: of the comments of
-/// site `$2`, or, for none, of every site that reads the shared type.
-const LINKS_LEFT_SQL: &str = "SELECT f.name FROM unnest($3::text[]) AS f(name) WHERE EXISTS ( \
-       SELECT 1 FROM item i WHERE i.type = $1 AND i.kind = 1 \
-         AND CASE WHEN $2::uuid IS NULL THEN NOT EXISTS (SELECT 1 FROM site_item_type o \
-               WHERE o.tenant_id = i.tenant_id AND o.type = i.type) \
-             ELSE i.tenant_id = $2 END \
-         AND (jsonb_path_exists(i.fields -> f.name, 'lax $.target_item') \
-              OR EXISTS (SELECT 1 FROM item_revision r WHERE r.item_id = i.id \
-                AND jsonb_path_exists(r.fields -> f.name, 'lax $.target_item')))) LIMIT 1";
-
-/// Refuse `written`, a type just written on `conn` for `site` (none for the shared
-/// row), when it is a comment type and has a field that is no `Link`, and was none
-/// or a `Link` in the settings `before`, where its comments hold links to items.
-/// Past versions count: they are shown by the fields the type has now.
-///
-/// One statement, and none for a change that gives no such field.
-///
-/// # Errors
-///
-/// [`LinksLeft`], for the caller to roll back on, or the statement's failure.
-pub(crate) async fn refuse_links_left(
-    conn: &mut sqlx::PgConnection,
-    site: Option<uuid::Uuid>,
-    before: Option<&Value>,
-    written: &crate::models::ItemType,
-) -> anyhow::Result<()> {
-    if written.kind != crate::content::kind::COMMENT_KIND {
-        return Ok(());
-    }
-    let others = |settings: &Value| -> Vec<String> {
-        crate::content::type_registry::definitions_of(settings)
-            .into_iter()
-            .filter(|f| !matches!(f.field_type, FieldType::Link))
-            .map(|f| f.field_name)
-            .collect()
-    };
-    let had = before.map(others).unwrap_or_default();
-    let mut new = others(&written.settings);
-    new.retain(|name| !OWN.contains(&name.as_str()) && !had.contains(name));
-    if new.is_empty() {
-        return Ok(());
-    }
-    let held: Option<String> = sqlx::query_scalar(LINKS_LEFT_SQL)
-        .bind(&written.type_name)
-        .bind(site)
-        .bind(&new)
-        .fetch_optional(conn)
-        .await
-        .context("failed to look for links comments still hold")?;
-    held.map_or(Ok(()), |name| Err(LinksLeft(name).into()))
+/// What the database says when it refuses a field that is no `Link` under a name its
+/// comment type used for links (the trigger `comment_link_names`), whichever way the
+/// type was written; `None` for any other error.
+pub(crate) fn used_for_links(error: &anyhow::Error) -> Option<String> {
+    let refused = error.downcast_ref::<sqlx::Error>()?.as_database_error()?;
+    (refused.constraint() == Some("comment_link_names")).then(|| refused.message().to_string())
 }
-
 /// Whether `field` is one the comment type adds: not one of a comment's own, not
 /// one only the kernel writes, and one a comment can have.
 pub fn is_extra(field: &FieldDefinition) -> bool {

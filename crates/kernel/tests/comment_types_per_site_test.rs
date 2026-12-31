@@ -565,22 +565,55 @@ fn a_comment_type_that_is_named_is_not_deleted() {
     });
 }
 
-/// A site's comment type does not become another's, or the shipped one again, while
-/// the site's comments hold links under a name that is another kind of field there.
-/// What other sites' comments hold is no matter.
+/// Remove the items and every row of `types`, and the site `tenant` with all that is
+/// on it, when the test ends.
+fn forget_all(tenant: Option<Uuid>, types: &[&str]) {
+    let types: Vec<String> = types.iter().map(|t| (*t).to_string()).collect();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE type = ANY($1) AND host_id IS NOT NULL",
+            "DELETE FROM item WHERE type = ANY($1)",
+            "DELETE FROM site_item_type WHERE type = ANY($1)",
+            "DELETE FROM item_type WHERE type = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql).bind(&types).execute(&app().db).await;
+        }
+        if let Some(tenant) = tenant {
+            delete_site(tenant).await;
+        }
+    });
+}
+
+async fn delete_site(tenant: Uuid) {
+    for sql in common::own_site::SITE_ROWS {
+        let _ = sqlx::query(*sql).bind(tenant).execute(&app().db).await;
+    }
+}
+
+/// A name a site's comment type used for links stays a link's on that site: its copy
+/// does not become the template or the shipped type again where the name is another
+/// field, and the type every site reads gets no such field either. Another site's own
+/// copy may have one, until the shared type uses the name for links. The names go
+/// with the site.
 #[test]
-fn links_a_site_holds_stop_a_type_that_would_show_them() {
-    const SAYS: &str = "Comments still hold links under the name";
+fn a_name_a_site_used_for_links_stops_a_type_that_has_another_field_there() {
+    const SAYS: &str = "The name mood was used for links on this comment type.";
     run_test(async {
         let site = seed_site("p10held").await;
+        forget_all(Some(site.tenant), &[]);
+        let other = seed_site("p10free").await;
+        forget_all(Some(other.tenant), &[]);
         let (hosts, comments) = templates().await;
-        site_templates::adopt(&app().db, &site.machine, "item_type", &hosts, false)
-            .await
-            .expect("adopt the content type");
+        let shipped = type_name("shipped");
+        forget_all(None, &[&comments, &hosts, &shipped]);
+        for machine in [&site.machine, &other.machine] {
+            site_templates::adopt(&app().db, machine, "item_type", &hosts, false)
+                .await
+                .expect("adopt the content type");
+        }
         let types = app().state.content_types();
         types.reload_from_db().await.unwrap();
-        // The site's mood is a link, and one comment of its own holds one.
-        let link = json!({ "target_item": Uuid::nil(), "title": "Merger with Acme" });
+        // The site's mood was a link once: no comment holds one.
         let linked = async |name: &str| {
             site.on(async {
                 types.delete_field(name, "mood").await.expect("delete");
@@ -588,21 +621,11 @@ fn links_a_site_holds_stop_a_type_that_would_show_them() {
                     .add_field(name, "mood", "Mood", "link")
                     .await
                     .expect("a link");
+                types.delete_field(name, "mood").await.expect("delete");
             })
             .await;
         };
         linked(&comments).await;
-        site.comment(&hosts, json!({})).await.expect("a comment");
-        let hold = async |name: &str| {
-            sqlx::query("UPDATE item SET fields = fields || $3 WHERE tenant_id = $1 AND type = $2")
-                .bind(site.tenant)
-                .bind(name)
-                .bind(json!({ "mood": link }))
-                .execute(&app().db)
-                .await
-                .unwrap();
-        };
-        hold(&comments).await;
         let mut taken = Vec::new();
         let adopted =
             site_templates::adopt(&app().db, &site.machine, "item_type", &comments, true).await;
@@ -611,8 +634,7 @@ fn links_a_site_holds_stop_a_type_that_would_show_them() {
         }
 
         // A type every site reads, whose mood is a text: the site's own copy put
-        // back as it is shipped.
-        let shipped = type_name("shipped");
+        // back as it is shipped, or deleted.
         let mut settings = trovato_kernel::content::comment_fields::base_settings();
         let mood = json!({ "field_name": "mood", "field_type": { "Text": { "max_length": null } },
                            "label": "Mood", "required": false, "cardinality": 1, "settings": {} });
@@ -634,45 +656,137 @@ fn links_a_site_holds_stop_a_type_that_would_show_them() {
         .expect("a type every site reads");
         types.reload_from_db().await.unwrap();
         linked(&shipped).await;
-        let (_, theirs) = (
-            site.comment(&hosts, json!({})).await.expect("a comment"),
-            sqlx::query("UPDATE item SET type = $3 WHERE tenant_id = $1 AND type = $2")
-                .bind(site.tenant)
-                .bind(&comments)
-                .bind(&shipped)
-                .execute(&app().db)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(theirs.rows_affected(), 2);
-        hold(&shipped).await;
         let restored = site.on(types.restore(&shipped)).await;
         if !restored.is_err_and(|e| format!("{e:#}").contains(SAYS)) {
             taken.push("the shipped type");
+            linked(&shipped).await;
         }
-        // The main site's comments hold none.
+        let deleted = site.on(ItemType::delete(&app().db, &shipped)).await;
+        if !deleted.is_err_and(|e| format!("{e:#}").contains(SAYS)) {
+            taken.push("the copy deleted");
+        }
+        // What every site reads is read by every site, whatever it says now.
+        types
+            .update_field(&shipped, "mood", "Moods", false, 1)
+            .await
+            .expect("a text it had stays one");
         types.delete_field(&comments, "mood").await.expect("delete");
+        let shared = types.add_field(&comments, "mood", "Mood", "integer").await;
+        if !shared.is_err_and(|e| e.to_string().contains(SAYS)) {
+            taken.push("the type of every site");
+            types.delete_field(&comments, "mood").await.expect("delete");
+        }
+        // Another site's copy is its own, and minds the names of the shared type.
+        other
+            .on(async {
+                types.delete_field(&comments, "mood").await.expect("delete");
+                types
+                    .add_field(&comments, "mood", "Mood", "integer")
+                    .await
+                    .expect("no name of this site's");
+            })
+            .await;
+        types
+            .add_field(&comments, "about", "About", "link")
+            .await
+            .expect("a link for all");
+        let about = other
+            .on(types.add_field(&comments, "about", "About", "text"))
+            .await;
+        if !about.is_err_and(|e| e.to_string().contains("The name about was used for links")) {
+            taken.push("a name of the shared type");
+        }
+        assert!(taken.is_empty(), "{taken:?}");
+
+        delete_site(site.tenant).await;
         types
             .add_field(&comments, "mood", "Mood", "integer")
             .await
-            .expect("no comment of the main site's is in the way");
-        for sql in [
-            "DELETE FROM item WHERE tenant_id = $2 AND type = $1",
-            "DELETE FROM site_item_type WHERE type = $1 AND tenant_id = $2",
+            .expect("the names went with the site");
+    });
+}
+
+/// The names of the links there are when the migration runs are remembered, whatever
+/// the types look like: no row stops it, and what a type is stays saved as it is.
+#[test]
+fn an_upgrade_remembers_the_links_comment_types_have() {
+    run_test(async {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let all = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+        let names = all
+            .migrations
+            .iter()
+            .find(|m| m.description == "comment link names")
+            .expect("the migration")
+            .version;
+        let mut before = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|m| m.version < names)
+            .cloned()
+            .collect();
+        let scratch = trovato_test_utils::ScratchDb::create("bg11p10_names").await;
+        let pool = scratch.pool();
+        before.run(pool).await.expect("the migrations before it");
+        let field = |name: &str, kind: &str| json!({ "field_name": name, "field_type": kind });
+        // A site's own link beside a text every site reads, and the other way round.
+        for (name, settings, own) in [
+            (
+                "b10mixed",
+                json!({ "fields": [field("a", "TextLong"), field("b", "Link")] }),
+                Some(json!({ "fields": [field("a", "Link"), field("b", "TextLong")] })),
+            ),
+            (
+                "b10odd",
+                json!({ "fields": ["x", 1, null, { "field_type": "Link" }] }),
+                Some(json!([1])),
+            ),
+            ("b10none", json!({ "fields": "none" }), None),
         ] {
-            sqlx::query(sql)
-                .bind(&shipped)
-                .bind(site.tenant)
-                .execute(&app().db)
-                .await
-                .unwrap();
-        }
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&shipped)
-            .execute(&app().db)
+            sqlx::query(
+                "INSERT INTO item_type (type, label, plugin, settings, kind) \
+                 VALUES ($1, $1, 'core', $2, 'comment')",
+            )
+            .bind(name)
+            .bind(settings)
+            .execute(pool)
             .await
             .unwrap();
-        assert!(taken.is_empty(), "{taken:?}");
+            if let Some(own) = own {
+                sqlx::query(
+                    "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) \
+                     VALUES ($1, $2, $2, 'core', $3, 'comment')",
+                )
+                .bind(DEFAULT_TENANT_ID)
+                .bind(name)
+                .bind(own)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+        all.run(pool).await.expect("the migration");
+        let kept: Vec<(Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT tenant_id, field FROM comment_link_name WHERE type = 'b10mixed' ORDER BY field",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kept,
+            [
+                (Some(DEFAULT_TENANT_ID), "a".to_string()),
+                (None, "b".to_string())
+            ]
+        );
+        for sql in [
+            "UPDATE item_type SET settings = settings || '{\"x\": 1}' WHERE kind = 'comment' \
+             AND jsonb_typeof(settings) = 'object'",
+            "UPDATE site_item_type SET settings = settings, label = 'Again' WHERE kind = 'comment'",
+        ] {
+            sqlx::query(sql).execute(pool).await.expect(sql);
+        }
     });
 }
 
@@ -1304,12 +1418,22 @@ impl FileStorage for Meanwhile {
 async fn a_felt_comment() -> (String, Uuid, Uuid) {
     let app = app();
     let (hosts, comments) = templates().await;
+    let name = type_name("writer");
+    let writer_name = name.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM file_managed WHERE owner_id = (SELECT id FROM users WHERE name = $1)",
+            "DELETE FROM users WHERE name = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&writer_name).execute(&app.db).await;
+        }
+    });
+    forget_all(None, &[&comments, &hosts]);
     app.state
         .content_types()
         .add_field(&comments, "see", "See also", "link")
         .await
         .expect("a link");
-    let name = type_name("writer");
     app.create_test_user(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
         .await;
     let writer: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")

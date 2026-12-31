@@ -191,10 +191,13 @@ A site may give comments fields of its own
   a field left out stays as it is, a list that is sent has the kept links after it,
   and clearing the field clears what its writer sees. In a field that holds one
   value, a new value takes the place of the link.
-- A comment type gets no field that is no `Link` under a name its comments, or
-  their past versions, hold links to items by: the field screens, a config import,
-  an adopted template and putting the type back as shipped are refused with a
-  message that says so. Choose another name.
+- A name a comment type has ever used for a `Link` is never another kind of field on
+  that type, whatever its comments hold. The table `comment_link_name` remembers the
+  names, and a trigger on the types writes and reads it, so the field screens, a
+  config import, an adopted template, putting the type back as shipped, deleting a
+  site's copy and plain SQL are refused alike, with a message that says so. A site's
+  type is held to its own names and those of the type every site reads, and that type
+  to every site's. The names go with their site, and with the last type of the name.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

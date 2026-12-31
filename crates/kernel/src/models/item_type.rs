@@ -27,8 +27,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use crate::content::comment_fields::refuse_links_left;
-
 /// Content type record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ItemType {
@@ -543,7 +541,6 @@ impl ItemType {
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
         let row = Self::upsert_in(&mut tx, input, site, set_kind, false).await?;
-        refuse_links_left(&mut tx, site, None, &row).await?;
         tx.commit()
             .await
             .context("failed to commit the type write")?;
@@ -600,7 +597,6 @@ impl ItemType {
                 .context("failed to commit the type write")?;
             return Ok(row);
         };
-        refuse_links_left(&mut tx, site, Some(&opened.row.settings), &row).await?;
         if opened.unchanged_by(&row) {
             tx.rollback().await.context("failed to undo a type write")?;
             return Ok(opened.row);
@@ -1170,30 +1166,24 @@ impl ItemType {
     /// # Errors
     ///
     /// When a rule of the shipped type cannot hold for the values stored (a
-    /// field the copy made not unique), when comments hold links under the name of
-    /// a field that is none ([`refuse_links_left`]), or a statement fails.
+    /// field the copy made not unique), or a statement fails.
     pub async fn restore(pool: &PgPool, type_name: &str) -> Result<bool> {
         let mut tx = pool.begin().await.context("failed to begin")?;
         Self::wait_for_site_deletions(&mut tx).await?;
-        let shipped = Self::hold_shared(&mut tx, type_name).await?;
-        let site = crate::tenant_scope::write_tenant();
-        let own: Option<serde_json::Value> = sqlx::query_scalar(
+        Self::hold_shared(&mut tx, type_name).await?;
+        let result = sqlx::query(
             "DELETE FROM site_item_type s USING item_type c \
              WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
-               AND (NOT c.template OR s.tenant_id = $3) \
-             RETURNING COALESCE(s.settings, '{}'::jsonb)",
+               AND (NOT c.template OR s.tenant_id = $3)",
         )
-        .bind(site)
+        .bind(crate::tenant_scope::write_tenant())
         .bind(type_name)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
         .context("failed to put the item type back as shipped")?;
-        if let (Some(own), Some(shipped)) = (&own, &shipped) {
-            refuse_links_left(&mut tx, Some(site), Some(own), &shipped.item_type).await?;
-        }
         tx.commit().await.context("failed to commit")?;
-        Ok(own.is_some())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Delete a content type: the request's site's own, which puts a catalogue

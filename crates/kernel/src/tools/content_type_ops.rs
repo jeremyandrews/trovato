@@ -27,7 +27,7 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
-use crate::content::comment_fields::LinksLeft;
+use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::models::ItemType;
 use crate::services::people;
@@ -798,12 +798,12 @@ fn content_type_restore() -> Tool {
                 .content_types()
                 .restore(&type_name)
                 .await
-                .map_err(|e| match e.downcast::<LinksLeft>() {
-                    Ok(left) => ToolError::Conflict {
-                        message: left.to_string(),
+                .map_err(|e| match used_for_links(&e) {
+                    Some(message) => ToolError::Conflict {
+                        message,
                         detail: None,
                     },
-                    Err(e) => internal(e),
+                    None => internal(e),
                 })?
             {
                 return Err(ToolError::not_found(format!(

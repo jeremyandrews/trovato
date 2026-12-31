@@ -3597,47 +3597,22 @@ fn a_comment_drawn_inside_an_item_shows_its_tags() {
     });
 }
 
-/// Every way a comment type can be given a field: from the screen, in one call, by
-/// a file, as a whole and back as it is shipped. None takes a field that is no link
-/// under a name comments still hold links by, now or in a past version, one alone
-/// or in a list, and each says so. A link may have the name again, and another
-/// field another name.
+/// Every way a comment type can be given a field: from the screen, in one call, by a
+/// file, as a whole and by a statement of anybody's. None takes a field that is no
+/// link under a name the type ever used for one, whatever its comments hold, and each
+/// says so. A link may have the name again, another field another name, and a type
+/// made after this one is deleted has no names behind it.
 #[test]
-fn a_comment_type_gets_no_other_field_where_its_comments_hold_links() {
+fn a_name_a_comment_type_used_for_links_is_no_other_fields() {
     use trovato_kernel::config_storage::DirectConfigStorage;
     use trovato_kernel::config_storage::yaml::{export_config, import_config};
-    const SAYS: &str = "Comments still hold links under the name";
     run_test(async {
         let app = shared_app().await;
-        let mark = suffix();
-        // Of this test alone: a held value is looked for by the type.
-        let [one, many, past, free] =
-            ["one", "many", "past", "free"].map(|name| format!("{name}_{mark}"));
-        let comments = comment_type(app, &[]).await;
-        let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 held").await;
-        let id = common::comments::Seed::new(host, Uuid::nil(), "said")
-            .store(&app.db)
-            .await;
-        let link = json!({ "target_item": host, "title": "Merger with Acme" });
-        let away = json!({ "uri": "https://example.com/", "title": "Away" });
-        sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
-            .bind(id)
-            .bind(&comments)
-            .bind(json!({ &one: link, &many: [away, link], &free: away }))
-            .execute(&app.db)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             tenant_id) SELECT $2, id, author_id, title, status, $3, 1, tenant_id FROM item \
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(Uuid::now_v7())
-        .bind(json!({ &past: link }))
-        .execute(&app.db)
-        .await
-        .unwrap();
+        let link = json!({ "field_name": "see", "field_type": "Link", "label": "See",
+                           "required": false, "cardinality": 1, "settings": {} });
+        let comments = comment_type(app, &[link, text("free", "Free")]).await;
+        let says = "The name see was used for links on this comment type. Choose another name \
+                    for the new field.";
         let types = app.state.content_types();
         let storage = DirectConfigStorage::new(app.db.clone());
         let whole = tempfile::tempdir().unwrap();
@@ -3646,80 +3621,119 @@ fn a_comment_type_gets_no_other_field_where_its_comments_hold_links() {
             .expect("export");
         let file = format!("item_type.{comments}.yml");
         let yaml = std::fs::read_to_string(whole.path().join(&file)).unwrap();
-        // The type's file, with `name` as a field of `kind`.
-        let import = async |name: &str, kind: Value| {
+        // The type's file, with `see` as a field of `kind`.
+        let import = async |kind: Value| {
             let mut entity: Value = serde_yml::from_str(&yaml).unwrap();
-            let mut field = text(name, name);
-            field["field_type"] = kind;
             let fields = entity.pointer_mut("/settings/fields").unwrap();
-            fields.as_array_mut().unwrap().push(field);
+            for field in fields.as_array_mut().unwrap() {
+                if field["field_name"] == json!("see") {
+                    field["field_type"] = kind.clone();
+                }
+            }
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                dir.path().join(&file),
-                serde_yml::to_string(&entity).unwrap(),
-            )
-            .unwrap();
+            let yaml = serde_yml::to_string(&entity).unwrap();
+            std::fs::write(dir.path().join(&file), yaml).unwrap();
             let done = import_config(&storage, &app.db, dir.path(), false).await;
             types.reload_from_db().await.unwrap();
             done.map_or_else(|e| format!("{e:#}"), |_| String::new())
         };
         let boss = administrator(app).await;
-        let fields = format!("/admin/structure/types/{comments}/fields");
-        let has = async |name: &str| {
+        let screen = format!("/admin/structure/types/{comments}/fields");
+        let has = async || {
             let row = ItemType::find_by_type(&app.db, &comments).await.unwrap();
-            row.unwrap().settings["fields"].to_string().contains(name)
+            row.unwrap().settings["fields"]
+                .to_string()
+                .contains("\"see\"")
         };
+        let plain = json!({ "Text": { "max_length": null } });
         let mut taken = Vec::new();
-        for name in [&one, &many, &past] {
-            let form = submit(
-                app,
-                &boss,
-                &fields,
-                &format!("manage_fields_{comments}"),
-                &format!("{fields}/add"),
-                &[("label", "Was"), ("name", name), ("field_type", "text")],
-            )
+        let told = import(plain.clone()).await;
+        if !told.contains(says) {
+            taken.push(format!("a link made a text by a file: {told}"));
+        }
+        types.delete_field(&comments, "see").await.expect("delete");
+
+        let form = submit(
+            app,
+            &boss,
+            &screen,
+            &format!("manage_fields_{comments}"),
+            &format!("{screen}/add"),
+            &[("label", "See"), ("name", "see"), ("field_type", "text")],
+        )
+        .await;
+        if !form.html.contains(says) || has().await {
+            taken.push(format!("the screen: {}", form.status));
+            let _ = types.delete_field(&comments, "see").await;
+        }
+        let added = types.add_field(&comments, "see", "See", "integer").await;
+        if !added.is_err_and(|e| e.to_string() == says) || has().await {
+            taken.push("one call".to_string());
+            let _ = types.delete_field(&comments, "see").await;
+        }
+        let told = import(plain).await;
+        if !told.contains(says) || has().await {
+            taken.push(format!("a file: {told}"));
+            let _ = types.delete_field(&comments, "see").await;
+        }
+        let settings = comment_settings(&[text("see", "See")]);
+        let replaced = types
+            .replace(&comments, &comments, None, settings.clone())
             .await;
-            if !form.html.contains(SAYS) || has(name).await {
-                taken.push(format!("{name}, the screen: {}", form.status));
-                let _ = types.delete_field(&comments, name).await;
-            }
-            let added = types.add_field(&comments, name, "Was", "integer").await;
-            if !added.is_err_and(|e| e.to_string().contains(SAYS)) || has(name).await {
-                taken.push(format!("{name}, one call"));
-                let _ = types.delete_field(&comments, name).await;
-            }
-            let told = import(name, json!({ "Text": { "max_length": null } })).await;
-            if !told.contains(SAYS) || has(name).await {
-                taken.push(format!("{name}, a file: {told}"));
-                let _ = types.delete_field(&comments, name).await;
-            }
-            let settings = comment_settings(&[text(name, "Was")]);
-            let replaced = types.replace(&comments, &comments, None, settings).await;
-            if !replaced.is_err_and(|e| format!("{e:#}").contains(SAYS)) || has(name).await {
-                taken.push(format!("{name}, the whole type"));
-                let _ = types.delete_field(&comments, name).await;
-            }
+        if !replaced.is_err_and(|e| format!("{e:#}").contains(says)) || has().await {
+            taken.push("the whole type".to_string());
+            let _ = types.delete_field(&comments, "see").await;
+        }
+        let stored = sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+            .bind(&comments)
+            .bind(&settings)
+            .execute(&app.db)
+            .await;
+        if !stored.is_err_and(|e| e.to_string().contains(says)) {
+            taken.push("a statement".to_string());
         }
         assert!(taken.is_empty(), "{taken:#?}");
-        // A link again, by either way, which another kind does not take over; and
-        // a name no link to an item is held by.
-        assert_eq!(import(&many, json!("Link")).await, "");
-        types.delete_field(&comments, &many).await.expect("delete");
+
+        types.reload_from_db().await.unwrap();
         types
-            .add_field(&comments, &one, "Was", "link")
+            .add_field(&comments, "see", "See", "link")
             .await
             .expect("a link again");
-        let told = import(&one, json!({ "Text": { "max_length": null } })).await;
-        assert!(told.contains(SAYS), "a link made text by a file: {told}");
         types
-            .add_field(&comments, &free, "Free", "text")
+            .add_field(&comments, "other", "Other", "text")
             .await
-            .expect("a free name");
+            .expect("another name");
         types
-            .update_field(&comments, &free, "Freed", false, 1)
+            .update_field(&comments, "free", "Freed", false, 1)
             .await
             .expect("another label");
+
+        // The type goes from everywhere, and its names with it.
+        for sql in [
+            "DELETE FROM site_item_type WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&comments)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        ItemType::upsert(
+            &app.db,
+            CreateItemType {
+                type_name: comments.clone(),
+                label: comments.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: Some("Subject".to_string()),
+                plugin: "core".to_string(),
+                settings: Some(settings),
+                kind: "comment".to_string(),
+            },
+        )
+        .await
+        .expect("a new type of the name");
     });
 }
 
