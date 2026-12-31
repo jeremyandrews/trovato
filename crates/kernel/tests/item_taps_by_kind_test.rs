@@ -9,11 +9,14 @@
 //! else in the database reaches it.
 
 mod common;
+#[path = "common/profiles.rs"]
+mod profiles;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use common::{TestApp, defer_cleanup, run_test, shared_app};
+use profiles::{forget_heard, heard_naming};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::content::ItemService;
@@ -67,7 +70,8 @@ async fn ensure_log(pool: &PgPool) {
 }
 
 /// Take what the fixture recorded of items of `item_type`: `(tap, payload)`,
-/// in the order the taps fired.
+/// in the order the taps fired. For a type of the test's own: every profile is of
+/// one type, so those are asked for by [`heard_naming`].
 async fn heard(pool: &PgPool, item_type: &str) -> Vec<(String, Value)> {
     heard_as_sent(pool, item_type)
         .await
@@ -308,15 +312,20 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
 
         // A profile is made and deleted with its account; a save of it is an
         // account's change (`profile_items_test.rs`) and no item tap.
-        let (_, profile) = person(app).await;
-        let change = serde_json::from_value(json!({ "fields": { "notify_push": true } })).unwrap();
+        let (account, profile) = person(app).await;
+        // The presave tap is given no id, so the title says whose save it is.
+        let title = format!("k5bt {}", Uuid::now_v7());
+        let change = json!({ "title": title, "fields": { "notify_push": true } });
+        let change = serde_json::from_value(change).unwrap();
+        let marks = [account.to_string(), profile.to_string(), title];
+        forget_heard(&app.db, &marks);
         items
             .update(profile, change, &admin())
             .await
             .expect("save the profile")
             .expect("it is there");
-        let of_profiles = heard(&app.db, "profile").await;
-        assert!(of_profiles.is_empty(), "{:?}", taps(&of_profiles));
+        let of_profiles = heard_naming(&app.db, &marks).await;
+        assert_eq!(taps(&of_profiles), ["user_update"]);
 
         for kind in ["media", "tag", "form"] {
             let item_type = type_of(app, kind).await;
@@ -529,10 +538,12 @@ fn naming_a_kind_asks_the_plugin_for_no_access_answer() {
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         for kind in ["content", "media", "tag", "form", "profile"] {
             if kind == "profile" {
-                let (_, id) = person(app).await;
+                let (account, id) = person(app).await;
+                let marks = [account.to_string(), id.to_string()];
+                forget_heard(&app.db, &marks);
                 let item = items.load(id).await.unwrap().unwrap();
                 assert!(!items.check_access(&item, "view", &viewer).await.unwrap());
-                let asked = heard(&app.db, "profile").await;
+                let asked = heard_naming(&app.db, &marks).await;
                 assert!(asked.is_empty(), "{:?}", taps(&asked));
                 continue;
             }

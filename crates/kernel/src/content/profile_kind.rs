@@ -21,6 +21,14 @@
 //! hands the account's posts to somebody else. A trigger does the same for any
 //! other statement that deletes the account.
 //!
+//! # The account before the profile
+//!
+//! Whoever writes both the account and its profile holds the account's row first:
+//! its deletion, a site that takes it over, the trigger on its site. So a save of
+//! a profile, or of a translation of one, holds the account before the profile
+//! too (`hold_accounts`), though it only refers to it; a save of any other item
+//! asks for nothing more.
+//!
 //! # Not content
 //!
 //! No form, tool, plugin or import makes, clones or deletes a profile
@@ -298,6 +306,36 @@ pub(crate) async fn delete_of(conn: &mut PgConnection, account: Uuid) -> Result<
     freed.recount(conn).await?;
     Ok(())
 }
+
+/// Hold the account of a profile, and the `writer`'s, before the profile's row is
+/// locked: a version refers to both. Whoever ends an account where it is (its
+/// deletion, a site that takes it over) holds the account and then its profile, so
+/// a write that took them the other way round could wait for it while it waits.
+///
+/// # Errors
+///
+/// A failed statement.
+pub(crate) async fn hold_accounts(
+    conn: &mut PgConnection,
+    account: Uuid,
+    writer: Uuid,
+) -> Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind([account, writer])
+        .execute(conn)
+        .await
+        .context("failed to hold the profile's account")?;
+    Ok(())
+}
+
+/// [`hold_accounts`] within the statement that locks the item `$1`, for a write
+/// by `$2` that does not know whether the item is a profile: a CTE named
+/// `accounts`, which that statement must read in its `WHERE`, so that it is done
+/// before the row is locked. It holds nothing of any other item.
+pub(crate) const HOLD_ACCOUNTS_CTE: &str = "accounts AS (SELECT u.id FROM users u \
+     WHERE u.id IN (SELECT a.id FROM item p, unnest(ARRAY[p.author_id, $2::uuid]) a(id) \
+                    WHERE p.id = $1 AND p.kind = 4) \
+     ORDER BY u.id FOR KEY SHARE OF u)";
 
 /// Whether `item` is `viewer`'s own profile.
 pub(crate) fn is_own(item: &Item, viewer: &UserContext) -> bool {

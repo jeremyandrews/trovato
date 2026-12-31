@@ -242,6 +242,20 @@ pub struct CreateItem {
     pub log: Option<String>,
 }
 
+/// What a save holds before its item's row, because another writer takes the two
+/// in that order: the other way round, each would wait for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldFirst {
+    /// Nothing: the row is the first.
+    Nothing,
+    /// The menu of a menu link ([`crate::content::menu_tree`]).
+    Menu,
+    /// The account a profile is of: whoever deletes an account, or takes it over
+    /// for a site, holds it and then its profile
+    /// ([`crate::content::profile_kind`]).
+    Account(Uuid),
+}
+
 /// The version of a moderated item a save was decided on: its row, and the
 /// revision whose state the save leaves. Read without a lock, so the write
 /// checks it again once it holds the row ([`Item::unmoved`]).
@@ -893,7 +907,7 @@ impl Item {
             None,
             None,
             None,
-            false,
+            HeldFirst::Nothing,
         )
         .await
     }
@@ -924,15 +938,15 @@ impl Item {
     /// `File` values attach a media item each
     /// ([`crate::content::media::adopt_files`]).
     ///
-    /// The item row is locked as the transaction's first statement and the
-    /// update is built over it, not over a copy read earlier. With `check`,
+    /// The item row is locked as the transaction's first statement, but for what
+    /// `first` names, and the update is built over it, not over a copy read earlier. With `check`,
     /// the write is judged again over the locked row's title and fields
     /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
     /// a refusal.
     ///
-    /// With `link`, the item is a menu link, and its menu is locked before its
-    /// row ([`crate::content::menu_tree`]). Without, a menu link whose menu
-    /// another write holds is written again from the start with it.
+    /// With [`HeldFirst::Menu`], the item is a menu link, and its menu is locked
+    /// before its row ([`crate::content::menu_tree`]). Without, a menu link whose
+    /// menu another write holds is written again from the start with it.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -946,11 +960,15 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
-        mut link: bool,
+        first: HeldFirst,
     ) -> Result<Option<Self>> {
         let mut input = input;
+        let mut link = first == HeldFirst::Menu;
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
+            if let HeldFirst::Account(account) = first {
+                crate::content::profile_kind::hold_accounts(&mut tx, account, author_id).await?;
+            }
             let menu = if link {
                 crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
                     .await?
@@ -1550,6 +1568,7 @@ impl Item {
             None,
             None,
             &crate::content::item_alias::AliasWrite::Keep,
+            HeldFirst::Nothing,
         )
         .await
     }
@@ -1777,7 +1796,8 @@ impl Item {
     /// `alias` is written on the item's row in the same transaction, after
     /// those checks: the draft's address is the item's at once, as before
     /// addresses were revision values, and a refusal writes neither.
-    /// Returns the revision's id.
+    /// Of `first`, the account of a profile is held before the row; a menu link
+    /// has no drafts. Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
         pool: &PgPool,
@@ -1791,12 +1811,16 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
+        first: HeldFirst,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
             .begin()
             .await
             .context("failed to start a forward revision")?;
+        if let HeldFirst::Account(account) = first {
+            crate::content::profile_kind::hold_accounts(&mut tx, account, author_id).await?;
+        }
         // Only an item the request's site can see takes a revision.
         let Some(row) = Self::lock_row(&mut tx, id).await? else {
             anyhow::bail!("item not found: {id}");

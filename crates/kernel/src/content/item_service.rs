@@ -23,7 +23,7 @@ use super::translation::{self, Source, TranslationChange, TranslationWrite, Tran
 use super::translation_drafts::{self, Asked};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
-use crate::models::item::{DecidedOn, MovedSinceRead};
+use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
@@ -3255,9 +3255,10 @@ impl ItemService {
     /// already makes no version, but for a translator's who saw that the original
     /// changed ([`Source::Shown`]). A removal makes one that is not published.
     ///
-    /// `conn` is in a transaction. The item is held first, so that writes of its
-    /// translations wait for each other, whichever comes first, and it is not
-    /// deleted or moved meanwhile; its translation after it (`stage::hosted`).
+    /// `conn` is in a transaction. The item is held first (a profile after its
+    /// account), so that writes of its translations wait for each other, whichever
+    /// comes first, and it is not deleted or moved meanwhile; its translation after
+    /// it (`stage::hosted`).
     ///
     /// Whether readers get the words is decided here, under the locks, by
     /// [`translation_drafts::decide`]: on a moderated type by the workflow of the
@@ -3286,11 +3287,14 @@ impl ItemService {
             fields: serde_json::Value,
             current_revision_id: Option<Uuid>,
         }
-        let held: Option<Held> = sqlx::query_as(
-            "SELECT language, kind, type, title, fields, current_revision_id FROM item \
-             WHERE id = $1 FOR NO KEY UPDATE",
-        )
+        // Of a profile, its account and the writer's first, as a save of one does.
+        let held: Option<Held> = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH {} SELECT language, kind, type, title, fields, current_revision_id FROM item \
+             WHERE id = $1 AND (SELECT count(*) FROM accounts) >= 0 FOR NO KEY UPDATE",
+            super::profile_kind::HOLD_ACCOUNTS_CTE
+        )))
         .bind(write.item_id)
+        .bind(write.author)
         .fetch_optional(&mut *conn)
         .await
         .context("failed to hold the translated item")?;
@@ -4824,6 +4828,11 @@ impl ItemService {
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
         self.refuse_stage(&existing, stage, input.stage_id).await?;
         let link = existing.kind == MENU_LINK_CODE;
+        let held_first = match existing.kind {
+            MENU_LINK_CODE => HeldFirst::Menu,
+            PROFILE_CODE => HeldFirst::Account(existing.author_id),
+            _ => HeldFirst::Nothing,
+        };
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
         }
@@ -5175,6 +5184,7 @@ impl ItemService {
                 locked.as_ref(),
                 expected,
                 alias,
+                held_first,
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
@@ -5204,7 +5214,7 @@ impl ItemService {
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
             expected,
-            link,
+            held_first,
         )
         .await?;
 

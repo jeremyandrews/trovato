@@ -80,3 +80,40 @@ pub const SHIPPED: [&str; 6] = [
     "quiet_hours_start",
     "quiet_hours_end",
 ];
+
+/// Rows of `tit_log`, which `test_item_taps` writes, that name one of `$1`.
+const NAMING: &str =
+    "EXISTS (SELECT 1 FROM unnest($1::text[]) mark WHERE strpos(payload, mark) > 0)";
+
+/// Take what `test_item_taps` wrote that names one of `marks`: each tap and its
+/// payload, in the order they fired.
+///
+/// There is one type of profiles, so its name finds the rows of every test, in
+/// this process and in others. A test asks by what is its own: the profile's id,
+/// the account's (a `user_update` says no type), and the title it saves, as the
+/// presave tap is given neither id. [`forget_heard`] first.
+pub async fn heard_naming(db: &PgPool, marks: &[String]) -> Vec<(String, Value)> {
+    let sql = format!("DELETE FROM tit_log WHERE {NAMING} RETURNING id, tap, payload");
+    let mut rows: Vec<(i64, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(marks)
+        .fetch_all(db)
+        .await
+        .unwrap();
+    rows.sort_by_key(|row| row.0);
+    rows.into_iter()
+        .map(|(_, tap, payload)| (tap, serde_json::from_str(&payload).unwrap()))
+        .collect()
+}
+
+/// Remove what is left of [`heard_naming`]'s rows when the test ends, and no
+/// other test's.
+pub fn forget_heard(db: &PgPool, marks: &[String]) {
+    let (db, marks) = (db.clone(), marks.to_vec());
+    crate::common::defer_cleanup(move || async move {
+        let sql = format!("DELETE FROM tit_log WHERE {NAMING}");
+        let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(marks)
+            .execute(&db)
+            .await;
+    });
+}

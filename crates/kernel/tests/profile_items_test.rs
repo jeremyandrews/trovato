@@ -21,7 +21,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
-use profiles::{SHIPPED, on, one_profile, profile_type, profiles};
+use profiles::{SHIPPED, forget_heard, heard_naming, on, one_profile, profile_type, profiles};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -775,7 +775,9 @@ fn a_reader_of_profiles_is_shown_no_private_field() {
         let app = shared_app().await;
         let id = person(app, "bg11p14_private").await;
         let profile = one_profile(&app.db, id, "the account").await;
-        let gather = register_gather(app, &["profile"]).await;
+        // One type and one listing for every test: this one lists its own account's.
+        let mine = json!([{ "field": "author_id", "operator": "equals", "value": id }]);
+        let gather = register_gather(app, &["profile"], mine).await;
         for (who, viewer, seen) in [
             ("a reader", holding(&[READS]), false),
             ("the person", owner(id), true),
@@ -818,13 +820,13 @@ fn a_reader_of_profiles_is_shown_no_private_field() {
     });
 }
 
-/// A gather over the newest items of `kinds`, gone when the test ends.
-async fn register_gather(app: &TestApp, kinds: &[&str]) -> String {
+/// A gather over the newest items of `kinds` that meet `filters`, gone when the test ends.
+async fn register_gather(app: &TestApp, kinds: &[&str], filters: Value) -> String {
     let id = format!("bg11p14_{}", &Uuid::now_v7().simple().to_string()[16..]);
     let query: trovato_kernel::gather::types::GatherQuery = serde_json::from_value(json!({
         "query_id": id, "label": "Profiles", "description": null, "plugin": "core",
         "created": 0, "changed": 0,
-        "definition": { "base_table": "item", "kinds": kinds,
+        "definition": { "base_table": "item", "kinds": kinds, "filters": filters,
             "sorts": [{ "field": "created", "direction": "desc" }] },
         "display": { "items_per_page": 100 },
     }))
@@ -983,7 +985,7 @@ fn a_profile_is_in_no_listing_of_content() {
         .await
         .unwrap();
         assert_eq!((vector, queued), (true, 0), "nothing to search");
-        let gather = register_gather(app, &[]).await;
+        let gather = register_gather(app, &[], json!([])).await;
         let rows = on(tenant, run_gather(app, &gather, admin())).await;
         assert!(rows.iter().all(|r| r["id"] != json!(profile)), "{rows:?}");
         let state = &app.state;
@@ -1096,7 +1098,7 @@ fn a_profile_is_on_no_other_site() {
         let (one, person) = site(app, "bg11p14x").await;
         let (two, _) = site(app, "bg11p14y").await;
         let profile = one_profile(&app.db, person, "the owner").await;
-        let gather = register_gather(app, &["profile"]).await;
+        let gather = register_gather(app, &["profile"], json!([])).await;
         let found = |tenant| {
             let gather = &gather;
             async move {
@@ -1153,13 +1155,21 @@ fn a_saved_profile_fires_the_user_tap_once_and_no_item_tap() {
         let app = shared_app().await;
         let id = person(app, "bg11p14_tap").await;
         let profile = one_profile(&app.db, id, "the account").await;
+        // The presave tap is given no id, so the title says whose save it is.
+        let title = format!("BG11p14 {}", Uuid::now_v7());
+        let save = |push: bool| UpdateItem {
+            title: Some(title.clone()),
+            ..change(json!({ "notify_push": push }))
+        };
+        let marks = [id.to_string(), profile.to_string(), title.clone()];
         let items = tap_log::items_heard_by_the_fixture(app).await;
+        forget_heard(&app.db, &marks);
         items
-            .update(profile, change(json!({ "notify_push": true })), &owner(id))
+            .update(profile, save(true), &owner(id))
             .await
             .expect("save")
             .expect("the profile");
-        let heard = tap_log::heard_naming(&app.db, &[id, profile]).await;
+        let heard = heard_naming(&app.db, &marks).await;
         assert_eq!(
             heard,
             [("user_update".to_string(), json!({ "user_id": id }))],
@@ -1168,14 +1178,16 @@ fn a_saved_profile_fires_the_user_tap_once_and_no_item_tap() {
         // A plugin that names profiles in its manifest is told of the item too.
         let items = tap_log::items_heard_naming(app, &["profile"]).await;
         items
-            .update(profile, change(json!({ "notify_push": false })), &owner(id))
+            .update(profile, save(false), &owner(id))
             .await
             .expect("save")
             .expect("the profile");
-        let heard = tap_log::heard_naming(&app.db, &[id, profile]).await;
+        let heard = heard_naming(&app.db, &marks).await;
         let users = heard.iter().filter(|(tap, _)| tap == "user_update").count();
         assert_eq!(users, 1, "{heard:?}");
-        assert!(heard.iter().any(|(tap, _)| tap == "update"), "{heard:?}");
+        for asked in ["presave", "update"] {
+            assert!(heard.iter().any(|(tap, _)| tap == asked), "{heard:?}");
+        }
     });
 }
 
@@ -1355,12 +1367,13 @@ where
         assert_eq!(kept == 1, posts_stay, "{turn}: the post");
         let strays: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM item i JOIN users u ON u.id = i.author_id \
-             WHERE i.kind = 4 AND u.service_kind IS NOT NULL",
+             WHERE i.id = $1 AND u.service_kind IS NOT NULL",
         )
+        .bind(profile)
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(strays, 0, "{turn}: no profile is a service account's");
+        assert_eq!(strays, 0, "{turn}: the profile is no service account's");
     }
 }
 
@@ -1581,23 +1594,6 @@ mod tap_log {
         ));
         services.set_item_service(&items);
         items
-    }
-
-    /// Take what was written that names any of `ids`: the tap and its payload.
-    pub async fn heard_naming(db: &PgPool, ids: &[Uuid]) -> Vec<(String, Value)> {
-        let mut rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "DELETE FROM tit_log WHERE EXISTS \
-             (SELECT 1 FROM unnest($1::uuid[]) id WHERE strpos(payload, id::text) > 0) \
-             RETURNING id, tap, payload",
-        )
-        .bind(ids)
-        .fetch_all(db)
-        .await
-        .unwrap();
-        rows.sort_by_key(|row| row.0);
-        rows.into_iter()
-            .map(|(_, tap, payload)| (tap, serde_json::from_str(&payload).unwrap()))
-            .collect()
     }
 }
 
@@ -2017,25 +2013,45 @@ async fn backend(conn: &mut sqlx::PgConnection) -> i32 {
         .unwrap()
 }
 
+/// Until `asked` answers. One that never does hangs: the test says what it
+/// waited for, rather than run until something stops it. No other test waits by
+/// the clock, and none is quicker or slower for this.
+async fn until<T>(what: &str, mut asked: impl AsyncFnMut() -> Option<T>) -> T {
+    let hangs = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(answer) = asked().await {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < hangs,
+            "it hangs: {what} did not come about"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The session that waits for a lock one of `holders` has, and is none of them:
+/// the one of `run`. `None` when `run` ended without.
+async fn waiter<T>(db: &PgPool, run: &tokio::task::JoinHandle<T>, holders: &[i32]) -> Option<i32> {
+    until("a session waiting for the lock", async || {
+        let ended = run.is_finished();
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> ALL($1) AND pg_blocking_pids(pid) && $1 LIMIT 1",
+        )
+        .bind(holders)
+        .fetch_optional(db)
+        .await
+        .unwrap();
+        found.map(Some).or(ended.then_some(None))
+    })
+    .await
+}
+
 /// Until `run` waits for a lock `holder` has: whether it does. `false` when it
 /// ended without.
 async fn waits_for<T>(db: &PgPool, run: &tokio::task::JoinHandle<T>, holder: i32) -> bool {
-    loop {
-        let waits: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
-        )
-        .bind(holder)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        if waits {
-            return true;
-        }
-        if run.is_finished() {
-            return false;
-        }
-    }
+    waiter(db, run, &[holder]).await.is_some()
 }
 
 /// A database of its own with a second site and, as the previous release writes
@@ -2606,16 +2622,176 @@ fn the_options_of_translations_name_the_rule_of_a_profiles_fields() {
 
 /// Until the session `pid` waits for a lock, whoever has it.
 async fn blocked(db: &PgPool, pid: i32) {
-    loop {
+    until(&format!("a lock session {pid} waits for"), async || {
         let waits: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
             .bind(pid)
             .fetch_one(db)
             .await
             .unwrap();
-        if waits {
-            return;
-        }
+        waits.then_some(())
+    })
+    .await;
+}
+
+/// What writes a profile, or hangs a row on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Writes {
+    /// Its owner saves it.
+    Owner,
+    /// Who administers accounts saves it.
+    Manager,
+    /// Its owner, who may translate, writes a translation of it.
+    Translator,
+}
+
+/// What takes a profile away with its account.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Goes {
+    /// A new site takes the account over.
+    Adopted,
+    /// The account is deleted.
+    Deleted,
+}
+
+/// A write of a profile and the end of its account where it is, begun in either
+/// order while a third session holds the profile, so that both are under way
+/// when it lets go: neither ends the other as a deadlock, and nothing of the
+/// first is lost.
+async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
+    let app = shared_app().await;
+    let what = format!("{writes:?} {goes:?}, the write first: {write_first}");
+    let id = person(app, "bg11p14_beside").await;
+    let manager = person(app, "bg11p14_manager").await;
+    let profile = one_profile(&app.db, id, "the account").await;
+    let writing = move || {
+        tokio::spawn(async move {
+            let items = app.state.items();
+            let by = match writes {
+                Writes::Owner => owner(id),
+                Writes::Manager => UserContext::administrator(manager, Vec::new()),
+                Writes::Translator => UserContext::administrator(id, Vec::new()),
+            };
+            if writes == Writes::Translator {
+                let made = items
+                    .save_translation(profile, "it", "Profilo", &json!({}), &by)
+                    .await;
+                return made.map(|_| true);
+            }
+            let words = change(json!({ "digest_frequency": "weekly" }));
+            let saved = items.update(profile, words, &by).await;
+            saved.map(|item| item.is_some())
+        })
+    };
+    let going = move || {
+        tokio::spawn(async move {
+            if goes == Goes::Deleted {
+                let sessions = app.state.session_registry();
+                let gone = app.state.users().delete(id, &admin(), sessions).await;
+                return gone.map(|_| None);
+            }
+            let machine = format!("bg11p14b-{}", &Uuid::now_v7().simple().to_string()[16..]);
+            let made =
+                tenant_service::create_site(&app.db, "Taker", &machine, id, None, None, None).await;
+            made.map(|made| {
+                remove_site(app, made.tenant.id);
+                Some((made.tenant.id, made.owner_id))
+            })
+        })
+    };
+    let mut gate = app.db.begin().await.unwrap();
+    let held = backend(&mut gate).await;
+    sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+        .bind(profile)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (write, gone) = if write_first {
+        let write = writing();
+        let first = waiter(&app.db, &write, &[held]).await.expect("it waits");
+        let gone = going();
+        let second = waiter(&app.db, &gone, &[held, first]).await;
+        assert!(second.is_some(), "{what}: the second waits too");
+        (write, gone)
+    } else {
+        let gone = going();
+        let first = waiter(&app.db, &gone, &[held]).await.expect("it waits");
+        let write = writing();
+        let second = waiter(&app.db, &write, &[held, first]).await;
+        assert!(second.is_some(), "{what}: the second waits too");
+        (write, gone)
+    };
+    gate.rollback().await.unwrap();
+    let (write, gone) = (write.await.unwrap(), gone.await.unwrap());
+    let gone = gone.unwrap_or_else(|e| panic!("{what}: the account: {e:#}"));
+    if write_first {
+        let written = *write
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{what}: the write: {e:#}"));
+        assert!(written, "{what}: the profile was there to write");
+    } else if let Err(e) = &write {
+        // The item is gone, or on a site the writer is not of: a refusal.
+        let told = format!("{e:#}");
+        assert!(!told.contains("deadlock"), "{what}: {told}");
     }
+    let Some((site, owned_by)) = gone else {
+        nothing_left(&app.db, id, profile).await;
+        return;
+    };
+    // A site takes over who has written nothing but their profile, and copies
+    // anybody else.
+    if owned_by == id {
+        assert_eq!(profiles(&app.db, id).await, [(profile, site)], "{what}");
+    }
+    if writes != Writes::Translator {
+        // One a manager wrote in is still its account's.
+        assert_eq!(owned_by, id, "{what}: the site has the account");
+        let digest: Option<String> =
+            sqlx::query_scalar("SELECT fields ->> 'digest_frequency' FROM item WHERE id = $1")
+                .bind(profile)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        // One that comes second finds the profile on its new site, or is refused.
+        let weekly = digest.as_deref() == Some("weekly");
+        assert_eq!(weekly, write.is_ok(), "{what}: {digest:?}");
+    }
+}
+
+/// A profile saved while a site takes its account over, by its owner and by who
+/// administers accounts.
+#[test]
+fn a_profile_save_and_a_site_that_takes_the_account_wait_for_each_other() {
+    run_test(async {
+        for writes in [Writes::Owner, Writes::Manager] {
+            for write_first in [true, false] {
+                a_write_beside(writes, Goes::Adopted, write_first).await;
+            }
+        }
+    });
+}
+
+/// A profile saved while its account is deleted.
+#[test]
+fn a_profile_save_and_the_deletion_of_its_account_wait_for_each_other() {
+    run_test(async {
+        for writes in [Writes::Owner, Writes::Manager] {
+            for write_first in [true, false] {
+                a_write_beside(writes, Goes::Deleted, write_first).await;
+            }
+        }
+    });
+}
+
+/// And one that is translated meanwhile.
+#[test]
+fn a_profiles_translation_and_the_end_of_its_account_wait_for_each_other() {
+    run_test(async {
+        for goes in [Goes::Adopted, Goes::Deleted] {
+            for write_first in [true, false] {
+                a_write_beside(Writes::Translator, goes, write_first).await;
+            }
+        }
+    });
 }
 
 /// A site that is deleted while a profile is being made on it waits for the
