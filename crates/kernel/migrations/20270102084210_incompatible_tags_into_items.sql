@@ -269,7 +269,7 @@ CREATE PROCEDURE tags_into_items(batch INT)
 LANGUAGE plpgsql AS $$
 DECLARE
     live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
-    after_id UUID := '00000000-0000-0000-0000-000000000000';
+    after_id UUID;
     after_tag UUID := '00000000-0000-0000-0000-000000000000';
     after_parent UUID := '00000000-0000-0000-0000-000000000000';
     ids UUID[];
@@ -278,7 +278,11 @@ DECLARE
 BEGIN
     LOOP
         SELECT array_agg(b.id) INTO ids
-        FROM (SELECT m.id FROM tag_move m WHERE m.id > after_id ORDER BY m.id LIMIT batch) b;
+        FROM (SELECT m.id FROM tag_move m
+              -- From the lowest id there is, itself included, on the first batch.
+              WHERE m.id >= COALESCE(after_id, '00000000-0000-0000-0000-000000000000')
+                AND m.id IS DISTINCT FROM after_id
+              ORDER BY m.id LIMIT batch) b;
         EXIT WHEN ids IS NULL;
         after_id := ids[cardinality(ids)];
         -- One lookup by the primary key for each tag.

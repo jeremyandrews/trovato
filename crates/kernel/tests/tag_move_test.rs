@@ -104,6 +104,18 @@ async fn exec(pool: &PgPool, sql: &str) {
         .unwrap_or_else(|e| panic!("{e}: {sql}"));
 }
 
+/// A category of several parents, before the move.
+async fn old_category(pool: &PgPool, category: &str) {
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO category (id, label, hierarchy, weight) \
+             VALUES ('{category}', '{category}', 2, 0)"
+        ),
+    )
+    .await;
+}
+
 /// Insert a tag of `category_tag` as the release before the move did, with its
 /// hierarchy rows: one per parent, or one with no parent for a root.
 #[allow(clippy::too_many_arguments)]
@@ -1095,6 +1107,105 @@ fn every_cycle_is_cut_beside_another() {
     });
 }
 
+/// The lowest id there is, all zeros, is a tag's id like any other: the tag
+/// moves, with its revision and its place under another.
+#[test]
+fn a_tag_with_the_lowest_id_moves() {
+    run_test(async {
+        let db = ScratchDb::create("bg11p13_nil").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        old_category(pool, TOPICS).await;
+        let (nil, root) = (Uuid::nil(), id(1, 1));
+        let net = DEFAULT_TENANT_ID;
+        old_tag(pool, root, TOPICS, "Root", Some("root"), None, 0, net, &[]).await;
+        old_tag(pool, nil, TOPICS, "Nil", Some("nil"), None, 0, net, &[root]).await;
+        let before = old_rows(pool).await;
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("the move");
+        assert_eq!(item_rows(pool).await, before);
+        let revisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(nil)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(revisions, 1);
+    });
+}
+
+/// A category's tag type is read as each tag's own site reads it. A type of the
+/// main site alone stops the upgrade, with nothing changed, while another
+/// site has a tag in the category; once that site has a copy, both sites' tags
+/// move, each once and on its own site.
+#[test]
+fn the_tag_type_is_read_on_each_tags_site() {
+    run_test(async {
+        let db = ScratchDb::create("bg11p13_type").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        old_category(pool, TOPICS).await;
+        let (site, main_tag, site_tag) = (id(9, 1), id(1, 1), id(1, 2));
+        exec(
+            pool,
+            &format!(
+                "INSERT INTO tenant (id, name, machine_name) \
+                 VALUES ('{site}', 'BG11p13', 'bg11p13'); \
+                 INSERT INTO item_type (type, label, plugin, settings, kind, template) \
+                 VALUES ('bg11p13_own', 'Own', 'core', '{{}}', 'tag', TRUE); \
+                 UPDATE category SET tag_type = 'bg11p13_own' WHERE id = '{TOPICS}';"
+            ),
+        )
+        .await;
+        for (tag, label, tenant) in [
+            (main_tag, "Main", DEFAULT_TENANT_ID),
+            (site_tag, "Site", site),
+        ] {
+            old_tag(pool, tag, TOPICS, label, None, None, 0, tenant, &[]).await;
+        }
+        let before = old_rows(pool).await;
+        let error = trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect_err("the site has no such type");
+        assert!(format!("{error:#}").contains("bg11p13_own"), "{error:#}");
+        assert_eq!(old_rows(pool).await, before, "nothing changed");
+        let moved: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE kind = 2")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(moved, 0, "nothing moved");
+
+        exec(
+            pool,
+            &format!(
+                "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) \
+                 VALUES ('{site}', 'bg11p13_own', 'Own', 'core', '{{}}', 'tag');"
+            ),
+        )
+        .await;
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("both sites have the type");
+        let moved: Vec<(Uuid, String, Uuid, i64)> = sqlx::query_as(
+            "SELECT i.id, i.type::text, i.tenant_id, \
+                    (SELECT count(*) FROM item_revision r WHERE r.item_id = i.id) \
+             FROM item i WHERE i.kind = 2 ORDER BY i.id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let own = "bg11p13_own".to_string();
+        assert_eq!(
+            moved,
+            vec![
+                (main_tag, own.clone(), DEFAULT_TENANT_ID, 1),
+                (site_tag, own, site, 1)
+            ]
+        );
+    });
+}
+
 /// After the move: the tag whose parent is in another category, and the tag
 /// whose link closed a cycle, still save through the category service, and
 /// keep the parents they have.
@@ -1527,5 +1638,473 @@ fn a_tag_written_as_an_item_shows_in_the_cached_list() {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         assert!(listed.is_empty(), "{listed:?}");
+    });
+}
+
+/// A category of several parents on the shared database, deleted at the end
+/// with whatever is left in it.
+async fn shared_category(app: &TestApp, name: &str) -> String {
+    let category = format!("bg11p13_{name}_{}", suffix());
+    app.state
+        .categories()
+        .create_category(CreateCategory {
+            id: category.clone(),
+            label: format!("BG11p13 {name}"),
+            description: None,
+            hierarchy: Some(2),
+            weight: None,
+        })
+        .await
+        .expect("a category");
+    let db = app.db.clone();
+    let gone = category.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE category_id = $1",
+            "DELETE FROM category WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&gone).execute(&db).await;
+        }
+    });
+    category
+}
+
+fn new_tag(category: &str, label: &str) -> CreateTag {
+    CreateTag {
+        category_id: category.to_string(),
+        label: label.to_string(),
+        description: None,
+        slug: None,
+        weight: None,
+        parent_ids: Some(vec![]),
+    }
+}
+
+/// Take the lock every tag write of `category` waits for, in a transaction;
+/// with the id of its session.
+async fn hold_category(
+    app: &TestApp,
+    category: &str,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = app.db.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM category WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(category)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    (tx, pid)
+}
+
+/// Wait until `n` sessions wait for the session `pid`, directly or behind one
+/// that does.
+async fn wait_for_waiters(app: &TestApp, pid: i32, n: i64) {
+    for _ in 0..600 {
+        let waiting: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE w(pid) AS ( \
+                 SELECT $1::int \
+                 UNION \
+                 SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid)) \
+             ) SELECT count(*) - 1 FROM w",
+        )
+        .bind(pid)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{n} session(s) never waited for the category's lock");
+}
+
+/// A tag made while its category is being deleted is deleted as every other
+/// tag of it is, its count with it: the delete reads the tags once it
+/// holds the lock the new tag was made under.
+#[test]
+fn a_tag_made_during_its_categorys_delete_is_deleted_whole() {
+    run_test(async {
+        let app = shared_app().await;
+        let category = shared_category(app, "race").await;
+        let (mut tx, pid) = hold_category(app, &category).await;
+        let delete = {
+            let categories = app.state.categories().clone();
+            let category = category.clone();
+            tokio::spawn(async move { categories.delete_category(&category).await })
+        };
+        wait_for_waiters(app, pid, 1).await;
+        // The writer that holds the lock makes a tag, which a post then counts.
+        let tag = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
+             item_group_id, category_id) VALUES ($1, 'tag', 'Late', $2, 1, '{}', 9, 9, $1, $3)",
+        )
+        .bind(tag)
+        .bind(Uuid::nil())
+        .bind(&category)
+        .execute(&mut *tx)
+        .await
+        .expect("a late tag");
+        sqlx::query(
+            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ('tagged', $1, '', 1)",
+        )
+        .bind(tag.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("its count");
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ =
+                    sqlx::query("DELETE FROM item_aggregate WHERE name = 'tagged' AND key = $1")
+                        .bind(tag.to_string())
+                        .execute(&db)
+                        .await;
+            });
+        }
+        tx.commit().await.unwrap();
+        assert!(delete.await.unwrap().unwrap(), "the category is deleted");
+        let left: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM item WHERE id = $1), \
+                    (SELECT count(*) FROM item_aggregate WHERE name = 'tagged' AND key = $2)",
+        )
+        .bind(tag)
+        .bind(tag.to_string())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(left, (0, 0), "the tag, and its count");
+    });
+}
+
+/// Two parents added at once are both kept, and so is one added while another
+/// is taken away: each change is made to the parents the tag has when it is
+/// written.
+#[test]
+fn parents_changed_at_once_are_all_kept() {
+    run_test(async {
+        let app = shared_app().await;
+        let categories = app.state.categories().clone();
+        let category = shared_category(app, "parents").await;
+        let make = |label: &'static str| categories.create_tag(new_tag(&category, label));
+        let child = make("Child").await.unwrap().id;
+        let (a, b, c) = (
+            make("A").await.unwrap().id,
+            make("B").await.unwrap().id,
+            make("C").await.unwrap().id,
+        );
+        let parents = async || {
+            let mut ids: Vec<Uuid> = categories
+                .get_parents(child)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        // Both have read the tag, and wait for the lock.
+        let (tx, pid) = hold_category(app, &category).await;
+        let add = |parent: Uuid| {
+            let categories = categories.clone();
+            tokio::spawn(async move { categories.add_parent(child, parent).await })
+        };
+        let (one, two) = (add(a), add(b));
+        wait_for_waiters(app, pid, 2).await;
+        tx.rollback().await.unwrap();
+        one.await.unwrap().expect("the first parent");
+        two.await.unwrap().expect("the second parent");
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(parents().await, both);
+
+        let (tx, pid) = hold_category(app, &category).await;
+        let one = add(c);
+        let two = {
+            let categories = categories.clone();
+            tokio::spawn(async move { categories.remove_parent(child, a).await })
+        };
+        wait_for_waiters(app, pid, 2).await;
+        tx.rollback().await.unwrap();
+        one.await.unwrap().expect("a parent added");
+        two.await.unwrap().expect("a parent removed");
+        let mut both = vec![b, c];
+        both.sort();
+        assert_eq!(parents().await, both);
+    });
+}
+
+/// A category deleted through config storage takes its tags as a delete
+/// anywhere else does: a tag of another category that was under one of them, a
+/// link the move kept, loses it in its field as well as in the index, and
+/// the tags' counts go.
+#[test]
+fn a_config_delete_of_a_category_leaves_no_parent_behind() {
+    use trovato_kernel::config_storage::{ConfigStorage, DirectConfigStorage, entity_types};
+    run_test(async {
+        let app = shared_app().await;
+        let categories = app.state.categories();
+        let (going, staying) = (
+            shared_category(app, "going").await,
+            shared_category(app, "staying").await,
+        );
+        let parent = categories
+            .create_tag(new_tag(&going, "Parent"))
+            .await
+            .unwrap()
+            .id;
+        let child = categories
+            .create_tag(new_tag(&staying, "Child"))
+            .await
+            .unwrap()
+            .id;
+        // A link between categories, as the move leaves one: no write makes it.
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('parent', \
+             jsonb_build_array($2::text)) WHERE id = $1",
+        )
+        .bind(child)
+        .bind(parent.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_tag_parent (tag_id, parent_id, tenant_id) VALUES ($1, $2, $3)",
+        )
+        .bind(child)
+        .bind(parent)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_aggregate (name, key, scope, value) VALUES ('tagged', $1, '', 1)",
+        )
+        .bind(parent.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ =
+                    sqlx::query("DELETE FROM item_aggregate WHERE name = 'tagged' AND key = $1")
+                        .bind(parent.to_string())
+                        .execute(&db)
+                        .await;
+            });
+        }
+        let storage = DirectConfigStorage::new(app.db.clone());
+        assert!(
+            storage
+                .delete(entity_types::CATEGORY, &going)
+                .await
+                .expect("the category is deleted")
+        );
+        let (field, edges, counts): (Option<Value>, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT fields->'parent' FROM item WHERE id = $1), \
+                    (SELECT count(*) FROM item_tag_parent WHERE tag_id = $1), \
+                    (SELECT count(*) FROM item_aggregate WHERE name = 'tagged' AND key = $2)",
+        )
+        .bind(child)
+        .bind(parent.to_string())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(
+            field.is_none_or(|f| f == json!([]) || f.is_null()),
+            "the child names no deleted parent"
+        );
+        assert_eq!((edges, counts), (0, 0));
+    });
+}
+
+/// The category service makes a tag of the category's tag type as the request's
+/// site reads it: a type of the main site alone makes one there and none on a
+/// site that has no copy, and a type of another kind makes none anywhere.
+#[test]
+fn a_tag_is_made_of_the_type_its_site_has() {
+    run_test(async {
+        let app = shared_app().await;
+        let categories = app.state.categories();
+        let category = shared_category(app, "type").await;
+        let own = format!("bg11p13_o_{}", suffix());
+        let content = format!("bg11p13_c_{}", suffix());
+        let site = Uuid::now_v7();
+        {
+            // Before the types: what is of them goes first (the last registered
+            // runs first).
+            let db = app.db.clone();
+            let (own, content) = (own.clone(), content.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&own)
+                    .execute(&db)
+                    .await;
+                for sql in [
+                    "DELETE FROM site_item_type WHERE tenant_id = $1",
+                    "DELETE FROM tenant WHERE id = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(site).execute(&db).await;
+                }
+                let _ = sqlx::query("DELETE FROM item_type WHERE type = ANY($1)")
+                    .bind(vec![own, content])
+                    .execute(&db)
+                    .await;
+            });
+        }
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(format!("bg11p13-{}", suffix()))
+            .execute(&app.db)
+            .await
+            .expect("a site");
+        for (name, kind) in [(&own, "tag"), (&content, "content")] {
+            sqlx::query(
+                "INSERT INTO item_type (type, label, plugin, settings, kind, template) \
+                 VALUES ($1, $1, 'core', '{}', $2, TRUE)",
+            )
+            .bind(name)
+            .bind(kind)
+            .execute(&app.db)
+            .await
+            .expect("a type of the main site");
+        }
+        let use_type = async |name: &str| {
+            sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+                .bind(&category)
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        let stored = async || -> Vec<(String, String, Uuid, i64)> {
+            sqlx::query_as(
+                "SELECT i.title::text, i.type::text, i.tenant_id, \
+                        (SELECT count(*) FROM item_revision r WHERE r.item_id = i.id) \
+                 FROM item i WHERE i.category_id = $1 ORDER BY i.title",
+            )
+            .bind(&category)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+        };
+        let on_site = Scope {
+            tenant: site,
+            network_host: false,
+        };
+
+        use_type(&content).await;
+        assert!(
+            categories
+                .create_tag(new_tag(&category, "Kind"))
+                .await
+                .is_err()
+        );
+        use_type(&own).await;
+        assert!(
+            tenant_scope::scope(on_site, categories.create_tag(new_tag(&category, "Site")))
+                .await
+                .is_err(),
+            "the site has no such type"
+        );
+        assert!(stored().await.is_empty(), "nothing is written");
+
+        categories
+            .create_tag(new_tag(&category, "Main"))
+            .await
+            .expect("the main site has the type");
+        sqlx::query(
+            "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) \
+             VALUES ($1, $2, $2, 'core', '{}', 'tag')",
+        )
+        .bind(site)
+        .bind(&own)
+        .execute(&app.db)
+        .await
+        .expect("the site's copy");
+        tenant_scope::scope(on_site, categories.create_tag(new_tag(&category, "Site")))
+            .await
+            .expect("the site has a copy now");
+        assert_eq!(
+            stored().await,
+            vec![
+                ("Main".to_string(), own.clone(), DEFAULT_TENANT_ID, 1),
+                ("Site".to_string(), own.clone(), site, 1)
+            ]
+        );
+    });
+}
+
+/// The filter on a tag or any tag under it walks each tag once, however many
+/// ways lead to it. Forty levels of two tags, each under both of the level
+/// above, have 2^40 ways down: a walk of every way does not end.
+#[test]
+fn a_descendant_filter_walks_a_tag_of_many_parents_once() {
+    run_test(async {
+        let app = shared_app().await;
+        let category = shared_category(app, "layers").await;
+        let levels: Vec<[Uuid; 2]> = (0..40).map(|_| [Uuid::now_v7(), Uuid::now_v7()]).collect();
+        for (n, level) in levels.iter().enumerate() {
+            for tag in level {
+                common::tags::insert_tag(
+                    &app.db,
+                    common::tags::SeedTag::new(*tag, &category, &format!("Level {n}")),
+                )
+                .await;
+            }
+        }
+        let (mut tags, mut parents) = (Vec::new(), Vec::new());
+        for pair in levels.windows(2) {
+            for tag in pair[1] {
+                for parent in pair[0] {
+                    tags.push(tag);
+                    parents.push(parent);
+                }
+            }
+        }
+        sqlx::query(
+            "INSERT INTO item_tag_parent (tag_id, parent_id, tenant_id) \
+             SELECT t, p, $3 FROM unnest($1::uuid[], $2::uuid[]) AS l(t, p)",
+        )
+        .bind(&tags)
+        .bind(&parents)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        // The first level's tags stand for posts: one holds a tag of the last
+        // level in a field, and the other holds none.
+        let holder = levels[0][0];
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('field_t', \
+             jsonb_build_array($2::text)) WHERE id = $1",
+        )
+        .bind(holder)
+        .bind(levels[39][1].to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let definition: QueryDefinition = serde_json::from_value(json!({
+            "base_table": "item",
+            "kinds": ["tag"],
+            "filters": [
+                { "field": "id", "operator": "in", "value": levels[0] },
+                { "field": "fields.field_t", "operator": "has_tag_or_descendants",
+                  "value": levels[0][1] }
+            ]
+        }))
+        .expect("a definition");
+        let sql =
+            trovato_kernel::gather::GatherQueryBuilder::new(definition, LIVE_STAGE_ID).build(1, 10);
+        let found: Vec<Uuid> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT id FROM ({sql}) found")))
+                .fetch_all(&app.db)
+                .await
+                .expect("the walk ends");
+        assert_eq!(found, vec![holder]);
     });
 }

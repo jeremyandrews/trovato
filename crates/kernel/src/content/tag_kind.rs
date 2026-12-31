@@ -903,8 +903,17 @@ impl TagsDeleted {
     }
 }
 
-/// Delete the tag items `ids` of this request's site in one transaction, and
-/// with them, when `category` is given, that category: the delete of one tag
+/// What [`delete_tag_items`] deletes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TagDelete<'a> {
+    /// One tag item of this request's site.
+    Tag(Uuid),
+    /// A category of this request's site, with every tag of it.
+    Category(&'a str),
+}
+
+/// Delete a tag item of this request's site, or a category with every tag of
+/// it, in one transaction: the delete of one tag
 /// ([`ItemService::delete_tag`]) and of a category, which takes its tags
 /// through this same code, so their counts, their links and their children's
 /// parents are right. Each tag's category is locked before its row; a child
@@ -916,7 +925,9 @@ impl TagsDeleted {
 /// [`Category::delete`] deletes one), and its tags of every site go with it,
 /// as the cascade of its rows took them before tags were items: each in its
 /// own site's scope, so what goes with it (its addresses, its menu links) is
-/// that site's. Nothing changes when the category is not the site's.
+/// that site's. Its tags are read under its lock, which every write of a new
+/// tag waits for, so none made meanwhile goes with the category's row alone.
+/// Nothing changes when the category is not the site's.
 ///
 /// `None` when nothing was deleted: no such tag, and no such category. The
 /// caller announces what went ([`TagsDeleted::announce`]) after this
@@ -927,11 +938,15 @@ impl TagsDeleted {
 /// A statement's failure, with nothing deleted.
 pub(crate) async fn delete_tag_items(
     pool: &sqlx::PgPool,
-    ids: &[Uuid],
-    category: Option<&str>,
+    what: TagDelete<'_>,
 ) -> Result<Option<TagsDeleted>> {
     let mut tx = pool.begin().await.context("failed to start a tag delete")?;
-    if let Some(category) = category {
+    // Each tag with the scope it is deleted in.
+    let mut tags = Vec::new();
+    if let TagDelete::Tag(id) = what {
+        tags.push((id, crate::tenant_scope::current()));
+    }
+    if let TagDelete::Category(category) = what {
         let own: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT 1 FROM category WHERE id = $1{} FOR NO KEY UPDATE",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -943,33 +958,29 @@ pub(crate) async fn delete_tag_items(
         if own.is_none() {
             return Ok(None);
         }
+        // A statement of its own: what the writer that held the lock committed
+        // is in its snapshot.
+        let of_category: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, tenant_id FROM item WHERE category_id = $1 AND kind = 2 ORDER BY id",
+        )
+        .bind(category)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to read the category's tags")?;
+        tags.extend(of_category.into_iter().map(|(id, tenant)| {
+            let scope = crate::tenant_scope::Scope {
+                tenant,
+                network_host: tenant == DEFAULT_TENANT_ID,
+            };
+            (id, Some(scope))
+        }));
     }
     let mut gone = TagsDeleted::default();
     let mut left = BTreeSet::new();
-    for id in ids {
-        let scope = match category {
-            Some(category) => {
-                let tenant: Option<Uuid> = sqlx::query_scalar(
-                    "SELECT tenant_id FROM item WHERE id = $1 AND kind = 2 AND category_id = $2",
-                )
-                .bind(id)
-                .bind(category)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("failed to read a tag's site")?;
-                let Some(tenant) = tenant else {
-                    continue;
-                };
-                Some(crate::tenant_scope::Scope {
-                    tenant,
-                    network_host: tenant == DEFAULT_TENANT_ID,
-                })
-            }
-            None => crate::tenant_scope::current(),
-        };
-        let deleted = crate::tenant_scope::within(scope, delete_one_tag_item(&mut tx, *id)).await?;
+    for (id, scope) in tags {
+        let deleted = crate::tenant_scope::within(scope, delete_one_tag_item(&mut tx, id)).await?;
         if let Some((translations, children)) = deleted {
-            gone.tags.push(*id);
+            gone.tags.push(id);
             gone.translations.extend(translations);
             left.extend(children);
         }
@@ -983,8 +994,8 @@ pub(crate) async fn delete_tag_items(
             .await
             .context("failed to remove the counts of the deleted tags")?;
     }
-    let category_gone = match category {
-        Some(category) => {
+    let category_gone = match what {
+        TagDelete::Category(category) => {
             sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM category WHERE id = $1{}",
                 crate::tenant_scope::sql_filter("tenant_id")
@@ -996,7 +1007,7 @@ pub(crate) async fn delete_tag_items(
             .rows_affected()
                 > 0
         }
-        None => false,
+        TagDelete::Tag(_) => false,
     };
     if gone.tags.is_empty() && !category_gone {
         return Ok(None);
@@ -1093,6 +1104,43 @@ pub(crate) async fn create_kernel_tag(
     .await
 }
 
+/// One parent a tag gains or loses, the others as they are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ParentChange {
+    /// The tag is under this one too.
+    Add(Uuid),
+    /// The tag is not under this one any more.
+    Remove(Uuid),
+}
+
+/// Add one parent to the tag item `id`, or take one away, as
+/// [`change_kernel_tag`] edits it. The change is made to the parents the tag
+/// has when it is written, so of two such changes at once neither undoes the
+/// other.
+///
+/// # Errors
+///
+/// As [`change_kernel_tag`].
+pub(crate) async fn change_kernel_parent(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    parent: ParentChange,
+) -> Result<bool> {
+    edit_kernel_tag(pool, id, None, |stored| {
+        let mut parents = parents_in(stored).unwrap_or_default();
+        match parent {
+            ParentChange::Add(p) => parents.insert(p),
+            ParentChange::Remove(p) => parents.remove(&p),
+        };
+        let change = TagChange {
+            parent_ids: Some(parents.into_iter().collect()),
+            ..Default::default()
+        };
+        edited_fields(stored, &change)
+    })
+    .await
+}
+
 /// An edit of the tag item `id` of this request's site by the kernel's own
 /// writers, which decided who may: what `change` names, the rest as stored,
 /// built again when another edit came between. `false` for no such tag.
@@ -1105,6 +1153,20 @@ pub(crate) async fn change_kernel_tag(
     pool: &sqlx::PgPool,
     id: Uuid,
     change: &TagChange,
+) -> Result<bool> {
+    edit_kernel_tag(pool, id, change.label.as_deref(), |stored| {
+        edited_fields(stored, change)
+    })
+    .await
+}
+
+/// [`change_kernel_tag`] with the label it sets, if any, and what makes the
+/// new fields of the stored ones, called again on what another edit stored.
+async fn edit_kernel_tag(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    label: Option<&str>,
+    edited: impl Fn(&Value) -> Value,
 ) -> Result<bool> {
     let mut attempt = 0;
     loop {
@@ -1129,15 +1191,14 @@ pub(crate) async fn change_kernel_tag(
             }
             .into());
         }
-        let title = change.label.clone().unwrap_or_else(|| item.title.clone());
-        let edited = |stored: &Value| edited_fields(stored, change);
+        let title = label.unwrap_or(&item.title).to_string();
         let fields = edited(&item.fields);
         match edit_tag_item(
             pool,
             &item,
             title,
             fields,
-            edited,
+            &edited,
             item.current_revision_id,
             None,
             None,
@@ -1738,7 +1799,7 @@ impl ItemService {
         if !self.may_tag(&item, "delete", owner_key, user).await? {
             return Err(TagRefused::Denied.into());
         }
-        let Some(gone) = delete_tag_items(&self.inner.pool, &[id], None).await? else {
+        let Some(gone) = delete_tag_items(&self.inner.pool, TagDelete::Tag(id)).await? else {
             return Ok(false);
         };
         self.invalidate(id);

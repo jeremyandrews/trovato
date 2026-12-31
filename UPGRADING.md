@@ -23,7 +23,8 @@ can. A site with no tags needs the stop too, and it is over at once.
 - `category_tag` keeps the workflow stages alone and refuses any other row.
   SQL of your own that reads tags reads the view `category_tag_rows`, which has
   the old columns and the stages too. A gather that names `category_tag`, and a
-  plugin's read of it, read that view by themselves.
+  plugin's read of it, read that view by themselves. A plugin's raw SQL may
+  not name a `WITH` query of its own `category_tag`: it is refused.
 - `category_tag_hierarchy` is a view of the same columns over the tags'
   parents. Its `id` column is empty. Nothing can be written through it: a tag's
   parents are written with the tag.

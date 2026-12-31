@@ -2446,7 +2446,7 @@ impl GatherQueryBuilder {
     /// EXISTS (
     ///     WITH RECURSIVE td AS (
     ///         SELECT $1::uuid AS id
-    ///         UNION ALL
+    ///         UNION
     ///         SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e
     ///                             WHERE e.parent_id = td.id)) FROM td
     ///     )
@@ -2455,6 +2455,9 @@ impl GatherQueryBuilder {
     ///           @> json_build_array(td.id::text)::jsonb
     /// )
     /// ```
+    ///
+    /// `UNION`, not `UNION ALL`: a tag of several parents is reached by many
+    /// paths, and is walked once.
     ///
     /// # Panics
     ///
@@ -2472,7 +2475,7 @@ impl GatherQueryBuilder {
                 "EXISTS (\
                 WITH RECURSIVE td AS (\
                     SELECT $1::uuid AS id \
-                    UNION ALL \
+                    UNION \
                     SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
                                         WHERE e.parent_id = td.id)) FROM td\
                 ) \

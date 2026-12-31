@@ -267,7 +267,11 @@ impl CategoryService {
     /// Update a tag ([`Tag::update`]): `tap_categories_term_update` runs
     /// once, after the write.
     pub async fn update_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
-        self.change_tag(id, input).await
+        let Some(tag) = Tag::update(&self.pool, id, input).await? else {
+            return Ok(None);
+        };
+        self.announce_change(&tag).await;
+        Ok(Some(tag))
     }
 
     /// Update a tag and, with `parent_ids`, set its parents too, as one
@@ -298,34 +302,28 @@ impl CategoryService {
                 tracing::warn!(%id, "tag parents not set: not this site's tag");
             }
         }
-        self.announce_change(id).await
-    }
-
-    /// One edit of tag `id`'s fields ([`Tag::update`]), announced.
-    async fn change_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
-        if Tag::update(&self.pool, id, input).await?.is_none() {
-            return Ok(None);
-        }
-        self.announce_change(id).await
-    }
-
-    /// The tag `id` as stored after a change: its category's cache cleared,
-    /// `tap_categories_term_update` sent and the change audited.
-    async fn announce_change(&self, id: Uuid) -> Result<Option<Tag>> {
+        // Read again: a re-parent changes the tag too.
         let tag = Tag::find_by_id(&self.pool, id).await?;
-        if let Some(ref t) = tag {
-            self.invalidate_cache(&t.category_id);
-            super::term_taps::updated(&self.pool, t).await;
-            self.audit(
-                "update",
-                "tag",
-                id,
-                serde_json::json!({ "category": t.category_id, "label": t.label }),
-            )
-            .await;
+        if let Some(tag) = &tag {
+            self.announce_change(tag).await;
         }
         Ok(tag)
     }
+
+    /// After a change of `tag`, as stored now: its category's cache cleared,
+    /// `tap_categories_term_update` sent and the change audited.
+    async fn announce_change(&self, tag: &Tag) {
+        self.invalidate_cache(&tag.category_id);
+        super::term_taps::updated(&self.pool, tag).await;
+        self.audit(
+            "update",
+            "tag",
+            tag.id,
+            serde_json::json!({ "category": tag.category_id, "label": tag.label }),
+        )
+        .await;
+    }
+
     /// Delete a tag ([`Tag::delete`]): its children lose it as a parent, and
     /// plugins hear of the delete and of each child's change.
     pub async fn delete_tag(&self, id: Uuid) -> Result<bool> {

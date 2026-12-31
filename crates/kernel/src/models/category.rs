@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use crate::content::tag_kind::{ParentChange, TagDelete};
+
 /// A category (collection of tags).
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Category {
@@ -235,18 +237,12 @@ impl Category {
         Self::find_by_id(pool, id).await
     }
 
-    /// Delete a category (cascades to tags).
+    /// Delete a category and every tag of it, each as a tag delete takes one
+    /// ([`Tag::delete_category`]): a tag of another category that was under
+    /// one of them loses it as a parent. `false` when this request's site has
+    /// no such category of its own.
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM category WHERE id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete category")?;
-
-        Ok(result.rows_affected() > 0)
+        Ok(Tag::delete_category(pool, id).await?.is_some())
     }
 
     /// Every distinct `(owner_type, owner_id)` that owns a vocabulary.
@@ -871,7 +867,8 @@ impl Tag {
 
     /// Delete a tag. Its children lose it as a parent and stay.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let Some(gone) = crate::content::tag_kind::delete_tag_items(pool, &[id], None).await?
+        let Some(gone) =
+            crate::content::tag_kind::delete_tag_items(pool, TagDelete::Tag(id)).await?
         else {
             // A workflow stage is a row of `category_tag`, the network's.
             let deleted = sqlx::query(AssertSqlSafe(format!(
@@ -896,43 +893,15 @@ impl Tag {
     /// `None`, with nothing changed, when the site has no such category of
     /// its own.
     pub async fn delete_category(pool: &PgPool, category_id: &str) -> Result<Option<Vec<Uuid>>> {
-        // On a site's host the category is the site's own, and its tags the
-        // site's; elsewhere a category of the network has every site's.
-        let filter = if crate::tenant_scope::on_site_host() {
-            crate::tenant_scope::sql_filter("tenant_id")
-        } else {
-            String::new()
-        };
-        let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM item WHERE category_id = $1 AND kind = 2{filter} ORDER BY id"
-        )))
-        .bind(category_id)
-        .fetch_all(pool)
-        .await
-        .context("failed to read the category's tags")?;
         let Some(gone) =
-            crate::content::tag_kind::delete_tag_items(pool, &ids, Some(category_id)).await?
+            crate::content::tag_kind::delete_tag_items(pool, TagDelete::Category(category_id))
+                .await?
         else {
             return Ok(None);
         };
         crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
         gone.announce(pool).await;
         Ok(Some(gone.tags))
-    }
-
-    /// The parents of tag `id` as stored, to change them.
-    async fn stored_parents(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
-        let own: Option<Vec<Uuid>> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT ARRAY(SELECT e.parent_id FROM item_tag_parent e WHERE e.tag_id = i.id \
-                          ORDER BY e.parent_id) \
-             FROM item i WHERE i.id = $1 AND i.kind = 2{}",
-            crate::tenant_scope::sql_filter("i.tenant_id")
-        )))
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to read the tag's parents")?;
-        own.ok_or_else(|| anyhow::anyhow!("tag not found: {id}"))
     }
 
     /// Set the parents of a tag (replaces existing parents): its `parent`
@@ -948,20 +917,23 @@ impl Tag {
         Ok(())
     }
 
-    /// Add a parent to a tag.
+    /// Add a parent to a tag, whose other parents stay as they are when it is
+    /// written.
     pub async fn add_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
-        let mut parents = Self::stored_parents(pool, id).await?;
-        if !parents.contains(&parent_id) {
-            parents.push(parent_id);
-        }
-        Self::set_parents(pool, id, &parents).await
+        Self::change_parent(pool, id, ParentChange::Add(parent_id)).await
     }
 
-    /// Remove a parent from a tag.
+    /// Remove a parent from a tag, whose other parents stay as they are when
+    /// it is written.
     pub async fn remove_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
-        let mut parents = Self::stored_parents(pool, id).await?;
-        parents.retain(|p| *p != parent_id);
-        Self::set_parents(pool, id, &parents).await
+        Self::change_parent(pool, id, ParentChange::Remove(parent_id)).await
+    }
+
+    async fn change_parent(pool: &PgPool, id: Uuid, parent: ParentChange) -> Result<()> {
+        if !crate::content::tag_kind::change_kernel_parent(pool, id, parent).await? {
+            anyhow::bail!("tag not found: {id}");
+        }
+        Ok(())
     }
 
     /// Get tag IDs of a tag and all its descendants (for category filtering):
