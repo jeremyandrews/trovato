@@ -12,8 +12,9 @@ setting now carries the full text. A feed saved with `full_content: false`
 keeps the summary alone. Each entry is also drawn from its whole post whatever
 columns its gather lists, so a feed whose gather lists `id`, `title` and the
 body's value now carries the summary and the text it lacked. Links and images
-inside the text are absolute. Readers see nothing they could not see on the
-site: the same posts and fields as before.
+inside the text are absolute. A reader gets nothing the same visitor could not
+see on the site: the same posts, and of each only the fields that visitor may
+see.
 
 **What to do:** nothing, if the full text is what you want. To keep a feed to
 the summary, open its gather at **Structure, Gathers** (`/admin/gather`),
