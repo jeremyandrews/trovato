@@ -178,7 +178,9 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
   CONCURRENTLY`) and statistics ten minutes later (`DROP_GRACE`); until the
   drop, the trigger keeps copying the field, so a server still reading it
   from the copy finds every item, and a field marked again in the meantime
-  is served at once without a second fill. A check
+  is served at once without a second fill. The statistics go under the
+  table's full lock, asked for 200 ms at a time: a query planned beside `DROP
+  STATISTICS` fails with `cache lookup failed for statistics object`. A check
   at startup and on every cron run requeues a marked field whose index is
   missing or invalid, and a build that failed an hour or more before.
 - Builds take turns, on one server or several. One fill per type runs at a

@@ -1014,6 +1014,59 @@ async fn reconciling_at_once_installs_the_trigger() {
     }
 }
 
+/// A server that waited for its turn does not replace the trigger another one installed
+/// meanwhile: the other may copy a field this one had not read yet.
+#[tokio::test]
+async fn a_trigger_installed_meanwhile_is_not_replaced() {
+    let site = site("field_index_trigger_meanwhile").await;
+    let mut other = site.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(209, 1)")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let (pool, types) = (site.pool.clone(), site.types.list());
+    let waiting =
+        tokio::spawn(
+            async move { field_index::reconcile_with(&pool, &types, &HashSet::new()).await },
+        );
+    for _ in 0..600 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 209 \
+             AND objid = 1 AND NOT granted AND database = \
+             (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        )
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* the other's */ $$",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    other.commit().await.unwrap();
+    waiting
+        .await
+        .unwrap()
+        .expect_err("it reads the fields again");
+    let body: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE proname = 'trovato_item_filter_values'",
+    )
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    assert!(body.contains("the other's"), "{body}");
+    field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
+        .await
+        .expect("the next run installs it");
+}
+
 /// A field's statistics are dropped while no other statement reads `item`. A statement being
 /// planned holds no more than the table's weakest lock, which `DROP STATISTICS` does not
 /// wait for, and it failed with `cache lookup failed for statistics object` when they went
@@ -1061,23 +1114,17 @@ async fn statistics_are_dropped_beside_no_reader() {
         .unwrap();
     let pool = site.pool.clone();
     let drain = tokio::spawn(async move { field_index::drain_with(&pool, 0).await });
-    let mut slowest = Duration::ZERO;
     let until = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < until {
-        let started = std::time::Instant::now();
-        sqlx::query("SELECT count(*) FROM item WHERE false")
-            .execute(&site.pool)
-            .await
+        // Behind a lock that waited without limit it would wait for `reader`, for good.
+        let page = sqlx::query("SELECT count(*) FROM item WHERE false").execute(&site.pool);
+        let page = tokio::time::timeout(Duration::from_secs(10), page).await;
+        page.expect("a page waits no longer than the drop does")
             .unwrap();
-        slowest = slowest.max(started.elapsed());
         assert_eq!(there().await, 1, "dropped beside a reader");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!drain.is_finished(), "it waits for the reader");
-    assert!(
-        slowest < Duration::from_secs(1),
-        "a page waited {slowest:?}"
-    );
     reader.commit().await.unwrap();
     assert_eq!(drain.await.unwrap().unwrap(), 1);
     assert_eq!(there().await, 0);
