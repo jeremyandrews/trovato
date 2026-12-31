@@ -65,13 +65,18 @@ echo "the kubeconform on PATH ran with: $*"
 echo "Summary: 1 resource found in 1 file - Valid: 1, Invalid: 0, Errors: 0, Skipped: 0"
 SH
 chmod +x "$WORK/fake/kubeconform"
-ran="the kubeconform on PATH ran with: -strict -schema-location $ROOT/deploy/kubernetes-schemas/"
-expect "with KUBECONFORM unset, the kubeconform on PATH runs" 0 "$ran" \
-    bounded 10 env -u KUBECONFORM PATH="$WORK/fake:$PATH" "$check" "$job"
-expect "with the arguments it was given" 0 "-summary $job" \
-    bounded 10 env -u KUBECONFORM PATH="$WORK/fake:$PATH" "$check" "$job"
-expect "with KUBECONFORM=kubeconform, the kubeconform on PATH runs" 0 "$ran" \
-    bounded 10 env KUBECONFORM=kubeconform PATH="$WORK/fake:$PATH" "$check" "$job"
+# Every argument, in order: the fixed ones and then the caller's.
+ran="the kubeconform on PATH ran with: -strict -schema-location $ROOT/deploy/kubernetes-schemas/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json -summary $job"
+# The script's own temporary directory goes under WORK, so a run the watchdog
+# kills, whose EXIT trap never runs, leaves nothing behind.
+mkdir "$WORK/tmp"
+expect "with KUBECONFORM unset, the kubeconform on PATH runs with the arguments given" 0 "$ran" \
+    bounded 10 env -u KUBECONFORM TMPDIR="$WORK/tmp" PATH="$WORK/fake:$PATH" "$check" "$job"
+expect "with KUBECONFORM=kubeconform, the kubeconform on PATH runs with the arguments given" 0 "$ran" \
+    bounded 10 env KUBECONFORM=kubeconform TMPDIR="$WORK/tmp" PATH="$WORK/fake:$PATH" "$check" "$job"
+# The checks below run the script unbounded, with the caller's KUBECONFORM:
+# if the script calls itself, stop here rather than loop in them.
+[ "$FAILS" -eq 0 ] || { echo "$FAILS kubeconform check(s) failed; the checks after them were not run"; exit 1; }
 
 expect "a valid manifest passes with no network" 0 "Valid: 1, Invalid: 0, Errors: 0, Skipped: 0" "$check" "$job"
 
