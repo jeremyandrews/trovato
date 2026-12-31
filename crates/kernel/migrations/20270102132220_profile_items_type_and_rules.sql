@@ -241,6 +241,27 @@ BEGIN
 END;
 $$;
 
+-- A profile is no page a menu link leads to: a link written `/item/{its id}` is a path
+-- like any other. Otherwise as 20270102120505_incompatible_menu_links_into_items.sql
+-- has it, which this replaces.
+CREATE OR REPLACE FUNCTION menu_link_target(site UUID, path TEXT) RETURNS UUID
+LANGUAGE sql STABLE AS $$
+    SELECT i.id FROM item i
+    WHERE i.tenant_id = site AND i.kind IN (SELECT k.code FROM item_kind k
+                                          WHERE k.name NOT IN ('comment', 'menu_link', 'profile', 'translation'))
+      AND i.id = (
+        SELECT CASE WHEN s.source ~ '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    THEN substr(s.source, 7)::uuid END
+        FROM (SELECT CASE WHEN path LIKE '/item/%' THEN path
+                          WHEN path ~ '[?#]' THEN NULL
+                          ELSE (SELECT a.source FROM url_alias a
+                                WHERE a.tenant_id = site AND a.alias = path
+                                  AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+                                ORDER BY (a.language = (SELECT id FROM language WHERE is_default)) DESC,
+                                         a.created DESC, a.id DESC
+                                LIMIT 1) END AS source) s)
+$$;
+
 -- ---------------------------------------------------------------------------
 -- 4. An account and its profile
 -- ---------------------------------------------------------------------------

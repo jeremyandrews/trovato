@@ -373,6 +373,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     refuse_other_tenant(run, id).await?;
+    // The menus of the links that go with it before the account, as every writer of
+    // both takes them.
+    crate::services::user_erasure::hold_menus(&mut run.tx, id).await?;
     let stored: Option<i16> =
         sqlx::query_scalar("SELECT status FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(id)

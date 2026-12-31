@@ -744,6 +744,7 @@ impl User {
         id: Uuid,
     ) -> Result<bool> {
         crate::services::user_erasure::plugin_rows(tx, id, &[]).await?;
+        crate::services::user_erasure::hold_menus(tx, id).await?;
         crate::content::profile_kind::delete_of(tx, id).await?;
         crate::services::user_erasure::erase(tx, id, None).await?;
         crate::services::user_erasure::handle_audit(tx, id, None, None).await?;

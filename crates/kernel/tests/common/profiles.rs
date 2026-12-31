@@ -1,5 +1,5 @@
 //! What the tests of profiles ask of a database. Included with `#[path]` by
-//! `profile_items_test` and `profile_items_upgrade_test`.
+//! `profile_items_test`, `profile_items_upgrade_test` and `item_taps_by_kind_test`.
 
 #![allow(dead_code)]
 

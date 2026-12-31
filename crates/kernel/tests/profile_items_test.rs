@@ -1347,6 +1347,17 @@ where
         .await
         .unwrap();
 
+        // Links to it, by its own path and by an address it was given.
+        let address = format!("/ada-{id}");
+        save_at(app, id, profile, &address)
+            .await
+            .expect("give it an address");
+        let menu = menu_with(
+            app,
+            &[format!("/item/{profile}"), address, "/about".to_string()],
+        )
+        .await;
+
         // What the confirmation counts is the post.
         let mut conn = app.db.acquire().await.unwrap();
         let impact = trovato_kernel::services::user_erasure::impact(&mut conn, id)
@@ -1359,6 +1370,15 @@ where
 
         delete(app, id).await;
         nothing_left(&app.db, id, profile).await;
+        let links: Vec<String> = sqlx::query_scalar(
+            "SELECT COALESCE(fields->>'_path', fields->'link'->>'uri') FROM item \
+             WHERE kind = 7 AND menu_name = $1",
+        )
+        .bind(&menu)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(links, ["/about"], "{turn}: no link to the profile is left");
         let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = $1")
             .bind(post)
             .fetch_one(&app.db)
@@ -3137,6 +3157,168 @@ fn a_profile_save_and_a_site_that_takes_the_account_wait_for_each_other() {
             for write_first in [true, false] {
                 a_write_beside(writes, Goes::Adopted, write_first).await;
             }
+        }
+    });
+}
+
+/// A menu of the test's own with a link written with each of `paths`.
+async fn menu_with(app: &TestApp, paths: &[String]) -> String {
+    let menu = format!("bg11p14-{}", &Uuid::now_v7().simple().to_string()[16..]);
+    common::defer_menu_cleanup(&app.db, &menu);
+    let (db, name) = (app.db.clone(), menu.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
+            .bind(name)
+            .execute(&db)
+            .await;
+    });
+    for path in paths {
+        let link = trovato_kernel::models::CreateMenuLink {
+            menu_name: Some(menu.clone()),
+            path: path.clone(),
+            title: "Ada".to_string(),
+            parent_id: None,
+            weight: None,
+            hidden: None,
+            plugin: None,
+            stage_id: None,
+        };
+        trovato_kernel::models::MenuLink::create(&app.db, link)
+            .await
+            .expect("a link");
+    }
+    menu
+}
+
+/// The profile saved with the address `address`, by its owner.
+async fn save_at(app: &TestApp, id: Uuid, profile: Uuid, address: &str) -> anyhow::Result<()> {
+    let alias = trovato_kernel::content::item_alias::AliasWrite::Set(address.to_string());
+    let words = change(json!({ "digest_frequency": "daily" }));
+    app.state
+        .items()
+        .update_addressed(profile, words, None, None, alias, &owner(id))
+        .await
+        .map(|saved| assert!(saved.is_some()))
+}
+
+/// Whoever writes a menu link holds its menu and then refers to an account, so what
+/// takes both of a person's takes the menus of the links to their profile first: a
+/// save that changes its address, each way the account is deleted, and a site that
+/// takes it over. While one waits for the menu, the account is free.
+#[test]
+fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
+    run_test(async {
+        let app = shared_app().await;
+        for way in ["a save", "deleted by the row", "imported", "adopted"] {
+            let id = person(app, "bg11p14_menus").await;
+            let profile = one_profile(&app.db, id, way).await;
+            let menu = menu_with(app, &[format!("/item/{profile}")]).await;
+            let mut gate = app.db.begin().await.unwrap();
+            let held = backend(&mut gate).await;
+            sqlx::query("SELECT 1 FROM menu WHERE name = $1 FOR NO KEY UPDATE")
+                .bind(&menu)
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            let run = tokio::spawn(async move {
+                match way {
+                    "a save" => save_at(app, id, profile, &format!("/ada-{id}")).await,
+                    "deleted by the row" => trovato_kernel::models::User::delete(&app.db, id)
+                        .await
+                        .map(|_| ()),
+                    "imported" => {
+                        let line =
+                            json!({ "type": "delete", "kind": "user", "id": id }).to_string();
+                        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+                            .await
+                            .map(|_| ())
+                    }
+                    _ => {
+                        let machine = format!("bg11p14m-{}", &id.simple().to_string()[16..]);
+                        tenant_service::create_site(
+                            &app.db, "Taker", &machine, id, None, None, None,
+                        )
+                        .await
+                        .map(|made| remove_site(app, made.tenant.id))
+                    }
+                }
+            });
+            assert!(
+                waits_for(&app.db, &run, held, "menu").await,
+                "{way}: it waits for the menu"
+            );
+            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(id)
+                .execute(&mut *gate)
+                .await
+                .unwrap_or_else(|e| panic!("{way}: it holds the account: {e}"));
+            gate.rollback().await.unwrap();
+            run.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{way}: {e:#}"));
+        }
+    });
+}
+
+/// The deletion of a language holds it and then moves the profiles written in it. So
+/// what writes a profile again and refers to its language takes the language first: a
+/// save that gives it an address, and a site that takes the account over. While one
+/// waits for the language, the profile is free.
+#[test]
+fn a_profiles_language_is_held_before_the_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        for way in ["a save", "adopted"] {
+            let id = person(app, "bg11p14_lang").await;
+            let profile = one_profile(&app.db, id, way).await;
+            let language = format!("x{}", &id.simple().to_string()[26..]);
+            let (db, old) = (app.db.clone(), language.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM language WHERE id = $1")
+                    .bind(old)
+                    .execute(&db)
+                    .await;
+            });
+            sqlx::query("INSERT INTO language (id, label) VALUES ($1, 'Old')")
+                .bind(&language)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE item SET language = $2 WHERE id = $1")
+                .bind(profile)
+                .bind(&language)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            let mut gate = app.db.begin().await.unwrap();
+            let held = backend(&mut gate).await;
+            sqlx::query("SELECT 1 FROM language WHERE id = $1 FOR UPDATE")
+                .bind(&language)
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            let run = tokio::spawn(async move {
+                if way == "a save" {
+                    return save_at(app, id, profile, &format!("/ada-{id}")).await;
+                }
+                let machine = format!("bg11p14g-{}", &id.simple().to_string()[16..]);
+                tenant_service::create_site(&app.db, "Taker", &machine, id, None, None, None)
+                    .await
+                    .map(|made| remove_site(app, made.tenant.id))
+            });
+            assert!(
+                waits_for(&app.db, &run, held, "").await,
+                "{way}: it waits for the language"
+            );
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(profile)
+                .execute(&mut *gate)
+                .await
+                .unwrap_or_else(|e| panic!("{way}: it holds the profile: {e}"));
+            gate.rollback().await.unwrap();
+            run.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{way}: {e:#}"));
         }
     });
 }

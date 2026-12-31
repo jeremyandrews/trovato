@@ -861,7 +861,7 @@ pub(crate) async fn edit_tag_item(
         None,
         expected,
         None,
-        false,
+        None,
     )
     .await
     .map_err(slug_refusal)?;

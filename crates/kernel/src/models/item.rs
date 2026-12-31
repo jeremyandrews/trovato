@@ -978,13 +978,6 @@ impl Item {
         let mut sure = false;
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
-            if let HeldFirst::Account(account) = first {
-                // The menus before the account, as whoever deletes it takes them.
-                alias
-                    .hold_menus(&mut tx, id, input.stage_id.is_none(), sure)
-                    .await?;
-                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
-            }
             let menu = if link {
                 crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
                     .await?
@@ -992,6 +985,17 @@ impl Item {
             } else {
                 None
             };
+            // The menus of the links that go with the page, or that its new address
+            // leads here; then the account, as whoever deletes it takes the two.
+            let held = alias
+                .hold_menus(&mut tx, id, input.stage_id.is_none(), sure)
+                .await?;
+            if let HeldFirst::Account(account) = first {
+                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
+                if alias.addresses_change() {
+                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
+                }
+            }
             let written = Self::update_in(
                 &mut tx,
                 id,
@@ -1005,7 +1009,7 @@ impl Item {
                 adoption,
                 expected,
                 menu.as_deref(),
-                sure,
+                Some(held),
             )
             .await;
             match written {
@@ -1049,8 +1053,9 @@ impl Item {
     /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
     /// rolls back. Without `menu`, a menu link whose menu another write holds
     /// is `MenuNotHeld` (`content::menu_tree`), carrying `input` back. So is an
-    /// address the item no longer has once it is locked, unless the caller is `sure`
-    /// that it changes ([`AliasWrite::hold_menus`]).
+    /// address the item no longer has once it is locked. `held` is what
+    /// [`AliasWrite::hold_menus`] said when the caller asked it; it is asked here
+    /// when `None`.
     ///
     /// [`AliasWrite::hold_menus`]: crate::content::item_alias::AliasWrite::hold_menus
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
@@ -1067,16 +1072,21 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
         menu: Option<&str>,
-        sure: bool,
+        held: Option<bool>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
         // The menus of the links that go with the page, or that its new address
         // leads here, before the page.
-        let held = alias
-            .hold_menus(tx, id, input.stage_id.is_none(), sure)
-            .await?;
+        let held = match held {
+            Some(held) => held,
+            None => {
+                alias
+                    .hold_menus(tx, id, input.stage_id.is_none(), false)
+                    .await?
+            }
+        };
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
@@ -1873,6 +1883,9 @@ impl Item {
             // After the menus, as whoever deletes the account takes them.
             if let HeldFirst::Account(account) = first {
                 crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
+                if alias.addresses_change() {
+                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
+                }
             }
             // Only an item the request's site can see takes a revision.
             let Some(row) = Self::lock_row(&mut tx, id).await? else {

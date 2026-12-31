@@ -31,9 +31,15 @@
 //! keeps to this order: a vote and `trovato domain rewrite-links` lock an item
 //! before an account.
 //!
-//! That wait has a limit (`HOLD_WAIT`). A deletion tells the plugins while it holds
-//! the account, and one that saves the profile then would wait for the deletion,
-//! which waits for the plugin: the save is refused instead (`AccountHeld`).
+//! The menus of the links to a profile come before its account (`content::menu_tree`:
+//! whoever writes a link holds its menu, and then refers to an account), for each of
+//! these. What writes an address of a profile, or the profile again on another site,
+//! holds its language between the account and the profile (`hold_language`).
+//!
+//! The wait for the account has a limit (`HOLD_WAIT`). A plugin that is told of
+//! something while a transaction holds the whole account, and saves the profile then,
+//! would wait for that transaction, which waits for the plugin: the save is refused
+//! instead (`AccountHeld`).
 //!
 //! # Not content
 //!
@@ -285,19 +291,42 @@ pub async fn for_editing(pool: &PgPool, account: Uuid) -> Result<Option<Uuid>> {
     id_of(&mut *conn, account).await
 }
 
-/// Delete `account`'s profile, with its versions, translations and references,
-/// and what else counted it: before the account's posts are handed to somebody
-/// else or deleted, so that none of that ever reads it. On whatever site the
-/// account is: the caller holds its row.
+/// Hold the language `account`'s profile is written in, before the profile, for a write
+/// that refers to it anew: an address, or the profile written again on another site. The
+/// deletion of a language holds it and then moves its profiles.
 ///
 /// # Errors
 ///
 /// A failed statement.
-pub(crate) async fn delete_of(conn: &mut PgConnection, account: Uuid) -> Result<()> {
+pub(crate) async fn hold_language(conn: &mut PgConnection, account: Uuid) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM language WHERE id = \
+         (SELECT language FROM item WHERE author_id = $1 AND kind = 4) FOR KEY SHARE",
+    )
+    .bind(account)
+    .execute(conn)
+    .await
+    .context("failed to hold the profile's language")?;
+    Ok(())
+}
+
+/// Delete `account`'s profile, with its versions, translations and references,
+/// and what else counted it: before the account's posts are handed to somebody
+/// else or deleted, so that none of that ever reads it. On whatever site the
+/// account is: the caller holds the menus of the links to it
+/// ([`crate::services::user_erasure::hold_menus`]), which go too, and then its row.
+///
+/// # Errors
+///
+/// A failed statement.
+pub(crate) async fn delete_of(
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+) -> Result<()> {
     let ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4 FOR UPDATE")
             .bind(account)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut **conn)
             .await
             .context("failed to read the account's profile")?;
     // The proposals this deletion changes or takes with it, in one order: two accounts
@@ -309,16 +338,42 @@ pub(crate) async fn delete_of(conn: &mut PgConnection, account: Uuid) -> Result<
     )
     .bind(account)
     .bind(&ids)
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("failed to hold the proposals of the account")?;
     if ids.is_empty() {
         return Ok(());
     }
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT '/item/' || p FROM unnest($1::uuid[]) p \
+         UNION SELECT alias FROM url_alias WHERE item_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **conn)
+    .await
+    .context("failed to read the profile's addresses")?;
+    let site: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+        .bind(account)
+        .fetch_optional(&mut **conn)
+        .await
+        .context("failed to read the account's site")?;
+    crate::models::MenuLink::delete_to_in(conn, &ids, &paths, site).await?;
+    sqlx::query("DELETE FROM url_alias WHERE item_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut **conn)
+        .await
+        .context("failed to delete the profile's addresses")?;
+    // A change of an address asks for the item to be indexed again, which a profile
+    // never is.
+    sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut **conn)
+        .await
+        .context("failed to take the profile out of the search queue")?;
     let freed = crate::aggregate::release_everywhere(conn, &ids).await?;
     sqlx::query("DELETE FROM item WHERE id = ANY($1)")
         .bind(&ids)
-        .execute(&mut *conn)
+        .execute(&mut **conn)
         .await
         .context("failed to delete the account's profile")?;
     freed.recount(conn).await?;

@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The upgrade that gives every account a profile item (BG11 part 14): it stops at
 //! an item type or a group type of the name `profile`, and the script `UPGRADING.md`
-//! names renames it with its items, its copies and its groups. Each test migrates a
-//! scratch database of its own.
+//! names renames it with its items, its copies and its groups. Each test
+//! upgrades a database of its own, a copy of one the release before left.
 //!
 //! Requires Postgres and Redis.
 
