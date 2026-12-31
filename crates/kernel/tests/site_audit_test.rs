@@ -1968,6 +1968,179 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
     });
 }
 
+/// What a person writes in their own profile is for them and who administers
+/// accounts. A call that names the profile, its type or its translation leaves
+/// none of it in the trail, whoever reads it and however the call ended.
+#[test]
+fn a_profiles_words_are_in_nobodys_trail() {
+    run_test(async {
+        let site = seed_site("bg11p14trail").await;
+        let (_, person) = site.person("bg11p14writer", site_roles::AUTHOR).await;
+        let boss = network_admin().await;
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(person)
+                .fetch_one(&app().db)
+                .await
+                .expect("the person's profile");
+        let secret = format!("secret{}", suffix());
+        let save = |id: Uuid, fields: Value| json!({ "id": id, "language": "it", "title": format!("Titolo {secret}"), "fields": fields });
+        let call = |name: &'static str, input: Value| site.tool(person, Channel::Form, name, input);
+        call("item_translation_save", save(profile, json!({})))
+            .await
+            .expect("a person translates their own profile");
+        let translation: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE host_id = $1")
+            .bind(profile)
+            .fetch_one(&app().db)
+            .await
+            .expect("the translation");
+        let private = json!({ "quiet_hours_start": secret, "notify_push": true });
+        let mut again = save(profile, json!({}));
+        again["title"] = json!(format!("Altro {secret}"));
+        call("item_translation_save", again)
+            .await
+            .expect("and does so again");
+        // However these end, each leaves a row.
+        let _ = call("item_translation_save", save(profile, private.clone())).await;
+        let _ = call("item_translation_save", save(translation, private.clone())).await;
+        let simple =
+            json!({ "id": profile.simple().to_string(), "title": secret, "fields": private });
+        let _ = call("item_update", simple).await;
+        let made = json!({ "content_type": "profile", "title": secret, "fields": private });
+        call("item_create", made)
+            .await
+            .expect_err("a profile is made with its account");
+        // A post keeps what was asked of it, whatever the words name.
+        let post = item_on(&site).await;
+        let words = format!("Post {}", suffix());
+        site.tool(
+            site.owner,
+            Channel::Form,
+            "item_update",
+            json!({ "id": post, "title": words, "fields": {}, "log": profile }),
+        )
+        .await
+        .expect("the owner edits a post");
+        // A network administrator on the site leaves the ids alone.
+        let _ = site
+            .tool(
+                boss.id,
+                Channel::Form,
+                "item_translation_save",
+                save(profile, json!({ "notify_push": true })),
+            )
+            .await;
+
+        // Too much to keep: the row says so, as for any item.
+        let long = "x".repeat(70_000);
+        let _ = site
+            .tool(
+                site.owner,
+                Channel::Form,
+                "item_update",
+                json!({ "id": post, "title": long, "fields": {} }),
+            )
+            .await;
+        // A version of the translation deleted by an administrator.
+        let version: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM item_revision r JOIN item i ON i.id = r.item_id \
+             WHERE i.id = $1 AND r.id <> i.current_revision_id LIMIT 1",
+        )
+        .bind(translation)
+        .fetch_one(&app().db)
+        .await
+        .expect("an older version of the translation");
+        let boss = trovato_kernel::tap::UserContext::authenticated(
+            boss.id,
+            vec![
+                "administer site".into(),
+                "administer users".into(),
+                "delete revisions".into(),
+            ],
+        );
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .state
+                .items()
+                .delete_revision(translation, version, &boss),
+        )
+        .await
+        .expect("an administrator deletes the version");
+
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT r.input::text FROM tool_invocation r WHERE r.tenant_id = $1 \
+             UNION ALL SELECT a.details::text FROM audit_log a WHERE a.tenant_id = $1 \
+             UNION ALL SELECT n.details::text FROM audit_network_actor n WHERE n.tenant_id = $1",
+        )
+        .bind(site.tenant)
+        .fetch_all(&app().db)
+        .await
+        .expect("read the trail");
+        let about: Vec<&String> = kept
+            .iter()
+            .filter(|row| row.contains(&profile.to_string()) || row.contains("\"language\""))
+            .collect();
+        assert!(about.len() >= 5, "the calls are recorded: {kept:?}");
+        assert!(kept.iter().any(|row| row.contains("\"_truncated\": true")));
+        assert!(kept.iter().any(|row| row.contains(&version.to_string())));
+        let told = |row: &String| row.contains(&post) && row.contains(&words);
+        assert!(kept.iter().any(told), "the post's row: {kept:?}");
+        for row in &kept {
+            assert!(!row.contains(&secret), "a written word: {row}");
+            assert!(!row.contains("notify_push"), "a value: {row}");
+        }
+        let owner = site.sign_in().await;
+        for path in [TOOLS, AUDIT] {
+            let page = owner.page(path).await;
+            assert!(page.contains(&profile.to_string()), "{path} has the rows");
+            assert!(!page.contains(&secret), "{path} on the site");
+        }
+    });
+}
+
+/// A profile goes to another site with its account, so a row about it that is
+/// older than the site is not of that site.
+#[test]
+fn an_older_row_about_a_profile_is_not_given_to_a_younger_site() {
+    run_test(async {
+        PLACING.hold().await;
+        let site = seed_site("bg11p14young").await;
+        created_ago(site.tenant, 1_800).await;
+        let accounts = accounts_have_a_site_since(10_800).await;
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(site.owner)
+                .fetch_one(&app().db)
+                .await
+                .expect("the owner's profile");
+        let about = ("item", &*profile.to_string());
+        let rows = [
+            (older_audit(about, None, 3_600).await, None),
+            (older_audit(about, Some(site.owner), 3_600).await, None),
+            (older_audit(about, None, 900).await, Some(site.tenant)),
+        ];
+        let name = common::owned_name("bg11p14");
+        let (db, key) = (app().db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM audit_placing WHERE name LIKE $1 || '%'")
+                .bind(key)
+                .execute(&db)
+                .await;
+        });
+        place(&name, 500, 1_000, accounts).await;
+        for (n, (row, expected)) in rows.into_iter().enumerate() {
+            let of: Option<Uuid> =
+                sqlx::query_scalar("SELECT tenant_id FROM audit_log WHERE id = $1")
+                    .bind(row)
+                    .fetch_one(&app().db)
+                    .await
+                    .expect("the row");
+            assert_eq!(of, expected, "row {n}");
+        }
+    });
+}
+
 /// An item id no item has.
 fn nobody_text() -> &'static str {
     "0193a5a0-ffff-7000-8000-00000000dead"

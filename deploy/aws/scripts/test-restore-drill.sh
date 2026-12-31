@@ -108,6 +108,11 @@ psql -q "$SITE_DB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 INSERT INTO mail_outbox (tenant_id, kind, category, recipient, subject)
 SELECT id, 'transactional', 'test', 'someone@example.com', 'must not be sent twice' FROM tenant LIMIT 1;
 INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) VALUES ('trovato_webhooks', 'deliver', '{}', 0);
+-- More new accounts than the drill looks at pages: each has a profile, a published
+-- item newer than the public page and closed to an anonymous reader.
+INSERT INTO users (id, name, pass, mail, status, created)
+SELECT gen_random_uuid(), 'new_' || n, '', 'new_' || n || '@example.com', 1, now() FROM generate_series(1, 60) n;
+SELECT create_profiles(array_agg(id)) FROM users WHERE name LIKE 'new\_%';
 SQL
 # A webhook that announces new users: the drill's own administrator is one.
 trovato plugin enable trovato_webhooks >"$WORK/log" 2>&1 || { cat "$WORK/log" >&2; exit 1; }
@@ -198,13 +203,14 @@ docker exec -i "$ID-pg" pg_restore -U trovato -d copy --exit-on-error <"$WORK/si
 # The backup is of a release whose ledger did not yet name an account's site.
 docker exec "$ID-pg" psql -U trovato -d copy -qc "ALTER TABLE erased_account DROP COLUMN IF EXISTS tenant_id"
 site_sql() { psql -XAtq "$SITE_DB" -v ON_ERROR_STOP=1 "$@"; }
-site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind <> 6" -c "INSERT INTO erased_account (user_id, tenant_id) VALUES (gen_random_uuid(), gen_random_uuid())"
+site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind NOT IN (4, 6)" -c "INSERT INTO erased_account (user_id, tenant_id) VALUES (gen_random_uuid(), gen_random_uuid())"
 back() {
     docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
         "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
 }
 # The four items are the two pages and the media items of the two files they use:
-# the tiles of the standard menus are items too, and are left as they are.
+# the tiles of the standard menus and the profiles of the accounts are items too,
+# and are left as they are.
 state() { site_sql -c "SELECT (SELECT count(*) FROM item WHERE title = 'spoiled'), to_regclass('went_wrong') IS NOT NULL, (SELECT count(*) FROM erased_account), (SELECT count(*) FROM mail_outbox WHERE status = 'queued')"; }
 if back replace "then"; then bad "restore-site.sh replaced data with no dump"; else ok "restore-site.sh changes nothing without a dump"; fi
 back dump && ok "it dumps the copy and the site" || { bad "the dump failed"; cat "$WORK/out"; }

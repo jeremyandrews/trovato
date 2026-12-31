@@ -834,3 +834,139 @@ fn a_server_with_other_static_files_does_not_serve_the_stored_page() {
         }
     });
 }
+
+// --- an account that is blocked or opened again ---
+
+/// Whether a listing of profiles shows an account's depends on the account's
+/// state, so a change of it evicts the listings of profiles, and of translations,
+/// which may be of one. Every other listing stays: a site where people sign up
+/// all day keeps its cache. Another change of the account leaves them all.
+#[test]
+fn a_blocked_account_evicts_the_listings_of_profiles_alone() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        MAINTENANCE.hold_shared().await;
+        let app = app_with_page_cache(300).await;
+        let mut paths = Vec::new();
+        for (kinds, evicted) in [
+            (serde_json::json!(["profile"]), true),
+            (serde_json::json!(["content", "profile"]), true),
+            (serde_json::json!(["translation"]), true),
+            (serde_json::json!(["content"]), false),
+        ] {
+            let id = format!("bg11p14_{}", &Uuid::now_v7().simple().to_string()[16..]);
+            let query = serde_json::from_value(serde_json::json!({
+                "query_id": id, "label": "Listing", "description": null, "plugin": "core",
+                "created": 0, "changed": 0,
+                "definition": { "base_table": "item", "kinds": kinds },
+                "display": { "items_per_page": 5 },
+            }))
+            .expect("a gather");
+            app.state.gather().register_query(query).await.unwrap();
+            let (db, owned) = (app.db.clone(), id.clone());
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                    .bind(owned)
+                    .execute(&db)
+                    .await;
+            });
+            paths.push((unique(&format!("/it/gather/{id}")), evicted));
+        }
+        // The front page's, which is no saved gather.
+        paths.push((unique("/it/"), false));
+        let name = common::username("bg11p14_blocked");
+        let id = app
+            .state
+            .users()
+            .create(
+                trovato_kernel::models::CreateUser {
+                    name: name.clone(),
+                    password: "test-password-123".to_string(),
+                    mail: format!("{name}@example.com"),
+                    display_name: String::new(),
+                },
+                &admin(),
+                "admin",
+            )
+            .await
+            .expect("an account")
+            .id;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        // A page that refers to the profile, which names it by its id.
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .expect("its profile");
+        let referring = format!("bg11p14_ref_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (state, owned) = (app.state.clone(), referring.clone());
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM site_item_type WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&owned).execute(state.db()).await;
+            }
+            state.content_types().invalidate(&owned);
+        });
+        let field = trovato_sdk::types::FieldDefinition::new(
+            "field_person",
+            trovato_sdk::types::FieldType::RecordReference("profile".to_string()),
+        );
+        app.state
+            .content_types()
+            .create(
+                &referring,
+                "Refers",
+                None,
+                serde_json::json!({ "fields": [field] }),
+            )
+            .await
+            .expect("a type");
+        let page = create_item(&app, "Refers to a profile").await;
+        sqlx::query("UPDATE item SET type = $2, fields = jsonb_build_object('field_person', $3::text) WHERE id = $1")
+            .bind(page)
+            .bind(&referring)
+            .bind(profile.to_string())
+            .execute(&app.db)
+            .await
+            .expect("the page refers to it");
+        app.state.items().invalidate(page);
+        paths.push((item_path(page), true));
+        drain(&app).await;
+        for (what, input, changes) in [
+            (
+                "its time zone",
+                serde_json::json!({ "timezone": "Europe/Rome" }),
+                false,
+            ),
+            ("blocked", serde_json::json!({ "status": 0 }), true),
+            ("opened", serde_json::json!({ "status": 1 }), true),
+        ] {
+            for (path, _) in &paths {
+                get(&app, path).await;
+                let stored = marker(&get(&app, path).await);
+                assert_eq!(stored.as_deref(), Some("hit"), "{what}: {path}");
+            }
+            app.state
+                .users()
+                .update(id, serde_json::from_value(input).unwrap(), &admin())
+                .await
+                .expect(what);
+            drain(&app).await;
+            for (path, evicted) in &paths {
+                let now = if changes && *evicted { "miss" } else { "hit" };
+                let stored = marker(&get(&app, path).await);
+                assert_eq!(stored.as_deref(), Some(now), "{what}: {path}");
+            }
+        }
+    });
+}
