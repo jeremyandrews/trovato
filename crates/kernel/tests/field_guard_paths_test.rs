@@ -801,19 +801,46 @@ fn the_search_index_loses_every_field_and_gets_them_back() {
 fn a_data_export_leaves_the_fields_out_and_says_so() {
     run_test(async {
         let site = Site::guarded("b663_export").await;
-        break_guard(&site);
-        let app = Box::pin(site.start()).await;
-        let (person, cookies) = common::user_holding(&app, "exported", &["access content"]).await;
-        let note = make_note(&app, "My note").await;
-        sqlx::query("UPDATE item SET author_id = $1 WHERE id = $2")
-            .bind(person)
-            .bind(note)
-            .execute(&app.db)
-            .await
-            .unwrap();
-        let export = page(&app, "/user/data-export.json", &cookies).await;
-        assert!(export.contains("My note"), "{export}");
-        holds_no_field("the export", &export);
-        assert!(export.contains("unavailable at the moment"), "{export}");
+        for broken in [false, true] {
+            if broken {
+                break_guard(&site);
+            }
+            let app = Box::pin(site.start()).await;
+            let (person, cookies) =
+                common::user_holding(&app, "exported", &["access content"]).await;
+            let note = make_note(&app, "My note").await;
+            sqlx::query("UPDATE item SET author_id = $1 WHERE id = $2")
+                .bind(person)
+                .bind(note)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            // What the person says about themselves is fields too.
+            let profile = trovato_kernel::content::profile_kind::for_editing(&app.db, person)
+                .await
+                .unwrap()
+                .expect("the account's profile");
+            let about = format!("About {OPEN}");
+            sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+                .bind(profile)
+                .bind(json!({ "about": { "value": about } }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            let export = page(&app, "/user/data-export.json", &cookies).await;
+            assert!(export.contains("My note"), "{export}");
+            assert_eq!(export.contains(&about), !broken, "{export}");
+            assert_eq!(
+                export.contains("unavailable at the moment"),
+                broken,
+                "{export}"
+            );
+            if broken {
+                holds_no_field("the export", &export);
+            } else {
+                let value = format!("\"value\":\"{OPEN}\"");
+                assert!(export.contains(&value), "the control: {export}");
+            }
+        }
     });
 }

@@ -116,6 +116,7 @@ mod tests {
                 target_viewable: false,
                 original: None,
                 tile_permission: here.map(str::to_string),
+                account_active: false,
             },
             operation: operation.to_string(),
             stage: StageFacts::Found {

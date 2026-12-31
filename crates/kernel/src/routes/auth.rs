@@ -2141,6 +2141,12 @@ async fn profile_form(State(state): State<AppState>, session: Session) -> Respon
         Err(resp) => return resp,
     };
 
+    // An account that a server of the release before profiles made has none yet.
+    // The form shows nothing of it, so a failure here is no reason to refuse it.
+    if let Err(e) = crate::content::profile_kind::for_editing(state.db(), user.id).await {
+        tracing::warn!(error = %e, user_id = %user.id, "the account's profile could not be made");
+    }
+
     render_profile(&state, &session, &user, ProfilePage::default()).await
 }
 

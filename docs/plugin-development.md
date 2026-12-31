@@ -2075,6 +2075,9 @@ it out. A plugin without the key gets the payload it always got, with no
   not. Media and comments have access rules of their own.
 - A comment fires `tap_item_insert`, `tap_item_update` and `tap_item_delete`,
   beside `tap_comment_insert`, `tap_comment_update` and `tap_comment_delete`.
+- A profile is made and deleted with its account, and neither fires an item tap.
+  Saving one fires `tap_user_update`, once, as a change of the account does, beside
+  `tap_item_update` for a plugin that names `profile`.
 
 ### Implementing Access Control
 

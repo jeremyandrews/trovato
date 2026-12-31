@@ -231,6 +231,8 @@ pub enum GroupTypeError {
     DuplicateContentType(String),
     #[error("a group type cannot hold groups: '{0}' is a group type")]
     Nested(String),
+    #[error("a profile belongs to its account: a group type can neither be it nor hold it")]
+    Profile,
     #[error("max_members must be at least 1")]
     MaxMembers,
     #[error("invite_expiry_days must be between 1 and 365")]
@@ -312,6 +314,10 @@ impl GroupType {
     pub fn validate(&self, group_types: &HashSet<String>) -> Result<(), GroupTypeError> {
         if !valid_machine_name(&self.machine_name) {
             return Err(GroupTypeError::MachineName(self.machine_name.clone()));
+        }
+        let profile = crate::content::kind::PROFILE_TYPE;
+        if self.machine_name == profile || self.content_type(profile).is_some() {
+            return Err(GroupTypeError::Profile);
         }
         for op in &self.governs {
             if !OPERATIONS.contains(&op.as_str()) {

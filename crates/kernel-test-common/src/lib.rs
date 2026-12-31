@@ -2000,12 +2000,24 @@ pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, S
     };
     let (db, owned) = (app.db.clone(), name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
-            .bind(&owned)
-            .execute(&db)
-            .await;
+        let _ = remove_account(&db, &owned).await;
     });
     (name, cookies)
+}
+
+/// Remove the account `name`, which may be an administrator's: under the lock
+/// of the guard that keeps the last one, or a deletion under way in another test
+/// sees the last administrator go between its two counts and is refused.
+pub async fn remove_account(db: &PgPool, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    trovato_kernel::models::role::AdminGuard::begin(&mut tx)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    sqlx::query("DELETE FROM users WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Create a stage with a unique label and machine name.

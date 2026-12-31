@@ -16,6 +16,7 @@ use common::{TestApp, run_test};
 use field_guard_site::{GUARD, OPEN, PRIVATE, PUBLIC, SECRET, TYPE, ZZ_TYPE};
 use field_guard_site::{Site, admin, get, guard_wat, make_item, make_note, manifest};
 use field_guard_site::{may, member, visitor};
+use trovato_kernel::content::ProfileRows;
 use trovato_kernel::plugin::{site_plugins, status};
 use trovato_kernel::tenant_scope::{self, Scope};
 
@@ -119,7 +120,7 @@ fn a_page_of_two_types_shows_no_field_when_one_is_not_answered_for() {
             for _ in ["either", "first"] {
                 items.flush_field_access_cache();
                 let page = items
-                    .field_access_decisions_page(&visitor(), &rows, "view")
+                    .field_access_decisions_page(&visitor(), &rows, "view", &ProfileRows::default())
                     .await;
                 assert_eq!(page.len(), 2);
                 for decided in page {

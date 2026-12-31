@@ -310,7 +310,7 @@ pub(crate) async fn write_document(
     ];
     if fields_withheld {
         not_included.push(
-            "The text and other fields of your content: they are unavailable at the moment. \
+            "The text and other fields of your content and your profile: they are unavailable at the moment. \
              Ask for another export later.",
         );
     }
@@ -344,7 +344,14 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,CASE WHEN kind=8 THEN host_id END AS translation_of,COALESCE((SELECT t.has_title FROM item_type_of(item.tenant_id,item.type) t),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND /*NO_PROFILE*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+        ),
+        (
+            // What the person says about themselves, and in which languages.
+            "profile_fields",
+            "SELECT to_jsonb(entry) FROM (SELECT id,changed,language,fields FROM item WHERE ((author_id=$1 AND kind=4) \
+             OR (kind=8 AND host_id=(SELECT p.id FROM item p WHERE p.author_id=$1 AND p.kind=4))) \
+             AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY kind,language) entry",
         ),
         ("comments", crate::models::comment::EXPORT_SQL),
         (
@@ -361,6 +368,10 @@ pub(crate) async fn write_document(
             .replace("/*FILES*/", &crate::content::references::files_of("item"))
             .replace("/*WORDS*/", crate::content::kind::not_comment_predicate())
             .replace(
+                "/*NO_PROFILE*/",
+                crate::content::profile_kind::NO_PROFILE_SQL,
+            )
+            .replace(
                 "/*ON_SITE_COMMENT*/",
                 crate::models::comment::VOTE_IS_ON_SITE_SQL,
             );
@@ -374,9 +385,11 @@ pub(crate) async fn write_document(
                 out.write_all(b",")?;
             }
             let mut row = row?;
-            if fields_withheld && field == "items" {
+            if fields_withheld && matches!(field, "items" | "profile_fields") {
                 row["fields"] = json!({});
-                row["file_ids"] = json!([]);
+                if field == "items" {
+                    row["file_ids"] = json!([]);
+                }
             }
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)

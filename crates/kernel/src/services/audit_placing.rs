@@ -12,6 +12,7 @@
 //! own ([`accounts_divided`]): one account wrote on every site before, and which
 //! of them became its own says nothing of an older row. Nor does it say so of a
 //! row older than its site (the main site is older than any).
+//! The same holds of a profile, which goes to another site with its account.
 //!
 //! A cron task, in short batches that each commit with the place reached
 //! (`audit_placing`), so a run that stops goes on where it left off and no
@@ -61,13 +62,16 @@ macro_rules! batch {
                    WHEN b.user_id <> '00000000-0000-0000-0000-000000000000' \
                         AND u.id IS NULL THEN NULL \
                    WHEN u.service_kind IS NULL AND i.tenant_id <> u.tenant_id THEN NULL \
-                   ELSE COALESCE(CASE WHEN b.counts THEN i.tenant_id END, \
+                   ELSE COALESCE(CASE WHEN b.counts AND (i.kind <> 4 OR b.created >= its.created \
+                                           OR its.id = '0193a5a0-0001-7000-8000-000000000001') \
+                                      THEN i.tenant_id END, \
                                  CASE WHEN u.service_kind IS NULL AND b.created > $5 \
                                            AND (b.created >= home.created OR home.id = \
                                                 '0193a5a0-0001-7000-8000-000000000001') \
                                       THEN u.tenant_id END) \
                  END AS site \
                FROM batch b LEFT JOIN item i ON i.id = b.item \
+                            LEFT JOIN tenant its ON its.id = i.tenant_id \
                             LEFT JOIN users u ON u.id = b.user_id \
                             LEFT JOIN tenant home ON home.id = u.tenant_id \
                WHERE b.tenant_id IS NULL \
