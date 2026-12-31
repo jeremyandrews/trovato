@@ -65,7 +65,8 @@ $$;
 CREATE FUNCTION menu_link_target(site UUID, path TEXT) RETURNS UUID
 LANGUAGE sql STABLE AS $$
     SELECT i.id FROM item i
-    WHERE i.tenant_id = site AND i.kind NOT IN (1, 7, 8)
+    WHERE i.tenant_id = site AND i.kind IN (SELECT k.code FROM item_kind k
+                                          WHERE k.name NOT IN ('comment', 'menu_link', 'translation'))
       AND i.id = (
         SELECT CASE WHEN s.source ~ '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                     THEN substr(s.source, 7)::uuid END

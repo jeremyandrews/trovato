@@ -1346,6 +1346,50 @@ fn an_old_menu_link_no_form_would_take_comes_back() {
     });
 }
 
+/// A published link is drawn with its page's address of now. Another address for
+/// the page is no edit of the link, so the publish is undone without a conflict.
+#[test]
+fn another_address_for_its_page_is_no_edit_of_a_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "bg15uad").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let page = insert_item(&app.db, LIVE_STAGE_ID, author, "BG15u page", at).await;
+        let first = format!("/bg15u-first-{tag}");
+        let alias = insert_alias(&app.db, LIVE_STAGE_ID, &format!("/item/{page}"), &first).await;
+        let stage = create_stage(&app.db, &owned, "bg15uad").await;
+        let link = insert_link(&app.db, stage.id, &first, "BG15u link").await;
+        let path = || async {
+            sqlx::query_scalar::<_, String>(common::menu_links::sql(
+                "SELECT path FROM {links} l WHERE id = $1 AND stage_id = $2",
+            ))
+            .bind(link)
+            .bind(LIVE_STAGE_ID)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+        };
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        assert_eq!(path().await, Some(first));
+
+        let second = format!("/bg15u-second-{tag}");
+        sqlx::query("UPDATE url_alias SET alias = $1 WHERE id = $2")
+            .bind(&second)
+            .bind(alias)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(path().await, Some(second.clone()));
+        let undone = owned.publish(undo_clean(app, &cookies, published).await);
+        assert_eq!(path().await, None, "the publish made it");
+        owned.publish(undo_clean(app, &cookies, undone).await);
+        assert_eq!(path().await, Some(second));
+    });
+}
+
 /// An item the publish made with its own alias and menu link goes with both
 /// when undone, and the undo of that undo brings all three back as they were.
 #[test]

@@ -88,16 +88,16 @@ pub(crate) use links;
 /// [`links!`], for a statement of a test or a tool of the workspace.
 pub const LINK_ROWS: &str = links!();
 
-/// The links that may lead to the path `$1` or to the item `$2`, by the indexes
-/// of both, whatever their site.
+/// The links of the site `$4` that may lead to the path `$1` or to the item `$2`,
+/// by the indexes of both.
 macro_rules! leading_to {
     () => {
         "(SELECT i.id FROM item i \
-           WHERE i.kind = 7 \
+           WHERE i.kind = 7 AND i.tenant_id = $4 \
            AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
                IN (md5($1), md5($2::uuid::text)) \
           UNION SELECT r.source_id FROM item_reference r \
-           WHERE r.target_id = $2 AND r.field = 'link')"
+           WHERE r.target_id = $2 AND r.field = 'link' AND r.tenant_id = $4)"
     };
 }
 
@@ -857,6 +857,7 @@ pub(crate) async fn leading_to(
          AND l.id IN (SELECT r.source_id FROM item_reference r \
                       WHERE r.target_id = ANY($1) AND r.field = 'link' \
                       UNION SELECT i.id FROM item i WHERE i.kind = 7 \
+                      AND ($3::uuid IS NULL OR i.tenant_id = $3) \
                       AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
                       = ANY(ARRAY(SELECT md5(p) FROM unnest($2::text[] || $1::text[]) p))) \
          AND (l.fields->'link'->>'target_item' = ANY(ARRAY(SELECT t::text FROM unnest($1::uuid[]) t)) \

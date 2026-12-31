@@ -1354,6 +1354,7 @@ async fn an_old_set_imports_into_what_the_move_made() {
         above = Some(row.clone());
         links.rows.push(row);
     }
+    let every = old_files(pool, &links.rows).await;
     // An import never took an address its rule refuses, in a set of the release
     // before the move either: those links are not in it.
     links
@@ -1459,7 +1460,7 @@ async fn an_old_set_imports_into_what_the_move_made() {
     export_config(&storage, pool, out.path(), false)
         .await
         .unwrap();
-    assert_eq!(link_files(out.path()), link_files(old.path()));
+    assert_eq!(link_files(out.path()), link_files(every.path()));
     for row in &links.rows {
         // Written as a link and not once more as an item.
         assert!(

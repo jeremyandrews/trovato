@@ -1210,9 +1210,13 @@ fn a_menu_link_follows_the_item_it_names() {
         let tree = site.tree("side", "it", &viewer).await;
         assert_eq!(tree[0].path, format!("/it{italian}"));
 
-        // Another menu of the site has none of them, and `link` stays a row of
+        // Another menu of the site has none of them, only the link every site is
+        // made with, and `link` stays a row of
         // its own menu whatever it is edited to.
-        assert!(site.tree("main", "en", &viewer).await.is_empty());
+        assert_eq!(
+            drawn(&site.tree("main", "en", &viewer).await),
+            [("Home", "/")]
+        );
         let kept: Option<String> = sqlx::query_scalar("SELECT menu_name FROM item WHERE id = $1")
             .bind(top.id)
             .fetch_one(&host_app().db)

@@ -561,6 +561,85 @@ fn a_link_added_while_the_form_was_open_is_left_alone() {
     });
 }
 
+/// A link written as the item's address leads to the item, and is not the link the
+/// form shows: the form's own is written `/item/{id}`. Saving leaves it alone.
+#[test]
+fn a_link_written_as_an_address_is_not_the_forms_own() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app, "bg15u_menu_address").await;
+        let tag = tag();
+        let title = format!("BG15u address {tag}");
+        submit(
+            app,
+            &cookies,
+            "/item/add/page",
+            &format!(
+                "title={}&status=1&_status_rendered=1",
+                urlencoding::encode(&title)
+            ),
+        )
+        .await;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        forget(app, id);
+        let address = format!("/bg15u-{tag}");
+        trovato_kernel::models::UrlAlias::create(
+            &app.db,
+            trovato_kernel::models::CreateUrlAlias {
+                source: format!("/item/{id}"),
+                alias: address.clone(),
+                language: None,
+                stage_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let link = other_link(app, "main", &address, &format!("By hand {tag}"), None, 0).await;
+        let target: Option<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT target_id FROM {links} l WHERE id = $1",
+        ))
+        .bind(link)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(target, Some(id), "the link leads to the page");
+
+        let edit = format!("/item/{id}/edit");
+        let (_, html) = get(app, &cookies, &edit).await;
+        let form = item_form(&html);
+        let box_at = form.find(r#"name="menu_enabled""#).expect("the box");
+        let start = form[..box_at].rfind('<').unwrap();
+        let end = box_at + form[box_at..].find('>').unwrap();
+        assert!(
+            !form[start..end].contains("checked"),
+            "{}",
+            &form[start..end]
+        );
+        submit(
+            app,
+            &cookies,
+            &edit,
+            &format!(
+                "title={}&status=1&_status_rendered=1",
+                urlencoding::encode(&title)
+            ),
+        )
+        .await;
+        let kept: Option<String> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT path FROM {links} l WHERE id = $1",
+        ))
+        .bind(link)
+        .fetch_optional(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(kept.as_deref(), Some(address.as_str()), "it is left alone");
+    });
+}
+
 /// Saving the item with its menu settings as they were writes nothing to the
 /// menu, so an ordinary edit does not refresh the site's menus.
 #[test]
