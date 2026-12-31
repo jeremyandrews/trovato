@@ -106,10 +106,10 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   Without it, an `ALTER TABLE` waiting behind a long read blocks every later
   read of that table, which takes the site down. The default is one second, so
   that is the longest any query queues behind a migration waiting for its
-  lock. A migration may let one
-  statement wait longer where its lock stands in no query's way, as an `ANALYZE` of a
-  table that an autovacuum is likely to hold does. It bounds the wait, not the hold: once a statement has its lock, the
-  table waits for the rest of its transaction (a plugin's pending files share
+  lock. A migration may let one statement wait longer where its lock stops no
+  read or write, as an `ANALYZE` of a table that an autovacuum is likely to
+  hold does. The timeout bounds the wait, not the hold: once a statement has
+  its lock, the table waits for the rest of its transaction (a plugin's pending files share
   one), so the work done under an exclusive lock must be short, and a backfill
   is a batched job rather than part of the migration. On timeout the
   statement's transaction rolls back and it is tried again in a fresh one, up

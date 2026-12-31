@@ -1232,7 +1232,7 @@ impl GatherQueryBuilder {
             if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on_condition,
                 );
@@ -1246,7 +1246,7 @@ impl GatherQueryBuilder {
                 }
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on,
                 );
@@ -1352,7 +1352,10 @@ impl GatherQueryBuilder {
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
-        sub.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        sub.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         sub.and_where(
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
                 Alias::new(
@@ -1414,7 +1417,8 @@ impl GatherQueryBuilder {
                 .iter()
                 .any(|r| r.mode != RelationshipMode::Exists)
             || def.sorts.iter().any(|s| {
-                s.table_alias.is_some()
+                s.as_listed
+                    || s.table_alias.is_some()
                     || s.nulls.is_some()
                     || s.field.starts_with("fields.")
                     || !is_safe_identifier(&s.field)
@@ -1491,7 +1495,10 @@ impl GatherQueryBuilder {
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
             key.clone(),
         );
-        keys.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        keys.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         for predicate in self.relationship_predicates(rel) {
             keys.and_where(predicate);
         }
@@ -2508,7 +2515,7 @@ impl GatherQueryBuilder {
     /// the text-extraction `->>`+`IN` approach, which cannot match inside arrays.
     ///
     /// When `include_descendants = true` (i.e. `HasTagOrDescendants`), a
-    /// recursive CTE walks `category_tag_hierarchy` to find all descendant
+    /// recursive CTE walks `item_tag_parent` to find all descendant
     /// term IDs and checks whether any of them appear in the array.
     fn build_category_filter(
         &self,
@@ -2542,7 +2549,7 @@ impl GatherQueryBuilder {
         }
 
         if include_descendants {
-            // Recursive CTE: walks category_tag_hierarchy from root down to
+            // Recursive CTE: walks item_tag_parent from root down to
             // all descendants, then checks JSONB array containment.
             if tag_ids.len() == 1 {
                 Some(self.descendants_exists_expr(table, jsonb_path, tag_ids[0]))
@@ -2573,7 +2580,7 @@ impl GatherQueryBuilder {
 
     /// Build an `EXISTS` subquery that uses a recursive CTE to check whether
     /// the JSONB array field contains the given tag UUID **or any of its
-    /// descendants** in the `category_tag_hierarchy` table.
+    /// descendants** in `item_tag_parent`, one index range per tag reached.
     ///
     /// The generated SQL looks like:
     ///
@@ -2581,15 +2588,18 @@ impl GatherQueryBuilder {
     /// EXISTS (
     ///     WITH RECURSIVE td AS (
     ///         SELECT $1::uuid AS id
-    ///         UNION ALL
-    ///         SELECT h.tag_id FROM category_tag_hierarchy h
-    ///         JOIN td ON h.parent_id = td.id
+    ///         UNION
+    ///         SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e
+    ///                             WHERE e.parent_id = td.id)) FROM td
     ///     )
     ///     SELECT 1 FROM td
     ///     WHERE item.fields->'field_topics'
     ///           @> json_build_array(td.id::text)::jsonb
     /// )
     /// ```
+    ///
+    /// `UNION`, not `UNION ALL`: a tag of several parents is reached by many
+    /// paths, and is walked once.
     ///
     /// # Panics
     ///
@@ -2607,9 +2617,9 @@ impl GatherQueryBuilder {
                 "EXISTS (\
                 WITH RECURSIVE td AS (\
                     SELECT $1::uuid AS id \
-                    UNION ALL \
-                    SELECT h.tag_id FROM category_tag_hierarchy h \
-                    JOIN td ON h.parent_id = td.id\
+                    UNION \
+                    SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
+                                        WHERE e.parent_id = td.id)) FROM td\
                 ) \
                 SELECT 1 FROM td \
                 WHERE {target} \
@@ -2645,6 +2655,21 @@ impl GatherQueryBuilder {
                 SortDirection::Asc => Order::Asc,
                 SortDirection::Desc => Order::Desc,
             };
+
+            // "As listed": each row's position in the id filter's values.
+            // With no ids to place (a contextual list left unanswered, which
+            // constrains nothing) the rows are ordered by id instead, so the
+            // order stays total and pages neither repeat nor skip a row.
+            if sort.as_listed {
+                match self.definition.listed_ids().filter(|ids| !ids.is_empty()) {
+                    Some(ids) => query.order_by_expr(self.id_position(&ids), order),
+                    None => query.order_by(
+                        (Alias::new(&self.definition.base_table), Alias::new("id")),
+                        order,
+                    ),
+                };
+                continue;
+            }
 
             let null_order = sort.nulls.as_ref().map(|n| match n {
                 NullsOrder::First => sea_query::NullOrdering::First,
@@ -2732,16 +2757,27 @@ impl GatherQueryBuilder {
     /// `base_table` is a trusted config/plugin-supplied identifier, quoted the
     /// same way SeaQuery quotes it elsewhere.
     fn add_relevance_order(&self, query: &mut SelectStatement, ids: &[Uuid]) {
+        query.order_by_expr(self.id_position(ids), Order::Asc);
+    }
+
+    /// `array_position(ARRAY[...]::uuid[], <base>.id)`: each row's place in
+    /// `ids`, for the relevance order and the "as listed" sort.
+    ///
+    /// # Safety (SQL)
+    ///
+    /// As [`Self::add_relevance_order`]: the ids are typed `Uuid`, whose
+    /// `Display` is hex digits and hyphens only, and `base_table` a checked
+    /// identifier.
+    fn id_position(&self, ids: &[Uuid]) -> sea_query::SimpleExpr {
         let array_literal = ids
             .iter()
             .map(|id| format!("'{id}'"))
             .collect::<Vec<_>>()
             .join(", ");
         let id_col = format!("\"{}\".\"id\"", self.definition.base_table);
-        let expr = Expr::cust(format!(
+        Expr::cust(format!(
             "array_position(ARRAY[{array_literal}]::uuid[], {id_col})"
-        ));
-        query.order_by_expr(expr, Order::Asc);
+        ))
     }
 
     /// Extract a list of strings from a FilterValue.
@@ -2830,10 +2866,10 @@ impl CategoryHierarchyQuery {
         format!(
             r#"WITH RECURSIVE tag_descendants AS (
     SELECT '{tag_id}'::uuid as id
-    UNION ALL
-    SELECT h.tag_id
-    FROM category_tag_hierarchy h
-    INNER JOIN tag_descendants d ON h.parent_id = d.id
+    UNION
+    SELECT e.tag_id
+    FROM item_tag_parent e
+    INNER JOIN tag_descendants d ON e.parent_id = d.id
 )"#
         )
     }
@@ -2979,6 +3015,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -3054,6 +3091,7 @@ mod tests {
                 sorts: sorts
                     .into_iter()
                     .map(|(field, direction)| QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: field.to_string(),
                         direction,
@@ -3212,6 +3250,7 @@ mod tests {
             stage_aware: false,
             record_type: Some("conference".to_string()),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created_at".to_string(),
                 direction: SortDirection::Desc,
@@ -3314,6 +3353,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
@@ -3372,7 +3412,7 @@ mod tests {
 
         assert!(cte.contains("WITH RECURSIVE"));
         assert!(cte.contains("tag_descendants"));
-        assert!(cte.contains("category_tag_hierarchy"));
+        assert!(cte.contains("item_tag_parent"));
     }
 
     #[test]
@@ -3381,6 +3421,7 @@ mod tests {
             base_table: "item".to_string(),
             // A display sort is not the keyset's order.
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "title".to_string(),
                 direction: crate::gather::types::SortDirection::Desc,
@@ -4002,6 +4043,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.weight".to_string(),
                 direction: SortDirection::Asc,
@@ -4028,6 +4070,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.meta.order".to_string(),
                 direction: SortDirection::Asc,
@@ -4081,6 +4124,7 @@ mod tests {
             let def = QueryDefinition {
                 base_table: "item".to_string(),
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "fields.weight".to_string(),
                     direction: SortDirection::Asc,
@@ -4100,6 +4144,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "fields.x'; DROP TABLE item;--".to_string(),
                 direction: SortDirection::Asc,
@@ -4144,6 +4189,58 @@ mod tests {
         assert!(sql.contains("\"item\".\"id\""), "{sql}");
     }
 
+    /// B540: an "as listed" sort orders by the id filter's values, in their
+    /// order, and with no ids to place falls back to the id so the order
+    /// stays total.
+    #[test]
+    fn an_as_listed_sort_orders_by_the_id_filter_values() {
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let sort = QuerySort {
+            as_listed: true,
+            field: "id".to_string(),
+            direction: SortDirection::Asc,
+            nulls: None,
+            table_alias: None,
+        };
+        let listed = |value: FilterValue| QueryDefinition {
+            base_table: "item".to_string(),
+            filters: vec![QueryFilter {
+                field: "id".to_string(),
+                operator: FilterOperator::In,
+                value,
+                table_alias: None,
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+            }],
+            sorts: vec![sort.clone()],
+            ..Default::default()
+        };
+        let sql = GatherQueryBuilder::new(
+            listed(FilterValue::List(vec![
+                FilterValue::Uuid(c),
+                FilterValue::Uuid(a),
+                FilterValue::Uuid(b),
+            ])),
+            LIVE_STAGE_ID,
+        )
+        .build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(
+            order.contains(&format!(
+                "array_position(ARRAY['{c}', '{a}', '{b}']::uuid[]"
+            )),
+            "{sql}"
+        );
+
+        // An unanswered contextual list constrains nothing: ordered by id.
+        let sql =
+            GatherQueryBuilder::new(listed(FilterValue::Null(())), LIVE_STAGE_ID).build(1, 10);
+        let order = sql.split("ORDER BY").nth(1).unwrap_or_default();
+        assert!(!order.contains("array_position"), "{sql}");
+        assert!(order.contains("\"item\".\"id\" ASC"), "{sql}");
+    }
+
     // PF-4.1 Task 1: an explicit gather sort overrides relevance ordering.
     #[test]
     fn explicit_sort_overrides_relevance_order() {
@@ -4152,6 +4249,7 @@ mod tests {
             base_table: "item".to_string(),
             relevance_order: Some(vec![a]),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

@@ -72,7 +72,7 @@ fn cleanup_vocabulary(app: &TestApp, id: &str) {
     let categories = app.state.categories().clone();
     let id = id.to_string();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;

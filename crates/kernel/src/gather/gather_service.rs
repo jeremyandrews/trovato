@@ -1097,7 +1097,7 @@ impl GatherService {
     /// or is in a category no route lists: it has no page of its own.
     pub async fn term_page(&self, id: Uuid, language: &str) -> Result<Option<String>> {
         let term: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT category_id, slug FROM category_tag WHERE id = $1")
+            sqlx::query_as("SELECT category_id, slug FROM category_tag_rows WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -2841,7 +2841,7 @@ impl GatherService {
                 .collect();
             if !ids.is_empty() {
                 match sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-                    "SELECT id, category_id, slug FROM category_tag WHERE id = ANY($1)",
+                    "SELECT id, category_id, slug FROM category_tag_rows WHERE id = ANY($1)",
                 )
                 .bind(&ids)
                 .fetch_all(&self.pool)
@@ -2981,6 +2981,19 @@ impl GatherService {
             || !definition.all_filters().iter().any(|f| is_url_filter(f))
         {
             return Ok(definition);
+        }
+
+        // A URL filter becomes an `id` "in" filter below. An "as listed"
+        // sort orders by the first such filter, which must stay the one the
+        // gather names its ids in: the URL filters go after the others (the
+        // filters are ANDed, so their order changes no row).
+        if definition.sorts.iter().any(|s| s.as_listed) {
+            let (urls, others): (Vec<QueryFilter>, Vec<QueryFilter>) =
+                std::mem::take(&mut definition.filters)
+                    .into_iter()
+                    .partition(is_url_filter);
+            definition.filters = others;
+            definition.filters.extend(urls);
         }
 
         let mut paths: Vec<String> = Vec::new();
@@ -4671,6 +4684,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4720,6 +4734,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4769,6 +4784,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4792,6 +4808,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "changed".to_string(),
                         direction: SortDirection::Desc,
@@ -4823,6 +4840,7 @@ impl GatherService {
                     base_table: "comment".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
@@ -4856,6 +4874,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "alias".to_string(),
                         direction: SortDirection::Asc,
@@ -4880,6 +4899,7 @@ impl GatherService {
                     base_table: "role".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "weight".to_string(),
                         direction: SortDirection::Asc,
@@ -4904,6 +4924,7 @@ impl GatherService {
                     base_table: "content_type".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        as_listed: false,
                         table_alias: None,
                         field: "label".to_string(),
                         direction: SortDirection::Asc,
@@ -5151,6 +5172,21 @@ impl GatherService {
                     "Sort field '{}' may not be read by a gather",
                     sort.field
                 ));
+            }
+            // "As listed" orders by the id filter's values: it needs one.
+            if sort.as_listed {
+                if sort.field != "id" || sort.table_alias.is_some() {
+                    errors.push(format!(
+                        "Sort '{}' is \"in the order listed\", which orders by id only",
+                        sort.field
+                    ));
+                } else if !definition.has_listed_ids() {
+                    errors.push(
+                        "\"In the order listed\" needs a filter on id with the operator \"in\" \
+                         to list the items in order"
+                            .to_string(),
+                    );
+                }
             }
         }
 
@@ -6462,6 +6498,7 @@ mod tests {
                 base_table: "item".to_string(),
                 item_type: Some("blog".to_string()),
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
@@ -7121,6 +7158,7 @@ mod tests {
     fn validate_definition_invalid_sort_field() {
         let def = QueryDefinition {
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "bad field!".to_string(),
                 direction: SortDirection::Asc,
@@ -7395,6 +7433,7 @@ mod tests {
                     widget: Default::default(),
                 }],
                 sorts: vec![QuerySort {
+                    as_listed: false,
                     table_alias: None,
                     field: name.to_string(),
                     direction: SortDirection::Asc,

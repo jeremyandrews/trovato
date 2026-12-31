@@ -333,6 +333,7 @@ async fn titles(
         item_type: Some(item_type.to_string()),
         filters,
         sorts: vec![QuerySort {
+            as_listed: false,
             table_alias: None,
             field: "fields.field_when".to_string(),
             direction: dir,

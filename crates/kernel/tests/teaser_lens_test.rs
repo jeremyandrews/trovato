@@ -179,6 +179,7 @@ fn feed_query(path: &str, full_content: bool) -> GatherQuery {
             base_table: "item".to_string(),
             item_type: Some("blog".to_string()),
             sorts: vec![QuerySort {
+                as_listed: false,
                 table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,

@@ -898,8 +898,9 @@ parent lookup that a JSON array cannot give.
   `apply_row_effects` for every writer of a tag row, as the field index is
   written from `filter_values`. It is an index of the field, not a second
   source of truth: it can be recomputed from the fields, though no command
-  rebuilds it yet. Part 13 moves
-  the rows of `category_tag_hierarchy` into it and drops that table.
+  rebuilds it yet. Part 13 moved
+  the rows of `category_tag_hierarchy` into it and dropped that table, leaving
+  a view of that name over it.
 - The slug stays unique per category: a unique partial index on
   `(category_id, tenant_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
   `WHERE category_id IS NOT NULL` (only a tag has a category), reading both stored shapes (a bare value and the older
@@ -1327,8 +1328,11 @@ only in a 2.0.
   with `ERR_SQL_FAILED` and never reaches `item` past the taps, counts and
   claims. Kernel table shapes are not part of the frozen
   contract, the manifest's meaning is, and a refused write is what an
-  undeclared table already gives. No plugin declares `category_tag`, so it
-  gets no view.
+  undeclared table already gives. Two plugins declared `category_tag`:
+  `test_lifecycle_taps`, which reads its tags through `item-api` since part 13,
+  and the external `ritrovo_importer`, which finds a topic by its label there.
+  The table keeps the stages, so a plugin's raw SQL over it reads no tag after
+  the move; `category_tag_rows` has them under the old columns.
 
 ## Upgrades
 
@@ -1855,6 +1859,30 @@ every kind is an item.
     Depends on: 1, 5, 6, 7.
 
 13. **Tags move (BG11n).**
+    **Built, first half (BG11p13):** the move, in the three
+    `*_incompatible_tags_into_items*` migrations, and every reader and writer of
+    tags but the tag admin forms. Differs from the scope below in four ways.
+    `category_tag_hierarchy` is dropped, not renamed: nothing reads it for the
+    stages, which have no parents. A view of that name and its columns over
+    `item_tag_parent` takes its place, a root with one row of no parent, and
+    `category_tag` keeps the stage rows alone (a check refuses any other). A
+    gather, a `query.run` and the `category_term` record type that name
+    `category_tag` read `category_tag_rows`, a view of the tag items and the
+    stages under the old columns (`gather::joinable::sql_table`), rather than
+    a rewrite to a gather over the items: the stored definitions, the old
+    column names and the stages all answer through it. The release before
+    stored a parent link without a cycle check, so the move cuts the link that
+    closes each cycle (walking up from each tag in id order, the link back to a
+    tag of the walk), lists it in a notice and in the tag's revision log, and
+    moves every other link as it is, a parent in another category or in a flat
+    category included: `row_effects` judges a parent field only when a write
+    changes it. And the tag items are written by `CategoryService`, config
+    import and `trovato generate` through one core in `content::tag_kind`
+    (`insert_tag_item`, `edit_tag_item`, `delete_tag_items`), the one
+    `ItemService`'s tag writes use once they have judged the writer, so a
+    category's delete takes its tags in one transaction with the tag delete's
+    code. The tag admin forms on `FormBuilder`, the `/item/{id}` redirect to
+    the category page and the guide are the second half.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows

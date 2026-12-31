@@ -140,21 +140,21 @@ impl RecordTypeDef {
 }
 
 /// Name of the kernel's built-in lightweight-record type (B185) over
-/// `category_tag`, letting a gather list the terms of one vocabulary (filtered,
+/// the tag items (`category_tag_rows`, BG11 part 13), letting a gather list the terms of one vocabulary (filtered,
 /// sorted, paged) the same way it lists `item` rows or a plugin's record type.
 ///
 /// Registered directly by [`RecordTypeRegistry::with_builtin`] rather than
-/// through a plugin manifest, `category_tag` is a kernel-owned table, not any
+/// through a plugin manifest, `category_tag_rows` is a kernel-owned view, not any
 /// plugin's migration-owned table or declared `db_tables` allowlist entry, so
 /// the usual `RecordTypeRegistry::admit` allowlist check does not apply to it.
 pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
 
 /// The kernel's built-in `category_term` record type (B185): one row per term
-/// (`category_tag`), with `category` (the vocabulary machine name),
+/// (a tag item, read through `category_tag_rows`), with `category` (the vocabulary machine name),
 /// `description`, `weight` and `slug` as logical fields alongside the
 /// structural `id`/`title`(`label`)/`created`/`changed` columns every record
 /// type carries. `title` maps to `label`, the term's name, since
-/// `category_tag` has no column literally named `title`.
+/// `category_tag_rows` has no column literally named `title`.
 ///
 /// No `published_column`: a term carries no draft or publish state of its
 /// own. Who may list a vocabulary's terms is decided per vocabulary instead: a
@@ -163,7 +163,7 @@ pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
 ///
 /// `GatherService::check_term_category_filter` refuses to run a
 /// `category_term` gather that carries no bound filter on `category`: without
-/// one, `category_tag` holds every vocabulary's terms in one shared table, so
+/// one, `category_tag_rows` holds every vocabulary's terms in one shared table, so
 /// an unfiltered listing would mix them all together.
 pub fn category_term_record_type() -> RecordTypeDef {
     let mut field_map = HashMap::new();
@@ -175,7 +175,7 @@ pub fn category_term_record_type() -> RecordTypeDef {
     RecordTypeDef {
         name: CATEGORY_TERM_RECORD_TYPE.to_string(),
         plugin: crate::plugin::names::CORE.to_string(),
-        table: "category_tag".to_string(),
+        table: "category_tag_rows".to_string(),
         id_column: "id".to_string(),
         title_column: "label".to_string(),
         created_column: "created".to_string(),

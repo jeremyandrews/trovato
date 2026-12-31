@@ -2,7 +2,7 @@
 //! B185: a gather over one category's terms.
 //!
 //! `category_term` is the kernel's own built-in lightweight-record type (over
-//! `category_tag`, not a plugin's table), so unlike
+//! the tag items, not a plugin's table), so unlike
 //! `record_gather_fixture_test.rs` this needs no WASM plugin: the registry is
 //! built directly with [`RecordTypeRegistry::with_builtin`], the same call
 //! `AppState::new` makes at startup.
@@ -37,7 +37,7 @@ fn database_url() -> String {
 
 /// A standalone `GatherService` wired exactly like `AppState::new` wires one
 /// for the built-in `category_term` record type: no plugin, no item service
-/// (field-level access is irrelevant here, only the `category_tag` columns
+/// (field-level access is irrelevant here, only the tag columns
 /// this record type maps are ever read).
 fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
     let registry = RecordTypeRegistry::default()
@@ -83,7 +83,7 @@ async fn create_category(pool: &sqlx::PgPool, id: &str) {
     let pool = pool.clone();
     let id = id.to_string();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;
@@ -96,17 +96,12 @@ async fn create_category(pool: &sqlx::PgPool, id: &str) {
 
 async fn create_term(pool: &sqlx::PgPool, category_id: &str, label: &str, weight: i16) -> Uuid {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO category_tag (id, category_id, label, description, weight, created, changed) \
-         VALUES ($1, $2, $3, '', $4, 1700000000, 1700000000)",
-    )
-    .bind(id)
-    .bind(category_id)
-    .bind(label)
-    .bind(weight)
-    .execute(pool)
-    .await
-    .expect("create test term");
+    // A tag item (BG11 part 13), as the category service makes one.
+    let mut tag = common::tags::SeedTag::new(id, category_id, label);
+    tag.description = Some("");
+    tag.weight = weight;
+    tag.created = 1_700_000_000;
+    common::tags::insert_tag(pool, tag).await;
     id
 }
 
@@ -142,12 +137,14 @@ fn term_gather(category_id: &str) -> QueryDefinition {
         }],
         sorts: vec![
             QuerySort {
+                as_listed: false,
                 field: "weight".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
                 table_alias: None,
             },
             QuerySort {
+                as_listed: false,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -520,7 +517,7 @@ fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_prefix(
         let cat = fresh_category_id();
         create_category(&pool, &cat).await;
         let term = create_term(&pool, &cat, "Soup", 0).await;
-        sqlx::query("UPDATE category_tag SET slug = 'soup' WHERE id = $1")
+        sqlx::query("UPDATE item SET fields = fields || '{\"slug\": \"soup\"}' WHERE id = $1")
             .bind(term)
             .execute(&pool)
             .await
@@ -637,7 +634,7 @@ async fn create_site(pool: &sqlx::PgPool) -> Uuid {
     let pool = pool.clone();
     defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM category_tag WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM category WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
         ] {
@@ -648,7 +645,7 @@ async fn create_site(pool: &sqlx::PgPool) -> Uuid {
 }
 
 async fn move_term_to(pool: &sqlx::PgPool, term: Uuid, site: Uuid) {
-    sqlx::query("UPDATE category_tag SET tenant_id = $2 WHERE id = $1")
+    sqlx::query("UPDATE item SET tenant_id = $2 WHERE id = $1")
         .bind(term)
         .bind(site)
         .execute(pool)

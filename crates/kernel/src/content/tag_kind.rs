@@ -676,6 +676,578 @@ fn fields_of(
 }
 
 // ---------------------------------------------------------------------------
+// The write itself, shared by every writer of a tag
+// ---------------------------------------------------------------------------
+
+/// The fields an edit `change` makes of a tag's `stored` fields: what it
+/// names, the rest as stored. The tag's other fields (of a site's own tag
+/// type) stay as they are, the description too when the change names none,
+/// and parents the change does not name are the stored ones: a parent deleted
+/// meanwhile is not written back.
+fn edited_fields(stored: &Value, change: &TagChange) -> Value {
+    let stored_tag = |name: &str| -> Option<String> {
+        match stored.get(name) {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(o)) => o.get("value")?.as_str().map(str::to_string),
+            _ => None,
+        }
+    };
+    let slug = match &change.slug {
+        Some(s) if s.is_empty() => None,
+        Some(s) => Some(s.clone()),
+        None => stored_tag(SLUG),
+    };
+    let weight = change.weight.unwrap_or_else(|| stored_weight(stored));
+    let parents: Vec<Uuid> = match &change.parent_ids {
+        Some(parents) => parents.clone(),
+        None => parents_in(stored)
+            .map(|p| p.into_iter().collect())
+            .unwrap_or_default(),
+    };
+    let mut fields = stored.clone();
+    if !fields.is_object() {
+        fields = json!({});
+    }
+    if let Some(map) = fields.as_object_mut() {
+        let kept_description = match &change.description {
+            None => map.get(DESCRIPTION).cloned(),
+            Some(_) => None,
+        };
+        for name in [DESCRIPTION, SLUG, PARENT, WEIGHT] {
+            map.remove(name);
+        }
+        if let Value::Object(values) = fields_of(
+            change.description.as_deref(),
+            slug.as_deref(),
+            weight,
+            &parents,
+        ) {
+            map.extend(values);
+        }
+        if let Some(description) = kept_description {
+            map.insert(DESCRIPTION.to_string(), description);
+        }
+    }
+    fields
+}
+
+/// Write the new tag item `id` of `category_id`, of type `tag_type`, in one
+/// transaction: the category locked first, a slug from `label` when
+/// `choose_slug` and `fields` holds none, the row with its revision and its
+/// parents (`row_effects`). The
+/// write of [`ItemService::create_tag`] once it has judged the writer and the
+/// values, and of the kernel's own writers, which decided theirs
+/// ([`crate::models::Tag`], config import). No tap: the caller sends it.
+///
+/// # Errors
+///
+/// [`InvalidFieldValues`] on the parents or the slug, with nothing written;
+/// or a statement's failure.
+pub(crate) async fn insert_tag_item(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    category_id: &str,
+    tag_type: String,
+    label: String,
+    mut fields: Value,
+    refs: Option<&super::file_refs::FileReferences>,
+    choose_slug: bool,
+) -> Result<()> {
+    let mut tx = pool.begin().await.context("failed to start a tag")?;
+    lock_category(&mut tx, category_id).await?;
+    let has_slug = fields
+        .get(SLUG)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if choose_slug
+        && !has_slug
+        && let Some(free) = ItemService::free_tag_slug(&mut tx, category_id, &label).await?
+    {
+        fields[SLUG] = json!(free);
+    }
+    let input = CreateItem {
+        item_type: tag_type,
+        title: label,
+        // A tag has no author, as a tag of `category_tag` had none: the
+        // anonymous account stands in, on every site.
+        author_id: Uuid::nil(),
+        status: Some(1),
+        promote: Some(0),
+        sticky: Some(0),
+        fields: Some(fields),
+        stage_id: Some(LIVE_STAGE_ID),
+        language: None,
+        log: None,
+    };
+    Item::create_in(
+        &mut tx,
+        id,
+        input,
+        &crate::content::item_alias::AliasWrite::Keep,
+        refs,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(crate::models::item::Place::Category(category_id)),
+    )
+    .await
+    .map_err(slug_refusal)?;
+    tx.commit()
+        .await
+        .map_err(|e| slug_refusal(anyhow::Error::from(e)))
+        .context("failed to commit a tag")?;
+    Ok(())
+}
+
+/// Write the stored tag item `item` with `title` and `fields`, in one
+/// transaction: its category locked first, then its row; when another write
+/// changed the row meanwhile, `edited` builds the fields again on what it
+/// stored. Only while the tag is at revision `expected` (`RevisionChanged`
+/// otherwise). `false` when the row is gone. The write of
+/// [`ItemService`]'s tag edits once they have judged the writer and the
+/// values (`refs`, `check`), and of the kernel's own writers, which pass
+/// neither. No tap and no cache: the caller's.
+///
+/// # Errors
+///
+/// [`TagRefused::NoCategory`], [`InvalidFieldValues`] on the parents or the
+/// slug, `RevisionChanged`, with nothing written; or a statement's failure.
+#[allow(clippy::too_many_arguments)] // The two checks are the caller's, as `Item::update_in` takes them.
+pub(crate) async fn edit_tag_item(
+    pool: &sqlx::PgPool,
+    item: &Item,
+    title: String,
+    mut fields: Value,
+    edited: impl Fn(&Value) -> Value,
+    expected: Option<Uuid>,
+    refs: Option<&super::file_refs::FileReferences>,
+    check: Option<&super::item_checks::LockedCheck>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await.context("failed to start a tag edit")?;
+    // The category first, then the tag's own row: the order every tag write
+    // takes.
+    if lock_category_of(&mut tx, item.id).await?.is_none() {
+        return Err(TagRefused::NoCategory.into());
+    }
+    let Some(current) = Item::lock_row(&mut tx, item.id).await? else {
+        return Ok(false);
+    };
+    if current.fields != item.fields {
+        fields = edited(&current.fields);
+    }
+    let input = UpdateItem {
+        title: Some(title),
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: Some(fields),
+        log: None,
+        stage_id: None,
+        author_id: None,
+        created: None,
+    };
+    let found = Item::update_in(
+        &mut tx,
+        item.id,
+        Uuid::nil(),
+        input,
+        &crate::content::item_alias::AliasWrite::Keep,
+        refs,
+        None,
+        None,
+        check,
+        None,
+        expected,
+        None,
+    )
+    .await
+    .map_err(slug_refusal)?;
+    if !found {
+        return Ok(false);
+    }
+    tx.commit()
+        .await
+        .map_err(|e| slug_refusal(anyhow::Error::from(e)))
+        .context("failed to commit a tag edit")?;
+    Ok(true)
+}
+
+/// What [`delete_tag_items`] removed: the tags, and the tags they leave
+/// that stay, which lost a parent.
+#[derive(Debug, Default)]
+pub(crate) struct TagsDeleted {
+    /// The tags deleted.
+    pub(crate) tags: Vec<Uuid>,
+    /// The tags left without one of their parents.
+    pub(crate) children: Vec<Uuid>,
+    /// The translations that went with the tags.
+    pub(crate) translations: Vec<Uuid>,
+}
+
+impl TagsDeleted {
+    /// Tell plugins, after the commit: each tag's delete, then each child's
+    /// change (`tap_categories_term_delete`, `_update`), as a delete of one
+    /// tag does.
+    pub(crate) async fn announce(&self, pool: &sqlx::PgPool) {
+        // The category service's tag lists read the tag items: every server's.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+        crate::menu::invalidate_config_menus();
+        for tag in &self.tags {
+            crate::gather::term_taps::deleted(*tag).await;
+        }
+        for child in &self.children {
+            crate::gather::term_taps::item_updated(pool, *child).await;
+        }
+    }
+}
+
+/// What [`delete_tag_items`] deletes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TagDelete<'a> {
+    /// One tag item of this request's site.
+    Tag(Uuid),
+    /// A category of this request's site, with every tag of it.
+    Category(&'a str),
+}
+
+/// Delete a tag item of this request's site, or a category with every tag of
+/// it, in one transaction: the delete of one tag
+/// ([`ItemService::delete_tag`]) and of a category, which takes its tags
+/// through this same code, so their counts, their links and their children's
+/// parents are right. Each tag's category is locked before its row; a child
+/// that stays loses the tag as a parent, in its field too
+/// ([`Item::delete_in`]). The `tagged` count of a tag goes with it. An id
+/// that is not a tag item is left alone.
+///
+/// A category is deleted only when it is this request's site's own (as
+/// [`Category::delete`] deletes one), and its tags of every site go with it,
+/// as the cascade of its rows took them before tags were items: each in its
+/// own site's scope, so what goes with it (its addresses, its menu links) is
+/// that site's. Its tags are read under its lock, which every write of a new
+/// tag waits for, so none made meanwhile goes with the category's row alone.
+/// Nothing changes when the category is not the site's.
+///
+/// `None` when nothing was deleted: no such tag, and no such category. The
+/// caller announces what went ([`TagsDeleted::announce`]) after this
+/// returns.
+///
+/// # Errors
+///
+/// A statement's failure, with nothing deleted.
+pub(crate) async fn delete_tag_items(
+    pool: &sqlx::PgPool,
+    what: TagDelete<'_>,
+) -> Result<Option<TagsDeleted>> {
+    let mut tx = pool.begin().await.context("failed to start a tag delete")?;
+    // Each tag with the scope it is deleted in.
+    let mut tags = Vec::new();
+    if let TagDelete::Tag(id) = what {
+        tags.push((id, crate::tenant_scope::current()));
+    }
+    if let TagDelete::Category(category) = what {
+        let own: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT 1 FROM category WHERE id = $1{} FOR NO KEY UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(category)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock the category")?;
+        if own.is_none() {
+            return Ok(None);
+        }
+        // A statement of its own: what the writer that held the lock committed
+        // is in its snapshot.
+        let of_category: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, tenant_id FROM item WHERE category_id = $1 AND kind = 2 ORDER BY id",
+        )
+        .bind(category)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to read the category's tags")?;
+        tags.extend(of_category.into_iter().map(|(id, tenant)| {
+            let scope = crate::tenant_scope::Scope {
+                tenant,
+                network_host: tenant == DEFAULT_TENANT_ID,
+            };
+            (id, Some(scope))
+        }));
+    }
+    let mut gone = TagsDeleted::default();
+    let mut left = BTreeSet::new();
+    for (id, scope) in tags {
+        let deleted = crate::tenant_scope::within(scope, delete_one_tag_item(&mut tx, id)).await?;
+        if let Some((translations, children)) = deleted {
+            gone.tags.push(id);
+            gone.translations.extend(translations);
+            left.extend(children);
+        }
+    }
+    let keys: Vec<String> = gone.tags.iter().map(Uuid::to_string).collect();
+    if !keys.is_empty() {
+        sqlx::query("DELETE FROM item_aggregate WHERE name = $1 AND key = ANY($2)")
+            .bind(crate::aggregate::TAGGED)
+            .bind(&keys)
+            .execute(&mut *tx)
+            .await
+            .context("failed to remove the counts of the deleted tags")?;
+    }
+    let category_gone = match what {
+        TagDelete::Category(category) => {
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM category WHERE id = $1{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .bind(category)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete the category")?
+            .rows_affected()
+                > 0
+        }
+        TagDelete::Tag(_) => false,
+    };
+    if gone.tags.is_empty() && !category_gone {
+        return Ok(None);
+    }
+    tx.commit().await.context("failed to commit a tag delete")?;
+    for tag in &gone.tags {
+        left.remove(tag);
+    }
+    gone.children = left.into_iter().collect();
+    Ok(Some(gone))
+}
+
+/// Delete the tag item `id` of the current scope's site in `tx`, its
+/// category locked first: its translations and the tags it was a parent of.
+/// `None`, with nothing done, when `id` is no tag item of the site.
+async fn delete_one_tag_item(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<Option<(Vec<Uuid>, Vec<Uuid>)>> {
+    // An item that is not a tag has no category: a tag delete never takes it.
+    if lock_category_of(tx, id).await?.is_none() {
+        return Ok(None);
+    }
+    // Under the category's lock no child is added or removed meanwhile.
+    let children: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT tag_id FROM item_tag_parent WHERE parent_id = $1 AND tenant_id = \
+         (SELECT tenant_id FROM item WHERE id = $1)",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to read a tag's children")?;
+    Ok(Item::delete_taking_in(tx, id)
+        .await?
+        .map(|translations| (translations, children)))
+}
+
+/// A tag of this request's site to make, by the kernel's own writers, which
+/// decided who may: [`insert_tag_item`] in `new.category_id` with the values
+/// of `new`, judged as every tag write judges them. `id` is the tag's, kept
+/// by an import. No tap: the caller sends it, once its write is all done.
+///
+/// # Errors
+///
+/// [`TagRefused::CategoryNotFound`] for a category the site does not see or
+/// the stages, [`TagRefused::NoTagType`], [`InvalidFieldValues`]; or a
+/// statement's failure.
+pub(crate) async fn create_kernel_tag(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    new: &NewTag,
+    choose_slug: bool,
+) -> Result<()> {
+    if new.category_id == STAGES_CATEGORY {
+        return Err(TagRefused::CategoryNotFound.into());
+    }
+    let tag_type: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT c.tag_type FROM category c \
+         JOIN LATERAL item_type_of($2, c.tag_type) y ON y.kind = 'tag' \
+         WHERE c.id = $1{}",
+        crate::tenant_scope::sql_filter_shared("c.tenant_id")
+    )))
+    .bind(&new.category_id)
+    // The type as the request's site reads it.
+    .bind(crate::tenant_scope::write_tenant())
+    .fetch_optional(pool)
+    .await
+    .context("failed to read the category's tag type")?;
+    let Some(tag_type) = tag_type else {
+        let found = Category::find_by_id(pool, &new.category_id).await?;
+        return Err(if found.is_some() {
+            TagRefused::NoTagType
+        } else {
+            TagRefused::CategoryNotFound
+        }
+        .into());
+    };
+    let fields = fields_of(
+        new.description.as_deref(),
+        new.slug.as_deref(),
+        new.weight.unwrap_or(0),
+        &new.parent_ids,
+    );
+    insert_tag_item(
+        pool,
+        id,
+        &new.category_id,
+        tag_type,
+        new.label.clone(),
+        fields,
+        None,
+        choose_slug,
+    )
+    .await
+}
+
+/// One parent a tag gains or loses, the others as they are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ParentChange {
+    /// The tag is under this one too.
+    Add(Uuid),
+    /// The tag is not under this one any more.
+    Remove(Uuid),
+}
+
+/// Add one parent to the tag item `id`, or take one away, as
+/// [`change_kernel_tag`] edits it. The change is made to the parents the tag
+/// has when it is written, so of two such changes at once neither undoes the
+/// other.
+///
+/// # Errors
+///
+/// As [`change_kernel_tag`].
+pub(crate) async fn change_kernel_parent(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    parent: ParentChange,
+) -> Result<bool> {
+    edit_kernel_tag(pool, id, None, |stored| {
+        let mut parents = parents_in(stored).unwrap_or_default();
+        match parent {
+            ParentChange::Add(p) => parents.insert(p),
+            ParentChange::Remove(p) => parents.remove(&p),
+        };
+        let change = TagChange {
+            parent_ids: Some(parents.into_iter().collect()),
+            ..Default::default()
+        };
+        edited_fields(stored, &change)
+    })
+    .await
+}
+
+/// An edit of the tag item `id` of this request's site by the kernel's own
+/// writers, which decided who may: what `change` names, the rest as stored,
+/// built again when another edit came between. `false` for no such tag.
+/// No tap: the caller sends it.
+///
+/// # Errors
+///
+/// As [`edit_tag_item`]; a tag in a stage is refused.
+pub(crate) async fn change_kernel_tag(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    change: &TagChange,
+) -> Result<bool> {
+    edit_kernel_tag(pool, id, change.label.as_deref(), |stored| {
+        edited_fields(stored, change)
+    })
+    .await
+}
+
+/// [`change_kernel_tag`] with the label it sets, if any, and what makes the
+/// new fields of the stored ones, called again on what another edit stored.
+async fn edit_kernel_tag(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    label: Option<&str>,
+    edited: impl Fn(&Value) -> Value,
+) -> Result<bool> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let item: Option<Item> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+             comment_mode, kind FROM item WHERE id = $1 AND kind = 2 \
+             AND category_id IS NOT NULL{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to read a tag")?;
+        let Some(item) = item else {
+            return Ok(false);
+        };
+        if item.stage_id != LIVE_STAGE_ID {
+            return Err(super::kind::LiveOnly {
+                kind: TAG_KIND.to_string(),
+            }
+            .into());
+        }
+        let title = label.unwrap_or(&item.title).to_string();
+        let fields = edited(&item.fields);
+        match edit_tag_item(
+            pool,
+            &item,
+            title,
+            fields,
+            &edited,
+            item.current_revision_id,
+            None,
+            None,
+        )
+        .await
+        {
+            Err(e)
+                if attempt < EDIT_ATTEMPTS
+                    && e.downcast_ref::<crate::models::item::RevisionChanged>()
+                        .is_some() =>
+            {
+                continue;
+            }
+            Ok(true) => {
+                crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+                return Ok(true);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// [`ItemService::tags_by_prefix`] on `pool`: at most `limit` (up to
+/// [`MAX_LIMIT`]) tags of `category` on this request's site whose label starts
+/// with `prefix`, whatever its case, in the order of their lower cased label.
+/// One range of `idx_item_tag_prefix`.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn tags_by_prefix_in(
+    pool: &sqlx::PgPool,
+    category: &str,
+    prefix: &str,
+    limit: usize,
+) -> Result<Vec<TagItem>> {
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let rows: Vec<TagRow> = sqlx::query_as(AssertSqlSafe(by_prefix_sql()))
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(category)
+        .bind(prefix.to_lowercase())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await
+        .context("failed to read tags by prefix")?;
+    Ok(rows.into_iter().map(tag_of).collect())
+}
+
+// ---------------------------------------------------------------------------
 // ItemService
 // ---------------------------------------------------------------------------
 
@@ -973,51 +1545,19 @@ impl ItemService {
         self.authorize_new_file_references(None, &refs, user)
             .await?;
         let id = Uuid::now_v7();
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a tag")?;
-        lock_category(&mut tx, &category.id).await?;
-        if slug.is_none()
-            && let Some(free) = Self::free_tag_slug(&mut tx, &category.id, &new.label).await?
-        {
-            fields[SLUG] = json!(free);
-        }
-        let input = CreateItem {
-            item_type: tag_type,
-            title: new.label,
-            // A tag has no author, as a tag of `category_tag` has none: the
-            // anonymous account stands in, on every site.
-            author_id: Uuid::nil(),
-            status: Some(1),
-            promote: Some(0),
-            sticky: Some(0),
-            fields: Some(fields),
-            stage_id: Some(LIVE_STAGE_ID),
-            language: None,
-            log: None,
-        };
-        Item::create_in(
-            &mut tx,
+        insert_tag_item(
+            &self.inner.pool,
             id,
-            input,
-            &crate::content::item_alias::AliasWrite::Keep,
+            &category.id,
+            tag_type,
+            new.label,
+            fields,
             Some(&refs),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(crate::models::item::Place::Category(&category.id)),
+            true,
         )
-        .await
-        .map_err(slug_refusal)?;
-        tx.commit()
-            .await
-            .map_err(|e| slug_refusal(anyhow::Error::from(e)))
-            .context("failed to commit a tag")?;
+        .await?;
+        // The category service's tag lists read the tag items: every server's.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
         crate::gather::term_taps::item_inserted(&self.inner.pool, id).await;
         self.tag(id).await?.context("the tag just made is gone")
     }
@@ -1074,6 +1614,8 @@ impl ItemService {
                     continue;
                 }
                 Ok(Some(())) => {
+                    // The category service's tag lists read the tag items: every server's.
+                    crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
                     crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
                     return self.tag(id).await;
                 }
@@ -1110,49 +1652,7 @@ impl ItemService {
         let label = change.label.clone().unwrap_or_else(|| item.title.clone());
         // The change, made of whichever stored fields it is written over: the
         // ones read here, or the locked row's when another write came between.
-        // The tag's other fields (of a site's own tag type) stay as stored, and
-        // parents the change does not name are the stored ones: a parent
-        // deleted meanwhile is not written back.
-        let edited = |stored: &Value| -> Value {
-            let stored_tag = |name: &str| -> Option<String> {
-                match stored.get(name) {
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(Value::Object(o)) => o.get("value")?.as_str().map(str::to_string),
-                    _ => None,
-                }
-            };
-            let description = change
-                .description
-                .clone()
-                .or_else(|| stored_tag(DESCRIPTION));
-            let slug = match &change.slug {
-                Some(s) if s.is_empty() => None,
-                Some(s) => Some(s.clone()),
-                None => stored_tag(SLUG),
-            };
-            let weight = change.weight.unwrap_or_else(|| stored_weight(stored));
-            let parents: Vec<Uuid> = match &change.parent_ids {
-                Some(parents) => parents.clone(),
-                None => parents_in(stored)
-                    .map(|p| p.into_iter().collect())
-                    .unwrap_or_default(),
-            };
-            let mut fields = stored.clone();
-            if !fields.is_object() {
-                fields = json!({});
-            }
-            if let Some(map) = fields.as_object_mut() {
-                for name in [DESCRIPTION, SLUG, PARENT, WEIGHT] {
-                    map.remove(name);
-                }
-                if let Value::Object(values) =
-                    fields_of(description.as_deref(), slug.as_deref(), weight, &parents)
-                {
-                    map.extend(values);
-                }
-            }
-            fields
-        };
+        let edited = |stored: &Value| edited_fields(stored, change);
         self.write_tag_item(&item, label, edited, item.current_revision_id, user)
             .await?;
         Ok(Some(()))
@@ -1193,58 +1693,20 @@ impl ItemService {
         let had = super::file_refs::extract_file_references(&item.fields, check.definitions());
         self.authorize_new_file_references(Some((item.id, &had)), &refs, user)
             .await?;
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a tag edit")?;
-        // The category first, then the tag's own row: the order every tag
-        // write takes.
-        if lock_category_of(&mut tx, item.id).await?.is_none() {
-            return Err(TagRefused::NoCategory.into());
-        }
-        let Some(current) = Item::lock_row(&mut tx, item.id).await? else {
-            return Ok(());
-        };
-        if current.fields != item.fields {
-            fields = edited(&current.fields);
-        }
-        let input = UpdateItem {
-            title: Some(title),
-            status: None,
-            promote: None,
-            sticky: None,
-            fields: Some(fields),
-            log: None,
-            stage_id: None,
-            author_id: None,
-            created: None,
-        };
-        let found = Item::update_in(
-            &mut tx,
-            item.id,
-            Uuid::nil(),
-            input,
-            &crate::content::item_alias::AliasWrite::Keep,
-            Some(&refs),
-            None,
-            None,
-            Some(&check),
-            None,
+        let found = edit_tag_item(
+            &self.inner.pool,
+            item,
+            title,
+            fields,
+            edited,
             expected,
-            None,
+            Some(&refs),
+            Some(&check),
         )
-        .await
-        .map_err(slug_refusal)?;
-        if !found {
-            return Ok(());
+        .await?;
+        if found {
+            self.invalidate(item.id);
         }
-        tx.commit()
-            .await
-            .map_err(|e| slug_refusal(anyhow::Error::from(e)))
-            .context("failed to commit a tag edit")?;
-        self.invalidate(item.id);
         Ok(())
     }
 
@@ -1296,6 +1758,8 @@ impl ItemService {
             user,
         )
         .await?;
+        // The category service's tag lists read the tag items: every server's.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
         crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
         self.load(id).await
     }
@@ -1336,34 +1800,15 @@ impl ItemService {
         if !self.may_tag(&item, "delete", owner_key, user).await? {
             return Err(TagRefused::Denied.into());
         }
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a tag delete")?;
-        lock_category_of(&mut tx, id).await?;
-        // Under the category's lock no child is added or removed meanwhile.
-        let children: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT tag_id FROM item_tag_parent WHERE parent_id = $1 AND tenant_id = \
-             (SELECT tenant_id FROM item WHERE id = $1)",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .context("failed to read a tag's children")?;
-        let Some(translations) = Item::delete_taking_in(&mut tx, id).await? else {
+        let Some(gone) = delete_tag_items(&self.inner.pool, TagDelete::Tag(id)).await? else {
             return Ok(false);
         };
-        tx.commit().await.context("failed to commit a tag delete")?;
-        crate::menu::invalidate_config_menus();
         self.invalidate(id);
-        self.forget_translations(&translations);
-        crate::gather::term_taps::deleted(id).await;
-        for child in children {
-            self.invalidate(child);
-            crate::gather::term_taps::item_updated(&self.inner.pool, child).await;
+        self.forget_translations(&gone.translations);
+        for child in &gone.children {
+            self.invalidate(*child);
         }
+        gone.announce(&self.inner.pool).await;
         Ok(true)
     }
 
@@ -1452,16 +1897,7 @@ impl ItemService {
         prefix: &str,
         limit: usize,
     ) -> Result<Vec<TagItem>> {
-        let limit = limit.clamp(1, MAX_LIMIT);
-        let rows: Vec<TagRow> = sqlx::query_as(AssertSqlSafe(by_prefix_sql()))
-            .bind(crate::tenant_scope::write_tenant())
-            .bind(category)
-            .bind(prefix.to_lowercase())
-            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.inner.pool)
-            .await
-            .context("failed to read tags by prefix")?;
-        Ok(rows.into_iter().map(tag_of).collect())
+        tags_by_prefix_in(&self.inner.pool, category, prefix, limit).await
     }
 
     /// The children of tag `id` on this request's site, by weight, label and
