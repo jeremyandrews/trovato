@@ -1247,15 +1247,14 @@ async fn an_interrupted_move_goes_on_where_it_stopped() {
     assert_eq!(arrived, wanted);
 }
 
-/// An upgrade that ends in its last file, as when its server is stopped, needs
+/// An upgrade that ends in the last file of the move, as when its server is stopped, needs
 /// nobody's help: the next start does that file again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_ends_in_the_last_file_is_done_again_by_the_next() {
     let db = before_the_move("bg15u_last_file").await;
     let pool = db.pool();
     link("main", "/here", "Here").store(pool).await;
-    let all = migrations_before(None).await;
-    let last = all.migrations.iter().map(|m| m.version).max();
+    let last = move_versions().last().copied();
     migrations_before(last).await.run(pool).await.unwrap();
 
     // Somebody writes an item, which the file waits for.
