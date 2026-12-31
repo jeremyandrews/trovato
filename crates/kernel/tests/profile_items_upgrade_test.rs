@@ -571,3 +571,397 @@ fn a_main_sites_type_is_renamed_with_every_copy() {
         assert_eq!((origin.as_str(), weight.as_str()), ("people", "people"));
     });
 }
+
+/// Run `sql` on a connection of its own, which a refusal leaves in a failed
+/// transaction.
+async fn attempt(db: &PgPool, sql: &str) -> Result<(), String> {
+    use sqlx::Connection;
+    let mut own = sqlx::PgConnection::connect_with(&db.connect_options())
+        .await
+        .unwrap();
+    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&mut own)
+        .await;
+    let _ = own.close().await;
+    done.map(|_| ()).map_err(|e| e.to_string())
+}
+
+async fn run(db: &PgPool, sql: &str) {
+    attempt(db, sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The rows of `sql`, one text column, in order.
+async fn texts(db: &PgPool, sql: &str) -> Vec<String> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_all(db)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// Everything the script may write, as text: what a refusal leaves as it was.
+async fn all_of_it(db: &PgPool) -> Vec<String> {
+    let mut all = Vec::new();
+    for table in [
+        "item_type",
+        "site_item_type",
+        "item",
+        "group_type",
+        "search_field_config",
+        "lens_config",
+    ] {
+        all.extend(
+            texts(
+                db,
+                &format!("SELECT '{table} ' || to_jsonb(t)::text FROM {table} t ORDER BY 1"),
+            )
+            .await,
+        );
+    }
+    all
+}
+
+/// The query `UPGRADING.md` gives to find what has the name `old` before the
+/// upgrade: the first one under its heading.
+fn check_query(old: &str) -> String {
+    let heading = match old {
+        "profile" => "## Every account has a profile item",
+        _ => "## Translations get an item type named",
+    };
+    let notes = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let (_, section) = notes.split_once(heading).expect("the heading");
+    let (_, sql) = section.split_once("```sql\n").expect("the query");
+    let sql = sql.split("```").next().unwrap().trim();
+    let sql = sql.trim_end_matches(';');
+    assert!(sql.contains(&format!("'{old}'")), "{sql}");
+    format!("SELECT x::text FROM ({sql}) x ORDER BY 1")
+}
+
+/// A scratch database with the kernel before the migration `before`, and two
+/// sites, `one` and `two`.
+async fn two_sites(before: &str) -> (trovato_test_utils::ScratchDb, Uuid, Uuid) {
+    let scratch = trovato_test_utils::ScratchDb::create("bg11p14_two").await;
+    let db = scratch.pool();
+    migrate(db, Some(version_of(before)))
+        .await
+        .expect("the kernel before");
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    run(
+        db,
+        &format!(
+            "INSERT INTO tenant (id, name, machine_name) \
+             VALUES ('{one}', 'One', 'one'), ('{two}', 'Two', 'two')"
+        ),
+    )
+    .await;
+    (scratch, one, two)
+}
+
+/// A type `name` of the site `tenant`, or of the main site.
+fn a_type(tenant: Option<Uuid>, name: &str) -> String {
+    match tenant {
+        Some(tenant) => format!(
+            "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+             VALUES ('{tenant}', '{name}', 'Rooms', '{{\"fields\": []}}')"
+        ),
+        None => format!(
+            "INSERT INTO item_type (type, label, plugin, settings, kind) \
+             VALUES ('{name}', 'Rooms', 'core', '{{\"fields\": []}}', 'content')"
+        ),
+    }
+}
+
+/// A private group type `name` that holds items of the type `holds`.
+fn a_group_type(tenant: Option<Uuid>, name: &str, holds: &str) -> String {
+    let tenant = tenant.map_or("NULL".to_string(), |t| format!("'{t}'"));
+    let config = json!({ "visibility": "private", "governs": ["view", "update", "delete"],
+        "content_types": [{ "item_type": holds, "cardinality": 1 }] });
+    format!(
+        "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+         VALUES ('{name}', 'Rooms', '{config}', 1, 1, {tenant})"
+    )
+}
+
+const PROFILES: &str = "_profile_items_type_and_rules.sql";
+const TRANSLATIONS: &str = "_translation_items.sql";
+
+/// Two sites that each have a type of the name, renamed to one new name by one
+/// run for each, as `UPGRADING.md` says. What is kept once for the whole install
+/// (search weights, lenses, ingest mappings) is what the first run wrote, and a
+/// run again for a site that is done stops and changes nothing.
+fn two_sites_rename_to_one_name(old: &'static str, before: &'static str) {
+    run_test(async move {
+        let (scratch, one, two) = two_sites(before).await;
+        let db = scratch.pool();
+        let ingest = common::project_root()
+            .join("plugins/trovato_doc_ingest/migrations/001_create_doc_ingest.sql");
+        run(db, &std::fs::read_to_string(ingest).unwrap()).await;
+        for site in [one, two] {
+            run(db, &a_type(Some(site), old)).await;
+            run(db, &a_group_type(Some(site), old, "page")).await;
+            run(
+                db,
+                &format!(
+                    "INSERT INTO item (id, type, title, author_id, created, changed, tenant_id) \
+                     VALUES (gen_random_uuid(), '{old}', 'Kept', '{}', 1, 1, '{site}')",
+                    Uuid::nil()
+                ),
+            )
+            .await;
+        }
+        // One of the network that holds items of the type, on both sites.
+        run(db, &a_group_type(None, "club", old)).await;
+        // Before each site had types of its own, only a network type had weights.
+        let weighted = old == "profile";
+        if weighted {
+            run(
+                db,
+                &format!(
+                    "INSERT INTO search_field_config (id, bundle, field_name, weight) \
+                     VALUES (gen_random_uuid(), '{old}', 'field_about', 'A'), \
+                            (gen_random_uuid(), '{old}', 'field_work', 'B')"
+                ),
+            )
+            .await;
+        }
+        run(
+            db,
+            &format!(
+                "INSERT INTO lens_config (item_type, lens, config, changed) \
+                 VALUES ('{old}', 'card', '{{\"of\": \"both\"}}', 1); \
+                 INSERT INTO doc_ingest_mapping (item_type, source_field, target_field) \
+                 VALUES ('{old}', 'field_file', 'field_body')"
+            ),
+        )
+        .await;
+
+        run(db, &rename(old, "people", "one")).await;
+        // Changed since, on the site that has the new name.
+        run(
+            db,
+            "UPDATE search_field_config SET weight = 'D' \
+                WHERE bundle = 'people' AND field_name = 'field_about'; \
+             UPDATE lens_config SET config = '{\"of\": \"one\"}' WHERE item_type = 'people'; \
+             UPDATE doc_ingest_mapping SET target_field = 'field_one' WHERE item_type = 'people'",
+        )
+        .await;
+        attempt(db, &rename(old, "people", "two"))
+            .await
+            .unwrap_or_else(|e| panic!("{old}: the second site: {e}"));
+
+        let mut kept = vec![
+            "lens card {\"of\": \"one\"} people",
+            "mapping field_one people",
+            "weight field_about D people",
+            "weight field_work B people",
+        ];
+        kept.retain(|line| weighted || !line.starts_with("weight"));
+        let found = texts(
+            db,
+            &format!(
+                "SELECT 'lens ' || lens || ' ' || config::text || ' ' || item_type FROM lens_config \
+                 WHERE item_type IN ('{old}', 'people') \
+                 UNION ALL SELECT 'mapping ' || target_field || ' ' || item_type \
+                 FROM doc_ingest_mapping \
+                 UNION ALL SELECT 'weight ' || field_name || ' ' || weight || ' ' || bundle \
+                 FROM search_field_config WHERE bundle IN ('{old}', 'people') ORDER BY 1"
+            ),
+        )
+        .await;
+        assert_eq!(found, kept, "{old}: as the first run left them");
+        for sql in [
+            "SELECT type FROM site_item_type ORDER BY 1",
+            "SELECT type FROM item WHERE title = 'Kept' ORDER BY 1",
+            "SELECT machine_name FROM group_type WHERE tenant_id IS NOT NULL ORDER BY 1",
+        ] {
+            assert_eq!(texts(db, sql).await, ["people", "people"], "{old}: {sql}");
+        }
+        let lists = texts(
+            db,
+            "SELECT v ->> 'item_type' FROM group_type, \
+             jsonb_array_elements(config -> 'content_types') v WHERE machine_name = 'club'",
+        )
+        .await;
+        assert_eq!(lists, ["people"], "{old}: held once");
+        assert!(texts(db, &check_query(old)).await.is_empty(), "{old}");
+
+        let done = all_of_it(db).await;
+        for site in ["one", "two"] {
+            let told = attempt(db, &rename(old, "people", site))
+                .await
+                .expect_err("there is nothing left to rename");
+            assert!(
+                told.contains(&format!("no type \"{old}\"")),
+                "{old}, {site}: {told}"
+            );
+        }
+        assert_eq!(all_of_it(db).await, done, "{old}: nothing was changed");
+        migrate(db, None).await.expect("the upgrade goes on");
+    });
+}
+
+#[test]
+fn two_sites_rename_their_profile_types_to_one_name() {
+    two_sites_rename_to_one_name("profile", PROFILES);
+}
+
+#[test]
+fn two_sites_rename_their_translation_types_to_one_name() {
+    two_sites_rename_to_one_name("translation", TRANSLATIONS);
+}
+
+/// A group type of the network governs every site's groups of its name. Renamed
+/// for one site, it would come over the type another site, or the main one, has
+/// under the new name, so the script stops and says so.
+#[test]
+fn a_network_group_type_is_not_renamed_over_another_sites_type() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(PROFILES).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "profile", "page")).await;
+        for own in ["profile", "people"] {
+            // Whether site one's type has the old name still, or an earlier copy
+            // of the script renamed it without its group type.
+            run(db, &a_type(Some(one), own)).await;
+            for (theirs, whose, gone) in [
+                (Some(two), "two", "site_item_type WHERE tenant_id <>"),
+                (
+                    None,
+                    "main site",
+                    "item_type WHERE type = 'people' AND ''<>",
+                ),
+            ] {
+                run(db, &a_type(theirs, "people")).await;
+                let before = all_of_it(db).await;
+                let told = attempt(db, &rename("profile", "people", "one"))
+                    .await
+                    .expect_err("the type of another site");
+                for word in ["group type", "\"people\"", whose] {
+                    assert!(told.contains(word), "{own}, {whose}: {told}");
+                }
+                assert_eq!(all_of_it(db).await, before, "{own}, {whose}");
+                run(db, &format!("DELETE FROM {gone} '{one}'")).await;
+            }
+            if own == "profile" {
+                run(db, "DELETE FROM site_item_type").await;
+            }
+        }
+        run(db, &rename("profile", "people", "one")).await;
+        let names = texts(db, "SELECT machine_name FROM group_type").await;
+        assert_eq!(names, ["people"], "with no such type in the way");
+    });
+}
+
+/// A type an earlier copy of the script renamed, whose name a private group type
+/// still lists: the items it holds are in no group's rules and open to everybody.
+/// The query of `UPGRADING.md` finds it, and the script with the same names puts
+/// it right, with a group type of the old name to rename (`named`) or without,
+/// before the upgrade and after it, when the kernel has the name.
+fn a_list_left_behind_is_put_right(own: bool, named: bool, upgraded: bool) {
+    run_test(async move {
+        let what = format!("a site's own: {own}, named: {named}, upgraded: {upgraded}");
+        let (scratch, one, two) = two_sites(PROFILES).await;
+        let db = scratch.pool();
+        let site = own.then_some(one);
+        let tenant = site.unwrap_or(DEFAULT_TENANT_ID);
+        run(db, &a_type(site, "people")).await;
+        run(db, &a_type(None, "club")).await;
+        // The network's, which lists the type for every site.
+        run(db, &a_group_type(None, "club", "profile")).await;
+        // One of the new name, put right by hand or by the type's own rename.
+        let of_the_type = if named { "profile" } else { "people" };
+        run(db, &a_group_type(site, of_the_type, "page")).await;
+        let (club, held) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, item_type) in [(club, "club"), (held, "people")] {
+            run(
+                db,
+                &format!(
+                    "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                     stage_id, fields, tenant_id) VALUES ('{id}', '{item_type}', 'Kept', 1, '{}', \
+                     1, 1, '{LIVE_STAGE_ID}', '{{}}', '{tenant}')",
+                    Uuid::nil()
+                ),
+            )
+            .await;
+        }
+        run(
+            db,
+            &format!(
+                "INSERT INTO group_relationship (id, group_id, kind, target_type, target_id, \
+                 created, tenant_id) VALUES (gen_random_uuid(), '{club}', 'content', 'item', \
+                 '{held}', 1, '{tenant}')"
+            ),
+        )
+        .await;
+        let found = texts(db, &check_query("profile")).await;
+        assert_eq!(found.len(), 1 + usize::from(named), "{what}: {found:?}");
+        assert!(found.iter().any(|row| row.contains("club")), "{found:?}");
+        if upgraded {
+            migrate(db, None).await.expect("the upgrade goes on");
+            // The site's own copy of the kernel's type is not one to rename.
+            run(
+                db,
+                &format!(
+                    "INSERT INTO site_item_type SELECT (jsonb_populate_record(NULL::site_item_type, \
+                       to_jsonb(t) || jsonb_build_object('tenant_id', '{two}'::uuid))).* \
+                     FROM item_type t WHERE type = 'profile' ON CONFLICT DO NOTHING"
+                ),
+            )
+            .await;
+        }
+        let of = if own { "one" } else { "" };
+        attempt(db, &rename("profile", "people", of))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let lists = texts(
+            db,
+            "SELECT machine_name || ' ' || (config #>> '{content_types,0,item_type}') || ' ' \
+                    || jsonb_array_length(config -> 'content_types') FROM group_type ORDER BY 1",
+        )
+        .await;
+        assert_eq!(lists, ["club people 1", "people page 1"], "{what}");
+        let done = all_of_it(db).await;
+        let told = attempt(db, &rename("profile", "people", of))
+            .await
+            .expect_err("nothing is left to put right");
+        assert!(told.contains("no type \"profile\""), "{what}: {told}");
+        assert_eq!(all_of_it(db).await, done, "{what}: a second run");
+        if !upgraded {
+            assert!(texts(db, &check_query("profile")).await.is_empty());
+            migrate(db, None).await.expect("the upgrade goes on");
+        }
+        let opened = on(tenant, outsider_opens(db, held)).await;
+        assert!(!opened, "{what}: what the private group holds");
+    });
+}
+
+#[test]
+fn a_main_sites_list_left_behind_is_put_right_with_its_group_type() {
+    a_list_left_behind_is_put_right(false, true, false);
+}
+
+#[test]
+fn a_sites_list_left_behind_is_put_right_with_its_group_type() {
+    a_list_left_behind_is_put_right(true, true, false);
+}
+
+#[test]
+fn a_main_sites_list_left_behind_alone_is_put_right() {
+    a_list_left_behind_is_put_right(false, false, false);
+}
+
+#[test]
+fn a_sites_list_left_behind_alone_is_put_right() {
+    a_list_left_behind_is_put_right(true, false, false);
+}
+
+#[test]
+fn a_main_sites_list_is_put_right_after_the_upgrade() {
+    a_list_left_behind_is_put_right(false, false, true);
+}
+
+#[test]
+fn a_sites_list_is_put_right_after_the_upgrade() {
+    a_list_left_behind_is_put_right(true, false, true);
+}

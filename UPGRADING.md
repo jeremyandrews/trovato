@@ -46,13 +46,17 @@ SELECT 'item type', t.machine_name, s.type, s.label FROM site_item_type s
 JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'profile'
 UNION ALL
 SELECT 'group type', COALESCE(t.machine_name, 'network'), g.machine_name, g.label
-FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id WHERE g.machine_name = 'profile';
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
+WHERE g.machine_name = 'profile'
+   OR g.config -> 'content_types' @> '[{"item_type": "profile"}]';
 ```
 
 A group type has the name of the item type of its groups, so the two are renamed
-together, by one run of the script. Where the main site has a type of the name, one
-run for the main site renames the types of that name on the other sites with it, as
-they are copies of it.
+together, by one run of the script, and so is the name in the list of what other group
+types hold. Where the main site has a type of the name, one run for the main site
+renames the types of that name on the other sites with it, as they are copies of it. A
+group type printed with no item type was left behind by an earlier rename, and what is
+private in it is open: run the script with the names of that rename.
 
 When this prints nothing, you have nothing to do. Otherwise rename the type with the
 script that renames a type `translation`, as [below](#renaming-the-type) in every step,
@@ -946,17 +950,22 @@ SELECT t.machine_name, s.type, s.label FROM site_item_type s
 JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation'
 UNION ALL
 SELECT COALESCE(t.machine_name, 'network'), g.machine_name, 'group type: ' || g.label
-FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id WHERE g.machine_name = 'translation';
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
+WHERE g.machine_name = 'translation'
+   OR g.config -> 'content_types' @> '[{"item_type": "translation"}]';
 ```
 
 When this prints nothing, you have nothing to do. Otherwise rename the type, as
 below, before you upgrade. A group type and the item type of its groups have one
-name, and one run of the script renames both.
+name, and one run of the script renames both. A group type with another name is
+printed when its groups hold items of the type, and the same run changes its list.
 
 **If you renamed such a type with a copy of the script from before it knew of group
-types**, and the query prints a group type, its groups follow no group's rules now,
-so a private one is open to everybody with `access content`. Run the script of this
-release with the same names: it renames the group type alone.
+types**, and the query prints a group type and no item type, the groups of that name,
+or the renamed items in groups that list the old one, follow no group's rules now, so
+what is private is open to everybody with `access content`. Run the script of this
+release with the same names, also after the upgrade: it puts the group types right and
+leaves the rest alone.
 
 **What changed:** the kernel adds the item kind and the item type `translation`,
 where the words of an item in another language will be kept. No translation has
@@ -982,9 +991,12 @@ their translations and their addresses are kept.
    one transaction, and also renames what else holds the type's name: its unique
    values, search weights, lenses, permissions, the fields that refer to it,
    gathers, tiles, the group type of the name, the group types that hold it,
-   address patterns and document ingest mappings. Where a group type of the
-   network governs groups of the name on another site too, or the new name is
-   taken by a group type, it stops, says so and changes nothing.
+   address patterns and document ingest mappings. Two sites may give their types one
+   new name: search weights, lenses and ingest mappings are kept once for all sites,
+   and stay as the first run wrote them. Where a group type of the network governs
+   groups of the old name on another site too, or would govern those of a type with
+   the new name there, or the new name is taken by a group type, it stops, says so
+   and changes nothing.
 3. Run `trovato cache clear`, when the site is running.
 4. Ask what still names the type, and correct it by hand: a listing that filters on
    it, a block on a page, a change waiting in a stage. A line may also be the same
