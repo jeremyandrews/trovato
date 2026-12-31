@@ -1448,22 +1448,47 @@ fn a_proposal_the_build_before_stored_is_marked() {
                 .fetch_one(db)
                 .await
                 .unwrap();
+        // Its translation, as the kernel writes one.
+        sqlx::query("INSERT INTO language (id, label) VALUES ('it', 'Italiano')")
+            .execute(db)
+            .await
+            .unwrap();
+        let translation = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id, \
+                 language, tenant_id, host_id) \
+             SELECT $1, 'translation', 'Ada', author_id, 1, 1, 1, stage_id, 'it', tenant_id, id \
+             FROM item WHERE id = $2",
+        )
+        .bind(translation)
+        .bind(profile)
+        .execute(db)
+        .await
+        .unwrap();
         let store = |id: String| async move {
+            // As a restore of the table alone does: no table is found by its bare name.
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("SELECT set_config('search_path', '', true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             sqlx::query(
-                "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
-                     summary, effect, created, expires) \
+                "INSERT INTO public.tool_proposal (id, tool, input, user_id, credential_kind, \
+                     channel, summary, effect, created, expires) \
                  VALUES (gen_random_uuid(), 'item_update', jsonb_build_object('id', $1::text), \
                          $2, 'session', 'api', 'x', 'write', 1, 9999999999)",
             )
             .bind(id)
             .bind(person)
-            .execute(db)
+            .execute(&mut *tx)
             .await
             .expect("the build before stores it");
+            tx.commit().await.unwrap();
         };
         let all = || async {
             store(profile.to_string()).await;
             store(profile.to_string().to_uppercase()).await;
+            store(translation.to_string()).await;
             store(Uuid::now_v7().to_string()).await;
             store("no id".to_owned()).await;
         };
@@ -1478,9 +1503,9 @@ fn a_proposal_the_build_before_stored_is_marked() {
         };
         all().await;
         migrate(db, None).await.expect("the upgrade goes on");
-        assert_eq!(marked().await, (2, 4));
+        assert_eq!(marked().await, (3, 5));
         all().await;
-        assert_eq!(marked().await, (4, 8));
+        assert_eq!(marked().await, (6, 10));
         sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(profile)
             .execute(db)

@@ -3,6 +3,11 @@
 -- What it would write is for the person and who administers accounts, so others who
 -- review proposals are not shown it, and it goes when the profile does: with the
 -- account. Empty for every other proposal.
+--
+-- The profiles are new, so nothing is known of how many there are: without this the
+-- update below may compare each proposal with each of them, with both tables held.
+ANALYZE item;
+
 ALTER TABLE tool_proposal
     ADD COLUMN profile_id UUID REFERENCES item (id) ON DELETE CASCADE;
 
@@ -14,7 +19,7 @@ BEGIN
     IF NEW.input ->> 'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
         NEW.profile_id := (
             SELECT p.id FROM item i JOIN item p ON p.id IN (i.id, i.host_id) AND p.kind = 4
-            WHERE i.id = (NEW.input ->> 'id')::uuid);
+            WHERE i.id = (NEW.input ->> 'id')::uuid AND i.kind IN (4, 8));
     END IF;
     RETURN NEW;
 END $$;
