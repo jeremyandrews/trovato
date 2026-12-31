@@ -102,14 +102,18 @@ pub fn extra_fields(fields: &Value) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Write `extra` into `fields` as the fields beyond a tag's own: every such
-/// field stored and not in `extra` removed, a tag's own field in `extra`
-/// left out.
+/// Write `extra` into `fields`: each field it names beyond a tag's own set
+/// to its value, or removed where the value is null; every other field as it
+/// is. A tag's own field in `extra` is left out.
 fn put_extra_fields(fields: &mut Value, extra: &serde_json::Map<String, Value>) {
     if let Some(map) = fields.as_object_mut() {
-        map.retain(|name, _| OWN_FIELDS.contains(&name.as_str()));
         for (name, value) in extra {
-            if !OWN_FIELDS.contains(&name.as_str()) {
+            if OWN_FIELDS.contains(&name.as_str()) {
+                continue;
+            }
+            if value.is_null() {
+                map.remove(name);
+            } else {
                 map.insert(name.clone(), value.clone());
             }
         }
@@ -187,9 +191,9 @@ pub struct TagChange {
     pub parent_ids: Option<Vec<Uuid>>,
     /// The owner route's key, as [`NewTag::owner_key`].
     pub owner_key: Option<String>,
-    /// The fields of its tag type beyond a tag's own ([`OWN_FIELDS`]), all
-    /// of them: one stored and not named here is removed. `None` leaves them
-    /// as they are.
+    /// The fields of its tag type beyond a tag's own ([`OWN_FIELDS`]) that
+    /// change: each one named is set, or removed where its value is null;
+    /// one not named stays as stored. `None` changes none.
     pub fields: Option<serde_json::Map<String, Value>>,
 }
 
@@ -1737,8 +1741,14 @@ impl ItemService {
                     )
                     .await?
                     .unwrap_or(proposed);
+                // What the gate kept of each field named: one it copied back
+                // is written as stored, one removed stays removed.
+                let named = extra
+                    .keys()
+                    .map(|name| (name.clone(), kept.get(name).cloned().unwrap_or(Value::Null)))
+                    .collect();
                 gated = TagChange {
-                    fields: Some(extra_fields(&kept)),
+                    fields: Some(named),
                     ..change.clone()
                 };
                 &gated

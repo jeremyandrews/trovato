@@ -2114,7 +2114,7 @@ fn a_descendant_filter_walks_a_tag_of_many_parents_once() {
 // =============================================================================
 
 /// A tag type of the test's own, of kind tag: the `tag` type's fields and
-/// `field_colour`, a text of at most six characters. It goes when the test
+/// `field_colour`, a text of at most six characters, and `field_note`. It goes when the test
 /// ends, with its tags, after the category that names it.
 async fn tag_type_with_a_colour(app: &TestApp) -> String {
     let name = format!("bg11p13c_{}", suffix());
@@ -2140,7 +2140,9 @@ async fn tag_type_with_a_colour(app: &TestApp) -> String {
              "label": "Parents", "required": false, "cardinality": -1,
              "settings": {"system": true}},
             {"field_name": "field_colour", "field_type": {"Text": {"max_length": 6}},
-             "label": "Colour", "required": false, "cardinality": 1, "settings": {}}
+             "label": "Colour", "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "field_note", "field_type": {"Text": {"max_length": null}},
+             "label": "Note", "required": false, "cardinality": 1, "settings": {}}
         ]
     });
     sqlx::query(
@@ -2490,7 +2492,17 @@ fn a_tags_config_file_carries_its_extra_fields() {
             );
         }
 
-        // The file changed, imported: the field is written.
+        // A field the file does not name, stored since the export.
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_note\": \"later\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(coloured.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        // The file changed, imported: its fields are the tag's, all of them.
         let into = tempfile::tempdir().expect("a directory");
         std::fs::write(
             into.path().join(format!("tag.{}.yml", coloured.id)),
@@ -2501,6 +2513,13 @@ fn a_tags_config_file_carries_its_extra_fields() {
             .await
             .expect("the import");
         assert_eq!(colour_of(app, coloured.id).await.as_deref(), Some("navy"));
+        let note: Option<String> =
+            sqlx::query_scalar("SELECT fields->>'field_note' FROM item WHERE id = $1")
+                .bind(coloured.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(note, None, "a field the file does not name is removed");
 
         // A file in the format before, without `fields`: the field stays.
         let into = tempfile::tempdir().expect("a directory");
@@ -2520,5 +2539,127 @@ fn a_tags_config_file_carries_its_extra_fields() {
         assert_eq!(colour_of(app, coloured.id).await.as_deref(), Some("navy"));
         let tag = categories.get_tag(coloured.id).await.unwrap().unwrap();
         assert_eq!(tag.label, "Recoloured");
+    });
+}
+
+/// The value of the tag item `id`'s `field_note`, as stored.
+async fn note_of(app: &TestApp, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT fields->>'field_note' FROM item WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag")
+}
+
+/// A tag edit changes the added fields it names and no other: one another
+/// write stored meanwhile stays, and one named as null is removed.
+#[test]
+fn a_tag_edit_changes_only_the_added_fields_it_names() {
+    use trovato_kernel::content::tag_kind::TagChange;
+    run_test(async {
+        let app = shared_app().await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "named", &tag_type).await;
+        let tag = app
+            .state
+            .categories()
+            .create_tag(new_tag(&category, "Named"))
+            .await
+            .expect("a tag");
+        sqlx::query(
+            "UPDATE item SET fields = fields || \
+             '{\"field_colour\": \"teal\", \"field_note\": \"kept\"}'::jsonb WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let change = |name: &str, value: Value| TagChange {
+            fields: Some(serde_json::Map::from_iter([(name.to_string(), value)])),
+            ..Default::default()
+        };
+        let items = app.state.items();
+        items
+            .update_tag(tag.id, change("field_colour", json!("navy")), &admin())
+            .await
+            .expect("the edit")
+            .expect("the tag");
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("navy"));
+        assert_eq!(note_of(app, tag.id).await.as_deref(), Some("kept"));
+        items
+            .update_tag(tag.id, change("field_note", Value::Null), &admin())
+            .await
+            .expect("the edit")
+            .expect("the tag");
+        assert_eq!(note_of(app, tag.id).await, None);
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("navy"));
+    });
+}
+
+/// The workflow stages are rows of `category_tag`, not tag items: the tag
+/// screens still add and edit one for an administrator, as before.
+#[test]
+fn the_tag_screens_still_write_a_workflow_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let label = format!("BG11p13 stage {}", suffix());
+        {
+            let (pool, label) = (app.db.clone(), label.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query(
+                    "DELETE FROM category_tag WHERE category_id = 'stages' AND label LIKE $1",
+                )
+                .bind(format!("{label}%"))
+                .execute(&pool)
+                .await;
+            });
+        }
+        let cookies = common::owned_login(app, "bg11p13_stage", true).await.1;
+        let add = "/admin/structure/categories/stages/tags/add";
+        let (status, _, html) = get_page(app, &cookies, add).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            add,
+            format!(
+                "{}&label={}&weight=0&parent_id=",
+                common::form_fields(&html, "category_tag_form"),
+                urlencoding::encode(&label)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM category_tag WHERE category_id = 'stages' AND label = $1",
+        )
+        .bind(&label)
+        .fetch_one(&app.db)
+        .await
+        .expect("the stage, a row of category_tag");
+
+        let edit = format!("/admin/structure/tags/{id}/edit");
+        let (status, _, html) = get_page(app, &cookies, &edit).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &edit,
+            format!(
+                "{}&label={}&slug=&weight=3&parent_id=",
+                common::form_fields(&html, "category_tag_form"),
+                urlencoding::encode(&format!("{label} renamed"))
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let (stored, weight): (String, i16) =
+            sqlx::query_as("SELECT label, weight FROM category_tag WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!((stored, weight), (format!("{label} renamed"), 3));
     });
 }

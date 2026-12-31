@@ -1292,6 +1292,15 @@ async fn import_set(
             });
         }
     }
+    // A reference field among them is in the references index, as an
+    // imported item's is.
+    let with_fields: Vec<Uuid> = tag_fields.iter().map(|(_, id, _)| *id).collect();
+    if let Err(e) = crate::content::references::refresh(pool, &with_fields).await {
+        failures.push(ConfigImportFailure {
+            filename: "(tag references)".to_string(),
+            error: format!("{e:#}"),
+        });
+    }
 
     // Every tag and its parents are written: each imported tag's tap, once.
     for (tag_id, existed) in &saved_tags {

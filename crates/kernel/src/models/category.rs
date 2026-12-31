@@ -955,8 +955,18 @@ impl Tag {
         id: Uuid,
         fields: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
+        // A stored field the file does not name is named, as removed.
+        let mut named = fields.clone();
+        for name in Self::extra_fields(pool, &[id])
+            .await?
+            .remove(&id)
+            .unwrap_or_default()
+            .keys()
+        {
+            named.entry(name.clone()).or_insert(serde_json::Value::Null);
+        }
         let change = crate::content::tag_kind::TagChange {
-            fields: Some(fields.clone()),
+            fields: Some(named),
             ..Default::default()
         };
         if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await? {

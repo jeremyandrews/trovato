@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::content::submission::PostedForm;
 use crate::content::tag_kind;
 use crate::form::{Form, FormElement, ValidationError};
-use crate::models::{Category, CreateCategory, Tag, UpdateCategory, User};
+use crate::models::{Category, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag, User};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -1107,6 +1107,9 @@ impl TermValues {
     }
 }
 
+/// The names of the tag form's own controls, beside the tag's own fields.
+const FORM_OWN: &[&str] = &["label", "parent_id", "op"];
+
 /// The weight of the first field a site added to its tag type, after the
 /// tag's own (the weight is 4) and before the button.
 const ADDED_FIELDS_WEIGHT: i32 = 5;
@@ -1207,9 +1210,12 @@ async fn added_fields(
         }
     };
     let mut definition = state.content_types().get(&tag_type)?;
-    definition
-        .fields
-        .retain(|f| !tag_kind::OWN_FIELDS.contains(&f.field_name.as_str()));
+    definition.fields.retain(|f| {
+        let name = f.field_name.as_str();
+        // A field named as one of the form's own controls is not offered:
+        // it stays as stored.
+        !tag_kind::OWN_FIELDS.contains(&name) && !FORM_OWN.contains(&name)
+    });
     (!definition.fields.is_empty()).then_some(definition)
 }
 
@@ -1490,6 +1496,30 @@ pub(crate) async fn term_add_submit(
             Err(Err(response)) => return response,
         };
 
+    // The workflow stages stay rows of `category_tag`, written as before:
+    // they are no tag items, and have no fields of a tag type.
+    if category.id == STAGES_CATEGORY {
+        let input = CreateTag {
+            category_id: category.id.clone(),
+            label: values.label.clone(),
+            description: posted.get("description").map(str::to_string),
+            slug,
+            weight: values.weight.parse().ok(),
+            parent_ids,
+        };
+        return match state.categories().create_tag(input).await {
+            Ok(_) => {
+                admin_form::submitted(state, &user, &form_state, &posted).await;
+                tracing::info!(label = %values.label, "stage created");
+                Redirect::to(&urls.list).into_response()
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to create a stage");
+                render_server_error("Failed to create tag.")
+            }
+        };
+    }
+
     let viewer = super::helpers::user_context_for(state, &user).await;
     let fields = match added_fields(state, category).await {
         Some(added) => {
@@ -1680,6 +1710,27 @@ pub(crate) async fn term_edit_submit(
             Err(Err(response)) => return response,
         };
 
+    // A workflow stage stays a row of `category_tag`, written as before.
+    if category.id == STAGES_CATEGORY {
+        let input = UpdateTag {
+            label: Some(values.label.clone()),
+            description: posted.get("description").map(str::to_string),
+            slug: posted.get("slug").map(str::to_string),
+            weight: values.weight.parse().ok(),
+        };
+        let parents = (category.hierarchy > 0).then_some(parent_ids.as_slice());
+        if let Err(e) = state
+            .categories()
+            .update_tag_with_parents(tag_id, input, parents)
+            .await
+        {
+            tracing::error!(error = %e, "failed to update a stage");
+            return render_server_error("Failed to update tag.");
+        }
+        admin_form::submitted(state, &user, &form_state, &posted).await;
+        return Redirect::to(&urls.list).into_response();
+    }
+
     let viewer = super::helpers::user_context_for(state, &user).await;
     let fields = match added_fields(state, category).await {
         Some(added) => {
@@ -1698,7 +1749,21 @@ pub(crate) async fn term_edit_submit(
                 &form_state.rendered_fields,
                 &posted,
             ) {
-                Ok(fields) => Some(fields),
+                // Only what the form showed changes: a field it did not render
+                // stays as stored when the tag is written, whatever another
+                // write gave it meanwhile.
+                Ok(fields) => Some(
+                    added
+                        .fields
+                        .iter()
+                        .map(|f| &f.field_name)
+                        .filter(|name| form_state.rendered_fields.contains(name))
+                        .map(|name| {
+                            let value = fields.get(name).cloned();
+                            (name.clone(), value.unwrap_or(serde_json::Value::Null))
+                        })
+                        .collect(),
+                ),
                 Err(errors) => return again(errors).await,
             }
         }
