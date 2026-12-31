@@ -4,7 +4,7 @@
 Trovato is at 0.108.0.
 <!-- version:end -->
 This page says what stands between that and 1.0, and what comes after.
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) describes each item in more detail; this one
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md) lists the main known problems; this one
 is about order and intent. [docs/BACKLOG.md](docs/BACKLOG.md) is
 the complete ledger: every kernel finding recorded by this tree and by the projects
 built on it, verified against the code and classified as blocking 1.0, due in
@@ -62,18 +62,16 @@ kernel serves MCP over HTTP at `/mcp` with an `Origin` check of its own (B419f).
 
 **This block is done, and the sentence above is now checkable line by line.**
 
-Twelve of the thirteen config entity types have an admin screen. The thirteenth,
-`language`, is import-only by a decision recorded in KNOWN-ISSUES.md rather than by
-omission: a site's language set belongs in its config set, and a form that adds a
-language row would not do the interface strings or the content translations that
-actually make a language work.
+Eighteen of the twenty config entity types have an admin screen, languages among
+them at `/admin/config/languages`. The two without one are `lens` and `vote_kind`,
+which are set by config import; KNOWN-ISSUES.md names their files.
 
 The `variable` type is a key/value store rather than one thing, and the settings that
 warrant a screen have one. There is deliberately no generic variable editor.
 
 `crates/kernel/tests/config_admin_coverage_test.rs` is the audit: every type either
 names a path that must serve for an administrator and must not serve for a visitor,
-or names the sentence that records the decision. Adding a config entity type fails
+or names the file that KNOWN-ISSUES.md lists for it. Adding a config entity type fails
 that test until somebody chooses which it is, so this cannot drift back — which it
 did before, with menus listed as having a screen they did not have.
 
@@ -100,9 +98,10 @@ is listed read-only beside it, because it is not rows.
 
 **Done.** A person can delete their own account (`/user/delete`) and download their
 own data (`/user/data-export`). Both were absent, which for a site operated from the
-EU with open registration made GDPR articles 15 and 17 unanswerable. Deleting an account reattributes its content to the anonymous author
-rather than destroying it; KNOWN-ISSUES.md records the one invariant that had to be
-narrowed to make it possible at all.
+EU with open registration made GDPR articles 15 and 17 unanswerable. Deleting an account deletes its content, unless the person ticks the box
+that keeps it under the anonymous author;
+[docs/privacy/account-deletion.md](docs/privacy/account-deletion.md) says what
+happens to each part.
 
 ### A contact form, and the three plugin surfaces it needed
 
@@ -122,7 +121,7 @@ now ask to be wrapped in the site's page template.
 
 One narrower thing stayed undone and is in KNOWN-ISSUES.md rather than pretended
 away: `tap_theme` and `tap_preprocess_item` are still declared and not dispatched,
-each for a stated reason.
+each for a reason given in `crates/wit/kernel.wit`.
 
 ### Test isolation
 

@@ -777,5 +777,5 @@ same macros as the hand written admin forms so the two cannot differ.
 The tap contract also declares `tap_theme` and `tap_preprocess_item`, which
 would let a plugin add template variables. The kernel does not dispatch either
 one. ROADMAP.md records them in its plugin served routes entry, and
-KNOWN-ISSUES.md gives the reason. Today a plugin adds to a page through its
+`crates/wit/kernel.wit` gives the reason. Today a plugin adds to a page through its
 `tap_item_view` output, through tiles, or through a gather.
