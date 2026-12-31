@@ -19,6 +19,11 @@ install could load the set. It names each other site with the command that expor
 An install of one site exports what it did. `trovato config import` without `--site`
 leaves a tag stored on another site as it is, with a warning for each site.
 
+A feed no longer prints the label of another site's tag, or of a tag in a category of a
+group its reader may not see, when an entry holds the tag's id in some field. The API
+that locks content while it is edited takes no lock of the type `category`, which
+nothing used.
+
 A config import that would give two tags of a category one slug is refused before
 it writes anything, dry run included. It used to stop half way with an error of the
 database.
