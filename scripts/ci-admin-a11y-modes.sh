@@ -18,8 +18,9 @@
 # standing modes cannot be read, is every mode. Exits 1 when `npm test` names
 # none.
 #
-# The parts are the fewest that keep each under 20 minutes on a slow runner
-# (docs/admin/accessibility.md): one for two modes or fewer, two for more.
+# There are two parts, for two modes as for four. That keeps each under 20
+# minutes on a slow runner (docs/admin/accessibility.md), and two modes in one
+# part were often the last job a pull request waited for.
 set -euo pipefail
 
 [ $# = 2 ] || { echo "usage: ci-admin-a11y-modes.sh RULE CHANGES" >&2; exit 2; }
@@ -45,6 +46,6 @@ fi
 modes=${chosen:-$all}
 echo "modes=$modes"
 echo "left=$(jq -nc --argjson all "$all" --argjson modes "$modes" '$all - $modes')"
-count=$(jq -n --argjson modes "$modes" 'if ($modes | length) > 2 then 2 else 1 end')
+count=2
 echo "count=$count"
 echo "parts=$(jq -nc --argjson n "$count" '[range(1; $n + 1)]')"
