@@ -9,6 +9,7 @@
   display: none;
   position: absolute;
   z-index: 100;
+  box-sizing: border-box;
   width: 100%;
   max-height: 16rem;
   overflow-y: auto;

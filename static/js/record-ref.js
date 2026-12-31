@@ -126,6 +126,8 @@
   }
 
   function open(resultsEl, input) {
+    // As wide as its box, which may be narrower than the field.
+    resultsEl.style.width = input.offsetWidth + 'px';
     resultsEl.style.display = 'block';
     input.setAttribute('aria-expanded', 'true');
   }
