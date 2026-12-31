@@ -81,16 +81,14 @@ async fn build_site() -> TestApp {
     .expect("the fixture plugin's table");
     let database_url = db.url();
     db.keep_until_exit().await;
-    // The writer alone: loading every plugin would be the slowest part.
-    let plugins = common::plugin_copy::copy_with_manifest("test_item_writer", str::to_string);
-    let dirs = plugins.clone();
+    // The plugins are there: one that decides who may see fields and did not load
+    // hides them all, and one that never loaded is taken for such a plugin.
     let app = TestApp::with_config(|config| {
         config.database_url = database_url;
-        config.plugins_dirs = vec![dirs];
+        config.plugins_dirs = vec![common::project_root().join("plugins")];
         common::without_jit(config);
     })
     .await;
-    let _ = std::fs::remove_dir_all(plugins);
     assert!(app.state.image_styles().is_some());
     common::ensure_plugin_tables(&app, "trovato_media");
     common::ensure_translation_table(&app);

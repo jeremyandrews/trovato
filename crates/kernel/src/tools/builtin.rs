@@ -968,17 +968,18 @@ fn search_query() -> Tool {
                 .await;
             // Unrecorded: search analytics counts what visitors type into the
             // site's search, and a tool call is not that.
-            let mut results = ctx
-                .state
-                .search()
+            let search = ctx.state.search();
+            let filter = crate::search::SearchFilter::default();
+            let found = search
                 .search_unrecorded(query, &visibility, window.per_page, window.offset)
                 .await
                 .map_err(internal)?;
-            results.results = ctx
+            let results = ctx
                 .state
                 .items()
-                .filter_search_results(results.results, &ctx.user)
-                .await;
+                .shown_search_results(search, found, &visibility, &filter, &ctx.user)
+                .await
+                .map_err(internal)?;
             page_of(Page::new(
                 results.results,
                 u64::try_from(results.total).unwrap_or(0),
