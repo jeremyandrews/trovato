@@ -12,10 +12,10 @@
 //! The shapes are made from lists: every kind a gather can list, by every way to
 //! read a field, in every place a definition can name one, beside every way to
 //! reach another row. A new operator, place or relationship mode goes into its
-//! list here. That the shapes do read the fields is shown by the same runs as
+//! list. That the shapes do read the fields is shown by runs of some of them as
 //! somebody who administers accounts, for whom the answers differ.
 //!
-//! The gathers that join another item are in `profile_gather_joins_test`, and the lists in
+//! The gathers of items that join another item are in `profile_gather_joins_test`, and the lists in
 //! `common/profile_shapes.rs`.
 
 mod common;

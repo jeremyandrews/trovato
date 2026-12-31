@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! What `profile_gather_shapes_test` asserts, for the gathers that reach another item by
-//! a relationship that joins it.
+//! What `profile_gather_shapes_test` asserts, for the gathers of items that reach
+//! another item by a relationship that joins it.
 //!
 //! Requires Postgres and Redis.
 

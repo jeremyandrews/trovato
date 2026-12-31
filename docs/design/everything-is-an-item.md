@@ -983,9 +983,10 @@ and field access for free, which fields on the account row do not.
   of an exposed filter never come from them: which rows match, their order and
   their number would tell what the field holds. Every filter that is not a
   comparison of a plain column counts as one by a field, the tag, search and
-  plugin operators under any name. `profile_gather_shapes_test` runs every shape
-  of a gather with other values in the hidden fields and compares the answers: a
-  new operator, place or relationship mode goes into its lists.
+  plugin operators under any name. `profile_gather_shapes_test` and
+  `profile_gather_joins_test` run every shape of a gather with other values in the
+  hidden fields and compare the answers: a new operator, place or relationship mode
+  goes into their lists.
 - No group holds a profile, and no import record changes one, takes the
   kernel's own fields off its type, names a field of it twice, or lets one of the
   kernel's hold more than the kernel reads from it.
