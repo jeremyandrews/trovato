@@ -198,17 +198,22 @@ async fn seed(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+    // Fifty tag items (BG11 part 13), each with its revision: the foreign
+    // keys between them are checked at the end of the statement.
     sqlx::query(
-        "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug) \
-         SELECT md5('tag' || n)::uuid, 'fx_topics', 'T' || n, 0, 0, 0, 'fx-t-' || n \
+        "WITH rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT md5('tagrev' || n)::uuid, md5('tag' || n)::uuid, \
+                  '00000000-0000-0000-0000-000000000000', 'T' || n, 1, \
+                  jsonb_build_object('weight', 0, 'slug', 'fx-t-' || n), 0, 'seeded' \
+           FROM generate_series(1, 50) n) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, fields, language, item_group_id, category_id) \
+         SELECT md5('tag' || n)::uuid, md5('tagrev' || n)::uuid, 'tag', 'T' || n, \
+                '00000000-0000-0000-0000-000000000000', 1, 0, 0, \
+                jsonb_build_object('weight', 0, 'slug', 'fx-t-' || n), 'en', \
+                md5('tag' || n)::uuid, 'fx_topics' \
          FROM generate_series(1, 50) n",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO category_tag_hierarchy (tag_id, parent_id) \
-         SELECT md5('tag' || n)::uuid, NULL FROM generate_series(1, 50) n",
     )
     .execute(pool)
     .await

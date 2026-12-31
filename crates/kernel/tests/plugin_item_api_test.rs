@@ -1572,15 +1572,11 @@ async fn save_item_runs_the_field_value_check() {
         })
         .collect();
     for (n, id) in topics.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed) \
-             VALUES ($1, 'b72_plugin_topics', $2, NULL, NULL, 0, 1, 1) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(id)
-        .bind(format!("Plugin topic {n}"))
-        .execute(&pool)
-        .await
-        .unwrap();
+        // A tag item (BG11 part 13); seeded once for every test of the file.
+        let label = format!("Plugin topic {n}");
+        let mut tag = common::tags::SeedTag::new(*id, "b72_plugin_topics", &label);
+        tag.created = 1;
+        common::tags::insert_tag(&pool, tag).await;
     }
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

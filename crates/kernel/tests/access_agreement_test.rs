@@ -379,7 +379,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                        WHERE group_id = ANY($2) OR target_id = ANY($2) \
                      UNION ALL SELECT 'stage_config', COUNT(*) FROM stage_config \
                        WHERE tag_id = ANY($2) \
-                     UNION ALL SELECT 'category_tag', COUNT(*) FROM category_tag \
+                     UNION ALL SELECT 'category_tag', COUNT(*) FROM category_tag_rows \
                        WHERE id = ANY($2) \
                      UNION ALL SELECT 'users', COUNT(*) FROM users WHERE id = ANY($2)",
                 )
