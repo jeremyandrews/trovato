@@ -128,9 +128,11 @@ finish() {
 
 # slow_warning <seconds> <times file> [<epoch seconds now>]: a warning
 # annotation that the tests have run that long, with the three groups that took
-# or have taken the longest, by the file. It never fails: a job's own limit is
-# what stops it. The line starts with a newline of its own, because it may come
-# while another process prints and an annotation has to start its line.
+# or have taken the longest, by the file. Of groups with the same seconds, one
+# still running comes first: it is the one to look at. It never fails: a job's
+# own limit is what stops it. The line starts with a newline of its own, because
+# it may come while another process prints and an annotation has to start its
+# line.
 slow_warning() {
   local slowest=""
   if [ -s "$2" ]; then
@@ -140,7 +142,7 @@ slow_warning() {
       END {
         for (g in took) print g, took[g]
         for (g in start) if (!(g in took)) print g, now - start[g], "running"
-      }' "$2" | sort -k2,2 -rn | awk 'NR <= 3 { printf "%s%s %s s%s", s, $1, $2, (NF > 2 ? " (still running)" : ""); s = ", " }') || true
+      }' "$2" | sort -k2,2rn -k3,3r | awk 'NR <= 3 { printf "%s%s %s s%s", s, $1, $2, (NF > 2 ? " (still running)" : ""); s = ", " }') || true
   fi
   printf '\n%s\n' "::warning title=The script tests are slow::They have run for $1 s and are not done. The slowest: ${slowest:-no group started}. Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
 }

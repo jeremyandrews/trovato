@@ -58,8 +58,8 @@ every page, and leaves `dark` and `narrow` to `main`
 ([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip) has the rule and
 the evidence for the pair).
 
-The checks run in parts, two for four modes and one for two, each a CI job with
-its own database, Redis, seeded site and server, because the right to left mode
+The checks run in two parts, for two modes as for four, each a CI job with its
+own database, Redis, seeded site and server, because the right to left mode
 changes the administrator's language: two workers on one site would change it
 under each other. `a11y-kernel` in `ci.yml` builds the kernel and the plugins
 once, for these parts and for the Theme accessibility job's; `admin-a11y-modes`

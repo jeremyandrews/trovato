@@ -278,9 +278,9 @@ not fit in a row:
   `main`. It never fails the job.
 - **Append only files.** In `.config/slow-tests.txt` keep both sides' lines.
   In `.config/ci-budgets.txt` the last `suite` line is the baseline: keep
-  `main`'s lines and put yours after them. The suite gate reads only the
-  last, and when the merged suite is over it, its message gives the line to
-  add. In `crates/kernel/migrations/` a merge never conflicts, but a
+  `main`'s last. A pull request may lower a number there and never raises one
+  to get itself merged; only the owner approves that, on the line itself
+  ([docs/testing-ci.md](docs/testing-ci.md#fixing-a-red-gate)). In `crates/kernel/migrations/` a merge never conflicts, but a
   migration of yours may no longer sort last; the Version Step job says so,
   and `./scripts/new-migration.sh --renumber` moves it
   ([above](#adding-a-kernel-migration)).

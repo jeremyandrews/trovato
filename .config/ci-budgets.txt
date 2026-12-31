@@ -1,12 +1,41 @@
 # The time budgets of CI's Test shards, read by scripts/ci-time-budgets.sh.
 # docs/testing-ci.md, "Keeping tests short", says what each gate checks and
 # how to fix one that is red. One `<name> <value>` per line; `#` starts a
-# comment. Every number was measured on the `test-timings-shard-N` artifacts
+# comment. A limit and the line where being over it blocks are two numbers
+# since B575ch (below). No pull request raises a number here to get itself
+# merged: scripts/ci-check-budget-raises.sh fails one that does, unless the
+# owner approved it on the new line. Every number was measured on the `test-timings-shard-N` artifacts
 # (and the integration steps' times) of the warm CI runs after B396:
 # 46754833195, 46771296832, 46787663273 and 46798116419 on the B396 pull
 # request, 46807541210, 46813037994, 46817579068, 46826052853 and 46902163328
 # on main, and 46822022197, 46884146442, 46896557247, 46901298694 and
 # 46902336599 on other pull requests (2026-12-01 and 02).
+
+# WHERE BEING OVER A LIMIT BLOCKS (B575ch). Until then a test, a target or the
+# suite a little over its limit failed whatever pull request drew it: of 66
+# failed runs from 2026-12-28 to 30, 26 failed on a time gate, most on a target
+# their pull request had not touched, some by a second (150.9 s against 150).
+# Over a limit is a warning now, and these are the lines where it fails.
+#
+# A test or a target whose file the change does not touch, as a factor of the
+# limit it is held to: a test at 60 s, a target at 300 s, or twice the line an
+# allowlisted one is held to in .config/slow-tests.txt. Twice, because a time
+# that doubled is a test that got far slower and no runner's doing.
+test_block 2
+target_block 2
+
+# A test or a target whose file the change adds or changes, in percent over its
+# limit: at most this much over it warns, and a follow-up pull request is owed
+# to make it faster; above it fails. Always from the limit, never from an
+# earlier overrun, so one overrun is no room for the next.
+own_tolerance 10
+
+# The suite's normalized test time, in seconds: 25% over the baseline of
+# 2026-12-29 (5535 s). A number of its own, which a later `suite` line does not
+# move: the baseline rose from 3133 s to 5535 s in 19 days, a line at a time,
+# because the pull request it stopped could raise it. Over it every pull
+# request fails until tests are faster.
+suite_cap 6919
 
 # One integration target, in seconds: its tests' own times (libtest's
 # `--report-time`) over both passes, added together. That counts what was
@@ -55,7 +84,8 @@ target 150
 # was set on, and lowering it to a fifth over 740 s (888 s) would put the
 # gate back at the edge the suite just crossed. Raise a budget only with
 # the job's `timeout-minutes` and the budget table in docs/testing-ci.md,
-# and say why here.
+# and say why here. Over it is a warning since B575ch; what blocks a shard is
+# its wall time (shard_wall, below).
 shard 1100
 
 # Since B575a the shard budgets above compare normalized seconds: each
@@ -70,17 +100,17 @@ shard 1100
 # Build tests, a step with its own cancel, and the same 30 after it, which
 # hold about three minutes of setup, download and unpacking and these
 # 1500 s. B219's four shards took 712 to 986 s of wall time (48740628642).
-# Like the budgets, a shard that restored no exact cache is reported here,
-# not failed.
+# A shard that restored no exact cache is reported here, not failed.
 shard_wall 1500
 
 # How far the suite's normalized test time (below) may rise over the
-# baseline before a pull request fails, in percent.
+# baseline before the gate warns, in percent. What blocks is suite_cap, above.
 suite_tolerance 5
 
 # How far a target's measured time, divided by its shard's runner index
 # (`index_min` below), may be from its weight in
-# .config/ci-test-weights.txt, as a factor either way. A target measured
+# .config/ci-test-weights.txt, as a factor either way, before the gate warns.
+# It never fails (B575ch): drift says the partition is stale. A target measured
 # within `@default` seconds (10 s there) of its weight is not checked,
 # whatever the factor: 12 s against a weight of 2 passes, since the
 # partition cannot place a few seconds better. Four runs before B396 failed
@@ -111,10 +141,12 @@ drift 2
 index_min 5
 
 # The suite baseline. The LAST `suite` line is the baseline; each is `suite
-# <seconds> | <date and run>: <one line reason>`. A pull request that
-# measures more than suite_tolerance over it fails until it adds a line here
-# with the new total and why the time is worth it; one that measures less may
-# add a lower line.
+# <seconds> | <date and run>: <one line reason>`. It is what growth is
+# measured from: more than suite_tolerance over it warns, and when the median
+# of `main` stays there the daily refresh opens an issue labelled `ci-time`.
+# Raising it takes the owner's approval on the new line (B575ch; before that a
+# pull request over it added a line to merge); one that measures less may add a
+# lower line.
 #
 # Since B488 the number is normalized test time: every shard's targets' time
 # over both passes, divided by the shard's runner index (above), added up.
