@@ -589,7 +589,7 @@ fn a_limited_field_says_who_sees_it_at_most() {
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, 'view field profile ' || f FROM roles r, \
                unnest(ARRAY['field_town', 'field_phone', 'field_diary']) f \
-             WHERE r.tenant_id = $1 AND r.machine_name = 'authenticated' \
+             WHERE r.machine_name = 'authenticated' \
              ON CONFLICT DO NOTHING",
         )
         .execute(&site.app.db)
