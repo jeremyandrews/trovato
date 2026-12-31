@@ -245,10 +245,16 @@ for (const width of WIDTHS) {
       await pin(map, 'Monteriggioni').hover();
       await expectRoute(map, 'About 1 h 10 min by car, 28 km');
       // A route written latitude first is no route, and no route is none.
+      // The card pointing opens may lie over the next pin, so each is left first.
       for (const name of ['viewpoint', 'Mercato']) {
+        await away(page);
+        await expect(popup).toHaveCount(0);
         await pin(map, name).hover();
+        await expect(popup).toContainText(name);
         await expectNoRoute(map);
       }
+      await away(page);
+      await expect(popup).toHaveCount(0);
       // A time with no route to draw is said in the popup.
       await pin(map, 'viewpoint').click();
       await expect(popup.locator('.map__time')).toHaveText('About 12 min by car');

@@ -1,0 +1,1 @@
+Pointing at a pin on a map with a mouse opens the place's card, with its name, driving time and links, as a click does. The card closes when the mouse leaves it, a click keeps it open, and Escape closes it. Touch and keyboard work as before.

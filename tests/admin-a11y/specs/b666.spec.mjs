@@ -35,7 +35,7 @@ async function drawn(page) {
 
 const still = (map) => expect(map.locator('.leaflet-zoom-anim, .leaflet-pan-anim')).toHaveCount(0);
 const pin = (map, name) => map.locator('.map__marker').filter({ hasText: name });
-const cards = (map) => map.locator('.leaflet-popup');
+const cards = (map) => map.locator('.leaflet-popup').filter({ visible: true });
 
 async function middle(locator) {
   const { x, y, width, height } = await locator.boundingBox();
@@ -50,9 +50,8 @@ async function pointAt(page, locator) {
 
 /** The one card on show is that of `name`, and says so. */
 async function expectCard(map, name) {
+  await expect(cards(map).filter({ hasText: name })).toHaveCount(1);
   await expect(cards(map)).toHaveCount(1);
-  await expect(cards(map)).toContainText(name);
-  await expect(cards(map)).toBeVisible();
 }
 
 async function expectNoCard(map) {
@@ -152,7 +151,7 @@ for (const width of WIDTHS) {
       await map.evaluate((m) => {
         window.mostCards = 0;
         new MutationObserver(() => {
-          const open = m.querySelectorAll('.map__marker[aria-expanded="true"]').length;
+          const open = [...m.querySelectorAll('.leaflet-popup')].filter((p) => getComputedStyle(p).visibility === 'visible').length;
           window.mostCards = Math.max(window.mostCards, open);
         }).observe(m, { subtree: true, childList: true, attributes: true });
       });
@@ -330,6 +329,12 @@ for (const width of WIDTHS) {
       await pin(map, 'viewpoint').tap();
       await expectNoCard(map);
       await page.waitForTimeout(LONG_ENOUGH);
+      await expectNoCard(map);
+      // A mouse on the same page, after the finger.
+      await away(page);
+      await pointAt(page, pin(map, 'viewpoint'));
+      await expectCard(map, 'viewpoint');
+      await away(page);
       await expectNoCard(map);
       await context.close();
     });
