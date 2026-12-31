@@ -3231,3 +3231,70 @@ fn a_persons_export_gives_what_they_may_see_of_their_comments() {
         }
     });
 }
+
+/// A link in the export leads nowhere the person may not go, as on the comment's
+/// page: one to an item they may not open is left out with its text, one they may
+/// open stays as it is stored. What a reference names is the id the page's own
+/// data give, seen or not. Both as the API gives the comment to the same person.
+#[test]
+fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
+    run_test(async {
+        let app = shared_app().await;
+        let target = host_type(app, None).await;
+        let field = |name: &str, kind: Value, many: bool| {
+            json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+                    "cardinality": if many { -1 } else { 1 }, "settings": {} })
+        };
+        let added = [
+            field("links", json!("Link"), true),
+            field("link", json!("Link"), false),
+            field("near", json!({ "RecordReference": target }), false),
+        ];
+        let comments = comment_type(app, &added).await;
+        let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 said").await;
+        let open = host_of(app, &target, "bg11p10 open").await;
+        let shut = host_of(app, &target, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        app.state
+            .items()
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let shown = json!({ "target_item": open, "title": "Open to all" });
+        let bare = json!({ "target_item": open });
+        let secret = json!({ "target_item": shut, "title": "Merger with Acme" });
+        let away = json!({ "uri": "https://example.com/", "title": "Away" });
+        let gone = json!({ "target_item": Uuid::now_v7(), "title": "Long gone" });
+        let mut held = COMMENTER.to_vec();
+        held.push("view any content");
+        for (permissions, opens) in [(COMMENTER, false), (held.as_slice(), true)] {
+            let (who, cookies) = account(app, "bg11p10-links", permissions).await;
+            let id = common::comments::Seed::new(host, who, "in my words")
+                .store(&app.db)
+                .await;
+            sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                .bind(id)
+                .bind(&comments)
+                .bind(
+                    json!({ "links": [shown, secret, bare, away, gone], "link": secret,
+                              "near": shut }),
+                )
+                .execute(&app.db)
+                .await
+                .unwrap();
+            let export = get(app, &cookies, "/user/data-export.json").await;
+            assert_eq!(export.status, StatusCode::OK, "{}", export.html);
+            let export = export.json();
+            let given = &export["comments"][0]["trovato:fields"];
+            let expected = if opens {
+                json!({ "links": [shown, secret, bare, away], "link": secret, "near": shut })
+            } else {
+                json!({ "links": [shown, bare, away], "near": shut })
+            };
+            assert_eq!(given, &expected);
+            let api = get(app, &cookies, &format!("/api/v1/item/{host}/comments")).await;
+            let api = api.json().to_string();
+            assert!(api.contains(&expected.to_string()), "{expected}: {api}");
+        }
+    });
+}

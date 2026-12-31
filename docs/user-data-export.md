@@ -60,7 +60,10 @@ objects. Anything Trovato specific sits under a `trovato:` key.
 For an item, `trovato:fields` holds every value stored with it. For a comment it
 holds the fields its type adds that the person may see, as on the comment's page:
 a field limited to roles they do not hold is not in it, whoever filled it in, and
-neither is a value whose field was deleted from the type.
+neither is a value whose field was deleted from the type. A link to an item the person
+may not open is left out with its text, and one they may open is there as stored. A
+field that points at an item or a tag has its id, as in the data of the page, whether
+the person may open it or not.
 
 An attachment path is the one `manifest.json` gives. When a stored file could
 not be read, the manifest marks it missing and the item carries no attachment

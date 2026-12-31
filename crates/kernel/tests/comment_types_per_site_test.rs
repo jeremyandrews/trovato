@@ -1045,8 +1045,13 @@ fn an_archive_asks_each_site_what_its_writer_may_see() {
     run_test(async {
         let app = app();
         let (hosts, comments) = templates().await;
-        let (granted, shut) = (seed_site("p10grant").await, seed_site("p10shut").await);
         let types = app.state.content_types();
+        types
+            .add_field(&comments, "see", "See also", "link")
+            .await
+            .expect("a link");
+        let (granted, shut) = (seed_site("p10grant").await, seed_site("p10shut").await);
+        let mut elsewhere = None;
         for site in [&granted, &shut] {
             let limit = FieldLimits {
                 view: true,
@@ -1080,13 +1085,26 @@ fn an_archive_asks_each_site_what_its_writer_may_see() {
             site.comment(&hosts, json!({ "mood": "glad" }))
                 .await
                 .unwrap();
+            // A link to the item talked about, which the writer may open, and one to
+            // an item of another site, which is on no page of this one.
+            let here: Uuid =
+                sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND tenant_id = $2")
+                    .bind(&hosts)
+                    .bind(site.tenant)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            let link = |id: Uuid| json!({ "target_item": id, "title": "See" });
+            let mut see = vec![link(here)];
+            see.extend(elsewhere.replace(here).map(link));
             sqlx::query(
-                "UPDATE item SET author_id = $1, fields = fields || '{\"gone\": \"of old\"}' \
+                "UPDATE item SET author_id = $1, fields = fields || $4 \
                  WHERE kind = 1 AND type = $2 AND tenant_id = $3",
             )
             .bind(writer)
             .bind(&comments)
             .bind(site.tenant)
+            .bind(json!({ "gone": "of old", "see": see }))
             .execute(&app.db)
             .await
             .unwrap();
@@ -1094,10 +1112,12 @@ fn an_archive_asks_each_site_what_its_writer_may_see() {
                 let export = archive_of(writer, tenant).await;
                 let mine = export["comments"].as_array().unwrap();
                 assert_eq!(mine.len(), 1, "{export}");
-                let given = mine[0].get("trovato:fields");
-                let glad = json!({ "mood": "glad" });
+                let mut may = json!({ "see": [link(here)] });
+                if sees {
+                    may["mood"] = json!("glad");
+                }
                 let what = format!("{}, job of {tenant:?}", site.machine);
-                assert_eq!(given, sees.then_some(&glad), "{what}");
+                assert_eq!(mine[0]["trovato:fields"], may, "{what}");
             }
         }
     });

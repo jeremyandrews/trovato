@@ -2793,8 +2793,8 @@ impl ItemService {
         visitor
     }
 
-    /// Those of `names` that a comment of the type `item_type` adds and `viewer`
-    /// may view, by the decision its pages ask, for the type and not for one
+    /// The fields among `names` that a comment of the type `item_type` adds and
+    /// `viewer` may view, by the decision its pages ask, for the type and not for one
     /// comment: a name the type has no field of is not among them. An error is a
     /// type that cannot be read.
     pub(crate) async fn viewable_added_fields(
@@ -2802,29 +2802,24 @@ impl ItemService {
         viewer: &UserContext,
         item_type: &str,
         names: &[String],
-    ) -> Result<HashSet<String>> {
+    ) -> Result<Vec<FieldDefinition>> {
         let types = self.inner.content_types.get().context("no item types")?;
-        let adds = types
+        let mut adds = types
             .get_or_load(item_type)
             .await?
             .and_then(comment_fields::extra_definition)
             .map(|definition| definition.fields)
             .unwrap_or_default();
-        let names: Vec<String> = names
-            .iter()
-            .filter(|name| adds.iter().any(|f| f.field_name == **name))
-            .cloned()
-            .collect();
+        adds.retain(|field| names.contains(&field.field_name));
+        let names: Vec<String> = adds.iter().map(|f| f.field_name.clone()).collect();
         // What a page sends for a comment, which is in no group: a rule that
         // needs a role in one denies.
         let block = FieldAccessItem { groups: Vec::new() };
         let may = self
             .field_access_decisions_for(viewer, item_type, &names, "view", Some(&block))
             .await;
-        Ok(names
-            .into_iter()
-            .filter(|name| may.get(name) == Some(&true))
-            .collect())
+        adds.retain(|field| may.get(&field.field_name) == Some(&true));
+        Ok(adds)
     }
 
     /// What a visitor who is not signed in is shown of the fields `added` that

@@ -535,6 +535,13 @@ pub(crate) const EXPORT_FIELDS_SQL: &str = "SELECT tenant_id, type, array_agg(DI
      WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) \
      GROUP BY tenant_id, type";
 
+/// The items the links in the fields `$4` of the comments of [`EXPORT_SQL`]
+/// name, each once, of those on site `$2` and of type `$3`.
+pub(crate) const EXPORT_LINKS_SQL: &str = "SELECT DISTINCT link->>'target_item' \
+     FROM item, unnest($4::text[]) AS name, LATERAL jsonb_path_query(fields->name, 'lax $[*]') AS link \
+     WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND tenant_id=$2 AND type=$3 \
+       AND link->>'target_item' IS NOT NULL";
+
 /// How many comments hold a link matching `$1`, for a domain move.
 pub(crate) const LINK_COUNT_SQL: &str =
     "SELECT COUNT(*) FROM item WHERE kind = 1 AND fields::text ~* $1";

@@ -2,6 +2,7 @@
 
 use crate::{
     content::ItemService,
+    display::link_targets,
     file::FileStorage,
     models::{Role, SiteConfig, User, tenant::DEFAULT_TENANT_ID},
     permissions::PermissionService,
@@ -9,6 +10,7 @@ use crate::{
         email::{EmailService, NewMail},
         session_registry::SessionRegistry,
     },
+    tap::UserContext,
     tenant_scope,
 };
 use anyhow::{Context, Result};
@@ -22,6 +24,7 @@ use std::{
     sync::Arc,
 };
 use tokio_stream::StreamExt;
+use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -136,13 +139,56 @@ fn item_object(
     object
 }
 
-/// The fields a person may see of those their comments hold beside a comment's
-/// own, by the site and the type of the comment.
-pub(crate) type ViewableFields = HashMap<(Uuid, String), HashSet<String>>;
+/// What a person may see of the fields their comments of one site and type hold
+/// beside a comment's own.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Viewable {
+    /// The fields.
+    fields: Vec<FieldDefinition>,
+    /// The items their links lead to that the person may open.
+    linked: HashSet<Uuid>,
+}
+
+/// [`Viewable`] by the site and the type of the comment.
+pub(crate) type ViewableFields = HashMap<(Uuid, String), Viewable>;
+
+/// How many of the items links lead to are read and decided at a time.
+const LINKS_AT_ONCE: usize = 500;
+
+/// Those of the items the links in `fields` lead to, in the comments of `user` of
+/// the type `item_type` on `site`, that `viewer` may open.
+async fn linked_items(
+    pool: &PgPool,
+    items: &ItemService,
+    viewer: &UserContext,
+    (site, item_type): (Uuid, &str),
+    fields: &[FieldDefinition],
+) -> Result<HashSet<Uuid>> {
+    let links: Vec<&str> = link_targets::link_fields(fields).collect();
+    let mut linked = HashSet::new();
+    if links.is_empty() {
+        return Ok(linked);
+    }
+    let named: Vec<String> = sqlx::query_scalar(crate::models::comment::EXPORT_LINKS_SQL)
+        .bind(viewer.id)
+        .bind(site)
+        .bind(item_type)
+        .bind(links)
+        .fetch_all(pool)
+        .await
+        .context("failed to read what the links of comments lead to")?;
+    let named: Vec<Uuid> = named.iter().filter_map(|id| id.parse().ok()).collect();
+    for some in named.chunks(LINKS_AT_ONCE) {
+        let some = some.iter().copied().collect();
+        linked.extend(link_targets::viewable(items, viewer, &some).await);
+    }
+    Ok(linked)
+}
 
 /// Decide what `user` may see of the fields their comments hold: once for each
 /// type, with their own roles on the site the comments are on, whoever asked for
-/// the export and whatever runs it.
+/// the export and whatever runs it. The items their links lead to are decided
+/// with them, [`LINKS_AT_ONCE`] at a time.
 ///
 /// Asked before the export takes its connection. What cannot be decided is not in
 /// the answer, which withholds it, and is logged by name.
@@ -170,9 +216,11 @@ pub(crate) async fn viewable_fields(
         let decide = async {
             let items = items.as_ref().context("no item service")?;
             let viewer = permissions.user_context_fresh(user).await?;
-            items
+            let fields = items
                 .viewable_added_fields(&viewer, &item_type, &names)
-                .await
+                .await?;
+            let linked = linked_items(pool, items, &viewer, (site, &item_type), &fields).await?;
+            anyhow::Ok(Viewable { fields, linked })
         };
         // A job over every site of a hosted install is in no site's scope.
         let decided = if tenant_scope::current().is_none() && crate::background_fair::hosted() {
@@ -197,17 +245,24 @@ pub(crate) async fn viewable_fields(
 }
 
 /// What the comment `row` holds in the fields its type adds that are among
-/// `viewable`; `None` for nothing.
+/// `viewable`, a link to an item that is not left out as on the comment's page;
+/// `None` for nothing. A reference is the id stored, which a page's data give
+/// whether the item is shown or not.
 fn fields_shown(row: &Value, viewable: &ViewableFields) -> Option<Value> {
     let site = row["tenant_id"].as_str()?.parse().ok()?;
     let may = viewable.get(&(site, row["type"].as_str()?.to_string()))?;
     let shown: serde_json::Map<String, Value> = row["fields"]
         .as_object()?
         .iter()
-        .filter(|(name, _)| may.contains(*name))
+        .filter(|(name, _)| may.fields.iter().any(|f| f.field_name == **name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    (!shown.is_empty()).then_some(Value::Object(shown))
+    let mut shown = Value::Object(shown);
+    link_targets::drop_hidden(&mut shown, &may.fields, &may.linked);
+    shown
+        .as_object()
+        .is_some_and(|shown| !shown.is_empty())
+        .then_some(shown)
 }
 
 /// Shape one authored comment as an ActivityStreams 2.0 `Note`.
@@ -875,7 +930,13 @@ mod tests {
     fn a_comment_whose_type_was_not_decided_gives_no_added_field() {
         let site = Uuid::now_v7();
         let row = json!({ "tenant_id": site, "type": "review", "fields": { "mood": "glad" } });
-        let mood = HashSet::from(["mood".to_string()]);
+        let mood = Viewable {
+            fields: vec![FieldDefinition::new(
+                "mood",
+                trovato_sdk::types::FieldType::TextLong,
+            )],
+            linked: HashSet::new(),
+        };
         let decided = |site, name: &str| HashMap::from([((site, name.to_string()), mood.clone())]);
         for viewable in [
             ViewableFields::new(),

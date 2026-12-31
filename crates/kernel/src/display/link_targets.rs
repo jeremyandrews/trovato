@@ -51,7 +51,8 @@ pub(crate) fn named(fields: &Value, definitions: &[FieldDefinition], ids: &mut B
     }
 }
 
-fn link_fields(definitions: &[FieldDefinition]) -> impl Iterator<Item = &str> {
+/// The names of the `Link` fields among `definitions`.
+pub(crate) fn link_fields(definitions: &[FieldDefinition]) -> impl Iterator<Item = &str> {
     definitions
         .iter()
         .filter(|d| matches!(d.field_type, FieldType::Link))
