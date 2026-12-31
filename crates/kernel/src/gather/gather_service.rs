@@ -1246,7 +1246,7 @@ impl GatherService {
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
-        let rows = access.rows();
+        let rows = self.option_rows(item_type, [jsonb_key], access);
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
             // step finds the next value above the last that an item the viewer
@@ -1387,7 +1387,9 @@ impl GatherService {
         // are then the expressions the fields' indexes cover.
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let chosen_by = eq_scope.iter().map(|(key, _)| key.as_str());
+        let read = std::iter::once(jsonb_key).chain(chosen_by);
+        let rows = self.option_rows(item_type, read, access);
 
         // With the field indexed and its whole option list known (no
         // more values than the cap), ask once per option whether any item in scope
@@ -1439,6 +1441,27 @@ impl GatherService {
             .await
             .context("failed to fetch faceted distinct values")?;
         Ok(Arc::new(Self::option_values(values)))
+    }
+
+    /// The conditions of `access` on the items of `item_type` whose fields `keys`
+    /// an option list reads: of comments, not one that holds a link to an item in
+    /// any of them, as the rows of a gather are not chosen by one. Keys must
+    /// already have passed [`is_valid_field_name`].
+    fn option_rows<'a>(
+        &self,
+        item_type: &str,
+        keys: impl IntoIterator<Item = &'a str>,
+        access: &FacetAccess,
+    ) -> String {
+        let mut rows = access.rows().to_string();
+        let kind = self.content_types.get().map(|t| t.kind_of(item_type));
+        if kind.is_some_and(|kind| kind == crate::content::kind::COMMENT_KIND) {
+            for key in keys {
+                let link = super::field_sql::names_item_sql("item", access::governing_field(key));
+                rows.push_str(&format!(" AND NOT {link}"));
+            }
+        }
+        rows
     }
 
     /// The `AND …` conditions of a facet's scope, and the values bound to
@@ -2448,7 +2471,8 @@ impl GatherService {
                         context.language.as_deref(),
                     )
                     .await;
-                    self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
+                    self.drop_hidden_links(&mut rows, &row_items, &field_map, &viewer)
+                        .await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
                     self.resolve_term_row_urls(&mut rows, &term_projection, stage_ids, context)
@@ -2746,10 +2770,17 @@ impl GatherService {
     /// calls it. The others stay
     /// as they are stored; whatever draws the row gives them their address
     /// ([`crate::display::link_targets`]). No statement when no row has one.
+    ///
+    /// The row of a comment has no link under a field that is no `Link` either
+    /// ([`link_targets::drop_unseen`]), and its columns are read as the fields
+    /// `field_map` says they are, a list of links among them.
+    ///
+    /// [`link_targets::drop_unseen`]: crate::display::link_targets::drop_unseen
     async fn drop_hidden_links(
         &self,
         rows: &mut [serde_json::Value],
         row_items: &[access::RowItem],
+        field_map: &[(String, String)],
         viewer: &UserContext,
     ) {
         use crate::display::link_targets;
@@ -2757,12 +2788,18 @@ impl GatherService {
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
             return;
         };
+        let is_comment = |item: &access::RowItem| item.kind == crate::content::kind::COMMENT_CODE;
         let mut link_fields: HashMap<&str, Vec<trovato_sdk::types::FieldDefinition>> =
             HashMap::new();
         let mut named = std::collections::BTreeSet::new();
         for (row, item) in rows.iter().zip(row_items) {
             // Most rows have none, which their type need not be asked about.
-            if !holds_item_link(row) {
+            let holds = if is_comment(item) {
+                row.to_string().contains("target_item")
+            } else {
+                holds_item_link(row)
+            };
+            if !holds {
                 continue;
             }
             if !link_fields.contains_key(item.item_type.as_str()) {
@@ -2773,11 +2810,17 @@ impl GatherService {
                     .flatten()
                     .map(|def| def.fields)
                     .unwrap_or_default();
-                fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
+                if !is_comment(item) {
+                    fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
+                }
                 link_fields.insert(&item.item_type, fields);
             }
             let fields = &link_fields[item.item_type.as_str()];
-            if !fields.is_empty()
+            if is_comment(item) {
+                for (_, column) in columns_with_links(row, field_map) {
+                    link_targets::named(&column, fields, &mut named);
+                }
+            } else if !fields.is_empty()
                 && let Some(columns) = row.as_object()
             {
                 named.extend(columns.values().filter_map(link_column));
@@ -2786,14 +2829,32 @@ impl GatherService {
                 link_targets::named(whole, fields, &mut named);
             }
         }
-        if named.is_empty() {
-            return;
-        }
-        let shown = link_targets::viewable(items, viewer, &named).await;
+        let shown = if named.is_empty() {
+            Default::default()
+        } else {
+            link_targets::viewable(items, viewer, &named).await
+        };
         for (row, item) in rows.iter_mut().zip(row_items) {
             let Some(fields) = link_fields.get(item.item_type.as_str()) else {
                 continue;
             };
+            if is_comment(item) {
+                for (key, mut column) in columns_with_links(row, field_map) {
+                    link_targets::drop_unseen(&mut column, fields, &shown);
+                    let left = column.as_object().and_then(|c| c.values().next());
+                    let left = left.map(|value| serde_json::Value::String(value.to_string()));
+                    if let Some(columns) = row.as_object_mut() {
+                        match left {
+                            Some(left) => columns.insert(key, left),
+                            None => columns.remove(&key),
+                        };
+                    }
+                }
+                if let Some(whole) = row.get_mut("fields") {
+                    link_targets::drop_unseen(whole, fields, &shown);
+                }
+                continue;
+            }
             if !fields.is_empty()
                 && let Some(columns) = row.as_object_mut()
             {
@@ -6246,6 +6307,31 @@ fn holds_item_link(row: &serde_json::Value) -> bool {
     }) || row
         .as_object()
         .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
+}
+
+/// The columns of a comment's `row` that hold a link to an item, by their name in
+/// the row: each as an object of the one field it is of ([`field_map`]), its value
+/// read back from the text a column gives it as.
+///
+/// [`field_map`]: access::field_projection_map
+fn columns_with_links(
+    row: &serde_json::Value,
+    field_map: &[(String, String)],
+) -> Vec<(String, serde_json::Value)> {
+    let value_of = |key: &String| -> Option<serde_json::Value> {
+        let text = row.get(key)?.as_str()?;
+        let value = text
+            .contains("\"target_item\"")
+            .then(|| serde_json::from_str(text));
+        value?.ok()
+    };
+    field_map
+        .iter()
+        .filter_map(|(key, field)| {
+            let value = value_of(key)?;
+            Some((key.clone(), serde_json::json!({ field.as_str(): value })))
+        })
+        .collect()
 }
 
 /// The item a column of a row names that is one `Link` value on its own, the
