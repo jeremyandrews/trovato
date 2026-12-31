@@ -553,8 +553,8 @@ pub struct FoundPage {
     pub detail: String,
 }
 
-/// The pages of here whose title starts with `typed` and that `user` may view, and
-/// whether there may be more than those.
+/// The first pages of here whose title starts with `typed` and that `user` may view.
+/// Nothing says that some were left out: that would tell of pages they may not.
 ///
 /// # Errors
 ///
@@ -563,19 +563,17 @@ pub async fn find_pages(
     state: &AppState,
     user: &UserContext,
     typed: &str,
-) -> Result<(Vec<FoundPage>, bool)> {
+) -> Result<Vec<FoundPage>> {
     let typed = typed.trim();
     if typed.is_empty() || typed.len() > crate::search::MAX_QUERY_LENGTH {
-        return Ok((Vec::new(), false));
+        return Ok(Vec::new());
     }
     let items = state.items();
     let group = items.listing_group_predicate(user, None).await;
     let read = items
         .pages_titled(typed, group.as_ref(), FOUND_READ)
         .await?;
-    let cut = read.len() >= usize::try_from(FOUND_READ).unwrap_or(usize::MAX);
     let mut pages = items.filter_viewable(read, user, "view").await;
-    let more = cut || pages.len() > FOUND_MAX;
     pages.truncate(FOUND_MAX);
     let ids: Vec<String> = pages.iter().map(|page| page.id.to_string()).collect();
     let addresses = {
@@ -601,7 +599,7 @@ pub async fn find_pages(
             }
         })
         .collect();
-    Ok((found, more))
+    Ok(found)
 }
 
 /// Whether `user` may lead a link to the page `id`: one of the site's own content,
@@ -632,8 +630,9 @@ async fn check_page(
     if before.and_then(page_followed) == Some(page) {
         return Ok(Ok(None));
     }
-    let led_there = before.and_then(page_led_to) == Some(page);
-    if led_there || may_lead_to(state, user, page).await? {
+    // That its address leads a link to the page already is no reason: it would say which
+    // page has the address.
+    if may_lead_to(state, user, page).await? {
         return Ok(Ok(Some(Leads::Page(page))));
     }
     Ok(Err(choose_a_page()))

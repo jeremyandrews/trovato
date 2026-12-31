@@ -206,8 +206,6 @@ const FIND_PAGES: &str = "find_pages";
 #[derive(Default)]
 struct Found {
     pages: Vec<FoundPage>,
-    /// Whether there may be more than these.
-    more: bool,
 }
 
 /// The submitted weight: blank means `fallback`, anything else must be a
@@ -246,7 +244,8 @@ struct TreeRow {
     path: String,
     /// The title of the page it leads to, when the viewer may see the page.
     page: Option<String>,
-    /// Whether it leads to a page the viewer may not see.
+    /// Whether it follows a page the viewer may not see. A link that leads there by an
+    /// address says the address, and nothing of whose it is.
     unseen: bool,
     /// The text of the link it is under. The indent alone does not say so once the
     /// list is filtered.
@@ -309,7 +308,7 @@ fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
         title: link.title.clone(),
         path: link.path.clone(),
         page: None,
-        unseen: false,
+        unseen: link.follows_page,
         parent: link
             .parent_id
             .and_then(|parent| titles.get(&parent))
@@ -1050,7 +1049,7 @@ async fn show_menu(
                 row.page = target
                     .and_then(|page| shown.get(page))
                     .map(|page| page.title.clone());
-                row.unseen = target.is_some() && row.page.is_none();
+                row.unseen &= row.page.is_none();
             }
         }
         Err(e) => return unread(&e),
@@ -1386,24 +1385,14 @@ async fn render_form(
         };
         let typed = values.search.as_str();
         let count = found.map_or(0, |found| found.pages.len()).to_string();
-        let found = found.map(|found| {
-            if found.pages.is_empty() {
-                text.html(
-                    "No page you may see has a title that begins with “{typed}”.",
-                    &[("typed", typed)],
-                )
-            } else if found.more {
-                text.html(
-                    "The first {count} pages that begin with “{typed}”. Type more of the title \
-                     and search again to narrow this.",
-                    &[("count", &count), ("typed", typed)],
-                )
-            } else {
-                text.html(
-                    "Pages that begin with “{typed}”: {count}. Choose one and save.",
-                    &[("count", &count), ("typed", typed)],
-                )
-            }
+        let found = found.map(|_| {
+            // The same words whatever was left out: others would tell of pages the
+            // viewer may not see.
+            text.html(
+                "Pages found for “{typed}”: {count}. Type more of the title if the page you \
+                 want is not here.",
+                &[("typed", typed), ("count", &count)],
+            )
         });
         FormLinks {
             save: text.html("Save", &[]),
@@ -1516,7 +1505,7 @@ async fn suggest_pages(
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let typed = params.get("q").map(String::as_str).unwrap_or_default();
     match menu_edit::find_pages(&state, &viewer, typed).await {
-        Ok((pages, _)) => axum::Json(pages).into_response(),
+        Ok(pages) => axum::Json(pages).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to find pages");
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1604,7 +1593,7 @@ async fn save_link(
         values.leads_to_page = true;
         values.page = String::new();
         found = match menu_edit::find_pages(state, &viewer, &values.search).await {
-            Ok((pages, more)) => Some(Found { pages, more }),
+            Ok(pages) => Some(Found { pages }),
             Err(e) => return unread(&e),
         };
     } else if picked {
@@ -1860,8 +1849,11 @@ async fn delete_link_form(
         }
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
-    let target = match item_of(&state, link_id).await {
-        Ok(item) => menu_edit::page_led_to(&item),
+    let (target, follows) = match item_of(&state, link_id).await {
+        Ok(item) => (
+            menu_edit::page_led_to(&item),
+            menu_edit::page_followed(&item).is_some(),
+        ),
         Err(response) => return response,
     };
     let page = match title_shown(&state, &viewer, target).await {
@@ -1890,7 +1882,7 @@ async fn delete_link_form(
     context.insert("menu", &menu);
     context.insert("title", &link.title);
     context.insert("link_path", &link.path);
-    context.insert("unseen", &(target.is_some() && page.is_none()));
+    context.insert("unseen", &(follows && page.is_none()));
     context.insert("page", &page);
     context.insert("children", &children);
     context.insert("form", &form_html);
@@ -2013,6 +2005,7 @@ mod tests {
             parent_id: parent.map(Uuid::from_u128),
             weight,
             hidden: false,
+            follows_page: false,
             plugin: CORE_PLUGIN.to_string(),
             stage_id: LIVE_STAGE_ID,
             created: 0,

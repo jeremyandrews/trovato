@@ -62,7 +62,8 @@ const PLUGIN_MAX: usize = 64;
 /// The menu links as rows of the columns the `menu_link` table had, to select
 /// from: `path` is the address a link is drawn with, `written_path` the one it
 /// was written with, `target_id` the item it leads to, `fields` the item's, and
-/// `revision_id` its current revision.
+/// `revision_id` its current revision. `follows_page` says that it follows the item,
+/// written with no address.
 macro_rules! links {
     () => {
         "(SELECT l.id, l.menu_name, \
@@ -80,7 +81,8 @@ macro_rules! links {
                               '/item/' || l.target_id) END AS path, \
            l.title, l.parent_id, l.weight, l.hidden, l.plugin, l.stage_id, l.created, l.changed, \
            l.tenant_id, COALESCE(l.own_path, l.uri, '/item/' || l.target_id, '') AS written_path, \
-           l.target_id, l.fields, l.revision_id \
+           l.target_id, l.fields, l.revision_id, \
+           (l.target_id IS NOT NULL AND l.own_path IS NULL) AS follows_page \
          FROM (SELECT i.id, i.menu_name, i.title, i.stage_id, i.created, i.changed, i.tenant_id, \
                  i.current_revision_id AS revision_id, \
                  i.fields, i.status <> 1 AS hidden, i.fields->>'_path' AS own_path, \

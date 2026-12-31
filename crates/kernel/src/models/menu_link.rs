@@ -50,6 +50,12 @@ pub struct MenuLink {
     /// Stage UUID referencing category_tag(id) in the "stages" category.
     pub stage_id: Uuid,
 
+    /// Whether it follows the page it leads to, whatever address that has, where a
+    /// link without this leads by `path`. Said by the statements that ask for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[sqlx(default)]
+    pub follows_page: bool,
+
     /// Unix timestamp when created.
     #[serde(default = "crate::models::unix_now")]
     pub created: i64,
@@ -173,6 +179,7 @@ impl MenuLink {
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let link = Self {
+            follows_page: leads.as_ref().is_some_and(|leads| leads.written.is_none()),
             id: Uuid::now_v7(),
             menu_name: input.menu_name.unwrap_or_else(|| "main".to_string()),
             path: input.path,
@@ -262,7 +269,8 @@ impl MenuLink {
     }
 
     /// The links of the menu `menu_name` on `stage_id`, in the order of
-    /// [`Self::find_by_menu_and_stage`], each with the page it leads to.
+    /// [`Self::find_by_menu_and_stage`], each with the page it leads to and whether it
+    /// follows that.
     pub async fn find_led_by_menu(
         pool: &PgPool,
         menu_name: &str,
@@ -277,7 +285,7 @@ impl MenuLink {
         let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
-                   target_id
+                   target_id, follows_page
             FROM "#,
             links!(),
             r#" menu_link
@@ -411,6 +419,11 @@ impl MenuLink {
         };
         let existing = before.link.clone();
         let link = Self {
+            follows_page: existing.follows_page
+                && input
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| *path == existing.path),
             id,
             menu_name: input.menu_name.unwrap_or(existing.menu_name),
             path: input.path.unwrap_or(existing.path),
