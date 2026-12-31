@@ -67,6 +67,13 @@ async fn visit(site: &ProfileSite, person: &Person, path: &str) -> (Vec<String>,
         )
         .expect("the only subscriber in this binary");
     });
+    // Word of what was just written drops what a cache holds when it comes, which on a
+    // busy machine is during the visits that are counted.
+    let within = std::time::Duration::from_secs(120);
+    assert!(
+        trovato_kernel::cache::generation::settled(within).await,
+        "the server's own caches heard of every write"
+    );
     for _ in 0..3 {
         site.get(&person.cookies, path).await;
     }
