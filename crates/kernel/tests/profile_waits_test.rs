@@ -17,6 +17,8 @@ use profiles::{
 };
 use serde_json::json;
 use sqlx::PgPool;
+use trovato_kernel::content::profile_kind::AccountWrite;
+use trovato_kernel::models::UpdateUser;
 use trovato_kernel::services::tenant_service;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
@@ -410,6 +412,22 @@ enum Writes {
     Manager,
     /// Its owner, who may translate, writes a translation of it.
     Translator,
+    /// Its owner saves it with the account, as the form of the two does.
+    Both,
+}
+
+/// `id` saves `profile` with the name they are shown by, as the form of the two does.
+async fn save_both(app: &TestApp, id: Uuid, profile: Uuid, digest: &str) -> anyhow::Result<bool> {
+    let by = owner(id);
+    let named = UpdateUser {
+        display_name: Some(format!("Told {digest}")),
+        ..Default::default()
+    };
+    let account = AccountWrite::new(app.state.users(), id, named, &by);
+    let words = change(json!({ "digest_frequency": digest }));
+    let saved = app.state.items();
+    let saved = saved.update_with_account(profile, words, &account).await;
+    saved.map(|user| user.is_some())
 }
 
 /// What takes a profile away with its account.
@@ -434,8 +452,11 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
     let writing = move || {
         tokio::spawn(async move {
             let items = app.state.items();
+            if writes == Writes::Both {
+                return save_both(app, id, profile, "weekly").await;
+            }
             let by = match writes {
-                Writes::Owner => owner(id),
+                Writes::Owner | Writes::Both => owner(id),
                 Writes::Manager => UserContext::administrator(manager, Vec::new()),
                 Writes::Translator => UserContext::administrator(id, Vec::new()),
             };
@@ -536,7 +557,57 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
         // One that comes second finds the profile on its new site, or is refused.
         let weekly = digest.as_deref() == Some("weekly");
         assert_eq!(weekly, write.is_ok(), "{what}: {digest:?}");
+        // The account's half goes with the profile's.
+        let named: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let both = writes == Writes::Both && weekly;
+        assert_eq!(named == "Told weekly", both, "{what}: {named}");
     }
+}
+
+/// Two saves of one account with its profile take turns, whole: each holds the account
+/// as it writes it from the start, so neither waits for the other with a part of it.
+#[test]
+fn two_saves_of_an_account_with_its_profile_take_turns() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_twice").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let mut gate = app.db.begin().await.unwrap();
+        let held = backend(&mut gate).await;
+        // Held as a row that refers to the account holds it: both get as far as they can.
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let save = move |digest| tokio::spawn(save_both(app, id, profile, digest));
+        let one = save("weekly");
+        let first = waiter(&app.db, &one, &[held], "users").await;
+        let two = save("daily");
+        let second = waiter(&app.db, &two, &[held, first.unwrap()], "users").await;
+        assert!(second.is_some(), "the second waits too");
+        gate.rollback().await.unwrap();
+        for save in [one, two] {
+            assert!(save.await.unwrap().expect("no deadlock"));
+        }
+        let (named, digest): (String, String) = sqlx::query_as(
+            "SELECT u.display_name, i.fields ->> 'digest_frequency' FROM users u \
+             JOIN item i ON i.author_id = u.id AND i.kind = 4 WHERE u.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            named,
+            format!("Told {digest}"),
+            "one save, not half of each"
+        );
+    });
 }
 
 /// An app on a database of its own.
@@ -814,7 +885,7 @@ fn a_profile_save_and_the_deletion_of_its_site_wait_for_each_other() {
 #[test]
 fn a_profile_save_and_a_site_that_takes_the_account_wait_for_each_other() {
     run_test(async {
-        for writes in [Writes::Owner, Writes::Manager] {
+        for writes in [Writes::Owner, Writes::Manager, Writes::Both] {
             for write_first in [true, false] {
                 a_write_beside(writes, Goes::Adopted, write_first).await;
             }
@@ -1041,7 +1112,7 @@ fn a_profiles_language_is_held_before_the_profile() {
 #[test]
 fn a_profile_save_and_the_deletion_of_its_account_wait_for_each_other() {
     run_test(async {
-        for writes in [Writes::Owner, Writes::Manager] {
+        for writes in [Writes::Owner, Writes::Manager, Writes::Both] {
             for write_first in [true, false] {
                 a_write_beside(writes, Goes::Deleted, write_first).await;
             }
