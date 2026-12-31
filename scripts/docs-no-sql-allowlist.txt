@@ -3,6 +3,7 @@
 #
 #   <path> | <text the line contains> | <why it stays>
 #
+# An entry for UPGRADING.md also covers the notes in upgrading.d/.
 # Every entry must still match a line, so a fixed doc takes its entry with it.
 # The text is a fixed substring and allows any flagged line in that file that
 # contains it, so keep it specific to the one line it is for.

@@ -230,7 +230,7 @@ This is the list that skips the checks whole:
 | `crates/*/tests/` | Integration tests and their fixtures. None is among the files Cargo lists as inputs of the `trovato` binary (`target/debug/trovato.d`); the sources that include a fixture do so in unit tests. |
 | `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among the binary's inputs. |
 | `plugins/*/src/` | A plugin's Rust code is used only once compiled to WebAssembly. The theme jobs build and unpack no plugin and no compiled one is committed, and the kernel links none. The rest of a plugin's directory is not on the list: the kernel reads every manifest it finds on disk, and the templates, stylesheets and migrations of those enabled by default. A unit test fails if the job, a script it runs or a spec names a plugin or a compiled module outside a comment, or if the kernel's artifact holds more than the kernel. |
-| `verification/`, `deploy/`, `docs/`, `changelog.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
+| `verification/`, `deploy/`, `docs/`, `changelog.d/`, `upgrading.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
 | `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
 | `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
 
