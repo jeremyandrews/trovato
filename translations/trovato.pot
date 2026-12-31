@@ -1136,7 +1136,7 @@ msgstr ""
 msgid "Also changes {languages}: {fields}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1678
+#: crates/kernel/src/routes/admin_content.rs:1686
 msgid "Also copy translations"
 msgstr ""
 
@@ -1250,7 +1250,7 @@ msgstr ""
 msgid "Anonymous"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2175
+#: crates/kernel/src/routes/item.rs:2189
 msgid "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock."
 msgstr ""
 
@@ -1362,7 +1362,7 @@ msgstr ""
 msgid "Are you sure you want to delete this tag?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2617
+#: crates/kernel/src/routes/item.rs:2629
 msgid "Are you sure you want to delete {title}?"
 msgstr ""
 
@@ -2040,7 +2040,7 @@ msgstr ""
 msgid "Client id"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1682
+#: crates/kernel/src/routes/admin_content.rs:1690
 msgid "Clone"
 msgstr ""
 
@@ -2379,7 +2379,7 @@ msgstr ""
 msgid "Copy it now."
 msgstr ""
 
-#: crates/kernel/src/content/item_service.rs:2282
+#: crates/kernel/src/content/item_service.rs:2310
 msgid "Copy of {title}"
 msgstr ""
 
@@ -2792,7 +2792,7 @@ msgstr ""
 msgid "Delete the redirect from {source}?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:3577
+#: crates/kernel/src/routes/item.rs:3589
 #: templates/admin/revisions.html:74
 msgid "Delete the revision of {date}"
 msgstr ""
@@ -5801,7 +5801,7 @@ msgstr ""
 msgid "No image styles yet."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2027
+#: crates/kernel/src/routes/admin_content.rs:2035
 msgid "No items selected."
 msgstr ""
 
@@ -6186,11 +6186,11 @@ msgstr ""
 msgid "Nothing to publish: this stage holds no changes."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2016
+#: crates/kernel/src/routes/admin_content.rs:2024
 msgid "Nothing was changed: \"{value}\" is not a valid item id."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2048
+#: crates/kernel/src/routes/admin_content.rs:2056
 msgid "Nothing was moved: choose a stage."
 msgstr ""
 
@@ -7675,7 +7675,7 @@ msgstr ""
 msgid "Replying to comment"
 msgstr ""
 
-#: crates/kernel/src/routes/user_data_export.rs:225
+#: crates/kernel/src/routes/user_data_export.rs:226
 msgid "Request archive"
 msgstr ""
 
@@ -9310,11 +9310,11 @@ msgstr ""
 msgid "The boost for {type} must be a number from {min} to {max}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1912
+#: crates/kernel/src/routes/admin_content.rs:1920
 msgid "The bulk action stopped: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1916
+#: crates/kernel/src/routes/admin_content.rs:1924
 msgid "The bulk action was cancelled after {processed} of {total} items."
 msgstr ""
 
@@ -10651,7 +10651,7 @@ msgstr ""
 msgid "Unknown"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2002
+#: crates/kernel/src/routes/admin_content.rs:2010
 msgid "Unknown action: {action}"
 msgstr ""
 
@@ -12666,11 +12666,11 @@ msgstr ""
 msgid "{type} {title} has been created."
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2775
+#: crates/kernel/src/routes/item.rs:2787
 msgid "{type} {title} has been deleted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1528
+#: crates/kernel/src/routes/admin_content.rs:1536
 msgid "{type} {title} has been updated."
 msgstr ""
 
