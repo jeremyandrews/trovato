@@ -1376,6 +1376,8 @@ fn two_links_of_one_menu_that_lead_to_one_page_are_both_imported() {
         )
         .await
         .expect("import it again");
+        // The links only: a page gets times of its own at each import, so its file
+        // never says what is stored.
         assert_eq!(again.counts.get("menu_link"), None, "{:?}", again.counts);
 
         // A link the site has already, which no file of the set is, keeps its path.
@@ -1384,9 +1386,8 @@ fn two_links_of_one_menu_that_lead_to_one_page_are_both_imported() {
         let dir = tempfile::tempdir().unwrap();
         write_link(dir.path(), "footer", "/b2-held");
         let refused = import_into(&c.machine, dir.path()).await;
-        assert!(
-            format!("{:#}", refused.expect_err("the path is taken")).contains("could not be saved")
-        );
+        let refused = format!("{:#}", refused.expect_err("the path is taken"));
+        assert!(refused.contains("already in this menu"), "{refused}");
         assert_eq!(drawn(links(c.tenant, "footer").await).len(), 1);
     });
 }
