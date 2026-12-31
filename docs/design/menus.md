@@ -58,12 +58,29 @@ through anything but the menu's own writers keeps what is stored
 (`models::menu_link_store`):
 
 - `_path`: how a link to a page was written, `/about` or `/item/{id}`. The link is
-  drawn so for as long as that leads to its page. After that it is drawn with the
-  page's address of now, or as `/item/{id}`.
+  drawn so for as long as that leads somewhere. After that it is drawn with the
+  address its page has now, or as `/item/{id}`.
 - `_plugin`: the plugin that owns the link, when it is not the core. The screens do
   not edit such a link.
 - `_under`: the link of another menu it was under before links were items. It is
   drawn at the top of its own menu, and is hidden with that one.
+
+**A link written as an address leads where that address leads.** `target_item` is the
+page the address leads to on Live (`menu_link_target`: of two pages with one address
+the default language's, then the newest). When another page gets the address, the link
+leads there; when nobody has it any more, the link keeps the page it led to last.
+Triggers on `url_alias` and on the default language keep `target_item` so, whatever
+wrote the address (a page's save, the address screens, a publish, an import, a
+plugin's own SQL): they lock the links' menus, and give each link that leads elsewhere
+its page, a revision and its reference, in one statement for all of them. "The page it
+led to last" is known only when the address goes, which is why it is stored then and not
+worked out when a menu is drawn. Everything that deletes a page asks `menu_link_page`,
+the same rule in one function, for the links that go with it.
+
+**Menus are locked before items.** Whatever changes both locks the menus of the links
+it may change first, then its items: the save of a link, which takes a share of its
+page's row, and the save of a page's address or stage, a publish, the discard of a
+staged item and the erasure of an account (`menu_link_store::hold_menus_of_links_to`).
 
 `models::MenuLink` is the link as the menu screens, the item form, the menu tools,
 stages and config see it, with the path it is drawn with. Every one of its writes
@@ -77,7 +94,12 @@ uses it yet.
 A config export writes each link as `menu_link.<id>.yml`, in the form it had before
 links were items, so a set from before the upgrade loads after it. An import keeps
 what such a set holds: a link under one of another menu, a menu of more than
-10,000 links and one deeper than its `max_depth` are taken with a warning.
+10,000 links, one deeper than its `max_depth` and two links of the set that are drawn
+with one path are taken with a warning. A path that a link outside the set has is
+refused.
+
+A menu is drawn 17 levels deep, and `max_depth` is 16 at the most. Deeper links, which
+only a set or a statement past the kernel can store, are kept and not drawn.
 
 ## Where a link may lead
 

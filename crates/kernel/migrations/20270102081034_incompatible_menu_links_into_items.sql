@@ -25,8 +25,9 @@
 --
 -- What this file does:
 --
---   1. Stops the upgrade, naming the links, when an item has a link's id. Nothing
---      is changed then, and the release before this still runs.
+--   1. Stops the upgrade, naming the links, when an item has a link's id. This file
+--      changes nothing then; earlier files of the same upgrade have run, so the
+--      release before this one may not run on the database any more (UPGRADING.md).
 --   2. Writes down in `menu_link_move` what each link becomes. A loop is cut at
 --      its link with the greatest id, which is kept and not shown: none of its
 --      links was ever drawn.
@@ -216,7 +217,7 @@ BEGIN
         WHERE tenant_id = one.tenant_id AND name = one.menu_name
           AND max_depth < LEAST(one.deepest, 16);
         IF one.deepest > 16 THEN
-            RAISE WARNING 'the menu % of the site % has links % levels deep: it is given 16, the most a menu has, and the deeper ones are kept and, as before, not drawn', one.menu_name, one.site, one.deepest;
+            RAISE WARNING 'the menu % of the site % has links % levels deep: it is given 16, the most a menu has; all are kept, and those deeper than 17 are, as before, not drawn', one.menu_name, one.site, one.deepest;
         END IF;
     END LOOP;
 

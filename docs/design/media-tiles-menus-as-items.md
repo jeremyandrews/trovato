@@ -846,7 +846,7 @@ needs it.
   exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
   trigger on `menu_link` makes a missing one, and the item form offers the
   menus its type names in `settings.menus`. The checks of part 19 read
-  `max_depth` (a menu is never deeper than the 16 levels the renderer draws),
+  `max_depth` (a menu is never deeper than the 16 levels; the renderer draws 17),
   and a config import that lowers it below the menu's links is refused.
   Nothing reads `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
@@ -2024,7 +2024,7 @@ store), BG11u (stages for non content kinds).
     - A stored loop, or a menu already deeper than it allows, never blocks a
       repair: a write that makes neither worse passes. A loop takes in no link
       that was not in it, and a link already too deep goes no deeper.
-    - A menu is never deeper than 16 levels, the most the renderer draws,
+    - A menu is never deeper than 16 levels (the renderer draws 17),
       whatever its `max_depth`, so every read is bounded; a config import that
       lowers `max_depth` below the menu's links is refused.
     - A parent is written as a hyphenated lower case UUID string, the one form
@@ -2066,8 +2066,10 @@ store), BG11u (stages for non content kinds).
       read before. [menus.md](menus.md#links-are-items) has the fields and the three
       keys only the store writes: how a link was written (`_path`), the link of
       another menu it is under (`_under`) and the plugin that owns it (`_plugin`).
-    - A link to a page is drawn as it was written for as long as that leads to the
-      page, and else with the page's address, so no menu changed at the upgrade.
+    - A link written as an address leads where that address leads, and is drawn as it
+      was written for as long as it leads somewhere, so no menu changed at the
+      upgrade. Only then does it follow the page it led to last. The database keeps
+      `target_item` that page, by a trigger on `url_alias`.
     - A link cut out of a loop is kept and not shown: no link of a loop was ever
       drawn.
     - A menu deeper than it says keeps its links and gets the depth they need. An

@@ -3,9 +3,11 @@ items of the type `menu_link` under the ids they had, the table is dropped, and
 every menu draws the same links, in the same order, with the same addresses and for
 the same people as before. The upgrade needs planned downtime (`UPGRADING.md`).
 
-A link to a page of the site keeps the page's id beside the address it was written
-with, so it follows the page when its address changes. Every change of a link is a
-revision. The menu screens, the menu tools, an item's menu settings, config export
+A link written as an address leads where the address leads. The link keeps the id of
+that page too, so it follows the page to its new address when the old one leads
+nowhere any more. A change of a link's text, place or page is a revision. A menu
+takes no link deeper than its `max_depth` and no more than 10,000 links, and the
+screens and the item form say so. The menu screens, the menu tools, an item's menu settings, config export
 and import, stages with their publish, undo and preview, and the rewrite of a
 site's domain read and write the items, and a config set or an undo record made
 before the upgrade still works after it. Links in a loop, which no page ever drew,

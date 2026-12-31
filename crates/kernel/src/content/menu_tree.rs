@@ -31,8 +31,8 @@
 //!
 //! They run for a link written with a parent other than it had, a new link,
 //! and a link in another menu than it was; for nothing else. A menu is as deep
-//! as its `max_depth` allows, and never deeper than [`DEPTH_LIMIT`], the most
-//! levels a menu is drawn with.
+//! as its `max_depth` allows, and never deeper than [`DEPTH_LIMIT`]. (Pages draw
+//! one level more, which only an import or SQL can store.)
 //!
 //! - **Parent**: a link's parent is the id of another link of the same menu,
 //!   written as a hyphenated lower case UUID string (`parent_in`), which the
@@ -74,8 +74,8 @@ use crate::models::menu_link_store::UNDER;
 /// The most links one menu holds.
 pub const MAX_LINKS: i64 = 10_000;
 
-/// The most levels a menu holds, whatever its `max_depth`: no deeper is drawn
-/// (`menu::navigation`).
+/// The most levels a menu holds, whatever its `max_depth`; `menu::navigation` draws
+/// one more.
 pub const DEPTH_LIMIT: i32 = 16;
 
 /// The link `{alias}.fields` names as its parent, in SQL, as [`parent_in`]
