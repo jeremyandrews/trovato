@@ -265,9 +265,9 @@ fn a_slug_key_and_a_positional_key_never_share_an_id() {
         }
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query(common::menu_links::sql("DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = '/b246-menu-key')"))
+            sqlx::query(common::menu_links::sql("DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = '/b246-menu-key')"))
                 .execute(&pool)
-                .await;
+                .await.expect("remove the links");
         });
 
         // Filtered to `2`, the slug `2` is the first row and the spaced

@@ -445,10 +445,11 @@ async fn footer_link(app: &TestApp, path: &str, title: &str, parent: Option<Uuid
     .await;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
     });
     id
 }

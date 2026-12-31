@@ -1366,6 +1366,10 @@ pub const EXPORT_ORDER: &[&str] = &[
 /// `item_revision`, which references `item`.
 pub const DEFERRED_REFERENCES: &[(&str, &str)] = &[("item", "item_revision")];
 
+/// References a trigger checks and no foreign key declares, which a move has to
+/// keep all the same: a menu link item is refused where its menu is not.
+pub const TRIGGER_REFERENCES: &[(&str, &str)] = &[("item", "menu")];
+
 /// The registry entry of `table`, if it is named.
 pub fn entry(table: &str) -> Option<&'static TableEntry> {
     TABLES.iter().find(|entry| entry.name == table)
@@ -1665,7 +1669,12 @@ mod tests {
 
     #[test]
     fn the_export_order_holds_the_site_and_both_tables_parents_first() {
-        let (_, refs) = scan();
+        let mut refs = scan().1.clone();
+        for (table, target) in TRIGGER_REFERENCES {
+            refs.entry((*table).to_owned())
+                .or_default()
+                .insert((*target).to_owned());
+        }
         let exported: BTreeSet<&str> = TABLES
             .iter()
             .filter(|e| matches!(e.kind, TableKind::Site | TableKind::Both))
@@ -1683,7 +1692,7 @@ mod tests {
         );
         // A parent outside the order is accepted only when the install
         // supplies it before any site data: an operator or fixture table.
-        let problems = order_problems(EXPORT_ORDER, refs, DEFERRED_REFERENCES, &|t| {
+        let problems = order_problems(EXPORT_ORDER, &refs, DEFERRED_REFERENCES, &|t| {
             entry(t).is_some_and(|e| matches!(e.kind, TableKind::Operator | TableKind::Fixture))
         });
         assert!(

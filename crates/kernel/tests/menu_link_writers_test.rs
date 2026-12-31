@@ -1,0 +1,186 @@
+// Test code: an unwrap or expect that fails is the failure report.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! What the other writers of a menu link leave behind them, now that a link is an
+//! item (BG15 part 20): its translations go to its stage with it, a server that
+//! has read it reads it no more once it is deleted, and its language keeps no
+//! language from being deleted.
+//!
+//! Every test makes a site of its own on the `host` mode app and works in its
+//! scope, so what it makes goes with the site.
+//!
+//! Requires Postgres and Redis.
+
+mod common;
+
+use common::own_site::{OwnSite, host_app, own_site};
+use common::run_test;
+use trovato_kernel::config_storage::{ConfigEntity, ConfigStorage, DirectConfigStorage};
+use trovato_kernel::models::language::{CreateLanguage, Language};
+use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use uuid::Uuid;
+
+/// A link of the menu `side` of `site` at `path`.
+async fn link(site: &OwnSite, path: &str) -> MenuLink {
+    site.within(MenuLink::create(
+        &host_app().db,
+        CreateMenuLink {
+            menu_name: Some("side".to_string()),
+            path: path.to_string(),
+            title: format!("Link to {path}"),
+            parent_id: None,
+            weight: None,
+            hidden: None,
+            plugin: None,
+            stage_id: None,
+        },
+    ))
+    .await
+    .expect("make a link")
+}
+
+/// An import that puts a link on another stage puts its translations there too: a
+/// translation is on the stage of what it translates.
+#[test]
+fn an_import_takes_a_links_translations_to_its_stage() {
+    run_test(async {
+        let site = own_site("bg15u-imp-stage").await;
+        let app = host_app();
+        let stage = common::create_test_stage(app, "bg15u").await;
+        let mut link = link(&site, "/translated").await;
+        sqlx::query("SELECT translation_into_item($1, 'it', 'Titolo', '{}', 0, 0, false, 0)")
+            .bind(link.id)
+            .execute(&app.db)
+            .await
+            .expect("translate the link");
+        let storage = DirectConfigStorage::new(app.db.clone());
+        for to in [stage, LIVE_STAGE_ID] {
+            link.stage_id = to;
+            site.within(storage.save(&ConfigEntity::MenuLink(link.clone())))
+                .await
+                .expect("import the link");
+            let stages: Vec<(i16, Uuid)> = sqlx::query_as(
+                "SELECT kind, stage_id FROM item WHERE id = $1 OR host_id = $1 ORDER BY kind",
+            )
+            .bind(link.id)
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(stages, [(7, to), (8, to)]);
+        }
+    });
+}
+
+/// A link deleted on the menu screens is gone for a server that had read its item.
+#[test]
+fn a_deleted_link_is_no_longer_in_the_item_cache() {
+    run_test(async {
+        let site = own_site("bg15u-del-cache").await;
+        let app = host_app();
+        let link = link(&site, "/cached").await;
+        let read = || async {
+            site.within(app.state.items().load(link.id))
+                .await
+                .expect("read the link's item")
+        };
+        assert!(read().await.is_some());
+        assert!(
+            site.within(app.state.menu_links().delete(link.id))
+                .await
+                .expect("delete the link")
+        );
+        assert!(
+            trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(20)).await,
+            "the servers are told"
+        );
+        assert!(read().await.is_none(), "the deleted link is still read");
+    });
+}
+
+/// The language of a link and of a tile means nothing, so it keeps none from being
+/// deleted: they go to the default language. A page's keeps it.
+#[test]
+fn a_language_that_only_links_and_tiles_have_can_be_deleted() {
+    run_test(async {
+        let site = own_site("bg15u-lang").await;
+        let db = &host_app().db;
+        let language = format!("qx-{}", &Uuid::now_v7().simple().to_string()[24..]);
+        Language::upsert(
+            db,
+            CreateLanguage {
+                id: language.clone(),
+                label: "Of links".to_string(),
+                weight: None,
+                is_default: None,
+                direction: None,
+            },
+        )
+        .await
+        .expect("add a language");
+        let (db_after, owned) = (db.clone(), language.clone());
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM language WHERE id = $1")
+                .bind(owned)
+                .execute(&db_after)
+                .await
+                .expect("remove the language");
+        });
+        let link = link(&site, "/of-a-language").await;
+        let page = Uuid::now_v7();
+        for (id, kind) in [(page, "page"), (Uuid::now_v7(), "tile")] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                                   stage_id, language, item_group_id, tenant_id) \
+                 SELECT $1, t.type, 'Of a language', $2, 1, 0, 0, '{}', $3, $4, $1, $5 \
+                 FROM item_type t WHERE t.type = $6 OR (t.kind = 6 AND $6 = 'tile') LIMIT 1",
+            )
+            .bind(id)
+            .bind(Uuid::nil())
+            .bind(LIVE_STAGE_ID)
+            .bind(&language)
+            .bind(site.tenant)
+            .bind(kind)
+            .execute(db)
+            .await
+            .expect("store an item");
+        }
+        sqlx::query("UPDATE item SET language = $2 WHERE id = $1")
+            .bind(link.id)
+            .bind(&language)
+            .execute(db)
+            .await
+            .unwrap();
+        let kinds = |language: String| async move {
+            sqlx::query_scalar::<_, i16>(
+                "SELECT kind FROM item WHERE tenant_id = $1 AND language = $2 \
+                 AND title IN ('Of a language', 'Link to /of-a-language') ORDER BY kind",
+            )
+            .bind(site.tenant)
+            .bind(language)
+            .fetch_all(db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(kinds(language.clone()).await, [0, 6, 7]);
+
+        let refused = Language::delete(db, &language).await.unwrap_err();
+        assert!(refused.to_string().contains("1 item(s)"), "{refused:#}");
+        assert_eq!(
+            kinds(language.clone()).await,
+            [0, 6, 7],
+            "nothing is changed"
+        );
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(page)
+            .execute(db)
+            .await
+            .unwrap();
+        assert!(
+            Language::delete(db, &language)
+                .await
+                .expect("delete the language")
+        );
+        let default = Language::get_default(db).await.unwrap().unwrap().id;
+        assert_eq!(kinds(default).await, [6, 7]);
+    });
+}

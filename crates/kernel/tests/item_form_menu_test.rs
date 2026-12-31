@@ -141,20 +141,23 @@ fn forget(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         let path = format!("/item/{id}");
-        let _ = sqlx::query(common::menu_links::sql(
-            "DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = $1",
+        sqlx::query(common::menu_links::sql(
+            "DELETE FROM item WHERE id IN (SELECT id FROM {links} l WHERE l.path = $1)",
         ))
         .bind(&path)
         .execute(&pool)
-        .await;
-        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+        .await
+        .expect("remove the links");
+        sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(&path)
             .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .await
+            .expect("remove the page's address");
+        sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the page");
         trovato_kernel::menu::invalidate_config_menus();
     });
 }
@@ -186,10 +189,11 @@ async fn other_link(
     let pool = app.db.clone();
     let id = link.id;
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
         trovato_kernel::menu::invalidate_config_menus();
     });
     id
@@ -503,6 +507,69 @@ fn a_menu_change_that_cannot_be_made_leaves_the_link_and_says_so() {
         .await;
         assert!(landing.contains("The menu link could not be saved."));
         assert_eq!(link_row(app, own).await.0, "main");
+    });
+}
+
+/// A menu that has all the levels it may have takes no link under its deepest: the
+/// page is saved, and the person is told why it has no menu link.
+#[test]
+fn a_menu_at_its_limit_says_so_on_the_item_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app, "bg15u_menu_limit").await;
+        let tag = tag();
+        let first = other_link(
+            app,
+            "footer",
+            &format!("/bg15u-limit-{tag}-1"),
+            &format!("Level 1 {tag}"),
+            None,
+            0,
+        )
+        .await;
+        let levels: i32 = sqlx::query_scalar(
+            "SELECT max_depth FROM menu WHERE name = 'footer' \
+             AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let mut parent = Some(first);
+        for level in 2..=levels {
+            let link = other_link(
+                app,
+                "footer",
+                &format!("/bg15u-limit-{tag}-{level}"),
+                &format!("Level {level} {tag}"),
+                parent,
+                0,
+            )
+            .await;
+            parent = Some(link);
+        }
+        let title = format!("BG15u menu limit {tag}");
+        let (_, landing) = submit(
+            app,
+            &cookies,
+            "/item/add/page",
+            &format!(
+                "title={}&status=1&_status_rendered=1&menu_enabled=1&menu_parent=footer%3A{}",
+                urlencoding::encode(&title),
+                parent.expect("a menu has a level")
+            ),
+        )
+        .await;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE kind = 0 AND title = $1")
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .expect("the page is saved");
+        forget(app, id);
+        assert!(links_to(app, id).await.is_empty());
+        assert!(
+            landing.contains(&format!("the {levels} levels this menu has")),
+            "the reason is not given: {landing}"
+        );
     });
 }
 

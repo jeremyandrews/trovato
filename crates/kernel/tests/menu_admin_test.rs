@@ -182,10 +182,11 @@ fn fresh_menu(app: &TestApp) -> String {
     common::defer_menu_cleanup(&app.db, &menu);
     let (db, name) = (app.db.clone(), menu.clone());
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
             .bind(name)
             .execute(&db)
-            .await;
+            .await
+            .expect("remove the links");
     });
     menu
 }
@@ -772,7 +773,9 @@ fn a_parent_on_a_stage_is_refused_by_the_form() {
 }
 
 /// Two saves at once, each allowed by what it read, never store a loop
-/// between them (B400f): `a` goes under `b` while `b` goes under `a`.
+/// between them (B400f): `a` goes under `b` while `b` goes under `a`. Both are
+/// under way before either may go on: each waits for the menu, which a third
+/// connection holds, so a save that read the parents first would read them now.
 #[test]
 fn two_saves_at_once_never_store_a_loop() {
     run_test(async {
@@ -797,7 +800,45 @@ fn two_saves_at_once_never_store_a_loop() {
                 },
             )
         };
-        let (first, second) = tokio::join!(under(a, b), under(b, a));
+        let mut holder = app.db.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM menu WHERE name = $1 FOR NO KEY UPDATE")
+            .bind(&menu)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("hold the menu");
+        let both_wait = async {
+            let mut waiting: i64 = 0;
+            for _ in 0..500 {
+                // The second may wait for the first, which waits for the holder.
+                waiting = sqlx::query_scalar(
+                    "WITH RECURSIVE waits (pid) AS ( \
+                         SELECT $1::int \
+                         UNION SELECT a.pid FROM waits w JOIN pg_stat_activity a \
+                             ON a.datname = current_database() \
+                            AND w.pid = ANY(pg_blocking_pids(a.pid))) \
+                     SELECT count(*) - 1 FROM waits",
+                )
+                .bind(pid)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            holder.rollback().await.unwrap();
+            waiting
+        };
+        let (first, second, waiting) = tokio::join!(under(a, b), under(b, a), both_wait);
+        assert_eq!(
+            waiting, 2,
+            "each save waits for the menu before it reads it"
+        );
         assert!(
             first.is_ok() != second.is_ok(),
             "one save is stored and one refused: {first:?} {second:?}"

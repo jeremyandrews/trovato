@@ -663,10 +663,11 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 .bind(alias)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
+            sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
                 .bind(link)
                 .execute(&pool)
-                .await;
+                .await
+                .expect("remove the links");
         });
         let comment = Uuid::now_v7();
         common::comments::Seed {
@@ -2587,7 +2588,11 @@ fn a_stage_converted_late_keeps_its_menu_links() {
                 "DELETE FROM item WHERE kind = 7 AND menu_name = $1",
                 "DELETE FROM menu WHERE name = $1",
             ] {
-                let _ = sqlx::query(sql).bind(&name).execute(&pool).await;
+                sqlx::query(sql)
+                    .bind(&name)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the links and their menu");
             }
         });
         menu_links::put(

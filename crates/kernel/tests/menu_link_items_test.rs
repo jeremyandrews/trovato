@@ -2339,6 +2339,64 @@ async fn fill_with_targets(site: &Site, menu: &str, count: i32, item_type: &str,
     .expect("fill a menu");
 }
 
+/// What an import runs for each link of a set beyond the first few: its place, its
+/// target, its path, and one that stores it with its first revision.
+const STATEMENTS_A_LINK: usize = 6;
+
+/// A set of links is stored by a few statements each, and the planner is told of
+/// them once when there are many: it plans for an empty table otherwise.
+#[test]
+fn an_import_of_many_links_costs_a_few_statements_each() {
+    run_test(async {
+        let site = site("bg15u-import").await;
+        let storage = DirectConfigStorage::new(host_app().db.clone());
+        let mut runs = Vec::new();
+        for count in [10, 20, 1_000] {
+            let menu = format!("many{count}");
+            let set: Vec<trovato_kernel::models::MenuLink> = (0..count)
+                .map(|n| trovato_kernel::models::MenuLink {
+                    id: Uuid::now_v7(),
+                    menu_name: menu.clone(),
+                    path: format!("/many/{n}"),
+                    title: format!("Many {n}"),
+                    parent_id: None,
+                    weight: n,
+                    hidden: false,
+                    plugin: "core".to_string(),
+                    stage_id: LIVE_STAGE_ID,
+                    created: 0,
+                    changed: 0,
+                })
+                .scan(None, |above: &mut Option<Uuid>, mut link| {
+                    link.parent_id = *above;
+                    above.get_or_insert(link.id);
+                    Some(link)
+                })
+                .collect();
+            let set: Vec<&trovato_kernel::models::MenuLink> = set.iter().collect();
+            let (saved, ran) = site
+                .own
+                .within(statements_of(storage.save_menu_links(&set)))
+                .await;
+            for one in saved.expect("import the links") {
+                one.expect("import a link");
+            }
+            runs.push(ran);
+        }
+        let each = (runs[1].len() - runs[0].len()).div_ceil(10);
+        assert!(
+            each <= STATEMENTS_A_LINK,
+            "{each} statements a link: {:#?}",
+            &runs[0][..runs[0].len().min(3 * each)]
+        );
+        let told = |ran: &[String]| ran.iter().filter(|sql| sql.contains("ANALYZE")).count();
+        assert_eq!(
+            runs.iter().map(|ran| told(ran)).collect::<Vec<_>>(),
+            [0, 0, 1]
+        );
+    });
+}
+
 /// A menu of 1,000 links is read and drawn by the statements a menu of 3 is,
 /// each link to an item of its own: one for the links, one for the addresses,
 /// and, for a viewer whose view of a media item turns on the pages it is on, one

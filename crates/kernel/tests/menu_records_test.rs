@@ -1293,6 +1293,98 @@ async fn import_into(machine: &str, dir: &std::path::Path) -> anyhow::Result<usi
     .map(|result| result.total())
 }
 
+/// Two links to one page, each written with an address the page has given up, are
+/// both drawn with the address it has: a set exported so goes into another site
+/// whole, and the import says which links are drawn alike. One drawn as a link the
+/// site has already is refused, as it was.
+#[test]
+fn two_links_of_one_menu_that_lead_to_one_page_are_both_imported() {
+    run_test(async {
+        let a = seed_site("bg15ub2out").await;
+        let page = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+             stage_id, language, item_group_id, tenant_id) \
+             VALUES ($1, 'page', 'Shared', $2, 1, 0, 0, '{}', $3, 'en', $1, $4)",
+        )
+        .bind(page)
+        .bind(a.owner)
+        .bind(LIVE_STAGE_ID)
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .expect("store a page");
+        let alias = async |alias: &str| {
+            sqlx::query(
+                "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, \
+                 tenant_id) VALUES (gen_random_uuid(), '/item/' || $1::uuid, $2, 'en', $3, 0, 0, $4)",
+            )
+            .bind(page)
+            .bind(alias)
+            .bind(LIVE_STAGE_ID)
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .expect("give the page an address");
+        };
+        for path in ["/b2-one", "/b2-two"] {
+            alias(path).await;
+            put_link(a.tenant, "footer", path, LIVE_STAGE_ID).await;
+        }
+        sqlx::query("DELETE FROM url_alias WHERE tenant_id = $1 AND alias LIKE '/b2-%'")
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .expect("take the addresses away");
+        alias("/b2-now").await;
+        let drawn = |links: Vec<(String, String, Option<Uuid>)>| -> Vec<(String, String)> {
+            links
+                .into_iter()
+                .map(|(title, path, _)| (title, path))
+                .filter(|(title, _)| title.starts_with("Link to /b2-"))
+                .collect()
+        };
+        let both = [
+            ("Link to /b2-one".to_string(), "/b2-now".to_string()),
+            ("Link to /b2-two".to_string(), "/b2-now".to_string()),
+        ];
+        assert_eq!(drawn(links(a.tenant, "footer").await), both);
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DirectConfigStorage::new(app().db.clone());
+        tenant_scope::scope(
+            scope_of(a.tenant),
+            config_yaml::export_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("export the site");
+        let b = seed_site("bg15ub2in").await;
+        let said = tenant_scope::scope(
+            scope_of(b.tenant),
+            config_yaml::import_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("import the set")
+        .warnings;
+        assert_eq!(drawn(links(b.tenant, "footer").await), both);
+        let alike: Vec<&String> = said.iter().filter(|w| w.contains("/b2-now")).collect();
+        assert_eq!(alike.len(), 1, "{said:#?}");
+        assert!(alike[0].contains("footer"), "{alike:?}");
+        assert_eq!(import_into(&b.machine, dir.path()).await.unwrap(), 0);
+
+        // A link the site has already, which no file of the set is, keeps its path.
+        let c = seed_site("bg15ub2held").await;
+        put_link(c.tenant, "footer", "/b2-held", LIVE_STAGE_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        write_link(dir.path(), "footer", "/b2-held");
+        let refused = import_into(&c.machine, dir.path()).await;
+        assert!(
+            format!("{:#}", refused.expect_err("the path is taken")).contains("could not be saved")
+        );
+        assert_eq!(drawn(links(c.tenant, "footer").await).len(), 1);
+    });
+}
+
 fn write_link(dir: &std::path::Path, menu: &str, path: &str) {
     let id = Uuid::now_v7();
     let link = json!({

@@ -1247,6 +1247,66 @@ async fn an_interrupted_move_goes_on_where_it_stopped() {
     assert_eq!(arrived, wanted);
 }
 
+/// An upgrade that ends in its last file, as when its server is stopped, needs
+/// nobody's help: the next start does that file again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_ends_in_the_last_file_is_done_again_by_the_next() {
+    let db = before_the_move("bg15u_last_file").await;
+    let pool = db.pool();
+    link("main", "/here", "Here").store(pool).await;
+    let all = migrations_before(None).await;
+    let last = all.migrations.iter().map(|m| m.version).max();
+    migrations_before(last).await.run(pool).await.unwrap();
+
+    // Somebody writes an item, which the file waits for.
+    let mut writer = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE item SET changed = changed")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let upgrading = pool.clone();
+    let start = tokio::spawn(async move { trovato_kernel::db::run_migrations(&upgrading).await });
+    // As the login itself: the tables' owner, which it acts as, may end nothing.
+    let mut login = pool.acquire().await.unwrap().detach();
+    sqlx::query("SET ROLE NONE")
+        .execute(&mut login)
+        .await
+        .unwrap();
+    let ended = async {
+        loop {
+            let ended: Option<bool> = sqlx::query_scalar(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE backend_type = 'client backend' AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&mut login)
+            .await
+            .unwrap();
+            if ended == Some(true) {
+                break;
+            }
+            assert!(!start.is_finished(), "the last file waited for nobody");
+            tokio::task::yield_now().await;
+        }
+    };
+    ended.await;
+    let stopped = start.await.expect("the start ends");
+    assert!(stopped.is_err(), "the start was stopped");
+    writer.rollback().await.unwrap();
+
+    upgrade(pool).await;
+    let invalid: Vec<String> =
+        sqlx::query_scalar("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(invalid, Vec::<String>::new());
+}
+
 /// The last file drops the table only when every link of every site has
 /// arrived as it was, and names the site and a link when one has not.
 #[tokio::test(flavor = "multi_thread")]

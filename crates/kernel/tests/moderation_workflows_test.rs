@@ -1411,10 +1411,11 @@ fn a_stage_move_with_a_forward_draft_is_refused_on_the_default_workflow() {
                     .bind(other_stage)
                     .execute(&pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND stage_id = $1")
+                sqlx::query("DELETE FROM item WHERE kind = 7 AND stage_id = $1")
                     .bind(other_stage)
                     .execute(&pool)
-                    .await;
+                    .await
+                    .expect("remove the links");
                 let _ = sqlx::query("DELETE FROM item WHERE stage_id = $1")
                     .bind(other_stage)
                     .execute(&pool)

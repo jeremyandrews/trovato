@@ -2994,10 +2994,11 @@ fn menu_links_and_tiles_render_per_site() {
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for tenant in [tenant_a, tenant_b] {
-                let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND tenant_id = $1")
+                sqlx::query("DELETE FROM item WHERE kind = 7 AND tenant_id = $1")
                     .bind(tenant)
                     .execute(&db)
-                    .await;
+                    .await
+                    .expect("remove the links");
                 let _ = sqlx::query(common::tiles::REMOVE_OF_SITE)
                     .bind(tenant)
                     .execute(&db)

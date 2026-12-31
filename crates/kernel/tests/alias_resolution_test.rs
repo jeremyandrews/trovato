@@ -213,11 +213,16 @@ fn an_aliased_page_runs_one_alias_query() {
         assert_eq!(response.status(), StatusCode::OK);
         let statements = seen.lock().unwrap().clone();
         assert!(!statements.is_empty(), "the counter sees statements");
-        // The menu's own statement reads the addresses of the pages its links lead to.
-        let alias_lookups: Vec<&String> = statements
+        // The menu's own statement reads the addresses of the pages its links lead
+        // to: that one is left out, by the whole of what it reads the links from.
+        let squeezed = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let links = squeezed(trovato_kernel::models::menu_link_store::LINK_ROWS);
+        let (of_the_menu, others): (Vec<&String>, Vec<&String>) = statements
             .iter()
-            .filter(|sql| sql.contains("FROM url_alias a") && !sql.contains("menu_name"))
-            .collect();
+            .filter(|sql| sql.contains("FROM url_alias a"))
+            .partition(|sql| squeezed(sql).contains(&links));
+        assert!(of_the_menu.len() <= 1, "{of_the_menu:#?}");
+        let alias_lookups = others;
         assert_eq!(alias_lookups.len(), 1, "{alias_lookups:#?}");
     });
 }

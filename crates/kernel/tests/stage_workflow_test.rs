@@ -136,10 +136,11 @@ async fn stage(app: &TestApp, prefix: &str) -> Stage {
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND stage_id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND stage_id = $1")
             .bind(id)
             .execute(&pool)
-            .await;
+            .await
+            .expect("remove the links");
         let _ = sqlx::query("DELETE FROM item WHERE stage_id = $1")
             .bind(id)
             .execute(&pool)
@@ -1222,10 +1223,11 @@ async fn link_under(app: &TestApp, stage_id: Uuid, path: &str, parent: Option<Uu
     .await;
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&db)
-            .await;
+            .await
+            .expect("remove the links");
     });
     id
 }
