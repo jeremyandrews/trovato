@@ -7868,6 +7868,10 @@ impl ItemService {
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
+    /// A comment's links to items the user may not open are put back into what is
+    /// submitted first ([`crate::display::link_targets::keep_hidden`]): the user was
+    /// not shown them, so a write that lacks them says nothing of them.
+    ///
     /// **Refused, not silently dropped.** A client whose field is quietly
     /// discarded is told its save succeeded when part of it was thrown away. On
     /// the HTML forms a field the user may not edit is never rendered as an
@@ -7893,6 +7897,15 @@ impl ItemService {
             return Ok(Some(submitted.clone()));
         };
         let stored_obj = stored.and_then(|v| v.as_object());
+        let mut kept = submitted_obj.clone();
+        if let (Some(stored), Some(types)) = (stored_obj, self.inner.content_types.get())
+            && types.kind_of(item_type) == crate::content::kind::COMMENT_KIND
+            && let Ok(Some(definition)) = types.get_or_load(item_type).await
+        {
+            let fields = &definition.fields;
+            crate::display::link_targets::keep_hidden(self, user, fields, stored, &mut kept).await;
+        }
+        let submitted_obj = &kept;
 
         // The union of both key sets. A key only in the *stored* item has to be
         // decided too: its absence from the submission is what has to be copied

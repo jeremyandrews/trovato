@@ -2150,3 +2150,109 @@ async fn save_item_holds_a_comment_to_its_types_rules() {
     assert!(edited > 0, "{edited}");
     assert_eq!(stored, "Something else");
 }
+
+/// A plugin that writes a comment for somebody who may not open an item loses none
+/// of the comment's links to it, whether it leaves the field out, sends back what
+/// it was given or sends another list.
+#[test]
+fn save_item_keeps_the_links_its_user_is_not_shown() {
+    use trovato_kernel::models::item_type::{CreateItemType, ItemType};
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let pool = &app.db;
+        ensure_type(pool, "page").await;
+        let comments = format!("b11kept_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mut settings = trovato_kernel::content::comment_fields::base_settings();
+        settings["fields"].as_array_mut().unwrap().push(json!({
+            "field_name": "sees", "field_type": "Link", "label": "Sees", "required": false,
+            "cardinality": -1, "settings": {} }));
+        let input = CreateItemType {
+            type_name: comments.clone(),
+            label: comments.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: Some("Subject".to_string()),
+            plugin: "core".to_string(),
+            settings: Some(settings),
+            kind: "comment".to_string(),
+        };
+        ItemType::upsert(pool, input).await.expect("a comment type");
+        app.state.content_types().reload_from_db().await.unwrap();
+        let host = seed_item(pool, "page", Uuid::nil(), 1, json!({})).await;
+        let shut = seed_item(pool, "page", Uuid::nil(), 0, json!({})).await;
+        let (db, held, named) = (pool.clone(), [host, shut], comments.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query(common::comments::REMOVE_ON)
+                .bind(host)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(held.to_vec())
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(named)
+                .execute(&db)
+                .await;
+        });
+        let who = rightless_user(pool).await;
+        let comment = common::comments::Seed::new(host, who, "said")
+            .store(pool)
+            .await;
+        let secret = json!({ "target_item": shut, "title": "Merger with Acme" });
+        let away = json!({ "uri": "https://example.com/", "title": "Away" });
+        let more = json!({ "uri": "https://example.org/", "title": "More" });
+        let body = json!({ "value": "said", "format": "plain_text" });
+        let writer = UserContext::authenticated(
+            who,
+            vec![
+                "access content".to_string(),
+                "edit own comments".to_string(),
+            ],
+        );
+        let mut kept = Vec::new();
+        for sent in [
+            json!({ "body": body }),
+            json!({ "body": body, "sees": [away] }),
+            json!({ "body": body, "sees": [more] }),
+        ] {
+            sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                .bind(comment)
+                .bind(&comments)
+                .bind(json!({ "sees": [secret, away] }))
+                .execute(pool)
+                .await
+                .unwrap();
+            app.state.items().invalidate(comment);
+            let payload = json!({ "id": comment, "fields": sent }).to_string();
+            let items = app.state.items();
+            let answer = run(
+                pool,
+                writer.clone(),
+                items,
+                "save-item",
+                &payload,
+                true,
+                false,
+            )
+            .await;
+            assert!(answer.code > 0, "{sent}: {}", answer.code);
+            let held: serde_json::Value = sqlx::query_scalar(
+                "SELECT COALESCE(fields -> 'sees', 'null') FROM item WHERE id = $1",
+            )
+            .bind(comment)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            kept.push(held);
+        }
+        assert_eq!(
+            kept,
+            [
+                json!([secret, away]),
+                json!([secret, away]),
+                json!([more, secret])
+            ]
+        );
+    });
+}

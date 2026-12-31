@@ -3807,3 +3807,159 @@ fn a_background_export_gives_no_link_to_an_item_its_viewer_may_not_open() {
         assert!(told.is_empty(), "{told:#?}");
     });
 }
+
+/// Nobody loses a link they are not shown by saving a comment, whichever way they
+/// save it: what they leave out stays, what they send back as they read it changes
+/// nothing, a list they send has the link after it, and clearing the field clears
+/// what they see. Who may open the item changes the link as any other, one to an
+/// item that is gone is not brought back, and content is saved as it was.
+#[test]
+fn a_save_of_a_comment_keeps_the_links_its_writer_is_not_shown() {
+    run_test(async {
+        let app = shared_app().await;
+        let link = |name: &str, many: bool| {
+            json!({ "field_name": name, "field_type": "Link", "label": name, "required": false,
+                    "cardinality": if many { -1 } else { 1 }, "settings": {} })
+        };
+        let fields = [link("see", false), link("sees", true), text("note", "Note")];
+        let comments = comment_type(app, &fields).await;
+        let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 kept").await;
+        let target = host_type(app, None).await;
+        let shut = host_of(app, &target, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        app.state
+            .items()
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let (who, cookies) = account(app, "bg11p10-keep", COMMENTER).await;
+        let raw = common::tool_token(app, who).await;
+        let id = common::comments::Seed::new(host, who, "said")
+            .store(&app.db)
+            .await;
+        let secret = json!({ "target_item": shut, "title": "Merger with Acme" });
+        let open = json!({ "target_item": host, "title": "Open to all" });
+        let away = json!({ "uri": "https://example.com/", "title": "Away" });
+        let gone = json!({ "target_item": Uuid::now_v7(), "title": "Long gone" });
+        let read = async || -> Value {
+            sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let reset = async |sees: &Value| {
+            sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                .bind(id)
+                .bind(&comments)
+                .bind(json!({ "see": secret, "sees": sees, "note": "first" }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(id);
+        };
+        let whole = json!([open, secret, away]);
+        let body = json!({ "value": "said", "format": "plain_text" });
+        let uri = format!("/api/v1/comment/{id}");
+        let edit = format!("/comment/{id}/edit");
+        let mut lost = Vec::new();
+        // What is sent, and what the comment then holds in the two fields.
+        let cases = [
+            ("left out", json!({}), json!([secret, whole])),
+            (
+                "as read",
+                json!({ "sees": [open, away] }),
+                json!([secret, whole]),
+            ),
+            (
+                "another list",
+                json!({ "sees": [away] }),
+                json!([secret, [away, secret]]),
+            ),
+            (
+                "cleared",
+                json!({ "see": null, "sees": [] }),
+                json!([secret, [secret]]),
+            ),
+        ];
+        for (what, sent, expected) in cases {
+            for door in ["the API", "the tool"] {
+                reset(&whole).await;
+                let mut fields = sent.clone();
+                fields["note"] = json!("second");
+                if door == "the API" {
+                    let answer =
+                        send_json(app, &cookies, "PUT", &uri, &json!({ "fields": fields })).await;
+                    assert_eq!(answer.status, StatusCode::OK, "{what}: {}", answer.html);
+                } else {
+                    fields["body"] = body.clone();
+                    let input = json!({ "id": id, "fields": fields });
+                    let (status, told) = common::call_tool(app, &raw, "item_update", input).await;
+                    assert_eq!(status, StatusCode::OK, "{what}: {told}");
+                }
+                let now = read().await;
+                assert_eq!(now["note"], json!("second"), "{what}, {door}: {now}");
+                if json!([now["see"], now["sees"]]) != expected {
+                    lost.push(format!("{what}, {door}: {now}"));
+                }
+            }
+        }
+        reset(&json!([open, secret])).await;
+        let pairs = [
+            ("body", "said"),
+            ("note", "second"),
+            ("see", ""),
+            ("see_title", ""),
+            ("sees[0]", ""),
+            ("sees[1]", ""),
+        ];
+        let answer = submit(app, &cookies, &edit, "comment_edit", &edit, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let now = read().await;
+        assert_eq!(now["note"], json!("second"), "{now}");
+        if json!([now["see"], now["sees"]]) != json!([secret, [secret]]) {
+            lost.push(format!("cleared, the form: {now}"));
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+
+        // One that leads nowhere is nobody's: it does not keep the field from
+        // being saved.
+        reset(&json!([open, gone, secret])).await;
+        let change = json!({ "fields": { "sees": [away] } });
+        let answer = send_json(app, &cookies, "PUT", &uri, &change).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        assert_eq!(read().await["sees"], json!([away, secret]));
+        // Who is shown the link takes it away.
+        let boss = administrator(app).await;
+        let change = json!({ "fields": { "see": null, "sees": [away] } });
+        let answer = send_json(app, &boss, "PUT", &uri, &change).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        let now = read().await;
+        assert_eq!((now.get("see"), &now["sees"]), (None, &json!([away])));
+
+        // Content is saved as it is sent.
+        let page = host_type(app, None).await;
+        app.state
+            .content_types()
+            .replace(
+                &page,
+                &page,
+                None,
+                json!({ "fields": [link("see", false)] }),
+            )
+            .await
+            .unwrap();
+        let gated = app
+            .state
+            .items()
+            .gate_field_writes(
+                &UserContext::anonymous(),
+                &page,
+                Some(&json!({})),
+                Some(&json!({ "see": secret })),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("content"));
+        assert_eq!(gated, Some(json!({})));
+    });
+}

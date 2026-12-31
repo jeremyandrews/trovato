@@ -15,12 +15,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::ItemService;
-use crate::content::field_value::link_target;
+use crate::content::constraints::is_empty;
+use crate::content::field_value::{form_values, link_target};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, UrlAlias};
 use crate::state::AppState;
@@ -134,6 +135,75 @@ pub(crate) fn drop_hidden(
     each_link(fields, definitions, |value| {
         link_target(value).is_none_or(|id| shown.contains(&id))
     });
+}
+
+/// Put back into `sent`, the fields a write gives, the links of `stored` that its
+/// writer may not open, so that a save loses none they were not told of: a field
+/// left out or sent as they read it is as it is stored, and one sent otherwise has
+/// those links after what is sent. A field of one value has room for no second: a
+/// value sent for it takes its place, and an empty one leaves it.
+pub(crate) async fn keep_hidden(
+    items: &ItemService,
+    writer: &UserContext,
+    definitions: &[FieldDefinition],
+    stored: &Map<String, Value>,
+    sent: &mut Map<String, Value>,
+) {
+    let linking: Vec<(&FieldDefinition, &Value)> = definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::Link))
+        .filter_map(|d| Some((d, stored.get(&d.field_name)?)))
+        .filter(|(d, value)| sent.get(&d.field_name) != Some(value))
+        .collect();
+    let named: BTreeSet<Uuid> = linking
+        .iter()
+        .flat_map(|(_, value)| form_values(Some(value)))
+        .filter_map(link_target)
+        .collect();
+    if named.is_empty() {
+        return;
+    }
+    // One that is gone is hidden from nobody, and the save would be refused for it.
+    // When the items cannot be read, every one is kept.
+    let hidden: HashSet<Uuid> = match items.load_many(&Vec::from_iter(named.clone())).await {
+        Ok(found) => {
+            let allowed = items.access_batch(&found, "view", writer).await;
+            let found = found.into_iter().zip(allowed);
+            found
+                .filter_map(|(item, allowed)| (!allowed).then_some(item.id))
+                .collect()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load the items a comment's links name");
+            named.into_iter().collect()
+        }
+    };
+    let is_hidden = |value: &&Value| link_target(value).is_some_and(|id| hidden.contains(&id));
+    for (field, before) in linking {
+        let held = form_values(Some(before));
+        if !held.iter().any(is_hidden) {
+            continue;
+        }
+        let mut given: Vec<Value> = form_values(sent.get(&field.field_name))
+            .into_iter()
+            .filter(|value| !is_empty(Some(value)))
+            .cloned()
+            .collect();
+        let as_read = held.iter().filter(|value| !is_hidden(value));
+        if !sent.contains_key(&field.field_name) || given.iter().eq(as_read.copied()) {
+            sent.insert(field.field_name.clone(), before.clone());
+            continue;
+        }
+        if field.cardinality == 1 && !given.is_empty() {
+            continue;
+        }
+        for kept in held.iter().filter(|value| is_hidden(value)) {
+            if !given.iter().any(|v| link_target(v) == link_target(kept)) {
+                given.push((*kept).clone());
+            }
+        }
+        sent.insert(field.field_name.clone(), Value::Array(given));
+    }
 }
 
 /// `fields` for a reader who is to know what `viewer` is shown and not what it

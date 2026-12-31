@@ -187,6 +187,10 @@ A site may give comments fields of its own
   choices of a filter), a `Link` field of a comment that names an item reads as
   empty for everybody, an administrator too, also when everybody may open the
   item. A link to an address is read there as any value is.
+- A comment saved by somebody who may not open an item it links to keeps the link:
+  a field left out stays as it is, a list that is sent has the kept links after it,
+  and clearing the field clears what its writer sees. In a field that holds one
+  value, a new value takes the place of the link.
 - A comment type gets no field that is no `Link` under a name its comments, or
   their past versions, hold links to items by: the field screens, a config import,
   an adopted template and putting the type back as shipped are refused with a
