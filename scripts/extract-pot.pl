@@ -12,7 +12,8 @@
 #     FormElement::submit("..."), ui_html(.., "..."), text.html("..."),
 #     i18n::text("..."), i18n::html("...")), a plugin's themed page title
 #     (ApiResponse::themed("...")), the words of a form a plugin describes in
-#     JSON ("title": "...", a submit's "value"), and the messages the error
+#     JSON ("title": "...", a submit's "value") or keeps in its `mod s`
+#     (const X: &str = "..."), and the messages the error
 #     page shows (error_response(.., "..."), const ..._MESSAGE, the headings).
 #
 # A string whose source is a variable (t(s=element.title)) is found where the
@@ -46,7 +47,7 @@ sub add {
     $e->{refs}{$ref} = 1;
 }
 
-my $str = qr/"((?:[^"\\]|\\.)*)"|'([^']*)'/;
+my $str = qr/"((?:[^"\\]|\\[\s\S])*)"|'([^']*)'/;
 
 sub line_of {
     my ($text, $pos) = @_;
@@ -69,7 +70,9 @@ sub scan_template {
 
 sub scan_rust {
     my ($file, $text) = @_;
-    my $rs = qr/"((?:[^"\\]|\\.)*)"/;
+    # A backslash escapes any character, a newline too: a Rust string
+    # continued on the next line.
+    my $rs = qr/"((?:[^"\\]|\\[\s\S])*)"/;
     my @patterns = (
         qr/UiMessage::new\(\s*$rs/,
         qr/\.(?:title|description|placeholder)\(\s*$rs/,
@@ -80,7 +83,7 @@ sub scan_rust {
         qr/\bi18n::(?:text|html)\(\s*$rs/,
         # A plugin's themed page title, which the kernel translates.
         qr/\bApiResponse::themed\(\s*$rs/,
-        qr/\bApiResponse::themed_with_status\(\s*\d+\s*,\s*$rs/,
+        qr/\bApiResponse::themed_with_status\(\s*[^,()]+,\s*$rs/,
         # A message a refusal shows on the error page.
         qr/\berror_response\(\s*StatusCode::\w+\s*,\s*$rs/,
         qr/\bconst [A-Z_]*MESSAGE: &str =\s*$rs/,
@@ -92,6 +95,14 @@ sub scan_rust {
         push @patterns,
           qr/"(?:title|description|placeholder)"\s*:\s*$rs/,
           qr/"type"\s*:\s*"submit"\s*,\s*"value"\s*:\s*$rs/;
+        # A plugin's sentences kept in its `mod s` (`.title(s::GROUPS)`, a
+        # validation message), where a constant names each.
+        while ($text =~ /^(\s*(?:pub(?:\([^)]*\))?\s+)?mod s\s*\{.*?^\s*\})/msg) {
+            my ($block, $at) = ($1, $-[1]);
+            while ($block =~ /\bconst\s+\w+\s*:\s*&(?:'static\s+)?str\s*=\s*$rs/g) {
+                add(unescape_dq($1), undef, undef, "$file:" . line_of($text, $at + $-[0]));
+            }
+        }
     }
     # The error page's headings, by status.
     if ($file eq 'crates/kernel/src/middleware/error_page.rs') {

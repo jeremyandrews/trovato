@@ -1414,6 +1414,17 @@ impl PluginInfo {
         Ok(())
     }
 
+    /// Whether this plugin declares API `(major, minor)` or a later one: it
+    /// was built knowing what that API does. An `api_version` that does not
+    /// parse declares none.
+    pub fn declares_api_at_least(&self, (major, minor): (u32, u32)) -> bool {
+        let mut parts = self.api_version.split('.').map(str::parse::<u32>);
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(Ok(m)), Some(Ok(n)), None) => (m, n) >= (major, minor),
+            _ => false,
+        }
+    }
+
     /// Check if this plugin's declared API version is compatible with the kernel.
     ///
     /// Rule: plugin MAJOR == kernel MAJOR AND plugin MINOR <= kernel MINOR.

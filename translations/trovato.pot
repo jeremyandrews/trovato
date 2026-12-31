@@ -84,6 +84,10 @@ msgstr ""
 msgid "0 = no rate limiting."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_security.rs:127
+msgid "0 means no limit. Counts from when the account's password was last set or changed. An account with no recorded time (a password last set before this site recorded one) counts from when this is switched on instead."
+msgstr ""
+
 #: templates/user/two-factor.html:81
 msgid "1. Add this site to your authenticator app"
 msgstr ""
@@ -99,6 +103,10 @@ msgstr ""
 #: templates/admin/search-config.html:37
 #: templates/admin/search-config.html:46
 msgid "A (Highest)"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_language.rs:270
+msgid "A BCP 47 code: two or three lowercase letters and optional subtags (pt-br, zh-hans), or x- and a private use subtag (x-pirate). It is the address prefix: /code/..."
 msgstr ""
 
 #: plugins/test_plugin_api/src/lib.rs:507
@@ -165,7 +173,11 @@ msgstr ""
 msgid "A gather query lists content: what it draws from, how it is filtered and sorted, and how the results are shown."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:526
+#: crates/kernel/src/routes/admin_menu.rs:1037
+msgid "A hidden link stays in the menu and is not rendered. Its children are still rendered."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_network.rs:552
 msgid "A hostname the site answers on as well, such as site.example.org. Point its DNS at the network first."
 msgstr ""
 
@@ -198,7 +210,7 @@ msgstr ""
 msgid "A machine name is at most {max} characters."
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:841
+#: crates/kernel/src/services/site_roles.rs:842
 #: crates/kernel/src/tools/role_ops.rs:326
 msgid "A machine name is lowercase letters, digits and underscores."
 msgstr ""
@@ -244,6 +256,14 @@ msgstr ""
 msgid "A passkey sign-in cannot be phished; an emailed recovery code can. Whichever recovery paths you leave on set the real strength of every account on this site. A high-assurance deployment should turn email recovery off and require saved codes or a plugin-provided method."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_menu.rs:1002
+msgid "A path of this site beginning with /, such as /about, or a whole address beginning with https://, http:// or mailto:. A path that does not resolve is saved and returns 404 when followed, so check it."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_redirect.rs:198
+msgid "A path on this site, such as /blog/the-new-page, or an http or https address."
+msgstr ""
+
 #: crates/kernel/src/models/tile_conditions.rs:501
 msgid "A pattern cannot be empty."
 msgstr ""
@@ -265,12 +285,24 @@ msgstr ""
 msgid "A placement with the machine name '{name}' already exists."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_type_rules.rs:585
+msgid "A plugin declares more rules on its fields. They are checked too, and only the plugin changes them."
+msgstr ""
+
 #: plugins/test_plugin_api/templates/page--admin--people.html:3
 msgid "A plugin page template: the kernel refuses it."
 msgstr ""
 
 #: templates/admin/redirect-form.html:4
 msgid "A redirect sends a visitor who asks for an old address on to the page that lives somewhere else now."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_type_rules.rs:526
+msgid "A regular expression the whole title must match, such as [A-Z].* for a title that starts with a capital letter. Empty: any title."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2470
+msgid "A regular expression the whole value must match, such as [a-z]+ for lowercase letters only. Empty: any value."
 msgstr ""
 
 #: plugins/test_plugin_api/src/lib.rs:87
@@ -290,22 +322,22 @@ msgstr ""
 msgid "A role is a named set of permissions. Its permissions are assigned on the permissions screen."
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:826
+#: crates/kernel/src/services/site_roles.rs:827
 #: crates/kernel/src/tools/role_ops.rs:343
 #: crates/kernel/src/tools/role_ops.rs:436
 msgid "A role named '{name}' already exists."
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:854
+#: crates/kernel/src/services/site_roles.rs:855
 #: crates/kernel/src/tools/role_ops.rs:336
 msgid "A role with the machine name '{name}' already exists."
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:812
+#: crates/kernel/src/services/site_roles.rs:813
 msgid "A role's label cannot hold line breaks or other control characters."
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:807
+#: crates/kernel/src/services/site_roles.rs:808
 msgid "A role's label is at most {max} characters long."
 msgstr ""
 
@@ -377,6 +409,15 @@ msgstr ""
 
 #: templates/user/profile.html:47
 msgid "A token lets a program use the site's API as you."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:452
+#: crates/kernel/src/routes/admin_taxonomy.rs:313
+msgid "A unique machine-readable name. Can only contain lowercase letters, numbers, and underscores."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_user.rs:2298
+msgid "A user holding this role passes every permission check, whatever the permission grid says. Only an administrator can change this, and the site must always keep an active user holding such a role."
 msgstr ""
 
 #: plugins/trovato_groups/src/lib.rs:902
@@ -496,8 +537,12 @@ msgstr ""
 msgid "Accept"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:251
-#: crates/kernel/src/routes/plugin_api.rs:1195
+#: plugins/trovato_groups/src/lib.rs:58
+msgid "Accept the invitation"
+msgstr ""
+
+#: crates/kernel/src/middleware/error_page.rs:255
+#: crates/kernel/src/routes/plugin_api.rs:1189
 msgid "Access denied"
 msgstr ""
 
@@ -533,7 +578,7 @@ msgstr ""
 msgid "Account, {mail}"
 msgstr ""
 
-#: templates/admin/reports/audit.html:25
+#: templates/admin/reports/audit.html:26
 msgid "Action"
 msgstr ""
 
@@ -641,6 +686,10 @@ msgstr ""
 msgid "Add an endpoint"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:64
+msgid "Add an existing item"
+msgstr ""
+
 #: templates/admin/image-styles.html:83
 msgid "Add an image set"
 msgstr ""
@@ -667,7 +716,7 @@ msgstr ""
 msgid "Add content type"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:534
+#: crates/kernel/src/routes/admin_network.rs:560
 msgid "Add domain"
 msgstr ""
 
@@ -723,7 +772,7 @@ msgstr ""
 msgid "Add mapping"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:567
+#: crates/kernel/src/routes/admin_network.rs:593
 #: plugins/trovato_groups/src/lib.rs:893
 msgid "Add member"
 msgstr ""
@@ -834,7 +883,7 @@ msgstr ""
 
 #: crates/kernel/src/content/rich_text.rs:107
 #: crates/kernel/src/routes/admin_mail.rs:616
-#: templates/admin/reports/audit.html:28
+#: templates/admin/reports/audit.html:29
 #: templates/admin/reports/mail-suppressions.html:30
 msgid "Address"
 msgstr ""
@@ -1132,6 +1181,10 @@ msgstr ""
 msgid "An allow rule overrides any deny rule of the same type."
 msgstr ""
 
+#: crates/kernel/src/routes/oauth_pages.rs:119
+msgid "An app such as Claude or ChatGPT then needs only this site's address. It can do nothing until a person signs in here and allows it. Turning this off keeps new apps out and leaves the ones below as they are."
+msgstr ""
+
 #: templates/user/oauth-consent.html:9
 msgid "An app that calls itself {name} asks to use this site as you, {account}."
 msgstr ""
@@ -1144,7 +1197,7 @@ msgstr ""
 msgid "An endpoint that is not active is sent nothing."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:716
+#: crates/kernel/src/routes/admin_reports.rs:719
 msgid "An entry not seen again in this many days is removed."
 msgstr ""
 
@@ -1181,6 +1234,10 @@ msgstr ""
 msgid "Anonymous"
 msgstr ""
 
+#: crates/kernel/src/routes/item.rs:2175
+msgid "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_shell.rs:242
 msgid "Another key to open search"
 msgstr ""
@@ -1209,6 +1266,10 @@ msgstr ""
 msgid "Anyone who can see the item"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_field_access.rs:148
+msgid "Anyone who can see the item may change {field}, but only some roles can see it. Limit who may change it, or let anyone see it."
+msgstr ""
+
 #: templates/admin/field-access.html:43
 msgid "Anyone who can see the item: {action} {field}"
 msgstr ""
@@ -1221,12 +1282,16 @@ msgstr ""
 msgid "Applied in the browser to Pagefind results. A result's score is its Pagefind position plus the recency, title and excerpt signals, multiplied by its type boost and any priority page boost."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_user.rs:2234
+msgid "Applies the next time each person signs in. People signed in now are not affected until then."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_config.rs:1519
 msgid "Applies to everyone whose roles have no limit of their own."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content.rs:72
-#: crates/kernel/src/routes/admin_proposals.rs:215
+#: crates/kernel/src/routes/admin_proposals.rs:210
 #: crates/kernel/src/routes/gather.rs:2271
 #: templates/assistant/conversation.html:75
 #: templates/search.html:60
@@ -1239,6 +1304,10 @@ msgstr ""
 
 #: templates/admin/proposal.html:43
 msgid "Applying runs this as you, and checks what you may do now."
+msgstr ""
+
+#: plugins/trovato_groups/src/lib.rs:60
+msgid "Approve"
 msgstr ""
 
 #: templates/admin/oauth-clients.html:58
@@ -1305,6 +1374,10 @@ msgstr ""
 msgid "Ask for a new link"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:56
+msgid "Ask to join"
+msgstr ""
+
 #: templates/admin/ai-providers.html:88
 msgid "Assign a default provider for each operation type. Plugins will use these unless they specify an override."
 msgstr ""
@@ -1334,7 +1407,7 @@ msgstr ""
 msgid "At most 255. Empty: 255."
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:287
+#: plugins/trovato_contact/src/lib.rs:289
 msgid "Attach a copy of my message as a file"
 msgstr ""
 
@@ -1796,10 +1869,10 @@ msgstr ""
 msgid "Changing this needs \"administer site\"."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:146
-#: crates/kernel/src/routes/admin_reports.rs:1529
+#: crates/kernel/src/routes/admin_proposals.rs:141
+#: crates/kernel/src/routes/admin_reports.rs:1642
 #: templates/admin/proposals.html:27
-#: templates/admin/reports/tools.html:26
+#: templates/admin/reports/tools.html:27
 msgid "Channel"
 msgstr ""
 
@@ -1819,6 +1892,10 @@ msgstr ""
 #: templates/admin/confirm.html:10
 #: templates/admin/content-type-restore.html:4
 msgid "Check what will happen before going on."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2400
+msgid "Checked whenever an item is saved with a new value in this field, through the form, the API or an import. Values saved before a rule is set are kept, and the item still saves while the value is left as it is."
 msgstr ""
 
 #: templates/admin/reports/status.html:20
@@ -1890,7 +1967,7 @@ msgstr ""
 msgid "Choose one of this site's tiles."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1100
+#: crates/kernel/src/routes/admin_network.rs:1172
 msgid "Choose to enable or disable the site."
 msgstr ""
 
@@ -2176,7 +2253,7 @@ msgstr ""
 msgid "Confirm password"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:325
+#: crates/kernel/src/routes/admin_proposals.rs:320
 msgid "Confirm that this cannot be undone to apply it."
 msgstr ""
 
@@ -2199,10 +2276,10 @@ msgstr ""
 msgid "Connection Test Result"
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:89
-#: plugins/trovato_contact/src/lib.rs:92
-#: plugins/trovato_contact/src/lib.rs:217
-#: plugins/trovato_contact/src/lib.rs:252
+#: plugins/trovato_contact/src/lib.rs:103
+#: plugins/trovato_contact/src/lib.rs:106
+#: plugins/trovato_contact/src/lib.rs:219
+#: plugins/trovato_contact/src/lib.rs:254
 msgid "Contact"
 msgstr ""
 
@@ -2210,10 +2287,15 @@ msgstr ""
 msgid "Contact the site's administrator."
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:52
 #: templates/admin/comment-form.html:11
 #: templates/admin/comments.html:29
 #: templates/admin/content-list.html:8
 msgid "Content"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_language.rs:347
+msgid "Content is written in the default language unless it says otherwise, and its pages need no prefix."
 msgstr ""
 
 #: templates/admin/content-list.html:45
@@ -2263,6 +2345,10 @@ msgstr ""
 
 #: templates/admin/reports/accessibility.html:74
 msgid "Control+K (Command+K on a Mac) opens search."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_chat.rs:193
+msgid "Controls randomness. Lower values (0.0) are more deterministic, higher values (2.0) are more creative. Leave blank to send none and let the model use its own default; current Anthropic models (newer than Claude Sonnet 4.6) refuse a request that sets one."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_chat.rs:207
@@ -2378,7 +2464,7 @@ msgstr ""
 msgid "Create redirect"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:324
+#: crates/kernel/src/routes/admin_network.rs:341
 msgid "Create site"
 msgstr ""
 
@@ -2409,7 +2495,7 @@ msgstr ""
 msgid "Created on {rp_id}. It no longer works here; add a new passkey."
 msgstr ""
 
-#: templates/admin/reports/tools.html:28
+#: templates/admin/reports/tools.html:29
 msgid "Credential"
 msgstr ""
 
@@ -2463,7 +2549,7 @@ msgstr ""
 msgid "Current state:"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:316
+#: crates/kernel/src/routes/admin_network.rs:333
 msgid "Custom domain"
 msgstr ""
 
@@ -2527,6 +2613,10 @@ msgstr ""
 #: templates/admin/permissions.html:19
 #: templates/admin/site-role-permissions.html:41
 msgid "Declared by"
+msgstr ""
+
+#: plugins/trovato_groups/src/lib.rs:59
+msgid "Decline the invitation"
 msgstr ""
 
 #: templates/admin/file-details.html:29
@@ -2745,6 +2835,10 @@ msgstr ""
 msgid "Delete the {status} rule for {type} {mask}? This cannot be undone."
 msgstr ""
 
+#: crates/kernel/src/routes/item_form.rs:1321
+msgid "Delete this item this many days after it was created. Leave empty to keep it. If you set a default on your account page, an empty box on a new item takes that default."
+msgstr ""
+
 #: templates/admin/menu-link-delete.html:10
 msgid "Delete this link?"
 msgstr ""
@@ -2856,6 +2950,10 @@ msgstr ""
 msgid "Dependencies"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:501
+msgid "Describe this content type. The text will be displayed on the content type administration page."
+msgstr ""
+
 #: crates/kernel/src/content/form.rs:361
 msgid "Describe your changes..."
 msgstr ""
@@ -2885,7 +2983,7 @@ msgstr ""
 
 #: templates/admin/file-details.html:20
 #: templates/admin/proposal.html:35
-#: templates/admin/reports/audit.html:29
+#: templates/admin/reports/audit.html:30
 #: templates/admin/reports/log.html:28
 msgid "Details"
 msgstr ""
@@ -2956,7 +3054,7 @@ msgstr ""
 msgid "Display mode"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:286
+#: crates/kernel/src/routes/admin_network.rs:303
 #: crates/kernel/src/routes/admin_user.rs:423
 #: crates/kernel/src/routes/auth.rs:1896
 msgid "Display name"
@@ -2986,7 +3084,7 @@ msgstr ""
 msgid "Documents"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:525
+#: crates/kernel/src/routes/admin_network.rs:551
 #: templates/admin/network-site.html:35
 msgid "Domain"
 msgstr ""
@@ -3031,6 +3129,10 @@ msgstr ""
 msgid "Drag to reorder"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_reports.rs:145
+msgid "Drains queued jobs on its own short cycle instead of at each cron run. Turning it on takes effect when each server next starts, and cron keeps draining until then; turning it off, or changing the cycle, takes effect at the runner's next pass."
+msgstr ""
+
 #: templates/form/file-upload.html:38
 msgid "Drop files here"
 msgstr ""
@@ -3048,7 +3150,7 @@ msgstr ""
 msgid "Duration"
 msgstr ""
 
-#: templates/admin/reports/tools.html:30
+#: templates/admin/reports/tools.html:31
 msgid "Duration (ms)"
 msgstr ""
 
@@ -3090,6 +3192,10 @@ msgstr ""
 
 #: templates/admin/gather-builder.html:72
 msgid "Each row"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_type_rules.rs:574
+msgid "Each rule names several fields and is checked whenever an item is saved with a change to one of them. Items saved before a rule is set still save while those fields are left as they are."
 msgstr ""
 
 #: templates/admin/content-translate-list.html:15
@@ -3251,8 +3357,8 @@ msgid "Editorial stages"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_image_style.rs:409
-#: crates/kernel/src/routes/admin_reports.rs:1522
-#: templates/admin/reports/tools.html:25
+#: crates/kernel/src/routes/admin_reports.rs:1635
+#: templates/admin/reports/tools.html:26
 msgid "Effect"
 msgstr ""
 
@@ -3283,6 +3389,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:502
 msgid "Email delivery"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_config.rs:1077
+msgid "Email service is not configured. Set the SMTP_HOST environment variable and restart the server."
 msgstr ""
 
 #: crates/kernel/src/routes/recovery.rs:1007
@@ -3475,8 +3585,16 @@ msgstr ""
 msgid "Every site of this network. A site is served at its domains as soon as it is created, with no restart."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_config.rs:1123
+msgid "Everyone without the \"bypass maintenance mode\" permission gets a 503 with this message. Signing in, static files, the health check and cron still work, and administrators can use the whole site."
+msgstr ""
+
 #: templates/admin/stages.html:9
 msgid "Exactly one stage is the default, which is where new content lands."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_stage.rs:282
+msgid "Exactly one stage is the default. Checking this here clears it on whichever stage holds it now. It cannot be cleared without giving it to another stage: new content has to land somewhere."
 msgstr ""
 
 #: templates/admin/pathauto.html:35
@@ -3522,13 +3640,13 @@ msgstr ""
 msgid "Failed to queue the test email: {error}"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:2032
-#: crates/kernel/src/routes/plugin_api.rs:2053
-#: crates/kernel/src/routes/plugin_api.rs:2073
+#: crates/kernel/src/routes/plugin_api.rs:2026
+#: crates/kernel/src/routes/plugin_api.rs:2047
+#: crates/kernel/src/routes/plugin_api.rs:2067
 msgid "Failed to read multipart data"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1228
+#: crates/kernel/src/routes/plugin_api.rs:1222
 msgid "Failed to read request body"
 msgstr ""
 
@@ -3741,8 +3859,16 @@ msgstr ""
 msgid "Footer"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_user.rs:652
+msgid "For a lost or stolen device. Without a password or another way in, they need a password reset before they can sign in again."
+msgstr ""
+
 #: plugins/trovato_groups/src/lib.rs:1352
 msgid "For an insider or outsider role: site role machine names such as anonymous or authenticated."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_type_rules.rs:710
+msgid "For equals: the value as the form posts it, such as a list key, 1 for a checked box or nothing for an unchecked one."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:471
@@ -3755,6 +3881,10 @@ msgstr ""
 
 #: templates/admin/gather-builder.html:74
 msgid "For rows drawn through a lens that shows the title: the title's link covers the card, and links to anything else in it still work."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_text_format.rs:397
+msgid "For the \"Limit to allowed tags\" filter: the tags kept, such as <p> <a> <em>. Every other tag is removed; <script> and <style> can never be allowed."
 msgstr ""
 
 #: templates/admin/form/customise-body.html:15
@@ -3891,6 +4021,10 @@ msgstr ""
 msgid "Group action"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:49
+msgid "Groups"
+msgstr ""
+
 #: templates/admin/reports/mail-detail.html:72
 msgid "HTML part (source)"
 msgstr ""
@@ -4024,7 +4158,7 @@ msgstr ""
 msgid "How it is known"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:155
+#: crates/kernel/src/routes/admin_reports.rs:158
 msgid "How long the runner waits between passes. From 1 to 3600; the default is 5."
 msgstr ""
 
@@ -4036,12 +4170,20 @@ msgstr ""
 msgid "How much AI this person has used this period, and any limits that apply to them instead of their roles' limits."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_reports.rs:117
+msgid "How often this server runs cron on its own, with no external caller needed. The default is 300 (five minutes); 0 turns the built-in scheduler off."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_content_type.rs:2563
 msgid "How people edit this field"
 msgstr ""
 
 #: plugins/trovato_groups/src/lib.rs:1207
 msgid "How people join"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_profile.rs:503
+msgid "How the site sounds, in your own words: warm or dry, short words or long, what to avoid."
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:80
@@ -4060,7 +4202,7 @@ msgstr ""
 msgid "I have saved my recovery codes"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:208
+#: crates/kernel/src/routes/admin_proposals.rs:203
 #: templates/assistant/conversation.html:73
 #: templates/script-text.html:12
 msgid "I understand this cannot be undone"
@@ -4068,7 +4210,7 @@ msgstr ""
 
 #: templates/admin/gather-list.html:25
 #: templates/admin/record-list.html:16
-#: templates/admin/reports/audit.html:27
+#: templates/admin/reports/audit.html:28
 msgid "ID"
 msgstr ""
 
@@ -4077,7 +4219,7 @@ msgstr ""
 msgid "IP address"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1026
+#: crates/kernel/src/routes/admin_network.rs:1089
 msgid "If an account has that username or email address, it is now a member of this site with the roles chosen."
 msgstr ""
 
@@ -4211,6 +4353,10 @@ msgstr ""
 msgid "In reply to {name}"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:568
+msgid "In threaded mode this orders the threads; replies stay under the comment they answer, in the order they were written."
+msgstr ""
+
 #: templates/admin/appearance.html:26
 msgid "In use"
 msgstr ""
@@ -4268,7 +4414,7 @@ msgid "Indexed"
 msgstr ""
 
 #: templates/admin/proposal.html:37
-#: templates/admin/reports/tools.html:31
+#: templates/admin/reports/tools.html:32
 msgid "Input"
 msgstr ""
 
@@ -4276,8 +4422,12 @@ msgstr ""
 msgid "Insert"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1400
-#: crates/kernel/src/routes/plugin_api.rs:2199
+#: crates/kernel/src/routes/admin_ai_provider.rs:347
+msgid "Instead of a stored key: the name of an environment variable of the server that holds it, for example OPENAI_API_KEY. A provider uses one or the other, so naming a variable removes a stored key."
+msgstr ""
+
+#: crates/kernel/src/routes/plugin_api.rs:1394
+#: crates/kernel/src/routes/plugin_api.rs:2193
 msgid "Internal server error"
 msgstr ""
 
@@ -4285,8 +4435,16 @@ msgstr ""
 msgid "Invalid machine name. Use only lowercase letters, numbers, and underscores."
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1255
-#: crates/kernel/src/routes/plugin_api.rs:1677
+#: crates/kernel/src/routes/plugin_api.rs:1261
+msgid "Invalid or missing CSRF token. Include an X-CSRF-Token header, a _token field in a form-urlencoded body, or authenticate with an Authorization: Bearer token."
+msgstr ""
+
+#: crates/kernel/src/routes/plugin_api.rs:2156
+msgid "Invalid or missing CSRF token. Include an X-CSRF-Token header, a _token field in the multipart body, or authenticate with an Authorization: Bearer token."
+msgstr ""
+
+#: crates/kernel/src/routes/plugin_api.rs:1249
+#: crates/kernel/src/routes/plugin_api.rs:1671
 msgid "Invalid or missing CSRF token. Reload the page and try again."
 msgstr ""
 
@@ -4368,6 +4526,10 @@ msgstr ""
 msgid "Items"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:638
+msgid "Items move between the chosen workflow's states by transitions each role is granted (use <workflow> transition …). A save into a state that is not the default revision, over a published item, waits beside it: visitors keep seeing the published version until a later transition publishes it."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_content_type.rs:590
 msgid "Items of this type have their own page"
 msgstr ""
@@ -4389,6 +4551,10 @@ msgstr ""
 msgid "Japanese"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:54
+msgid "Join this group"
+msgstr ""
+
 #: templates/form/file-upload.html:69
 msgid "KB"
 msgstr ""
@@ -4403,6 +4569,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_user.rs:1402
 msgid "Keep this person's posts and comments on the site, without their name"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_provider.rs:284
+msgid "Kept encrypted, and never shown again after you save. Leave it blank for a provider that needs no key."
 msgstr ""
 
 #: templates/admin/reports/search.html:9
@@ -4528,7 +4698,7 @@ msgstr ""
 msgid "Last run"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1500
+#: crates/kernel/src/routes/admin_nav.rs:1510
 #: templates/admin/reports/status.html:37
 msgid "Last run {when}"
 msgstr ""
@@ -4609,6 +4779,22 @@ msgstr ""
 msgid "Leave empty to use the title."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_ai_provider.rs:273
+msgid "Leave this blank to keep the key, or enter another to replace it. If you change the base URL to another server, enter the key again."
+msgstr ""
+
+#: plugins/trovato_groups/src/lib.rs:55
+msgid "Leave this group"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_user.rs:1403
+msgid "Leave this unticked to delete them with the account. Content whose type does not allow release is deleted either way."
+msgstr ""
+
+#: crates/kernel/src/routes/user_delete.rs:148
+msgid "Leave this unticked to delete them with your account. Content whose type does not allow release is deleted either way."
+msgstr ""
+
 #: crates/kernel/src/routes/tile_admin.rs:757
 msgid "Leaves the tile's title out while its gather has no rows."
 msgstr ""
@@ -4625,7 +4811,7 @@ msgstr ""
 msgid "Lets visitors choose how many results a page shows, beside the filters."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:593
+#: crates/kernel/src/routes/admin_reports.rs:596
 #: templates/admin/reports/log.html:25
 msgid "Level"
 msgstr ""
@@ -4777,7 +4963,7 @@ msgstr ""
 msgid "Locked:"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:287
+#: crates/kernel/src/middleware/error_page.rs:290
 #: templates/maintenance.html:12
 #: templates/user/login.html:3
 #: templates/user/register.html:21
@@ -4864,12 +5050,36 @@ msgstr ""
 msgid "Lower weights appear first in listings."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:275
+#: crates/kernel/src/routes/admin_network.rs:292
 msgid "Lowercase letters, digits and -. It names the site's address under the base domain, and cannot be changed later."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_image_style.rs:998
+msgid "Lowercase letters, digits and underscores, starting with a letter. Lenses and looks name the set by it; it cannot be changed later."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_text_format.rs:324
+msgid "Lowercase letters, digits and underscores. It cannot be changed later; the permission that grants the format is \"use <machine name>\"."
 msgstr ""
 
 #: plugins/trovato_groups/src/lib.rs:1142
 msgid "Lowercase letters, digits and underscores. It is also the item type of the groups."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_user.rs:2169
+msgid "Lowercase letters, digits and underscores. It names the role for good and cannot be changed. Left empty, it is made from the label."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_taxonomy.rs:1109
+msgid "Lowercase letters, digits, and hyphens (e.g. \"rust\", \"ai-data\"). Used in URL aliases. Leave empty if not needed."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_image_style.rs:373
+msgid "Lowercase letters, digits, underscores and hyphens. Used in the address of every image in this style; it cannot be changed later."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_stage.rs:243
+msgid "Lowercase letters, numbers and underscores, starting with a letter. This is what config files and workflow definitions refer to the stage by."
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:629
@@ -4887,6 +5097,10 @@ msgstr ""
 #: crates/kernel/src/routes/admin_image_style.rs:997
 #: ...
 msgid "Machine name"
+msgstr ""
+
+#: crates/kernel/src/routes/gather_admin.rs:584
+msgid "Machine name (e.g., \"site.recent_posts\"). Lowercase letters, numbers, dots, colons, hyphens and underscores. Cannot be changed after creation."
 msgstr ""
 
 #: templates/admin/network-site.html:10
@@ -4911,6 +5125,10 @@ msgstr ""
 
 #: templates/user/profile.html:33
 msgid "Mail you turned off"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_user.rs:398
+msgid "Mails the new user a welcome message with a one-time link to sign in and choose their own password."
 msgstr ""
 
 #: templates/admin/config/site.html:18
@@ -4985,6 +5203,10 @@ msgstr ""
 msgid "Mask"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_access_rules.rs:101
+msgid "Matched against the whole value, ignoring case. % matches any run of characters: spam% blocks every username starting with spam, %@example.com every address at example.com."
+msgstr ""
+
 #: templates/form/file-upload.html:29
 #: templates/script-text.html:37
 msgid "Max {size}"
@@ -5003,11 +5225,15 @@ msgstr ""
 msgid "Maximum chat requests per user per hour (0 = unlimited)."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_ai_chat.rs:184
+msgid "Maximum number of tokens the AI can generate per response (64–16384)."
+msgstr ""
+
 #: templates/script-text.html:35
 msgid "Maximum of {count} section(s) reached"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:725
+#: crates/kernel/src/routes/admin_reports.rs:728
 msgid "Maximum rows"
 msgstr ""
 
@@ -5046,6 +5272,7 @@ msgstr ""
 msgid "Member for"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:53
 #: templates/admin/network-site.html:65
 #: templates/admin/network-sites.html:22
 #: templates/admin/roles.html:20
@@ -5089,13 +5316,13 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:1134
 #: crates/kernel/src/routes/assistant.rs:550
-#: plugins/trovato_contact/src/lib.rs:282
+#: plugins/trovato_contact/src/lib.rs:284
 #: templates/admin/reports/log.html:27
 #: templates/admin/reports/mail-suppressions.html:33
 msgid "Message"
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:243
+#: plugins/trovato_contact/src/lib.rs:245
 msgid "Message sent"
 msgstr ""
 
@@ -5231,6 +5458,10 @@ msgstr ""
 msgid "My data archive"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:50
+msgid "My groups"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_ai_profile.rs:617
 #: crates/kernel/src/routes/admin_content_type.rs:489
 #: crates/kernel/src/routes/admin_language.rs:325
@@ -5278,6 +5509,11 @@ msgstr ""
 msgid "Nest child query results into parent items. Each include runs a batched sub-query, matching child rows to parent rows by field."
 msgstr ""
 
+#: templates/admin/reports/audit.html:38
+#: templates/admin/reports/tools.html:43
+msgid "Network administrator"
+msgstr ""
+
 #: templates/admin/reports/timers.html:48
 msgid "Never"
 msgstr ""
@@ -5286,7 +5522,7 @@ msgstr ""
 msgid "Never published"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:735
+#: crates/kernel/src/routes/admin_reports.rs:738
 msgid "Never record an address containing"
 msgstr ""
 
@@ -5411,7 +5647,7 @@ msgstr ""
 msgid "No app matches this filter."
 msgstr ""
 
-#: templates/admin/reports/audit.html:52
+#: templates/admin/reports/audit.html:54
 msgid "No audit entry matches this filter."
 msgstr ""
 
@@ -5505,6 +5741,10 @@ msgstr ""
 msgid "No files match this filter."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_text_format.rs:375
+msgid "No filtering cleans text with a fixed, permissive rule rather than a configured allowlist: ordinary rich markup (headings, lists, tables, images, classes) is kept, and a <script>, an event handler and a javascript: URL are always removed."
+msgstr ""
+
 #: templates/admin/reports/search.html:94
 msgid "No follow-ups classified in this period."
 msgstr ""
@@ -5593,6 +5833,10 @@ msgstr ""
 msgid "No permissions assigned."
 msgstr ""
 
+#: crates/kernel/src/routes/sign_in.rs:960
+msgid "No phone? Enter one of the recovery codes you saved when you turned two-factor authentication on. If you have none left, contact the site's administrator."
+msgstr ""
+
 #: templates/admin/ai-assistant-scopes.html:52
 msgid "No plugin declares an assistant scope. Enable a plugin that does, and it appears here."
 msgstr ""
@@ -5655,7 +5899,7 @@ msgstr ""
 msgid "No roles found."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1496
+#: crates/kernel/src/routes/admin_nav.rs:1506
 msgid "No run in the last 24 hours"
 msgstr ""
 
@@ -5664,6 +5908,8 @@ msgid "No searches in this period."
 msgstr ""
 
 #: templates/admin/network-plugins.html:28
+#: templates/admin/reports/audit.html:37
+#: templates/admin/reports/tools.html:39
 msgid "No site"
 msgstr ""
 
@@ -5712,11 +5958,11 @@ msgstr ""
 msgid "No timer matches this filter."
 msgstr ""
 
-#: templates/admin/reports/tools.html:56
+#: templates/admin/reports/tools.html:58
 msgid "No tool has been invoked yet."
 msgstr ""
 
-#: templates/admin/reports/tools.html:54
+#: templates/admin/reports/tools.html:56
 msgid "No tool invocation matches this filter."
 msgstr ""
 
@@ -5786,11 +6032,15 @@ msgstr ""
 msgid "Not deletable: the kernel refers to the anonymous and authenticated roles by id."
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:237
+msgid "Not done"
+msgstr ""
+
 #: templates/admin/menu-links.html:64
 msgid "Not editable here"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1173
+#: crates/kernel/src/routes/plugin_api.rs:1167
 msgid "Not found"
 msgstr ""
 
@@ -5821,6 +6071,10 @@ msgstr ""
 #: crates/kernel/src/routes/admin_ai_profile.rs:596
 #: templates/admin/ai-assistant-scopes.html:39
 msgid "Not set"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_profile.rs:525
+msgid "Not set leaves the choice to the model. Following the visitor answers in the language of the page, the chatbot's visitor, or the Assistant's person."
 msgstr ""
 
 #: templates/admin/tiles.html:31
@@ -5855,7 +6109,7 @@ msgstr ""
 msgid "Nothing has been logged yet."
 msgstr ""
 
-#: templates/admin/reports/audit.html:54
+#: templates/admin/reports/audit.html:56
 msgid "Nothing has been recorded yet."
 msgstr ""
 
@@ -6010,6 +6264,10 @@ msgstr ""
 msgid "On, locked"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_language.rs:127
+msgid "On: pages in the default language are also served under its prefix, and the language switcher and menus link there. Off: an address with the default language's prefix is sent, permanently, to the same address without it."
+msgstr ""
+
 #: templates/admin/reports/cron.html:49
 msgid "On: this server calls cron on its own every {secs} seconds, with no external caller needed."
 msgstr ""
@@ -6022,11 +6280,15 @@ msgstr ""
 msgid "Once the header scrolls out of view, a slim bar keeps the menu and Back to top in reach."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_text_format.rs:410
+msgid "One allowed tag per line: a: href title target. Quote a list to allow only those values; a * ends a value and matches one or more further characters: code: class=\"language-* hljs\". An attribute with no list keeps any value. Event handlers (on…) and style are never kept."
+msgstr ""
+
 #: templates/user/profile.html:29
 msgid "One archive request per hour."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:736
+#: crates/kernel/src/routes/admin_reports.rs:739
 msgid "One case-insensitive substring per line."
 msgstr ""
 
@@ -6036,6 +6298,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:805
 msgid "One link for each language ticked, to this same page in that language. None ticked means every language. The language being read is always shown, and the tile is hidden when only one is left."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:703
+msgid "One of this type's checkbox fields. Empty lists every page of the type."
 msgstr ""
 
 #: templates/user/two-factor.html:22
@@ -6070,8 +6336,16 @@ msgstr ""
 msgid "One saved version of the {language} translation, with the rest of the page as the original has it now."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_performance.rs:72
+msgid "One tag per line, for example item:0b6b3b8e-... or items or site. At most 500. Ignored when Everything is chosen."
+msgstr ""
+
 #: templates/admin/reports/mail-detail.html:57
 msgid "One time secret"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2610
+msgid "One value per line, as key|label (a line with no | uses the text as both). Values already saved that name a key you remove here are not changed."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:2486
@@ -6110,7 +6384,7 @@ msgstr ""
 msgid "Only these tools"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:726
+#: crates/kernel/src/routes/admin_reports.rs:729
 msgid "Only this many addresses are kept, the most frequent first."
 msgstr ""
 
@@ -6158,6 +6432,10 @@ msgstr ""
 msgid "Open the {language} translation"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:549
+msgid "Open: readers with permission may comment. Closed: existing comments are shown and no new ones are taken. Hidden: no comments are shown and none are taken."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_ai_provider.rs:381
 msgid "OpenAI Compatible covers OpenAI, Azure, Ollama, and vLLM endpoints."
 msgstr ""
@@ -6183,15 +6461,23 @@ msgstr ""
 msgid "Optional tagline"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:317
+#: crates/kernel/src/routes/admin_network.rs:334
 msgid "Optional. A further domain the site answers on, such as site.example.org, besides its address under the base domain."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_profile.rs:494
+msgid "Optional. Added below the core prompt and never above it, so nothing here can override its rules. The Assistant uses the brand voice only where its own setting says so."
+msgstr ""
+
+#: crates/kernel/src/routes/auth.rs:1917
+msgid "Optional. New items you create are deleted this many days after you create them. Leave empty to keep them. Changing it does not change items you have already posted."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_stage.rs:265
 msgid "Optional. Shown to editors in the stage listing."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:308
+#: crates/kernel/src/routes/admin_network.rs:325
 msgid "Optional. The owner account's address on this site."
 msgstr ""
 
@@ -6217,9 +6503,9 @@ msgstr ""
 msgid "Original: {text}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:1536
+#: crates/kernel/src/routes/admin_reports.rs:1649
 #: templates/admin/proposal.html:28
-#: templates/admin/reports/tools.html:29
+#: templates/admin/reports/tools.html:30
 msgid "Outcome"
 msgstr ""
 
@@ -6236,6 +6522,7 @@ msgstr ""
 msgid "Override limit for {provider}"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:51
 #: templates/page--admin.html:117
 msgid "Overview"
 msgstr ""
@@ -6259,11 +6546,11 @@ msgstr ""
 msgid "Owner"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:307
+#: crates/kernel/src/routes/admin_network.rs:324
 msgid "Owner's email address"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:295
+#: crates/kernel/src/routes/admin_network.rs:312
 msgid "Owner's username"
 msgstr ""
 
@@ -6280,7 +6567,7 @@ msgstr ""
 msgid "Page builder"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:252
+#: crates/kernel/src/middleware/error_page.rs:256
 msgid "Page not found"
 msgstr ""
 
@@ -6378,7 +6665,7 @@ msgstr ""
 msgid "Pages of tags"
 msgstr ""
 
-#: templates/admin/reports/audit.html:49
+#: templates/admin/reports/audit.html:51
 msgid "Pages of the audit log"
 msgstr ""
 
@@ -6402,12 +6689,16 @@ msgstr ""
 msgid "Pages of timers"
 msgstr ""
 
-#: templates/admin/reports/tools.html:51
+#: templates/admin/reports/tools.html:53
 msgid "Pages of tool invocations"
 msgstr ""
 
 #: templates/admin/users.html:67
 msgid "Pages of users"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_appearance.rs:93
+msgid "Pages under /admin. The stock theme is the one the administration screens are built for."
 msgstr ""
 
 #: templates/elements/comments.html:90
@@ -6595,6 +6886,10 @@ msgstr ""
 msgid "Places to visit"
 msgstr ""
 
+#: plugins/trovato_book/src/lib.rs:313
+msgid "Placing a page that is already in this book moves it. A page cannot be placed under itself or under one of its own descendants."
+msgstr ""
+
 #: templates/script-text.html:102
 msgid "Please log in to use the chat."
 msgstr ""
@@ -6616,7 +6911,7 @@ msgstr ""
 msgid "Plugin error"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1431
+#: crates/kernel/src/routes/plugin_api.rs:1425
 msgid "Plugin handler failed"
 msgstr ""
 
@@ -6624,19 +6919,19 @@ msgstr ""
 msgid "Plugin not found."
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:2302
+#: crates/kernel/src/routes/plugin_api.rs:2296
 msgid "Plugin returned a script, which is not served"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1818
+#: crates/kernel/src/routes/plugin_api.rs:1812
 msgid "Plugin returned an invalid form"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1510
+#: crates/kernel/src/routes/plugin_api.rs:1504
 msgid "Plugin returned an invalid redirect"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1419
+#: crates/kernel/src/routes/plugin_api.rs:1413
 msgid "Plugin returned an invalid response"
 msgstr ""
 
@@ -6707,6 +7002,10 @@ msgstr ""
 
 #: templates/lens/full--page--019ce25f-4f22-7fb2-92ac-2eb2313d6833.html:39
 msgid "Powered by Trovato — a fast, secure, extensible CMS built on Axum, PostgreSQL, and WebAssembly plugins."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_shell.rs:228
+msgid "Pressing / anywhere outside a text field opens search. Turn it off if it gets in the way of your screen reader or other keys."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_chat.rs:247
@@ -6947,7 +7246,7 @@ msgstr ""
 msgid "Queue items"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:154
+#: crates/kernel/src/routes/admin_reports.rs:157
 msgid "Queue runner cycle (seconds)"
 msgstr ""
 
@@ -6957,6 +7256,10 @@ msgstr ""
 
 #: templates/admin/reports/mail.html:40
 msgid "Queued (UTC)"
+msgstr ""
+
+#: plugins/trovato_semantic/src/lib.rs:572
+msgid "Queues the items that are not embedded under the model now in use, up to 500 at a time. Use it after changing the embedding model or when items failed."
 msgstr ""
 
 #: templates/page--admin.html:71
@@ -6987,7 +7290,7 @@ msgstr ""
 msgid "Rate Limiting"
 msgstr ""
 
-#: crates/kernel/src/error.rs:425
+#: crates/kernel/src/error.rs:423
 msgid "Rate limit exceeded for {category}. Retry after {retry_after_secs}s."
 msgstr ""
 
@@ -7054,7 +7357,7 @@ msgstr ""
 msgid "Record"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:708
+#: crates/kernel/src/routes/admin_reports.rs:711
 msgid "Record pages visitors could not find"
 msgstr ""
 
@@ -7168,7 +7471,8 @@ msgstr ""
 msgid "Reindex content"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:230
+#: crates/kernel/src/routes/admin_proposals.rs:225
+#: plugins/trovato_groups/src/lib.rs:61
 #: templates/script-text.html:108
 msgid "Reject"
 msgstr ""
@@ -7186,11 +7490,11 @@ msgid "Remember me"
 msgstr ""
 
 #: plugins/trovato_book/src/lib.rs:367
+#: plugins/trovato_groups/src/lib.rs:62
 #: templates/admin/ai-provider-form.html:18
 #: templates/admin/ai-provider-models.html:16
 #: templates/form/widget--file.html:16
-#: templates/script-text.html:109
-#: templates/user/passkeys.html:84
+#: ...
 msgid "Remove"
 msgstr ""
 
@@ -7260,6 +7564,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_translation.rs:723
 msgid "Remove the {language} translation"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_translation.rs:716
+msgid "Remove the {language} translation from the site? Readers get the original instead. Its words are kept, and saving them here again brings it back."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_user.rs:651
@@ -7335,14 +7643,14 @@ msgstr ""
 msgid "Request archive"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1280
+#: crates/kernel/src/routes/plugin_api.rs:1274
 msgid "Request body is not valid UTF-8"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:1226
-#: crates/kernel/src/routes/plugin_api.rs:1277
-#: crates/kernel/src/routes/plugin_api.rs:2087
-#: crates/kernel/src/routes/plugin_api.rs:2205
+#: crates/kernel/src/routes/plugin_api.rs:1220
+#: crates/kernel/src/routes/plugin_api.rs:1271
+#: crates/kernel/src/routes/plugin_api.rs:2081
+#: crates/kernel/src/routes/plugin_api.rs:2199
 msgid "Request body too large"
 msgstr ""
 
@@ -7467,6 +7775,10 @@ msgstr ""
 msgid "Result:"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_ai_chat.rs:168
+msgid "Results below this score are excluded (0.0 = include all, 1.0 = only exact matches)."
+msgstr ""
+
 #: crates/kernel/src/routes/gather.rs:2259
 #: templates/admin/gather-builder.html:90
 msgid "Results per page"
@@ -7480,7 +7792,7 @@ msgstr ""
 msgid "Retention"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:715
+#: crates/kernel/src/routes/admin_reports.rs:718
 msgid "Retention (days)"
 msgstr ""
 
@@ -7595,7 +7907,7 @@ msgstr ""
 msgid "Role default"
 msgstr ""
 
-#: crates/kernel/src/services/site_roles.rs:803
+#: crates/kernel/src/services/site_roles.rs:804
 #: crates/kernel/src/tools/role_ops.rs:321
 #: crates/kernel/src/tools/role_ops.rs:431
 msgid "Role name is required."
@@ -7614,7 +7926,7 @@ msgstr ""
 msgid "Roles and their members"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:560
+#: crates/kernel/src/routes/admin_network.rs:586
 msgid "Roles on this site"
 msgstr ""
 
@@ -7643,7 +7955,7 @@ msgstr ""
 msgid "Rules for the value"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:100
+#: crates/kernel/src/routes/admin_reports.rs:103
 msgid "Run cron now"
 msgstr ""
 
@@ -7651,7 +7963,7 @@ msgstr ""
 msgid "Run now"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:141
+#: crates/kernel/src/routes/admin_reports.rs:144
 msgid "Run the resident queue runner"
 msgstr ""
 
@@ -7744,6 +8056,10 @@ msgstr ""
 msgid "Save password policy"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_pathauto.rs:111
+msgid "Save pattern changes first. Regenerate aliases for every item of this content type using the saved pattern?"
+msgstr ""
+
 #: templates/admin/pathauto.html:16
 msgid "Save patterns before regenerating."
 msgstr ""
@@ -7753,7 +8069,7 @@ msgstr ""
 msgid "Save permissions"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1298
+#: crates/kernel/src/routes/admin_network.rs:1389
 msgid "Save policies"
 msgstr ""
 
@@ -7770,7 +8086,7 @@ msgstr ""
 msgid "Save provider"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:165
+#: crates/kernel/src/routes/admin_reports.rs:168
 msgid "Save queue runner setting"
 msgstr ""
 
@@ -7778,6 +8094,7 @@ msgstr ""
 msgid "Save recovery settings"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:63
 #: plugins/trovato_groups/src/lib.rs:1356
 msgid "Save roles"
 msgstr ""
@@ -7786,7 +8103,7 @@ msgstr ""
 msgid "Save rule"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:126
+#: crates/kernel/src/routes/admin_reports.rs:129
 msgid "Save scheduler setting"
 msgstr ""
 
@@ -7796,7 +8113,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:581
 #: crates/kernel/src/routes/admin_config.rs:1440
-#: crates/kernel/src/routes/admin_reports.rs:740
+#: crates/kernel/src/routes/admin_reports.rs:743
 #: crates/kernel/src/routes/admin_search.rs:566
 #: crates/kernel/src/routes/admin_site_settings.rs:182
 #: ...
@@ -7852,7 +8169,7 @@ msgstr ""
 msgid "Scale"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_reports.rs:113
+#: crates/kernel/src/routes/admin_reports.rs:116
 msgid "Scheduled interval (seconds)"
 msgstr ""
 
@@ -7944,7 +8261,7 @@ msgstr ""
 msgid "Search the administration"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:301
+#: crates/kernel/src/middleware/error_page.rs:304
 msgid "Search this site"
 msgstr ""
 
@@ -8079,7 +8396,7 @@ msgstr ""
 msgid "Send invitation"
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:290
+#: plugins/trovato_contact/src/lib.rs:292
 msgid "Send message"
 msgstr ""
 
@@ -8130,6 +8447,10 @@ msgstr ""
 
 #: templates/admin/reports/search.html:94
 msgid "Sentiment classification is off; it is switched on in the search settings."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_image_style.rs:1045
+msgid "Separated by commas, from avif, webp, jpeg, png and original (the original's own format). The last is what every browser can show; each before it is offered first to a browser that reads it."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_site_settings.rs:174
@@ -8279,6 +8600,10 @@ msgstr ""
 msgid "Show on map"
 msgstr ""
 
+#: crates/kernel/src/routes/tile_admin.rs:619
+msgid "Show only on a page showing an item of one of these types, such as article, recipe. Blank for every page."
+msgstr ""
+
 #: crates/kernel/src/routes/tile_admin.rs:612
 msgid "Show only on a page showing an item of one of these types. None ticked means every page."
 msgstr ""
@@ -8331,6 +8656,14 @@ msgstr ""
 msgid "Shown instead when a visitor's filters match nothing, such as “{example}”."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_user.rs:424
+msgid "Shown to readers in place of the username (item bylines, comments, feeds). Leave blank to show the username."
+msgstr ""
+
+#: crates/kernel/src/routes/auth.rs:1897
+msgid "Shown to readers in place of your username (item bylines, comments, feeds). Leave blank to show your username."
+msgstr ""
+
 #: templates/admin/gather-builder.html:78
 msgid "Shown when the query finds nothing, such as “{example}”."
 msgstr ""
@@ -8348,6 +8681,10 @@ msgstr ""
 #: templates/admin/user-form.html:23
 #: templates/admin/users.html:49
 msgid "Sign in is locked until {time}"
+msgstr ""
+
+#: plugins/trovato_groups/src/lib.rs:66
+msgid "Sign in to do that."
 msgstr ""
 
 #: templates/user/login.html:10
@@ -8397,10 +8734,11 @@ msgid "Single parent"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_mail.rs:279
+#: crates/kernel/src/routes/admin_trail.rs:168
 #: templates/admin/network-limits.html:19
+#: templates/admin/reports/audit.html:24
 #: templates/admin/reports/mail-detail.html:52
-#: templates/admin/reports/mail.html:41
-#: templates/script-text.html:123
+#: ...
 msgid "Site"
 msgstr ""
 
@@ -8521,11 +8859,15 @@ msgstr ""
 msgid "Some fields this gather filters or sorts on are not indexed. The gather works, but on a large site it reads every item of its type to answer, and will be slow."
 msgstr ""
 
+#: crates/kernel/src/routes/webauthn.rs:1250
+msgid "Some of your passkeys were made for the site's old domain and no longer work here."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_dashboard.rs:361
 msgid "Something needs attention."
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:257
+#: crates/kernel/src/middleware/error_page.rs:261
 msgid "Something went wrong"
 msgstr ""
 
@@ -8624,7 +8966,7 @@ msgstr ""
 msgid "Start: {name}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:132
+#: crates/kernel/src/routes/admin_proposals.rs:127
 #: templates/admin/network-site.html:17
 #: templates/admin/proposal.html:15
 #: templates/admin/proposals.html:29
@@ -8698,7 +9040,7 @@ msgid "Styles"
 msgstr ""
 
 #: crates/kernel/src/routes/admin.rs:842
-#: plugins/trovato_contact/src/lib.rs:278
+#: plugins/trovato_contact/src/lib.rs:280
 #: templates/admin/reports/mail-detail.html:51
 #: templates/admin/reports/mail.html:43
 msgid "Subject"
@@ -8855,8 +9197,8 @@ msgstr ""
 msgid "Text size"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1050
-#: crates/kernel/src/routes/admin_network.rs:1062
+#: crates/kernel/src/routes/admin_network.rs:1113
+#: crates/kernel/src/routes/admin_network.rs:1134
 msgid "That account is not a member of this site."
 msgstr ""
 
@@ -8864,11 +9206,19 @@ msgstr ""
 msgid "That address is a program on your own computer. The site cannot tell which program it is."
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:254
+#: crates/kernel/src/middleware/error_page.rs:258
 msgid "That conflicts with something else"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:253
+#: plugins/trovato_contact/src/lib.rs:68
+msgid "That email address does not look right."
+msgstr ""
+
+#: plugins/trovato_groups/src/lib.rs:65
+msgid "That group does not exist, or you may not see it."
+msgstr ""
+
+#: crates/kernel/src/middleware/error_page.rs:257
 msgid "That is not allowed here"
 msgstr ""
 
@@ -8876,15 +9226,15 @@ msgstr ""
 msgid "That is not an administration page this site knows. Open the page you are asking about and follow its “Who can do this?” link, or choose it below."
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:255
+#: crates/kernel/src/middleware/error_page.rs:259
 msgid "That is too large"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1150
+#: crates/kernel/src/routes/admin_network.rs:1231
 msgid "That plugin cannot be assigned to a site: it is not enabled on the network, or its policy is required or network only."
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:250
+#: crates/kernel/src/middleware/error_page.rs:254
 msgid "That request could not be used"
 msgstr ""
 
@@ -8898,6 +9248,10 @@ msgstr ""
 
 #: templates/admin/ai-switch.html:37
 msgid "The AI switch setting could not be read, so every AI feature is refused until it can be. Nothing can be turned on or off here until then; see the system log."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_provider.rs:390
+msgid "The API base URL without trailing slash, for example https://api.openai.com/v1."
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:81
@@ -8960,11 +9314,11 @@ msgstr ""
 msgid "The docs displays show only on a page the menu links to: the menu as a tree with that page marked, links to the pages before and after it, or a list of its headings. From the navigation bar to the account links, a menu shows as the theme shows its standard ones: without a box, and with its title for screen readers only."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:814
+#: crates/kernel/src/routes/admin_network.rs:849
 msgid "The domain {domain} has been added."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:932
+#: crates/kernel/src/routes/admin_network.rs:985
 msgid "The domain {domain} has been removed."
 msgstr ""
 
@@ -8980,12 +9334,16 @@ msgstr ""
 msgid "The endpoint is sent each event chosen here and no other."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:551
+#: crates/kernel/src/routes/admin_network.rs:577
 msgid "The exact username or email address of an existing account."
 msgstr ""
 
 #: templates/admin/plugin-list.html:144
 msgid "The field and its values stay on the content type. Delete it from the type's fields when it is no longer wanted."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2528
+msgid "The field holds tags of this category. Values already saved are not changed; the next save of the field is checked against the category chosen here."
 msgstr ""
 
 #: templates/admin/field-list.html:5
@@ -8998,6 +9356,10 @@ msgstr ""
 
 #: templates/admin/ai-budgets.html:77
 msgid "The first characters of a fingerprint of the system message each answer was sent with. Answers with different fingerprints were certainly sent different prompts; matching first characters are a strong hint, not proof. Open one to see which part of the AI profile it came from: an Assistant scope with no settings of its own shows the Assistant as a whole. The prompt itself is not stored."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_image_style.rs:435
+msgid "The format every image in this style is written and served in. Keeping the original's leaves a PNG a PNG."
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:726
@@ -9036,6 +9398,10 @@ msgstr ""
 msgid "The item becomes the book's first page. Any item type can be a page."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_shell.rs:211
+msgid "The language these pages are shown in. It does not change the language of your content."
+msgstr ""
+
 #: templates/admin/languages.html:8
 msgid "The languages content can be written and read in. Each is served under its own address prefix."
 msgstr ""
@@ -9050,6 +9416,10 @@ msgstr ""
 
 #: templates/admin/ai-switch.html:80
 msgid "The last ten changes to the AI switch, newest first"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_menu.rs:1017
+msgid "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered."
 msgstr ""
 
 #: templates/user/password_reset_request.html:19
@@ -9098,16 +9468,20 @@ msgstr ""
 msgid "The media could not be loaded."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1060
+#: crates/kernel/src/routes/admin_network.rs:1132
 msgid "The member has been removed from this site."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:561
+#: crates/kernel/src/routes/admin_network.rs:587
 msgid "The member holds each role chosen, on this site only."
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:704
 msgid "The menu to show. A menu with no links shows nothing."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:720
+msgid "The menus the item form offers under Menu settings. None ticked leaves the menu settings out of the form. A menu that already has a link to an item is always offered for that item."
 msgstr ""
 
 #: templates/admin/network-sites.html:43
@@ -9133,6 +9507,10 @@ msgstr ""
 #: templates/admin/reports/accessibility.html:15
 #: templates/admin/reports/accessibility.html:44
 msgid "The newest {count} are listed."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_redirect.rs:183
+msgid "The old path to redirect from, with an optional query string, for example /article.php?sid=123. A source with a query matches only a request with that query; a source with no query matches any query. Parameter order and percent-encoding are normalized, so the source is shown back as it is stored."
 msgstr ""
 
 #: templates/lens/full--page--019ce25f-4f22-7fb2-92ac-2eb2313d6833.html:8
@@ -9232,15 +9610,15 @@ msgstr ""
 msgid "The plugins page could not do what was asked. The reason is below."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:335
+#: crates/kernel/src/routes/admin_proposals.rs:330
 msgid "The proposal could not be applied. It is still open."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:297
+#: crates/kernel/src/routes/admin_proposals.rs:292
 msgid "The proposal was applied."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:368
+#: crates/kernel/src/routes/admin_proposals.rs:363
 msgid "The proposal was rejected."
 msgstr ""
 
@@ -9272,6 +9650,10 @@ msgstr ""
 msgid "The rule, as stored"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_ai_chat.rs:115
+msgid "The rules every answer follows, sent before the site's AI profile guidance and the search context. Use {site_name} for the site name and {assistant_name} for the chatbot persona's name. The site guidance below can add to these rules but can never override them."
+msgstr ""
+
 #: templates/admin/content-translate-edit.html:37
 msgid "The same in every language: {fields}."
 msgstr ""
@@ -9300,7 +9682,7 @@ msgstr ""
 msgid "The site is in maintenance mode. Visitors get a 503 and the message below."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:496
+#: crates/kernel/src/routes/admin_network.rs:522
 msgid "The site {name} has been created."
 msgstr ""
 
@@ -9314,6 +9696,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:278
 msgid "The stored API key can no longer be read, so nothing is sent to this provider."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2597
+msgid "The style this field's images are shown through, when the image styles plugin is enabled."
 msgstr ""
 
 #: templates/admin/ai-switch.html:89
@@ -9356,12 +9742,20 @@ msgstr ""
 msgid "The type stays as it is, because the body does."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:2584
+msgid "The types of media this field takes. Leave all unchecked for every type. Media already chosen is not changed."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_user.rs:412
 msgid "The unique username for this account."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:296
+#: crates/kernel/src/routes/admin_network.rs:313
 msgid "The username of the site's owner. The site gets its own account of this name, holding the site's owner role; it has no password until one is set with `trovato user reset-password --site`."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2661
+msgid "The values stay in the translations and are shown again if you change this back."
 msgstr ""
 
 #: templates/admin/macros/translation.html:13
@@ -9378,6 +9772,14 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_image_style.rs:1058
 msgid "The width shown by a browser that reads no list of widths."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_image_style.rs:1031
+msgid "The widths to make, in pixels, separated by commas: 400, 800, 1200. A browser picks the smallest that fills the space the image has. None wider than the original is offered."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:2543
+msgid "The zone the time zone select starts on for new values. Leave empty for UTC."
 msgstr ""
 
 #: crates/kernel/src/content/page_builder.rs:788
@@ -9624,12 +10026,12 @@ msgstr ""
 msgid "This passkey has not been removed; check that it is still yours."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:316
+#: crates/kernel/src/routes/admin_proposals.rs:311
 msgid "This proposal is being decided."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:307
-#: crates/kernel/src/routes/admin_proposals.rs:381
+#: crates/kernel/src/routes/admin_proposals.rs:302
+#: crates/kernel/src/routes/admin_proposals.rs:376
 msgid "This proposal is no longer open."
 msgstr ""
 
@@ -9663,6 +10065,14 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_type_rules.rs:723
 msgid "This rule cannot be edited here. It is kept as it is unless you remove it."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_provider.rs:312
+msgid "This server cannot store a key yet, so a provider that needs one cannot be used here. The network's operator has to set it up first."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_provider.rs:318
+msgid "This server cannot store a key yet. Its operator has to set ENCRYPTION_KEY in the server's environment and restart it. Until then, name an environment variable that holds the key."
 msgstr ""
 
 #: templates/admin/role-form.html:16
@@ -9880,7 +10290,7 @@ msgstr ""
 msgid "Tone"
 msgstr ""
 
-#: crates/kernel/src/middleware/error_page.rs:256
+#: crates/kernel/src/middleware/error_page.rs:260
 msgid "Too many requests"
 msgstr ""
 
@@ -9888,11 +10298,11 @@ msgstr ""
 msgid "Too many wrong passwords or codes were typed for this account. A new password clears a lock that wrong passwords caused."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_proposals.rs:139
-#: crates/kernel/src/routes/admin_reports.rs:1515
+#: crates/kernel/src/routes/admin_proposals.rs:134
+#: crates/kernel/src/routes/admin_reports.rs:1628
 #: templates/admin/proposal.html:17
 #: templates/admin/proposals.html:25
-#: templates/admin/reports/tools.html:24
+#: templates/admin/reports/tools.html:25
 msgid "Tool"
 msgstr ""
 
@@ -10079,6 +10489,10 @@ msgstr ""
 msgid "Turned off where this site is deployed, by the server's TROVATO_AI setting. It cannot be turned on here."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_type_rules.rs:679
+msgid "Two numbers, two dates or two texts. The rule is skipped while either field is empty."
+msgstr ""
+
 #: templates/admin/pathauto.html:61
 msgid "Two-digit day from the item's created date"
 msgstr ""
@@ -10109,7 +10523,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_access_rules.rs:121
 #: crates/kernel/src/routes/admin_content.rs:375
 #: crates/kernel/src/routes/admin_content_type.rs:1503
-#: crates/kernel/src/routes/admin_reports.rs:600
+#: crates/kernel/src/routes/admin_reports.rs:603
 #: crates/kernel/src/routes/admin_search.rs:336
 #: ...
 msgid "Type"
@@ -10145,6 +10559,18 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_taxonomy.rs:1108
 msgid "URL slug"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:591
+msgid "Unchecked, an item of this type answers 404 at its own address (to an administrator, its page with a warning), is left out of the sitemap, and is left out of search. It still appears where it is embedded, referenced or listed."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:3477
+msgid "Unchecked, an item of this type is no longer found by words that appear only in its published comments."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:3466
+msgid "Unchecked, no item of this type is found by site search, in the browser index or on the server."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_stage_publish.rs:917
@@ -10336,8 +10762,8 @@ msgstr ""
 
 #: templates/admin/ai-budgets.html:51
 #: templates/admin/ai-budgets.html:85
-#: templates/admin/reports/audit.html:24
-#: templates/admin/reports/tools.html:27
+#: templates/admin/reports/audit.html:25
+#: templates/admin/reports/tools.html:28
 msgid "User"
 msgstr ""
 
@@ -10371,7 +10797,7 @@ msgstr ""
 msgid "Username or email"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:550
+#: crates/kernel/src/routes/admin_network.rs:576
 msgid "Username or email address"
 msgstr ""
 
@@ -10526,6 +10952,10 @@ msgstr ""
 msgid "What editors see in the text format selector."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_type_rules.rs:491
+msgid "What every item's title must be. Items saved before a rule is set keep their title, and still save while the title is left as it is."
+msgstr ""
+
 #: templates/admin/stage-undo.html:9
 msgid "What goes back"
 msgstr ""
@@ -10572,6 +11002,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_menu.rs:627
 msgid "What people call this menu, such as Opening hours."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_user.rs:2273
+msgid "What people read. It can be changed at any time; nothing refers to a role by its label."
 msgstr ""
 
 #: templates/admin/stage-compare.html:5
@@ -10650,12 +11084,20 @@ msgstr ""
 msgid "When a newer release exists an administrator sees a banner on the dashboard, styled as an alarm if the release announces itself as a security release. Nobody but an administrator sees it, and no page render ever makes the request."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:672
+msgid "When a person deletes their account they may choose to keep their posts and comments without their name. Untick this to delete items of this type (and comments on them) with the account regardless of that choice."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_search.rs:435
 msgid "When a query contains the keyword as a whole word, the result at that path is boosted. Applied in the browser. Paths start with {slash}; at most 50 rows."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_user.rs:1825
 msgid "When cancelling the account"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_ai_chat.rs:154
+msgid "When enabled, relevant site content is included as context for the AI to reference."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_profile.rs:561
@@ -10679,6 +11121,10 @@ msgstr ""
 msgid "Where a person can help"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_webhook.rs:175
+msgid "Where each event is sent with a POST. It must start with https://. An address on a private network or this machine, which may start with http://, works only when the site's operator has allowed it in PLUGIN_HTTP_PRIVATE_ALLOW."
+msgstr ""
+
 #: templates/admin/form/customise-body.html:38
 msgid "Where the page shows the tiles you placed in {first}. On a phone they are always in the main column."
 msgstr ""
@@ -10691,12 +11137,20 @@ msgstr ""
 msgid "Whether tags can have parent tags."
 msgstr ""
 
+#: crates/kernel/src/routes/admin_content_type.rs:529
+msgid "Whether the item form offers a Preview button, and whether an item must be previewed before it can be saved."
+msgstr ""
+
 #: templates/admin/search-config.html:4
 msgid "Whether this content type is in site search, and how much a match in each of its fields counts."
 msgstr ""
 
 #: templates/admin/recovery.html:8
 msgid "Which built-in recovery paths this site offers. Plugins can add their own methods; those are configured by the plugin, not here."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:657
+msgid "Which workflow's states and transitions this type's items move through. Workflows are defined through config import."
 msgstr ""
 
 #: templates/admin/ai-switch.html:81
@@ -10756,6 +11210,10 @@ msgstr ""
 msgid "Will publish"
 msgstr ""
 
+#: plugins/trovato_groups/src/lib.rs:57
+msgid "Withdraw your request"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_user.rs:436
 #: crates/kernel/src/routes/install.rs:230
 msgid "Without an address this account cannot reset its password by email."
@@ -10776,6 +11234,10 @@ msgstr ""
 #: templates/admin/content-list.html:19
 #: templates/admin/content-list.html:20
 msgid "Working: {processed} of {total} items ({percent}%)."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_shell.rs:243
+msgid "Works in text fields too. Control+K replaces the browser's own use of that key on these pages."
 msgstr ""
 
 #: templates/admin/content-translate-edit.html:24
@@ -10862,6 +11324,10 @@ msgstr ""
 
 #: templates/user/mail_unsubscribe.html:17
 msgid "You can turn it back on from your account page."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_field_access.rs:174
+msgid "You cannot choose who may {verb} {field}, because you do not have that access yourself."
 msgstr ""
 
 #: templates/admin/roles.html:55
@@ -10978,7 +11444,7 @@ msgstr ""
 msgid "Your comment was submitted and is awaiting review."
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:274
+#: plugins/trovato_contact/src/lib.rs:276
 msgid "Your email"
 msgstr ""
 
@@ -10986,8 +11452,16 @@ msgstr ""
 msgid "Your items and files will be deleted. You can see the counts and the effect on replies before confirming."
 msgstr ""
 
-#: plugins/trovato_contact/src/lib.rs:270
+#: plugins/trovato_contact/src/lib.rs:72
+msgid "Your message is longer than 10000 characters."
+msgstr ""
+
+#: plugins/trovato_contact/src/lib.rs:272
 msgid "Your name"
+msgstr ""
+
+#: plugins/trovato_contact/src/lib.rs:66
+msgid "Your name is longer than 100 characters."
 msgstr ""
 
 #: templates/user/tokens.html:26
@@ -11045,6 +11519,10 @@ msgstr ""
 
 #: templates/admin/reports/accessibility.html:70
 msgid "Your settings"
+msgstr ""
+
+#: plugins/trovato_contact/src/lib.rs:70
+msgid "Your subject is longer than 200 characters."
 msgstr ""
 
 #: templates/user/tokens.html:35
@@ -11507,6 +11985,10 @@ msgstr ""
 msgid "{category} - Tags"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_ai_profile.rs:844
+msgid "{chars} characters, about {tokens} tokens. The sample context stands in for what a real request adds, and a reply language that follows the visitor is shown in the site's default language."
+msgstr ""
+
 #: templates/admin/reports/search.html:33
 msgid "{count} ({share}%)"
 msgstr ""
@@ -11523,7 +12005,7 @@ msgid_plural "{count} attempts"
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1469
+#: crates/kernel/src/routes/admin_nav.rs:1479
 msgid "{count} blocked account"
 msgid_plural "{count} blocked accounts"
 msgstr[0] ""
@@ -11549,7 +12031,7 @@ msgid_plural "{count} comments released as anonymous."
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1454
+#: crates/kernel/src/routes/admin_nav.rs:1464
 msgid "{count} comment waiting for moderation"
 msgid_plural "{count} comments waiting for moderation"
 msgstr[0] ""
@@ -11586,7 +12068,7 @@ msgid_plural "{count} deleted"
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_network.rs:1538
+#: crates/kernel/src/routes/admin_network.rs:1629
 msgid "{count} domain"
 msgid_plural "{count} domains"
 msgstr[0] ""
@@ -11616,7 +12098,7 @@ msgid_plural "{count} errors"
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1484
+#: crates/kernel/src/routes/admin_nav.rs:1494
 msgid "{count} error in the last 24 hours"
 msgid_plural "{count} errors in the last 24 hours"
 msgstr[0] ""
@@ -11751,7 +12233,7 @@ msgid_plural "{count} plugins hold {capability}: SQL the kernel does not compile
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_network.rs:1542
+#: crates/kernel/src/routes/admin_network.rs:1633
 msgid "{count} plugin offered to sites"
 msgid_plural "{count} plugins offered to sites"
 msgstr[0] ""
@@ -11801,13 +12283,13 @@ msgid_plural "{count} seconds ago"
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_network.rs:1530
+#: crates/kernel/src/routes/admin_network.rs:1621
 msgid "{count} site"
 msgid_plural "{count} sites"
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_network.rs:1534
+#: crates/kernel/src/routes/admin_network.rs:1625
 msgid "{count} site disabled"
 msgid_plural "{count} sites disabled"
 msgstr[0] ""
@@ -11827,7 +12309,7 @@ msgid_plural "{count} unchanged fields not shown."
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_nav.rs:1440
+#: crates/kernel/src/routes/admin_nav.rs:1450
 msgid "{count} unpublished item"
 msgid_plural "{count} unpublished items"
 msgstr[0] ""
@@ -11855,7 +12337,7 @@ msgstr ""
 msgid "{date}, {n} of {count}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:894
+#: crates/kernel/src/routes/admin_network.rs:938
 msgid "{domain} is now the site's primary domain."
 msgstr ""
 
@@ -11956,6 +12438,10 @@ msgid_plural "{menu} still has {count} links, on these stages: {stages}. Delete 
 msgstr[0] ""
 msgstr[1] ""
 
+#: crates/kernel/src/services/menu_edit.rs:315
+msgid "{menu} still has {count} link, on this stage: {stages}. It is also shown by a tile: {tiles}. Delete them first."
+msgstr ""
+
 #: templates/looks/_drive_time.html:2
 #: templates/script-text.html:163
 msgid "{minutes} min"
@@ -12004,15 +12490,15 @@ msgstr ""
 msgid "{plugin} (read-only)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1203
+#: crates/kernel/src/routes/admin_network.rs:1284
 msgid "{plugin} cannot run on this site: {other} already serves {route} here. Unassign {other} from this site first."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1233
+#: crates/kernel/src/routes/admin_network.rs:1324
 msgid "{plugin} no longer runs on this site."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1231
+#: crates/kernel/src/routes/admin_network.rs:1322
 msgid "{plugin} now runs on this site."
 msgstr ""
 
@@ -12020,7 +12506,7 @@ msgstr ""
 msgid "{plugin} settings"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1176
+#: crates/kernel/src/routes/admin_network.rs:1257
 msgid "{plugin} was not enabled on this site: its tap_enable failed: {reason}"
 msgstr ""
 
@@ -12028,11 +12514,11 @@ msgstr ""
 msgid "{plugin} was not enabled: its tap_enable failed: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1219
+#: crates/kernel/src/routes/admin_network.rs:1300
 msgid "{plugin}'s tap_disable failed: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1217
+#: crates/kernel/src/routes/admin_network.rs:1298
 msgid "{plugin}'s tap_enable failed: {reason}"
 msgstr ""
 
@@ -12044,14 +12530,18 @@ msgstr ""
 msgid "{rate}% of {lookups} expansions ({hits} hits, {misses} misses)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_network.rs:1189
-#: crates/kernel/src/routes/admin_network.rs:1462
+#: crates/kernel/src/routes/admin_network.rs:1270
+#: crates/kernel/src/routes/admin_network.rs:1553
 #: crates/kernel/src/routes/plugin_admin.rs:519
 msgid "{reason}"
 msgstr ""
 
 #: templates/assistant/conversation.html:64
 msgid "{risk} risk"
+msgstr ""
+
+#: crates/kernel/src/routes/admin_field_access.rs:162
+msgid "{role} may change {field} but not see it. Tick see for {role} too, or untick change."
 msgstr ""
 
 #: templates/admin/field-access.html:51
@@ -12103,12 +12593,11 @@ msgid "{status} ({count})"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_dashboard.rs:62
-#: crates/kernel/src/routes/plugin_api.rs:1528
+#: crates/kernel/src/routes/plugin_api.rs:1522
 msgid "{text}"
 msgstr ""
 
-#: crates/kernel/src/routes/plugin_api.rs:5
-#: crates/kernel/src/routes/plugin_api.rs:1720
+#: crates/kernel/src/routes/plugin_api.rs:1714
 msgid "{title} is required."
 msgstr ""
 
