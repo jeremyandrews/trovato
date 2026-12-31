@@ -15,7 +15,7 @@ All of Trovato's security audits so far were done in-house, and the fixes that c
 
 Trovato doesn't ask plugins before it shows a published item (a page, an article or any other piece of content). A plugin can restrict who sees an unpublished item, and who can edit or delete a published one, but it can't stop anyone with the `access content` permission from viewing a published item. By default, every visitor has that permission.
 
-To keep an item private, leave it unpublished or put it in a private group. Trovato itself hides a private group's items from everyone outside the group except administrators and roles with the `bypass group access` permission. [docs/groups.md](docs/groups.md) explains how groups work.
+To keep an item private, leave it unpublished, or put it in a private group and in no other group. Trovato itself hides a private group's items from everyone outside the group except administrators and roles with the `bypass group access` permission, as long as the group's type governs viewing, which it does by default. [docs/groups.md](docs/groups.md) explains how groups work.
 
 ### A plugin's database migrations aren't sandboxed
 

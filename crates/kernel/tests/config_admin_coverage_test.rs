@@ -240,6 +240,30 @@ fn every_import_only_type_is_documented_as_a_decision() {
     }
 }
 
+/// `README.md` does not say that something with a screen is set by config import
+/// instead.
+#[test]
+fn the_readme_calls_nothing_with_a_screen_import_only() {
+    let readme = std::fs::read_to_string(project_root().join("README.md")).expect("README.md");
+
+    for clause in readme
+        .split([';', '.', '\n'])
+        .filter(|c| c.contains("config import"))
+    {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .map(|w| w.strip_suffix('s').unwrap_or(w))
+            .collect();
+        for (entity_type, coverage) in COVERAGE {
+            assert!(
+                !matches!(coverage, Screen(..)) || !words.contains(entity_type),
+                "README.md says '{entity_type}' is set by config import, and this audit \
+                 says it has a screen: {clause}"
+            );
+        }
+    }
+}
+
 /// The value of the `<input>` named `name` in `html`, as rendered.
 fn input_value(html: &str, name: &str) -> String {
     let needle = format!(r#"name="{name}""#);

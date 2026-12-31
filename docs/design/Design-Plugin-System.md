@@ -238,4 +238,4 @@ The contract names some taps the kernel never calls. A manifest may list them an
 |-----|-------|
 | `tap_theme`, `tap_preprocess_item` | Not dispatched, for reasons given in `crates/wit/kernel.wit`. [ROADMAP.md](../../ROADMAP.md) mentions them in the section on the contact form and the plugin surfaces it needed. A plugin page reaches the theme through the `theme` field of its `tap_page` response instead. |
 | `tap_item_view_alter` | Declared and not dispatched. ROADMAP.md has no entry for it. |
-| `tap_ai_request`, `tap_chat_actions` | Declared and not dispatched. The three `tap_assistant_*` taps replace `tap_chat_actions`. |
+| `tap_ai_request`, `tap_chat_actions` | Declared and not dispatched. `tap_assistant_scopes` and `tap_assistant_context` replace `tap_chat_actions`. |
