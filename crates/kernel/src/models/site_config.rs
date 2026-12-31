@@ -186,6 +186,8 @@ pub(crate) fn bump_for_key(key: &str) {
     if matches!(key, "site_name" | "site_mail") {
         crate::services::mail_worker::forget_senders();
     }
+    // A human check provider's description may read its variables.
+    crate::services::human_check::forget(key);
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
     if crate::theme::choice::is_theme_key(key) {
         crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);

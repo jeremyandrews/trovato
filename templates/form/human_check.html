@@ -1,0 +1,13 @@
+<div class="form-item form-item--human-check" id="human-check-{{ name }}"{% if field_error %} aria-describedby="error-{{ name }}"{% endif %}>
+    {%- if element.script %}
+    {#- The element and the script are the human check provider's description, which services::human_check::validate checked: a div with class and data-* attributes only, and one https script. Nothing else of the provider's reaches the page. #}
+    <div{% for pair in element.widget_attributes %} {{ pair.0 }}="{{ pair.1 | escape_xml | safe }}"{% endfor %}></div> {# SAFE: each attribute value is escaped by escape_xml, which leaves its slashes as they are #}
+    {#- The provider's script is loaded here and not through form::assets: a challenge vendor changes its script without notice, so it cannot be pinned with an integrity hash as every library there is. The policy names its origin, and only the provider's (security_headers::with_sources). #}
+    <script src="{{ element.script | escape_xml | safe }}" async defer></script> {# SAFE: the validated https URL, escaped by escape_xml #}
+    {%- else %}
+    <p class="form-item__description">{{ t(s="The human check is not available right now, so this form cannot be sent. Please try again later.") }}</p>
+    {%- endif %}
+    {% if field_error %}
+    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
+    {% endif %}
+</div>
