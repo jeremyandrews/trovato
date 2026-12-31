@@ -121,7 +121,7 @@ from the review page (a session and a form token), never from a token or MCP.
 requester filters) and `/admin/proposals/{id}` (summary, details, input with
 sensitive values replaced, risk, Apply and Reject). A person sees their own
 proposals, and everyone's with the permission `apply proposals` (one about a
-profile only with `administer users` too). `destructive`
+profile only with `administer users` too; it is deleted with the profile). `destructive`
 is high risk and its Apply needs a confirmation box. Every proposal and every
 decision is a `tool_invocation` row with the proposal id: `proposal` when it is
 stored, `ok` or the refusal's kind when applied, `rejected` when rejected.
@@ -203,9 +203,11 @@ input with `x-sensitive` values replaced by `"[redacted]"`, outcome (`ok`,
 `preview` for a describe call that changed nothing, `proposal`, or the error
 kind), proposal id, and duration.
 
-A call that names a profile, one of its translations or the profile type keeps the
-ids and the language of its input and none of its values, for every reader and
-however it ended: they are for the person and holders of `administer users`.
+A person's profile is for them and holders of `administer users`, and a row has other
+readers. So `item_update` and `item_translation_save` keep the values they were
+given only where `id` names an item that is no profile: otherwise, also where the
+caller named the account in its place, the row has the ids and the language alone.
+`item_create` of a profile, which is refused, keeps no value either.
 
 Writes, proposals, applies and denials are recorded on every surface. Reads are
 recorded for every caller that is not an interactive browser session. A call to a

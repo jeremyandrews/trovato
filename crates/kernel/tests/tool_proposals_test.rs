@@ -862,6 +862,11 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
             let asked = json!({"id": id, "language": "it", "title": secret, "fields": {}});
             mcp_proposal(app, person, "item_translation_save", asked).await;
         }
+        // Another person's that both may see, and one of an administrator.
+        let post = make_item(app, a.admin, "Reviewed").await;
+        mcp_proposal(app, a.admin, "item_publish", json!({"id": post})).await;
+        let asked = json!({"id": profile, "language": "it", "title": secret, "fields": {}});
+        let theirs = mcp_proposal(app, a.admin, "item_translation_save", asked).await;
         let made: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM tool_proposal WHERE user_id = $1 ORDER BY id")
                 .bind(person)
@@ -885,5 +890,43 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
                 assert_eq!(body_text(one).await.contains(&secret), sees, "{id}");
             }
         }
+
+        let viewer = |id, rights: &[&str]| {
+            let rights = rights.iter().map(|r| r.to_string()).collect();
+            trovato_kernel::tap::UserContext::authenticated(id, rights)
+        };
+        let filter = proposals::Filter {
+            requester: Some(requester),
+            ..Default::default()
+        };
+        let reviews = viewer(Uuid::now_v7(), &["apply proposals"]);
+        let administers = viewer(Uuid::now_v7(), &["apply proposals", "administer users"]);
+        let own = viewer(person, &[]);
+        for (who, counted) in [(&reviews, 0), (&administers, 2), (&own, 2)] {
+            let (rows, total) = proposals::list(&app.db, who, &filter, 10, 0).await.unwrap();
+            assert_eq!((rows.len(), total), (counted, counted as i64));
+        }
+        let names = proposals::tool_names(&app.db, &own).await.unwrap();
+        assert_eq!(names, ["item_translation_save"]);
+
+        // The person applies their own. With the profile, what others asked of it goes.
+        proposals::apply(&app.state, person, made[0], false)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(profile)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let theirs: Uuid = theirs.parse().unwrap();
+        assert!(proposals::find(&app.db, theirs).await.unwrap().is_none());
+        let kept: Vec<String> =
+            sqlx::query_scalar("SELECT input::text FROM tool_invocation WHERE user_id = ANY($1)")
+                .bind([person, a.admin])
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert!(kept.len() >= 4, "{kept:?}");
+        assert!(kept.iter().all(|row| !row.contains(&secret)), "{kept:?}");
     });
 }

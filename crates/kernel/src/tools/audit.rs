@@ -169,16 +169,6 @@ fn bare(input: &Value, names: &HashSet<&str>, user: Option<Uuid>) -> Value {
     }
 }
 
-/// Every id `value` holds, at any depth.
-fn ids_in(value: &Value, ids: &mut Vec<Uuid>) {
-    match value {
-        Value::String(text) => ids.extend(Uuid::parse_str(text)),
-        Value::Array(values) => values.iter().for_each(|v| ids_in(v, ids)),
-        Value::Object(map) => map.values().for_each(|v| ids_in(v, ids)),
-        _ => {}
-    }
-}
-
 /// `input` as the row of a call about a person's profile keeps it: which item and
 /// language, and nothing that was written. A profile's values are for the person
 /// and who administers accounts, and a row is read by others.
@@ -187,7 +177,12 @@ fn of_profile(input: &Value) -> Value {
         return input.clone();
     };
     let kept = |key: &str, value: &Value| match value {
-        Value::String(text) => key == "language" || Uuid::parse_str(text).is_ok(),
+        Value::String(text) => {
+            let tag = |c: char| c.is_ascii_alphanumeric() || c == '-';
+            Uuid::parse_str(text).is_ok()
+                || (key == "language" && text.len() <= 35 && text.chars().all(tag))
+                || (key == "content_type" && text == PROFILE_TYPE)
+        }
         _ => false,
     };
     map.iter()
@@ -202,11 +197,13 @@ fn of_profile(input: &Value) -> Value {
         .collect()
 }
 
-/// Whether `input` asks for an item of the type of profiles, whatever its id.
-fn names_profile_type(input: &Value) -> bool {
-    ["content_type", "item_type", "type"]
-        .iter()
-        .any(|key| input.get(key).and_then(Value::as_str) == Some(PROFILE_TYPE))
+/// The tools that are given values for the item their `id` names.
+const WRITE_VALUES: [&str; 2] = ["item_update", "item_translation_save"];
+
+/// The item a call names as the one it is about.
+pub(super) fn named_item(input: &Value) -> Option<Uuid> {
+    let id = input.get("id").and_then(Value::as_str)?;
+    Uuid::parse_str(id).ok()
 }
 
 /// One row to write.
@@ -231,8 +228,10 @@ pub struct Record {
 /// credential or proposal, and of a tool nobody has not the name it was called
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
-/// A call that names a profile, or a translation of one, keeps no value it was
-/// given, for any reader (`of_profile`).
+/// A call that gives values keeps them only where its `id` names an item that is
+/// neither a profile nor a translation of one. So a profile's are kept for no
+/// reader (`of_profile`), also where the caller named the account in its place, or
+/// the profile is gone.
 ///
 /// # Errors
 ///
@@ -247,9 +246,11 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     } else {
         record.input
     };
-    let mut named = Vec::new();
-    ids_in(&full, &mut named);
-    let (full, bare) = if names_profile_type(&full) {
+    let item = named_item(&full);
+    let gives_values = WRITE_VALUES.contains(&record.tool.as_str());
+    let makes_profile = record.tool == "item_create"
+        && full.get("content_type").and_then(Value::as_str) == Some(PROFILE_TYPE);
+    let (full, bare) = if makes_profile {
         (of_profile(&full), of_profile(&bare))
     } else {
         (full, bare)
@@ -258,9 +259,9 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     bind_actor(
         concat!(
             acting!(),
-            ", about AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM item i WHERE i.id = ANY($17) \
-                 AND (i.kind = 4 OR (i.kind = 8 AND EXISTS (SELECT 1 FROM item o \
-                      WHERE o.id = i.host_id AND o.kind = 4)))) AS profile) \
+            ", about AS MATERIALIZED (SELECT $20::bool AND NOT EXISTS (SELECT 1 FROM item i \
+                 WHERE i.id = $17::uuid AND i.kind <> 4 AND NOT (i.kind = 8 AND EXISTS ( \
+                       SELECT 1 FROM item o WHERE o.id = i.host_id AND o.kind = 4))) AS profile) \
              , actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
                  details, credential_id, oauth_client_id, proposal_id) \
                SELECT $1, $2, $3, $6::text, CASE WHEN about.profile THEN $18::jsonb ELSE $12::jsonb END, $9::uuid, $11::text, $14::uuid \
@@ -295,9 +296,10 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     .bind(record.proposal_id)
     .bind(record.duration_ms)
     .bind(bare)
-    .bind(named)
+    .bind(item)
     .bind(full_of_profile)
     .bind(bare_of_profile)
+    .bind(gives_values)
     .execute(pool)
     .await
     .context("failed to write the tool invocation")?;

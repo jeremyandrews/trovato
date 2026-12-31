@@ -118,20 +118,10 @@ pub struct Proposal {
     pub conversation_id: Option<Uuid>,
     pub scope: Option<String>,
     pub scope_id: Option<String>,
-    /// Whether it would change a person's profile, whose values others may not see.
+    /// The profile it is about, itself or by a translation: its values are not for
+    /// everyone who reviews proposals. The row goes with the profile.
     #[serde(skip)]
-    pub of_profile: bool,
-}
-
-/// Whether the proposal `p` is about a profile, or a translation of one, by the
-/// `id` it names.
-macro_rules! of_profile {
-    () => {
-        "EXISTS (SELECT 1 FROM item i WHERE i.id = CASE WHEN p.input ->> 'id' \
-             ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' THEN (p.input ->> 'id')::uuid END \
-         AND (i.kind = 4 OR (i.kind = 8 AND EXISTS (SELECT 1 FROM item o \
-              WHERE o.id = i.host_id AND o.kind = 4))))"
-    };
+    pub profile_id: Option<Uuid>,
 }
 
 /// `SELECT <columns> FROM tool_proposal p JOIN users u ON u.id = p.user_id` and
@@ -142,9 +132,8 @@ macro_rules! select_proposal {
             "SELECT p.id, p.tool, p.input, p.user_id, u.name AS requester, p.credential_id, \
              p.credential_kind, p.channel, p.summary, p.details, p.effect, p.state, p.outcome, \
              p.created, p.decided_by, p.decided_at, p.expires, p.claimed_at, p.conversation_id, \
-             p.scope, p.scope_id, ",
-            of_profile!(),
-            " AS of_profile FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
+             p.scope, p.scope_id, p.profile_id \
+             FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
             $tail
         )
     };
@@ -202,7 +191,7 @@ impl Proposal {
         }
         self.conversation_id.is_none()
             && viewer.can(REVIEW_PERMISSION)
-            && (!self.of_profile || viewer.can(ADMINISTER_USERS))
+            && (self.profile_id.is_none() || viewer.can(ADMINISTER_USERS))
     }
 }
 
@@ -259,8 +248,10 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     sqlx::query(
         "INSERT INTO tool_proposal (id, tool, input, user_id, credential_id, credential_kind, \
          channel, summary, details, effect, state, created, expires, conversation_id, scope, \
-         scope_id, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'proposed', $11, \
-         $12, $13, $14, $15, $16)",
+         scope_id, tenant_id, profile_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+         'proposed', $11, $12, $13, $14, $15, $16, \
+         (SELECT p.id FROM item i JOIN item p ON p.id IN (i.id, i.host_id) AND p.kind = 4 \
+          WHERE i.id = $17))",
     )
     .bind(new.id)
     .bind(new.tool)
@@ -278,6 +269,7 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     .bind(scope)
     .bind(scope_id)
     .bind(crate::tenant_scope::write_tenant())
+    .bind(audit::named_item(new.input))
     .execute(pool)
     .await
     .context("failed to store the proposal")?;
@@ -338,9 +330,8 @@ macro_rules! proposal_filter {
          AND ($2::text IS NULL OR p.tool = $2) \
          AND ($3::text IS NULL OR p.channel = $3) \
          AND ($4::text IS NULL OR u.name ILIKE '%' || $4 || '%') \
-         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL AND ($7 OR NOT ",
-            of_profile!(),
-            ")))/*TENANT*/"
+         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL \
+              AND ($7 OR p.profile_id IS NULL)))/*TENANT*/"
         )
     };
 }
@@ -397,12 +388,11 @@ pub async fn list(
 ///
 /// A database failure.
 pub async fn tool_names(pool: &PgPool, viewer: &UserContext) -> Result<Vec<String>> {
-    sqlx::query_scalar(AssertSqlSafe(scoped(concat!(
+    sqlx::query_scalar(AssertSqlSafe(scoped(
         "SELECT DISTINCT p.tool FROM tool_proposal p \
-         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL AND ($3 OR NOT ",
-        of_profile!(),
-        ")))/*TENANT*/ ORDER BY p.tool LIMIT 500",
-    ))))
+         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL \
+                AND ($3 OR p.profile_id IS NULL)))/*TENANT*/ ORDER BY p.tool LIMIT 500",
+    )))
     .bind(viewer.id)
     .bind(viewer.can(REVIEW_PERMISSION))
     .bind(viewer.can(ADMINISTER_USERS))

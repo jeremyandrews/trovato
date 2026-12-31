@@ -1968,7 +1968,6 @@ fn an_older_row_is_placed_only_when_its_site_is_certain() {
     });
 }
 
-/// An item id no item has.
 /// What a person writes in their own profile is for them and who administers
 /// accounts. A call that names the profile, its type or its translation leaves
 /// none of it in the trail, whoever reads it and however the call ended.
@@ -2006,6 +2005,17 @@ fn a_profiles_words_are_in_nobodys_trail() {
         call("item_create", made)
             .await
             .expect_err("a profile is made with its account");
+        // A post keeps what was asked of it, whatever the words name.
+        let post = item_on(&site).await;
+        let words = format!("Post {}", suffix());
+        site.tool(
+            site.owner,
+            Channel::Form,
+            "item_update",
+            json!({ "id": post, "title": words, "fields": {}, "log": profile }),
+        )
+        .await
+        .expect("the owner edits a post");
         // A network administrator on the site leaves the ids alone.
         let _ = site
             .tool(
@@ -2030,6 +2040,8 @@ fn a_profiles_words_are_in_nobodys_trail() {
             .filter(|row| row.contains(&profile.to_string()) || row.contains("\"language\""))
             .collect();
         assert!(about.len() >= 5, "the calls are recorded: {kept:?}");
+        let told = |row: &String| row.contains(&post) && row.contains(&words);
+        assert!(kept.iter().any(told), "the post's row: {kept:?}");
         for row in &kept {
             assert!(!row.contains(&secret), "a written word: {row}");
             assert!(!row.contains("notify_push"), "a value: {row}");
@@ -2037,7 +2049,7 @@ fn a_profiles_words_are_in_nobodys_trail() {
         let owner = site.sign_in().await;
         for path in [TOOLS, AUDIT] {
             let page = owner.page(path).await;
-            assert!(page.contains("item_translation_save") || page.contains("translate"));
+            assert!(page.contains(&profile.to_string()), "{path} has the rows");
             assert!(!page.contains(&secret), "{path} on the site");
         }
     });
@@ -2085,6 +2097,7 @@ fn an_older_row_about_a_profile_is_not_given_to_a_younger_site() {
     });
 }
 
+/// An item id no item has.
 fn nobody_text() -> &'static str {
     "0193a5a0-ffff-7000-8000-00000000dead"
 }
