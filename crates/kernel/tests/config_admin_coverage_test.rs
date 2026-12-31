@@ -3,17 +3,18 @@
 //! deliberately import-only.
 //!
 //! `ROADMAP.md` sets the 1.0 bar as "a site can be built, configured and operated
-//! through the interface". `KNOWN-ISSUES.md` has carried a prose list of what is
-//! import-only, and prose drifts: menus were on the list of types *with* screens for
-//! a while, and did not have one.
+//! through the interface". `KNOWN-ISSUES.md` lists the settings that have no screen,
+//! and a list kept by hand drifts: menus were once said to have a screen, and did
+//! not have one.
 //!
 //! So the list is a table here, and this file is the audit. For each of the
 //! config entity types it is one of two things:
 //!
 //! - **`Screen`** — a path that must actually serve for an administrator. Not "a
 //!   route exists": a real request, because a route that 500s is not a screen.
-//! - **`ImportOnly`** — a sentence that must appear in `KNOWN-ISSUES.md`. Deciding
-//!   that a type stays import-only is legitimate; deciding it silently is not.
+//! - **`ImportOnly`**: the name of the type's file, which must appear in
+//!   `KNOWN-ISSUES.md`. Deciding that a type stays import-only is legitimate;
+//!   deciding it silently is not.
 //!
 //! The table is asserted to cover `ENTITY_TYPE_ORDER` exactly, so adding a config
 //! entity type without deciding which of the two it is **fails this test**. That is
@@ -42,8 +43,8 @@ enum Coverage {
     /// enabled nothing, and the screen served only when another test had
     /// already enabled the real plugin.
     Screen(&'static str, Option<&'static str>),
-    /// Deliberately import-only. The string must appear in `KNOWN-ISSUES.md`, so the
-    /// decision is written down where an operator will find it.
+    /// Deliberately import-only. The string is the name of the file that holds the
+    /// setting, and must appear in `KNOWN-ISSUES.md`, where an operator will find it.
     ImportOnly(&'static str),
 }
 
@@ -52,10 +53,7 @@ use Coverage::{ImportOnly, Screen};
 /// The audit. One row per config entity type, no exceptions.
 const COVERAGE: &[(&str, Coverage)] = &[
     ("variable", Screen("/admin/config/site", None)),
-    (
-        "language",
-        ImportOnly("A site's language set is part of its definition"),
-    ),
+    ("language", Screen("/admin/config/languages", None)),
     ("role", Screen("/admin/people/roles", None)),
     ("item_type", Screen("/admin/structure/types", None)),
     (
@@ -96,15 +94,9 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("menu_link", Screen("/admin/structure/menus", None)),
     ("text_format", Screen("/admin/config/formats", None)),
     // Its screen is B478j's; until then the config set is how it is edited.
-    (
-        "lens",
-        ImportOnly("A lens configuration has no admin screen yet"),
-    ),
+    ("lens", ImportOnly("lens.{item_type}.{lens}.yml")),
     // Its screen is B294b's; until then the config set is how it is edited.
-    (
-        "vote_kind",
-        ImportOnly("A vote kind has no admin screen yet"),
-    ),
+    ("vote_kind", ImportOnly("vote_kind.{name}.yml")),
 ];
 
 async fn admin_cookies(app: &TestApp) -> String {
@@ -230,20 +222,20 @@ fn no_claimed_screen_is_open_to_an_anonymous_visitor() {
     });
 }
 
-/// Every import-only type says so in `KNOWN-ISSUES.md`, in words.
+/// `KNOWN-ISSUES.md` names the file of every import-only type.
 #[test]
 fn every_import_only_type_is_documented_as_a_decision() {
     let known_issues =
         std::fs::read_to_string(project_root().join("KNOWN-ISSUES.md")).expect("KNOWN-ISSUES.md");
 
     for (entity_type, coverage) in COVERAGE {
-        let ImportOnly(sentence) = coverage else {
+        let ImportOnly(file) = coverage else {
             continue;
         };
         assert!(
-            known_issues.contains(sentence),
+            known_issues.contains(file),
             "'{entity_type}' is import-only by decision, so KNOWN-ISSUES.md must say \
-             so. Expected to find: {sentence:?}"
+             so. Expected to find: {file:?}"
         );
     }
 }

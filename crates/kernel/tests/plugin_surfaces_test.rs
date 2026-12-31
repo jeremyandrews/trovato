@@ -7,9 +7,9 @@
 //! They are closed, so the assertions are inverted: each test now says the surface
 //! exists, and fails if it is taken away.
 //!
-//! Two of the taps that write-up mentioned are still not dispatched, and the last
-//! test here pins *that* rather than quietly dropping it, because a claim in
-//! KNOWN-ISSUES.md that nothing checks is a claim that goes stale.
+//! Five taps are declared and never dispatched, and a test here pins *that*,
+//! because a claim in KNOWN-ISSUES.md that nothing checks is a claim that goes
+//! stale.
 //!
 //! These read the contract and the source, so they need no database: the
 //! behavioural proof lives in `plugin_api_test.rs` (form and theme),
@@ -212,37 +212,63 @@ fn the_contact_form_is_a_standard_plugin_declaring_mail() {
     );
 }
 
+/// The taps a plugin may declare and the kernel never calls.
+const NEVER_CALLED: [&str; 5] = [
+    "tap_theme",
+    "tap_preprocess_item",
+    "tap_item_view_alter",
+    "tap_ai_request",
+    "tap_chat_actions",
+];
+
 /// **What is still not done**, pinned so KNOWN-ISSUES.md cannot go stale.
 ///
-/// `tap_theme` and `tap_preprocess_item` are declared and not dispatched. This
-/// test fails when either is wired up, which is the moment to update
-/// KNOWN-ISSUES.md and delete this test — the same discipline
-/// `plugin_surface_gaps_test.rs` used, kept for the part that is genuinely still
-/// open.
+/// The five taps of [`NEVER_CALLED`] are declared and not dispatched. This test
+/// fails when one is wired up. Take that tap out of the list here, out of
+/// KNOWN-ISSUES.md and out of "Declared and not dispatched" in
+/// `docs/design/Design-Plugin-System.md` then.
 #[test]
-fn the_two_theme_taps_are_still_declared_and_not_dispatched() {
+fn the_five_taps_never_called_are_still_declared_and_not_dispatched() {
     let wit = read("crates/wit/kernel.wit");
-    for tap in ["tap-theme", "tap-preprocess-item"] {
-        assert!(wit.contains(tap), "{tap} must still be declared");
-    }
-
-    // Searched for the dispatch call rather than the name: `plugin/info_parser.rs`
-    // names every tap in KNOWN_TAPS, which is the declaration these two have and
-    // the dispatch they lack.
-    let dispatched =
-        kernel_sources_mentioning(&["dispatch(\"tap_theme\"", "dispatch(\"tap_preprocess_item\""]);
-    assert!(
-        dispatched.is_empty(),
-        "a theme tap is dispatched now ({dispatched:?}). That is a real feature and a \
-         good one: update KNOWN-ISSUES.md, the WIT comment that explains why it was \
-         not, and delete this test."
-    );
-
     let known_issues = read("KNOWN-ISSUES.md");
     assert!(
-        known_issues.contains("The two theme taps are declared and not dispatched"),
+        known_issues.contains("Trovato never calls them"),
         "KNOWN-ISSUES.md must still record it"
     );
+
+    for tap in NEVER_CALLED {
+        let export = format!("export {}:", tap.replace('_', "-"));
+        assert!(wit.contains(&export), "{tap} must still be declared");
+        assert!(
+            trovato_kernel::plugin::KNOWN_TAPS.contains(&tap),
+            "a manifest must still be able to declare {tap}"
+        );
+
+        // A dispatch needs the tap's name, given to the call or kept in a
+        // constant or a table first, so the search is for the quoted name
+        // anywhere. The one place that may hold it is KNOWN_TAPS, once.
+        let quoted = format!("\"{tap}\"");
+        let named_in = kernel_sources_mentioning(&[&quoted]);
+        assert_eq!(
+            named_in,
+            ["plugin/info_parser.rs"],
+            "{tap} is named outside KNOWN_TAPS, so it may be dispatched now. If it is, \
+             take it out of KNOWN-ISSUES.md, the WIT comment that says it is not, and \
+             this test."
+        );
+        assert_eq!(
+            read("crates/kernel/src/plugin/info_parser.rs")
+                .matches(&quoted)
+                .count(),
+            1,
+            "{tap} is named in info_parser.rs beside KNOWN_TAPS"
+        );
+
+        assert!(
+            known_issues.contains(&format!("`{tap}`")),
+            "KNOWN-ISSUES.md must name {tap}"
+        );
+    }
 }
 
 /// Every `.rs` file under `crates/kernel/src` that mentions any of `needles`.

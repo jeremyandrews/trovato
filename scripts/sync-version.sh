@@ -205,7 +205,7 @@ write_block "$root/CONTRIBUTING.md" "$body"
 printf 'Trovato is at %s.\n' "$version" > "$body"
 write_block "$root/ROADMAP.md" "$body"
 
-printf 'What is outstanding in %s.\n' "$version" > "$body"
+printf 'This page lists the known problems and missing features in Trovato %s.\n' "$version" > "$body"
 write_block "$root/KNOWN-ISSUES.md" "$body"
 
 # --- The supported-versions table ----------------------------------------

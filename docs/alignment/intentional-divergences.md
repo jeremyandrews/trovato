@@ -154,7 +154,7 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 13. Additive Preprocess Taps
 
-**Trovato approach:** The design is that preprocess taps return additions, not mutations, and the kernel merges them into the template context without removing or overwriting variables set by another plugin. `tap_preprocess_item` is in the WIT and the kernel does not dispatch it yet. Which context keys a plugin may overwrite is still undecided (see `KNOWN-ISSUES.md`).
+**Trovato approach:** The design is that preprocess taps return additions, not mutations, and the kernel merges them into the template context without removing or overwriting variables set by another plugin. `tap_preprocess_item` is in the WIT and the kernel does not dispatch it yet. Which context keys a plugin may overwrite is still undecided (see `crates/wit/kernel.wit`).
 
 **Why:** A plugin that overwrites another plugin's variables causes hard-to-debug theme issues. The additive model is meant to preserve each plugin's contributions.
 

@@ -25,7 +25,7 @@ Trovato is at 0.108.0, working toward 1.0. The plugin contract is frozen; the ve
 
 The remaining work before 1.0 is reviewing the security findings from private development, triaging dependency advisories, and finishing the admin interface. Some things are deliberately not done: there is no plugin registry and no package format, so a plugin is built and installed from a directory on disk; role, permission, stage and system-configuration screens are driven by config import rather than by forms; semantic search compares vectors exactly, with no approximate index; and migrations only move forward.
 
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) is the full list, and [ROADMAP.md](ROADMAP.md) says what happens to it.
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md) lists the main ones, and [ROADMAP.md](ROADMAP.md) says what happens to them.
 
 ## Quick start
 

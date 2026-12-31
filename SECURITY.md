@@ -108,15 +108,15 @@ See `CONTRIBUTING.md`.
 - Missing hardening headers with no demonstrated impact, output of automated
   scanners pasted without analysis, and denial of service by unbounded traffic
   volume.
-- Anything in `KNOWN-ISSUES.md` that is already recorded there with a stated
-  status. Saying the recorded status is wrong is in scope.
+- Anything `KNOWN-ISSUES.md` already lists. Saying an entry there is wrong is in
+  scope.
 
 ## Prior art
 
 - [`docs/security-audit.md`](docs/security-audit.md): dependency advisory
-  policy and the suppression rules.
-- [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md): current suppressions and their
-  justifications.
+  policy, the suppression rules and the suppressed advisories.
+- [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md): known problems and missing
+  features.
 - [`docs/security/REVIEW-BRIEF.md`](docs/security/REVIEW-BRIEF.md): the
   security surfaces, their invariants, and the threat model, written for an
   external reviewer.
