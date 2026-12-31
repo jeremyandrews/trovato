@@ -37,6 +37,12 @@ pub const PAGE_CACHE_HEADER: HeaderName = HeaderName::from_static("x-trovato-pag
 #[derive(Debug, Clone, Copy)]
 pub struct PageCacheHit;
 
+/// Response extension: a plugin that guards fields is missing, or did not
+/// answer while this response was made (B663). It may lack fields it will have
+/// again, so no cache may share it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FieldsWithheld;
+
 /// Response extension a miss carries to the `edge_cache` layer.
 #[derive(Debug, Clone)]
 struct PendingStore {
@@ -123,13 +129,27 @@ pub async fn page_cache_lookup(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let ttl = state.runtime().page_cache.ttl_secs;
-    if ttl == 0 {
-        return next.run(request).await;
+    // A page made while a guard of fields is missing lacks fields the repaired
+    // site shows, and an entry from before must not stand in for it (B663).
+    if state.plugin_runtime().guard_missing_here() {
+        let mut response = next.run(request).await;
+        response.extensions_mut().insert(FieldsWithheld);
+        return response;
     }
-    // Boxed so the many locals of the enabled path do not enlarge the future
-    // of every request, which the nested front page probe stacks twice.
-    Box::pin(lookup_enabled(state, request, next, ttl)).await
+    let unanswered = crate::plugin::field_guards::unanswered();
+    let ttl = state.runtime().page_cache.ttl_secs;
+    let mut response = if ttl == 0 {
+        next.run(request).await
+    } else {
+        // Boxed so the many locals of the enabled path do not enlarge the future
+        // of every request, which the nested front page probe stacks twice.
+        Box::pin(lookup_enabled(state, request, next, ttl)).await
+    };
+    if crate::plugin::field_guards::unanswered() != unanswered {
+        response.extensions_mut().remove::<PendingStore>();
+        response.extensions_mut().insert(FieldsWithheld);
+    }
+    response
 }
 
 async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl: u64) -> Response {

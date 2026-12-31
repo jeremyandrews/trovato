@@ -688,6 +688,9 @@ impl AppState {
         // A manifest is checked against the kinds this site knows, which only
         // the database can say.
         plugin_runtime.refuse_unknown_item_kinds(&db).await?;
+        plugin_runtime
+            .find_missing_guards(&discovery, &enabled_set, &db, writes)
+            .await;
 
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).

@@ -557,8 +557,8 @@ pub(crate) async fn field_modes_for(
         .into_iter()
         .map(|name| {
             let mode = FieldMode::from_decisions(
-                may_view.get(&name).copied().unwrap_or(true),
-                may_edit.get(&name).copied().unwrap_or(true),
+                may_view.get(&name).copied().unwrap_or(false),
+                may_edit.get(&name).copied().unwrap_or(false),
                 creating,
             );
             (name, mode)

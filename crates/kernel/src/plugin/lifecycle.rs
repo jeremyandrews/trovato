@@ -395,6 +395,11 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
     if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
         return Err(LifecycleError::NotInstalled(plugin.to_string()));
     }
+    // The next start may find its files gone or broken.
+    let guards = [(plugin, super::field_guards::guards(&compiled))].into();
+    if let Err(e) = status::record_guards(pool, &guards).await {
+        tracing::warn!(plugin, error = %e, "whether the plugin guards fields was not stored");
+    }
     // From here every failure puts the status back: nothing leaves a plugin
     // stored enabled whose tap_enable did not run.
     let finished = async {

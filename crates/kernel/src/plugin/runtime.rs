@@ -420,6 +420,9 @@ pub struct PluginRuntime {
     plugins: HashMap<String, Arc<CompiledPlugin>>,
     /// Plugins that failed to load (for admin UI visibility).
     load_errors: Vec<PluginLoadError>,
+    /// Enabled plugins that may guard fields and did not load
+    /// ([`super::field_guards`]).
+    pub(super) missing_guards: Vec<super::field_guards::MissingGuard>,
     /// Resolved per-`Store` resource bounds (WASM-4), copied from the
     /// [`PluginConfig`] at construction and stamped into each call's
     /// [`PluginState::limiter`] on the dispatch hot path.
@@ -449,6 +452,7 @@ impl PluginRuntime {
             engine,
             plugins: HashMap::new(),
             load_errors: Vec::new(),
+            missing_guards: Vec::new(),
             limits: config.limits,
         })
     }

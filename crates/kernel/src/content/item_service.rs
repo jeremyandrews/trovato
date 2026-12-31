@@ -7632,6 +7632,14 @@ impl ItemService {
             return decisions;
         }
 
+        // The background principal is no administrator here: a plugin decides
+        // for it too, so a missing one hides from it (what it reads feeds the
+        // search indexes). Before the cache, which holds what plugins said
+        // when all of them answered.
+        if self.inner.dispatcher.runtime().guard_missing_here() {
+            return field_names.iter().map(|f| (f.clone(), false)).collect();
+        }
+
         // The limits a site builder set (B531), decided in memory before any
         // cache or plugin: a limited field the viewer holds no grant for is
         // denied whatever a plugin would say, and a plugin may still deny the
@@ -7693,6 +7701,7 @@ impl ItemService {
             item: item.cloned(),
         };
 
+        // `None`: a plugin that was asked did not answer, or could not be asked.
         let resolved = match serde_json::to_string(&input) {
             Ok(input_json) if item.is_some() && input_json.len() > FIELD_ACCESS_INPUT_MAX_BYTES => {
                 // The block made the input too large for a handler built
@@ -7703,29 +7712,42 @@ impl ItemService {
                     bytes = input_json.len(),
                     "field-access input with its item block is too large; denying the fields"
                 );
-                missing.iter().map(|f| (f.clone(), false)).collect()
+                Some(missing.iter().map(|f| (f.clone(), false)).collect())
             }
             Ok(input_json) => {
                 let state = self.tap_state(user);
-                let results = reentry::deciding_access(self.inner.dispatcher.dispatch(
+                let outcomes = reentry::deciding_access(self.inner.dispatcher.dispatch_each(
                     "tap_field_access",
-                    &input_json,
+                    |_| Some(std::borrow::Cow::Borrowed(input_json.as_str())),
                     state,
                 ))
                 .await;
-                aggregate_field_decisions(&missing, &results)
+                // A plugin that trapped or ran out of time cast no vote, and
+                // only it knows which fields it would have hidden.
+                outcomes
+                    .into_iter()
+                    .map(crate::tap::HandlerOutcome::ok)
+                    .collect::<Option<Vec<TapResult>>>()
+                    .map(|results| aggregate_field_decisions(&missing, &results))
             }
             Err(e) => {
-                // Serialization cannot fail for these plain types, but if it
-                // ever did we fail open (field access refines item access).
-                warn!(error = %e, "failed to serialize field-access input; defaulting allow");
-                missing.iter().map(|f| (f.clone(), true)).collect()
+                // It cannot fail for these plain types; if it ever did, no
+                // plugin was asked.
+                warn!(error = %e, "failed to serialize field-access input; denying the fields");
+                None
             }
+        };
+
+        // Every field of this request, those a cache answered included, and
+        // nothing kept: the next request asks again.
+        let Some(resolved) = resolved else {
+            crate::plugin::field_guards::note_unanswered();
+            return field_names.iter().map(|f| (f.clone(), false)).collect();
         };
 
         // Batch-fill the cache for every missed field and merge into the result.
         for name in &missing {
-            let allowed = resolved.get(name).copied().unwrap_or(true);
+            let allowed = resolved.get(name).copied().unwrap_or(false);
             let cache_key =
                 Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             self.inner.field_access_cache.insert(cache_key, allowed);
@@ -7753,7 +7775,7 @@ impl ItemService {
             .await
             .get(field_name)
             .copied()
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     /// Filter a set of field names to only those the user can access.
@@ -7775,7 +7797,7 @@ impl ItemService {
             .await;
         field_names
             .iter()
-            .filter(|name| decisions.get(*name).copied().unwrap_or(true))
+            .filter(|name| decisions.get(*name).copied().unwrap_or(false))
             .cloned()
             .collect()
     }
@@ -7794,7 +7816,7 @@ impl ItemService {
             .await;
         field_names
             .iter()
-            .filter(|name| decisions.get(*name).copied().unwrap_or(true))
+            .filter(|name| decisions.get(*name).copied().unwrap_or(false))
             .cloned()
             .collect()
     }
@@ -7891,9 +7913,8 @@ impl ItemService {
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
         for name in &names {
-            // Fail-open default, as everywhere else: a field no plugin decided
-            // is editable.
-            if decisions.get(name).copied().unwrap_or(true) {
+            // Every name has a decision; one without is not editable.
+            if decisions.get(name).copied().unwrap_or(false) {
                 continue;
             }
             match (
