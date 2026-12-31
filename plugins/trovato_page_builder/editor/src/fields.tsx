@@ -14,7 +14,8 @@
  *   image         → media library picker, alt text, decorative
  *   link          → object { url, label, new_tab }
  *   list          → array of the sub fields
- *   reference     → item search or gather picker
+ *   reference     → item search, or gather picker with its arguments
+ *   lens          → select of the lenses the kernel offers
  *
  * Hidden fields (kept only so stored pages validate) get no form.
  */
@@ -25,7 +26,7 @@ import React, { useEffect, useState } from "react";
 
 import { tr } from "./i18n";
 import type { Preview, PreviewBatcher } from "./preview";
-import type { FieldDefinition, ImageValue } from "./registry";
+import type { Choice, FieldDefinition, GatherArgument, GatherReferenceValue, ImageValue } from "./registry";
 
 /** What a custom field needs from the page it is mounted on. */
 export type EditorContext = {
@@ -33,6 +34,12 @@ export type EditorContext = {
   previewUrl: string;
   /** The canvas's batched, cached previews; one is made if not given. */
   batcher?: PreviewBatcher;
+  /** The lenses a `lens` field offers, labelled. */
+  lenses?: Choice[];
+  /** The content types an item reference without its own may search. */
+  itemTypes?: Choice[];
+  /** This page's own fields, which a gather argument may be read from. */
+  itemFields?: Choice[];
 };
 
 /** Built when a field is, so the words are in the viewer's language. */
@@ -130,19 +137,33 @@ export function puckField(field: FieldDefinition, ctx: EditorContext, isKernel =
           : {}),
       } as Field);
     }
+    case "lens":
+      return withLabel({
+        type: "select",
+        options: (ctx.lenses ?? []).map((l) => ({ label: l.label, value: l.value })),
+      } as Field);
     case "reference":
       return withLabel({
         type: "custom",
-        render: ({ name, value, onChange, readOnly }) => (
-          <ReferenceField
-            label={label ?? name}
-            target={field.target}
-            itemType={field.item_type}
-            value={(value as string) ?? ""}
-            onChange={onChange}
-            readOnly={readOnly}
-          />
-        ),
+        render: ({ name, value, onChange, readOnly }) =>
+          field.target === "gather" ? (
+            <GatherReferenceField
+              label={label ?? name}
+              value={(value as GatherReferenceValue) ?? ""}
+              onChange={onChange}
+              readOnly={readOnly}
+              itemFields={ctx.itemFields ?? []}
+            />
+          ) : (
+            <ItemReferenceField
+              label={label ?? name}
+              itemType={field.item_type}
+              itemTypes={ctx.itemTypes ?? []}
+              value={(value as string) ?? ""}
+              onChange={onChange}
+              readOnly={readOnly}
+            />
+          ),
       } as Field);
   }
 }
@@ -317,75 +338,283 @@ function ImageField(props: {
   );
 }
 
-type Choice = { id: string; title: string };
+export type Found = { id: string; title: string };
 
-function ReferenceField(props: {
+/** A gather the editor may list, with the arguments it declares. */
+export type GatherChoice = { id: string; title: string; arguments: string[] };
+
+/** A gather as `/api/v1/queries` and `/api/v1/query/{id}` describe it. */
+type GatherDescription = { query_id: string; label: string; arguments?: string[] };
+
+/** The editor's choice for a gather the API described. */
+export function gatherChoice(q: GatherDescription): GatherChoice {
+  return { id: q.query_id, title: q.label, arguments: q.arguments ?? [] };
+}
+
+/**
+ * `choices` with `found` added once: the gather a stored reference names
+ * that the listed window did not hold, read on its own.
+ */
+export function withChoice(choices: GatherChoice[], found: GatherChoice | null): GatherChoice[] {
+  return found && !choices.some((c) => c.id === found.id) ? [...choices, found] : choices;
+}
+
+/**
+ * Search items of `type` whose title holds `query`, after `delayMs`, and
+ * give `setChoices` the answer. Returns the cancel the search's effect
+ * runs when the type or the query changes: an answer that arrives after it
+ * is dropped, so a slow answer to an earlier search never replaces a newer
+ * one. A query too short to search clears the results at once.
+ */
+export function startItemSearch(
+  type: string,
+  query: string,
+  setChoices: (found: Found[]) => void,
+  find: (type: string, query: string) => Promise<Found[]> = findItems,
+  delayMs = 200,
+): () => void {
+  if (!type || query.length < 2) {
+    setChoices([]);
+    return () => {};
+  }
+  let current = true;
+  const timer = setTimeout(() => {
+    find(type, query).then(
+      (found) => {
+        if (current) setChoices(found);
+      },
+      () => {
+        if (current) setChoices([]);
+      },
+    );
+  }, delayMs);
+  return () => {
+    current = false;
+    clearTimeout(timer);
+  };
+}
+
+/** The first items of `type` whose title holds `query`. */
+function findItems(type: string, query: string): Promise<Found[]> {
+  const params = new URLSearchParams({ type, q: query, per_page: "10" });
+  return fetch(`/api/v1/items/autocomplete?${params}`, { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : { data: [] }))
+    .then((page: { data: Found[] }) => page.data);
+}
+
+/** The id a stored gather reference names: its string, or its `id`. */
+export function gatherId(value: GatherReferenceValue | undefined | null): string {
+  if (!value) return "";
+  return typeof value === "string" ? value : value.id ?? "";
+}
+
+/** The arguments a stored gather reference gives its gather. */
+export function gatherArgs(value: GatherReferenceValue | undefined | null): Record<string, GatherArgument> {
+  return value && typeof value === "object" && value.args ? value.args : {};
+}
+
+/**
+ * The value to store for gather `id` with `args`: the plain id when it has
+ * no argument (as every page stored before arguments existed), else
+ * `{ id, args }`. An argument left blank is not stored.
+ */
+export function gatherValue(id: string, args: Record<string, GatherArgument>): GatherReferenceValue {
+  const kept: Record<string, GatherArgument> = {};
+  for (const [name, arg] of Object.entries(args)) {
+    if (typeof arg === "string" ? arg !== "" : arg.from !== "item.") kept[name] = arg;
+  }
+  return id && Object.keys(kept).length > 0 ? { id, args: kept } : id;
+}
+
+/** Choose a gather, and give each argument it declares a value. */
+function GatherReferenceField(props: {
   label: string;
-  target: "item" | "gather";
+  value: GatherReferenceValue;
+  onChange: (v: GatherReferenceValue) => void;
+  readOnly?: boolean;
+  itemFields: Choice[];
+}) {
+  const { label, value, onChange, readOnly, itemFields } = props;
+  const [listed, setListed] = useState<GatherChoice[] | null>(null);
+  const [found, setFound] = useState<GatherChoice | null>(null);
+  const id = gatherId(value);
+  const args = gatherArgs(value);
+  const choices = withChoice(listed ?? [], found);
+
+  useEffect(() => {
+    let current = true;
+    fetch("/api/v1/queries?per_page=500", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : { data: [] }))
+      .then((page: { data: GatherDescription[] }) => {
+        if (current) setListed(page.data.map(gatherChoice));
+      })
+      .catch(() => {
+        if (current) setListed([]);
+      });
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  // A gather the reference names that the listed window does not hold is
+  // read on its own, so its arguments can still be given.
+  const missing = listed !== null && id !== "" && !listed.some((c) => c.id === id) && found?.id !== id;
+  useEffect(() => {
+    if (!missing) return;
+    let current = true;
+    fetch(`/api/v1/query/${encodeURIComponent(id)}`, { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((q: GatherDescription | null) => {
+        if (current && q?.query_id === id) setFound(gatherChoice(q));
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [missing, id]);
+
+  const chosen = choices.find((c) => c.id === id);
+  const setArg = (name: string, arg: GatherArgument) => onChange(gatherValue(id, { ...args, [name]: arg }));
+
+  return (
+    <FieldLabel label={label} el="div">
+      <select
+        style={inputStyle}
+        value={id}
+        disabled={readOnly}
+        aria-label={tr("{label}: gather", { label })}
+        // A gather of its own takes arguments of its own.
+        onChange={(e) => onChange(e.currentTarget.value)}
+      >
+        <option value="">{tr("— None —")}</option>
+        {choices.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.title}
+          </option>
+        ))}
+        {id && !chosen ? <option value={id}>{id}</option> : null}
+      </select>
+      {chosen && chosen.arguments.length > 0 ? (
+        <fieldset style={{ border: 0, padding: 0, margin: "8px 0 0" }}>
+          <legend style={{ fontSize: 13, fontWeight: 600 }}>{tr("Filter the listing")}</legend>
+          {chosen.arguments.map((name) => (
+            <GatherArgumentInput
+              key={name}
+              name={name}
+              value={args[name] ?? ""}
+              itemFields={itemFields}
+              readOnly={readOnly}
+              onChange={(arg) => setArg(name, arg)}
+            />
+          ))}
+        </fieldset>
+      ) : null}
+    </FieldLabel>
+  );
+}
+
+/** One argument: a fixed value, or a field of this page's item. */
+function GatherArgumentInput(props: {
+  name: string;
+  value: GatherArgument;
+  itemFields: Choice[];
+  readOnly?: boolean;
+  onChange: (v: GatherArgument) => void;
+}) {
+  const { name, value, itemFields, readOnly, onChange } = props;
+  const fromField = typeof value === "object";
+  const field = fromField ? value.from.replace(/^item\./, "") : "";
+  const base = `pb-arg-${name}-${React.useId().replace(/:/g, "")}`;
+  return (
+    <div role="group" aria-labelledby={`${base}-name`} style={{ marginTop: 6 }}>
+      <div id={`${base}-name`} style={{ fontSize: 13 }}>
+        {tr("Filter by {label}", { label: humanize(name) })}
+      </div>
+      <label style={{ display: "inline-flex", gap: 4, marginRight: 12, fontSize: 13 }}>
+        <input
+          type="radio"
+          name={`${base}-source`}
+          checked={!fromField}
+          disabled={readOnly}
+          onChange={() => onChange("")}
+        />
+        {tr("A fixed value")}
+      </label>
+      <label style={{ display: "inline-flex", gap: 4, fontSize: 13 }}>
+        <input
+          type="radio"
+          name={`${base}-source`}
+          checked={fromField}
+          disabled={readOnly || itemFields.length === 0}
+          onChange={() => onChange({ from: `item.${itemFields[0]?.value ?? ""}` })}
+        />
+        {tr("From this page's field")}
+      </label>
+      {fromField ? (
+        <select
+          style={{ ...inputStyle, marginTop: 4 }}
+          aria-label={tr("Field for {label}", { label: humanize(name) })}
+          value={field}
+          disabled={readOnly}
+          onChange={(e) => onChange({ from: `item.${e.currentTarget.value}` })}
+        >
+          {itemFields.map((f) => (
+            <option key={f.value} value={f.value}>
+              {f.label}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          style={{ ...inputStyle, marginTop: 4 }}
+          aria-label={tr("Value for {label}", { label: humanize(name) })}
+          value={typeof value === "string" ? value : ""}
+          readOnly={readOnly}
+          onChange={(e) => onChange(e.currentTarget.value)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Pick an item by its title, of the field's content type or of one chosen here. */
+function ItemReferenceField(props: {
+  label: string;
   itemType?: string;
+  itemTypes: Choice[];
   value: string;
   onChange: (v: string) => void;
   readOnly?: boolean;
 }) {
-  const { label, target, itemType, value, onChange, readOnly } = props;
+  const { label, itemType, itemTypes, value, onChange, readOnly } = props;
   const [query, setQuery] = useState("");
-  const [choices, setChoices] = useState<Choice[]>([]);
+  const [choices, setChoices] = useState<Found[]>([]);
+  const [pickedType, setPickedType] = useState(itemType ?? itemTypes[0]?.value ?? "");
+  const searchType = itemType ?? pickedType;
 
-  useEffect(() => {
-    if (target === "gather") {
-      fetch("/api/v1/queries?per_page=500", { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : { data: [] }))
-        .then((page: { data: Array<{ query_id: string; label: string }> }) =>
-          setChoices(page.data.map((q) => ({ id: q.query_id, title: q.label }))),
-        )
-        .catch(() => setChoices([]));
-    }
-  }, [target]);
-
-  useEffect(() => {
-    if (target !== "item" || !itemType || query.length < 2) return;
-    const timer = setTimeout(() => {
-      const params = new URLSearchParams({ type: itemType, q: query, per_page: "10" });
-      fetch(`/api/v1/items/autocomplete?${params}`, { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : { data: [] }))
-        .then((page: { data: Choice[] }) => setChoices(page.data))
-        .catch(() => setChoices([]));
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [query, target, itemType]);
-
-  if (target === "gather") {
-    return (
-      <FieldLabel label={label} el="div">
-        <select
-          style={inputStyle}
-          value={value}
-          disabled={readOnly}
-          onChange={(e) => onChange(e.currentTarget.value)}
-        >
-          <option value="">{tr("— None —")}</option>
-          {choices.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.title}
-            </option>
-          ))}
-          {value && !choices.some((c) => c.id === value) ? <option value={value}>{value}</option> : null}
-        </select>
-      </FieldLabel>
-    );
-  }
+  useEffect(() => startItemSearch(searchType, query, setChoices), [query, searchType]);
 
   return (
     <FieldLabel label={label} el="div">
-      <input
-        style={inputStyle}
-        aria-label={tr("{label}: item id", { label })}
-        placeholder={tr("Item id")}
-        value={value}
-        readOnly={readOnly}
-        onChange={(e) => onChange(e.currentTarget.value.trim())}
-      />
-      {itemType ? (
+      {!itemType && itemTypes.length > 0 ? (
+        <select
+          style={inputStyle}
+          aria-label={tr("{label}: content type", { label })}
+          value={pickedType}
+          disabled={readOnly}
+          onChange={(e) => {
+            setPickedType(e.currentTarget.value);
+            setChoices([]);
+          }}
+        >
+          {itemTypes.map((t) => (
+            <option key={t.value} value={t.value}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+      ) : null}
+      {searchType ? (
         <>
           <input
             style={{ ...inputStyle, marginTop: 6 }}
@@ -415,6 +644,17 @@ function ReferenceField(props: {
           ) : null}
         </>
       ) : null}
+      <details style={{ marginTop: 6, fontSize: 12 }}>
+        <summary>{tr("Item id")}</summary>
+        <input
+          style={{ ...inputStyle, marginTop: 4 }}
+          aria-label={tr("{label}: item id", { label })}
+          placeholder={tr("Item id")}
+          value={value}
+          readOnly={readOnly}
+          onChange={(e) => onChange(e.currentTarget.value.trim())}
+        />
+      </details>
     </FieldLabel>
   );
 }
@@ -439,4 +679,10 @@ export async function renderPreview(
   });
   if (!response.ok) throw new Error(`preview failed: ${response.status}`);
   return response.json();
+}
+
+/** An argument's name as words: `tag_id` reads "Tag id". */
+export function humanize(name: string): string {
+  const words = name.replace(/_/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }

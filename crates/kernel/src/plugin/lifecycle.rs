@@ -163,9 +163,8 @@ async fn hold(state: &AppState, plugins: &[&str]) -> anyhow::Result<Held> {
         .await
         .context("failed to open the plugin lifecycle lock's connection")?;
     for plugin in plugins {
-        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-            .bind(format!("trovato.plugin_lifecycle.{plugin}"))
-            .execute(&mut conn)
+        let name = format!("trovato.plugin_lifecycle.{plugin}");
+        crate::db::wait_for_advisory_lock(&mut conn, &name)
             .await
             .context("failed to take the plugin lifecycle lock")?;
     }
@@ -339,8 +338,18 @@ async fn enable_taps(
 /// [`LifecycleError::EnableFailed`].
 ///
 /// Enabling an enabled plugin changes nothing and calls nothing.
+///
+/// It runs to its end on a task of its own even when the caller goes away, as a
+/// request does whose browser disconnects: dropped between two steps, it would
+/// leave a migration cut short, an index half built among them.
 pub async fn enable(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
-    locked(state, &[plugin], enable_held(state, plugin)).await
+    let (state, plugin) = (state.clone(), plugin.to_string());
+    let scope = tenant_scope::current();
+    let actor = crate::services::audit::AuditActor::current();
+    let run = async move { locked(&state, &[plugin.as_str()], enable_held(&state, &plugin)).await };
+    tokio::spawn(tenant_scope::within(scope, actor.scope(run)))
+        .await
+        .context("the enable did not finish")?
 }
 
 async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {

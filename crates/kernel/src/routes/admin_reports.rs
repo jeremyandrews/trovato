@@ -22,6 +22,7 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
 use serde::Serialize;
+use sqlx::{Postgres, QueryBuilder};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
@@ -31,10 +32,12 @@ use crate::cron::{
 };
 use crate::form::{FormElement, FormState, ProcessError, ValidationError};
 use crate::models::SiteConfig;
+use crate::models::role::{VIEW_AUDIT_LOG, permission_here};
 use crate::state::AppState;
 use crate::system_log::LogFilter;
 
 use super::admin_list::{ListQuery, PER_PAGE};
+use super::admin_trail::{Reader, Window};
 use super::helpers::{
     render_admin_template, render_error, render_server_error, require_any_permission,
     require_permission,
@@ -1443,15 +1446,114 @@ const TOOL_OUTCOMES: &[&str] = &[
 const TOOL_EFFECTS: &[&str] = &["read", "write", "destructive", "unknown"];
 const TOOL_CHANNELS: &[&str] = &["api", "mcp", "assistant", "site_ai", "form"];
 
+/// A row of the tools report.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct ToolRow {
+    created: i64,
+    tool: String,
+    effect: String,
+    channel: String,
+    user_name: Option<String>,
+    credential_kind: String,
+    outcome: String,
+    duration_ms: i64,
+    input: serde_json::Value,
+    /// The site it is of, where the report names one.
+    site_name: Option<String>,
+    /// Whether it shows a network administrator in place of a name.
+    by_network: bool,
+}
+
+/// What the tools report filters on.
+#[derive(Debug, Default)]
+struct ToolFilter {
+    tool: Option<String>,
+    effect: Option<String>,
+    channel: Option<String>,
+    outcome: Option<String>,
+    user: Option<String>,
+}
+
+impl ToolFilter {
+    fn push(&self, sql: &mut QueryBuilder<Postgres>, reader: &Reader) {
+        for (column, wanted) in [
+            (" AND r.tool = ", &self.tool),
+            (" AND r.effect = ", &self.effect),
+            (" AND r.channel = ", &self.channel),
+            (" AND r.outcome = ", &self.outcome),
+        ] {
+            if let Some(wanted) = wanted {
+                sql.push(column).push_bind(wanted.clone());
+            }
+        }
+        if let Some(user) = &self.user {
+            sql.push(" AND ")
+                .push(reader.actor_name())
+                .push(" ILIKE ")
+                .push_bind(format!("%{user}%"));
+        }
+    }
+}
+
+/// The statement that counts what `reader` has under `filter`, and names the
+/// tools a site's own rows are of, for its filter.
+fn tools_count_sql(reader: &Reader, filter: &ToolFilter) -> QueryBuilder<Postgres> {
+    let mut sql = QueryBuilder::new("SELECT COUNT(*), ");
+    match reader {
+        Reader::Site(site) => sql
+            .push("ARRAY(SELECT DISTINCT tool::text FROM tool_invocation WHERE tenant_id = ")
+            .push_bind(*site)
+            .push(")"),
+        Reader::Operator { .. } => sql.push("ARRAY[]::text[]"),
+    };
+    reader.push_from(&mut sql, "tool_invocation", filter.user.is_some());
+    filter.push(&mut sql, reader);
+    sql
+}
+
+/// The statement that reads one page of it, newest first.
+fn tools_page_sql(reader: &Reader, filter: &ToolFilter, window: Window) -> QueryBuilder<Postgres> {
+    let mut sql = QueryBuilder::new(format!(
+        "SELECT r.created, {} AS tool, r.effect, r.channel, {} AS user_name, r.credential_kind, \
+                r.outcome, r.duration_ms, {} AS input, {}",
+        match reader {
+            Reader::Site(_) => "r.tool",
+            Reader::Operator { .. } => "COALESCE(n.entity_id, r.tool)",
+        },
+        reader.actor_name(),
+        match reader {
+            Reader::Site(_) => "r.input",
+            Reader::Operator { .. } => "COALESCE(n.details, r.input)",
+        },
+        reader.site_columns(),
+    ));
+    reader.push_from(&mut sql, "tool_invocation", true);
+    filter.push(&mut sql, reader);
+    window.push(&mut sql, &[("r.created", true), ("r.id", true)]);
+    sql
+}
+
+/// The permission that opens the tools report here: `administer site`, as the
+/// status report's, and on a site's own host the site's `view site audit
+/// trail`.
+pub(super) fn tools_permission_here() -> &'static str {
+    let own = permission_here(VIEW_AUDIT_LOG);
+    if own == VIEW_AUDIT_LOG {
+        PERMISSION
+    } else {
+        own
+    }
+}
+
 /// GET /admin/reports/tools: what was asked of the site through the tool
-/// registry, by whom, through which surface, and how it ended. Takes
-/// `administer site`, as the status report does.
+/// registry, by whom, through which surface, and how it ended. On a site's own
+/// host, what was asked of that site ([`super::admin_trail`]).
 async fn tools_report(
     State(state): State<AppState>,
     session: Session,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_permission(&state, &session, tools_permission_here()).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -1465,31 +1567,50 @@ async fn tools_report(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    let mut tool_names: Vec<String> = crate::tools::registry()
-        .names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    tool_names.extend(state.plugin_tools().declared_names());
-    let filter = crate::tools::audit::Filter {
+    let reader = Reader::here(params.get("site"));
+    let mut tool_names = super::admin_trail::offered_tools(&state, &viewer);
+    let filter = ToolFilter {
+        // On a site a name not offered is looked for all the same, and nothing
+        // is found: passing it over would tell a tool of another site, which is
+        // offered to nobody here, from none.
         tool: params
             .get("tool")
             .map(|t| t.trim().to_string())
-            .filter(|t| tool_names.contains(t)),
+            .filter(|t| match &reader {
+                Reader::Site(_) => !t.is_empty() && t.len() <= 128,
+                Reader::Operator { .. } => tool_names.contains(t),
+            }),
         effect: pick("effect", TOOL_EFFECTS),
         channel: pick("channel", TOOL_CHANNELS),
         outcome: pick("outcome", TOOL_OUTCOMES),
         user: Some(query.q.trim().to_string()).filter(|q| !q.is_empty()),
     };
 
-    let (entries, total) =
-        match crate::tools::audit::list(state.db(), &filter, PER_PAGE, query.offset()).await {
-            Ok(found) => found,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to read the tool invocations");
-                return render_server_error("The tool invocations could not be read.");
-            }
-        };
+    let read = async {
+        let (total, called): (i64, Vec<String>) = tools_count_sql(&reader, &filter)
+            .build_query_as()
+            .fetch_one(state.db())
+            .await?;
+        let window = Window::of(&query, total);
+        let rows: Vec<ToolRow> = tools_page_sql(&reader, &filter, window)
+            .build_query_as()
+            .fetch_all(state.db())
+            .await?;
+        Ok::<_, sqlx::Error>((window.in_order(rows), total, called))
+    };
+    let (entries, total, called) = match read.await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the tool invocations");
+            return render_server_error("The tool invocations could not be read.");
+        }
+    };
+
+    if !called.is_empty() {
+        tool_names.extend(called);
+        tool_names.sort();
+        tool_names.dedup();
+    }
 
     let options = |values: &[&str]| -> Vec<(String, String)> {
         values
@@ -1498,6 +1619,39 @@ async fn tools_report(
             .collect()
     };
     let list = query.view(total, entries.len(), None);
+    let mut fields = vec![
+        (
+            "tool",
+            crate::form::FormElement::select(
+                tool_names.iter().map(|n| (n.clone(), n.clone())).collect(),
+            )
+            .title("Tool")
+            .placeholder("- Any -")
+            .default_value(filter.tool.clone().unwrap_or_default()),
+        ),
+        (
+            "effect",
+            crate::form::FormElement::select(options(TOOL_EFFECTS))
+                .title("Effect")
+                .placeholder("- Any -")
+                .default_value(filter.effect.clone().unwrap_or_default()),
+        ),
+        (
+            "channel",
+            crate::form::FormElement::select(options(TOOL_CHANNELS))
+                .title("Channel")
+                .placeholder("- Any -")
+                .default_value(filter.channel.clone().unwrap_or_default()),
+        ),
+        (
+            "outcome",
+            crate::form::FormElement::select(options(TOOL_OUTCOMES))
+                .title("Outcome")
+                .placeholder("- Any -")
+                .default_value(filter.outcome.clone().unwrap_or_default()),
+        ),
+    ];
+    fields.extend(reader.site_filter(&state));
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -1506,38 +1660,7 @@ async fn tools_report(
         "/admin/reports/tools",
         "Filter the tool invocations",
         "User contains",
-        vec![
-            (
-                "tool",
-                crate::form::FormElement::select(
-                    tool_names.iter().map(|n| (n.clone(), n.clone())).collect(),
-                )
-                .title("Tool")
-                .placeholder("- Any -")
-                .default_value(filter.tool.clone().unwrap_or_default()),
-            ),
-            (
-                "effect",
-                crate::form::FormElement::select(options(TOOL_EFFECTS))
-                    .title("Effect")
-                    .placeholder("- Any -")
-                    .default_value(filter.effect.clone().unwrap_or_default()),
-            ),
-            (
-                "channel",
-                crate::form::FormElement::select(options(TOOL_CHANNELS))
-                    .title("Channel")
-                    .placeholder("- Any -")
-                    .default_value(filter.channel.clone().unwrap_or_default()),
-            ),
-            (
-                "outcome",
-                crate::form::FormElement::select(options(TOOL_OUTCOMES))
-                    .title("Outcome")
-                    .placeholder("- Any -")
-                    .default_value(filter.outcome.clone().unwrap_or_default()),
-            ),
-        ],
+        fields,
     )
     .await
     {
@@ -1549,6 +1672,7 @@ async fn tools_report(
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("entries", &entries);
+    context.insert("names_sites", &reader.names_sites());
     context.insert("path", "/admin/reports/tools");
     render_admin_template(&state, &viewer, "admin/reports/tools.html", context).await
 }

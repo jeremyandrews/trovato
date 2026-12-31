@@ -21,6 +21,7 @@
             <thead>
                 <tr>
                     <th scope="col">{{ t(s="Time") }}</th>
+                    {% if names_sites %}<th scope="col">{{ t(s="Site") }}</th>{% endif %}
                     <th scope="col">{{ t(s="Tool") }}</th>
                     <th scope="col">{{ t(s="Effect") }}</th>
                     <th scope="col">{{ t(s="Channel") }}</th>
@@ -35,10 +36,11 @@
                 {% for entry in entries %}
                 <tr>
                     <th scope="row">{{ admin_time(ts=entry.created, seconds=true) }}</th>
+                    {% if names_sites %}<td>{% if entry.site_name %}{{ entry.site_name }}{% else %}{{ t(s="No site") }}{% endif %}</td>{% endif %}
                     <td>{{ entry.tool }}</td>
                     <td>{{ entry.effect }}</td>
                     <td>{{ entry.channel }}</td>
-                    <td>{% if entry.user_name %}{{ entry.user_name }}{% endif %}</td>
+                    <td>{% if entry.by_network %}{{ t(s="Network administrator") }}{% elif entry.user_name %}{{ entry.user_name }}{% endif %}</td>
                     <td>{{ entry.credential_kind }}</td>
                     <td>{{ entry.outcome }}</td>
                     <td>{{ entry.duration_ms }}</td>

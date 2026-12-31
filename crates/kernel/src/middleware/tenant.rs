@@ -168,6 +168,12 @@ impl TenantDirectory {
         self.map.read().sites.get(&tenant).cloned()
     }
 
+    /// Every site that has a domain, in no order: its name and machine name.
+    pub fn sites(&self) -> Vec<TenantContext> {
+        let sites = Arc::clone(&self.map.read().sites);
+        sites.values().cloned().collect()
+    }
+
     /// The install wide cache share, a percentage, as of the last reload.
     pub fn default_share(&self) -> u8 {
         match self.map.read().default_share {

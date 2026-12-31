@@ -34,7 +34,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "erased_account.user_id",
         action: Action::Keep,
-        reason: "The erasure ledger holds the bare id of a deleted account so a restored backup can be erased again; it names nothing else and expires with ERASURE_LEDGER_RETENTION_DAYS.",
+        reason: "The erasure ledger holds the bare id of a deleted account, with the site it was of, so a restored backup can be erased again; it names nothing else and expires with ERASURE_LEDGER_RETENTION_DAYS.",
     },
     Entry {
         column: "data_export_job.user_id",
@@ -85,6 +85,11 @@ pub const REGISTRY: &[Entry] = &[
         column: "api_tokens.user_id",
         action: Action::Cascade,
         reason: "The account owns this row through its foreign key.",
+    },
+    Entry {
+        column: "audit_network_actor.user_id",
+        action: Action::Nullify,
+        reason: "Who acted in a row a network administrator left on a site is forgotten with the account; the row stays or goes as any other of its kind.",
     },
     Entry {
         column: "audit_log.entity_id",
@@ -336,11 +341,17 @@ pub(crate) async fn plugin_rows(
 /// assessment (GDPR Article 6(1)(f) and Recital 49). Article 17(3)(e)
 /// applies where records are necessary for legal claims. These records
 /// remain personal data subject to the site's retention limit.
+///
+/// The rows of every site are handled alike, wherever the account acted, and
+/// so is what `audit_network_actor` keeps of a network administrator's rows on
+/// a site. The deletion's own row is written to the trail of `recorded_on`, the
+/// account's site, when that site keeps one: the other statements name no
+/// column that a disabled plugin's table may not have yet.
 pub(crate) async fn handle_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
     actor: Option<uuid::Uuid>,
-    record_delete: bool,
+    recorded_on: Option<uuid::Uuid>,
 ) -> anyhow::Result<(u64, u64)> {
     let present: bool = sqlx::query_scalar("SELECT to_regclass('public.audit_log') IS NOT NULL")
         .fetch_one(&mut **tx)
@@ -353,9 +364,20 @@ pub(crate) async fn handle_audit(
     ).bind(crate::models::tenant::DEFAULT_TENANT_ID).fetch_optional(&mut **tx).await?;
     match mode.as_deref().unwrap_or("pseudonymize") {
         "erase" => {
-            let removed = sqlx::query("DELETE FROM audit_log WHERE user_id = $1 OR (entity_type = 'user' AND entity_id = $2)")
-                .bind(id).bind(id.to_string()).execute(&mut **tx).await?.rows_affected();
-            Ok((0, removed))
+            let removed: i64 = sqlx::query_scalar(
+                "WITH gone AS (
+                   DELETE FROM audit_log WHERE user_id = $1 OR (entity_type = 'user' AND entity_id = $2)
+                     OR id IN (SELECT row_id FROM audit_network_actor WHERE user_id = $1)
+                   RETURNING id
+                 ), forgotten AS (
+                   DELETE FROM audit_network_actor WHERE row_id IN (SELECT id FROM gone)
+                 ) SELECT count(*) FROM gone",
+            )
+            .bind(id)
+            .bind(id.to_string())
+            .fetch_one(&mut **tx)
+            .await?;
+            Ok((0, u64::try_from(removed).unwrap_or_default()))
         }
         "pseudonymize" => {
             let candidate: [u8; 32] = rand::random();
@@ -366,6 +388,27 @@ pub(crate) async fn handle_audit(
                     .fetch_one(&mut **tx)
                     .await?;
             let hash = audit_pseudonym(&key, id)?;
+            // What the operator reads of a network administrator's row on a
+            // site. Where the account acted, the words the site's own row
+            // kept take the place of those that name it.
+            let network = sqlx::query(
+                "UPDATE audit_network_actor n SET
+                    entity_id = CASE WHEN a.entity_type = 'user' AND n.entity_id = $2 THEN $3
+                                     WHEN n.user_id = $1 THEN a.entity_id ELSE n.entity_id END,
+                    details = CASE WHEN n.user_id = $1 THEN a.details || jsonb_build_object('actor_hash',$3::text)
+                                   ELSE n.details - 'name' END,
+                    user_id = NULLIF(n.user_id, $1),
+                    ip_address = CASE WHEN n.user_id = $1 THEN '' ELSE n.ip_address END
+                 FROM audit_log a WHERE a.id = n.row_id AND n.row_id IN (
+                    SELECT row_id FROM audit_network_actor WHERE user_id = $1
+                    UNION SELECT id FROM audit_log WHERE entity_type = 'user' AND entity_id = $2)",
+            )
+            .bind(id)
+            .bind(id.to_string())
+            .bind(&hash)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
             let changed = sqlx::query(
                 "UPDATE audit_log SET
                     entity_id = CASE WHEN entity_type = 'user' AND entity_id = $2 THEN $3 ELSE entity_id END,
@@ -375,11 +418,22 @@ pub(crate) async fn handle_audit(
                     ip_address = CASE WHEN user_id = $1 THEN '' ELSE ip_address END
                  WHERE user_id = $1 OR (entity_type = 'user' AND entity_id = $2)",
             ).bind(id).bind(id.to_string()).bind(&hash).execute(&mut **tx).await?.rows_affected();
-            if record_delete {
-                sqlx::query("INSERT INTO audit_log (id, action, entity_type, entity_id, user_id) VALUES ($1,'delete','user',$2,$3)")
-                    .bind(uuid::Uuid::now_v7()).bind(hash).bind(actor).execute(&mut **tx).await?;
+            if let Some(site) = recorded_on {
+                super::audit::insert(
+                    &mut **tx,
+                    super::audit::NewRow {
+                        site,
+                        action: "delete",
+                        entity_type: "user",
+                        entity_id: &hash,
+                        user_id: actor,
+                        ip_address: "",
+                        details: &serde_json::json!({}),
+                    },
+                )
+                .await?;
             }
-            Ok((changed + u64::from(record_delete), 0))
+            Ok((changed.max(network) + u64::from(recorded_on.is_some()), 0))
         }
         other => anyhow::bail!("unknown account deletion audit handling {other}"),
     }
@@ -660,6 +714,9 @@ pub(crate) async fn erase(
         "UPDATE stage_deletion SET deleted_by=NULL WHERE deleted_by=$1",
         "UPDATE stage_publish SET user_id=NULL WHERE user_id=$1",
         "UPDATE tool_invocation SET user_id=NULL WHERE user_id=$1",
+        // What a tool call of a network administrator's on a site was asked,
+        // as the site's own row has it: without the words that name them.
+        "UPDATE audit_network_actor n SET user_id=NULL, details=t.input, entity_id=t.tool, credential_id=NULL, oauth_client_id=NULL, proposal_id=NULL FROM tool_invocation t WHERE t.id=n.row_id AND n.user_id=$1",
         "UPDATE tool_proposal SET decided_by=NULL WHERE decided_by=$1",
         "UPDATE ai_proposal SET resolved_by=NULL WHERE resolved_by=$1",
         "DELETE FROM ai_proposal WHERE user_id=$1",
@@ -679,18 +736,25 @@ pub(crate) async fn erase(
 pub const DEFAULT_LEDGER_RETENTION_DAYS: i64 = 400;
 
 /// Append a deleted account's id to the erasure ledger, inside the deleting
-/// transaction. The ledger holds the bare id and the time, nothing else.
+/// transaction. The ledger holds the bare id, the time and the site the
+/// account was of, nothing else. An account a replay erases again takes the
+/// site it was found on, which an older entry never named.
 ///
 /// # Errors
 ///
 /// Fails when the insert does, which rolls the deletion back with it: an
 /// erasure the ledger cannot record would not survive a restore.
-pub async fn record_erasure(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<()> {
+pub async fn record_erasure(
+    conn: &mut sqlx::PgConnection,
+    id: uuid::Uuid,
+    site: uuid::Uuid,
+) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO erased_account (user_id) VALUES ($1) \
-         ON CONFLICT (user_id) DO UPDATE SET erased_at = now()",
+        "INSERT INTO erased_account (user_id, tenant_id) VALUES ($1, $2) \
+         ON CONFLICT (user_id) DO UPDATE SET erased_at = now(), tenant_id = EXCLUDED.tenant_id",
     )
     .bind(id)
+    .bind(site)
     .execute(conn)
     .await?;
     Ok(())

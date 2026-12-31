@@ -5,7 +5,9 @@
 //! ([`super::admin_list`]): a text filter over the action, type, ID and user
 //! name, sortable columns and the shared pager. The rows are written by the
 //! write services through [`AuditTrail`](crate::services::audit::AuditTrail).
-//! Gated on the plugin, and on its `view audit log` permission.
+//! Gated on the plugin, and on its `view audit log` permission; on a site's own
+//! host, where it lists that site's rows alone ([`super::admin_trail`]), on
+//! `view site audit trail` instead.
 
 use std::collections::HashMap;
 
@@ -14,33 +16,29 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Serialize;
-use sqlx::AssertSqlSafe;
+use sqlx::{Postgres, QueryBuilder};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::models::role::{VIEW_AUDIT_LOG, permission_here};
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, PER_PAGE};
+use super::admin_list::{ListQuery, Sort};
+use super::admin_trail::{Reader, Window};
 use super::helpers::{render_admin_template, render_server_error, require_permission};
 
-/// The plugin's permission.
-const PERMISSION: &str = "view audit log";
-
-/// The audit log's sortable columns: key and SQL.
+/// The audit log's sortable columns: key and SQL, but for the user's, which is
+/// [`Reader::actor_name`].
 const AUDIT_SORTS: &[(&str, &str)] = &[
-    ("time", "a.created"),
-    ("user", super::admin_list::natural!("lower(u.name)")),
-    ("action", "a.action"),
-    ("type", "a.entity_type"),
+    ("time", "r.created"),
+    ("user", ""),
+    ("action", "r.action"),
+    ("type", "r.entity_type"),
 ];
 
 /// The shape of a UUID as text: an audited id is text, and is compared as the
 /// UUID it is, so the item is found by its key.
 const UUID_TEXT: &str = "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$";
-
-/// The text filter's condition, its pattern bound as `$1`.
-const AUDIT_FILTER_SQL: &str = " WHERE (a.action ILIKE $1 OR a.entity_type ILIKE $1 \
-     OR a.entity_id ILIKE $1 OR u.name ILIKE $1)";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -62,6 +60,70 @@ struct AuditRow {
     details: serde_json::Value,
     /// Whether `entity_id` is a content item, whose page the row links to.
     has_page: bool,
+    /// The site it is of, where the report names one.
+    site_name: Option<String>,
+    /// Whether it shows a network administrator in place of a name.
+    by_network: bool,
+}
+
+/// The statement that counts what `reader` has under the text filter `like`.
+fn count_sql(reader: &Reader, like: Option<&str>) -> QueryBuilder<Postgres> {
+    let mut sql = QueryBuilder::new("SELECT COUNT(*)");
+    reader.push_from(&mut sql, "audit_log", like.is_some());
+    push_filter(&mut sql, reader, like);
+    sql
+}
+
+/// The statement that reads one page of it.
+fn page_sql(
+    reader: &Reader,
+    like: Option<&str>,
+    sort: &Sort<'_>,
+    window: Window,
+) -> QueryBuilder<Postgres> {
+    let name = reader.actor_name();
+    let mut sql = QueryBuilder::new(format!(
+        "SELECT r.created, r.action, r.entity_type, {entity_id} AS entity_id, \
+                {user_id} AS user_id, {name} AS user_name, {ip} AS ip_address, \
+                {details} AS details, {site}, \
+                COALESCE(r.entity_type = 'item' AND (SELECT i.kind = 0 FROM item i \
+                 WHERE i.id = CASE WHEN r.entity_id ~ '{UUID_TEXT}' \
+                                   THEN r.entity_id::uuid END), false) AS has_page",
+        entity_id = reader.column("entity_id"),
+        user_id = reader.column("user_id"),
+        ip = reader.column("ip_address"),
+        details = reader.column("details"),
+        site = reader.site_columns(),
+    ));
+    reader.push_from(&mut sql, "audit_log", true);
+    push_filter(&mut sql, reader, like);
+    let by_name = format!("lower({name}) COLLATE trovato_natural");
+    // Ties: newest first, then the id; a sort by time needs only the id.
+    let by = match sort.key {
+        "time" => vec![(sort.sql, sort.desc), ("r.id", true)],
+        "user" => vec![(&*by_name, sort.desc), ("r.created", true), ("r.id", true)],
+        _ => vec![(sort.sql, sort.desc), ("r.created", true), ("r.id", true)],
+    };
+    window.push(&mut sql, &by);
+    sql
+}
+
+/// The text filter's condition.
+fn push_filter(sql: &mut QueryBuilder<Postgres>, reader: &Reader, like: Option<&str>) {
+    let Some(like) = like else { return };
+    let texts = [
+        "r.action".to_string(),
+        "r.entity_type".to_string(),
+        reader.column("entity_id"),
+        reader.actor_name(),
+    ];
+    for (n, text) in texts.iter().enumerate() {
+        sql.push(if n == 0 { " AND (" } else { " OR " })
+            .push(text)
+            .push(" ILIKE ")
+            .push_bind(like.to_string());
+    }
+    sql.push(")");
 }
 
 /// GET /admin/reports/audit
@@ -70,12 +132,7 @@ async fn audit_report(
     session: Session,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    // The audit log is the network's (it carries no `tenant_id` yet): a site
-    // host in `host` mode does not have one to show.
-    if crate::tenant_scope::on_site_host() {
-        return super::helpers::render_not_found();
-    }
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_permission(&state, &session, permission_here(VIEW_AUDIT_LOG)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -84,52 +141,26 @@ async fn audit_report(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(AUDIT_SORTS, ("time", true));
     let like = query.like();
-    let condition = if like.is_some() { AUDIT_FILTER_SQL } else { "" };
-    let n = usize::from(like.is_some());
+    let reader = Reader::here(params.get("site"));
 
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM audit_log a LEFT JOIN users u ON u.id = a.user_id{condition}"
-    );
-    let mut count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-    // Ties: newest first, then the id; a sort by time needs only the id.
-    let order_by = sort.order_by();
-    let ties = if order_by.starts_with("a.created ") {
-        "a.id DESC"
-    } else {
-        "a.created DESC, a.id DESC"
-    };
-    let list_sql = format!(
-        "SELECT a.created, a.action, a.entity_type, a.entity_id, a.user_id, \
-                u.name AS user_name, a.ip_address, a.details, \
-                (a.entity_type = 'item' AND EXISTS (SELECT 1 FROM item i \
-                 WHERE i.id = CASE WHEN a.entity_id ~ '{UUID_TEXT}' \
-                                   THEN a.entity_id::uuid END \
-                   AND i.kind = 0)) AS has_page \
-         FROM audit_log a LEFT JOIN users u ON u.id = a.user_id{condition} \
-         ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
-        n + 1,
-        n + 2
-    );
-    let mut list = sqlx::query_as::<_, AuditRow>(AssertSqlSafe(list_sql));
-    if let Some(like) = &like {
-        count = count.bind(like);
-        list = list.bind(like);
-    }
-
-    let total = match count.fetch_one(state.db()).await {
+    let total = match count_sql(&reader, like.as_deref())
+        .build_query_scalar::<i64>()
+        .fetch_one(state.db())
+        .await
+    {
         Ok(total) => total,
         Err(e) => {
             tracing::error!(error = %e, "failed to count the audit log");
             return render_server_error("The audit log could not be read.");
         }
     };
-    let rows = match list
-        .bind(PER_PAGE)
-        .bind(query.offset())
+    let window = Window::of(&query, total);
+    let rows = match page_sql(&reader, like.as_deref(), &sort, window)
+        .build_query_as::<AuditRow>()
         .fetch_all(state.db())
         .await
     {
-        Ok(rows) => rows,
+        Ok(rows) => window.in_order(rows),
         Err(e) => {
             tracing::error!(error = %e, "failed to read the audit log");
             return render_server_error("The audit log could not be read.");
@@ -145,7 +176,7 @@ async fn audit_report(
         "/admin/reports/audit",
         "Filter the audit log",
         "Action, type, ID or user contains",
-        Vec::new(),
+        reader.site_filter(&state).into_iter().collect(),
     )
     .await
     {
@@ -156,6 +187,7 @@ async fn audit_report(
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("entries", &rows);
+    context.insert("names_sites", &reader.names_sites());
     context.insert("path", "/admin/reports/audit");
     render_admin_template(&state, &viewer, "admin/reports/audit.html", context).await
 }

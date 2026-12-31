@@ -272,9 +272,7 @@ pub async fn import(
     // A connection of its own, closed on every way out of here, and the
     // site's lock with it: two imports of one site take turns.
     let mut db = pool.acquire().await?.detach();
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended('site_static:' || $1::text, 0))")
-        .bind(tenant)
-        .execute(&mut db)
+    crate::db::wait_for_advisory_lock(&mut db, &format!("site_static:{tenant}"))
         .await
         .context("failed to take the site's import lock")?;
     let held: Vec<(String, String, String)> =

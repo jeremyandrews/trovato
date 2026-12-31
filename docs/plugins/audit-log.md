@@ -15,9 +15,9 @@ There are no settings. The one screen is the report:
 
 - **Reports, Audit log** (`/admin/reports/audit`): the rows, newest first, with
   a filter over the action, type, id and user name, sortable columns and a
-  pager. It exists on a single site and on the main site of a hosted network;
-  on a hosted site's own address it answers 404, because the log is the
-  network's.
+  pager. On a hosted site's own address it lists what was done on that site. On
+  the main site of a hosted network it lists every site's rows, with a column
+  and a filter for the site.
 
 Two things the kernel decides for it:
 
@@ -25,17 +25,27 @@ Two things the kernel decides for it:
 - `CLIENT_IP_STORAGE` (`full`, the default, `truncated` or `none`) sets how much
   of each address is stored, here as everywhere else.
 
-An account's rows are included in its data export.
+An account's rows are included in its data export: on a hosted site's own
+address, the rows of that site. A network administrator's export, asked for on the
+main site, has the rows they left on every site.
+
+On a hosted network each row names its site. A row written before the network was
+upgraded to that has no site until cron finds one it is certain of, and until then
+only the network's operator sees it. What a network administrator does to a site is
+in that site's log as **Network administrator**, with no name and no address; the
+operator's own report, and a gather over `audit_log` on the main site, show who it was.
 
 ## Permissions
 
-- `view audit log`: open the audit log report.
+- `view audit log`: open the audit log report on a single site or on the main site.
+- `view site audit trail`: open it on a hosted site's own address. Every site's
+  `owner` role holds it. It opens the tool invocations report there too.
 
 ## With nothing configured
 
 It works at once with nothing to set: every change listed above is recorded
 from the moment the plugin is on, and nothing is visible to anyone without
-`view audit log`. A change made while it is off is not recorded, and is not
+one of the two permissions. A change made while it is off is not recorded, and is not
 filled in later. A change a plugin writes to a table directly, rather than
 through the kernel's own services, is never recorded. If writing a
 row fails, the error is logged and the change itself still goes ahead.

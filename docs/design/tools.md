@@ -207,7 +207,8 @@ recorded for every caller that is not an interactive browser session. A call to 
 tool that does not exist is a denial too: it is recorded with effect `unknown`
 and no input.
 Retention is site config (`tools.audit_retention_days`, default 90 days),
-pruned by cron. `/admin/reports/tools` lists and filters it. The existing
+pruned by cron. Each row names its site. `/admin/reports/tools` lists and filters
+it, on a hosted site's own host that site's rows alone (`view site audit trail`). The existing
 `AuditTrail` content history stays as it is.
 
 ## 6. Surfaces are projections

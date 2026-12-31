@@ -239,6 +239,57 @@ pub fn hold_until_cleanup<G: Send + 'static>(guard: G) {
     defer_cleanup(move || async move { drop(guard) });
 }
 
+/// The advisory key `name` stands for, as `hashtextextended` gives it.
+///
+/// # Panics
+///
+/// When the database cannot be asked.
+pub async fn key_of(conn: &mut sqlx::PgConnection, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+        .bind(name)
+        .fetch_one(conn)
+        .await
+        .expect("the lock's key")
+}
+
+/// Take the advisory lock `key` for the session of `conn`, asking until it is
+/// free.
+///
+/// Not `pg_advisory_lock`: a backend that waits in a statement holds a
+/// snapshot, and `CREATE INDEX CONCURRENTLY` waits for every older one. The
+/// audit log plugin builds an index so, when its tables are first made. A
+/// fixture that boots an app with the stock plugins, or makes a plugin's tables,
+/// while it holds a lock must be waited for like this, or two copies of one
+/// target on a fresh database (the flake gate) wait for each other for ever.
+///
+/// # Panics
+///
+/// When the database cannot be asked.
+pub async fn wait_for_key(conn: &mut sqlx::PgConnection, key: i64) {
+    ask_until_held(conn, "SELECT pg_try_advisory_lock($1)", key).await;
+}
+
+/// [`wait_for_key`], for the transaction open on `conn`: its end gives the
+/// lock back.
+///
+/// # Panics
+///
+/// When the database cannot be asked.
+pub async fn wait_for_key_in(conn: &mut sqlx::PgConnection, key: i64) {
+    ask_until_held(conn, "SELECT pg_try_advisory_xact_lock($1)", key).await;
+}
+
+async fn ask_until_held(conn: &mut sqlx::PgConnection, ask: &'static str, key: i64) {
+    while !sqlx::query_scalar::<_, bool>(ask)
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("ask for the advisory lock")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Hold `name` against every other process until the running test's cleanups
 /// have run: a PostgreSQL session advisory lock, on a connection of its own.
 ///
@@ -252,6 +303,7 @@ pub fn hold_until_cleanup<G: Send + 'static>(guard: G) {
 ///
 /// Call it before registering any cleanup that touches the guarded state:
 /// cleanups run last-registered-first, so the lock is released after them.
+/// It waits as [`wait_for_key`] does.
 ///
 /// # Panics
 ///
@@ -262,11 +314,8 @@ pub async fn hold_across_processes(db: &PgPool, name: &str) {
         .await
         .expect("a connection to hold the advisory lock on")
         .detach();
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-        .bind(name)
-        .execute(&mut conn)
-        .await
-        .expect("pg_advisory_lock");
+    let key = key_of(&mut conn, name).await;
+    wait_for_key(&mut conn, key).await;
     let name = name.to_owned();
     defer_cleanup(move || async move {
         // Closing the session would release the lock too; unlocking first
@@ -1570,7 +1619,7 @@ pub fn test_ip_for(username: &str) -> String {
 }
 
 /// Serializes the plugin migration below across tests, binaries and shards.
-const TRANSLATION_MIGRATION_LOCK: i64 = 0x_7A11_0000_0001;
+pub const TRANSLATION_MIGRATION_LOCK: i64 = 0x_7A11_0000_0001;
 
 /// Give `item` a translation into `language`, in place of one it has: the item
 /// beside its original that the kernel stores one as, made by the function of
@@ -1652,11 +1701,7 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
             // Held for the length of the transaction; the migration runs on its
             // own connection meanwhile, and any concurrent caller waits here.
             let mut guard = db.begin().await.expect("begin migration lock");
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(TRANSLATION_MIGRATION_LOCK)
-                .execute(&mut *guard)
-                .await
-                .expect("take migration lock");
+            wait_for_key_in(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
             let result =
                 trovato_kernel::plugin::migration::run_plugin_migrations(&db, plugin, &info, &dir)
                     .await;
@@ -2432,11 +2477,7 @@ pub async fn boot_with_plugins_enabled(
         .await
         .expect("connect to enable plugins for the boot");
     let mut lock = pool.acquire().await.expect("acquire the boot lock");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(BOOT_PLUGIN_LOCK)
-        .execute(&mut *lock)
-        .await
-        .expect("take the boot lock");
+    wait_for_key(&mut lock, BOOT_PLUGIN_LOCK).await;
     let mut before = Vec::new();
     for name in plugins {
         let status: Option<i16> =

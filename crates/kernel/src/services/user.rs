@@ -100,9 +100,14 @@ pub async fn reset_password_offline(pool: &PgPool, user_id: Uuid, password: &str
     audit
         .security_in(&mut tx, password_event(user_id, None, had_password, "cli"))
         .await?;
+    let site: Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     audit
-        .record(
+        .record_on(
+            site,
             "password",
             "user",
             user_id,
@@ -899,12 +904,12 @@ impl UserService {
             .await?;
         // A service account (`system`, `deleted user`, the anonymous marker) is
         // refused by what it is, read with the lock, never by its id.
-        let found: Option<Option<String>> =
-            sqlx::query_scalar("SELECT service_kind FROM users WHERE id=$1 FOR UPDATE")
+        let found: Option<(Option<String>, Uuid)> =
+            sqlx::query_as("SELECT service_kind, tenant_id FROM users WHERE id=$1 FOR UPDATE")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some(service) = found else {
+        let Some((service, site)) = found else {
             return Ok(false);
         };
         anyhow::ensure!(service.is_none(), "cannot delete a service account");
@@ -969,13 +974,13 @@ impl UserService {
             &mut tx,
             id,
             actor,
-            self.inner.audit.content_enabled(),
+            self.inner.audit.content_enabled_on(site).then_some(site),
         )
         .await?;
         let deleted = User::delete_row(&mut tx, id).await?;
         if deleted {
-            // The bare id, so a restored backup can be erased again.
-            super::user_erasure::record_erasure(&mut tx, id).await?;
+            // The id and its site, so a restored backup can be erased again.
+            super::user_erasure::record_erasure(&mut tx, id, site).await?;
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
             // references `users` with `ON DELETE SET NULL`, and by now the
             // account is gone, so an insert naming its id would fail the
