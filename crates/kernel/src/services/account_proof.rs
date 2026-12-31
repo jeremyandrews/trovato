@@ -139,8 +139,25 @@ pub fn accepted(standing: Standing) -> Vec<ProofKind> {
     }
 }
 
-/// How `user_id` stands where the request is, and a digest of its password,
-/// read on `conn`. `None` when the account is gone.
+/// What [`standing`] read of an account: how it stands, and what a proof given
+/// now is checked against and recorded with.
+#[derive(Debug, Clone)]
+pub struct Read {
+    /// How it stands.
+    pub standing: Standing,
+    /// The stored password hash, read in the same request as the rest: a
+    /// typed password is checked against it, never against a copy of the
+    /// account read earlier.
+    pass: String,
+    /// A digest of the password hash and of the confirmed app's secret.
+    account: String,
+    /// The ids of the passkeys that work here. Empty when an app decides.
+    working: Vec<String>,
+}
+
+/// How `user_id` stands where the request is, read on `conn`. `None` when the
+/// account is gone. A confirmed app decides the rule alone, so with one no
+/// passkey and no role is read.
 ///
 /// # Errors
 ///
@@ -149,7 +166,7 @@ pub async fn standing(
     conn: &mut PgConnection,
     user_id: Uuid,
     here: Here<'_>,
-) -> Result<Option<(Standing, String)>> {
+) -> Result<Option<Read>> {
     let pass: Option<String> = sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -157,24 +174,45 @@ pub async fn standing(
     let Some(pass) = pass else {
         return Ok(None);
     };
-    let app = UserTotp::find_confirmed(&mut *conn, user_id)
-        .await?
-        .is_some();
-    let passkey = match here.rp_id {
+    let app = UserTotp::find_confirmed(&mut *conn, user_id).await?;
+    let account = account_digest(&pass, app.as_ref().map(|a| a.secret.as_slice()));
+    let password = !pass.is_empty();
+    if app.is_some() {
+        let standing = Standing {
+            app: true,
+            required: false,
+            passkey: false,
+            password,
+        };
+        return Ok(Some(Read {
+            standing,
+            pass,
+            account,
+            working: Vec::new(),
+        }));
+    }
+    let working: Vec<String> = match here.rp_id {
         Some(rp_id) => WebauthnCredential::list_for_user(&mut *conn, user_id)
             .await?
-            .iter()
-            .any(|c| c.works_under(rp_id) && c.passkey().is_ok()),
-        None => false,
+            .into_iter()
+            .filter(|c| c.works_under(rp_id) && c.passkey().is_ok())
+            .map(|c| c.credential_id)
+            .collect(),
+        None => Vec::new(),
     };
     let required = Role::second_factor_required(&mut *conn, user_id, here.tenant).await?;
     let standing = Standing {
-        app,
+        app: false,
         required,
-        passkey,
-        password: !pass.is_empty(),
+        passkey: !working.is_empty(),
+        password,
     };
-    Ok(Some((standing, account_digest(&pass))))
+    Ok(Some(Read {
+        standing,
+        pass,
+        account,
+        working,
+    }))
 }
 
 /// The proofs `user` may choose from where the request is.
@@ -186,15 +224,20 @@ pub async fn accepted_for(state: &AppState, user_id: Uuid) -> Result<Option<Vec<
     let mut conn = state.db().acquire().await?;
     Ok(standing(&mut conn, user_id, state.factors_here())
         .await?
-        .map(|(standing, _)| accepted(standing)))
+        .map(|read| accepted(read.standing)))
 }
 
-/// A digest of the stored password hash, so that a change made with a proof
-/// can be refused when the password changed after it was given.
-fn account_digest(pass: &str) -> String {
+/// A digest of the stored password hash and of the confirmed app's sealed
+/// secret, so that a change made with a proof can be refused when the
+/// password changed, or the app was replaced, after it was given.
+fn account_digest(pass: &str, app: Option<&[u8]>) -> String {
     let mut digest = Sha256::new();
     digest.update(b"b674 account proof\0");
     digest.update(pass.as_bytes());
+    digest.update(b"\0");
+    if let Some(secret) = app {
+        digest.update(secret);
+    }
     hex::encode(digest.finalize())
 }
 
@@ -215,14 +258,29 @@ pub async fn signed_in_recently(session: &Session) -> bool {
     is_recent(at, chrono::Utc::now().timestamp())
 }
 
-/// What proved, and of which password: kept with a change that is finished in
-/// a later request, which [`still_accepted`] reads.
+/// Make this session's sign in no longer recent, after it removed a password
+/// or a passkey. An account left with neither takes a recent sign in as its
+/// proof, and a session that took them away has not shown the account is its
+/// owner's: it signs in again first.
+pub async fn forget_recent_sign_in(session: &Session) {
+    if let Err(e) = session.remove::<i64>(SESSION_SIGNED_IN_AT).await {
+        tracing::warn!(error = %e, "failed to forget when a session signed in");
+    }
+}
+
+/// What proved, and of which password, app and passkey: kept with a change
+/// that is finished in a later request, which [`still_accepted`] reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Proven {
     /// What was given.
     pub kind: ProofKind,
-    /// A digest of the password hash when it was given.
+    /// A digest of the password hash and of the app's secret when it was
+    /// given.
     account: String,
+    /// The passkey that was asserted, for a passkey proof: the change is
+    /// refused when that passkey is gone by the time it is stored.
+    #[serde(default)]
+    credential: Option<String>,
 }
 
 /// What was given as the proof. Every value is taken out of the request
@@ -449,21 +507,33 @@ pub async fn check(
     let given_kind = given.kind();
     let checked = check_inner(state, user, asking, given).await;
     if let Err(refused) = &checked {
-        let event = SecurityEvent::failure(SecurityEventKind::AccountProofRefused)
-            .user(user.id)
-            .ip(asking.ip)
-            .detail("reason", refused.reason())
-            .detail("purpose", asking.purpose.as_str())
-            .detail("proof", given_kind.map_or("none", ProofKind::as_str));
-        state.security_audit().emit(event).await;
-        tracing::info!(
-            user_id = %user.id,
-            purpose = asking.purpose.as_str(),
-            reason = refused.reason(),
-            "refused a proof that the account is its owner's"
-        );
+        record_refusal(state, user.id, asking, given_kind, refused).await;
     }
     checked
+}
+
+/// Record `refused` as the security event `account.proof_refused`, with its
+/// reason, the purpose and the kind of proof given, and never what was typed.
+pub async fn record_refusal(
+    state: &AppState,
+    user_id: Uuid,
+    asking: Asking<'_>,
+    given: Option<ProofKind>,
+    refused: &Refusal,
+) {
+    let event = SecurityEvent::failure(SecurityEventKind::AccountProofRefused)
+        .user(user_id)
+        .ip(asking.ip)
+        .detail("reason", refused.reason())
+        .detail("purpose", asking.purpose.as_str())
+        .detail("proof", given.map_or("none", ProofKind::as_str));
+    state.security_audit().emit(event).await;
+    tracing::info!(
+        user_id = %user_id,
+        purpose = asking.purpose.as_str(),
+        reason = refused.reason(),
+        "refused a proof that the account is its owner's"
+    );
 }
 
 async fn check_inner(
@@ -478,21 +548,21 @@ async fn check_inner(
     };
     let here = state.factors_here();
     let mut conn = state.db().acquire().await.map_err(|e| failed(e.into()))?;
-    let Some((standing, account)) = standing(&mut conn, user.id, here).await.map_err(failed)?
-    else {
+    let Some(read) = standing(&mut conn, user.id, here).await.map_err(failed)? else {
         return Err(Refusal::new(Why::Failed, &[]));
     };
     drop(conn);
-    let proofs = accepted(standing);
+    let proofs = accepted(read.standing);
     let refuse = |why| Refusal::new(why, &proofs);
-    let proven = |kind| Proven {
+    let proven = |kind, credential| Proven {
         kind,
-        account: account.clone(),
+        account: read.account.clone(),
+        credential,
     };
     let Some(kind) = given.kind() else {
         if proofs == [ProofKind::RecentSignIn] {
             return if signed_in_recently(asking.session).await {
-                Ok(proven(ProofKind::RecentSignIn))
+                Ok(proven(ProofKind::RecentSignIn, None))
             } else {
                 Err(refuse(Why::SignInAgain))
             };
@@ -502,8 +572,9 @@ async fn check_inner(
     if !proofs.contains(&kind) {
         return Err(refuse(required(state, user, &proofs).await));
     }
+    let mut asserted = None;
     match kind {
-        ProofKind::Password => check_password(state, user, asking, &given.password)
+        ProofKind::Password => check_password(state, user, asking, &read.pass, &given.password)
             .await
             .map_err(refuse)?,
         ProofKind::Code => check_code(state, user, asking, given.code.trim())
@@ -513,13 +584,14 @@ async fn check_inner(
             let Some(credential) = given.passkey else {
                 return Err(refuse(Why::Required));
             };
-            check_passkey(state, user, asking, &credential)
+            let id = check_passkey(state, user, asking, &credential)
                 .await
                 .map_err(refuse)?;
+            asserted = Some(id);
         }
         ProofKind::RecentSignIn => return Err(refuse(Why::Required)),
     }
-    Ok(proven(kind))
+    Ok(proven(kind, asserted))
 }
 
 /// Why a request without the proof the account gives is refused. Where that
@@ -589,16 +661,21 @@ async fn count_failure(state: &AppState, names: &[&str], ip: &str, kind: ProofKi
     }
 }
 
+/// Check `typed` against `pass`, the hash [`standing`] read, and not against
+/// `user.pass`: the account the request loaded may be a copy from before a
+/// password change, and the hash checked must be the one whose digest the
+/// proof records.
 async fn check_password(
     state: &AppState,
     user: &User,
     asking: Asking<'_>,
+    pass: &str,
     typed: &str,
 ) -> Result<(), Why> {
     count_attempt(state, user).await?;
     let names = [user.name.as_str()];
     refused_by_lock(state, &names, asking.ip).await?;
-    if user.verify_password(typed) {
+    if User::verify_against_hash(pass, typed) {
         return Ok(());
     }
     Err(count_failure(state, &names, asking.ip, ProofKind::Password).await)
@@ -659,7 +736,7 @@ async fn check_passkey(
     user: &User,
     asking: Asking<'_>,
     credential: &PublicKeyCredential,
-) -> Result<(), Why> {
+) -> Result<String, Why> {
     let wrong = Why::Wrong(ProofKind::Passkey);
     // Single use: taken before it is looked at, so a replay has nothing to
     // verify against.
@@ -687,6 +764,12 @@ async fn check_passkey(
     let Some(webauthn) = state.webauthn() else {
         return Err(Why::Unavailable);
     };
+    // Two requests that loaded the session before either saved it both hold
+    // the ceremony: the first to claim it in Redis is the one it proves.
+    if !claim_ceremony(state, &pending.nonce).await? {
+        tracing::warn!(user_id = %user.id, "a passkey proof ceremony was used twice");
+        return Err(wrong);
+    }
     let asserted_id = encode_credential_id(credential.raw_id.as_ref());
     let stored = WebauthnCredential::find_by_credential_id(state.db(), &asserted_id)
         .await
@@ -727,7 +810,33 @@ async fn check_passkey(
     if let Err(e) = stored.record_authentication(state.db(), &result).await {
         tracing::error!(error = %e, "failed to record a passkey proof");
     }
-    Ok(())
+    Ok(asserted_id)
+}
+
+/// Take the passkey proof ceremony `nonce` for this request, once for its
+/// whole life: `false` when another request took it. A ceremony with no nonce
+/// is none this server made.
+async fn claim_ceremony(state: &AppState, nonce: &str) -> Result<bool, Why> {
+    use crate::redis_conn::BoundedRedis;
+    if nonce.is_empty() {
+        return Ok(false);
+    }
+    let claimed = async {
+        let mut conn = state.redis().bounded_connection().await?;
+        let set: Option<String> = redis::cmd("SET")
+            .arg(format!("account_proof:ceremony:{nonce}"))
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(crate::services::webauthn::CEREMONY_TTL_SECS)
+            .query_async(&mut conn)
+            .await?;
+        anyhow::Ok(set.is_some())
+    };
+    claimed.await.map_err(|e| {
+        tracing::error!(error = %e, "failed to claim a passkey proof ceremony");
+        Why::Failed
+    })
 }
 
 /// Flag a passkey whose signature counter went back, and say so, as a sign in
@@ -762,8 +871,9 @@ async fn flag_regression(
 
 /// Whether `proven`, given earlier for a change to `user_id` that is stored
 /// now, would be accepted now: the account still takes that kind of proof (no
-/// app was turned on, no role began to require a factor), and its password
-/// is the one it had. On the transaction that holds
+/// app was turned on, no role began to require a factor), its password and
+/// its app are the ones it had, and the passkey that proved it is still one
+/// that works here. On the transaction that holds
 /// `second_factor::lock_account`, where the change is stored.
 ///
 /// # Errors
@@ -776,10 +886,18 @@ pub async fn still_accepted(
     session: &Session,
     proven: &Proven,
 ) -> Result<bool> {
-    let Some((standing, account)) = standing(conn, user_id, here).await? else {
+    let Some(read) = standing(conn, user_id, here).await? else {
         return Ok(false);
     };
-    if account != proven.account || !accepted(standing).contains(&proven.kind) {
+    if read.account != proven.account || !accepted(read.standing).contains(&proven.kind) {
+        return Ok(false);
+    }
+    if proven.kind == ProofKind::Passkey
+        && !proven
+            .credential
+            .as_ref()
+            .is_some_and(|id| read.working.contains(id))
+    {
         return Ok(false);
     }
     Ok(proven.kind != ProofKind::RecentSignIn || signed_in_recently(session).await)
@@ -927,7 +1045,7 @@ pub fn form_fields(
         }
     }
     if proofs == [ProofKind::RecentSignIn] && !recent {
-        form = form.attribute("data-sign-in-again", "true").element(
+        form = form.element(
             "proof_note",
             FormElement::markup(format!(
                 "<p class=\"notice notice--warn\" role=\"status\">{}</p>",

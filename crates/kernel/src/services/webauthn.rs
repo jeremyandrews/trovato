@@ -82,6 +82,10 @@ pub struct PendingProof {
     pub purpose: crate::services::account_proof::Purpose,
     /// The relying party id the passkeys offered work under.
     pub rp_id: String,
+    /// A random id, claimed once in Redis when the assertion is checked, so
+    /// that two requests holding one copy of the session cannot both use it.
+    #[serde(default)]
+    pub nonce: String,
 }
 
 /// An in-flight authentication ceremony, plus the kernel's own expiry stamp.

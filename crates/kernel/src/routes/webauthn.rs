@@ -439,6 +439,7 @@ pub struct ProofStartRequest {
 async fn proof_start(
     State(state): State<AppState>,
     session: Session,
+    axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     headers: HeaderMap,
     Json(body): Json<ProofStartRequest>,
 ) -> Response {
@@ -452,7 +453,7 @@ async fn proof_start(
     let failed = || {
         crate::error::AppError::with_status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not start passkey verification.",
+            crate::i18n::text("Could not start passkey verification.", &[]),
         )
         .into_response()
     };
@@ -460,7 +461,7 @@ async fn proof_start(
     let (Some(webauthn), Some(rp_id)) = (state.webauthn(), here.rp_id) else {
         return crate::error::AppError::with_status(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Passkeys are not available on this site.",
+            crate::i18n::text("Passkeys are not available on this site.", &[]),
         )
         .into_response();
     };
@@ -473,11 +474,18 @@ async fn proof_start(
         }
     };
     if !proofs.contains(&ProofKind::Passkey) {
-        return account_proof::Refusal {
+        let refused = account_proof::Refusal {
             why: account_proof::Why::Required,
             proofs,
-        }
-        .into_json();
+        };
+        let asking = account_proof::Asking {
+            session: &session,
+            purpose: body.purpose,
+            ip: &client_ip.0,
+        };
+        account_proof::record_refusal(&state, user.id, asking, Some(ProofKind::Passkey), &refused)
+            .await;
+        return refused.into_json();
     }
     let credentials = match WebauthnCredential::list_for_user(state.db(), user.id).await {
         Ok(credentials) => credentials,
@@ -504,6 +512,7 @@ async fn proof_start(
         user_id: user.id,
         purpose: body.purpose,
         rp_id: rp_id.to_string(),
+        nonce: Uuid::new_v4().simple().to_string(),
     };
     if let Err(e) = session.insert(SESSION_WEBAUTHN_PROOF, pending).await {
         tracing::error!(error = %e, "failed to store a passkey proof ceremony");
@@ -1156,6 +1165,7 @@ async fn revoke_credential(
                 .into_response()
         }
         Ok(Some(true)) => {
+            account_proof::forget_recent_sign_in(&session).await;
             info!(user_id = %user.id, credential = %id, "passkey revoked");
             Json(serde_json::json!({ "success": true })).into_response()
         }
@@ -1240,6 +1250,7 @@ async fn remove_password(
     if let Err(e) = session.cycle_id().await {
         warn!(error = %e, "failed to cycle session after going passwordless");
     }
+    account_proof::forget_recent_sign_in(&session).await;
 
     info!(user_id = %user.id, "account went passwordless");
 

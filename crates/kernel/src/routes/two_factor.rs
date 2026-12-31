@@ -424,16 +424,19 @@ async fn setup(
             ));
         }
     };
-    // With a factor on, no proof starts a setup: `start` refuses it below.
-    if !on {
-        let asking = account_proof::Asking {
-            session: &session,
-            purpose: Purpose::SetUpApp,
-            ip: &ip.0,
-        };
-        if let Err(refused) = account_proof::check(&state, &user, asking, given).await {
-            return setup_refused(&state, &session, &user, refused).await;
-        }
+    // With a factor on, nothing starts a setup. Answered here, and never by
+    // `start`: a factor removed after `is_on` read it would let `start` store
+    // a new secret for a request that gave no proof.
+    if on {
+        return render(&state, &session, &user, already_on()).await;
+    }
+    let asking = account_proof::Asking {
+        session: &session,
+        purpose: Purpose::SetUpApp,
+        ip: &ip.0,
+    };
+    if let Err(refused) = account_proof::check(&state, &user, asking, given).await {
+        return setup_refused(&state, &session, &user, refused).await;
     }
     let started = async {
         let site = SiteConfig::site_name_here(state.db()).await?;
@@ -444,9 +447,7 @@ async fn setup(
             super::admin_form::submitted(&state, &user, &form, &posted).await;
             Outcome::Started(setup)
         }
-        Ok(None) => Outcome::conflict(
-            "Two-factor authentication is already on. Turn it off before you set it up again.",
-        ),
+        Ok(None) => already_on(),
         Err(e) => {
             tracing::error!(error = %e, user_id = %user.id, "failed to start a two factor setup");
             return never_stored(render_server_error(
@@ -455,6 +456,13 @@ async fn setup(
         }
     };
     render(&state, &session, &user, outcome).await
+}
+
+/// The answer to a setup on an account whose factor is on.
+fn already_on() -> Outcome {
+    Outcome::conflict(
+        "Two-factor authentication is already on. Turn it off before you set it up again.",
+    )
 }
 
 /// The page that answers a setup whose proof was refused: the reason at the

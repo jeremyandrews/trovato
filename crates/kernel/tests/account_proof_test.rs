@@ -64,15 +64,6 @@ async fn signed_in(account: &Account) -> Browser {
     browser
 }
 
-/// The page's CSRF token, from the passkeys page.
-async fn token(browser: &mut Browser) -> String {
-    let page = browser.get("/user/passkeys").await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
-    let marker = r#"name="csrf-token" content=""#;
-    let from = page.html.find(marker).unwrap() + marker.len();
-    page.html[from..].split('"').next().unwrap().to_string()
-}
-
 /// A JSON request with `token` as its CSRF token.
 fn json_request(path: &str, token: &str, body: &Value) -> Request<Body> {
     Request::post(path)
@@ -85,7 +76,7 @@ fn json_request(path: &str, token: &str, body: &Value) -> Request<Body> {
 
 /// Post `body` to `path` as JSON, with a token of the page's.
 async fn post_json_with_token(browser: &mut Browser, path: &str, body: Value) -> Answer {
-    let token = token(browser).await;
+    let token = page_token(browser).await;
     browser.send(json_request(path, &token, &body)).await
 }
 
@@ -122,19 +113,6 @@ async fn register_with(browser: &mut Browser, body: Value) -> Passkey {
     let (passkey, done) = finish(browser, &started).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.html);
     passkey
-}
-
-/// The assertion `passkey` gives to a proof ceremony for `purpose`.
-async fn passkey_proof(browser: &mut Browser, passkey: &mut Passkey, purpose: &str) -> Value {
-    let started = post_json_with_token(browser, PROOF, json!({"purpose": purpose})).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.html);
-    let assertion = passkey
-        .do_authentication(
-            relying_party(browser.app),
-            serde_json::from_value(started.json()["options"].clone()).unwrap(),
-        )
-        .unwrap();
-    serde_json::to_value(assertion).unwrap()
 }
 
 /// The answer is the refusal `code`, offering `proofs`.
@@ -219,6 +197,17 @@ fn set_up(answer: &Answer) {
 fn not_set_up(answer: &Answer) {
     assert!(answer.status.is_client_error(), "{}", answer.html);
     assert!(!answer.html.contains("two-factor-key"), "{}", answer.html);
+}
+
+/// `assertion` with one character of its signature changed, so that it no
+/// longer verifies.
+fn forged(mut assertion: Value) -> Value {
+    let signature = assertion["response"]["signature"].as_str().unwrap();
+    let mut chars: Vec<char> = signature.chars().collect();
+    let at = chars.len() / 2;
+    chars[at] = if chars[at] == 'A' { 'B' } else { 'A' };
+    assertion["response"]["signature"] = json!(chars.into_iter().collect::<String>());
+    assertion
 }
 
 fn encoded(value: &Value) -> String {
@@ -333,23 +322,15 @@ fn an_account_whose_role_requires_its_passkey_adds_one_with_a_passkey() {
             "proof_required",
             &["passkey"],
         );
-        // A passkey that is not one of the account's.
-        let mut stranger = WebauthnAuthenticator::new(SoftPasskey::new(true));
-        let options = post_json_with_token(&mut browser, PROOF, json!({"purpose": "add_passkey"}))
-            .await
-            .json()["options"]
-            .clone();
-        let forged = stranger.do_authentication(
-            relying_party(account.app),
-            serde_json::from_value(options).unwrap(),
+        // An assertion of the account's passkey whose signature does not
+        // verify.
+        let proof = passkey_proof(&mut browser, &mut first, "add_passkey").await;
+        refused(
+            &start_with(&mut browser, json!({"passkey": forged(proof)})).await,
+            "proof_wrong",
+            &["passkey"],
         );
-        if let Ok(forged) = forged {
-            refused(
-                &start_with(&mut browser, json!({"passkey": forged})).await,
-                "proof_wrong",
-                &["passkey"],
-            );
-        }
+        assert_eq!(passkeys(&account).await, 1);
         let proof = passkey_proof(&mut browser, &mut first, "add_passkey").await;
         register_with(&mut browser, json!({"passkey": proof})).await;
         assert_eq!(passkeys(&account).await, 2);
@@ -509,7 +490,7 @@ fn a_code_proves_one_start() {
         account.forget_attempts().await;
         let next = factor.code(1);
         let (mut a, mut b) = (browser.clone(), browser.clone());
-        let (ta, tb) = (token(&mut a).await, token(&mut b).await);
+        let (ta, tb) = (page_token(&mut a).await, page_token(&mut b).await);
         let body = json!({"code": next});
         let (ra, rb) = tokio::join!(
             a.send(json_request(START, &ta, &body)),
@@ -1076,9 +1057,9 @@ fn linking_a_provider_asks_for_the_proof() {
         let mut browser = signed_in(&account).await;
         let page = browser.get("/user/linked-accounts").await;
         assert_eq!(page.status, StatusCode::OK, "{}", page.html);
-        let form = common::form_in(&page.html, "external_link").unwrap();
+        let form = common::form_in(&page.html, "user_external_link").unwrap();
         assert!(form.contains(r#"name="current_password""#), "{form}");
-        let fields = common::form_fields(&page.html, "external_link");
+        let fields = common::form_fields(&page.html, "user_external_link");
         let answer = browser
             .post(
                 "/user/linked-accounts",
@@ -1092,7 +1073,7 @@ fn linking_a_provider_asks_for_the_proof() {
             answer.html
         );
         let page = browser.get("/user/linked-accounts").await;
-        let fields = common::form_fields(&page.html, "external_link");
+        let fields = common::form_fields(&page.html, "user_external_link");
         let answer = browser
             .post(
                 "/user/linked-accounts",
@@ -1106,6 +1087,28 @@ fn linking_a_provider_asks_for_the_proof() {
         let page = answer.html.replace("&#x2F;", "/");
         assert!(page.contains("/authorize?"), "{page}");
         assert_eq!(account.events(REFUSED).await[0]["purpose"], "link_provider");
+
+        // The link form is an account form: no plugin alters it, and what a
+        // form tap or an AJAX trigger is handed of it holds neither the
+        // password nor the code it asks for.
+        let with_app = Account::new("b674_link_app").await;
+        let mut browser = signed_in(&with_app).await;
+        with_app.enrol().await;
+        let page = browser.get("/user/linked-accounts").await;
+        let form = common::form_in(&page.html, "user_external_link").unwrap();
+        assert!(form.contains(r#"name="code""#), "{form}");
+        let build_id = common::input_value_in(form, "_form_build_id").unwrap();
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM form_state_cache WHERE form_build_id = $1")
+                .bind(&build_id)
+                .fetch_one(&with_app.app.db)
+                .await
+                .unwrap();
+        assert_eq!(state["form_id"], "user_external_link", "{state}");
+        let heard = state["rendered_fields"].as_array().unwrap();
+        for secret in ["code", "current_password", "passkey_proof"] {
+            assert!(!heard.contains(&json!(secret)), "{secret}: {state}");
+        }
     });
 }
 
@@ -1170,17 +1173,244 @@ fn the_password_and_the_mail_address_stay_out_of_an_open_sessions_reach() {
     });
 }
 
+/// The ids of `account`'s passkeys, oldest first.
+async fn passkey_ids(account: &Account) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at")
+        .bind(account.id)
+        .fetch_all(&account.app.db)
+        .await
+        .unwrap()
+}
+
+/// Remove the passkey `id` from the account `browser` is signed in to.
+async fn revoke(browser: &mut Browser, id: Uuid) -> Answer {
+    post_json_with_token(browser, &format!("/user/passkeys/{id}/revoke"), json!({})).await
+}
+
+/// A session that removes the password, and then the passkeys, has left the
+/// account with nothing but a recent sign in to prove it with, and it is no
+/// longer one: each removal forgets when the session signed in.
+#[test]
+fn removing_the_password_and_the_passkeys_is_no_way_to_a_recent_sign_in() {
+    run_test(async {
+        let account = Account::new("b674_strip").await;
+        let mut browser = signed_in(&account).await;
+        register_with(&mut browser, json!({"current_password": PASSWORD})).await;
+        // Recovery codes are the path that lets the password go.
+        let made = post_json_with_token(
+            &mut browser,
+            "/user/recovery-codes/generate",
+            json!({"current_password": PASSWORD}),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.html);
+        let removed = post_json_with_token(&mut browser, "/user/password/remove", json!({})).await;
+        assert_eq!(removed.status, StatusCode::OK, "{}", removed.html);
+        assert!(!browser.record().await.contains_key(SIGNED_IN_AT));
+
+        // Even had the session signed in a moment before, removing the
+        // passkey forgets it.
+        sign_in_was(&browser, Some(0)).await;
+        let id = passkey_ids(&account).await[0];
+        let revoked = revoke(&mut browser, id).await;
+        assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.html);
+        assert_eq!(passkeys(&account).await, 0);
+        assert!(!browser.record().await.contains_key(SIGNED_IN_AT));
+
+        refused(
+            &start_with(&mut browser, json!({})).await,
+            "sign_in_again",
+            &["recent_sign_in"],
+        );
+        not_set_up(&setup_with(&mut browser, "").await);
+        assert!(!has_app_setup(&account).await);
+        assert_eq!(passkeys(&account).await, 0);
+    });
+}
+
+/// The password is checked against the hash read with the rest of the
+/// account, not against a copy of the account loaded earlier: once the
+/// password has changed, the old one proves nothing, even where the account
+/// is still cached with it.
+#[test]
+fn a_password_changed_behind_a_cached_account_proves_only_the_new_one() {
+    run_test(async {
+        const NEW: &str = "Another-b674-pass-1234";
+        let account = Account::new("b674_stale").await;
+        let mut browser = signed_in(&account).await;
+        // The session's account is cached with the old hash.
+        assert_eq!(browser.get("/user/passkeys").await.status, StatusCode::OK);
+        let donor = common::username("b674_donor");
+        account
+            .app
+            .create_test_user(&donor, NEW, &format!("{donor}@test.local"))
+            .await;
+        let donor_id = common::user_id_of(account.app, &donor).await;
+        let db = account.app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(donor_id)
+                .execute(&db)
+                .await;
+        });
+        sqlx::query("UPDATE users SET pass = (SELECT pass FROM users WHERE id = $2) WHERE id = $1")
+            .bind(account.id)
+            .bind(donor_id)
+            .execute(&account.app.db)
+            .await
+            .unwrap();
+
+        refused(
+            &start_with(&mut browser, json!({"current_password": PASSWORD})).await,
+            "proof_wrong",
+            &["password"],
+        );
+        account.forget_attempts().await;
+        register_with(&mut browser, json!({"current_password": NEW})).await;
+        assert_eq!(passkeys(&account).await, 1);
+    });
+}
+
+/// With an app on, a setup is refused before anything is stored, whatever is
+/// posted: no new secret, and the confirmed one untouched.
+#[test]
+fn a_setup_with_an_app_on_stores_nothing() {
+    run_test(async {
+        let account = Account::new("b674_setup_on").await;
+        let mut browser = signed_in(&account).await;
+        // The form is drawn before the app is turned on, and sent after.
+        let page = browser.get(TWO_FACTOR).await;
+        let fields = common::form_fields(&page.html, SETUP_FORM);
+        account.enrol().await;
+        let before: Vec<u8> = sqlx::query_scalar("SELECT secret FROM user_totp WHERE user_id = $1")
+            .bind(account.id)
+            .fetch_one(&account.app.db)
+            .await
+            .unwrap();
+        let answer = browser
+            .post(SETUP, format!("{fields}&current_password={PASSWORD}"))
+            .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.html);
+        assert!(!answer.html.contains("two-factor-key"), "{}", answer.html);
+        let after: Vec<(Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT secret, confirmed_at IS NOT NULL FROM user_totp WHERE user_id = $1",
+        )
+        .bind(account.id)
+        .fetch_all(&account.app.db)
+        .await
+        .unwrap();
+        assert_eq!(after, vec![(before, true)]);
+    });
+}
+
+/// One passkey assertion proves one start: of two sent at once, each with a
+/// CSRF token of its own, one is refused.
+#[test]
+fn one_passkey_assertion_proves_one_of_two_starts_at_once() {
+    run_test(async {
+        let account = Account::new("b674_assert_once").await;
+        let mut browser = signed_in(&account).await;
+        let mut passkey = register_with(&mut browser, json!({"current_password": PASSWORD})).await;
+        let proof = passkey_proof(&mut browser, &mut passkey, "add_passkey").await;
+        let (mut a, mut b) = (browser.clone(), browser.clone());
+        let (ta, tb) = (page_token(&mut a).await, page_token(&mut b).await);
+        let body = json!({"passkey": proof});
+        let (ra, rb) = tokio::join!(
+            a.send(json_request(START, &ta, &body)),
+            b.send(json_request(START, &tb, &body)),
+        );
+        let ok = [&ra, &rb]
+            .iter()
+            .filter(|r| r.status == StatusCode::OK)
+            .count();
+        assert_eq!(ok, 1, "{} / {}", ra.html, rb.html);
+        assert!(
+            [&ra, &rb].iter().any(|r| r.json()["code"] == "proof_wrong"),
+            "{} / {}",
+            ra.html,
+            rb.html
+        );
+    });
+}
+
+/// The proof recorded at the start names what gave it: a passkey removed, or
+/// an app replaced, before the finish refuses the passkey even though the
+/// account still has another of the same kind.
+#[test]
+fn the_passkey_or_app_that_proved_must_still_be_there_at_the_finish() {
+    run_test(async {
+        let account = Account::new("b674_same_one").await;
+        let mut browser = signed_in(&account).await;
+        let mut first = register_with(&mut browser, json!({"current_password": PASSWORD})).await;
+        register_with(&mut browser, json!({"current_password": PASSWORD})).await;
+        let proof = passkey_proof(&mut browser, &mut first, "add_passkey").await;
+        let started = start_with(&mut browser, json!({"passkey": proof})).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.html);
+        let first_id = passkey_ids(&account).await[0];
+        assert_eq!(revoke(&mut browser, first_id).await.status, StatusCode::OK);
+        let (_, done) = finish(&mut browser, &started).await;
+        assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.html);
+        assert_eq!(done.json()["code"], "proof_no_longer_accepted");
+        assert_eq!(passkeys(&account).await, 1);
+
+        let factor = account.enrol().await;
+        let started = start_with(&mut browser, json!({"code": factor.code(0)})).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.html);
+        // Another app in its place: a new sealed secret.
+        account
+            .sql("UPDATE user_totp SET secret = secret || '\\x00'::bytea WHERE user_id = $1")
+            .await;
+        let (_, done) = finish(&mut browser, &started).await;
+        assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.html);
+        assert_eq!(done.json()["code"], "proof_no_longer_accepted");
+        assert_eq!(passkeys(&account).await, 1);
+    });
+}
+
+/// Asking for a passkey proof on an account that may not give one is refused
+/// as every other proof is: a security event with the reason and the purpose.
+#[test]
+fn a_passkey_proof_an_account_may_not_give_is_a_security_event() {
+    run_test(async {
+        let account = Account::new("b674_proof_start").await;
+        let mut browser = signed_in(&account).await;
+        refused(
+            &post_json_with_token(&mut browser, PROOF, json!({"purpose": "set_up_app"})).await,
+            "proof_required",
+            &["password"],
+        );
+        let events = account.events(REFUSED).await;
+        let event = events.last().unwrap();
+        assert_eq!(event["reason"], "proof_required", "{event}");
+        assert_eq!(event["purpose"], "set_up_app", "{event}");
+        assert_eq!(event["proof"], "passkey", "{event}");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Nothing typed is kept
 // ---------------------------------------------------------------------------
 
-/// Everything logged by this test binary, at every level.
+/// Everything logged by this test binary, at every level, while `on` is set:
+/// the one test that reads it turns it off when it is done, and nothing more
+/// is kept for the rest of the binary.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+struct Captured(Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>);
+
+impl Captured {
+    fn on(&self, on: bool) {
+        self.1.store(on, std::sync::atomic::Ordering::SeqCst);
+        if !on {
+            *self.0.lock().unwrap() = Vec::new();
+        }
+    }
+}
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1200,12 +1430,27 @@ fn a_typed_password_or_code_is_kept_nowhere() {
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("one subscriber per test binary");
+    logs.on(true);
+    let capture = logs.clone();
     run_test(async move {
+        let provider = Provider::start(false).await;
         let account = Account::new("b674_leak").await;
         let mut browser = signed_in(&account).await;
         let wrong_password = format!("Wrong-{}", Uuid::new_v4().simple());
         start_with(&mut browser, json!({"current_password": wrong_password})).await;
         setup_with(&mut browser, &format!("&current_password={wrong_password}")).await;
+        let page = browser.get("/user/linked-accounts").await;
+        let fields = common::form_fields(&page.html, "user_external_link");
+        let linked = browser
+            .post(
+                "/user/linked-accounts",
+                format!(
+                    "{fields}&action=link&choice={}&current_password={wrong_password}",
+                    provider.key
+                ),
+            )
+            .await;
+        assert_eq!(linked.status, StatusCode::UNPROCESSABLE_ENTITY);
         account.forget_attempts().await;
         register_with(&mut browser, json!({"current_password": PASSWORD})).await;
         let factor = account.enrol().await;
@@ -1257,4 +1502,5 @@ fn a_typed_password_or_code_is_kept_nowhere() {
             }
         }
     });
+    capture.on(false);
 }

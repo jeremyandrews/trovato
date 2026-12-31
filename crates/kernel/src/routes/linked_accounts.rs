@@ -28,6 +28,13 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
     render(&state, &session, &user, &[]).await
 }
 
+/// The id of the form that does `action`. An account form (`user_`), so that
+/// a plugin's alteration of it is discarded and no form tap, AJAX trigger
+/// included, hears the password or code the link form asks for.
+fn form_id(action: &str) -> String {
+    format!("user_external_{action}")
+}
+
 /// The page for `user`, with `link_errors` on the form that links a provider.
 ///
 /// Linking asks for the proof the account gives (`services::account_proof`,
@@ -76,7 +83,7 @@ async fn render(
         if options.is_empty() {
             continue;
         }
-        let mut form = Form::new(format!("external_{action}"))
+        let mut form = Form::new(form_id(action))
             .action(PATH)
             .element("action", FormElement::hidden().default_value(action))
             .element(
@@ -122,20 +129,14 @@ pub(super) async fn change(
         return failure(&state, &ip.0).await;
     }
     let viewer = helpers::user_context_for(&state, &user).await;
-    let validated = match admin_form::check_as(
-        &state,
-        &session,
-        &viewer,
-        &posted,
-        &format!("external_{action}"),
-        vec![],
-    )
-    .await
-    {
-        Ok(form) => form,
-        Err(Err(response)) => return response,
-        Err(Ok(_)) => return helpers::render_error("Submit the linked accounts form again."),
-    };
+    let validated =
+        match admin_form::check_as(&state, &session, &viewer, &posted, &form_id(action), vec![])
+            .await
+        {
+            Ok(form) => form,
+            Err(Err(response)) => return response,
+            Err(Ok(_)) => return helpers::render_error("Submit the linked accounts form again."),
+        };
     let choice = posted.get("choice").unwrap_or_default();
     if action == "link" {
         let asking = account_proof::Asking {
