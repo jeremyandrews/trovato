@@ -4475,7 +4475,9 @@ fn a_form_whose_state_was_not_read_clears_no_link() {
         let s = Linked::new(app, json!([]), &more).await;
         let own = format!("/comment/{}/edit", s.comment);
         let moderate = format!("/admin/content/comments/{}/edit", s.comment);
-        // A policy hides the state of one form from the first read of it.
+        // A policy hides the state of one form from the first read of it, on the one
+        // table every copy of this test has.
+        common::hold_across_processes(&app.db, "comment_fields_test form state").await;
         let name = format!("p10_{}", Uuid::now_v7().simple());
         let run = async |sql: String| {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))

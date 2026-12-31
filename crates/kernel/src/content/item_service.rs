@@ -7884,7 +7884,6 @@ impl ItemService {
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
-
     /// **Refused, not silently dropped.** A client whose field is quietly
     /// discarded is told its save succeeded when part of it was thrown away. On
     /// the HTML forms a field the user may not edit is never rendered as an
