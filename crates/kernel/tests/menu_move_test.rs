@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
+use tokio::sync::OnceCell;
 use trovato_kernel::config::Config;
 use trovato_kernel::config_storage::yaml::{ConfigOpResult, export_config, import_config};
 use trovato_kernel::config_storage::{ConfigStorage, DirectConfigStorage};
@@ -33,7 +34,7 @@ use trovato_kernel::stage::review::resolution_from;
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
-use trovato_test_utils::ScratchDb;
+use trovato_test_utils::{ScratchDb, ScratchRun};
 use uuid::Uuid;
 
 /// What the move's file names hold, after the version.
@@ -77,11 +78,27 @@ async fn migrations_before(version: Option<i64>) -> Migrator {
     migrator
 }
 
+/// This process's run and its database from before the move, which each test copies:
+/// the migrations up to there take most of a test's time.
+static BEFORE: OnceCell<(ScratchRun, String)> = OnceCell::const_new();
+
 /// A database as the release before the move left it, with no link, and with
 /// Italian beside English.
 async fn before_the_move(label: &str) -> ScratchDb {
     trovato_test_utils::env::load_dotenv();
     log();
+    let (run, template) = BEFORE
+        .get_or_init(|| async {
+            let run = ScratchRun::begin_scratch_run().await;
+            let db = make_before_the_move(&run.scratch_label("before")).await;
+            (run, db.keep_until_exit().await)
+        })
+        .await;
+    ScratchDb::create_from_template(&run.scratch_label(label), template).await
+}
+
+/// The database [`before_the_move`] copies.
+async fn make_before_the_move(label: &str) -> ScratchDb {
     let db = ScratchDb::create(label).await;
     migrations_before(move_versions().first().copied())
         .await
@@ -1471,23 +1488,33 @@ async fn an_old_set_imports_into_what_the_move_made() {
     }
 }
 
-/// An import takes a menu of more links than a screen would, with a warning, and
-/// one of them can be changed afterwards.
+/// An import takes a menu past the number of links a screen would stop at, with a
+/// warning, and one of them can be changed afterwards. All but the last few are
+/// there already: storing ten thousand from files says no more and takes minutes.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_takes_a_menu_of_more_links_than_a_screen_does() {
     const LINKS: usize = 10_003;
+    const STORED: usize = 9_999;
     let db = common::migrated_db::migrated_scratch_db("bg15u_many").await;
     let pool = db.pool();
     let rows: Vec<Row> = (0..LINKS)
         .map(|n| link("many", &format!("/many/{n}"), &format!("Many {n}")))
         .collect();
+    let stored: Vec<_> = rows[..STORED]
+        .iter()
+        .map(|row| common::menu_links::Link {
+            id: row.link.id,
+            ..common::menu_links::Link::new(row.tenant, "many", &row.link.path, &row.link.title)
+        })
+        .collect();
+    common::menu_links::put(pool, &stored).await;
     let dir = tempfile::tempdir().unwrap();
-    for row in &rows {
+    for row in &rows[STORED..] {
         let name = format!("menu_link.{}.yml", row.link.id);
         write(dir.path(), &name, &json!(row.link));
     }
     let done = import(pool, dir.path()).await;
-    assert_eq!(done.counts.get("menu_link"), Some(&LINKS));
+    assert_eq!(done.counts.get("menu_link"), Some(&(LINKS - STORED)));
     assert!(
         done.warnings
             .iter()
