@@ -280,9 +280,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "category",
-        kind: TableKind::Both,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V11"),
+        violation: None,
         lists: Lists {
             per_site: true,
             ..Lists::NONE
@@ -1796,9 +1796,10 @@ mod tests {
         // `item_translation` is a view since BG167, and `category_tag_hierarchy`
         // one since BG11 part 13. S4 added `template_origin` (site) and
         // `catalogue_definition` (operator), S5 `catalogue_split` (operator),
-        // S26 `audit_network_actor` and `audit_placing` (operator).
-        assert_eq!(count(TableKind::Site), 89);
-        assert_eq!(count(TableKind::Both), 22);
+        // S26 `audit_network_actor` and `audit_placing` (operator). S8 made
+        // `category` a site table: every site has its own.
+        assert_eq!(count(TableKind::Site), 90);
+        assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);
     }

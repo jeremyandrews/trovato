@@ -50,7 +50,7 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
-| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role` and `item_type`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type` and `category`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
 | `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
@@ -435,8 +435,13 @@ trovato site catalogue [--json]
 Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 
 - `adopt-template` gives an existing site its own copy of a network template.
-  The kinds are `role`, whose `<id>` is the network role's machine name, and
-  `item_type`, whose `<id>` is the machine name of a type the main site wrote.
+  The kinds are `role`, whose `<id>` is the network role's machine name,
+  `item_type`, whose `<id>` is the machine name of a type the main site wrote, and
+  `category`, whose `<id>` is the machine name of a category of the main site. A
+  category is copied without its tags; `--replace` gives the site's own the main
+  site's name, description, hierarchy, weight and tag type, prints which changed and
+  keeps its tags. `stages` is not replaced, and one that belongs to a group is not
+  copied.
   A type is copied with all its fields; a site that has one of the name keeps it,
   and with `--replace` it is made as the template is now, `added: ` and
   `removed: ` naming its fields, while the site's items keep what they hold. A type
@@ -992,6 +997,16 @@ site runs no plugin migrations and resolves no `env:` value.
   plugin's secret (a token or key) stays the network's either way. Every
   other variable (`user_registration`, `cron_interval_secs` and the rest) is the network's and skipped. An export writes the same
   settings, so it imports back unchanged.
+- A category is the site's own, whatever other sites have of its name. The
+  category `stages` holds the main site's workflow stages: a file that changes it is
+  skipped with a warning, and an export leaves it out.
+- A tag whose slug another tag of the category has when its turn comes (a stored
+  one, or one of an earlier file) fails the import before anything is written, naming
+  the file and the slug. `--dry-run` finds it too, and so does an import without
+  `--site`.
+- Without `--site` both commands read and write the main site's categories and
+  tags. A tag stored on another site is changed there, as every row found by its id
+  is; a category only another site has is made on the main site, with a warning.
 - A file the network holds exactly as the file says (a built in text
   format, say) is what every site inherits: skipped with a warning, so a
   whole single site export loads.

@@ -981,6 +981,12 @@ leave out what a site took away.
   and `site_item_type` is closed to plugins. Declare the change in
   `tap_item_info`: the next start merges it into the shipped type and into every
   copy, beside what each site changed.
+- **Every site has its own categories.** `category` is keyed by site and machine name
+  (`tenant_id`, `id`). A plugin's raw SQL and its structured calls over it are
+  answered with the request's site's categories, and off a site's own host with the
+  main site's; `ON CONFLICT (id)` there gains the site by itself. A migration is run
+  as it is written: `ON CONFLICT (tenant_id, id)`, and a join of tags to their
+  category names both, `c.id = i.category_id AND c.tenant_id = i.tenant_id`.
 - Raw SQL that reads `item_type` gets the types of the site the request is for,
   each name once, with the columns `type`, `label`, `description`, `has_title`,
   `title_label`, `plugin`, `settings` and `kind`. `site_item_type` is closed to
@@ -3394,7 +3400,8 @@ the tool's result, so one broken tool does not end a conversation.
 
 ## Owned vocabularies
 
-A vocabulary (a category) normally belongs to the site: one list of terms,
+A vocabulary (a category) normally belongs to the site: one list of terms, whose
+machine name is unique on that site,
 administered under `/admin/structure/categories` by whoever holds `administer
 categories`. A site plugin that models groups, clubs or projects can give each
 of them **their own vocabularies**, administered by that owner's managers with

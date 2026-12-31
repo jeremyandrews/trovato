@@ -284,7 +284,7 @@ What to do with a site on the report:
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated
 user` roles hold that no site role may, the network's text formats, shared
-gathers, categories (`tags`, `topics`) and workflow stages (every site reads
+gathers and workflow stages (every site reads
 them), the network's group types, search settings, languages and
 translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
@@ -342,8 +342,11 @@ say). Enable the site's plugins before the import, or their variables are
 skipped too, each with a warning naming the plugin. Every other setting
 (registration, cron, AI and the rest) stays the network's and is skipped
 with a warning. A file whose id the network holds, or whose key
-is a machine name another site holds (a category, a gather, a tile), stops
-the import with nothing written.
+is a machine name another site holds (a gather, a tile), stops
+the import with nothing written. A category is the site's own whatever other sites
+have, but for `stages`, which is skipped with a warning when the file changes it.
+A tag file whose slug another tag of the site's category has stops the import too,
+naming the file and the slug, and `--dry-run` says so.
 
 One directory loads into several sites as independent copies. An item,
 file, alias, menu link, tag or tile whose UUID another site holds is stored
@@ -712,7 +715,8 @@ label, or its machine name when another role of the site has that label, or
 its machine name and a number when that is taken too.
 
 It also gets its own copy of each item type the main site wrote (below, "A
-site's item types").
+site's item types") and of the categories `tags`, `topics` and `stages` (below,
+"A site's categories").
 
 A site created before a role existed, or before this release, does not get
 it by itself. Give it one:
@@ -725,8 +729,8 @@ trovato site adopt-template jibnotes role comment_moderator --replace
 The first prints the permissions the copy holds; run again, it says nothing
 changed and leaves the site's role as it is. With `--replace` the site's role
 of that name is given the network role's permissions as they are now, and the
-command prints what it added and what it took away. The kinds are `role` and
-`item_type`; any other kind, an unknown site or an unknown name is refused
+command prints what it added and what it took away. The kinds are `role`,
+`item_type` and `category`; any other kind, an unknown site or an unknown name is refused
 and nothing changes. Each copy records what it came from and a hash of
 what it held, so a later release can tell a copy from what the site wrote.
 
@@ -958,6 +962,34 @@ copy of each type the main site wrote before the site was made.
 - `trovato config export --site` writes the types the site has of its own: what
   it wrote and what it changed. `trovato config import --site` gives the site
   what a file says of any type, a shipped one too.
+
+### A site's categories
+
+Every site has its own categories and tags. A machine name such as `topics` names
+one on every site that has it, and each is the site's alone.
+
+- **A new site has three**, copied from the main site's as they are then: `tags`,
+  `topics` and `stages`, with no tags.
+- **The owner changes their own**: name, description, weight and hierarchy, and may
+  delete any but `stages`, which holds the workflow stages of the main site. A
+  deletion takes the site's tags in it and no other site's.
+- **What the main site changes reaches no other site.** To give a site another
+  category of the main site, or the main site's names again:
+
+  ```sh
+  trovato site adopt-template jibnotes category cuisine
+  trovato site adopt-template jibnotes category topics --replace
+  ```
+
+  The first copies the category and none of its tags, and changes nothing when the
+  site has one of that name. The second takes the main site's name, description,
+  hierarchy, weight and tag type, says which of them changed, and keeps the site's
+  tags. `stages` is not replaced, and a category that belongs to a group is not
+  copied.
+- **Commands without a site mean the main site's.** `trovato config export` writes
+  the main site's categories and tags; each site's are exported with `--site`.
+- **Deleting a site** takes its categories along. It is refused, as before, while
+  the site has an item, and a tag is one.
 
 Search field weights and display settings (lenses) are still kept by the type's
 name for the whole install and changed on the main site.
