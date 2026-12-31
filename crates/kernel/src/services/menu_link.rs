@@ -47,6 +47,17 @@ impl MenuLinkService {
         Ok(link)
     }
 
+    /// Create a link that leads to the page `page` at whatever address it has.
+    pub(crate) async fn create_to_page(
+        &self,
+        input: CreateMenuLink,
+        page: Uuid,
+    ) -> Result<MenuLink> {
+        let link = MenuLink::create_to_page(&self.pool, input, page).await?;
+        self.audit("create", &link).await;
+        Ok(link)
+    }
+
     /// Update a link. `None` when there is no such link.
     pub async fn update(&self, id: Uuid, input: UpdateMenuLink) -> Result<Option<MenuLink>> {
         let link = MenuLink::update(&self.pool, id, input).await?;

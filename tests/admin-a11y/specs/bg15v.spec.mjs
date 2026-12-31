@@ -97,26 +97,8 @@ test('a tag is picked on an ordinary item form with the keys alone', async ({ pa
   const box = page.locator('.record-ref-autocomplete').first();
   const hidden = await box.getAttribute('data-hidden-field');
   const list = page.locator(`[id="${hidden}_results"]`);
-  // The generated tags have no one beginning, so each common letter pair is tried.
-  let typed = null;
-  const url = await box.getAttribute('data-autocomplete-url');
-  const type = await box.getAttribute('data-target-type');
-  for (const pair of ['er', 'in', 'an', 'ar', 'en', 'ea', 'st', 'ch', 'a']) {
-    const asked = await page.evaluate(
-      async ([u, t, q]) => {
-        const answer = await fetch(`${u}${t}&q=${q}&limit=10&item_type=blog&field=field_tags`);
-        const body = await answer.json();
-        return (Array.isArray(body) ? body : body.data || []).length;
-      },
-      [url, type, pair],
-    );
-    if (asked) {
-      typed = pair;
-      break;
-    }
-  }
-  expect(typed, 'the generated site has tags').not.toBeNull();
-  await worksByKeys(page, box, list, typed);
+  // The generated tags are Topic 1 and on.
+  await worksByKeys(page, box, list, 'Topic');
   await expect(page.locator(`[id="${hidden}"]`)).not.toHaveValue('');
 });
 

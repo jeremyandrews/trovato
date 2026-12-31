@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use super::menu_link_store::{self, Checks, links};
+use super::menu_link_store::{self, Checks, LeadsTo, links};
 use super::stage::LIVE_STAGE_ID;
 
 /// [`scoped`] for a statement that lists links, which outside a scope leaves
@@ -130,6 +130,17 @@ pub fn may_hang_under(stage: Uuid, parent_stage: Uuid) -> bool {
     parent_stage == LIVE_STAGE_ID || parent_stage == stage
 }
 
+/// The links of a stage, and which of them lead to one page.
+#[derive(Debug, Default)]
+pub(crate) struct LinksOfPage {
+    /// Every link, by menu and then weight.
+    pub(crate) links: Vec<MenuLink>,
+    /// Those written with the page itself.
+    pub(crate) written: std::collections::HashSet<Uuid>,
+    /// Those written with an address the page has.
+    pub(crate) by_address: std::collections::HashSet<Uuid>,
+}
+
 impl MenuLink {
     /// Create a new menu link. A menu it names that is not there is made.
     ///
@@ -138,6 +149,28 @@ impl MenuLink {
     /// [`menu_link_store::PathTaken`] when its menu has a link with its path on
     /// its stage, a refusal of its parent, or a statement's failure.
     pub async fn create(pool: &PgPool, input: CreateMenuLink) -> Result<Self> {
+        Self::create_leading(pool, input, None).await
+    }
+
+    /// [`Self::create`] for a link that leads to the page `page` at whatever address
+    /// it has. `input.path` is the page's `/item/{id}`.
+    pub(crate) async fn create_to_page(
+        pool: &PgPool,
+        input: CreateMenuLink,
+        page: Uuid,
+    ) -> Result<Self> {
+        let leads = LeadsTo {
+            target: Some(page),
+            written: None,
+        };
+        Self::create_leading(pool, input, Some(leads)).await
+    }
+
+    async fn create_leading(
+        pool: &PgPool,
+        input: CreateMenuLink,
+        leads: Option<LeadsTo>,
+    ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let link = Self {
             id: Uuid::now_v7(),
@@ -160,7 +193,7 @@ impl MenuLink {
             .await
             .context("failed to start creating a menu link")?;
         menu_link_store::hold_menus(&mut tx, tenant, &[&link.menu_name]).await?;
-        menu_link_store::insert(&mut tx, tenant, &link, None, Checks::All)
+        menu_link_store::insert(&mut tx, tenant, &link, leads, Checks::All)
             .await
             .context("failed to create menu link")?;
         tx.commit().await.context("failed to create menu link")?;
@@ -228,6 +261,42 @@ impl MenuLink {
         Ok(links)
     }
 
+    /// The links of the menu `menu_name` on `stage_id`, in the order of
+    /// [`Self::find_by_menu_and_stage`], each with the page it leads to.
+    pub async fn find_led_by_menu(
+        pool: &PgPool,
+        menu_name: &str,
+        stage_id: Uuid,
+    ) -> Result<Vec<(Self, Option<Uuid>)>> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            link: MenuLink,
+            target_id: Option<Uuid>,
+        }
+        let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
+            r#"
+            SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
+                   target_id
+            FROM "#,
+            links!(),
+            r#" menu_link
+            WHERE menu_name = $1 AND stage_id = $2 /*TENANT*//*SEEDED*/
+            ORDER BY weight ASC, title ASC, id ASC
+            "#,
+        ))))
+        .bind(menu_name)
+        .bind(stage_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch a menu's links and their pages")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.link, row.target_id))
+            .collect())
+    }
+
     /// Every menu link of a stage, in every menu, ordered by menu name, weight
     /// and title: what navigation is built from, in one query.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
@@ -249,24 +318,28 @@ impl MenuLink {
         Ok(links)
     }
 
-    /// [`Self::find_by_stage`], with the ids of those written with `path`: as that
-    /// path, or as the item whose path it is.
+    /// [`Self::find_by_stage`], and which of them lead to `page`: those written with
+    /// the page itself, as `/item/{id}` or by its id, and those written with an address
+    /// of it.
     pub(crate) async fn find_by_stage_written(
         pool: &PgPool,
         stage_id: Uuid,
-        path: Option<&str>,
-    ) -> Result<(Vec<Self>, std::collections::HashSet<Uuid>)> {
-        /// A link, and whether it was written with the path.
+        page: Option<Uuid>,
+    ) -> Result<LinksOfPage> {
+        /// A link, whether it was written with the page itself, and whether it
+        /// leads to it.
         #[derive(sqlx::FromRow)]
         struct Row {
             #[sqlx(flatten)]
             link: MenuLink,
             written: bool,
+            leads: bool,
         }
         let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
-                   COALESCE(written_path = $2, FALSE) AS written
+                   COALESCE(written_path = '/item/' || $2, FALSE) AS written,
+                   COALESCE(target_id = $2, FALSE) AS leads
             FROM "#,
             links!(),
             r#" menu_link
@@ -275,14 +348,21 @@ impl MenuLink {
             "#,
         ))))
         .bind(stage_id)
-        .bind(path)
+        .bind(page)
         .fetch_all(pool)
         .await
         .context("failed to fetch menu links by stage")?;
-        let written = rows.iter().filter(|row| row.written).map(|row| row.link.id);
-        let written = written.collect();
+        let mut found = LinksOfPage::default();
+        for row in rows {
+            if row.written {
+                found.written.insert(row.link.id);
+            } else if row.leads {
+                found.by_address.insert(row.link.id);
+            }
+            found.links.push(row.link);
+        }
 
-        Ok((rows.into_iter().map(|row| row.link).collect(), written))
+        Ok(found)
     }
 
     /// Find a menu link by its exact path within a specific menu and stage.
@@ -603,46 +683,5 @@ impl MenuLink {
             }
         }
         Ok(deleted)
-    }
-
-    /// List menu links for a given menu with pagination.
-    pub async fn list_by_menu(
-        pool: &PgPool,
-        menu_name: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(concat!(
-            r#"
-            SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
-            FROM "#,
-            links!(),
-            r#" menu_link
-            WHERE menu_name = $1 /*TENANT*/
-            ORDER BY weight ASC, title ASC, id ASC
-            LIMIT $2 OFFSET $3
-            "#,
-        ))))
-        .bind(menu_name)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-        .context("failed to list menu links by menu")?;
-
-        Ok(links)
-    }
-
-    /// Count menu links for a given menu.
-    pub async fn count_by_menu(pool: &PgPool, menu_name: &str) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(scoped(
-            "SELECT COUNT(*) FROM item WHERE kind = 7 AND menu_name = $1 /*TENANT*/",
-        )))
-        .bind(menu_name)
-        .fetch_one(pool)
-        .await
-        .context("failed to count menu links by menu")?;
-
-        Ok(count)
     }
 }

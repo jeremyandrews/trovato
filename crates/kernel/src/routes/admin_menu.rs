@@ -21,6 +21,8 @@
 //! with `administer site menus`), and the network's or the single site's with
 //! `administer menus`. A link or a menu of anywhere else is not found.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -226,6 +228,13 @@ struct TreeRow {
     id: Uuid,
     title: String,
     path: String,
+    /// The title of the page it leads to, when the viewer may see the page.
+    page: Option<String>,
+    /// Whether it leads to a page the viewer may not see.
+    unseen: bool,
+    /// The text of the link it is under. The indent alone does not say so once the
+    /// list is filtered.
+    parent: Option<String>,
     weight: i32,
     hidden: bool,
     plugin: String,
@@ -259,101 +268,65 @@ struct PluginEntry {
 // Tree helpers
 // =============================================================================
 
-/// Order links depth-first by (weight, title) so the listing reads as a tree.
-///
-/// Rows whose parent is not in this menu are treated as top level: a parent in a
-/// different menu cannot be rendered as an ancestor here, and dropping the row
-/// entirely would hide it from the only screen that can fix it.
-fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
-    let ids: std::collections::HashSet<Uuid> = links.iter().map(|l| l.id).collect();
-    let mut child_count: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+/// The links under each link, and those at the top under `None`, lightest first and
+/// then by title. A link whose parent is not among `links` is at the top: dropping it
+/// would hide it from the only screen that can fix it.
+fn by_parent(links: &[MenuLink]) -> HashMap<Option<Uuid>, Vec<&MenuLink>> {
+    let ids: HashSet<Uuid> = links.iter().map(|link| link.id).collect();
+    let mut under: HashMap<Option<Uuid>, Vec<&MenuLink>> = HashMap::new();
     for link in links {
-        if let Some(parent) = link.parent_id
-            && ids.contains(&parent)
-        {
-            *child_count.entry(parent).or_insert(0) += 1;
-        }
+        let parent = link.parent_id.filter(|parent| ids.contains(parent));
+        under.entry(parent).or_default().push(link);
     }
+    for links in under.values_mut() {
+        links.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.title.cmp(&b.title)));
+    }
+    under
+}
+
+/// Order links depth-first by (weight, title) so the listing reads as a tree.
+fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
+    let under = by_parent(links);
+    let titles: HashMap<Uuid, &str> = links.iter().map(|l| (l.id, l.title.as_str())).collect();
+    let row = |link: &MenuLink, depth: usize| TreeRow {
+        id: link.id,
+        title: link.title.clone(),
+        path: link.path.clone(),
+        page: None,
+        unseen: false,
+        parent: link
+            .parent_id
+            .and_then(|parent| titles.get(&parent))
+            .map(|title| (*title).to_string()),
+        weight: link.weight,
+        hidden: link.hidden,
+        plugin: link.plugin.clone(),
+        depth,
+        editable: link.plugin == CORE_PLUGIN,
+        children: under.get(&Some(link.id)).map_or(0, Vec::len),
+    };
 
     let mut rows = Vec::with_capacity(links.len());
-    let mut emitted: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-
-    fn children_of<'a>(
-        links: &'a [MenuLink],
-        ids: &std::collections::HashSet<Uuid>,
-        parent: Option<Uuid>,
-    ) -> Vec<&'a MenuLink> {
-        let mut kids: Vec<&MenuLink> = links
-            .iter()
-            .filter(|l| match l.parent_id {
-                Some(p) if ids.contains(&p) => parent == Some(p),
-                // Parent missing from this menu, or absent: a root.
-                _ => parent.is_none(),
-            })
-            .collect();
-        kids.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.title.cmp(&b.title)));
-        kids
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        links: &[MenuLink],
-        ids: &std::collections::HashSet<Uuid>,
-        child_count: &std::collections::HashMap<Uuid, usize>,
-        parent: Option<Uuid>,
-        depth: usize,
-        emitted: &mut std::collections::HashSet<Uuid>,
-        rows: &mut Vec<TreeRow>,
-    ) {
-        if depth > MAX_TREE_DEPTH {
-            return;
+    let mut emitted: HashSet<Uuid> = HashSet::new();
+    // The links still to list, the next one last.
+    let top = under.get(&None).map(Vec::as_slice).unwrap_or_default();
+    let mut waiting: Vec<(&MenuLink, usize)> = top.iter().rev().map(|link| (*link, 0)).collect();
+    while let Some((link, depth)) = waiting.pop() {
+        if depth > MAX_TREE_DEPTH || !emitted.insert(link.id) {
+            continue;
         }
-        for link in children_of(links, ids, parent) {
-            if !emitted.insert(link.id) {
-                continue;
-            }
-            rows.push(TreeRow {
-                id: link.id,
-                title: link.title.clone(),
-                path: link.path.clone(),
-                weight: link.weight,
-                hidden: link.hidden,
-                plugin: link.plugin.clone(),
-                depth,
-                editable: link.plugin == CORE_PLUGIN,
-                children: child_count.get(&link.id).copied().unwrap_or(0),
-            });
-            walk(
-                links,
-                ids,
-                child_count,
-                Some(link.id),
-                depth + 1,
-                emitted,
-                rows,
-            );
-        }
+        rows.push(row(link, depth));
+        let children = under.get(&Some(link.id)).map(Vec::as_slice);
+        let children = children.unwrap_or_default().iter().rev();
+        waiting.extend(children.map(|link| (*link, depth + 1)));
     }
-
-    walk(links, &ids, &child_count, None, 0, &mut emitted, &mut rows);
 
     // Anything the walk could not reach (a pre-existing cycle) is still listed,
     // flat, rather than silently dropped from the only screen that can fix it.
     for link in links {
-        if emitted.contains(&link.id) {
-            continue;
+        if !emitted.contains(&link.id) {
+            rows.push(row(link, 0));
         }
-        rows.push(TreeRow {
-            id: link.id,
-            title: link.title.clone(),
-            path: link.path.clone(),
-            weight: link.weight,
-            hidden: link.hidden,
-            plugin: link.plugin.clone(),
-            depth: 0,
-            editable: link.plugin == CORE_PLUGIN,
-            children: child_count.get(&link.id).copied().unwrap_or(0),
-        });
     }
 
     rows
@@ -366,7 +339,7 @@ fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
 pub(crate) fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption> {
     let excluded = match exclude {
         Some(id) => descendants_of(links, id),
-        None => std::collections::HashSet::new(),
+        None => HashSet::new(),
     };
 
     build_tree(links)
@@ -380,22 +353,20 @@ pub(crate) fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<P
 }
 
 /// `id` and everything under it.
-pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::HashSet<Uuid> {
-    let mut found = std::collections::HashSet::new();
-    found.insert(id);
-    // Repeat until nothing new is added: the set grows by at most one row per
-    // pass, so this terminates even on a cyclic table.
-    loop {
-        let before = found.len();
-        for link in links {
-            if let Some(parent) = link.parent_id
-                && found.contains(&parent)
-            {
-                found.insert(link.id);
-            }
+pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> HashSet<Uuid> {
+    let mut under: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for link in links {
+        if let Some(parent) = link.parent_id {
+            under.entry(parent).or_default().push(link.id);
         }
-        if found.len() == before {
-            break;
+    }
+    let mut found = HashSet::from([id]);
+    let mut waiting = vec![id];
+    while let Some(link) = waiting.pop() {
+        for child in under.get(&link).into_iter().flatten() {
+            if found.insert(*child) {
+                waiting.push(*child);
+            }
         }
     }
     found
@@ -515,7 +486,7 @@ fn unsaved(error: &ToolError, what: &'static str) -> Result<Vec<ValidationError>
 async fn list_menus(
     State(state): State<AppState>,
     session: Session,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response {
     let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
@@ -1006,20 +977,25 @@ async fn show_menu(
     State(state): State<AppState>,
     session: Session,
     Path(menu_name): Path<String>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response {
     let (user, menu) = match require_menu(&state, &session, &menu_name).await {
         Ok(found) => found,
         Err(response) => return response,
     };
 
-    let links = match menu_links(&state, &menu_name).await {
-        Ok(links) => links,
+    let led = match MenuLink::find_led_by_menu(state.db(), &menu_name, LIVE_STAGE_ID).await {
+        Ok(led) => led,
         Err(e) => {
             tracing::error!(error = %e, menu = %menu_name, "failed to load menu links");
             return render_server_error("Failed to load menu links.");
         }
     };
+    let targets: HashMap<Uuid, Uuid> = led
+        .iter()
+        .filter_map(|(link, target)| Some((link.id, (*target)?)))
+        .collect();
+    let links: Vec<MenuLink> = led.into_iter().map(|(link, _)| link).collect();
 
     // The links keep their tree order (depth first, by weight): filtered,
     // never sorted.
@@ -1029,7 +1005,25 @@ async fn show_menu(
         .filter(|r| query.matches(&[&r.title, &r.path]))
         .collect();
     let total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-    let rows = page_of(&rows, &query);
+    let mut rows = page_of(&rows, &query);
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    // The pages of the rows shown, and no others.
+    let pages: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|row| targets.get(&row.id).copied())
+        .collect();
+    match menu_edit::pages_shown(&state, &viewer, &pages).await {
+        Ok(shown) => {
+            for row in &mut rows {
+                let target = targets.get(&row.id);
+                row.page = target
+                    .and_then(|page| shown.get(page))
+                    .map(|page| page.title.clone());
+                row.unseen = target.is_some() && row.page.is_none();
+            }
+        }
+        Err(e) => return unread(&e),
+    }
 
     let list = query.view(total, rows.len(), None);
     let action = format!("/admin/structure/menus/{menu_name}");
@@ -1055,13 +1049,7 @@ async fn show_menu(
     context.insert("rows", &rows);
     context.insert("path", &action);
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/menu-links.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/menu-links.html", context).await
 }
 
 /// The Cancel link beside a form's button, back to `href`, in the viewer's
@@ -1466,7 +1454,7 @@ async fn suggest_pages(
     State(state): State<AppState>,
     session: Session,
     Path(menu_name): Path<String>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response {
     let (user, _) = match require_menu(&state, &session, &menu_name).await {
         Ok(found) => found,
@@ -1811,6 +1799,15 @@ async fn delete_link_form(
             return render_server_error("Failed to load menu links.");
         }
     };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let target = match item_of(&state, link_id).await {
+        Ok(item) => menu_edit::page_led_to(&item),
+        Err(response) => return response,
+    };
+    let page = match title_shown(&state, &viewer, target).await {
+        Ok(page) => page,
+        Err(e) => return unread(&e),
+    };
     let children = links
         .iter()
         .filter(|l| l.parent_id == Some(link_id))
@@ -1832,16 +1829,13 @@ async fn delete_link_form(
     let mut context = tera::Context::new();
     context.insert("menu", &menu);
     context.insert("title", &link.title);
+    context.insert("link_path", &link.path);
+    context.insert("unseen", &(target.is_some() && page.is_none()));
+    context.insert("page", &page);
     context.insert("children", &children);
     context.insert("form", &form_html);
     context.insert("path", &path);
-    render_admin_template(
-        &state,
-        &super::helpers::user_context_for(&state, &user).await,
-        "admin/menu-link-delete.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/menu-link-delete.html", context).await
 }
 
 /// Delete a link, promoting its children to its own parent.

@@ -22,6 +22,7 @@ use crate::content::submission::{
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
+use crate::models::menu_link::LinksOfPage;
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
 
@@ -85,7 +86,7 @@ pub(crate) async fn build(
         }
     };
     let settings = type_row.as_ref().map(|row| &row.settings);
-    extra.extend(menu_element(state, user, settings, item).await);
+    extra.extend(menu_element(state, user, settings, item, action).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
     extra.extend(retention_element(user, item));
     let mode = PreviewMode::of(settings);
@@ -1413,6 +1414,8 @@ struct MenuChoices {
     /// The kernel link that points at the item, in the first of `menus` that
     /// has one.
     current: Option<crate::models::MenuLink>,
+    /// The ids of the links written with an address of the item.
+    by_address: std::collections::HashSet<Uuid>,
 }
 
 /// The menus a form for `item` (none for a new one) offers, `settings` being
@@ -1427,15 +1430,19 @@ async fn menu_choices(
     let live = crate::models::stage::LIVE_STAGE_ID;
     // The item's own link leads to it and was written so, by its path or by its
     // id alone: a link written with an address of it is another one's.
-    let page = item.map(|item| format!("/item/{}", item.id));
-    let read = async |stage| {
-        crate::models::MenuLink::find_by_stage_written(state.db(), stage, page.as_deref()).await
-    };
-    let (mut links, mut to_item) = read(live).await?;
+    let page = item.map(|item| item.id);
+    let read =
+        async |stage| crate::models::MenuLink::find_by_stage_written(state.db(), stage, page).await;
+    let LinksOfPage {
+        mut links,
+        written: mut to_item,
+        mut by_address,
+    } = read(live).await?;
     if stage != live {
-        let (staged, also) = read(stage).await?;
-        links.extend(staged);
-        to_item.extend(also);
+        let staged = read(stage).await?;
+        links.extend(staged.links);
+        to_item.extend(staged.written);
+        by_address.extend(staged.by_address);
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
@@ -1463,6 +1470,7 @@ async fn menu_choices(
         links,
         menus,
         current,
+        by_address,
     })
 }
 
@@ -1475,6 +1483,7 @@ pub(crate) async fn menu_element(
     user: &UserContext,
     settings: Option<&serde_json::Value>,
     item: Option<&Item>,
+    action: &str,
 ) -> Vec<(String, FormElement)> {
     if !user.can(crate::services::site_menu::permission_here()) {
         return Vec::new();
@@ -1493,6 +1502,7 @@ pub(crate) async fn menu_element(
         links,
         menus,
         current,
+        by_address,
     } = match menu_choices(state, settings, item, stage).await {
         Ok(choices) => choices,
         Err(e) => {
@@ -1534,7 +1544,7 @@ pub(crate) async fn menu_element(
         },
     );
 
-    let fieldset = FormElement::fieldset()
+    let mut fieldset = FormElement::fieldset()
         .title("Menu settings")
         .weight(crate::content::STATUS_WEIGHT + 7)
         .attribute("id", "menu-settings")
@@ -1579,12 +1589,48 @@ pub(crate) async fn menu_element(
                 .default_value(current.map(|c| c.id.to_string()).unwrap_or_default())
                 .weight(5),
         );
+    if !by_address.is_empty() {
+        let text = super::admin_nav::AdminText::for_page(state, user, action).await;
+        let named = links.iter().filter(|link| by_address.contains(&link.id));
+        let notes: String = named
+            .map(|link| address_note(&text, &menus, link))
+            .collect();
+        fieldset = fieldset.child("menu_by_address", FormElement::markup(notes).weight(6));
+    }
     vec![("menu".to_string(), fieldset)]
 }
 
+/// What the menu settings say of `link`, which leads to the item by an address of it
+/// and so is not theirs to change: where it is, and the way to its own form.
+fn address_note(
+    text: &super::admin_nav::AdminText,
+    menus: &[crate::models::Menu],
+    link: &crate::models::MenuLink,
+) -> String {
+    let menu = menus
+        .iter()
+        .find(|menu| menu.name == link.menu_name)
+        .map_or(link.menu_name.as_str(), |menu| menu.label.as_str());
+    let said = text.html(
+        "This page is also in {menu} as a link to {path}.",
+        &[("menu", menu), ("path", &link.path)],
+    );
+    let change = if link.plugin == crate::plugin::names::CORE {
+        format!(
+            r#" <a href="/admin/structure/menus/{}/{}/edit">{}</a>"#,
+            crate::routes::helpers::html_escape(&link.menu_name),
+            link.id,
+            text.html("Change the link “{title}”", &[("title", &link.title)])
+        )
+    } else {
+        String::new()
+    };
+    format!(r#"<p class="form-item__description">{said}{change}</p>"#)
+}
+
 /// Apply the menu settings a saved form asked for to `item`: create or update
-/// its link (pointing at `/item/{id}`, which the menus show at the item's
-/// alias) when "Provide a menu link" is checked, remove it when unchecked.
+/// its link (which leads to the item itself, at whatever address it has) when
+/// "Provide a menu link" is checked, remove it when unchecked.
 /// Nothing when the form did not offer the settings, or the user may not edit
 /// the menus. The item is already saved, so a change that cannot be made is
 /// not an error for the save: it leaves the link as it was and tells the
@@ -1680,6 +1726,7 @@ async fn save_menu_link(
         links,
         menus,
         current,
+        by_address: _,
     } = menu_choices(
         state,
         row.as_ref().map(|row| &row.settings),
@@ -1757,16 +1804,19 @@ async fn save_menu_link(
         // A new link is on the item's stage, so it goes live with the item.
         state
             .menu_links()
-            .create(crate::models::CreateMenuLink {
-                menu_name: Some(menu.to_string()),
-                path: format!("/item/{}", item.id),
-                title,
-                parent_id,
-                weight: Some(weight),
-                hidden: None,
-                plugin: None,
-                stage_id: Some(item.stage_id),
-            })
+            .create_to_page(
+                crate::models::CreateMenuLink {
+                    menu_name: Some(menu.to_string()),
+                    path: format!("/item/{}", item.id),
+                    title,
+                    parent_id,
+                    weight: Some(weight),
+                    hidden: None,
+                    plugin: None,
+                    stage_id: Some(item.stage_id),
+                },
+                item.id,
+            )
             .await
             .map_err(MenuProblem::of_write)?;
         return Ok(());
