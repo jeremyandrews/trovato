@@ -181,6 +181,7 @@ const NO_THEME_DIRS: &[&str] = &[
     "crates/kernel-test-common/src/",
     "deploy/",
     "docs/",
+    "upgrading.d/",
     "verification/",
 ];
 
@@ -965,6 +966,7 @@ mod tests {
         assert_eq!(
             answers(&[
                 "changelog.d/b365-file-scan-test-time.md",
+                "upgrading.d/202612310000-a-note.md",
                 "crates/kernel/tests/file_scan_slot_test.rs",
                 "crates/kernel/tests/fixtures/access_cases.json",
                 "crates/kernel-test-common/src/lib.rs",

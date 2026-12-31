@@ -22,8 +22,9 @@
 #   - "after X.Y.Z" must name an existing v* tag older than Cargo.toml's
 #     version.
 #
-# Scans every tracked file but CHANGELOG.md and UPGRADING.md, which are history
-# written in their own words, and this script and its test, which hold examples.
+# Scans every tracked file but CHANGELOG.md, UPGRADING.md and the notes waiting
+# for it in upgrading.d/, which are history written in their own words, and this
+# script and its test, which hold examples.
 #
 #   scripts/provenance-check.sh
 #
@@ -123,7 +124,7 @@ if ($fails) {
 PERL
 
 git ls-files -z -- . \
-    ':!CHANGELOG.md' ':!UPGRADING.md' \
+    ':!CHANGELOG.md' ':!UPGRADING.md' ':!upgrading.d/[0-9]*.md' \
     ':!scripts/provenance-check.sh' ':!scripts/release-scripts-test.sh' |
     VERSION="$version" TAGS="$tags" perl -e "$program" || exit 1
 
