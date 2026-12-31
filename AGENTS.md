@@ -153,6 +153,9 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
 - A change that an operator has to know about before upgrading adds a note under
   `upgrading.d/`, never an entry in `UPGRADING.md`
   ([CONTRIBUTING.md](CONTRIBUTING.md#upgrade-notes)).
+- An entry in `KNOWN-ISSUES.md` says what the problem is, who it affects and what
+  to do about it, in a few plain sentences. Leave out history, evidence and the
+  reasons for past decisions. Delete an entry when its problem is fixed.
 - A test owns whatever it creates and removes it, registering cleanup with
   `common::defer_cleanup` where it creates the thing, because the suite runs
   twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
