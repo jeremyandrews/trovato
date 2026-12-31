@@ -134,7 +134,9 @@ fn relationship_gathers_keep_their_indexes() {
                     // order, never the walk of an index by date alone that
                     // EXISTS invites.
                     assert!(
-                        !uses("idx_item_content_created") && !uses("idx_item_listed_created"),
+                        !uses("idx_item_content_created")
+                            && !uses("idx_item_listed_created")
+                            && !uses("idx_item_no_profile_created"),
                         "{cohort} {name}: walks an index by date alone"
                     );
                     // Which such index is the planner's: two of the migrated

@@ -1247,7 +1247,7 @@ async fn an_interrupted_move_goes_on_where_it_stopped() {
     assert_eq!(arrived, wanted);
 }
 
-/// An upgrade that ends in the last file of the move, as when its server is stopped, needs
+/// An upgrade that ends in the move's last file, as when its server is stopped, needs
 /// nobody's help: the next start does that file again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_ends_in_the_last_file_is_done_again_by_the_next() {

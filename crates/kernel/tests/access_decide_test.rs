@@ -2,10 +2,10 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 117 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 129 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
 //! fifteen by the tag rule, fourteen by the menu link rule, nine by the tile
-//! rule, ten by the translation rule),
+//! rule, ten by the translation rule, twelve by the profile rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -45,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 117, "the fixture holds 117 cases");
+    assert_eq!(cases.len(), 129, "the fixture holds 129 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -115,6 +115,10 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::TranslationTranslate,
         AccessStep::TranslationDelete,
         AccessStep::TranslationDeny,
+        AccessStep::ProfileOwn,
+        AccessStep::ProfileAdminister,
+        AccessStep::ProfileView,
+        AccessStep::ProfileDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -235,6 +239,7 @@ fn every_variant_round_trips_through_json() {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage,
             groups,
@@ -276,16 +281,16 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media, comment, tag, menu link, tile and
-/// translation is denied at the Kind step, whatever the viewer holds, unless
+/// Every kind but content, media, comment, tag, menu link, tile, translation
+/// and profile is denied at the Kind step, whatever the viewer holds, unless
 /// the administrator asks; content is decided as before. Media (kind 5),
-/// comments (kind 1), tags (kind 2), menu links (kind 7), tiles (kind 6) and
-/// translations (kind 8) have their own rules, below.
+/// comments (kind 1), tags (kind 2), menu links (kind 7), tiles (kind 6),
+/// translations (kind 8) and profiles (kind 4) have their own rules, below.
 #[test]
 fn the_kind_step_closes_every_kind_without_a_rule() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [3_i16, 4, 42] {
+        for kind in [3_i16, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -714,6 +719,74 @@ fn a_translation_is_decided_by_the_translation_rule_alone() {
     assert_eq!(
         allowed_by.len(),
         6,
+        "every answer was reached: {allowed_by:?}"
+    );
+}
+
+/// A profile (kind 4) is decided by the profile rule alone (BG11 part 14). Every
+/// case's facts are read as a profile, the viewer's own and somebody else's, of
+/// an active and of a blocked account, by a viewer with and without each of the
+/// rule's two permissions. No content grant, group, plugin answer or status
+/// reaches it, and the stage step holds for it as for content.
+#[test]
+fn a_profile_is_decided_by_the_profile_rule_alone() {
+    let (_, cases) = cases();
+    let mut allowed_by = std::collections::BTreeSet::new();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 4) {
+        for bits in 0..16_u8 {
+            let bit = |n: u8| bits & (1 << n) != 0;
+            let (own, active, reads, administers) = (bit(0), bit(1), bit(2), bit(3));
+            for operation in ["view", "create", "edit", "update", "delete", "publish"] {
+                let mut facts = case.facts.clone();
+                facts.operation = operation.to_string();
+                facts.item.kind = 4;
+                facts.item.account_active = active;
+                facts.item.author_id = if own {
+                    facts.viewer.id
+                } else {
+                    Uuid::from_u128(0xF0E)
+                };
+                let held = &mut facts.viewer.permissions;
+                held.retain(|p| p != "access user profiles" && p != "administer users");
+                if reads {
+                    held.push("access user profiles".to_string());
+                }
+                if administers {
+                    held.push("administer users".to_string());
+                }
+                let stage_closed = facts.stage == StageFacts::Missing
+                    || (matches!(
+                        facts.stage,
+                        StageFacts::Found {
+                            visibility: StageVisibilityFact::Internal,
+                            ..
+                        }
+                    ) && !facts.viewer.authenticated);
+                let person = own && facts.viewer.authenticated && !facts.viewer.background;
+                let step = match operation {
+                    _ if facts.viewer.admin => AccessStep::Bypass,
+                    _ if stage_closed => AccessStep::ProfileDeny,
+                    "create" | "publish" => AccessStep::ProfileDeny,
+                    _ if person => AccessStep::ProfileOwn,
+                    _ if administers => AccessStep::ProfileAdminister,
+                    "view" if active && reads => AccessStep::ProfileView,
+                    _ => AccessStep::ProfileDeny,
+                };
+                let allowed = step != AccessStep::ProfileDeny;
+                assert_eq!(
+                    decide_item_access(&facts),
+                    AccessDecision { allowed, step },
+                    "{} as a profile, {operation}, own {own}, active {active}, reads {reads}, \
+                     administers {administers}",
+                    case.name
+                );
+                allowed_by.insert(format!("{step:?}"));
+            }
+        }
+    }
+    assert_eq!(
+        allowed_by.len(),
+        5,
         "every answer was reached: {allowed_by:?}"
     );
 }

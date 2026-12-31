@@ -42,7 +42,8 @@ use trovato_kernel::access::{
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
 use trovato_kernel::content::kind::{
-    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE, TILE_CODE, TRANSLATION_CODE,
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, PROFILE_CODE, TAG_CODE, TILE_CODE,
+    TRANSLATION_CODE,
 };
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
@@ -177,6 +178,9 @@ const TILE_PERMISSIONS: [&str; 3] = [
     "administer site menus",
 ];
 
+/// The profile rule's permissions (BG11 part 14).
+const PROFILE_PERMISSIONS: [&str; 2] = ["access user profiles", "administer users"];
+
 /// The comment rule's permissions (BG11 part 8).
 const COMMENT_PERMISSIONS: [&str; 6] = [
     "administer comments",
@@ -209,6 +213,7 @@ fn site_permissions() -> Vec<String> {
     all.extend(COMMENT_PERMISSIONS.iter().map(|p| p.to_string()));
     all.extend(TAG_PERMISSIONS.iter().map(|p| p.to_string()));
     all.push("administer site tiles".to_string());
+    all.extend(PROFILE_PERMISSIONS.iter().map(|p| p.to_string()));
     for op in ["view", "update", "edit", "delete", "create"] {
         all.push(format!("{op} any content"));
         all.push(format!("{op} own content"));
@@ -249,7 +254,11 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         // enough to be compared.
         some_of(&MEDIA_PERMISSIONS, 3),
         some_of(&COMMENT_PERMISSIONS, 3),
-        (some_of(&TAG_PERMISSIONS, 2), some_of(&TILE_PERMISSIONS, 1)),
+        (
+            some_of(&TAG_PERMISSIONS, 2),
+            some_of(&TILE_PERMISSIONS, 1),
+            some_of(&PROFILE_PERMISSIONS, 1),
+        ),
     )
         .prop_map(
             |(
@@ -264,12 +273,13 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
                 roles,
                 media,
                 comment,
-                (tag, tile),
+                (tag, tile, profile),
             )| {
                 permissions.extend(media);
                 permissions.extend(comment);
                 permissions.extend(tag);
                 permissions.extend(tile);
+                permissions.extend(profile);
                 // Common enough to matter, rare enough not to decide everything.
                 if access {
                     permissions.push("access content".to_string());
@@ -327,7 +337,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // Content most draws; media (decided by the media rule), a comment (by
         // the comment rule) and a tag (by the tag rule) one in eleven each, a
         // menu link (by the menu link rule) and a translation (by the
-        // translation rule) one in thirteen each and a tile (by the tile rule)
+        // translation rule) one in thirteen each, a profile (by the profile
+        // rule) one in seventeen and a tile (by the tile rule)
         // one in twenty seven, which `facts()` gives an operation and a
         // permission of their rule in four draws of ten;
         // otherwise a registered kind or any other code, which the Kind step
@@ -340,11 +351,13 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             4 => Just(7_i16),
             2 => Just(6_i16),
             4 => Just(8_i16),
+            4 => Just(4_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
-        // Used by an item the viewer may view: read by the media rule alone.
-        prop::bool::weighted(0.3),
+        // Used by an item the viewer may view: read by the media rule alone;
+        // and the account is active: read by the profile rule alone.
+        (prop::bool::weighted(0.3), prop::bool::weighted(0.7)),
         // The item it is on is one the viewer may view: read by the comment
         // rule alone.
         prop::bool::weighted(0.7),
@@ -375,7 +388,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 author_id,
                 published,
                 kind,
-                used_by_viewable,
+                (used_by_viewable, account_active),
                 host_viewable,
                 (tag_owned, owner_permission),
                 (menu_permission, target_viewable, original),
@@ -394,6 +407,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 target_viewable,
                 original,
                 tile_permission,
+                account_active,
             },
         )
 }
@@ -608,6 +622,16 @@ const TILE_FITS: [(&str, &str); 5] = [
     ("delete", "administer site"),
 ];
 
+/// An operation and a permission that decides it on a profile (BG11 part 14),
+/// as [`MEDIA_FITS`]: `access user profiles` on an active account's alone.
+const PROFILE_FITS: [(&str, &str); 5] = [
+    ("view", "access user profiles"),
+    ("view", "access user profiles"),
+    ("view", "administer users"),
+    ("edit", "administer users"),
+    ("delete", "administer users"),
+];
+
 fn facts() -> impl Strategy<Value = AccessFacts> {
     (
         prop_oneof![
@@ -637,7 +661,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 if own {
                     item.author_id = viewer.id;
                 }
-                // In four draws of ten, a media item, a comment, a menu link, a tile or a translation comes with
+                // In four draws of ten, a media item, a comment, a menu link, a tile, a profile or a translation comes with
                 // an operation and a permission of its rule that decides it,
                 // and the viewer's own content item with a permission that
                 // grants the operation on their own items: `view own
@@ -667,6 +691,10 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     let (fit_op, permission) = *pick.get(&TILE_FITS);
                     op = fit_op;
                     item.tile_permission = Some(permission.to_string());
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == PROFILE_CODE {
+                    let (fit_op, permission) = *pick.get(&PROFILE_FITS);
+                    op = fit_op;
                     viewer.permissions.push(permission.to_string());
                 } else if fitting && item.kind == TRANSLATION_CODE {
                     op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
@@ -982,6 +1010,10 @@ steps!(
     TranslationTranslate,
     TranslationDelete,
     TranslationDeny,
+    ProfileOwn,
+    ProfileAdminister,
+    ProfileView,
+    ProfileDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -1211,6 +1243,7 @@ fn own_unpublished_line(author: &str) -> String {
             target_viewable: false,
             original: None,
             tile_permission: None,
+            account_active: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1343,6 +1376,7 @@ fn the_lean_decoder_assigns_each_serde_field() {
                     deletable: i == 20,
                 }),
                 tile_permission: (i == 21).then(|| "tile permission".to_string()),
+                account_active: i == 22,
             },
             stage: if i == 12 {
                 StageFacts::Missing

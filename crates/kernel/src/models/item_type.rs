@@ -537,6 +537,12 @@ impl ItemType {
             None => crate::tenant_scope::site_host_tenant(),
         };
         if let Some(opened) = &opened {
+            if opened.row.kind == crate::content::kind::PROFILE_KIND {
+                crate::content::profile_kind::refuse_changing_own_fields(
+                    &opened.row.settings,
+                    &settings,
+                )?;
+            }
             crate::content::type_import::refuse_dropping_held(
                 &mut tx,
                 crate::tenant_scope::write_tenant(),

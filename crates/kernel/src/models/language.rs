@@ -260,6 +260,10 @@ impl Language {
     /// - The language is the site default
     /// - Items or URL aliases still reference it
     ///
+    /// A profile is written in the site's default language with its account, and is
+    /// no content of the language's: one that was made while this was the default
+    /// moves to the present one.
+    ///
     /// The language of a menu link and of a tile says nothing (each has its words in
     /// every language), so theirs is the default from then on.
     ///
@@ -303,9 +307,9 @@ impl Language {
         .await
         .context("failed to give links and tiles the default language")?;
 
-        // Check for referencing items
+        // Check for referencing items. A profile is not one: it moves, below.
         let (item_count, translations): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*) FILTER (WHERE kind <> 8), COUNT(*) FILTER (WHERE kind = 8) \
+            "SELECT COUNT(*) FILTER (WHERE kind NOT IN (4, 8)), COUNT(*) FILTER (WHERE kind = 8) \
              FROM item WHERE language = $1",
         )
         .bind(id)
@@ -336,6 +340,16 @@ impl Language {
                 "cannot delete language '{id}': {alias_count} URL alias(es) still reference it"
             );
         }
+
+        // Nothing refuses the deletion: the profiles go to the default language.
+        sqlx::query(
+            "UPDATE item SET language = (SELECT id FROM language WHERE is_default LIMIT 1) \
+             WHERE language = $1 AND kind = 4",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move profiles to the default language")?;
 
         let result = sqlx::query("DELETE FROM language WHERE id = $1")
             .bind(id)

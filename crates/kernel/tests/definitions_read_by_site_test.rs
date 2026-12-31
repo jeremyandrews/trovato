@@ -100,6 +100,11 @@ const KINDS: &[Kind] = &[
                 "the statements the host rewrites to the site's own types",
             ),
             (
+                "crates/kernel/migrations/20270102132220_profile_items_type_and_rules.sql",
+                5,
+                "puts the profile type into the catalogue, and holds both tables to one type of the kind",
+            ),
+            (
                 "crates/kernel-test-common/src/shared_type.rs",
                 1,
                 "the row of a content type several tests share, which a test makes as shipped",

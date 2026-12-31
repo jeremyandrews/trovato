@@ -168,7 +168,10 @@ test('inside the map the order is as it was: pins, the time, the popup, the butt
     expect(await onTop(part), part).toBe(true);
   }
   const volterra = map.locator('.map__marker').filter({ hasText: 'Volterra' });
-  await volterra.hover();
+  // Focused, not pointed at: a mouse on the pin opens the popup, which says
+  // the time instead of the label.
+  await page.keyboard.press('Shift');
+  await volterra.focus();
   await expect(map.locator('.map__route')).toHaveText('About 45 min by car');
   expect(await onTop('.map__route'), 'the time').toBe(true);
   await volterra.click();

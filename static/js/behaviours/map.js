@@ -23,8 +23,11 @@
 // - Zoom buttons, double click, pinch and the keyboard (focus the map, then
 //   the arrow keys, + and -) move it; the mouse wheel scrolls the page.
 // - The attribution is always shown.
-// - A marker is a button named for its place. It opens a popup holding the
-//   place's menu, a copy of the list's, open, with the same links. The
+// - A marker is a button named for its place. It opens a popup, the place's
+//   card, holding its time and its menu, a copy of the list's, open, with the
+//   same links. A mouse resting on the marker opens the card, and leaving both
+//   closes it; a click, a tap or Enter keeps it open until it is closed
+//   (`drawPopups`). The
 //   popup's content is kept out of Leaflet's click and scroll handling
 //   (`L.DomEvent.disableClickPropagation`), and nothing here calls
 //   `preventDefault` on a click inside it, so its links navigate
@@ -61,8 +64,9 @@
 // and a place a stored route to it (`data-route`, a GeoJSON LineString, with
 // `data-route-minutes` and an optional `data-route-distance` in kilometres).
 // Pointing at a place or focusing it, on its pin or its card, draws the route
-// and says its time; so does a tap, or selecting a card's place. One route
-// shows at a time, and nothing is ever fetched for one (`showRoutes`).
+// and says its time; so does a tap, or selecting a card's place. Where a pin
+// opens a popup, the route is that of the open one. One route shows at a
+// time, and nothing is ever fetched for one (`showRoutes`).
 
 const MAP = '[data-behaviour="map"]';
 const MENU = 'details[data-behaviour="open_in_maps"]';
@@ -338,6 +342,14 @@ function fit(L, map, root, found) {
 
 /** How far the pointer may drift, in pixels, and still count as at rest. */
 const AT_REST = 24;
+/** How far it may, once a map moved a pin out from under it, before it counts
+ * as having left that pin. */
+const LEAVING = 8;
+
+/** How long the mouse rests on a pin before its popup opens, and how long the
+ * popup stays once the mouse has left both, in milliseconds. */
+const OPEN_AFTER = 100;
+const CLOSE_AFTER = 300;
 
 /** What in a card or popup takes a tap for itself. */
 const CONTROLS = "a, button, summary, input, select, textarea, label";
@@ -351,8 +363,15 @@ const CONTROLS = "a, button, summary, input, select, textarea, label";
  * last, else of the one chosen: tapped, its popup open, or selected on a list's
  * map. So a place chosen with a click never keeps the next one pointed at from
  * showing. `tapped` is told of a tap on an element of `scope` off the map.
+ *
+ * Where a pin opens a popup, `popups` is told what the mouse points at
+ * (`pointed(place)`), what the keyboard focuses (`focused(place, element)`)
+ * and to close everything (`dismiss()`, true when a popup was open); while it
+ * moves focus itself (`busy()`) the focus says nothing of the visitor. The
+ * open popup's place stands for the one pointed at: route and popup are of
+ * one place.
  */
-function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
+function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = null } = {}) {
   const start = startOf(root);
   if (start) {
     const name = (root.dataset.originLabel || "").trim();
@@ -385,8 +404,10 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
   // Where the pointer was when the map moved under it, or a finger touched:
   // until it leaves there, what now lies under it was not pointed at.
   let rest = null;
+  let over = false; // since `rest`, the mouse was on the open popup or its pin
   let zooming = false;
   let waiting = false;
+  let moving = false;
 
   const tapping = () => began === "touch" || began === "pen";
 
@@ -396,6 +417,28 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
       if (at === scope) break;
     }
     return null;
+  };
+
+  /** What comes under the mouse where it is now was not pointed at. */
+  const settleMouse = () => {
+    rest = pointer;
+    over = false;
+  };
+
+  /**
+   * The mouse moved, but not far enough from `rest` to point at anything new.
+   * It can still leave the open popup and its pin, or come back to them.
+   */
+  const near = (event) => {
+    if (!popups || !opened || tapping() || event.buttons) return;
+    const place = placeAt(event.target);
+    if (place === opened) over = true;
+    else if (over) over = false;
+    else if (place || Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < LEAVING) return;
+    const next = place === opened ? place : null;
+    if (next === pointed) return;
+    pointed = next;
+    popups.pointed(next);
   };
 
   /** The map moved to hold the whole route, only when it does not. */
@@ -412,9 +455,11 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
       return x >= 0 && y >= 0 && x <= size.x && y <= size.y;
     });
     if (fits) return;
-    rest = pointer;
+    settleMouse();
     map.fitBounds(L.latLngBounds(points), { ...CLEAR, maxZoom: map.getZoom(), animate: !reducedMotion() });
   };
+  map.on("movestart", () => (moving = true));
+  map.on("moveend", () => (moving = false));
   map.on("zoomstart", () => (zooming = true));
   map.on("zoomend", () => {
     zooming = false;
@@ -424,7 +469,8 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
   });
 
   const update = () => {
-    const current = (focusLast ? focused || pointed : pointed || focused) || chosen;
+    const mouse = popups ? opened : pointed;
+    const current = (focusLast ? focused || mouse : mouse || focused) || chosen;
     const next = current && routeOf(current) ? current : null;
     // An open popup says its place's time itself: the label, which would lie
     // over the popup's corner, is then for screen readers alone.
@@ -452,27 +498,40 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
 
   scope.addEventListener("pointerdown", (event) => {
     began = event.pointerType;
-    if (tapping()) rest = { x: event.clientX, y: event.clientY };
+    pointer = { x: event.clientX, y: event.clientY };
+    if (tapping()) rest = pointer;
   }, true);
   scope.addEventListener("pointermove", (event) => {
     if (event.pointerType !== "mouse") return;
     pointer = { x: event.clientX, y: event.clientY };
-    if (rest && Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < AT_REST) return;
+    if (rest && Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < AT_REST) {
+      near(event);
+      return;
+    }
     rest = null;
+    // A mouse in use after a finger.
+    if (tapping()) began = "mouse";
+    // A map being dragged passes under the mouse: no pin is pointed at.
+    if (popups && event.buttons) return;
     const place = placeAt(event.target);
     if (place === pointed) return;
     pointed = place;
     focusLast = false;
+    popups?.pointed(place);
     update();
   }, { passive: true });
   scope.addEventListener("pointerleave", (event) => {
     if (event.pointerType !== "mouse") return;
     pointed = null;
+    if (popups) rest = null; // Wherever it comes back, it is pointing anew.
+    popups?.pointed(null);
     update();
   });
   scope.addEventListener("focusin", (event) => {
+    if (popups?.busy()) return;
     focused = event.target.matches(":focus-visible") ? placeAt(event.target) : null;
     focusLast = focused !== null;
+    if (focused) popups?.focused(focused, event.target);
     update();
   });
   scope.addEventListener("focusout", (event) => {
@@ -487,9 +546,17 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
   });
   document.addEventListener("keydown", (event) => {
     began = "key";
-    if (event.key !== "Escape" || !shown) return;
-    rest = pointer;
-    pointed = focused = chosen = null;
+    if (event.key !== "Escape") return;
+    if (popups) {
+      // The pin still under the mouse stays the one pointed at, so its popup
+      // does not open again until the mouse has left it.
+      popups.dismiss();
+      focused = null;
+    } else {
+      if (!shown) return;
+      rest = pointer;
+      pointed = focused = chosen = null;
+    }
     update();
   });
   map.on("click", () => choose(null));
@@ -499,26 +566,178 @@ function showRoutes(L, map, root, canvas, scope, tapped = () => {}) {
     tapping,
     choose,
     toggle,
+    byKeyboard: () => began === "key",
+    /** The map moved by `offset` pixels, what comes under the mouse then not
+     * pointed at. */
+    move: (offset) => {
+      settleMouse();
+      map.panBy(offset, { animate: !reducedMotion() });
+    },
+    /** The shown route's box in the map, its line's width included, or null. */
+    routeBox: () => {
+      if (!shown) return null;
+      const box = L.bounds(routeOf(shown).points.map((point) => map.latLngToContainerPoint(point)));
+      return { left: box.min.x - 5, right: box.max.x + 5, top: box.min.y - 5, bottom: box.max.y + 5 };
+    },
+    /** `then`, once the map is still. Leaflet starts a zoom a frame late. */
+    whenStill: (then) => {
+      const look = () => window.requestAnimationFrame(() => (moving ? map.once("moveend", look) : then()));
+      look();
+    },
     /** The popup of `place` opened: all of it stands for the place. */
     open: (place, popup) => {
       owners.set(popup, place);
       opened = place;
-      choose(place);
+      if (tapping()) pointed = focused = null;
+      update();
     },
     /** That popup closed. */
-    close: (place) => {
+    close: (place, popup) => {
+      owners.delete(popup);
       if (opened === place) opened = null;
-      if (chosen === place) chosen = null;
       if (tapping()) pointed = focused = null;
+      // What lay under the popup, and so under the mouse, was not pointed at.
+      if (pointed && placeAt(document.elementFromPoint(pointer.x, pointer.y)) !== pointed) {
+        pointed = null;
+        settleMouse();
+      }
       update();
     },
   };
 }
 
-/** A marker for each place, opening a popup with the place's menu. */
-function drawPopups(L, map, root, canvas, found, drives) {
+/**
+ * How far to move a map `size` pixels long, along one axis, for all of `card`
+ * (its start and end) to be in it, `margin` from the edge. The margin gives
+ * way before the route does: one wholly on show stays so when both fit.
+ * `routeSpan` answers with the route's start and end, or null, and is asked
+ * only when the card does not fit: a route may have 2,000 points.
+ */
+export function moveFor([start, end], size, margin, routeSpan) {
+  if (start >= margin && end <= size - margin) return 0;
+  const route = routeSpan();
+  const back = start < margin;
+  const wanted = back ? start - margin : end - size + margin;
+  const least = back ? Math.min(0, start) : Math.max(0, end - size);
+  if (!route || route[0] < 0 || route[1] > size) return Math.round(wanted);
+  const kept = back ? Math.max(wanted, route[1] - size) : Math.min(wanted, route[0]);
+  return Math.round(back ? Math.min(least, kept) : Math.max(least, kept));
+}
+
+/**
+ * A marker for each place, opening a popup with the place's menu: its card.
+ *
+ * Two places at most have a claim to the one popup on show: the `kept` one,
+ * clicked, tapped or opened from the keyboard, and the `passing` one, which
+ * the mouse rests on or in, and which goes first. The mouse gone, the kept
+ * one's popup is back. The popups are the module's to open and close, not
+ * bound to their markers: Leaflet's own click on a marker would close the
+ * popup that pointing had just opened.
+ */
+function drawPopups(L, map, root, canvas, found) {
   const close = word(root, "labelClose", "Close");
-  let byKeyboard = false;
+  const cards = new Map(); // place -> { popup, button, settle }
+  let kept = null;
+  let passing = null;
+  let shown = null;
+  let fading = null; // the element of the last popup closed, on its way out
+  let changing = false; // a popup opens or closes because `show` says so
+  // Where the keyboard was in the kept popup when a passing one replaced it.
+  let left = null; // { place, element }
+  let opening = 0;
+  let closing = 0;
+
+  const stay = () => {
+    window.clearTimeout(opening);
+    window.clearTimeout(closing);
+    opening = closing = 0;
+  };
+
+  /**
+   * The popup of the passing place, else of the kept one, else none. Focus in
+   * a popup that goes waits on its marker, and is back where it was when a
+   * passing popup gives way to the kept one again. `settled`: not when the
+   * caller measures the popup itself.
+   */
+  const show = (settled = true) => {
+    const next = passing || kept;
+    if (next === shown) return;
+    changing = true;
+    const inside = document.activeElement;
+    if (shown && cards.get(shown).popup.getElement().contains(inside)) {
+      if (passing && shown === kept) left = { place: shown, element: inside };
+      cards.get(shown).button.focus({ preventScroll: true });
+    }
+    if (next) {
+      cards.get(next).popup.openOn(map);
+      if (settled) cards.get(next).settle();
+    } else {
+      cards.get(shown).popup.close();
+    }
+    if (left && next === left.place) {
+      if (document.activeElement === cards.get(next).button) left.element.focus({ preventScroll: true });
+      left = null;
+    }
+    changing = false;
+  };
+
+  /** Neither place has a claim any more. Returns whether a popup was open. */
+  const dismiss = () => {
+    stay();
+    const open = shown !== null;
+    kept = passing = left = null;
+    show();
+    return open;
+  };
+
+  /** `place`'s popup stays until it is closed. */
+  const keep = (place, settled) => {
+    stay();
+    if (left?.place !== place) left = null;
+    kept = place;
+    passing = null;
+    show(settled);
+  };
+
+  const drives = showRoutes(L, map, root, canvas, root, {
+    popups: {
+      pointed: (place) => {
+        window.clearTimeout(opening);
+        if (place && place === shown) {
+          stay();
+          return;
+        }
+        if (passing && !closing) {
+          closing = window.setTimeout(() => {
+            closing = 0;
+            passing = null;
+            show();
+          }, CLOSE_AFTER);
+        }
+        if (!place) return;
+        opening = window.setTimeout(() => {
+          stay();
+          passing = place === kept ? null : place;
+          show();
+        }, OPEN_AFTER);
+      },
+      focused: (place, element) => {
+        // The keyboard inside a popup keeps it; on another pin it goes first.
+        if (passing && place === passing) {
+          if (cards.get(place).popup.getElement()?.contains(element)) keep(place);
+        } else if (passing) {
+          stay();
+          passing = null;
+          show();
+        }
+      },
+      dismiss,
+      busy: () => changing,
+    },
+  });
+  map.on("click", dismiss);
+  map.on("dragstart", () => window.clearTimeout(opening));
+
   for (const place of found) {
     const button = markerButton(place);
     drives.own(button, place);
@@ -533,13 +752,6 @@ function drawPopups(L, map, root, canvas, found, drives) {
     // Built when the popup first opens, then kept: a map of many places
     // copies no menu the visitor never opens.
     let content = null;
-    // Escape in the popup, its close button included, closes it and puts
-    // focus back on its marker.
-    const escape = (key) => {
-      if (key.key !== "Escape") return;
-      marker.closePopup();
-      button.focus();
-    };
     const popupFor = () => {
       if (content) return content;
       content = popupContent(L, place);
@@ -549,49 +761,108 @@ function drawPopups(L, map, root, canvas, found, drives) {
     // A popup that says a driving time leaves its pin in sight below it, clear
     // of the credit in the corner: the pin is where the route ends.
     const timed = place.item.querySelector(".map__time") !== null;
-    marker.bindPopup(popupFor, { maxWidth: 300, autoPanPadding: [16, timed ? 8 : 16] });
-    button.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") byKeyboard = true;
+    const popup = L.popup({ maxWidth: 300, autoPan: false }, marker)
+      .setLatLng(marker.getLatLng())
+      .setContent(popupFor);
+    // Escape in the popup, its close button included, closes it and puts
+    // focus back on its marker.
+    const escape = (key) => {
+      if (key.key !== "Escape") return;
+      popup.close();
+      button.focus();
+    };
+
+    /** The map moved no further than it takes to have the whole popup in it. */
+    const makeRoom = () => {
+      if (shown !== place) return;
+      const [card, box] = [popup.getElement().getBoundingClientRect(), canvas.getBoundingClientRect()];
+      const tip = Number.parseFloat(window.getComputedStyle(popup.getElement()).marginBottom);
+      const span = (from, to) => () => {
+        const route = drives.routeBox();
+        return route && [route[from], route[to]];
+      };
+      const x = moveFor([card.left - box.left, card.right - box.left], box.width, 16, span("left", "right"));
+      const y = moveFor([card.top - box.top, card.bottom + tip - box.top], box.height, timed ? 8 : 16, span("top", "bottom"));
+      if (x || y) drives.move([x, y]);
+    };
+
+    /**
+     * The popup's menu opened, and the popup measured again for it: no wider
+     * or taller than the map, scrolling inside when it must, and moved into
+     * view once the map has shown the route.
+     */
+    const settle = () => {
+      const copy = popupFor().querySelector(MENU);
+      if (copy) copy.open = true;
+      const credit = map.attributionControl?.getContainer()?.offsetHeight || 0;
+      popup.options.maxWidth = Math.min(300, canvas.clientWidth - 80);
+      popup.options.maxHeight = Math.max(96, canvas.clientHeight - (timed ? 78 + credit : 64));
+      if (popup.isOpen()) popup.update();
+      drives.whenStill(makeRoom);
+    };
+    cards.set(place, { popup, button, settle });
+
+    // Leaflet's click, not the button's: it leaves out the end of a drag.
+    marker.on("click", () => {
+      if (kept === place && shown === place) {
+        dismiss();
+        return;
+      }
+      const keyboard = drives.byKeyboard();
+      keep(place, false);
+      // After the click has reached the document, where the maps menu module
+      // closes every open menu outside the one clicked. Opened from the
+      // keyboard, the popup takes focus.
+      window.setTimeout(() => {
+        if (shown !== place) return;
+        settle();
+        if (keyboard) (popupFor().querySelector(".look-maps__links a[href]") || popupFor().querySelector("summary"))?.focus();
+      }, 0);
     });
     // Leaflet reads Enter on a marker as a click of its own; the button's
-    // native click follows, and the two would open and close the popup at
-    // once. The button's click is the one kept.
+    // native click follows, and is the one kept.
     button.addEventListener("keypress", (event) => {
       if (event.key === "Enter" || event.key === " ") event.stopPropagation();
     });
-    marker.on("popupopen", (event) => {
+    marker.on("popupopen", () => {
+      shown = place;
       button.setAttribute("aria-expanded", "true");
-      const popup = event.popup;
+      const element = popup.getElement();
+      // The one before is gone at once, not faded out: never two on show.
+      if (fading) fading.style.visibility = "hidden";
+      fading = null;
+      element.style.pointerEvents = element.style.visibility = "";
       // The place's route stays as long as its popup.
-      drives.open(place, popup.getElement());
-      popup.getElement()?.addEventListener("keydown", escape);
-      const closeButton = popup.getElement()?.querySelector(".leaflet-popup-close-button");
+      drives.open(place, element);
+      element.addEventListener("keydown", escape);
+      const closeButton = element.querySelector(".leaflet-popup-close-button");
       if (closeButton) {
         closeButton.setAttribute("aria-label", close);
         closeButton.title = close;
       }
-      // After the click that opened the popup has reached the document,
-      // where the maps menu module closes every open menu outside the
-      // one clicked: then the popup's menu opens, the popup is measured
-      // again for its open menu (no taller than the map, scrolling inside
-      // when it must, and moved into view), and it takes focus when the
-      // keyboard opened it.
-      const keyboard = byKeyboard;
-      byKeyboard = false;
-      window.setTimeout(() => {
-        const copy = popupFor().querySelector(MENU);
-        if (copy) copy.open = true;
-        const credit = map.attributionControl?.getContainer()?.offsetHeight || 0;
-        popup.options.maxHeight = Math.max(96, canvas.clientHeight - (timed ? 78 + credit : 64));
-        if (popup.isOpen()) popup.update();
-        if (keyboard) (popupFor().querySelector(".look-maps__links a[href]") || popupFor().querySelector("summary"))?.focus();
-      }, 0);
     });
-    marker.on("popupclose", (event) => {
+    marker.on("popupclose", () => {
+      shown = null;
       button.setAttribute("aria-expanded", "false");
-      drives.close(place);
-      const popup = event.popup.getElement();
-      if (popup && popup.contains(document.activeElement)) button.focus();
+      const element = popup.getElement();
+      // It fades out where it was, and is not pointed at any more.
+      element.style.pointerEvents = "none";
+      fading = element;
+      drives.close(place, element);
+      if (element.contains(document.activeElement)) button.focus();
+      // Closed with its button, or by a click elsewhere on the map. A kept
+      // popup that this one stood before is back once the mouse has left.
+      if (changing) return;
+      stay();
+      if (passing) {
+        passing = null;
+        closing = window.setTimeout(() => {
+          closing = 0;
+          show();
+        }, CLOSE_AFTER);
+      } else {
+        kept = null;
+      }
     });
     button.setAttribute("aria-expanded", "false");
     marker.addTo(map);
@@ -613,7 +884,7 @@ async function draw(root) {
   const canvas = canvasIn(root);
   const map = createMap(L, root, canvas, server, reducedMotion());
   fit(L, map, root, found);
-  drawPopups(L, map, root, canvas, found, showRoutes(L, map, root, canvas, root));
+  drawPopups(L, map, root, canvas, found);
   root.querySelector(".map__places")?.setAttribute("hidden", "");
   root.classList.add("map--drawn");
   root.dataset.mapDrawn = "true";
@@ -798,9 +1069,11 @@ function tie(root, list) {
       return false;
     }
     fit(L, map, root, places(root));
-    drives = showRoutes(L, map, root, canvas, list, (place) => {
-      select(place.item);
-      drives.toggle(place);
+    drives = showRoutes(L, map, root, canvas, list, {
+      tapped: (place) => {
+        select(place.item);
+        drives.toggle(place);
+      },
     });
     addPins();
     select(places(root)[0].item);

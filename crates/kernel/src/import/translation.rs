@@ -132,8 +132,21 @@ impl Notes {
     }
 }
 
-/// Hold the item `id` that a translation is of, in the way a write of one does.
-async fn hold_original(run: &mut Run<'_>, id: Uuid) -> Result<Original> {
+/// Hold the item `id` that a translation is of, in the way a write of one does: of a
+/// profile, its account and the `writers`' first.
+async fn hold_original(run: &mut Run<'_>, id: Uuid, writers: &[Uuid]) -> Result<Original> {
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT author_id FROM item WHERE id = $1 AND tenant_id = $2 AND kind = 4",
+    )
+    .bind(id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to read whose profile is translated")?;
+    if let Some(account) = account {
+        let accounts: Vec<Uuid> = writers.iter().copied().chain([account]).collect();
+        crate::content::profile_kind::hold_accounts(&mut run.tx, &accounts).await?;
+    }
     let original: Option<Original> = sqlx::query_as(
         "SELECT language::text AS language, kind, type, fields, stage_id, \
                 (SELECT tag_id FROM stage_config WHERE is_default) AS default_stage \
@@ -326,7 +339,8 @@ pub(crate) async fn import_translation(run: &mut Run<'_>, r: TranslationRecord) 
     if let Some(id) = r.revision_id {
         require_id(id, "revision_id")?;
     }
-    let original = hold_original(run, r.item_id).await?;
+    let writers = [r.author_id, r.revision_author_id.unwrap_or(r.author_id)];
+    let original = hold_original(run, r.item_id, &writers).await?;
     let stored = stored_translation(run, r.id).await?;
     if let Some(stored) = &stored
         && (stored.host_id != r.item_id || stored.language != r.language)
@@ -434,7 +448,7 @@ pub(crate) async fn import_past(run: &mut Run<'_>, r: &RevisionRecord) -> Result
         return Ok(None);
     };
     let status = r.status.unwrap_or(1);
-    let original = hold_original(run, item).await?;
+    let original = hold_original(run, item, &[r.author_id]).await?;
     // It was read before its original was held, so somebody may have deleted it
     // meanwhile.
     if stored_translation(run, r.item_id).await?.is_none() {
@@ -534,7 +548,7 @@ pub(crate) async fn delete_translation(run: &mut Run<'_>, id: Uuid) -> Result<Ou
     let Some(stored) = stored_translation(run, id).await? else {
         return Ok(Outcome::Unchanged);
     };
-    let original = hold_original(run, stored.host_id).await?;
+    let original = hold_original(run, stored.host_id, &[run.mover.id]).await?;
     refuse_stage(stored.host_id, &original)?;
     let mover = run.mover.clone();
     let remove = TranslationWrite {
