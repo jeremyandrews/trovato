@@ -230,7 +230,7 @@ This is the list that skips the checks whole:
 | `crates/*/tests/` | Integration tests and their fixtures. None is among the files Cargo lists as inputs of the `trovato` binary (`target/debug/trovato.d`); the sources that include a fixture do so in unit tests. |
 | `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among the binary's inputs. |
 | `plugins/*/src/` | A plugin's Rust code is used only once compiled to WebAssembly. The theme jobs build and unpack no plugin and no compiled one is committed, and the kernel links none. The rest of a plugin's directory is not on the list: the kernel reads every manifest it finds on disk, and the templates, stylesheets and migrations of those enabled by default. A unit test fails if the job, a script it runs or a spec names a plugin or a compiled module outside a comment, or if the kernel's artifact holds more than the kernel. |
-| `verification/`, `deploy/`, `docs/`, `changelog.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
+| `verification/`, `deploy/`, `docs/`, `changelog.d/`, `upgrading.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
 | `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
 | `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
 
@@ -1009,7 +1009,8 @@ local run, the flake hunt) works as below.
   that fails or lists nothing fails the shard) and passes the target's names
   with `--exact` (a `<target>::` filter, as a substring, would
   also pick up a target whose name ends in another's). What a test shares a
-  process or the database with is what it shared before.
+  process or the database with is what it shared before. The few targets of a
+  group share one process ("Groups of small targets", below).
 - The output is relabelled as the target's own (`Running tests/<target>.rs`,
   test names without the module prefix), so the timings, the slow test
   budget and `.config/slow-tests.txt` see the names they always did.
@@ -1036,6 +1037,64 @@ shards cut at the job limit in December 2026
 (`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` turns the
 bundle off for `scripts/ci-test-shard.sh` run directly; the Coverage shard
 always runs it bundled.
+
+### Groups of small targets
+
+Most of a small target's time is starting its app. `.config/ci-test-groups.txt`
+names targets that run together in one process instead, so they share one app
+(B575ci): one line per target, `<package>::<target> <group>`. A target the file
+does not name runs in a process of its own.
+
+- A group is one unit of the partition, so its targets are on one shard, and it
+  is compiled into one bundle whatever `BUNDLE_PARTS` is.
+- Its tests run in one process with four threads, from one `--exact` list of
+  names. Tests of different targets therefore run at the same time.
+- `scripts/ci-test-group.awk` holds the results until the process ends and
+  prints them target by target, in the lines a target run alone prints. The
+  log, the timings, the budgets and `.config/slow-tests.txt` see each test once
+  a pass under its own target and name.
+- It counts: a test that was listed and did not report fails the shard and is
+  named, and so is every test left when the process dies partway.
+- The time of the process is shared out by the targets' own test times, so the
+  one app start is counted once and spread over the group. The weights are
+  these shares, and the partition adds one `@per_target` for the group.
+- `ONLY` with one member runs that member alone; with several it runs those in
+  one process. The second run of what is over a budget uses it, so one member
+  over runs alone and several run together. The Flake gate runs a changed test
+  outside the group. The flake hunt and the Coverage
+  shards run the group as the Test job does. `scripts/test-all.sh` runs every
+  target from its own binary, with no group.
+- `GROUP_TARGETS=0` runs each member in a process of its own again, on the same
+  shard and from the same bundle, to compare the two or to look for a clash.
+
+A target may join when every test in it:
+
+- builds no app of its own: it uses `common::shared_app()`, or needs none;
+- makes the rows it asserts on, under names of its own, and counts nothing
+  else: no whole listing, no count of statements, events or log lines;
+- changes no setting, plugin, language or default role that another test reads,
+  no environment variable, and installs no process wide logger;
+- runs no cron and no queue, and does not depend on what a shared cache holds:
+  a neighbour may fill it or empty it at any time. A test may drop a cache whose
+  next reader only fills it again, as `gather_permission_test` does with the
+  menu cache.
+
+A lock inside one file (a `static` `Mutex`) keeps the other targets of a group
+out of nothing. A `common::SiteLock` does.
+
+To add one: read it against that list, add its line, and run the group 30 times
+in a row against one database:
+
+```sh
+for n in $(seq 1 30); do
+  SHARD=<its shard> TOTAL_SHARDS=6 ONLY="<every target of the group>" ./scripts/ci-test-shard.sh || break
+done
+```
+
+A name in the file that is no target, or that no bundle can hold, fails the
+script before anything is built. When two targets clash, fix the test that
+relies on something it does not own, or take its line out; never add a retry or
+a sleep.
 
 ### Coverage's split
 
