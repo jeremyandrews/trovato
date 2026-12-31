@@ -26,6 +26,8 @@ use crate::models::menu_link::LinksOfPage;
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
 
+use super::admin_menu::{STAYS_UNDER, STAYS_UNDER_LABEL};
+
 /// The request state a form tap runs with: the user, and the full services
 /// handle, so a plugin altering or validating a form can use the host API.
 pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
@@ -1533,16 +1535,25 @@ pub(crate) async fn menu_element(
             ));
         }
     }
-    let parent_value = current.map_or_else(
-        || format!("{}:", first.name),
-        |c| {
-            format!(
-                "{}:{}",
-                c.menu_name,
-                c.parent_id.map(|p| p.to_string()).unwrap_or_default()
-            )
-        },
-    );
+    let mut parent_value = current.map_or_else(|| format!("{}:", first.name), under);
+    // One text more at the most, for the note below and this.
+    let stays = current.is_some() && !parents.iter().any(|(value, _)| *value == parent_value);
+    let text = if stays || !by_address.is_empty() {
+        Some(super::admin_nav::AdminText::for_page(state, user, action).await)
+    } else {
+        None
+    };
+    if let (true, Some(current), Some(text)) = (stays, current, &text) {
+        // Its menu's own choice comes first, and this after it.
+        let top = format!("{}:", current.menu_name);
+        let at = parents
+            .iter()
+            .position(|(value, _)| *value == top)
+            .map_or(parents.len(), |at| at + 1);
+        parent_value = format!("{top}{STAYS_UNDER}");
+        let label = text.plain(STAYS_UNDER_LABEL, &[]);
+        parents.insert(at, (parent_value.clone(), format!("— {label}")));
+    }
 
     let mut fieldset = FormElement::fieldset()
         .title("Menu settings")
@@ -1589,8 +1600,7 @@ pub(crate) async fn menu_element(
                 .default_value(current.map(|c| c.id.to_string()).unwrap_or_default())
                 .weight(5),
         );
-    if !by_address.is_empty() {
-        let text = super::admin_nav::AdminText::for_page(state, user, action).await;
+    if let Some(text) = text.filter(|_| !by_address.is_empty()) {
         let named = links.iter().filter(|link| by_address.contains(&link.id));
         let notes: String = named
             .map(|link| address_note(&text, &menus, link))
@@ -1598,6 +1608,13 @@ pub(crate) async fn menu_element(
         fieldset = fieldset.child("menu_by_address", FormElement::markup(notes).weight(6));
     }
     vec![("menu".to_string(), fieldset)]
+}
+
+/// What the parent select posts for the place `link` has: its menu, and the link it is
+/// under.
+fn under(link: &crate::models::MenuLink) -> String {
+    let parent = link.parent_id.map(|id| id.to_string()).unwrap_or_default();
+    format!("{}:{parent}", link.menu_name)
 }
 
 /// What the menu settings say of `link`, which leads to the item by an address of it
@@ -1785,6 +1802,11 @@ async fn save_menu_link(
         .unwrap_or_default();
     let parent_id = match parent.trim() {
         "" => None,
+        // Where it is now, which the form does not name.
+        STAYS_UNDER => {
+            let stays = current.as_ref().filter(|link| link.menu_name == menu);
+            stays.ok_or(MenuProblem::ParentGone)?.parent_id
+        }
         parent => Some(
             Uuid::parse_str(parent)
                 .ok()

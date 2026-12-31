@@ -97,7 +97,7 @@ const MAX_TREE_DEPTH: usize = 16;
 struct LinkValues {
     title: String,
     path: String,
-    /// The parent link's id, or empty for a top-level link.
+    /// The parent link's id, empty for a top-level link, or [`STAYS_UNDER`].
     parent_id: String,
     /// The weight as typed, so a value that is not a number is shown back.
     weight: String,
@@ -181,6 +181,13 @@ impl LinkValues {
 /// What the choice of where a link leads posts.
 const TO_PAGE: &str = "page";
 const TO_PATH: &str = "path";
+
+/// What a form's parent select posts for the parent it does not offer: the one the link
+/// has now, which the save leaves alone.
+pub(crate) const STAYS_UNDER: &str = "stay";
+
+/// What it says of it, without a word on which link that is.
+pub(crate) const STAYS_UNDER_LABEL: &str = "As it is now, under a link that is not in this menu";
 
 /// The box a page is searched for in, and the button that searches without a script.
 const SEARCH_BOX: &str = "page_autocomplete";
@@ -375,6 +382,21 @@ pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> HashSet<Uuid> {
 /// Load a menu's links on the Live stage, ordered by weight then title.
 async fn menu_links(state: &AppState, menu_name: &str) -> Result<Vec<MenuLink>, anyhow::Error> {
     MenuLink::find_by_menu_and_stage(state.db(), menu_name, LIVE_STAGE_ID).await
+}
+
+/// The links of a menu that one on `stage` may be under: those of Live and of its own
+/// stage, in the order of [`menu_links`]. One statement more for a link not on Live.
+async fn links_to_hang_under(
+    state: &AppState,
+    menu_name: &str,
+    stage: Uuid,
+) -> Result<Vec<MenuLink>, anyhow::Error> {
+    let mut links = menu_links(state, menu_name).await?;
+    if stage != LIVE_STAGE_ID {
+        links.extend(MenuLink::find_by_menu_and_stage(state.db(), menu_name, stage).await?);
+        links.sort_by(|a, b| (a.weight, &a.title, a.id).cmp(&(b.weight, &b.title, b.id)));
+    }
+    Ok(links)
 }
 
 /// Plugin-registered navigation, sorted for a deterministic listing.
@@ -1298,7 +1320,8 @@ async fn render_form(
 ) -> Response {
     let link_id = item.map(|item| item.id);
     let menu_name = menu.name.as_str();
-    let links = match menu_links(state, menu_name).await {
+    let stage = item.map_or(LIVE_STAGE_ID, |item| item.stage_id);
+    let links = match links_to_hang_under(state, menu_name, stage).await {
         Ok(links) => links,
         Err(e) => {
             tracing::error!(error = %e, menu = %menu_name, "failed to load menu links");
@@ -1310,10 +1333,25 @@ async fn render_form(
         Some(id) => format!("/admin/structure/menus/{menu_name}/{id}/edit"),
         None => format!("/admin/structure/menus/{menu_name}/add"),
     };
-    let parents: Vec<(String, String)> = parent_options(&links, link_id)
+    let mut parents: Vec<(String, String)> = parent_options(&links, link_id)
         .into_iter()
         .map(|p| (p.id.to_string(), p.label))
         .collect();
+    let mut values = values.clone();
+    let above = item.and_then(menu_edit::link_above);
+    if let Some(above) = above.map(|id| id.to_string()) {
+        if parents.iter().any(|(id, _)| *id == above) {
+            if values.parent_id == STAYS_UNDER {
+                values.parent_id = above;
+            }
+        } else {
+            if values.parent_id == above {
+                values.parent_id = STAYS_UNDER.to_string();
+            }
+            parents.insert(0, (STAYS_UNDER.to_string(), STAYS_UNDER_LABEL.to_string()));
+        }
+    }
+    let values = &values;
     let viewer = super::helpers::user_context_for(state, user).await;
     let links = {
         let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
@@ -1602,7 +1640,7 @@ async fn save_link(
         title: Some(values.title.clone()),
         path: (!values.leads_to_page).then(|| values.path.clone()),
         page: values.leads_to_page.then(|| values.page.clone()),
-        parent_id: Some(values.parent_id.clone()),
+        parent_id: (values.parent_id != STAYS_UNDER).then(|| values.parent_id.clone()),
         weight,
         hidden: Some(values.hidden),
         fields: None,

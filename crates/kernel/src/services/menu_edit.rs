@@ -31,7 +31,7 @@ use crate::menu::link_path;
 use crate::models::item::RevisionChanged;
 use crate::models::menu::{MenuUses, Relabelled, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
-use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken, WRITTEN, target_in};
+use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken, UNDER, WRITTEN, target_in};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, Menu, MenuLink, UpdateItem, UrlAlias};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
@@ -497,6 +497,13 @@ pub fn page_followed(link: &Item) -> Option<Uuid> {
         .is_none()
         .then(|| target_in(&link.fields))
         .flatten()
+}
+
+/// The link `link` is under, of its own menu or of another.
+pub fn link_above(link: &Item) -> Option<Uuid> {
+    [PARENT, UNDER]
+        .iter()
+        .find_map(|key| link.fields.get(*key)?.as_str()?.parse().ok())
 }
 
 /// The page `link` leads to, by its address or by itself.
