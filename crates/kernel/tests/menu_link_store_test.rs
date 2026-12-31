@@ -159,8 +159,8 @@ fn one_address_written_twice_at_once_is_one_link() {
     });
 }
 
-/// A link to a page is drawn as it was written while that leads to the page,
-/// and else with the address the page has, or as its system path.
+/// A link to a page is drawn as it was written while that leads to a page, and
+/// else with the address of the page it led to last, or as its system path.
 #[test]
 fn a_link_follows_its_page() {
     run_test(async {
@@ -175,14 +175,18 @@ fn a_link_follows_its_page() {
         site.drop_alias(first).await;
         assert_eq!(site.path(link).await, "/about-us");
 
-        // A page that takes the old address does not take the link.
-        site.page("/about").await;
-        assert_eq!(site.path(link).await, "/about-us");
-        let other = site.link("/about", None, LIVE_STAGE_ID).await;
-        assert!(other.is_ok(), "the address is free in the menu: {other:?}");
+        // A page that takes the old address takes the link: `menu_link_address_test`
+        // has every way it can.
+        let (other, taken) = site.page("/about").await;
+        assert_eq!(site.path(link).await, "/about");
+        let twice = site.link("/about", None, LIVE_STAGE_ID).await;
+        assert!(twice.is_err(), "the menu has a link with this address");
+        // Gone, the link follows that page, the one it led to last.
+        site.drop_alias(taken).await;
+        assert_eq!(site.path(link).await, format!("/item/{other}"));
         site.drop_alias(second).await;
-        assert_eq!(site.path(link).await, format!("/item/{page}"));
-        site.alias(page, "/back").await;
+        assert_eq!(site.path(link).await, format!("/item/{other}"));
+        site.alias(other, "/back").await;
         assert_eq!(site.path(link).await, "/back");
     });
 }
