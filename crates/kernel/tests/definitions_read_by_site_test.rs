@@ -110,7 +110,7 @@ const KINDS: &[Kind] = &[
                 "fixtures that put a type and its copies back after a test",
             ),
             (
-                "crates/kernel/migrations/20270102114713_search_weights_and_lenses_per_site.sql",
+                "crates/kernel/migrations/20270102131643_search_weights_and_lenses_per_site.sql",
                 5,
                 "whether a site has the type it weights or draws, checked and locked in a trigger, \
                  and at the upgrade the plugin that brings a type, which is the shared row's",
@@ -125,7 +125,7 @@ const KINDS: &[Kind] = &[
     Kind {
         tables: &["search_field_config", "site_search_field_config"],
         instead: "In SQL select from `search_weights_of(site, type)`; in Rust use `search::weights`.",
-        since: "20270102114713",
+        since: "20270102131643",
         allowed: &[
             (
                 "crates/kernel/src/search/weights.rs",
@@ -143,7 +143,7 @@ const KINDS: &[Kind] = &[
         tables: &["lens_config", "site_lens_config"],
         instead: "Use `display::store`: `resolve` for the request's site and `resolve_for` for a \
                   job's.",
-        since: "20270102114713",
+        since: "20270102131643",
         allowed: &[
             (
                 "crates/kernel/src/display/store.rs",
