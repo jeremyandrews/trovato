@@ -1172,13 +1172,45 @@ fn types_with_several_new_names_each_have_what_the_old_one_had() {
     });
 }
 
+/// One site was renamed by the earlier script and its groups are empty, the other
+/// still has its type `translation`: the notes have the first copied before the
+/// second is renamed, or nothing would give the first its group type any more. A
+/// name that was forgotten is given it from the name the rename gave last.
+#[test]
+fn a_site_renamed_before_the_others_keeps_its_group_type() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "translation", "page")).await;
+        run(db, &a_group_type(None, "club", "translation")).await;
+        for (site, name) in [(one, "people"), (one, "staff"), (two, "translation")] {
+            run(db, &a_type(Some(site), name)).await;
+        }
+        run(db, &a_group(two, "translation", "page")).await;
+        run(db, &copy_for("people")).await;
+        run(db, &rename("translation", "members", "two")).await;
+        let group_types = "SELECT machine_name FROM group_type ORDER BY 1";
+        assert_eq!(texts(db, group_types).await, ["club", "members", "people"]);
+        assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+        assert!(texts(db, &check_query("translation")).await.is_empty());
+
+        let later = copy_for("staff").replace("copy.old = 'translation'", "copy.old = 'members'");
+        run(db, &later).await;
+        assert_eq!(
+            texts(db, group_types).await,
+            ["club", "members", "people", "staff"]
+        );
+        assert_eq!(texts(db, LISTED).await, ["members", "people", "staff"]);
+    });
+}
+
 /// The script that copies takes no name that would leave groups without rules
 /// unnoticed: one no type has, and the kernel's own. Nor does it do a thing twice,
-/// or where nothing has the old name.
+/// or where nothing has the old name, or a site has the new one for itself.
 #[test]
 fn a_group_type_is_copied_for_a_type_there_is_and_once() {
     run_test(async {
-        let (scratch, one, _) = two_sites(TRANSLATIONS).await;
+        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
         let db = scratch.pool();
         run(db, &a_type(Some(one), "members")).await;
         let none = "no group type of the network";
@@ -1195,6 +1227,11 @@ fn a_group_type_is_copied_for_a_type_there_is_and_once() {
         }
         run(db, &copy_for("members")).await;
         refused("members", none).await;
+        // A site's own group type of the name is no copy for the others.
+        run(db, &a_type(Some(one), "people")).await;
+        run(db, &a_group_type(Some(two), "people", "page")).await;
+        run(db, &a_group_type(None, "club", "translation")).await;
+        refused("people", "a site has a group type of its own").await;
     });
 }
 
