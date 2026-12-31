@@ -244,16 +244,19 @@ impl SharedContentType {
         }
     }
 
-    /// Delete the row, asking again when a deadlock ended the statement.
-    async fn remove_type_row(&self, db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    /// Delete the type, the main site's own copy of it too, asking again when a
+    /// deadlock ended a statement.
+    async fn remove_type_row(&self, db: &sqlx::PgPool) -> anyhow::Result<()> {
         let mut attempt = 1;
         loop {
-            let removed = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(self.name)
-                .execute(db)
-                .await;
-            match removed {
-                Err(e) if ended_a_deadlock(&e) && attempt < DEADLOCK_ATTEMPTS => attempt += 1,
+            match crate::remove_type(db, self.name).await {
+                Err(e)
+                    if e.downcast_ref::<sqlx::Error>()
+                        .is_some_and(ended_a_deadlock)
+                        && attempt < DEADLOCK_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
                 other => return other.map(|_| ()),
             }
         }

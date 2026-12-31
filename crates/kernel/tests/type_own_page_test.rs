@@ -189,6 +189,10 @@ fn sitemap_leaves_out_a_type_with_no_standalone_page() {
         let app = common::own_site::host_app();
         let hidden_type = fresh_type(app, Some(false)).await;
         let shown_type = fresh_type(app, Some(true)).await;
+        for name in [&hidden_type, &shown_type] {
+            common::ship_type(&app.db, name).await;
+        }
+        app.state.content_types().reload_from_db().await.unwrap();
         let (hidden_id, shown_id) = site
             .within(async {
                 (

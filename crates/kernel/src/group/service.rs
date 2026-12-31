@@ -350,15 +350,39 @@ impl GroupService {
             }
         }
         // On a site, a new type's item type is the site's own or the name is
-        // taken (by the network's item type, which the site's type would
-        // otherwise share). Once the site owns it the network cannot take the
-        // name (`item_type_no_shadow`), so no later write undoes this.
+        // taken, by a type the kernel or a plugin ships, whose items on this
+        // site would otherwise become groups. Once the site owns it, it stays the
+        // site's whatever is shipped later.
         if let Some(site) = owner.filter(|_| new_site_type)
             && crate::models::ItemType::find_own(&self.pool, site, &group_type.machine_name)
                 .await?
                 .is_none()
         {
             return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
+        }
+        // Every site sees a network type, and each has item types of its own, so
+        // each needs the ones this type is made of. A site that wrote a type of
+        // the new group type's name keeps it, and its items must not become
+        // groups: the name is taken.
+        if owner.is_none() {
+            let new = !existing
+                .iter()
+                .any(|t| t.machine_name == group_type.machine_name);
+            if new
+                && crate::services::site_templates::written_by_a_site(
+                    &self.pool,
+                    &group_type.machine_name,
+                )
+                .await?
+            {
+                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
+            }
+            let mut made_of = vec![group_type.machine_name.clone()];
+            made_of.extend(group_type.content_types.iter().map(|c| c.item_type.clone()));
+            if crate::services::site_templates::give_item_types(&self.pool, &made_of).await? > 0 {
+                self.content_types.reload_from_db().await?;
+                crate::cache::generation::bump(crate::cache::generation::CacheKind::ContentTypes);
+            }
         }
 
         let mut config = serde_json::to_value(group_type).context("serialize group type")?;

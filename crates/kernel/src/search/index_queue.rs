@@ -158,12 +158,14 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
 /// Queue every item of `item_type` that the index holds or may hold: those
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change
-/// every one of its pages, or take them all out. On a site host only that
-/// site's items are queued: another site may own a type of the same name.
+/// every one of its pages, or take them all out. `site`: that site's items
+/// alone, for a change to its type; every site's when `None`, for what is kept
+/// by the type's name alone (the search weights).
 /// A type of another kind has no page in the index, so it queues nothing. One
 /// statement.
 pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     executor: E,
+    site: Option<uuid::Uuid>,
     item_type: &str,
     reason: &str,
 ) -> Result<u64> {
@@ -181,7 +183,7 @@ pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     .bind(item_type)
     .bind(LIVE_STAGE_ID)
     .bind(reason)
-    .bind(crate::tenant_scope::site_host_tenant())
+    .bind(site)
     .execute(executor)
     .await
     .context("queue a content type for the search index")?;

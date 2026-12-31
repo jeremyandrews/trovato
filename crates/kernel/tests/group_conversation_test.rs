@@ -30,7 +30,7 @@ use trovato_kernel::group::conversation::{
 };
 use trovato_kernel::group::{GroupError, GroupService};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{Item, ItemType, User};
+use trovato_kernel::models::{Item, User};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -163,7 +163,7 @@ impl Fixture {
             .await
             .ok();
         for t in [&self.conversation, &self.message] {
-            let _ = ItemType::delete(&self.db, t).await;
+            let _ = common::remove_type(&self.db, t).await;
         }
         let users: Vec<Uuid> = self.users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")

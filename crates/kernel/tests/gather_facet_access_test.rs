@@ -46,7 +46,7 @@ use trovato_kernel::group::{
     GroupContentType, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateTag, Item, ItemType, Tag};
+use trovato_kernel::models::{CreateTag, Item, Tag};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -536,7 +536,7 @@ impl World {
             .await
             .expect("remove items");
         for t in &types {
-            ItemType::delete(db, t).await.expect("remove the type");
+            common::remove_type(db, t).await.expect("remove the type");
         }
         for sql in [
             "DELETE FROM category_tag WHERE category_id = $1",
@@ -743,7 +743,9 @@ fn viewers_with_different_access_never_share_a_cached_list() {
                 .execute(&app.db)
                 .await
                 .expect("remove items");
-            ItemType::delete(&app.db, &doc).await.expect("remove type");
+            common::remove_type(&app.db, &doc)
+                .await
+                .expect("remove type");
         });
         app.state
             .content_types()
@@ -1133,7 +1135,9 @@ fn a_field_hidden_from_the_viewer_offers_nothing() {
                 .execute(&app.db)
                 .await
                 .expect("remove items");
-            ItemType::delete(&app.db, &made).await.expect("remove type");
+            common::remove_type(&app.db, &made)
+                .await
+                .expect("remove type");
         });
         types
             .create(

@@ -26,7 +26,6 @@ use trovato_kernel::group::{
     RoleScope,
 };
 use trovato_kernel::host::group as host_group;
-use trovato_kernel::models::ItemType;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -124,7 +123,7 @@ async fn fixture(app: &'static TestApp, tag: &str) -> Fixture {
             .await
             .ok();
         for t in [&gt, &doc] {
-            let _ = ItemType::delete(&db, t).await;
+            let _ = common::remove_type(&db, t).await;
         }
         let users: Vec<Uuid> = users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")

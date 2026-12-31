@@ -66,15 +66,18 @@ and can be removed. The form holds at most 100 rules; a type given more (by a
 config file) is shown but saved only from its config file, so no rule is cut
 off.
 
-A site's own content types (`administer site item types`, on the site's own
-host) have the same forms. An owner edits only their site's types.
+On a site's own host the site's owner (`administer site item types`) has the
+same forms for every content type the site has. A change to one that came with
+the system or a plugin is the site's alone, and **Put back as shipped** on its edit
+page undoes it.
 
 ## A plugin's types
 
 A content type or field a plugin declares is edited like any other, and the
 edit survives a restart and a plugin update. At every boot the kernel merges
 the plugin's declaration setting by setting: a setting nobody changed takes
-the plugin's new value, and a setting an administrator changed stays. How much of a
+the plugin's new value, and a setting an administrator changed stays, on each site
+that changed the type. How much of a
 field is translated never changes this way on a field the type has, because a
 translation may hold a value that would not show any more. The
 first boot after the upgrade that brought this keeps every setting that

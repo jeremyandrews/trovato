@@ -30,6 +30,7 @@
             <li data-unindexed-field="{{ f.field_name }}"><code>{{ "fields." ~ f.field_name }}</code>:
             {% if f.reason == "not_marked" %}{{ t(s="not indexed: its Filterable and sortable setting is off.") }}
             {% elif f.reason == "cannot" %}{{ t(s="not indexed: a field of this type cannot have an index.") }}
+            {% elif f.reason == "other_kind" %}{{ t(s="not indexed: the main site has another kind of field of this name.") }}
             {% elif f.reason == "building" %}{{ t(s="its index is being built.") }}
             {% elif f.reason == "failed" %}{{ t(s="building its index failed; see the content type's fields page.") }}
             {% else %}{{ t(s="its index is queued.") }}{% endif %}</li>
