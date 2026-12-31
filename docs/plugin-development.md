@@ -1092,6 +1092,9 @@ parts. A part has a `name` (`[a-z][a-z0-9_]{0,31}`, unique in the kind), a
 | `email`, `tel` | a JSON string | |
 | `select` | the chosen key, a string | 1 to 256 `{key, label}` options |
 
+On a comment, a value of a plugin's own field type that is an object with the key
+`target_item` is withheld from everybody, so give a part another name.
+
 The kernel reads the declarations once, when plugins load, and keeps them in one
 registry. A declaration that fails the check (a kind not prefixed by the
 plugin's name, a bad or repeated part name, more than 16 parts, a select with
