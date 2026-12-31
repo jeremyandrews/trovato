@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_full_page_goes_on_from_its_last_row() {
-        let many = i64::try_from(NEWEST).unwrap();
+        let many = NEWEST as i64;
         let mut rows: Vec<FoundRow> = (0..many)
             .map(|n| row(1, 1000 - 2 * n, true, n + 1))
             .collect();
