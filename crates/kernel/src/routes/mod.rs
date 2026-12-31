@@ -108,7 +108,7 @@ pub mod sessions;
 pub mod sign_in;
 pub mod sitemap;
 mod sitemap_index;
-mod sitemap_items;
+pub(crate) mod sitemap_items;
 mod sitemap_pages;
 pub mod stage_ui;
 pub mod static_files;

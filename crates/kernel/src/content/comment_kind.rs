@@ -790,7 +790,11 @@ pub(crate) async fn remove_in(
             &mut *conn,
             QUEUE_PLUGIN,
             QUEUE_NAME,
-            &serde_json::to_value(DeleteJob { host, key })?,
+            &serde_json::to_value(DeleteJob {
+                v: crate::batch::JOB_FORMAT,
+                host,
+                key,
+            })?,
             0,
             0,
         )
@@ -1540,6 +1544,9 @@ async fn read_visible(
 /// A delete the queue finishes: everything under `key` on `host`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct DeleteJob {
+    /// [`crate::batch::JOB_FORMAT`]; a job queued before it was numbered is 1.
+    #[serde(default = "crate::batch::first_job_format")]
+    v: u64,
     host: Uuid,
     key: String,
 }

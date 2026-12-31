@@ -201,7 +201,9 @@ impl PageCache {
                 purges: Some(purges),
             };
         };
-        let Ok(entry) = serde_json::from_str::<Entry>(&raw) else {
+        let Some(entry) = super::value_start(&raw)
+            .and_then(|start| serde_json::from_str::<Entry>(&raw[start..]).ok())
+        else {
             self.metrics.count_cache(CacheName::Page, false);
             return Read::Miss {
                 purges: Some(purges),
@@ -326,12 +328,13 @@ impl PageCache {
             tags,
             map,
         };
-        let json = serde_json::to_string(&entry).ok()?;
+        let mut stored = super::format_prefix().into_bytes();
+        serde_json::to_writer(&mut stored, &entry).ok()?;
         Some(PreparedStore {
             cache: self,
             conn,
             key,
-            json,
+            stored,
         })
     }
 }
@@ -419,22 +422,24 @@ pub struct PreparedStore<'a> {
     cache: &'a PageCache,
     conn: SharedConnection,
     key: &'a str,
-    json: String,
+    stored: Vec<u8>,
 }
 
 impl PreparedStore<'_> {
-    /// The store's second call: the `SET` of the entry, with its lifetime.
-    /// Returns whether it was written.
+    /// The store's second call: the `SET` of the entry, with its lifetime,
+    /// unless a later release stored the key. Returns whether it was written.
     pub async fn commit(mut self) -> bool {
-        match redis::cmd("SET")
-            .arg(self.key)
-            .arg(self.json)
-            .arg("EX")
+        // A page a later release stored stays: this one renders its own.
+        match redis::Script::new(super::SET_UNLESS_LATER)
+            .key(self.key)
+            .arg(self.stored)
             .arg(self.cache.ttl_secs.max(1))
-            .query_async::<()>(&mut self.conn)
+            .arg(super::VALUE_FORMAT)
+            .invoke_async::<bool>(&mut self.conn)
             .await
         {
-            Ok(()) => {
+            Ok(false) => false,
+            Ok(true) => {
                 self.cache.metrics.count_cache_set(CacheName::Page);
                 true
             }
