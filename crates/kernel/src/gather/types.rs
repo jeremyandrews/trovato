@@ -2912,4 +2912,46 @@ mod tests {
                 .unwrap();
         assert_eq!(after.layout.offset, 0);
     }
+
+    fn feed_of(feed: serde_json::Value) -> GatherFeed {
+        serde_json::from_value(feed).unwrap()
+    }
+
+    /// B664: a feed that does not say otherwise carries the full text,
+    /// including every feed saved before the setting was always written.
+    #[test]
+    fn a_feed_without_the_setting_carries_the_full_text() {
+        assert!(feed_of(serde_json::json!({ "path": "/rss/a.xml" })).full_content);
+        assert!(
+            feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": true })).full_content
+        );
+        assert!(
+            !feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": false }))
+                .full_content
+        );
+    }
+
+    /// B664: the choice is always written, so a feed whose owner chose the
+    /// summary keeps it through a save and a read.
+    #[test]
+    fn a_feeds_choice_is_always_written() {
+        for full in [true, false] {
+            let feed = feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": full }));
+            let written = serde_json::to_value(&feed).unwrap();
+            assert_eq!(
+                written["full_content"],
+                serde_json::json!(full),
+                "{written}"
+            );
+            assert_eq!(feed_of(written).full_content, full);
+        }
+        let display: QueryDisplay = serde_json::from_value(serde_json::json!({
+            "feed": { "path": "/rss/a.xml", "full_content": false }
+        }))
+        .unwrap();
+        let yaml = serde_yml::to_string(&display).unwrap();
+        assert!(yaml.contains("full_content: false"), "{yaml}");
+        let back: QueryDisplay = serde_yml::from_str(&yaml).unwrap();
+        assert!(!back.feed.unwrap().full_content);
+    }
 }
