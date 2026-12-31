@@ -2844,6 +2844,11 @@ impl ConfigStorage for DirectConfigStorage {
                 Ok(()) => {
                     one.commit().await.context("failed to save a menu link")?;
                     stored.push(link.id);
+                    // Once, and as soon as they are many: the rest look for theirs
+                    // among them.
+                    if stored.len() == menu_link_store::MANY {
+                        menu_link_store::told_of(&mut tx, stored.len()).await?;
+                    }
                 }
                 Err(_) => one
                     .rollback()
@@ -2852,7 +2857,6 @@ impl ConfigStorage for DirectConfigStorage {
             }
             saved.push(result);
         }
-        menu_link_store::told_of(&mut tx, stored.len()).await?;
         menu_link_store::write_references(&mut tx, &stored).await?;
         for (site, names) in &menus {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();

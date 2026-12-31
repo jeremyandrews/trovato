@@ -433,10 +433,10 @@ pub(crate) async fn drawn_alike(
 }
 
 /// How many links a set stores before the planner is told of them.
-const MANY: usize = 1_000;
+pub(crate) const MANY: usize = 1_000;
 
 /// Tell the planner of the `stored` links of a set, when they are many, for the
-/// statements over all of them that follow.
+/// statements that follow: it plans for the few there were before otherwise.
 pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
     if stored >= MANY {
         sqlx::query("ANALYZE item")
