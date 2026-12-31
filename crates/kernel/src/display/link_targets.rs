@@ -168,6 +168,7 @@ pub(crate) async fn keep_hidden(
         }
     }
 }
+
 /// `fields` for a reader who is to know what `viewer` is shown and not what it
 /// leads to: each link to an item has the text a page prints, its own or else the
 /// item's title in the item's own language, and no item. One to an item `viewer`

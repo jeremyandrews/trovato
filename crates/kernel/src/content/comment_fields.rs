@@ -110,6 +110,7 @@ pub(crate) fn used_for_links(error: &anyhow::Error) -> Option<String> {
     let refused = error.downcast_ref::<sqlx::Error>()?.as_database_error()?;
     (refused.constraint() == Some("comment_link_names")).then(|| refused.message().to_string())
 }
+
 /// Whether `field` is one the comment type adds: not one of a comment's own, not
 /// one only the kernel writes, and one a comment can have.
 pub fn is_extra(field: &FieldDefinition) -> bool {
