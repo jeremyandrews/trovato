@@ -151,6 +151,27 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
     }
 }
 
+/// What `run` logged, debug and up, with its result.
+///
+/// `run_test` polls the body on this thread, and a run logs its skips and its
+/// last line from its own future rather than a spawned task, so a thread
+/// default sees them.
+async fn logged_by<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+    common::scoped_subscribers_see_every_callsite();
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    let result = {
+        let _default = tracing::subscriber::set_default(subscriber);
+        run.await
+    };
+    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    (result, logged)
+}
+
 /// Plant a lock held by another run since `held_secs` ago, run cron, and
 /// return the result, what it logged, and when the planted lock was taken.
 async fn skip_behind(held_secs: i64) -> (CronResult, String, i64) {
@@ -170,21 +191,7 @@ async fn skip_behind(held_secs: i64) -> (CronResult, String, i64) {
         redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
         app.db.clone(),
     );
-
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(captured.clone())
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .finish();
-    // `run_test` polls the body on this thread, and the skip is logged from
-    // the run's own future rather than a spawned task, so a thread default
-    // sees it.
-    let result = {
-        let _default = tracing::subscriber::set_default(subscriber);
-        cron.run().await
-    };
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let (result, logged) = logged_by(cron.run()).await;
     (result, logged, since)
 }
 
@@ -286,5 +293,52 @@ fn a_stalled_queue_runner_config_read_is_timed_out() {
             "the stalled read must be recorded as timed out: {tasks_run:?}"
         );
         assert_eq!(holder, None, "the run must give the lock back at once");
+    });
+}
+
+/// A slow run says which step was slow, and for how long (BG178).
+///
+/// `cron completed` gave one duration for the whole run and the list of its
+/// tasks, so nobody could tell which of them had taken the time. The slow step
+/// here is `cleanup_form_state_cache`, held behind a lock on its table until
+/// its one second bound, so the run takes over a second and that step at least
+/// as long: a timer never fires early.
+#[test]
+fn a_slow_run_names_its_slowest_step_and_its_time() {
+    run_test(async {
+        CRON_LOCK.hold().await;
+        let app = shared_app().await;
+        clear_lock().await;
+        defer_clear_lock();
+
+        let mut cron = CronService::new(
+            redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
+            app.db.clone(),
+        );
+        cron.set_task_timeout(Duration::from_secs(1));
+
+        let mut blocker = app.db.begin().await.unwrap();
+        sqlx::query("LOCK TABLE form_state_cache IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let (result, logged) =
+            logged_by(tokio::time::timeout(Duration::from_secs(120), cron.run())).await;
+        blocker.rollback().await.unwrap();
+
+        let result = result.expect("the run never came back");
+        assert!(matches!(result, CronResult::Completed { .. }), "{result:?}");
+        let line = logged
+            .lines()
+            .find(|l| l.contains("cron completed"))
+            .unwrap_or_else(|| panic!("no `cron completed` line in:\n{logged}"));
+        eprintln!("{line}");
+        let ms: u64 = line
+            .split_once("slowest=")
+            .and_then(|(_, slowest)| slowest.split_once("cleanup_form_state_cache: "))
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(ms, _)| ms.parse().ok())
+            .unwrap_or_else(|| panic!("the line must name the slow step and its time: {line}"));
+        assert!(ms >= 1_000, "the step was held for a second: {line}");
     });
 }
