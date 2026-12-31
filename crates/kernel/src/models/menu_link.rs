@@ -135,8 +135,8 @@ pub fn may_hang_under(stage: Uuid, parent_stage: Uuid) -> bool {
 pub(crate) struct LinksOfPage {
     /// Every link, by menu and then weight.
     pub(crate) links: Vec<MenuLink>,
-    /// Those written with the page itself.
-    pub(crate) written: std::collections::HashSet<Uuid>,
+    /// Those written with the page itself, each with its current revision.
+    pub(crate) written: std::collections::HashMap<Uuid, Option<Uuid>>,
     /// Those written with an address the page has.
     pub(crate) by_address: std::collections::HashSet<Uuid>,
 }
@@ -334,12 +334,13 @@ impl MenuLink {
             link: MenuLink,
             written: bool,
             leads: bool,
+            revision_id: Option<Uuid>,
         }
         let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
                    COALESCE(written_path = '/item/' || $2, FALSE) AS written,
-                   COALESCE(target_id = $2, FALSE) AS leads
+                   COALESCE(target_id = $2, FALSE) AS leads, revision_id
             FROM "#,
             links!(),
             r#" menu_link
@@ -355,7 +356,7 @@ impl MenuLink {
         let mut found = LinksOfPage::default();
         for row in rows {
             if row.written {
-                found.written.insert(row.link.id);
+                found.written.insert(row.link.id, row.revision_id);
             } else if row.leads {
                 found.by_address.insert(row.link.id);
             }

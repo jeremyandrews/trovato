@@ -779,6 +779,13 @@ pub(crate) fn page_builder_errors(
 pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
     fn walk(elements: &mut std::collections::BTreeMap<String, FormElement>, posted: &PostedForm) {
         for (name, element) in elements.iter_mut() {
+            // What the form was opened on stays so while its editor corrects it.
+            if [MENU_LINK_SHOWN, MENU_LINK_WAS].contains(&name.as_str())
+                && let Some(was) = posted.get(name)
+            {
+                element.default_value = Some(Value::String(was.to_string()));
+                continue;
+            }
             if element.disabled || name.starts_with('_') {
                 continue;
             }
@@ -1402,8 +1409,62 @@ pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
 
 /// Posted beside the menu settings: the id of the item's link the form showed,
 /// empty when it showed none. The save changes or removes only that link, so
-/// a link the form did not show (added while it was open) is left alone.
+/// a link the form did not show (added while it was open) is left alone, and one
+/// that is gone is not made again.
 const MENU_LINK_SHOWN: &str = "_menu_link";
+
+/// Posted beside the menu settings: the link the form showed as it was then, empty when
+/// it showed none ([`ShownLink`]). A form from before says nothing.
+const MENU_LINK_WAS: &str = "_menu_was";
+
+/// The item's link as a form showed it: what tells a save whether its editor changed the
+/// menu settings, and whether anybody else changed the link meanwhile.
+#[derive(Debug, PartialEq, Eq)]
+struct ShownLink {
+    /// The link's revision. A move to another menu is none, so the place counts too.
+    revision: String,
+    weight: i32,
+    /// What the parent select stood at.
+    place: String,
+    title: String,
+}
+
+impl ShownLink {
+    /// As the form carries it.
+    fn posted(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.revision, self.weight, self.place, self.title
+        )
+    }
+
+    /// Read it back; `None` for what no form writes.
+    fn read(posted: &str) -> Option<Self> {
+        let mut parts = posted.splitn(4, '|');
+        let mut next = || parts.next().map(str::to_string);
+        Some(Self {
+            revision: next()?,
+            weight: next()?.parse().ok()?,
+            place: next()?,
+            title: next()?,
+        })
+    }
+
+    /// Whether `link`, now at `revision`, is still what the form showed.
+    fn is_still(&self, link: &crate::models::MenuLink, revision: Option<Uuid>) -> bool {
+        self.revision == revision.map(|id| id.to_string()).unwrap_or_default()
+            && self.place.split(':').next() == Some(link.menu_name.as_str())
+    }
+
+    /// Whether the posted menu settings are the ones the form showed.
+    fn is_left_alone(&self, posted: &PostedForm) -> bool {
+        let value = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        posted.contains("menu_enabled")
+            && value("menu_title") == self.title.trim()
+            && value("menu_parent") == self.place
+            && value("menu_weight") == self.weight.to_string()
+    }
+}
 
 /// What the menu settings of a form are made of.
 struct MenuChoices {
@@ -1416,6 +1477,8 @@ struct MenuChoices {
     /// The kernel link that points at the item, in the first of `menus` that
     /// has one.
     current: Option<crate::models::MenuLink>,
+    /// The revision `current` is at.
+    revision: Option<Uuid>,
     /// The ids of the links written with an address of the item.
     by_address: std::collections::HashSet<Uuid>,
 }
@@ -1448,7 +1511,7 @@ async fn menu_choices(
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == crate::plugin::names::CORE && to_item.contains(&link.id)
+        link.plugin == crate::plugin::names::CORE && to_item.contains_key(&link.id)
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())
@@ -1471,6 +1534,9 @@ async fn menu_choices(
     Ok(MenuChoices {
         links,
         menus,
+        revision: current
+            .as_ref()
+            .and_then(|link| to_item.get(&link.id).copied().flatten()),
         current,
         by_address,
     })
@@ -1504,6 +1570,7 @@ pub(crate) async fn menu_element(
         links,
         menus,
         current,
+        revision,
         by_address,
     } = match menu_choices(state, settings, item, stage).await {
         Ok(choices) => choices,
@@ -1555,6 +1622,12 @@ pub(crate) async fn menu_element(
         parents.insert(at, (parent_value.clone(), format!("— {label}")));
     }
 
+    let shown = current.map(|link| ShownLink {
+        revision: revision.map(|id| id.to_string()).unwrap_or_default(),
+        weight: link.weight,
+        place: parent_value.clone(),
+        title: link.title.clone(),
+    });
     let mut fieldset = FormElement::fieldset()
         .title("Menu settings")
         .weight(crate::content::STATUS_WEIGHT + 7)
@@ -1598,6 +1671,12 @@ pub(crate) async fn menu_element(
             MENU_LINK_SHOWN,
             FormElement::hidden()
                 .default_value(current.map(|c| c.id.to_string()).unwrap_or_default())
+                .weight(5),
+        )
+        .child(
+            MENU_LINK_WAS,
+            FormElement::hidden()
+                .default_value(shown.map(|shown| shown.posted()).unwrap_or_default())
                 .weight(5),
         );
     if let Some(text) = text.filter(|_| !by_address.is_empty()) {
@@ -1743,6 +1822,7 @@ async fn save_menu_link(
         links,
         menus,
         current,
+        revision,
         by_address: _,
     } = menu_choices(
         state,
@@ -1755,7 +1835,29 @@ async fn save_menu_link(
     let shown = posted
         .get(MENU_LINK_SHOWN)
         .and_then(|v| Uuid::parse_str(v.trim()).ok());
-    if current.as_ref().map(|c| c.id) != shown && current.is_some() {
+    let same_link = current.as_ref().map(|c| c.id) == shown;
+    let enabled = posted.contains("menu_enabled");
+    if let Some(was) = posted.get(MENU_LINK_WAS) {
+        // Settings nobody touched leave the menu as it is now, whoever changed it. Those
+        // somebody did are about the link the form showed, and no other.
+        let was = ShownLink::read(was);
+        let left_alone = match &was {
+            Some(was) => was.is_left_alone(posted),
+            None => !enabled,
+        };
+        if left_alone {
+            return Ok(());
+        }
+        let as_shown = match (&was, &current) {
+            (Some(was), Some(link)) => was.is_still(link, revision),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_link || !as_shown {
+            return Err(MenuProblem::ChangedMeanwhile);
+        }
+    } else if !same_link && (current.is_some() || enabled) {
+        // Another link than the form showed, or none to change: a second is not made.
         return Err(MenuProblem::ChangedMeanwhile);
     }
     // A save in a stage writes the stage's rows; a link on Live is Live's
@@ -1764,7 +1866,7 @@ async fn save_menu_link(
         item.stage_id != crate::models::stage::LIVE_STAGE_ID && link.stage_id != item.stage_id
     };
 
-    if !posted.contains("menu_enabled") {
+    if !enabled {
         if let Some(link) = current {
             if on_live(&link) {
                 return Err(MenuProblem::OnLive);
