@@ -13,7 +13,7 @@ The `menu` table holds one row per menu of a site.
 | `tenant_id`, `name` | the key: the site, and the menu's machine name. The name never changes |
 | `label` | what people call it |
 | `description` | what it is for, shown to the people who edit menus |
-| `max_depth` | how deep its links may nest, 9 unless set. Stored and exported; no screen edits it. A link is not saved deeper than that |
+| `max_depth` | how deep its links may nest, 9 unless set, 16 at the most: **Most levels** on the menu's form, `max_depth` for the tool `menu_update`. A link is not saved deeper than that, and the number is not made smaller than its links need |
 | `link_types` | the link types its links may be, empty for any. Stored and exported for the later step |
 | `settings` | anything else, empty today |
 
@@ -51,7 +51,7 @@ enabled. The upgrade made one of every row of the table `menu_link`, which is go
 | `link` | where it leads: `{"target_item": id}` for a page of the site, `{"uri": address}` for anything else |
 | `parent` | the link it is under, one of the same menu |
 | `weight` | its place among its neighbours |
-| `expanded`, `description` | for the new menu screens; nothing sets them yet |
+| `expanded`, `description` | for the menus that will draw them; no screen shows them and nothing sets them yet |
 
 Three more keys are the store's own. No form shows them, and a write of the item
 through anything but the menu's own writers keeps what is stored
@@ -122,7 +122,8 @@ One rule, `menu::link_path::validate`, for the screens, the tools and a config
 import:
 
 - a path of the site, beginning with one `/`;
-- or a whole `http`, `https` or `mailto` address.
+- or a whole `http`, `https`, `mailto` or `tel` address. What follows `tel:` is digits
+  with `+ ( ) . -` between them, and the parameters a number may have.
 
 Every other scheme is refused, and so are `//host`, a backslash (a browser
 reads `/\host` as `//host`), `..` written plainly or encoded, spaces and
@@ -131,6 +132,44 @@ for a writer that goes around the rule.
 
 A link off the site is never the current page, gets no language prefix and is
 not hidden by an access check.
+
+## Where a link leads, to the people who edit it
+
+A link leads to a page or to an address, and its form asks which.
+
+- **A page of this site** is picked by the beginning of its title. The link stores the
+  page and no address, so it is drawn with the address the page has now and with
+  the next one it gets. A link made in the menu settings of a page's own form is one too.
+- **A path or web address** is stored as it was written
+  ([above](#links-are-items)). Links from before the choice stay as they are until
+  somebody picks a page for them.
+
+Without script the button **Find pages** lists what was found under the box. It stores
+nothing. The first 20 pages are offered, of every type, read by the title's index
+(`idx_item_listed_title`) and then judged by `access_batch`: only published pages of the
+site's Live stage that the editor may view.
+
+**No screen tells a title its reader may not see.** The menu's page, a link's form and
+the page that confirms a delete name the page a link leads to only to who may view it
+(`menu_edit::pages_shown`). Everybody else reads the address, which every visitor of the
+menu can read too, and "A page you may not see". A page's id is refused with the same words
+whether the page is not there or may not be viewed. A link that leads to such a page
+already keeps it.
+
+## How a link is saved
+
+The screens and the tools save a link through `ItemService`, so a plugin that listens to
+items hears of it, and a field a site added to the type `menu_link` is on the form
+(its fields are edited behind **Fields of menu links**) and in the tools' `fields`. Who
+may save is the menus' rule ([below](#who-edits-menus)), whatever permissions on items
+somebody has.
+
+A form carries the revision it was opened at. When somebody saved the link meanwhile, the save is
+refused and says so. For a tool the `revision` is optional.
+
+The menu settings of an item's form, stages, config and imports write links without the
+taps of an item. A field that is required and was added later is asked for
+at the next save of a link on its own form, and not on the item's form.
 
 ## Under which link a link may hang
 
@@ -162,6 +201,10 @@ A content type names them in `settings.menus`, edited on the type's page under
 names none leaves the menu settings out of the form. A menu that already holds
 a link to the item is always offered for that item, so the link can be changed
 or taken away.
+
+The form changes only a link written with the page itself (as `/item/{id}` or by the
+form). It names every other link that leads to the page by its address, with a link to
+that link's own form.
 
 On a hosted site the owner sets this for the site's own types. A type the
 network shares is the network's to change.

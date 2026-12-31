@@ -1,0 +1,1 @@
+The menu screens and tools save a link as the item it is: fields added to menu links are on its form, a page is picked by its title and followed when its address changes, a menu's levels are set on its form, and a link may lead to a `tel:` number.
