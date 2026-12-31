@@ -928,6 +928,10 @@ async fn import_set(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
+    validate_tag_slugs(pool, &parsed, &mut failures).await?;
+    if site.is_none() {
+        warn_of_other_sites_categories(pool, &parsed, &mut result.warnings).await?;
+    }
     validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
@@ -1685,6 +1689,21 @@ async fn narrow_to_site(
                 result.skipped += 1;
                 continue;
             }
+            // The site has the row, as every site does, and may not change it.
+            if let ConfigEntity::Category(category) = &pe.entity
+                && crate::models::CategoryRefused::if_stages_of_a_site(&category.id).is_err()
+            {
+                let stored = storage.load(entity_type, &category.id).await?;
+                if !same_as_stored(pool, stored.as_ref(), &pe).await? {
+                    result.warnings.push(format!(
+                        "skipped {}: the category 'stages' holds the workflow stages, which \
+                         are the main site's",
+                        pe.filename
+                    ));
+                    result.skipped += 1;
+                    continue;
+                }
+            }
             if let (ConfigEntity::PluginRow(row), Some(shape)) = (&mut pe.entity, &shape) {
                 row.row
                     .insert("tenant_id".to_string(), site.to_string().into());
@@ -1954,6 +1973,11 @@ async fn site_rows(
     {
         return Ok(Vec::new());
     }
+    // The category of the workflow stages is no site's to change.
+    let entities: Vec<ConfigEntity> = entities
+        .into_iter()
+        .filter(|entity| entity.as_category().is_none_or(|c| c.id != "stages"))
+        .collect();
     // A site's variables are read from its own settings already.
     if entity_type == entity_types::VARIABLE {
         let runs = super::site::plugins_run_by(pool, site).await?;
@@ -2158,6 +2182,134 @@ fn validate_record_gather_fields(
             });
         }
     }
+}
+
+/// Fail each tag file whose slug another tag of the category has when the file's
+/// turn comes, which the database would refuse with a part of the set written:
+/// two files of the set with one slug, or a stored tag that has it and no
+/// earlier file gives it another. Reads only.
+async fn validate_tag_slugs(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    // In the order they are saved.
+    let tags: Vec<(&ParsedEntity, &Tag)> = parsed
+        .get(entity_types::TAG)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| Some((pe, pe.entity.as_tag()?)))
+        .filter(|(_, tag)| tag.category_id != "stages")
+        .collect();
+    if tags.is_empty() {
+        return Ok(());
+    }
+    type StoredTag = (Uuid, Uuid, String, Option<String>);
+    let ids: Vec<Uuid> = tags.iter().map(|(_, tag)| tag.id).collect();
+    let mut rows: Vec<StoredTag> = sqlx::query_as(
+        "SELECT id, tenant_id, category_id, slug::text FROM category_tag_rows \
+         WHERE id = ANY($1) AND category_id <> 'stages'",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the stored tags of the set")?;
+    let stored: HashMap<Uuid, (Uuid, String, Option<String>)> = rows
+        .iter()
+        .map(|(id, tenant, category, slug)| (*id, (*tenant, category.clone(), slug.clone())))
+        .collect();
+    // A stored tag stays in its category, on its site, whatever its file says.
+    let place = |tag: &Tag| match stored.get(&tag.id) {
+        Some((tenant, category, _)) => (*tenant, category.clone()),
+        None => (crate::tenant_scope::write_tenant(), tag.category_id.clone()),
+    };
+    let categories: Vec<String> = tags.iter().map(|(_, tag)| place(tag).1).collect();
+    let slugs: Vec<String> = tags
+        .iter()
+        .filter_map(|(_, tag)| tag.slug.clone())
+        .collect();
+    let holders: Vec<StoredTag> = sqlx::query_as(
+        "SELECT id, tenant_id, category_id, slug::text FROM category_tag_rows \
+         WHERE category_id = ANY($1) AND slug = ANY($2) AND category_id <> 'stages'",
+    )
+    .bind(&categories)
+    .bind(&slugs)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the slugs of the set")?;
+    rows.extend(holders);
+    let mut taken: HashMap<(Uuid, String, String), Uuid> = rows
+        .into_iter()
+        .filter_map(|(id, tenant, category, slug)| Some(((tenant, category, slug?), id)))
+        .collect();
+    let files: HashMap<Uuid, &str> = tags
+        .iter()
+        .map(|(pe, tag)| (tag.id, pe.filename.as_str()))
+        .collect();
+    for (pe, tag) in &tags {
+        // A file that names no slug leaves the stored one.
+        let Some(slug) = tag.slug.clone().filter(|slug| !slug.is_empty()) else {
+            continue;
+        };
+        let (tenant, category) = place(tag);
+        match taken.get(&(tenant, category.clone(), slug.clone())) {
+            Some(holder) if *holder != tag.id => {
+                let of = match files.get(holder) {
+                    Some(file) => format!("the tag of {file}"),
+                    None => format!("the tag {holder}"),
+                };
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "the slug '{slug}' is taken in the category '{category}': {of} has it"
+                    ),
+                });
+            }
+            _ => {
+                if let Some((tenant, category, Some(old))) = stored.get(&tag.id) {
+                    taken.remove(&(*tenant, category.clone(), old.clone()));
+                }
+                taken.insert((tenant, category, slug), tag.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Say of each category an import without `--site` makes on the main site that
+/// another site has one of the name, which stays as it is: a set exported while
+/// every site's categories were in one list may hold such a file.
+async fn warn_of_other_sites_categories(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let ids: Vec<String> = parsed
+        .get(entity_types::CATEGORY)
+        .into_iter()
+        .flatten()
+        .map(|pe| pe.entity.id())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let elsewhere: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.id::text, string_agg(t.machine_name, ', ' ORDER BY t.machine_name) \
+         FROM category c JOIN tenant t ON t.id = c.tenant_id WHERE c.id = ANY($1) \
+         GROUP BY c.id HAVING NOT bool_or(c.tenant_id = $2) ORDER BY c.id",
+    )
+    .bind(&ids)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites have the categories of the set")?;
+    for (id, sites) in elsewhere {
+        warnings.push(format!(
+            "the category '{id}' is made on the main site; the one of that name on {sites} stays \
+             as it is (`--site` imports into a site)"
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve every reference the import set makes, against the set and then the

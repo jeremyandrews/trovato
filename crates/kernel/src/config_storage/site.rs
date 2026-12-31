@@ -140,7 +140,12 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
                 true,
             ));
         }
-        entity_types::CATEGORY => "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
+        entity_types::CATEGORY => {
+            return Some((
+                "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
+                true,
+            ));
+        }
         entity_types::TAG => {
             "SELECT id::text, tenant_id FROM category_tag_rows WHERE id::text = ANY($1)"
         }
