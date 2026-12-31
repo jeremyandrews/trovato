@@ -1025,7 +1025,10 @@ and deletion with the account, the rule of the Kind step
   left out. A required field that is empty and stays empty refuses nothing.
 - The menus come before the account, and the account before the profile, in this save
   too. It holds the account from the start as its own update does, so two saves of one
-  account take turns.
+  account take turns. A save writes the fields that changed over those stored when its
+  turn comes, so two of different fields keep both.
+- The type takes no new Media or File field, nor one in a section: `access/files.rs`
+  opens a file by the content that shows it, and has no rule for a profile yet.
 
 ### Field access per field
 

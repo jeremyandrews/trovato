@@ -59,7 +59,26 @@ left it empty can still save the rest of that page.
 
 Only a field that everybody who may see the profile sees can have the rule `unique` (no
 two people with one value), and a public field with it tells anybody who edits a profile
-that a value is taken; a field that has the rule cannot be closed until the rule is gone.
+that a value is taken; a field that has the rule cannot be closed, nor be limited to some
+roles on the Field access tab, until the rule is gone. A plugin that decides field access
+is not checked for this: one that hides a public field with the rule from somebody lets
+that person find out by guessing, so do not give the rule to a field such a plugin
+narrows.
+
+### Pictures and files on a profile
+
+A profile takes no new Media field, nor a field of sections with one in it: Manage fields
+does not offer it, and a configuration file that adds one is refused. Who may open a file
+follows from the site's content that shows it, and does not yet follow a profile. A field
+a site has already stays, and says to the person who fills it in who sees it on the
+profile and who can open the file: whoever added it, whoever manages media or files, and
+others only where the site's content shows it.
+
+Long text, sections, blocks and a page layout can still show a picture by its address, and
+the field's sentence is about the text alone. Such a picture opens for whoever added it
+and whoever manages media or files, even in a field that only the person sees. For
+everybody else it is not found, even in a field everybody sees, unless content they may
+see shows it as well.
 
 ## On a content type
 

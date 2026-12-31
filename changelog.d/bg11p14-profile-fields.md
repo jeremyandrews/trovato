@@ -4,6 +4,8 @@ The choice holds on pages, in listings with their filters, order and counts, in 
 
 A person's page shows their profile, and `/user/profile` edits it together with the account, in one save, and says under each field who sees it.
 
+A profile takes no new Media field for now: who may open a file does not follow a profile yet.
+
 Plugins can no longer mail a member who turned off "Notify me by email".
 
 A config export carries the profile type, with its fields and who sees them.
