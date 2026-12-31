@@ -16,14 +16,15 @@ The kernel's batch, gather export, comment delete and search vector jobs and
 the mail outbox's secret references carry `"v"`. A worker that meets a later
 version gives the job back unrun, its attempt not counted, and offers it again
 a minute later, where it used to drop the job as malformed or fail the mail
-for good. A kernel timer this server has no handler for is left the same way
+for good. Mail left this way counts against no site limit. A kernel timer this server has no handler for is left the same way
 instead of failing after three attempts.
 
 Sessions, CSRF tokens, WebAuthn challenges, recovery flows, OAuth codes and the
 device registry were already read tolerantly (unknown fields ignored), and stay
 additive only. A CSRF token in a shape this release does not mint is now kept
 when a form is submitted, where it used to be pruned. Every shared format is
-listed in `docs/design/upgrades-and-probes.md` with a committed sample under
-`crates/kernel/tests/fixtures/state-formats/`, including a session taken from a
-server of the previous release, and a unit test reads each sample on every
-build.
+listed in `docs/design/upgrades-and-probes.md`. Each one with an encoding of
+its own has a committed sample under
+`crates/kernel/tests/fixtures/state-formats/`, read on every build: by a unit
+test, and for the session record, taken from a server of the previous release,
+by an integration test against Redis.

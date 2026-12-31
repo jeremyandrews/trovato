@@ -224,3 +224,62 @@ fn a_session_written_by_the_previous_release_still_loads() {
         );
     });
 }
+
+/// A worker that gives a later release's job back after its lease ran out and
+/// another worker claimed the job again leaves that claim alone.
+#[test]
+fn a_stale_worker_does_not_give_back_another_workers_claim() {
+    use trovato_kernel::cron::{QUEUE_CLAIM_SQL, QUEUE_LEAVE_SQL};
+    run_test(async {
+        let app = shared_app().await;
+        let plugin = format!("b553_{}", Uuid::now_v7().simple());
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
+             VALUES ($1, 'default', '{\"v\": 2}', extract(epoch FROM now())::bigint) \
+             RETURNING id",
+        )
+        .bind(&plugin)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        });
+        let now = chrono::Utc::now().timestamp();
+        // The first claim's lease has already run out; the second takes it.
+        for lease_until in [now - 1, now + 300] {
+            sqlx::query(QUEUE_CLAIM_SQL)
+                .bind(&plugin)
+                .bind(lease_until)
+                .bind(now)
+                .bind(1_i64)
+                .bind("default")
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let leave = |attempts: i32| {
+            sqlx::query(QUEUE_LEAVE_SQL)
+                .bind(id)
+                .bind(now + 60)
+                .bind(attempts)
+                .execute(&app.db)
+        };
+        let row = || {
+            sqlx::query_as::<_, (String, i32)>(
+                "SELECT status, attempts FROM plugin_queue WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&app.db)
+        };
+
+        assert_eq!(leave(1).await.unwrap().rows_affected(), 0);
+        assert_eq!(row().await.unwrap(), ("claimed".to_string(), 2));
+        assert_eq!(leave(2).await.unwrap().rows_affected(), 1);
+        assert_eq!(row().await.unwrap(), ("ready".to_string(), 1));
+    });
+}

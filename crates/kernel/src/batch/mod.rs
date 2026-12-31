@@ -12,6 +12,8 @@ mod service;
 mod types;
 
 pub use actions::{BulkAction, BulkActionRegistry, BulkOp, BulkParams};
+#[cfg(test)]
+pub(crate) use executor::stored_scope;
 pub use executor::{
     BATCH_QUEUE_NAME, BatchExecutor, CHUNK, INLINE_MAX, KERNEL_BATCH_PLUGIN, Step, SubmitError,
     Submitted,

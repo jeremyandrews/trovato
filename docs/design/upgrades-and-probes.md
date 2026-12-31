@@ -431,8 +431,9 @@ each class has one rule.
    `v1:` (`cache::VALUE_FORMAT`). A value without one was written before
    formats were numbered and is format 1. A reader meets another format as a
    miss, logged at DEBUG, and its write never replaces an entry in a later
-   format (one Lua script reads the prefix and sets, the same one round trip
-   as the `SETEX` it replaces). So a newer server's entries stand while an
+   format (one Lua script reads the prefix and sets: one round trip, as the
+   `SETEX` it replaces was, once the script is loaded; the first call on a
+   Redis that does not hold it yet loads it, one round trip more). So a newer server's entries stand while an
    older server runs beside it, and the older one computes what it needs.
    Keys never carry the release. Raise `VALUE_FORMAT` when any cached
    encoding changes in a way the previous release would misread. Two kinds
@@ -449,8 +450,9 @@ each class has one rule.
    registry entry), the same in every release, so each honours the other's.
 3. **Jobs.** A kernel job payload and a mail secret reference carry `"v"`
    (missing means 1). A worker that meets a later `v` gives the job back
-   without counting an attempt and looks again in a minute, so a server of
-   the later release runs it; a later release reads every earlier `v`. A
+   without counting an attempt, while the claim is still the one it took, and
+   looks again in a minute, so a server of the later release runs it; mail it
+   gives back spends none of the site's limit; a later release reads every earlier `v`. A
    kernel timer this server has no handler for is left the same way. A queue
    with no worker on this server is not claimed at all.
 
@@ -481,7 +483,7 @@ Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
 | Site scoped generations, stream `cache:gen:scoped` | `generation` `queue_bumps` | `generation` `poll`, `parse_entry` | entry fields `k` (kind) and `t` (site), no `v` | an unknown field is ignored, and an entry it cannot read clears every cache: for an invalidation, doing more than asked is the safe reading, so it needs no version |  `cache-generation-entry.json` |
 | Geocode answers, `geocode_cache.answer` (Postgres) | `services::geo` `cache_put` | `services::geo` `cache_get` | JSON `GeocodeResponse`; the key hashes `geo.geocode/1` | the format is in the key, so two formats never meet | `geocode-answer.json` |
 | Session record `{session id}` | `tower_sessions_redis_store::RedisStore` | the same store | MessagePack `Record { id, data, expiry_date }`, `data` a map of JSON values | the crate's format, pinned by `Cargo.lock`; the sample fails a bump that changes it | `session-record.msgpack` |
-| Session values: `user_id`, `tenant_id`, `device_id` (UUIDs), `session_registered`, `remember_me`, `password_change_required`, `second_factor_required`, `second_factor_setup_required` (booleans), `active_stage`, `active_language`, `login_notice`, `recovery_flow`, `external_login_binding` (strings), `delete_reauth_at` | `routes::auth`, `middleware::session_tracking`, `routes::recovery`, `routes::external_login`, `routes::user_delete` | the same modules | one JSON value per key inside the record | additive: a new key, never a new type for a key | in `session-record.msgpack` |
+| Session values: `user_id`, `tenant_id`, `device_id` (UUIDs), `session_registered`, `remember_me`, `password_change_required`, `second_factor_required`, `second_factor_setup_required` (booleans), `active_stage`, `active_language`, `login_notice`, `recovery_flow`, `external_login_binding` (strings), `delete_reauth_at` | `routes::auth`, `middleware::session_tracking`, `routes::recovery`, `routes::external_login`, `routes::user_delete` | the same modules | one JSON value per key inside the record | additive: a new key, never a new type for a key | `session-record.msgpack` holds those of a signed in session; the structured values have their own rows |
 | CSRF tokens, session key `csrf_tokens` | `form::csrf::generate_csrf_token` | `verify_csrf_token` | JSON list of `{hex}:{unix}` | additive; an entry in another shape is skipped and kept | `csrf-tokens.json` |
 | Status messages, session key `messages` | `routes::flash::set` | `routes::flash` `stored` | JSON `Vec<flash::Message>` | additive | `flash-messages.json` |
 | Chat history, session key `chat_history` | `routes::api_chat` | `routes::api_chat` | JSON `Vec<ai_chat::ChatTurn>` | additive | `chat-history.json` |
@@ -489,13 +491,13 @@ Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
 | Recovery grant, session key `recovery_grant` | `routes::recovery` | `routes::recovery` | JSON `RecoveryGrant` | additive | `recovery-grant.json` |
 | External login wait, session key `external_login_pending` | `routes::external_login` | `routes::external_login` | JSON `Pending` with `external_identity::Identity` | additive | `external-login-pending.json` |
 | Sign in waiting for a code, session key `pending_sign_in` | `routes::sign_in` | `routes::sign_in` | JSON `sign_in::Waiting` with its `Asked` flattened in | additive | `sign-in-pending.json` |
-| Admin screens' one request notes (`admin_confirm_pending`, `theme_preview.{site}`, `webhook_new_secret`, `admin_people_notice` and like keys) | the admin routes | the same | JSON | additive; a value that does not read is no value, and the screen starts again | none |
+| Admin screens' one request notes (`admin_confirm_pending`, `theme_preview.{site}`, `webhook_new_secret`, `admin_people_notice` and like keys) | the admin routes | the same | JSON | additive; a value that does not read is no value, and the screen starts again | `admin-confirm-pending.json` |
 | Device registry `user_sessions:{user}` | `services::session_registry::SessionRegistry::put` | `SessionRegistry::get`, `list` | hash, device id to JSON `SessionEntry` | additive. A missing entry is a revocation in every release | `session-registry-entry.json` |
 | OAuth codes `oauth:code:{id}`, replay marks `oauth:used:{id}` | `services::oauth` `issue_code`, `TAKE_CODE` | `services::oauth` `exchange_code` | JSON `CodeData`; a family UUID or `used twice` | additive | `oauth-code.json` |
 | Recovery flows `recovery_flow:{id}` | `services::recovery_flow::RecoveryFlowStore::put` | `RecoveryFlowStore::get` | JSON `RecoveryFlow` | additive | `recovery-flow.json` |
 | External login ceremonies `oidc:{state}` | `routes::external_login` `begin` | `routes::external_login` `finish` | JSON `Ceremony` | additive | `oidc-ceremony.json` |
 | Batch operations `batch:{id}` | `batch::BatchService::save` | `BatchService::get` | JSON `BatchOperation` | additive | `batch-operation.json` |
-| Last cron run `cron:last_run`, resume list `cron:tap_cron_resume` | `cron` `record_run`, `save_tap_cron_resume` | `cron` `last_run`, `tap_cron_resume` | JSON `LastCronRun`; JSON list of UUIDs | additive | `cron-last-run.json` |
+| Last cron run `cron:last_run`, resume list `cron:tap_cron_resume` | `cron` `record_run`, `save_tap_cron_resume` | `cron` `last_run`, `tap_cron_resume` | JSON `LastCronRun`; JSON list of UUIDs | additive | `cron-last-run.json`, `cron-tap-cron-resume.json` |
 | MCP sessions `mcp:session:{id}` | `mcp::session_store` `store` | `mcp::session_store` `load` | JSON of rmcp's `SessionState` | rmcp's format, pinned by `Cargo.lock` | `mcp-session.json` |
 | Form state, `form_state_cache.state` (Postgres) | `form::FormService::save_state` | `FormService::load_state` | JSON `FormState` | additive | `form-state.json` |
 | Passkeys, `webauthn_credentials.passkey_json` (Postgres) | `models::webauthn_credential` | the same | JSON webauthn-rs `Passkey` | webauthn-rs's format, pinned by `Cargo.lock` | `webauthn-passkey.json` |
@@ -514,7 +516,9 @@ Redis keys are shown without the `t:{site}:` and `st:{stage}:` prefixes that
 | Postgres `NOTIFY` channels `trovato_timer`, `trovato_import_job` | `timer`, `import::job` | their `listen` loops | a time in milliseconds, a job id: both only wake a loop, which then reads the table | a payload it cannot parse still wakes it | none |
 
 There is no Redis pub/sub channel: `redis_conn` refuses one, and servers tell
-each other through the generation hash and stream above.
+each other through the generation hash and stream above. What a server hands
+its own plugins as a tap's input (`tap_cache_purge`'s `{tags, all}` and the
+rest) never crosses to the other release; the plugin contract freezes it.
 
 **Follow ups.** Configuration stored as JSON (`gather_query.definition`,
 `vote_kind.config`, `site_config` values) is shared too, and parts of it refuse

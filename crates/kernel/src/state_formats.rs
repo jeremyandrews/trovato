@@ -55,7 +55,36 @@ mod tests {
     }
 
     fn search_vectors_job(sample: &str) -> Result<(), String> {
-        kernel_job(sample, |p| p.get("type").is_some_and(Value::is_string))
+        kernel_job(sample, |p| {
+            crate::services::catalogue_split::vectors_job_type(p).is_some()
+        })
+    }
+
+    /// A bulk action batch, read as the executor reads it before a step.
+    fn batch_operation(sample: &str) -> Result<(), String> {
+        let operation: crate::batch::BatchOperation =
+            serde_json::from_str(sample).map_err(|e| e.to_string())?;
+        let actions = crate::batch::BulkActionRegistry::kernel_actions();
+        let action = actions
+            .get(&operation.operation_type)
+            .ok_or("no bulk action has its name")?;
+        action.parse_params(&operation.params)?;
+        crate::batch::stored_scope(&operation.params).ok_or("no scope")?;
+        Ok(())
+    }
+
+    /// Stored attachments; a field read under another name decodes empty.
+    fn mail_attachments(sample: &str) -> Result<(), String> {
+        let files = crate::services::mail_worker::decode_attachments(Some(&value(sample)?))
+            .map_err(|e| e.message)?;
+        if files.is_empty()
+            || files
+                .iter()
+                .any(|f| f.filename.is_empty() || f.content_type.is_empty() || f.bytes.is_empty())
+        {
+            return Err("an attachment reads empty".into());
+        }
+        Ok(())
     }
 
     fn comment_delete_job(sample: &str) -> Result<(), String> {
@@ -72,7 +101,11 @@ mod tests {
     }
 
     const READERS: &[(&str, Reader)] = &[
-        ("batch-operation.json", json::<crate::batch::BatchOperation>),
+        (
+            "admin-confirm-pending.json",
+            json::<crate::routes::admin_confirm::Pending>,
+        ),
+        ("batch-operation.json", batch_operation),
         ("cache-generation-entry.json", |s| {
             crate::cache::generation::parse_entry(
                 &serde_json::from_str::<Vec<String>>(s).map_err(|e| e.to_string())?,
@@ -89,6 +122,7 @@ mod tests {
         ("comment-delete-job.json", comment_delete_job),
         ("comment-delete-job-unnumbered.json", comment_delete_job),
         ("cron-last-run.json", json::<crate::cron::LastCronRun>),
+        ("cron-tap-cron-resume.json", json::<Vec<uuid::Uuid>>),
         ("csrf-tokens.json", |s| {
             let tokens = serde_json::from_str::<Vec<String>>(s).map_err(|e| e.to_string())?;
             if tokens
@@ -132,11 +166,7 @@ mod tests {
         }),
         ("kernel-batch-job.json", batch_job),
         ("kernel-batch-job-unnumbered.json", batch_job),
-        ("mail-attachments.json", |s| {
-            crate::services::mail_worker::decode_attachments(Some(&value(s)?))
-                .map(drop)
-                .map_err(|e| e.message)
-        }),
+        ("mail-attachments.json", mail_attachments),
         ("mail-secret.json", mail_secret),
         ("mail-secret-unnumbered.json", mail_secret),
         (

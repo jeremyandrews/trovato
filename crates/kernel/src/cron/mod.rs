@@ -956,21 +956,27 @@ async fn record_job_failure(
 /// How long a job a later release wrote waits before it is offered again.
 const LEFT_JOB_RETRY_SECS: i64 = 60;
 
-/// Give back a job a later release wrote, unrun and its attempt not counted,
-/// for a server of that release to claim.
+/// Give back a claimed job a later release wrote, unrun and its attempt not
+/// counted (`$1` id, `$2` when it is due again, `$3` attempts as claimed).
+/// Only while the claim is still the one taken: a claim whose lease ran out
+/// and was taken again counts one more attempt, and a finished job is no
+/// longer `claimed`. Public so a test can run exactly this statement.
+pub const QUEUE_LEAVE_SQL: &str = "UPDATE plugin_queue \
+     SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
+         next_attempt_at = $2, locked_until = 0, \
+         last_error = 'written by a later release: left for its workers' \
+     WHERE id = $1 AND status = 'claimed' AND attempts = $3";
+
+/// Give back a job a later release wrote ([`QUEUE_LEAVE_SQL`]) for a server
+/// of that release to claim.
 async fn leave_job(pool: &PgPool, job: &ClaimedJob) -> Result<JobOutcome> {
-    sqlx::query(
-        "UPDATE plugin_queue \
-         SET status = 'ready', attempts = GREATEST(attempts - 1, 0), \
-             next_attempt_at = $2, locked_until = 0, \
-             last_error = 'written by a later release: left for its workers' \
-         WHERE id = $1",
-    )
-    .bind(job.id)
-    .bind(chrono::Utc::now().timestamp() + LEFT_JOB_RETRY_SECS)
-    .execute(pool)
-    .await
-    .context("failed to give back a later release's job")?;
+    sqlx::query(QUEUE_LEAVE_SQL)
+        .bind(job.id)
+        .bind(chrono::Utc::now().timestamp() + LEFT_JOB_RETRY_SECS)
+        .bind(job.attempts)
+        .execute(pool)
+        .await
+        .context("failed to give back a later release's job")?;
     debug!(
         row_id = job.id,
         "job written by a later release; left for it"
