@@ -13,9 +13,11 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::kind::PROFILE_TYPE;
+use crate::content::profile_kind::Visibility;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
-use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
+use crate::content::{AddFieldError, CreateContentTypeError, media_field, profile_kind, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
 use crate::services::image_style;
@@ -1569,6 +1571,14 @@ async fn render_field_list(
         &mut context,
     )
     .await;
+    if content_type.machine_name == PROFILE_TYPE {
+        let seen: std::collections::HashMap<&str, &str> = content_type
+            .fields
+            .iter()
+            .map(|f| (f.field_name.as_str(), seen_by(Visibility::of(&f.settings))))
+            .collect();
+        context.insert("visibility", &seen);
+    }
     context.insert("add_field_form", &form_html);
     context.insert(
         "path",
@@ -1708,6 +1718,7 @@ async fn add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
+            | AddFieldError::Refused { .. }
             | AddFieldError::UnknownCategory { .. }),
         ) => {
             let field = match e {
@@ -1935,6 +1946,8 @@ struct FieldEditValues {
     translated: Part,
     /// The translations a refused choice would hide a value of.
     held: Option<HeldValues>,
+    /// Who sees a field of a profile, as chosen; read for no other type.
+    visibility: Option<String>,
 }
 
 /// The translations that hold a value of the field which the choice asked for
@@ -2188,6 +2201,7 @@ impl ConstraintValues {
 }
 
 /// The settings of a Media field as its edit form shows them.
+#[derive(Clone)]
 struct MediaSettings {
     /// The media types it takes, none for every type.
     types: Vec<String>,
@@ -2491,6 +2505,43 @@ fn constraint_fieldset(
     any.then_some(set)
 }
 
+/// Who sees a profile field of `visibility`, as the field screens say it.
+fn seen_by(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "Everybody who may see the profile",
+        Visibility::Members => "People who are signed in",
+        Visibility::Private => "Only the person and who administers accounts",
+    }
+}
+
+/// The part of the edit form of a profile's field that says who sees it: a choice, or
+/// the fact for a field of the kernel's own.
+fn visibility_element(
+    field_name: &str,
+    held: Option<&str>,
+    text: &super::admin_nav::AdminText,
+) -> FormElement {
+    if !profile_kind::is_told_on_a_page(field_name) {
+        return FormElement::markup(format!(
+            r#"<p class="field-visibility"><strong>{}</strong> {}</p>"#,
+            text.html("Who sees this:", &[]),
+            text.html(seen_by(Visibility::Private), &[]),
+        ));
+    }
+    let options = Visibility::ALL
+        .into_iter()
+        .map(|v| (v.as_str().to_string(), seen_by(v).to_string()))
+        .collect();
+    FormElement::radio(options)
+        .title("Who sees this")
+        .description(
+            "The person and who administers accounts always see it. Everybody else sees it on \
+             the profile, in listings and through the API only when this says so.",
+        )
+        .default_value(held.unwrap_or(Visibility::Private.as_str()))
+        .required()
+}
+
 /// The field edit form of `field` of `type_name`, showing `values`.
 fn field_edit_form(
     type_name: &str,
@@ -2519,6 +2570,13 @@ fn field_edit_form(
             "field_facts",
             FormElement::markup(field_facts_markup(text, field)).weight(1),
         );
+    if type_name == PROFILE_TYPE {
+        let held = values.visibility.as_deref();
+        form = form.element(
+            profile_kind::VISIBILITY,
+            visibility_element(&field.field_name, held, text).weight(2),
+        );
+    }
     if let Some(category) = &values.category {
         form = form.element(
             "category",
@@ -2760,6 +2818,7 @@ async fn render_field_edit(
         media: MediaSettings::of(field),
         translated: Part::of(field),
         held: None,
+        visibility: Some(Visibility::of(&field.settings).as_str().to_string()),
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -3001,6 +3060,20 @@ async fn edit_field_submit(
             }
         }
     };
+    // Who sees a field of a profile. A post that leaves it out changes nothing.
+    let visibility = posted
+        .get(profile_kind::VISIBILITY)
+        .filter(|_| type_name == PROFILE_TYPE)
+        .map(str::to_string);
+    if let Some(chosen) = &visibility
+        && Visibility::parse(chosen).is_none()
+    {
+        errors.push(ValidationError::field(
+            profile_kind::VISIBILITY,
+            "Choose who sees this field.",
+        ));
+    }
+
     // What readers would no longer be shown is named first, and hidden only
     // when the person says so.
     let mut held = None;
@@ -3031,38 +3104,42 @@ async fn edit_field_submit(
         }
     }
 
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
-        {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                let values = FieldEditValues {
-                    label,
-                    required,
-                    cardinality,
-                    category,
-                    filterable,
-                    allowed_values: is_list_field.then_some(allowed_values_input),
-                    default_zone: is_datetime_field.then(|| default_zone_input.clone()),
-                    editor,
-                    constraints: constraint_values,
-                    media,
-                    translated,
-                    held,
-                };
-                return render_field_edit(
-                    &state,
-                    &session,
-                    &user,
-                    &type_name,
-                    &field_name,
-                    Some(values),
-                    &errors,
-                )
-                .await;
-            }
-            Err(Err(response)) => return response,
-        };
+    let checked =
+        admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await;
+    // What was typed, for the form shown again.
+    let typed = FieldEditValues {
+        label: label.clone(),
+        required,
+        cardinality,
+        category: category.clone(),
+        filterable,
+        allowed_values: is_list_field.then_some(allowed_values_input),
+        default_zone: is_datetime_field.then(|| default_zone_input.clone()),
+        editor: editor.clone(),
+        constraints: constraint_values,
+        media: media.clone(),
+        translated,
+        held,
+        visibility: visibility
+            .clone()
+            .or_else(|| Some(Visibility::of(&field.settings).as_str().to_string())),
+    };
+    let form_state = match checked {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            return render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    };
 
     // The whole edit is one write: a refused part changes nothing.
     let filterable_setting = [(
@@ -3123,6 +3200,11 @@ async fn edit_field_submit(
                 media.style.into()
             },
         ));
+    }
+    if let Some(chosen) = visibility.as_deref().and_then(Visibility::parse)
+        && chosen != Visibility::of(&field.settings)
+    {
+        settings_changes.push((profile_kind::VISIBILITY, chosen.as_str().into()));
     }
     if translated != Part::of(field) {
         settings_changes.push((translation::SETTING, part_setting(field, translated)));
@@ -3188,6 +3270,20 @@ async fn edit_field_submit(
                 }
             }
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
+        }
+        // What the type itself refuses, such as a change of one of the kernel's own
+        // fields of a profile.
+        Err(AddFieldError::Refused { problem }) => {
+            render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &[ValidationError::form(problem)],
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to update field");
@@ -4137,6 +4233,7 @@ pub(crate) async fn handle_ajax_add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
+            | AddFieldError::Refused { .. }
             | AddFieldError::UnknownCategory { .. }),
         ) => {
             return Json(AjaxResponse::new().alert(e.to_string())).into_response();
@@ -4181,12 +4278,19 @@ pub(crate) async fn handle_ajax_add_field(
     } else {
         "new".to_string()
     };
+    // A profile's new field is the person's own until somebody opens it.
+    let seen = if type_name == PROFILE_TYPE {
+        let words = tr(seen_by(Visibility::Private), "");
+        format!("<td>{}</td>", html_escape(&words))
+    } else {
+        String::new()
+    };
     let row_html = format!(
         r#"<tr data-field="{name_esc}">
             <th scope="row"><span id="row-{key}">{label_esc}</span></th>
             <td><code>{name_esc}</code></td>
             <td>{type_esc}</td>
-            <td>{no}</td>
+            <td>{no}</td>{seen}
             <td class="field-index" data-field-index="none">{not_indexed}</td>
             <td class="operations">
                 <a id="act-edit-{key}" aria-labelledby="act-edit-{key} row-{key}" href="/admin/structure/types/{ct_esc}/fields/{name_esc}/edit">{edit}</a>

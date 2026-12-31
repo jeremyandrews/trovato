@@ -23,6 +23,7 @@
                     <th scope="col">{{ t(s="Machine name") }}</th>
                     <th scope="col">{{ t(s="Field type") }}</th>
                     <th scope="col">{{ t(s="Required") }}</th>
+                    {% if visibility is defined %}<th scope="col">{{ t(s="Who sees it") }}</th>{% endif %}
                     <th scope="col">{{ t(s="Filter and sort index") }}</th>
                     <th scope="col">{{ t(s="Operations") }}</th>
                 </tr>
@@ -33,6 +34,7 @@
                     <td><code>{{ "title" }}</code></td>
                     <td>{{ t(s="Text") }}</td>
                     <td>{{ t(s="Yes") }}</td>
+                    {% if visibility is defined %}<td>-</td>{% endif %}
                     <td>-</td>
                     <td>-</td>
                 </tr>
@@ -43,6 +45,7 @@
                     <td><code>{{ field.field_name }}</code></td>
                     <td>{{ t(s=field.field_type | field_type_label) }}</td>
                     <td>{% if field.required %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    {% if visibility is defined %}<td>{{ t(s=visibility | get(key=field.field_name, default="")) }}</td>{% endif %}
                     {% set ix = field_indexes | get(key=field.field_name, default="") %}
                     <td class="field-index" data-field-index="{% if ix and ix.status %}{{ ix.status.state }}{% elif ix and ix.marked %}queued{% else %}none{% endif %}">
                         {%- if not ix or not ix.available -%}
