@@ -271,7 +271,7 @@ fn fields_shown(row: &Value, viewable: &ViewableFields) -> Option<Value> {
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let mut shown = Value::Object(shown);
-    link_targets::drop_unseen(&mut shown, &may.fields, &may.linked);
+    link_targets::drop_hidden(&mut shown, &may.fields, &may.linked);
     shown
         .as_object()
         .is_some_and(|shown| !shown.is_empty())

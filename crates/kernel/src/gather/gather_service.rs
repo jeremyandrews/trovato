@@ -1444,8 +1444,8 @@ impl GatherService {
     }
 
     /// The conditions of `access` on the items of `item_type` whose fields `keys`
-    /// an option list reads: of comments, not one that holds a link to an item in
-    /// any of them, as the rows of a gather are not chosen by one. Keys must
+    /// an option list reads: of comments, not one that holds a link to an item in a
+    /// `Link` among them, as the rows of a gather are not chosen by one. Keys must
     /// already have passed [`is_valid_field_name`].
     fn option_rows<'a>(
         &self,
@@ -1454,10 +1454,14 @@ impl GatherService {
         access: &FacetAccess,
     ) -> String {
         let mut rows = access.rows().to_string();
-        let kind = self.content_types.get().map(|t| t.kind_of(item_type));
-        if kind.is_some_and(|kind| kind == crate::content::kind::COMMENT_KIND) {
-            for key in keys {
-                let link = super::field_sql::names_item_sql("item", access::governing_field(key));
+        let types = self.content_types.get();
+        let types = types.filter(|t| t.kind_of(item_type) == crate::content::kind::COMMENT_KIND);
+        let fields = types.map(|t| t.cached_fields(item_type));
+        let fields = fields.unwrap_or_default();
+        for key in keys {
+            let name = access::governing_field(key);
+            if crate::display::link_targets::link_fields(&fields).any(|link| link == name) {
+                let link = super::field_sql::links_item_sql("item", name);
                 rows.push_str(&format!(" AND NOT {link}"));
             }
         }
@@ -2771,11 +2775,9 @@ impl GatherService {
     /// as they are stored; whatever draws the row gives them their address
     /// ([`crate::display::link_targets`]). No statement when no row has one.
     ///
-    /// The row of a comment has no link under a field that is no `Link` either
-    /// ([`link_targets::drop_unseen`]), and its columns are read as the fields
-    /// `field_map` says they are, a list of links among them.
-    ///
-    /// [`link_targets::drop_unseen`]: crate::display::link_targets::drop_unseen
+    /// The columns of a comment are read by the fields `field_map` says they are:
+    /// a list of links loses the hidden ones, and what is no `Link` stays, whatever
+    /// it looks like ([`link_columns`]).
     async fn drop_hidden_links(
         &self,
         rows: &mut [serde_json::Value],
@@ -2783,6 +2785,7 @@ impl GatherService {
         field_map: &[(String, String)],
         viewer: &UserContext,
     ) {
+        use crate::content::field_value::{form_values, link_target};
         use crate::display::link_targets;
 
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
@@ -2794,12 +2797,9 @@ impl GatherService {
         let mut named = std::collections::BTreeSet::new();
         for (row, item) in rows.iter().zip(row_items) {
             // Most rows have none, which their type need not be asked about.
-            let holds = if is_comment(item) {
-                row.to_string().contains("target_item")
-            } else {
-                holds_item_link(row)
-            };
-            if !holds {
+            if !holds_item_link(row)
+                && !(is_comment(item) && !link_columns(row, field_map, &[]).is_empty())
+            {
                 continue;
             }
             if !link_fields.contains_key(item.item_type.as_str()) {
@@ -2817,8 +2817,12 @@ impl GatherService {
             }
             let fields = &link_fields[item.item_type.as_str()];
             if is_comment(item) {
-                for (_, column) in columns_with_links(row, field_map) {
-                    link_targets::named(&column, fields, &mut named);
+                for (_, column) in link_columns(row, field_map, fields) {
+                    named.extend(
+                        form_values(Some(&column))
+                            .into_iter()
+                            .filter_map(link_target),
+                    );
                 }
             } else if !fields.is_empty()
                 && let Some(columns) = row.as_object()
@@ -2829,33 +2833,35 @@ impl GatherService {
                 link_targets::named(whole, fields, &mut named);
             }
         }
-        let shown = if named.is_empty() {
-            Default::default()
-        } else {
-            link_targets::viewable(items, viewer, &named).await
-        };
+        if named.is_empty() {
+            return;
+        }
+        let shown = link_targets::viewable(items, viewer, &named).await;
         for (row, item) in rows.iter_mut().zip(row_items) {
             let Some(fields) = link_fields.get(item.item_type.as_str()) else {
                 continue;
             };
             if is_comment(item) {
-                for (key, mut column) in columns_with_links(row, field_map) {
-                    link_targets::drop_unseen(&mut column, fields, &shown);
-                    let left = column.as_object().and_then(|c| c.values().next());
-                    let left = left.map(|value| serde_json::Value::String(value.to_string()));
+                for (key, mut column) in link_columns(row, field_map, fields) {
+                    let hidden = |v: &serde_json::Value| {
+                        link_target(v).is_some_and(|id| !shown.contains(&id))
+                    };
+                    if !form_values(Some(&column)).into_iter().any(hidden) {
+                        continue;
+                    }
+                    if let Some(values) = column.as_array_mut() {
+                        values.retain(|value| !hidden(value));
+                    }
+                    let left = column.as_array().is_some_and(|values| !values.is_empty());
                     if let Some(columns) = row.as_object_mut() {
-                        match left {
-                            Some(left) => columns.insert(key, left),
-                            None => columns.remove(&key),
-                        };
+                        if left {
+                            columns.insert(key, serde_json::Value::String(column.to_string()));
+                        } else {
+                            columns.remove(&key);
+                        }
                     }
                 }
-                if let Some(whole) = row.get_mut("fields") {
-                    link_targets::drop_unseen(whole, fields, &shown);
-                }
-                continue;
-            }
-            if !fields.is_empty()
+            } else if !fields.is_empty()
                 && let Some(columns) = row.as_object_mut()
             {
                 columns.retain(|_, value| link_column(value).is_none_or(|id| shown.contains(&id)));
@@ -3178,17 +3184,18 @@ impl GatherService {
                 .iter()
                 .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
         // A plugin's own table joined to `item` too, whose rows no pass filters.
-        let (hidden_comment_fields, added_comment_fields) = if reaches_comments {
-            let nobody = UserContext::anonymous();
-            let every_site = crosses_sites(&builder_def);
-            let viewer = context.viewer.as_ref().unwrap_or(&nobody);
-            (
-                self.hidden_comment_fields(viewer, every_site).await?,
-                self.added_comment_fields(every_site).await?,
-            )
-        } else {
-            Default::default()
-        };
+        let (hidden_comment_fields, (added_comment_fields, comment_link_fields)) =
+            if reaches_comments {
+                let nobody = UserContext::anonymous();
+                let every_site = crosses_sites(&builder_def);
+                let viewer = context.viewer.as_ref().unwrap_or(&nobody);
+                (
+                    self.hidden_comment_fields(viewer, every_site).await?,
+                    self.added_comment_fields(every_site).await?,
+                )
+            } else {
+                Default::default()
+            };
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
@@ -3203,6 +3210,7 @@ impl GatherService {
             .with_viewer(context.viewer.clone())
             .with_hidden_comment_fields(hidden_comment_fields)
             .with_added_comment_fields(added_comment_fields)
+            .with_comment_link_fields(comment_link_fields)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3735,7 +3743,7 @@ impl GatherService {
             if viewer.is_network_admin() {
                 return Ok(hidden);
             }
-            hidden = self.added_comment_fields(true).await?;
+            hidden = self.added_comment_fields(true).await?.0;
             hidden.retain(|_, fields| !fields.is_empty());
         }
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
@@ -3765,7 +3773,8 @@ impl GatherService {
 
     /// The fields each comment type adds to those every comment has, by the
     /// type's name: of the types this request reads, or of every site's
-    /// (`every_site`), where one name may be the type of several.
+    /// (`every_site`), where one name may be the type of several. After them those
+    /// that are a `Link`.
     ///
     /// # Errors
     ///
@@ -3773,9 +3782,11 @@ impl GatherService {
     async fn added_comment_fields(
         &self,
         every_site: bool,
-    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-        let mut added = std::collections::BTreeMap::<String, Vec<String>>::new();
+    ) -> Result<(CommentFieldNames, CommentFieldNames)> {
+        let (mut added, mut links) = (CommentFieldNames::new(), CommentFieldNames::new());
         let mut add = |name: String, fields: Vec<trovato_sdk::types::FieldDefinition>| {
+            let linking = crate::display::link_targets::link_fields(&fields).map(str::to_string);
+            links.entry(name.clone()).or_default().extend(linking);
             let names = fields.into_iter().map(|f| f.field_name);
             let names = names.filter(|f| !is_a_comments_own(f));
             added.entry(name).or_default().extend(names);
@@ -3793,7 +3804,7 @@ impl GatherService {
                 add(comment_type.machine_name, comment_type.fields);
             }
         }
-        Ok(added)
+        Ok((added, links))
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -6295,6 +6306,9 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Names of fields by the comment type that has them.
+type CommentFieldNames = std::collections::BTreeMap<String, Vec<String>>;
+
 /// Whether anything in `row` may be a link to an item: a value of its `fields`,
 /// or a column on its own ([`link_column`]).
 fn holds_item_link(row: &serde_json::Value) -> bool {
@@ -6310,26 +6324,26 @@ fn holds_item_link(row: &serde_json::Value) -> bool {
 }
 
 /// The columns of a comment's `row` that hold a link to an item, by their name in
-/// the row: each as an object of the one field it is of ([`field_map`]), its value
-/// read back from the text a column gives it as.
-///
-/// [`field_map`]: access::field_projection_map
-fn columns_with_links(
+/// the row, each read back from the text a column gives it as: of those `field_map`
+/// ([`access::field_projection_map`]) says a field is in, without the ones that
+/// `fields`, the comment type's, say are no `Link`.
+fn link_columns(
     row: &serde_json::Value,
     field_map: &[(String, String)],
+    fields: &[trovato_sdk::types::FieldDefinition],
 ) -> Vec<(String, serde_json::Value)> {
-    let value_of = |key: &String| -> Option<serde_json::Value> {
-        let text = row.get(key)?.as_str()?;
-        let value = text
-            .contains("\"target_item\"")
-            .then(|| serde_json::from_str(text));
-        value?.ok()
+    let is_link = |name: &str| {
+        let field = fields.iter().find(|f| f.field_name == name);
+        field.is_none_or(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
     };
     field_map
         .iter()
-        .filter_map(|(key, field)| {
-            let value = value_of(key)?;
-            Some((key.clone(), serde_json::json!({ field.as_str(): value })))
+        .filter(|(_, field)| is_link(field))
+        .filter_map(|(key, _)| {
+            let text = row.get(key)?.as_str()?;
+            let holds = text.contains("\"target_item\"");
+            let value = holds.then(|| serde_json::from_str(text))?.ok()?;
+            Some((key.clone(), value))
         })
         .collect()
 }

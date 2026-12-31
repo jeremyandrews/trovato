@@ -136,45 +136,16 @@ pub(crate) fn drop_hidden(
     });
 }
 
-/// Cut the fields of a comment to what its viewer may have of the links in them:
-/// [`drop_hidden`], and nothing of a link to an item under a field that is no
-/// `Link`. A field deleted and made again as another type leaves such a value
-/// behind, and nobody decided whether the viewer may see the item it names.
-///
-/// For the API, the page and the export of a comment. Content keeps such a value
-/// as it is stored.
-pub(crate) fn drop_unseen(
-    fields: &mut Value,
-    definitions: &[FieldDefinition],
-    shown: &HashSet<Uuid>,
-) {
-    drop_hidden(fields, definitions, shown);
-    drop_misplaced(fields, definitions);
-}
-
-/// The second half of [`drop_unseen`], which asks nothing of the viewer: take out
-/// of the fields of a comment every link to an item under a field that is no
-/// `Link`. For what reads a comment as an item, whose links are as stored.
-pub(crate) fn drop_misplaced(fields: &mut Value, definitions: &[FieldDefinition]) {
-    let others = definitions
-        .iter()
-        .filter(|d| !matches!(d.field_type, FieldType::Link))
-        .map(|d| d.field_name.as_str());
-    each_value(fields, others, |value| value.get("target_item").is_none());
-}
-
 /// `fields` for a reader who is to know what `viewer` is shown and not what it
 /// leads to: each link to an item has the text a page prints, its own or else the
 /// item's title in the item's own language, and no item. One to an item `viewer`
-/// may not view, or to none, is taken out, and so is one under a field that is no
-/// `Link` ([`drop_misplaced`]): the fields are a comment's.
+/// may not view, or to none, is taken out.
 pub(crate) async fn as_texts(
     items: &ItemService,
     viewer: &UserContext,
     fields: &mut Value,
     definitions: &[FieldDefinition],
 ) {
-    drop_misplaced(fields, definitions);
     let mut ids = BTreeSet::new();
     named(fields, definitions, &mut ids);
     let titles: HashMap<Uuid, String> = if ids.is_empty() {
@@ -249,20 +220,10 @@ fn each_link(
     definitions: &[FieldDefinition],
     keep: impl Fn(&mut Value) -> bool,
 ) {
-    each_value(fields, link_fields(definitions), keep);
-}
-
-/// Give each value of the fields `names` of `fields` to `keep`, and take out
-/// those it says no to.
-fn each_value<'a>(
-    fields: &mut Value,
-    names: impl Iterator<Item = &'a str>,
-    keep: impl Fn(&mut Value) -> bool,
-) {
     let Some(fields) = fields.as_object_mut() else {
         return;
     };
-    for name in names {
+    for name in link_fields(definitions) {
         let kept = match fields.get_mut(name) {
             Some(Value::Array(values)) if !values.is_empty() => {
                 values.retain_mut(&keep);

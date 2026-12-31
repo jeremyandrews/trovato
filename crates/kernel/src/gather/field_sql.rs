@@ -143,13 +143,13 @@ pub fn number_sql(column: &str, key: &str) -> String {
     format!("trovato_field_numeric({})", json_sql(column, key))
 }
 
-/// Whether `field` of `table` holds a link to an item, alone or in a list: what
-/// [`crate::display::link_targets`] decides once a row is read, for a statement
-/// that chooses rows of comments by the field.
+/// Whether `field` of `table`, a `Link` field of a comment, holds a link to an
+/// item, alone or in a list: what [`crate::display::link_targets`] decides once a
+/// row is read, for a statement that chooses rows by the field.
 ///
 /// `table` and `field` must already have passed `is_safe_identifier`; this
 /// interpolates them.
-pub(crate) fn names_item_sql(table: &str, field: &str) -> String {
+pub(crate) fn links_item_sql(table: &str, field: &str) -> String {
     format!("COALESCE(jsonb_path_exists({table}.fields->'{field}', 'lax $.target_item'), FALSE)")
 }
 

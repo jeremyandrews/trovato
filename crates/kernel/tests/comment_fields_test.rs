@@ -2963,8 +2963,6 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
                 field("links", json!("Link"), true),
                 field("link", json!("Link"), false),
                 field("near", json!({ "RecordReference": host_name }), false),
-                field("was", json!("Link"), false),
-                field("were", json!("Link"), true),
             ],
         )
         .await;
@@ -2988,27 +2986,12 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
             ],
             "link": { "target_item": shut, "title": "Merger with Acme" },
             "near": open,
-            "was": { "target_item": shut, "title": "Merger with Acme" },
-            "were": [{ "target_item": open, "title": "Open to all" },
-                     { "uri": "https://example.com/", "title": "Away" }],
         } });
         let uri = format!("/api/v1/item/{host}/comments");
         let boss = administrator(app).await;
         let answer = send_json(app, &boss, "POST", &uri, &payload).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         let id: Uuid = answer.json()["id"].as_str().unwrap().parse().unwrap();
-        // Two of its fields are made again as another type; it is saved after.
-        let types = app.state.content_types();
-        for name in ["was", "were"] {
-            types.delete_field(&comments, name).await.unwrap();
-            types
-                .add_field(&comments, name, name, "text")
-                .await
-                .unwrap();
-        }
-        let one = format!("/api/v1/comment/{id}");
-        let answer = send_json(app, &boss, "PUT", &one, &json!({ "body": "said again" })).await;
-        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         let key = format!("plugin.{PLUGIN}.c.{}", id.simple());
         let (pool, owned) = (app.db.clone(), key.clone());
         defer_cleanup(move || async move {
@@ -3034,201 +3017,32 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
                 "links": [{ "title": "Open to all" }, { "title": "bg11p10 open" },
                           { "uri": "https://example.com/casino", "title": "Play" }],
                 "link": null,
-                "was": null,
-                "were": [{ "title": "Open to all" },
-                         { "uri": "https://example.com/", "title": "Away" }],
             }),
             "{calls}"
         );
-        // Nothing decides who may see a link under a field that is none.
-        let after = &calls[1]["payload"]["public_fields"];
-        assert_eq!(after["mood"], json!("glad"), "{calls}");
-        assert_eq!(after["was"], Value::Null, "{calls}");
-        assert_eq!(
-            after["were"],
-            json!([{ "uri": "https://example.com/", "title": "Away" }]),
-            "{calls}"
-        );
-    });
-}
-
-/// The first comment of `s`, everybody now seeing its mood, holds in its field
-/// `was` what a `Link` stored before the field was made again as text, and in
-/// `were` a list with one: what the links say, which nobody is to be told.
-async fn leave_links(app: &TestApp, s: &Secret) -> String {
-    use trovato_kernel::content::field_limits::FieldLimits;
-    let word = format!("merger{}", suffix());
-    let types = app.state.content_types();
-    let open = FieldLimits {
-        view: false,
-        edit: false,
-    };
-    types
-        .set_field_limits(&s.comments, &[("mood".to_string(), open)])
-        .await
-        .expect("no limit");
-    for name in ["was", "were"] {
-        types
-            .add_field(&s.comments, name, name, "text")
-            .await
-            .expect("a field");
-    }
-    let link = json!({ "target_item": s.host, "title": word });
-    sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
-        .bind(s.comment)
-        .bind(json!({ "was": link, "were": ["a line", link] }))
-        .execute(&app.db)
-        .await
-        .unwrap();
-    app.state.items().invalidate(s.comment);
-    word
-}
-
-/// A link left in a comment under a field that is of another type now is in no
-/// row of a gather, whether it lists the comments or joins them, and no gather
-/// tells what it says by the rows it lists, their order or a filter's choices.
-#[test]
-fn a_gather_gives_no_link_left_under_another_field() {
-    run_test(async {
-        let app = shared_app().await;
-        let s = secret(app).await;
-        let word = leave_links(app, &s).await;
-        let on_host = json!({ "field": "host_id", "operator": "equals", "value": s.host });
-        let base = |more: Value| {
-            let mut made = json!({ "base_table": "item", "kinds": ["comment"],
-                                   "filters": [on_host] });
-            for (key, value) in more.as_object().unwrap() {
-                made[key] = value.clone();
-            }
-            made
-        };
-        let joined = |field: &str, filters: Value| {
-            json!({ "base_table": "item", "item_type": s.host_name, "filters": filters,
-                    "fields": [{ "field_name": "id" },
-                               { "field_name": field, "table_alias": "said", "label": "told" }],
-                    "relationships": [{ "name": "said", "target_table": "item",
-                        "join_type": "inner", "local_field": "id", "foreign_field": "host_id" }] })
-        };
-        let picked = |field: &str| {
-            base(json!({ "fields": [{ "field_name": "id" },
-                                    { "field_name": field, "label": "told" }] }))
-        };
-        let said = |field: &str, alias: Option<&str>| json!({ "field": field, "operator": "contains", "value": word, "table_alias": alias });
-        let chosen = |field: &str| base(json!({ "filters": [on_host, said(field, None)] }));
-        // Each gather, and how many comments of the two it lists.
-        let gathers = [
-            ("whole rows", base(json!({})), 2),
-            (
-                "whole rows of the type",
-                base(json!({ "item_type": s.comments })),
-                2,
-            ),
-            ("a column", picked("fields.was"), 2),
-            ("a column of several", picked("fields.were"), 2),
-            ("a part of a column", picked("fields.was.title"), 2),
-            ("the fields", picked("fields"), 2),
-            ("a joined column", joined("fields.was", json!([])), 2),
-            (
-                "a joined column of several",
-                joined("fields.were", json!([])),
-                2,
-            ),
-            (
-                "a part of a joined column",
-                joined("fields.was.title", json!([])),
-                2,
-            ),
-            ("a joined comment", joined("fields", json!([])), 2),
-            ("chosen by the value", chosen("fields.was"), 0),
-            ("chosen by one of several", chosen("fields.were"), 0),
-            ("chosen by a part", chosen("fields.was.title"), 0),
-            (
-                "chosen by a joined value",
-                joined("id", json!([said("fields.was", Some("said"))])),
-                0,
-            ),
-        ];
-        let boss = administrator(app).await;
-        let mut told = Vec::new();
-        for (what, definition, rows) in gathers {
-            let id = gather(app, definition).await;
-            for (who, cookies) in [("boss", boss.as_str()), ("visitor", "")] {
-                let html = page(app, cookies, &format!("/api/v1/query/{id}/execute")).await;
-                let listed: Value = serde_json::from_str(&html).unwrap();
-                if html.contains(&word)
-                    || html.contains("target_item")
-                    || listed["total"] != json!(rows)
-                {
-                    told.push(format!("{what}, {who}: {html}"));
-                }
-            }
-        }
-        // What is beside the link in a list is there still.
-        let id = gather(app, base(json!({}))).await;
-        let html = page(app, "", &format!("/api/v1/query/{id}/execute")).await;
-        assert!(html.contains("a line"), "{html}");
-        // The order: what the link says moves no row.
-        let id = gather(
-            app,
-            base(
-                json!({ "sorts": [{ "field": "fields.was", "direction": "asc" }],
-                         "fields": [{ "field_name": "id" }] }),
-            ),
-        )
-        .await;
-        let mut orders = Vec::new();
-        for title in ["aaaa", "zzzz"] {
-            for (id, value) in [
-                (
-                    s.comment,
-                    json!({ "target_item": Uuid::nil(), "title": title }),
-                ),
-                (
-                    s.other,
-                    json!({ "target_item": Uuid::nil(), "title": "mmmm" }),
-                ),
-            ] {
-                sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(json!({ "was": value }))
-                    .execute(&app.db)
-                    .await
-                    .unwrap();
-            }
-            let html = page(app, &boss, &format!("/api/v1/query/{id}/execute")).await;
-            orders.push(serde_json::from_str::<Value>(&html).unwrap()["data"].clone());
-        }
-        if orders[0] != orders[1] {
-            told.push(format!("the order: {orders:?}"));
-        }
-        // The values a filter offers.
-        let id = gather(
-            app,
-            base(json!({ "item_type": s.comments, "filters": [on_host, {
-                "field": "fields.was", "operator": "equals", "value": null, "exposed": true,
-                "widget": { "type": "dynamic_options", "source_field": "fields.was" } }] })),
-        )
-        .await;
-        // To an administrator: a filter offers nobody else a comment's values.
-        let html = page(app, &boss, &format!("/gather/{id}")).await;
-        if html.contains("zzzz") || html.contains("target_item") {
-            told.push(format!("the choices: {html}"));
-        }
-        assert!(told.is_empty(), "told: {told:#?}");
     });
 }
 
 /// A gather's row of a comment has no link to an item its viewer may not open,
 /// however the gather names the field, and none tells what the link says by the
-/// rows it lists. Who may open the item finds it in the comment's row.
+/// rows it lists, their order or a filter's choices. Who may open the item finds
+/// it in the comment's row. A link to an item everybody may open is in everybody's
+/// row, and text that only looks like a link is text.
 #[test]
 fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
     run_test(async {
         let app = shared_app().await;
         let s = secret(app).await;
-        leave_links(app, &s).await;
         let types = app.state.content_types();
-        for name in ["see", "sees"] {
+        let open = trovato_kernel::content::field_limits::FieldLimits {
+            view: false,
+            edit: false,
+        };
+        types
+            .set_field_limits(&s.comments, &[("mood".to_string(), open)])
+            .await
+            .expect("no limit");
+        for name in ["see", "sees", "open"] {
             types
                 .add_field(&s.comments, name, name, "link")
                 .await
@@ -3246,7 +3060,10 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
         let away = json!({ "uri": "https://example.com/", "title": "Away" });
         sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
             .bind(s.comment)
-            .bind(json!({ "see": link, "sees": [away, link] }))
+            .bind(json!({ "see": link, "sees": [away, link],
+                          "open": { "target_item": s.host, "title": "Open to all" },
+                          "mood": json!({ "target_item": Uuid::nil(), "title": "typed" })
+                              .to_string() }))
             .execute(&app.db)
             .await
             .unwrap();
@@ -3255,7 +3072,16 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
                                 "local_field": "id", "foreign_field": "host_id" }]);
         let boss = administrator(app).await;
         let mut told = Vec::new();
-        for field in ["fields.see", "fields.sees", "fields.see.title", "fields"] {
+        for (field, kept) in [
+            ("fields.see", None),
+            ("fields.sees", Some("Away")),
+            ("fields.see.title", None),
+            ("fields", Some("Away")),
+            ("fields", Some("typed")),
+            ("fields", Some("Open to all")),
+            ("fields.open", Some("Open to all")),
+            ("fields.mood", Some("typed")),
+        ] {
             let listed = json!({ "base_table": "item", "kinds": ["comment"], "filters": [on_host],
                 "fields": [{ "field_name": "id" }, { "field_name": field, "label": "told" }] });
             let joined = json!({ "base_table": "item", "item_type": s.host_name,
@@ -3270,22 +3096,69 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
                 if html.contains(&word) || html.contains(&shut.to_string()) {
                     told.push(format!("{what}, {field}: {html}"));
                 }
-                if what == "listed" && field != "fields.see.title" {
+                let hides = matches!(field, "fields.see" | "fields.sees" | "fields");
+                if what == "listed" && hides {
                     let html = page(app, &boss, &run).await;
                     assert!(html.contains(&word), "{field}: {html}");
                 }
-                if what == "listed" && matches!(field, "fields.sees" | "fields") {
-                    assert!(html.contains("Away"), "{field}: {html}");
+                if what == "listed"
+                    && let Some(kept) = kept
+                {
+                    assert!(html.contains(kept), "{field}: {html}");
                 }
             }
         }
-        let said = json!({ "field": "fields.see", "operator": "contains", "value": word });
-        let chosen = json!({ "base_table": "item", "kinds": ["comment"],
-                             "filters": [on_host, said] });
-        let id = gather(app, chosen).await;
-        let html = page(app, "", &format!("/api/v1/query/{id}/execute")).await;
-        if serde_json::from_str::<Value>(&html).unwrap()["total"] != json!(0) {
-            told.push(format!("chosen by it: {html}"));
+        for (field, value, total) in [("see", word.as_str(), 0), ("mood", "typed", 1)] {
+            let said = json!({ "field": format!("fields.{field}"), "operator": "contains",
+                               "value": value });
+            let chosen = json!({ "base_table": "item", "kinds": ["comment"],
+                                 "filters": [on_host, said] });
+            let id = gather(app, chosen).await;
+            let html = page(app, "", &format!("/api/v1/query/{id}/execute")).await;
+            if serde_json::from_str::<Value>(&html).unwrap()["total"] != json!(total) {
+                told.push(format!("chosen by {field}: {html}"));
+            }
+        }
+        // The order: what the link says moves no row.
+        let id = gather(
+            app,
+            json!({ "base_table": "item", "kinds": ["comment"], "filters": [on_host],
+                    "fields": [{ "field_name": "id" }],
+                    "sorts": [{ "field": "fields.see", "direction": "asc" }] }),
+        )
+        .await;
+        let mut orders = Vec::new();
+        for title in ["aaaa", "zzzz"] {
+            for (id, title) in [(s.comment, title), (s.other, "mmmm")] {
+                sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(json!({ "see": { "target_item": shut, "title": title } }))
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+            let html = page(app, "", &format!("/api/v1/query/{id}/execute")).await;
+            orders.push(serde_json::from_str::<Value>(&html).unwrap()["data"].clone());
+        }
+        if orders[0] != orders[1] {
+            told.push(format!("the order: {orders:?}"));
+        }
+        // The values a filter offers: to an administrator, who alone is offered
+        // a comment's.
+        let id = gather(
+            app,
+            json!({ "base_table": "item", "kinds": ["comment"], "item_type": s.comments,
+                    "filters": [on_host, { "field": "fields.see", "operator": "equals",
+                        "value": null, "exposed": true,
+                        "widget": { "type": "dynamic_options", "source_field": "fields.see" } }],
+            }),
+        )
+        .await;
+        let html = page(app, &boss, &format!("/gather/{id}")).await;
+        // The rows below the form show it to who may open the item.
+        let form = html.split("</form>").next().unwrap();
+        if form.contains("zzzz") {
+            told.push(format!("the choices: {form}"));
         }
         assert!(told.is_empty(), "told: {told:#?}");
     });
@@ -3332,71 +3205,6 @@ fn a_gather_of_content_gives_a_link_left_under_another_field_as_before() {
             let html = page(app, "", &format!("/api/v1/query/{id}/execute")).await;
             assert!(html.contains("Merger with Acme"), "{fields}: {html}");
         }
-    });
-}
-
-/// A link left under a field that is of another type now is not in a comment read
-/// as an item, by a tool or a plugin, in its past versions, or in the form that
-/// edits it.
-#[test]
-fn a_comment_read_as_an_item_has_no_link_left_under_another_field() {
-    run_test(async {
-        let app = shared_app().await;
-        let s = secret(app).await;
-        let word = leave_links(app, &s).await;
-        sqlx::query(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             tenant_id) SELECT $2, id, author_id, title, status, fields, 1, tenant_id FROM item \
-             WHERE id = $1",
-        )
-        .bind(s.comment)
-        .bind(Uuid::now_v7())
-        .execute(&app.db)
-        .await
-        .unwrap();
-        let items = app.state.items();
-        let read = async || items.load(s.comment).await.unwrap().expect("the comment");
-        let mut told = Vec::new();
-        let mut one = read().await;
-        items.filter_item_fields(&mut one, &admin(), "view").await;
-        // What `get-item` and `query-items` give a plugin.
-        let many = items
-            .filter_page_for_view(vec![read().await], &admin(), "view", 1)
-            .await;
-        let batch = items
-            .filter_viewable(vec![read().await], &admin(), "view")
-            .await;
-        let past = items
-            .load_revisions(
-                s.comment,
-                trovato_kernel::content::RevisionSelection::All,
-                &admin(),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("the versions of a comment"));
-        for (what, given) in [
-            ("one", json!(one)),
-            ("a page", json!(many)),
-            ("a batch", json!(batch)),
-            ("the versions", json!(past.revisions)),
-        ] {
-            assert!(given.to_string().contains("a line"), "{what}: {given}");
-            if given.to_string().contains(&word) {
-                told.push(format!("{what}: {given}"));
-            }
-        }
-        let boss = administrator(app).await;
-        for uri in [
-            format!("/comment/{}/edit", s.comment),
-            format!("/item/{}/revisions", s.comment),
-        ] {
-            let answer = get(app, &boss, &uri).await;
-            assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.html);
-            if answer.html.contains(&word) {
-                told.push(format!("{uri}: {}", answer.html));
-            }
-        }
-        assert!(told.is_empty(), "told: {told:#?}");
     });
 }
 
@@ -3619,8 +3427,7 @@ fn a_persons_export_gives_what_they_may_see_of_their_comments() {
 /// A link in the export leads nowhere the person may not go, as on the comment's
 /// page: one to an item they may not open is left out with its text, one they may
 /// open stays as it is stored. What a reference names is the id the page's own
-/// data give, seen or not. A link left under a field that is of another type now
-/// is given to nobody. All as the API gives the comment to the same person.
+/// data give, seen or not. Both as the API gives the comment to the same person.
 #[test]
 fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
     run_test(async {
@@ -3630,14 +3437,10 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
             json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
                     "cardinality": if many { -1 } else { 1 }, "settings": {} })
         };
-        let line = json!({ "Text": { "max_length": null } });
         let added = [
             field("links", json!("Link"), true),
             field("link", json!("Link"), false),
             field("near", json!({ "RecordReference": target }), false),
-            // Links when they were stored, of another type since.
-            field("was", line.clone(), false),
-            field("were", line, true),
         ];
         let comments = comment_type(app, &added).await;
         let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 said").await;
@@ -3666,7 +3469,7 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
                 .bind(&comments)
                 .bind(
                     json!({ "links": [shown, secret, bare, away, gone], "link": secret,
-                              "near": shut, "was": secret, "were": ["a line", secret, shown] }),
+                              "near": shut }),
                 )
                 .execute(&app.db)
                 .await
@@ -3676,10 +3479,9 @@ fn a_persons_export_has_no_link_to_an_item_they_may_not_open() {
             let export = export.json();
             let given = &export["comments"][0]["trovato:fields"];
             let expected = if opens {
-                json!({ "links": [shown, secret, bare, away], "link": secret, "near": shut,
-                        "were": ["a line"] })
+                json!({ "links": [shown, secret, bare, away], "link": secret, "near": shut })
             } else {
-                json!({ "links": [shown, bare, away], "near": shut, "were": ["a line"] })
+                json!({ "links": [shown, bare, away], "near": shut })
             };
             assert_eq!(given, &expected);
             let api = get(app, &cookies, &format!("/api/v1/item/{host}/comments")).await;

@@ -150,6 +150,8 @@ pub struct GatherQueryBuilder {
     /// The fields each comment type adds, by its name
     /// ([`Self::with_added_comment_fields`]).
     added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// Those of them that are a `Link` ([`Self::with_comment_link_fields`]).
+    comment_link_fields: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl GatherQueryBuilder {
@@ -178,6 +180,7 @@ impl GatherQueryBuilder {
             site_rule: None,
             hidden_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
+            comment_link_fields: Default::default(),
         }
     }
 
@@ -204,6 +207,7 @@ impl GatherQueryBuilder {
             site_rule: None,
             hidden_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
+            comment_link_fields: Default::default(),
         }
     }
 
@@ -223,12 +227,24 @@ impl GatherQueryBuilder {
 
     /// Name the fields each comment type adds. A comment that holds a value under
     /// another name reads as one that holds none: its field was deleted, and the
-    /// rules on who may see it with it ([`Self::unread`]).
+    /// rules on who may see it with it ([`Self::undeclared`]).
     pub(crate) fn with_added_comment_fields(
         mut self,
         fields: std::collections::BTreeMap<String, Vec<String>>,
     ) -> Self {
         self.added_comment_fields = fields;
+        self
+    }
+
+    /// Name the `Link` fields each comment type adds. Who may see the item such a
+    /// link leads to is asked once a row is read, which a statement cannot, so
+    /// wherever one reads the field, a comment that holds a link to an item in it
+    /// reads as one that holds none, for everybody ([`Self::links_an_item`]).
+    pub(crate) fn with_comment_link_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.comment_link_fields = fields;
         self
     }
 
@@ -1097,11 +1113,12 @@ impl GatherQueryBuilder {
                     // reader of the row cannot drift from this projection.
                     let expr = self.select_jsonb_extract_expr(table, jsonb_path);
                     // Those of a base row are decided one by one after it is read,
-                    // but for a part of a value, which no longer says what of.
+                    // but for a part of a link, which no longer says where it leads.
                     let expr = match &field.table_alias {
                         Some(alias) => self.unless_unread(alias, jsonb_path, expr),
                         None if jsonb_path.contains('.') => {
-                            self.unless_unread(table, jsonb_path, expr)
+                            let name = super::access::governing_field(jsonb_path);
+                            Self::unless(self.links_an_item(table, name), expr)
                         }
                         None => expr,
                     };
@@ -1260,14 +1277,10 @@ impl GatherQueryBuilder {
             .is_some_and(|fields| fields.iter().any(|f| f == name))
     }
 
-    /// That a row of `table` is a comment that reads as one holding nothing in what
-    /// `read` reads: its type has no field of the name, or it holds a link to an
-    /// item there. Who may see such a link is asked of the item once a row is
-    /// read, and nobody is shown one under a field that is no `Link`; which rows a
-    /// statement finds by it would tell what it says. `None` where no row is one:
-    /// of a column, of a field every comment has, of a table that holds no
-    /// comments.
-    fn unread(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
+    /// That a row of `table` is a comment whose type has no field of the name
+    /// `read` reads; `None` where no row is one: of a column, of a field every
+    /// comment has, of a table that holds no comments.
+    fn undeclared(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
         let super::access::Reads::Field(name) = read else {
             return None;
         };
@@ -1280,17 +1293,17 @@ impl GatherQueryBuilder {
             .filter(|(_, fields)| fields.iter().any(|f| f == name))
             .map(|(name, _)| name.clone())
             .collect();
-        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
-        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
-        if having.is_empty() || !is_safe_identifier(table) || !is_safe_identifier(name) {
-            return Some(comment);
-        }
-        let link = Expr::cust(super::field_sql::names_item_sql(table, name));
         let only = self.definition.item_type.as_ref();
         if table == self.definition.base_table && only.is_some_and(|only| having.contains(only)) {
-            return Some(link);
+            return None;
         }
-        Some(comment.and(column("type").is_not_in(having).or(link)))
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Some(if having.is_empty() {
+            comment
+        } else {
+            comment.and(column("type").is_not_in(having))
+        })
     }
 
     /// Whether a row of `table`, the base table or a relationship's name, may be
@@ -1302,19 +1315,60 @@ impl GatherQueryBuilder {
                 || self.definition.kinds.iter().any(|k| k == kind))
     }
 
-    /// `value`, which reads the field `path` of `table`: NULL of a comment that
-    /// reads as holding nothing there ([`Self::unread`]).
-    fn unless_unread(&self, table: &str, path: &str, value: SimpleExpr) -> SimpleExpr {
-        let read = super::access::Reads::Field(super::access::governing_field(path));
-        match self.unread(table, read) {
+    /// That a row of `table` is a comment whose `Link` field `name` holds a link to
+    /// an item; `None` where no row is one, so that a field that is no `Link` is
+    /// read as its index does.
+    fn links_an_item(&self, table: &str, name: &str) -> Option<SimpleExpr> {
+        let linking: Vec<String> = self
+            .comment_link_fields
+            .iter()
+            .filter(|(_, fields)| fields.iter().any(|f| f == name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if linking.is_empty() || !self.may_hold_comments(table) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        let comment = comment.and(column("type").is_in(linking));
+        Some(if is_safe_identifier(table) && is_safe_identifier(name) {
+            comment.and(Expr::cust(super::field_sql::links_item_sql(table, name)))
+        } else {
+            comment
+        })
+    }
+
+    /// That a row of `table` is a comment that reads as one holding nothing in what
+    /// `read` reads: [`Self::undeclared`], or [`Self::links_an_item`].
+    fn unread(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
+        let links = match read {
+            super::access::Reads::Field(name) => self.links_an_item(table, name),
+            _ => None,
+        };
+        match (self.undeclared(table, read), links) {
+            (Some(gone), Some(links)) => Some(gone.or(links)),
+            (gone, links) => gone.or(links),
+        }
+    }
+
+    /// `value`, or NULL where `gone` holds.
+    fn unless(gone: Option<SimpleExpr>, value: SimpleExpr) -> SimpleExpr {
+        match gone {
             Some(gone) => Expr::case(gone.not(), value).into(),
             None => value,
         }
     }
 
+    /// `value`, which reads the field `path` of `table`: NULL of a comment that
+    /// reads as holding nothing there ([`Self::unread`]).
+    fn unless_unread(&self, table: &str, path: &str, value: SimpleExpr) -> SimpleExpr {
+        let read = super::access::Reads::Field(super::access::governing_field(path));
+        Self::unless(self.unread(table, read), value)
+    }
+
     /// The column `name` of the relationship `table`, an object of an item's
-    /// fields: of a comment, those it does not read as holding nothing in
-    /// ([`Self::unread`]).
+    /// fields: of a comment, those its type has, but for a `Link` that holds a link
+    /// to an item ([`Self::links_an_item`]).
     fn declared_fields_of(&self, table: &str, name: &str) -> SimpleExpr {
         let own = crate::content::comment_fields::OWN;
         let having: serde_json::Map<String, serde_json::Value> = self
@@ -1329,12 +1383,14 @@ impl GatherQueryBuilder {
         let kept = Expr::cust_with_exprs(
             "(SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each($1) f \
               WHERE jsonb_exists(COALESCE($2::jsonb -> $3, $4::jsonb), f.key) \
-                AND NOT COALESCE(jsonb_path_exists($5 -> f.key, $6::jsonpath), FALSE))",
+                AND NOT (jsonb_exists(COALESCE($5::jsonb -> $3, '[]'), f.key) \
+                         AND COALESCE(jsonb_path_exists($6 -> f.key, $7::jsonpath), FALSE)))",
             [
                 column(name).into(),
                 Expr::val(serde_json::Value::Object(having).to_string()).into(),
                 column("type").into(),
                 Expr::val(serde_json::json!(own).to_string()).into(),
+                Expr::val(serde_json::json!(self.comment_link_fields).to_string()).into(),
                 column("fields").into(),
                 Expr::val("lax $.target_item").into(),
             ],
@@ -3092,6 +3148,50 @@ mod tests {
             "{}",
             sql("r1")
         );
+    }
+
+    /// A sort and a filter on a field of a comment type that is no `Link` read it
+    /// as the field's index does: nothing is asked of the value first, or a sort
+    /// of 100,000 comments reads them all.
+    #[test]
+    fn golden_a_comments_field_that_is_no_link_is_read_as_its_index_does() {
+        const ONE: &str = "SELECT \"item\".\"id\", \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" \
+             FROM \"item\" \
+             WHERE (COALESCE(item.fields->'mood'->>'value', item.fields->>'mood')) = 'glad' \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND (item.kind <> 8 AND item.kind IN (SELECT code FROM item_kind \
+             WHERE name IN ('comment'))) \
+             AND \"item\".\"type\" = 'review' \
+             ORDER BY COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
+        const MIXED: &str = "SELECT \"item\".\"id\", \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" \
+             FROM \"item\" \
+             WHERE (COALESCE(item.fields->'mood'->>'value', item.fields->>'mood')) = 'glad' \
+             AND (NOT (\"item\".\"kind\" = 1 \
+             AND \"item\".\"type\" NOT IN ('review'))) \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND (item.kind <> 8 AND item.kind IN (SELECT code FROM item_kind \
+             WHERE name IN ('comment'))) \
+             ORDER BY (CASE WHEN (NOT (\"item\".\"kind\" = 1 \
+             AND \"item\".\"type\" NOT IN ('review'))) THEN COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') END) ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
+        let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item", "item_type": "review", "kinds": ["comment"],
+            "fields": [{ "field_name": "id" }],
+            "filters": [{ "field": "fields.mood", "operator": "equals", "value": "glad" }],
+            "sorts": [{ "field": "fields.mood", "direction": "asc" }],
+        }))
+        .expect("a gather");
+        let mut mixed = definition.clone();
+        mixed.item_type = None;
+        let sql = |definition: QueryDefinition| {
+            GatherQueryBuilder::new(definition, LIVE_STAGE_ID)
+                .with_field_kinds(HashMap::from([("mood".to_string(), FieldKind::Text)]))
+                .with_added_comment_fields(std::collections::BTreeMap::from([(
+                    "review".to_string(),
+                    vec!["mood".to_string(), "see".to_string()],
+                )]))
+                .build(1, 10)
+        };
+        assert_eq!([sql(definition), sql(mixed)], [ONE, MIXED]);
     }
 
     // ── P11g / D-54 GOLDEN-SQL FENCE ──

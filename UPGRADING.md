@@ -55,6 +55,11 @@ comment type that adds no field gives the pages it gave.
   Gather listings and the item tools leave out what a comment holds under a name its
   type has no field of, for an administrator too. The value is kept: add a field of
   that name to the comment type and it shows again. Content is as it was.
+- **A link of a comment to an item is empty for a gather's filters and sorts.** A
+  gather cannot ask there who may open the item. So a link field of a comment that
+  names an item reads as empty for everybody, an administrator too, in filters,
+  sorts, parts of the value, joins and filter choices. The row of the comment
+  itself shows the link to everybody who may open the item.
 
 ## Every site has its own item types
 

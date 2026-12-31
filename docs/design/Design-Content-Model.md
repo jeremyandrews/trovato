@@ -180,6 +180,13 @@ A site may give comments fields of its own
   visitor cannot change or in a relationship, or that reads one through a join
   of `item`, finds no comment of the type that hides it: the rows, their order
   and their number are the same whatever the field holds.
+- A link of a comment to an item is shown only to those who may open the item: in
+  the thread, in the API, in a gather's row and in an export. The edit form shows
+  its writer every link the comment keeps. Where a gather reads the field without a reader to ask about (a filter,
+  a sort, a part of the value such as `fields.see.title`, a join of `item`, the
+  choices of a filter), a `Link` field of a comment that names an item reads as
+  empty for everybody, an administrator too, also when everybody may open the
+  item. A link to an address is read there as any value is.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments
