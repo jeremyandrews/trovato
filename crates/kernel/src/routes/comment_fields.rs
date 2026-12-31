@@ -12,13 +12,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 use tower_sessions::Session;
-use trovato_sdk::types::ContentTypeDefinition;
+use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::FieldMode;
 use crate::content::comment_fields;
 use crate::content::comment_kind::{CommentFields, CommentItem};
-use crate::content::constraints::is_empty;
+use crate::content::field_value::{form_link_new_tab, form_link_title, form_text, is_truthy};
 use crate::content::submission::{
     PostedForm, build_item_fields_with_kinds, permitted_text_formats,
 };
@@ -61,18 +61,19 @@ pub(crate) struct FieldForm {
     /// The fields, `None` when the type adds none.
     definition: Option<ContentTypeDefinition>,
     modes: HashMap<String, FieldMode>,
-    /// What the comment edited holds, without the `withheld` fields.
+    /// What the comment edited holds, without the links the viewer may not see, now or
+    /// when the form posted was drawn.
     stored: Option<Map<String, Value>>,
-    /// The fields that hold a link to an item the viewer may not open, now or when the
-    /// form posted was drawn. One that comes back empty is no change.
-    withheld: Vec<String>,
+    /// The links an edit form shows, or showed when it was drawn as posted. One that
+    /// comes back as it was shown, or empty where none was, is no change.
+    links: Map<String, Value>,
     /// What the server kept of the form `posted` when it was drawn for the viewer:
     /// `None` when nothing was posted, it is not theirs or it could not be read.
     drawn: Option<FormState>,
 }
 
-/// The entry of a form's saved state that names its [`FieldForm::withheld`] fields.
-const WITHHELD: &str = "withheld_fields";
+/// The entry of a form's saved state that holds its [`FieldForm::links`].
+const LINKS: &str = "comment_links";
 
 impl FieldForm {
     /// The fields a new comment of `item_type` asks `viewer` for, or asked them for
@@ -107,7 +108,7 @@ impl FieldForm {
     ) -> Self {
         let mut definition = definition_of(state, item_type).await;
         let mut modes = HashMap::new();
-        let mut withheld = Vec::new();
+        let mut links = Map::new();
         let drawn = match posted {
             Some(posted) => {
                 let build_id = posted.get("_form_build_id").unwrap_or_default();
@@ -117,12 +118,23 @@ impl FieldForm {
         };
         if let (Some(definition), Some(stored)) = (&definition, &mut stored) {
             let held = Value::Object(stored.clone());
-            withheld =
+            let hidden =
                 link_targets::hidden_in(state.items(), viewer, &definition.fields, &held).await;
-            let names = drawn.as_ref().and_then(|drawn| drawn.extra.get(WITHHELD));
-            let names = names.and_then(Value::as_array).into_iter().flatten();
-            withheld.extend(names.filter_map(Value::as_str).map(str::to_string));
-            stored.retain(|name, _| !withheld.contains(name));
+            stored.retain(|name, _| !hidden.contains(name));
+            let named: Vec<&str> = link_targets::link_fields(&definition.fields).collect();
+            links = match &drawn {
+                Some(drawn) => drawn.extra.get(LINKS).and_then(Value::as_object).cloned(),
+                None => None,
+            }
+            .unwrap_or_else(|| {
+                let shown = stored
+                    .iter()
+                    .filter(|(name, _)| named.contains(&name.as_str()));
+                shown
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            });
+            stored.retain(|name, _| links.contains_key(name) || !named.contains(&name.as_str()));
         }
         if let Some(definition) = &mut definition {
             let names: Vec<String> = definition
@@ -156,12 +168,14 @@ impl FieldForm {
                     field.required &= stored.contains_key(&field.field_name);
                 }
                 // A field the form posted did not offer is not left empty in it, and
-                // must not look so when the form is drawn again.
-                if posted.is_some() {
-                    definition.fields.retain(|field| {
-                        modes.get(&field.field_name) != Some(&FieldMode::Editable)
-                            || offered(drawn.as_ref(), &field.field_name)
-                    });
+                // must not look so when the form is drawn again: it is shown only.
+                for (name, mode) in &mut modes {
+                    if posted.is_some()
+                        && *mode == FieldMode::Editable
+                        && !offered(drawn.as_ref(), name)
+                    {
+                        *mode = FieldMode::ReadOnly;
+                    }
                 }
             }
         }
@@ -170,7 +184,7 @@ impl FieldForm {
             definition,
             modes,
             stored,
-            withheld,
+            links,
             drawn,
         }
     }
@@ -234,22 +248,39 @@ impl FieldForm {
     }
 
     /// What the form's saved state says of it, for the "Add another" of a field
-    /// that holds several values, and for the save which fields were withheld.
+    /// that holds several values, and for the save which links it shows.
     pub(crate) fn state(&self) -> HashMap<String, Value> {
         let mut state = HashMap::new();
         if self.definition.is_some() {
             let of_type = comment_fields::COMMENT_TYPE_SETTING.to_string();
             state.insert(of_type, Value::String(self.item_type.clone()));
         }
-        if !self.withheld.is_empty() {
-            state.insert(WITHHELD.to_string(), serde_json::json!(self.withheld));
+        if self.stored.is_some() {
+            state.insert(LINKS.to_string(), Value::Object(self.links.clone()));
         }
         state
     }
 
+    /// Whether `posted` leaves `field`, a link of an edit form, as it was drawn. It is
+    /// compared with what the form showed, not with what is stored now, so a typed
+    /// guess is answered alike whatever is there.
+    fn as_drawn(&self, field: &FieldDefinition, posted: &PostedForm) -> bool {
+        let name = &field.field_name;
+        let shown = self.links.get(name);
+        let text = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        self.stored.is_some()
+            && matches!(field.field_type, FieldType::Link)
+            && text(name) == form_text(&field.field_type, shown).trim()
+            && text(&format!("{name}_title")) == form_link_title(shown).trim()
+            && posted
+                .get(&format!("{name}_new_tab"))
+                .is_some_and(is_truthy)
+                == form_link_new_tab(shown)
+    }
+
     /// The value `posted` gives each field the form offered to be filled in, a
     /// null for one left empty. A value for any other field is not read, as on
-    /// an item's form.
+    /// an item's form, nor a link left as it was drawn ([`Self::as_drawn`]).
     ///
     /// # Errors
     ///
@@ -269,12 +300,19 @@ impl FieldForm {
         let offered: Vec<String> = definition
             .fields
             .iter()
+            .filter(|field| !self.as_drawn(field, posted))
             .map(|f| f.field_name.clone())
             .filter(|name| offered(self.drawn.as_ref(), name))
             .filter(|name| self.modes.get(name) == Some(&FieldMode::Editable))
             .collect();
+        // A link whose text alone was changed still names the item it was shown with,
+        // which may be hidden by now.
+        let mut stored = self.stored.clone();
+        if let Some(stored) = &mut stored {
+            stored.extend(self.links.clone());
+        }
         let mut built = build_item_fields_with_kinds(
-            self.stored.as_ref(),
+            stored.as_ref(),
             definition,
             &offered,
             posted,
@@ -288,7 +326,6 @@ impl FieldForm {
                     let value = built.remove(&name).unwrap_or(Value::Null);
                     (name, value)
                 })
-                .filter(|(name, value)| !self.withheld.contains(name) || !is_empty(Some(value)))
                 .collect(),
         ))
     }
