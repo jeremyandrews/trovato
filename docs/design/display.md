@@ -1843,7 +1843,8 @@ with these paths and differences:
   a later release. The derivative is stored under its versioned name
   (`local://styles/<style>.<version>/<path>`), so stale bytes are never read
   again, and cron's `sweep_stale_derivatives` removes every versioned
-  directory whose style now has another version or no longer resolves.
+  directory whose style now has another version or no longer resolves (on a
+  hosted install one site's a run, each site in its turn).
   Unversioned directories, which the previous release reads and writes, are
   left for that later release.
 - **Content type.** A derivative is served as the format it is written in
