@@ -18,7 +18,8 @@ The plugin has no settings of its own. It needs two things the kernel provides:
 - **An AI provider for chat.** Add one at **System, AI providers**
   (`/admin/system/ai-providers`) and make it the default for the **Chat**
   operation. The classification is one short chat request: a system prompt, the
-  comment's subject and body, and room for a one word answer. It sets no temperature, so it works
+  comment's subject and body, the text of the fields the site added to its
+  comments, and room for a one word answer. It sets no temperature, so it works
   with providers that refuse one. [Part 9](../tutorial/part-09-ai-and-search.md#step-2-ai-providers)
   of the tutorial walks through adding a provider and its key.
 - **The status new comments get.** Set **New comments** in **Comment settings**,
@@ -40,6 +41,11 @@ job then finishes at once, as below.
 
 A verdict applies only to the comment as it was judged: one edited or moderated
 in the meantime keeps its status and waits for a person.
+
+Of the fields a site adds to its comments, those every visitor is shown are
+judged with the rest. **A field limited to some roles is not judged**: its text is
+not sent to the provider, so an advertisement in it is for the people who may see
+the field to find.
 
 Every decision is written to the site log (**Reports, Recent log messages**),
 so a false positive can be found later.

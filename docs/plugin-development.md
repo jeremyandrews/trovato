@@ -2090,7 +2090,10 @@ pub fn tap_comment_insert(comment: serde_json::Value) -> serde_json::Value {
 
 The names are the site's, so read one only where a setting of your plugin names
 it. The values are all there, those limited to a role too: do not show them to
-somebody without asking.
+somebody without asking. When the comment's type adds fields, the payload also has
+`public_fields`, the names of those a visitor with no permission is shown, whether
+the comment holds a value in them or not. Send no other field's value to a service
+outside the site.
 
 ### Implementing Access Control
 

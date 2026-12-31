@@ -930,3 +930,78 @@ fn the_manifest_declares_the_interfaces_the_flow_needs() {
         );
     }
 }
+
+/// What a comment's type adds and everybody is shown is judged with the
+/// comment: an advertisement there reaches the classifier, a field only some
+/// roles see does not, and one put there after the job was queued is not
+/// published on a verdict about other text.
+#[test]
+fn the_fields_everybody_sees_are_judged_with_the_comment() {
+    serial(async {
+        let pool = pool().await;
+        clean_queue(&pool).await;
+        let disp = dispatcher();
+        let mut made = Vec::new();
+        for place in [
+            serde_json::json!("Casino at example.com"),
+            serde_json::Value::Null,
+        ] {
+            let id = seed_comment(&pool, STATUS_PENDING).await;
+            let mut fields = serde_json::json!({
+                "note": { "value": "Loans at example.org", "format": "filtered_html" },
+                "mood": "kept from most",
+            });
+            if !place.is_null() {
+                fields["place"] = place;
+            }
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(id)
+                .bind(&fields)
+                .execute(&pool)
+                .await
+                .expect("give the comment its fields");
+            let comment = serde_json::json!({
+                "id": id, "item_id": uuid::Uuid::now_v7(), "author_id": uuid::Uuid::nil(),
+                "body": SEEDED_BODY, "status": STATUS_PENDING, "fields": fields,
+                "public_fields": ["note", "place"],
+            });
+            let state = background_state(&pool, disp.runtime().clone());
+            disp.dispatch_to_plugin("tap_comment_insert", &comment.to_string(), PLUGIN, state)
+                .await
+                .expect("the plugin implements tap_comment_insert");
+            made.push(id);
+        }
+        // The second comment is given its advertisement after it was queued.
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(made[1])
+            .bind(serde_json::json!({ "place": "Pills at example.net" }))
+            .execute(&pool)
+            .await
+            .expect("add to the comment");
+        let jobs = serde_json::json!(queued_jobs(&pool).await).to_string();
+        assert!(jobs.contains("Casino") && jobs.contains("Loans"), "{jobs}");
+        assert!(!jobs.contains("kept from most"), "{jobs}");
+
+        let drained = pool.clone();
+        with_stub_provider(&pool, Some("publish"), move |seen| async move {
+            let pool = drained;
+            cron_with(pool.clone(), dispatcher())
+                .drain_plugin_queues()
+                .await
+                .expect("drain");
+            let asked = serde_json::json!(*seen.lock().unwrap()).to_string();
+            assert!(
+                asked.contains("Casino") && asked.contains("Loans"),
+                "{asked}"
+            );
+            assert!(!asked.contains("kept from most"), "{asked}");
+            assert_eq!(comment_status(&pool, made[0]).await, STATUS_PUBLISHED);
+            assert_eq!(
+                comment_status(&pool, made[1]).await,
+                STATUS_PENDING,
+                "what was added since was not judged"
+            );
+        })
+        .await;
+    });
+}
