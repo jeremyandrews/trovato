@@ -774,22 +774,23 @@ async fn vectors(tenant: Uuid, kind: &str) -> BTreeMap<Uuid, String> {
     .collect()
 }
 
-/// How often a purge of every page was asked for, by any test that uses this
-/// Redis.
-async fn whole_site_purges() -> String {
+/// How often a purge of every page, or of every page that lists items, was asked
+/// for by any test that uses this Redis. Both reach every site: an item saved
+/// anywhere clears the listings and search pages of all.
+async fn shared_purges() -> Vec<Option<String>> {
     let mut redis = app()
         .state
         .redis()
         .get_multiplexed_async_connection()
         .await
         .expect("connect to Redis");
-    let count: Option<String> = redis::cmd("HGET")
+    redis::cmd("HMGET")
         .arg(trovato_kernel::cache::page::TAGS_KEY)
         .arg("site")
+        .arg("items")
         .query_async(&mut redis)
         .await
-        .expect("read the purges");
-    count.unwrap_or_default()
+        .expect("read the purges")
 }
 
 /// A change of a weight or a lens clears the cached pages of its own site that
@@ -816,13 +817,14 @@ fn a_change_reaches_the_pages_and_the_index_of_its_own_site_alone() {
         }
         for changed in 0..sites.len() {
             for lens in [true, false] {
-                // Another test may purge every page of every site meanwhile, which
-                // says nothing about this change: then it is made again.
+                // Another test may purge pages of every site meanwhile, which says
+                // nothing about this change: then it is made again. A change that
+                // did so itself would do it each time, and end at the bound.
                 let mut others_purged = 0;
                 for weight in ['B', 'C'].into_iter().cycle() {
-                    let purges = whole_site_purges().await;
+                    let purges = shared_purges().await;
                     let seen = change_and_look(&sites, &paths, &kind, changed, lens, weight).await;
-                    if whole_site_purges().await != purges {
+                    if shared_purges().await != purges {
                         others_purged += 1;
                         assert!(others_purged < 50, "every change purges every page");
                         continue;
