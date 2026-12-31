@@ -868,9 +868,15 @@ impl Tag {
                     _ => e,
                 },
             )?;
-        Self::find_by_id(pool, id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("failed to fetch created tag"))
+        if let Some(tag) = Self::find_by_id(pool, id).await? {
+            return Ok(tag);
+        }
+        // Stored, and deleted before it was read: with its category, as a rule,
+        // which is then the same answer as when the category went first.
+        if !Category::exists(pool, &category_id).await? {
+            anyhow::bail!("category not found: {category_id}");
+        }
+        anyhow::bail!("the tag was deleted as soon as it was made")
     }
 
     /// A tag of the workflow stages, which stay rows of `category_tag` (BG11

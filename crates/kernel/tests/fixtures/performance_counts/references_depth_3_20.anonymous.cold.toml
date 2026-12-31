@@ -12,9 +12,9 @@ renders = 1
 count = 1
 sql = "commit"
 
-["references_depth_3_20.anonymous.cold".statements."select:category:dac124a8"]
+["references_depth_3_20.anonymous.cold".statements."select:category:5ff2107a"]
 count = 1
-sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $?"
+sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $? and tenant_id = ?::uuid"
 
 ["references_depth_3_20.anonymous.cold".statements."select:category_tag_rows:e5f0d207"]
 count = 1

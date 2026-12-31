@@ -12,13 +12,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["category.user.cold".statements."select:category:dac124a8"]
+["category.user.cold".statements."select:category:5ff2107a"]
 count = 1
-sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $?"
+sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $? and tenant_id = ?::uuid"
 
-["category.user.cold".statements."select:category_tag_rows:30ecc97c"]
+["category.user.cold".statements."select:category_tag_rows:007cf80b"]
 count = 1
-sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag_rows where category_id = $? and slug = $?"
+sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag_rows where category_id = $? and slug = $? and tenant_id = ?::uuid"
 
 ["category.user.cold".statements."select:role_permissions:2e8fbc1c"]
 count = 1
