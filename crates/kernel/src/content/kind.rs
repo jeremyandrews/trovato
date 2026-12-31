@@ -121,6 +121,13 @@ pub fn is_kernels_own(name: &str) -> bool {
     )
 }
 
+/// Whether an item of `kind` is shown, by its id, as an item of its own: not a menu
+/// link, nor a translation, whose words are shown with its original, nor a profile,
+/// which is shown at `/user/{id}`.
+pub(crate) const fn shown_alone(kind: i16) -> bool {
+    !matches!(kind, PROFILE_CODE | MENU_LINK_CODE | TRANSLATION_CODE)
+}
+
 /// Whether an item of kind `kind` can be translated. A comment and a form
 /// submission are what one person said, in the language they said it in, and a
 /// translation is not translated again. The database holds the same

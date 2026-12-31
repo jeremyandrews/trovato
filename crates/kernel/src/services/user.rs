@@ -641,12 +641,25 @@ impl UserService {
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
         bump(CacheKind::Users);
-        // What lists the account's profile follows the account's state; no
-        // other listing does. (The options of a filter do not: they hold a
+        // What lists or shows the account's profile follows the account's state;
+        // no other listing does. (The options of a filter do not: they hold a
         // profile's values for the person and who administers accounts alone,
         // who see a blocked one's too.)
         if user.status != before.status {
-            crate::edge_cache::purge([crate::edge_cache::tags::PROFILES]);
+            let mut changed = vec![crate::edge_cache::tags::PROFILES.to_owned()];
+            // And what shows it by its id, as a reference to it does.
+            let profile: Result<Option<uuid::Uuid>, _> =
+                sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                    .bind(id)
+                    .fetch_optional(&self.inner.pool)
+                    .await;
+            match profile {
+                Ok(profile) => changed.extend(profile.map(crate::edge_cache::tags::item_tag)),
+                Err(e) => {
+                    tracing::warn!(error = %e, user_id = %id, "pages that refer to the profile are not refreshed")
+                }
+            }
+            crate::edge_cache::purge(changed);
         }
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");

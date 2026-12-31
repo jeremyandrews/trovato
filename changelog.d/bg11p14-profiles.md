@@ -9,5 +9,3 @@ Only the person and holders of `administer users` see a profile's fields for now
 The data a person can download includes their profile.
 
 Blocking an account, or opening it again, refreshes the cached pages that list profiles.
-
-Until every server runs the new build, do not create a site for an existing account and do not import user deletions (`UPGRADING.md`).

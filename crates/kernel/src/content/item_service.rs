@@ -3166,12 +3166,7 @@ impl ItemService {
     /// profile, which is shown at `/user/{id}` and changed with the account.
     pub async fn load_shown(&self, id: Uuid) -> Result<Option<Item>> {
         let item = self.load(id).await?;
-        Ok(item.filter(|item| {
-            !matches!(
-                item.kind,
-                MENU_LINK_CODE | PROFILE_CODE | crate::content::kind::TRANSLATION_CODE
-            )
-        }))
+        Ok(item.filter(|item| crate::content::kind::shown_alone(item.kind)))
     }
 
     /// Load an item for something that shows or changes its translations: any
