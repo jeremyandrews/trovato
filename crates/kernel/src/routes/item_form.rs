@@ -963,6 +963,9 @@ fn add_another(
         .widget(&definition, None, FieldMode::Editable);
     widget.title = None;
     widget.required = false;
+    if form_state.item_type.as_deref() == Some(crate::content::kind::PROFILE_TYPE) {
+        super::user_profile_form::describe(&mut widget, field);
+    }
     let name = format!("{field}[{count}]");
     let html = match state.theme().render_form_element_html(
         &name,
@@ -1002,13 +1005,16 @@ fn add_another_plugin_value(
     };
     let builder = FormBuilder::new(content_type.clone());
     let mut html = String::new();
-    for (name, element) in builder.plugin_parts(
+    for (name, mut element) in builder.plugin_parts(
         definition,
         &registered.kind,
         count,
         None,
         FieldMode::Editable,
     ) {
+        if form_state.item_type.as_deref() == Some(crate::content::kind::PROFILE_TYPE) {
+            super::user_profile_form::describe(&mut element, field);
+        }
         match state.theme().render_form_element_html(
             &name,
             &element,
