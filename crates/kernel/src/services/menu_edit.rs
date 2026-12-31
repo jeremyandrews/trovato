@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::content::field_values::InvalidFieldValues;
 use crate::content::menu_link_kind::{
-    LINK, MENU_LINK_TYPE, NewMenuLink, PARENT, WEIGHT, added_fields,
+    KERNEL_FIELDS, LINK, MENU_LINK_TYPE, NewMenuLink, PARENT, WEIGHT,
 };
 use crate::content::menu_tree::DEPTH_LIMIT;
 use crate::content::rules::TITLE;
@@ -766,17 +766,20 @@ pub async fn link_problems(
     Ok(check_link(state, user, menu_name, before, fields).await?.1)
 }
 
-/// What is wrong with a value for a field the site did not add to its links.
+/// What is wrong with a value for a field the site did not add to its links. One with
+/// the name of a control of the form, from before there was that control, is the site's
+/// too: here is where it is set.
 fn unknown_field(state: &AppState, fields: &LinkFields) -> Option<Problem> {
     let more = fields.fields.as_ref().filter(|more| !more.is_empty())?;
     let added = state
         .content_types()
         .get(MENU_LINK_TYPE)
-        .map(|content_type| added_fields(content_type).fields)
+        .map(|content_type| content_type.fields)
         .unwrap_or_default();
-    let name = more
-        .keys()
-        .find(|name| !added.iter().any(|field| field.field_name == **name))?;
+    let name = more.keys().find(|name| {
+        KERNEL_FIELDS.contains(&name.as_str())
+            || !added.iter().any(|field| field.field_name == **name)
+    })?;
     Some(problem(
         "fields",
         UiMessage::new("This site's menu links have no field {name} of their own.")

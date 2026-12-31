@@ -5533,8 +5533,26 @@ impl ItemService {
             ));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let (definitions, type_rules, media, kind) =
+        let (mut definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
+        let conn = match links {
+            LinkTargets::Now(Some(writer))
+                if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) =>
+            {
+                // Not held while the decision takes one of its own.
+                drop(conn);
+                self.ask_only_what_is_shown(
+                    item_type,
+                    item,
+                    writer,
+                    &mut definitions,
+                    &mut type_rules,
+                )
+                .await;
+                self.inner.pool.acquire().await?
+            }
+            _ => conn,
+        };
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
@@ -5580,6 +5598,66 @@ impl ItemService {
             _ => file_refs::extract_file_references(fields, locked.definitions()),
         };
         Ok((refs, locked, media, kind))
+    }
+
+    /// Take out of the checks of a menu link that it has a value `writer` cannot give on
+    /// its form: that of a field with the name of a control of it, and of one a limit
+    /// keeps from them ([`super::menu_link_kind::added_fields`]). A field of a link is
+    /// asked for where a person can see that it is.
+    async fn ask_only_what_is_shown(
+        &self,
+        item_type: &str,
+        item: Option<Uuid>,
+        writer: &UserContext,
+        definitions: &mut [trovato_sdk::types::FieldDefinition],
+        rules: &mut super::rules::TypeRules,
+    ) {
+        use super::menu_link_kind::{KERNEL_FIELDS, takes_name};
+        use super::rules::TypeRule;
+        let asked: Vec<String> = definitions
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.field_name.clone())
+            .chain(rules.rules.iter().flat_map(|rule| match rule {
+                TypeRule::AtLeastOne(names) => names.clone(),
+                TypeRule::RequiredWhen(rule) => vec![rule.field.clone()],
+                TypeRule::Compare(_) => Vec::new(),
+            }))
+            .filter(|name| !KERNEL_FIELDS.contains(&name.as_str()))
+            .collect();
+        let (mut not_shown, limited): (Vec<String>, Vec<String>) = asked
+            .into_iter()
+            .partition(|name| takes_name(item_type, name) && name != super::rules::TITLE);
+        if !limited.is_empty() {
+            let block = match item {
+                Some(id) => self.field_access_block(id, writer).await,
+                None => None,
+            };
+            for operation in ["view", "edit"] {
+                let allowed = self
+                    .field_access_decisions_for(
+                        writer,
+                        item_type,
+                        &limited,
+                        operation,
+                        block.as_ref(),
+                    )
+                    .await;
+                not_shown.extend(
+                    allowed
+                        .into_iter()
+                        .filter_map(|(name, allowed)| (!allowed).then_some(name)),
+                );
+            }
+        }
+        for field in definitions.iter_mut() {
+            field.required &= !not_shown.contains(&field.field_name);
+        }
+        rules.rules.retain(|rule| match rule {
+            TypeRule::AtLeastOne(names) => !names.iter().all(|name| not_shown.contains(name)),
+            TypeRule::RequiredWhen(rule) => !not_shown.contains(&rule.field),
+            TypeRule::Compare(_) => true,
+        });
     }
 
     /// The items a write adds to its `Media` fields that `writer` may not view.
