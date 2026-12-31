@@ -1725,7 +1725,7 @@ fn the_content_type_form_refuses_an_invalid_workflow_listing_its_problems() {
             );
         }
         let stored: serde_json::Value =
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(&ty)
                 .fetch_one(&app.db)
                 .await

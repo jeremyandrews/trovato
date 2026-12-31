@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The catalogue's shipped hashes are what the code ships (hosted tenancy
+//! The catalogue's shipped definitions are what the code ships (hosted tenancy
 //! part S4).
 //!
 //! Installs a fresh scratch database, enables every in tree plugin that is
-//! built and is not a test fixture, starts the kernel on it, and hashes each
+//! built and is not a test fixture, starts the kernel on it, and reads each
 //! network item type, gather and text format it then holds. Each owner's
-//! hashes must equal its generated file under `crates/kernel/catalogue/`,
+//! definitions must equal its generated file under `crates/kernel/catalogue/`,
 //! and the start must have written exactly the compiled in hashes to
 //! `catalogue_definition`. When a definition changes, the test fails naming
 //! the command that rewrites the files:
@@ -86,7 +86,8 @@ fn the_catalogue_files_are_what_a_fresh_install_holds() {
         })
         .await;
 
-        let mut by_owner: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+        let mut by_owner: BTreeMap<String, Vec<(String, String, serde_json::Value)>> =
+            BTreeMap::new();
         for s in catalogue::stored(&app.db).await.unwrap() {
             // A plugin's rows name it with or without its `trovato_` prefix.
             let prefixed = format!("trovato_{}", s.owner);
@@ -102,10 +103,11 @@ fn the_catalogue_files_are_what_a_fresh_install_holds() {
                     s.owner
                 )
             };
-            by_owner
-                .entry(owner)
-                .or_default()
-                .push((s.kind.as_str().to_string(), s.id, s.sha256));
+            by_owner.entry(owner).or_default().push((
+                s.kind.as_str().to_string(),
+                s.id,
+                s.definition,
+            ));
         }
 
         let dir = common::project_root().join("crates/kernel/catalogue");

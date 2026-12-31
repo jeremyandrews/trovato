@@ -681,26 +681,28 @@ impl Browser {
     }
 }
 
-/// A network content type of this process, there until its last test ends.
+/// A content type as a plugin ships it, which every site reads, there until
+/// this process's last test ends.
 async fn network_type(label: &str) -> String {
     let app = app();
     let name = format!("b656_{label}_{}", suffix());
     app.state
         .content_types()
-        .create(
+        .replace(
             &name,
             &format!("B656 {label}"),
             None,
             json!({ "fields": [] }),
         )
         .await
-        .expect("a network type");
+        .expect("a shipped type");
     // Its items first, which keep a type from going: this runs before the
     // cleanup of the sites they are on.
     let kind = name.clone();
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM item WHERE type = $1",
+            "DELETE FROM site_item_type WHERE type = $1",
             "DELETE FROM item_type WHERE type = $1",
         ] {
             sqlx::query(sql)
@@ -711,6 +713,19 @@ async fn network_type(label: &str) -> String {
         }
         app.state.content_types().invalidate(&kind);
     });
+    name
+}
+
+/// A content type the main site writes now, a template: a site made before has
+/// none of the name.
+async fn template(label: &str) -> String {
+    let name = network_type(label).await;
+    sqlx::query("UPDATE item_type SET template = TRUE WHERE type = $1")
+        .bind(&name)
+        .execute(&app().db)
+        .await
+        .expect("the main site's own");
+    app().state.content_types().reload_from_db().await.unwrap();
     name
 }
 
@@ -1317,8 +1332,8 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
             .await;
         assert_eq!(ways_in(&a, &member, &own).await, all(false));
 
-        // A network type goes from every role: a site's and the network's.
-        let network = network_type("gone").await;
+        // The main site's own type goes from every role: a site's and the main site's.
+        let network = template("gone").await;
         let permission = format!("create {network} content");
         site_roles::add_role(&app.db, &a.machine, "desk", &[&permission])
             .await
@@ -1329,21 +1344,22 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
             .add_permission(role, &permission)
             .await
             .unwrap();
-        assert!(
-            app.config_storage()
-                .delete("item_type", &network)
-                .await
-                .unwrap()
-        );
+        let deleted = trovato_kernel::models::ItemType::delete(&app.db, &network).await;
+        assert!(deleted.unwrap(), "the type was deleted");
         assert_eq!(held(desk).await, keep);
         assert!(held(role).await.is_empty());
-        let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM role_permissions WHERE permission = $1")
-                .bind(&permission)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        assert_eq!(left, 0);
+        // A site another test made meanwhile has its own copy, with its grants.
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
+             WHERE p.permission = $1 AND NOT EXISTS ( \
+                 SELECT 1 FROM site_item_type s WHERE s.type = $2 AND s.tenant_id = r.tenant_id)",
+        )
+        .bind(&permission)
+        .bind(&network)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "{left:?} may create a type they have not");
     });
 }
 
@@ -1360,15 +1376,27 @@ async fn blocked_by(watch: &mut sqlx::PgConnection, pid: i32) -> Option<i32> {
     .unwrap()
 }
 
-/// A network type deleted while a site is being made leaves the new site's
-/// roles no grant: the delete waits for the site, and takes the grants with
-/// the type.
+/// Whether the site `tenant` has a type of its own named `kind`.
+async fn has_own_type(tenant: Uuid, kind: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM site_item_type WHERE tenant_id = $1 AND type = $2)",
+    )
+    .bind(tenant)
+    .bind(kind)
+    .fetch_one(&app().db)
+    .await
+    .unwrap()
+}
+
+/// A type of the main site's deleted while a site is being made: the delete
+/// waits for the site, which was given its own copy, and that copy keeps its
+/// grants. A role never holds one for a type the site does not have.
 #[test]
-fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
+fn a_type_deleted_while_a_site_is_made_leaves_the_sites_copy_its_grants() {
     run_test(async {
         let app = app();
         let a = seed_site("b659g").await;
-        let network = network_type("raced").await;
+        let network = template("raced").await;
         let machine = format!("b659h-{}", suffix());
 
         // The new site's host name, held so its making stops at it: after its
@@ -1429,22 +1457,25 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
             machine,
             owner: created.owner_id,
         };
+        assert!(has_own_type(site.tenant, &network).await, "no copy");
         for role in ["system", "author"] {
             let grants = held(role_id(&site, role).await).await;
             assert!(grants.contains(&"create page content".to_string()));
             assert!(
-                !grants.contains(&format!("create {network} content")),
-                "{role} keeps a grant for a type that is gone"
+                grants.contains(&format!("create {network} content")),
+                "{role} lost the grant of the site's own type"
             );
         }
     });
 }
 
-/// A network type made and deleted again while a site is being made leaves the
-/// new site's roles no grant either: the type was not there when the making
-/// began, so nothing but the delete's own wait for the site covers it (B660).
+/// A type of the main site's made while a site is being made, and deleted before
+/// it is: the delete waits for the site, which is given its own copy with the
+/// grants of one, and no role holds a grant without the type. The type was not
+/// there when the making began, so nothing but the delete's own wait covers it
+/// (B660): without it the type is gone before the site looks for templates.
 #[test]
-fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
+fn a_type_made_and_deleted_while_a_site_is_made_stays_the_sites_own() {
     run_test(async {
         let app = app();
         let a = seed_site("b660q").await;
@@ -1469,8 +1500,8 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         let mut watch = app.db.acquire().await.unwrap();
         let mut held_machine = app.db.begin().await.unwrap();
         sqlx::query(
-            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-             VALUES ($1, 'B660 brief', '', TRUE, 'Title', 'core', '{\"fields\": []}')",
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, template) \
+             VALUES ($1, 'B660 brief', '', TRUE, 'Title', 'core', '{\"fields\": []}', TRUE)",
         )
         .bind(&network)
         .execute(&mut *held_machine)
@@ -1547,6 +1578,7 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
+        assert!(!deleting.is_finished(), "the delete waits for the site");
         held_host.rollback().await.unwrap();
         let created = making.await.unwrap().expect("the site is made");
         remove_site_on_exit(created.tenant.id);
@@ -1554,14 +1586,18 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
 
         let left: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
-             WHERE p.permission = $1 AND r.tenant_id = $2",
+             WHERE p.permission = $1 AND r.tenant_id = $2 ORDER BY 1",
         )
         .bind(format!("create {network} content"))
         .bind(created.tenant.id)
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert!(left.is_empty(), "grants for a type that is gone: {left:?}");
+        assert!(
+            has_own_type(created.tenant.id, &network).await,
+            "the site has no copy of the type"
+        );
+        assert_eq!(left, ["author", "system"], "the grants of the site's copy");
     });
 }
 
@@ -1706,7 +1742,7 @@ async fn stored_fields(site: Option<&Site>, kind: &str) -> Vec<String> {
             .await
         }
         None => {
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(kind)
                 .fetch_one(db)
                 .await
@@ -1902,13 +1938,15 @@ fn a_field_form_of_one_site_adds_nothing_from_another() {
     });
 }
 
-/// A network type is no more a site owner's by the button than by the form.
-/// The pages save no form state for one, so it is seeded.
+/// The main site's own type is no more a site owner's by the button than by the
+/// form, and a type every site has is changed on the owner's site alone. The
+/// pages save no form state for the first, so it is seeded.
 #[test]
-fn the_button_adds_no_field_to_a_network_type_from_a_site() {
+fn the_button_adds_a_field_to_the_sites_types_alone() {
     run_test(async {
-        let network = network_type("button").await;
         let a = seed_site("b659f").await;
+        let network = template("button").await;
+        let shipped = network_type("shipped").await;
         let owner = Browser::sign_in(&a.host, "owner").await;
         let own = format!("recipe_{}", suffix());
         owner.add_type(&own).await;
@@ -1916,6 +1954,12 @@ fn the_button_adds_no_field_to_a_network_type_from_a_site() {
             .get(&format!("/admin/structure/types/{network}/fields"))
             .await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+        let (token, build_id) = owner.field_form(&shipped).await;
+        let answer = owner.press_add_field(&token, &build_id, "ours").await;
+        added(&answer, &shipped, "ours");
+        assert_eq!(stored_fields(Some(&a), &shipped).await, ["ours"]);
+        assert!(stored_fields(None, &shipped).await.is_empty());
 
         // A type nobody has is answered in the same words.
         let missing = format!("nothing_{}", suffix());
@@ -2435,21 +2479,21 @@ fn a_member_without_the_permission_sets_no_field_access() {
     });
 }
 
-/// A type of the network and one of another site are not found on the site's
-/// host, by the screen, by the tool and by a proposal, in the words a type
+/// A type of the main site's own and one of another site are not found on the
+/// site's host, by the screen, by the tool and by a proposal, in the words a type
 /// nobody has gets.
 #[test]
 fn field_access_finds_only_the_sites_own_types() {
     run_test(async {
-        let network = network_type("access").await;
+        let a = seed_site("b660g").await;
+        let b = seed_site("b660h").await;
+        let network = template("access").await;
         app()
             .state
             .content_types()
             .add_field(&network, "note", "Note", "text_long")
             .await
             .expect("a field");
-        let a = seed_site("b660g").await;
-        let b = seed_site("b660h").await;
         let theirs = format!("event_{}", suffix());
         Browser::sign_in(&b.host, "owner")
             .await
@@ -2462,8 +2506,14 @@ fn field_access_finds_only_the_sites_own_types() {
         let agent = Agent::new(a.tenant, a.owner).await;
         let missing = format!("nothing_{}", suffix());
 
+        // A site another test makes meanwhile is given a copy of the template.
+        let stored = async |kind: &str| {
+            let mut types = stored_types(kind).await;
+            types.retain(|(site, _)| site.is_none_or(|site| site == a.tenant || site == b.tenant));
+            types
+        };
         for kind in [&network, &theirs, &missing] {
-            let before = (stored_types(kind).await, field_grants(kind).await);
+            let before = (stored(kind).await, field_grants(kind).await);
             let path = access_page(kind);
             assert_eq!(owner.get(&path).await.status, StatusCode::NOT_FOUND);
             // The post carries a good token and form, of the site's own type.
@@ -2488,7 +2538,7 @@ fn field_access_finds_only_the_sites_own_types() {
                 .await
                 .expect_err("no proposal is described");
             assert!(refused.contains(&expected), "{refused}");
-            assert_eq!((stored_types(kind).await, field_grants(kind).await), before);
+            assert_eq!((stored(kind).await, field_grants(kind).await), before);
         }
         let proposals: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tool_proposal WHERE user_id = $1")
@@ -2715,7 +2765,8 @@ fn a_deleted_field_leaves_the_grants_of_other_sites() {
 
 /// On the network host the screen is the network administrator's, for any
 /// type, over the network's roles. A field deleted there takes its grants
-/// from every role that held them, a site's included.
+/// from the network's roles; a site's type is the site's, and so are the
+/// grants of its fields.
 #[test]
 fn a_network_administrator_sets_field_access_as_before() {
     run_test(async {
@@ -2758,10 +2809,15 @@ fn a_network_administrator_sets_field_access_as_before() {
             held(crew).await,
             ["edit", "view"].map(|op| field_permission(op, &kind, "note"))
         );
-        assert_eq!(held(desk).await, [view], "not the screen's to change");
+        assert_eq!(
+            held(desk).await,
+            std::slice::from_ref(&view),
+            "not the screen's to change"
+        );
 
         let path = format!("/admin/structure/types/{kind}/fields/note/delete");
         saved(&admin.submit(&path, "field_delete_form", &path, "").await);
-        assert!(field_grants(&kind).await.is_empty());
+        assert!(held(crew).await.is_empty());
+        assert_eq!(held(desk).await, [view], "the site's own");
     });
 }

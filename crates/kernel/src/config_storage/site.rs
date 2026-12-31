@@ -128,8 +128,8 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
     let sql = match entity_type {
         entity_types::ITEM_TYPE => {
             return Some((
-                "SELECT type, tenant_id FROM site_item_type WHERE type = ANY($1) \
-                 UNION ALL SELECT type, NULL FROM item_type WHERE type = ANY($1)",
+                // Nobody holds a type's name for a site: it writes its own copy.
+                "SELECT type, tenant_id FROM site_item_type WHERE type = ANY($1)",
                 true,
             ));
         }

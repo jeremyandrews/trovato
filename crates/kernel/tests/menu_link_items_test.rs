@@ -116,7 +116,7 @@ async fn site(label: &str) -> Site {
     Site { own, owner, post }
 }
 
-/// A content type with a `Link` field, removed with its items when the test
+/// A content type every site has, with a `Link` field, removed with its items when the test
 /// ends.
 async fn post_type(app: &TestApp) -> String {
     let name = format!("bg15s_{}", suffix());
@@ -133,7 +133,7 @@ async fn post_type(app: &TestApp) -> String {
     });
     app.state
         .content_types()
-        .create(
+        .replace(
             &name,
             "BG15s post",
             None,
@@ -1182,6 +1182,8 @@ fn a_menu_link_follows_the_item_it_names() {
         let (first, second) = (format!("/one-{tag}"), format!("/two-{tag}"));
         site.alias(target.id, "en", &first).await;
         site.menu("side").await;
+        // The links the site was made with, which follow the plugins it runs.
+        let main = site.tree("main", "en", &visitor()).await;
         let mut plain = new_link("side", "Elsewhere", json!({ "uri": "/elsewhere" }));
         plain.weight = 5;
         let plain = site.link(plain).await.expect("a link to a path");
@@ -1210,13 +1212,9 @@ fn a_menu_link_follows_the_item_it_names() {
         let tree = site.tree("side", "it", &viewer).await;
         assert_eq!(tree[0].path, format!("/it{italian}"));
 
-        // Another menu of the site has none of them, only the link every site is
-        // made with, and `link` stays a row of
-        // its own menu whatever it is edited to.
-        assert_eq!(
-            drawn(&site.tree("main", "en", &viewer).await),
-            [("Home", "/")]
-        );
+        // Another menu of the site has none of them, only what it had, and a link
+        // stays one of its own menu.
+        assert_eq!(drawn(&site.tree("main", "en", &viewer).await), drawn(&main));
         let kept: Option<String> = sqlx::query_scalar("SELECT menu_name FROM item WHERE id = $1")
             .bind(top.id)
             .fetch_one(&host_app().db)

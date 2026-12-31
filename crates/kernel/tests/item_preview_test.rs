@@ -37,6 +37,13 @@ async fn ensure_type(app: &TestApp, name: &str, mode: Option<&str>) {
     .execute(&app.db)
     .await
     .unwrap();
+    // What the form saved is the main site's own copy, which would win.
+    sqlx::query("DELETE FROM site_item_type WHERE type = $1")
+        .bind(name)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.content_types().reload_from_db().await.unwrap();
     app.state
         .content_types()
         .replace(name, name, None, settings)
@@ -337,7 +344,7 @@ fn the_type_form_sets_the_preview_mode() {
         let (status, _) = post_form(app, &cookies, &path, body, &ip).await;
         assert!(status.is_redirection(), "type form refused: {status}");
         let mode: Option<String> =
-            sqlx::query_scalar("SELECT settings ->> 'preview_mode' FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings ->> 'preview_mode' FROM item_type_of(NULL, $1)")
                 .bind(DISABLED)
                 .fetch_one(&app.db)
                 .await

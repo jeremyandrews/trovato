@@ -1395,7 +1395,7 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 6))"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 6, 7))"
             )
             .await,
             REVISION_DIGEST

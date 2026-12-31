@@ -617,7 +617,7 @@ pub async fn seed(
             .with_context(|| format!("writing {key}"))?;
             // Its photo's media item, with the words the content set has for it.
             let refs =
-                crate::content::file_refs::references_of(&mut tx, item_type, &fields).await?;
+                crate::content::file_refs::references_of(&mut tx, item, item_type, &fields).await?;
             crate::content::media::adopt_files(
                 &mut tx,
                 crate::content::item_write::ItemRow {

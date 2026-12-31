@@ -253,6 +253,15 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // Which kinds of definition the first start divided between the catalogue,
+    // the templates and the sites (S5).
+    TableEntry {
+        name: "catalogue_split",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "category",
         kind: TableKind::Both,
@@ -605,7 +614,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "item_type",
         kind: TableKind::Operator,
         export: ExportKey::CatalogueHash,
-        violation: Some("V7"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -925,7 +934,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "site_item_type",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V7"),
+        violation: None,
         lists: Lists {
             site_tagged: true,
             ..Lists::NONE
@@ -1765,10 +1774,11 @@ mod tests {
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
         // `item_translation` is a view since BG167. S4 added `template_origin`
-        // (site) and `catalogue_definition` (operator).
+        // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
+        // (operator).
         assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 21);
+        assert_eq!(count(TableKind::Operator), 22);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

@@ -3,11 +3,13 @@
 //! The domain has not moved onto the invoker as a whole yet (the domain order
 //! is in `docs/design/tools-coverage.md`). Its tools land here one action at a
 //! time, as each new admin write needs one, so the domain's move later finds
-//! them in one place. Today there is one:
+//! them in one place. Today there are two:
 //!
 //! * `field_access_set`: who may see and who may change each field of a
 //!   content type, the save of the Field access tab
 //!   (`routes::admin_field_access`, B531).
+//! * `content_type_restore`: a type a site changed, put back as the kernel or
+//!   its plugin ships it (`routes::admin_content_type`, BG57 part S5).
 //!
 //! This file is also the worked example of "Adding an admin write" in
 //! `docs/design/tools-coverage.md`: the tool holds the rules and the write,
@@ -26,6 +28,7 @@ use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
 use crate::content::field_limits::{self, FieldLimits};
+use crate::models::ItemType;
 use crate::services::people;
 use crate::services::site_roles::{self, RoleRefused};
 use crate::services::type_admin::{ADMINISTER_SITE, ADMINISTER_SITE_ITEM_TYPES, administered_here};
@@ -35,12 +38,16 @@ use crate::tap::UserContext;
 /// The name of the Field access save.
 pub const FIELD_ACCESS_SET: &str = "field_access_set";
 
+/// The name of the tool that puts a changed type back as shipped.
+pub const CONTENT_TYPE_RESTORE: &str = "content_type_restore";
+
 /// The two operations a field limit is about.
 pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 
 /// Register the content types and fields domain's tools.
 pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(field_access_set())?;
+    registry.register(content_type_restore())?;
     Ok(())
 }
 
@@ -342,8 +349,6 @@ struct Resolved {
 async fn resolve(ctx: &ToolContext, input: &FieldAccessSetInput) -> Result<Resolved, ToolError> {
     let not_found =
         || ToolError::not_found(format!("content type not found: {}", input.content_type));
-    // The registry answers with a network type on a site's own host too, which
-    // is not the site's to change.
     if !administered_here(&ctx.state, &input.content_type).await {
         return Err(not_found());
     }
@@ -583,7 +588,7 @@ fn field_access_set() -> Tool {
                     .iter()
                     .any(|f| FieldLimits::from_settings(&f.settings).view);
             let reindexed = if touches_view {
-                match ctx.state.search().reindex_bundle(&type_name).await {
+                match ctx.state.search().reindex_own_type(&type_name).await {
                     Ok(_) => true,
                     Err(e) => {
                         tracing::error!(error = %e, content_type = %type_name, "failed to reindex after field limits");
@@ -647,6 +652,175 @@ fn field_access_set() -> Tool {
             details: serde_json::json!({
                 "content_type": input.content_type,
                 "rules": input.rules,
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// content_type_restore
+// =============================================================================
+
+/// What putting a changed type back does.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RestoreChanges {
+    /// The label it has now.
+    pub label: String,
+    /// The label it is shipped with.
+    pub shipped_label: String,
+    /// The machine names of the fields it loses.
+    pub fields_lost: Vec<String>,
+    /// The labels of the fields it loses.
+    pub fields_lost_labels: Vec<String>,
+}
+
+/// What putting `type_name` back on the request's site does; `None` when the
+/// site has not changed it, or no shipped type covers it.
+///
+/// # Errors
+///
+/// When the types cannot be read.
+pub async fn restore_changes(
+    state: &AppState,
+    type_name: &str,
+) -> anyhow::Result<Option<RestoreChanges>> {
+    let site = crate::tenant_scope::write_tenant();
+    let Some(own) = ItemType::find_own(state.db(), site, type_name).await? else {
+        return Ok(None);
+    };
+    let main = site == crate::models::tenant::DEFAULT_TENANT_ID;
+    let Some(shipped) = ItemType::find_shared(state.db(), type_name)
+        .await?
+        .filter(|row| (!row.template || main) && row.item_type.kind == own.kind)
+    else {
+        return Ok(None);
+    };
+    let fields_lost =
+        crate::content::type_import::removed_fields(&own.settings, &shipped.item_type.settings);
+    let label_of = |name: &String| {
+        own.settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|f| f.get("field_name").and_then(serde_json::Value::as_str) == Some(name))
+            .and_then(|f| f.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(name)
+            .to_string()
+    };
+    Ok(Some(RestoreChanges {
+        label: own.label.clone(),
+        shipped_label: shipped.item_type.label,
+        fields_lost_labels: fields_lost.iter().map(label_of).collect(),
+        fields_lost,
+    }))
+}
+
+/// The input of `content_type_restore`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContentTypeRestoreInput {
+    /// The content type's machine name.
+    pub content_type: String,
+}
+
+/// The output of `content_type_restore`.
+#[derive(Debug, Serialize, JsonSchema)]
+struct ContentTypeRestoreOutput {
+    /// The content type.
+    content_type: String,
+    /// The fields the site had added, which the type no longer has. Items keep
+    /// the values they hold in them.
+    fields_removed: Vec<String>,
+    /// False when the type was put back but the search index could not be
+    /// rebuilt for its items.
+    reindexed: bool,
+}
+
+/// What `input` puts back, or that there is nothing to.
+async fn to_restore(
+    ctx: &ToolContext,
+    input: &ContentTypeRestoreInput,
+) -> Result<RestoreChanges, ToolError> {
+    restore_changes(&ctx.state, &input.content_type)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            ToolError::not_found(format!(
+                "this site has not changed a shipped content type named {}",
+                input.content_type
+            ))
+        })
+}
+
+fn content_type_restore() -> Tool {
+    Tool::new(
+        CONTENT_TYPE_RESTORE,
+        "Put a content type back as shipped",
+        "Put a content type this site changed back as the system or its plugin ships it: its \
+         name, its settings and its fields. What the site changed in the type is lost. Items \
+         stay, and keep the values they hold in a field the type no longer has. A content type \
+         the site made itself cannot be put back.",
+        Effect::Destructive,
+        ADMINISTER_SITE,
+        |ctx: ToolContext, input: ContentTypeRestoreInput| async move {
+            let type_name = input.content_type.clone();
+            let changes = to_restore(&ctx, &input).await?;
+            // First, as a field's deletion does (B531): a field of the name made
+            // later never inherits a grant.
+            for field in &changes.fields_lost {
+                ctx.state
+                    .roles()
+                    .revoke_field_permissions(&type_name, Some(field))
+                    .await
+                    .map_err(internal)?;
+            }
+            if !ctx
+                .state
+                .content_types()
+                .restore(&type_name)
+                .await
+                .map_err(internal)?
+            {
+                return Err(ToolError::not_found(format!(
+                    "this site has not changed a shipped content type named {type_name}"
+                )));
+            }
+            // A decision cached under the site's limits goes now, everywhere.
+            ctx.state.items().flush_field_access_cache();
+            crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
+            ctx.state.reconcile_field_indexes();
+            let reindexed = match ctx.state.search().reindex_own_type(&type_name).await {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::error!(error = %e, content_type = %type_name, "failed to reindex a type put back");
+                    false
+                }
+            };
+            tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %type_name, "content type put back as shipped");
+            Ok(ContentTypeRestoreOutput {
+                content_type: type_name,
+                fields_removed: changes.fields_lost,
+                reindexed,
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
+    .with_describe(|ctx: ToolContext, input: ContentTypeRestoreInput| async move {
+        let changes = to_restore(&ctx, &input).await?;
+        let fields = if changes.fields_lost.is_empty() {
+            String::new()
+        } else {
+            format!(" It loses the fields {}.", changes.fields_lost.join(", "))
+        };
+        Ok(Description {
+            summary: format!(
+                "Put the content type {} back as shipped, named {}.{fields}",
+                input.content_type, changes.shipped_label
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "fields_removed": changes.fields_lost,
             }),
         })
     })

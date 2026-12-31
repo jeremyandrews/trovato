@@ -67,7 +67,7 @@ impl Fixture {
                 .execute(&db)
                 .await
                 .ok();
-            let _ = ItemType::delete(&db, &t).await;
+            let _ = common::remove_type(&db, &t).await;
         });
 
         let fields: Vec<_> = ["public_note", "private_note", "budget"]
@@ -461,7 +461,7 @@ fn a_limited_fields_translated_words_are_limited_with_it() {
                 .execute(&db)
                 .await
                 .ok();
-            let _ = ItemType::delete(&db, &owned).await;
+            let _ = common::remove_type(&db, &owned).await;
         });
         let limits = FieldLimits {
             view: true,

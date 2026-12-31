@@ -1,0 +1,15 @@
+type: page
+label: Basic Page
+description: A simple page, for what seldom changes.
+has_title: true
+title_label: Title
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: body
+    field_type:
+      TextLong: null
+    label: Body
+    required: false
+kind: content
