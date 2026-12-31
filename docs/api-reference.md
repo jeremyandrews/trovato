@@ -135,10 +135,15 @@ that work on this site, and the next `csrf_token`. Send what the browser returns
 
 `POST /user/webauthn/register/finish` refuses with `403` `"code": "proof_no_longer_accepted"`
 when the account changed after the start in a way the proof would not be accepted for now:
-an app was turned on, a role began to require a second factor, or the password changed.
+an app was turned on or replaced, a role began to require a second factor, the password
+changed, or the passkey that gave the proof was removed.
+
+Removing the password or a passkey ends the session's recent sign in: an account left
+with neither signs in again before it adds one.
 
 The pages `/user/two-factor` and `/user/linked-accounts` ask the same, in form fields of
-the same names (the assertion as JSON in `passkey_proof`).
+the same names (the assertion as JSON in `passkey_proof`). They are pages, not JSON: a
+refused proof draws the page again, `422`, with the reason at the field.
 
 ### Bearer Tokens
 

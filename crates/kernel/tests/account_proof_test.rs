@@ -1238,8 +1238,7 @@ fn a_password_changed_behind_a_cached_account_proves_only_the_new_one() {
         const NEW: &str = "Another-b674-pass-1234";
         let account = Account::new("b674_stale").await;
         let mut browser = signed_in(&account).await;
-        // The session's account is cached with the old hash.
-        assert_eq!(browser.get("/user/passkeys").await.status, StatusCode::OK);
+        // An account whose hash is that of the new password.
         let donor = common::username("b674_donor");
         account
             .app
@@ -1253,6 +1252,15 @@ fn a_password_changed_behind_a_cached_account_proves_only_the_new_one() {
                 .execute(&db)
                 .await;
         });
+        // Cached with the old hash (creating the donor cleared the cache),
+        // and then changed behind the cache.
+        account
+            .app
+            .state
+            .users()
+            .find_by_id(account.id)
+            .await
+            .unwrap();
         sqlx::query("UPDATE users SET pass = (SELECT pass FROM users WHERE id = $2) WHERE id = $1")
             .bind(account.id)
             .bind(donor_id)

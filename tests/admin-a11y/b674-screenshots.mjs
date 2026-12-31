@@ -10,7 +10,8 @@
 // and with an existing passkey, signs in with each new one in a browser that
 // holds only that one, and sets an app up on an account without a password.
 // Needs ADMIN_A11Y_BASE (default http://localhost:3199), ADMIN_A11Y_PASSWORD
-// for the generated members, DATABASE_URL for the site (psql takes the
+// for the generated members, DATABASE_URL for the site and
+// B674_DISPOSABLE_DATABASE naming the same database (psql takes the
 // password off two of them), and B674_REDIS_DB, the Redis database of the
 // site's sessions, which `age-session.pl` beside this file patches to make one
 // sign in an hour old. Writes the screenshots to OUT.
@@ -209,7 +210,21 @@ async function registerByPasskey(b, name) {
   return made[0];
 }
 
+// `reset` deletes the five accounts' factors and replaces their passwords: it
+// runs only on the database named in B674_DISPOSABLE_DATABASE, which must be
+// the one DATABASE_URL opens, a site made for these screenshots.
+function refuseAnyOtherDatabase() {
+  const meant = process.env.B674_DISPOSABLE_DATABASE;
+  const opened = psql('SELECT current_database()');
+  if (!meant || meant !== opened) {
+    throw new Error(
+      `DATABASE_URL opens ${opened}; set B674_DISPOSABLE_DATABASE=${opened} only if it is a site made for these screenshots`,
+    );
+  }
+}
+
 async function main() {
+  refuseAnyOtherDatabase();
   reset();
   const browser = await chromium.launch();
   try {
@@ -294,8 +309,8 @@ async function main() {
       dropPassword('gen_user_5');
       await page.goto(`${BASE}/user/two-factor`);
       await shoot(page, 'two-factor-no-password');
+      // The page that follows shows the account's recovery codes: not shot.
       await setUpApp(page, null);
-      await shoot(page, 'two-factor-no-password-done');
       await context.close();
     }
   } finally {

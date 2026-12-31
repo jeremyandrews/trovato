@@ -460,31 +460,48 @@ for the proof the account gives, first match wins:
   database or Redis is a refusal. `POST /user/webauthn/register/start`,
   `POST /user/recovery-codes/generate` (JSON: `current_password`, `code` or
   `passkey`), `POST /user/two-factor/setup` and the link form of
-  `/user/linked-accounts` (form fields) check it before anything is made. A refusal
-  is 403 with a stable `code` (`proof_required` with the `proofs` the account may
-  give, `proof_wrong`, `proof_locked`, `sign_in_again`) and an
-  `account.proof_refused` event with its reason and purpose, never the value.
+  `/user/linked-accounts` (form fields) check it before anything is made. A JSON
+  refusal is 403 with a stable `code` (`proof_required` with the `proofs` the account
+  may give, `proof_wrong`, `proof_locked`, `sign_in_again`), or 429 at the limit; a
+  form route draws its page again with the reason at the field, 422. Either way it is
+  an `account.proof_refused` event with its reason and purpose, never the value, and
+  so is a `proof/start` on an account that may not give a passkey. An account whose
+  proof is a recent sign in sends an empty body (or no field) and is accepted.
+- The password is checked against the hash read with the rest of the account in the
+  same request, never against the cached `User` the session loaded.
+- The linked account forms are account forms (`user_external_link`,
+  `user_external_unlink`): a plugin's alteration is discarded, and no form tap or
+  AJAX trigger is handed the password or code.
 - A passkey proves through a ceremony of its own, `POST /user/webauthn/proof/start`,
   under its own session key: single use, tied to the account, the purpose and the
   relying party id, with the 300 s expiry. Only passkeys that work under the current
   relying party id are offered, and the signature counter is checked as at sign in. A
   sign in, deletion or registration ceremony is never read as one, nor one as them.
+  Its random nonce is claimed in Redis (`SET NX`) before the assertion is checked, so
+  of two requests that loaded the same session one is refused, whatever the
+  authenticator's counter; Redis unavailable refuses.
 - A wrong password or code counts in the account's `password` limit and in the lockout
   counters of a sign in, codes under their own name too; a right one clears nothing. A
   code is spent under the account's row lock, so one code proves one request.
-- The stored registration ceremony records which proof was given and a digest of the
-  password hash. `/register/finish` reads the account again under its row lock, in the
-  transaction that stores the passkey, and refuses (`proof_no_longer_accepted`) when
-  that proof would not be accepted now (an app turned on, a role began to require a
-  factor), when the password changed, or when the ceremony holds no proof (a server
-  from before). A held session keeps its own refusal there.
+- The stored registration ceremony records which proof was given, the passkey that
+  gave it, and a digest of the password hash and of the app's sealed secret.
+  `/register/finish` reads the account again under its row lock, in the transaction
+  that stores the passkey, and refuses (`proof_no_longer_accepted`) when that proof
+  would not be accepted now (an app turned on, a role began to require a factor), when
+  the password changed or the app was replaced, when the passkey that proved it no
+  longer works here, or when the ceremony holds no proof (a server from before). A
+  held session keeps its own refusal there.
+- With an app on, `POST /user/two-factor/setup` is refused before anything is stored.
 - When the session signed in is written in `routes/sign_in.rs`, the one place a session
   is made. A session without it, or with a time in the future, is not recent.
+  Removing the password (`/user/password/remove`) or a passkey
+  (`/user/passkeys/{id}/revoke`) deletes it, so a session cannot take an account's
+  other proofs away and be left holding a recent sign in as the one that remains.
 
 *Known:* an open session can still create an API token, which acts as the account.
-Whoever holds an open session of an account with no password, no app and no working
-passkey, signed in less than ten minutes ago, can add a passkey: that sign in is the
-only proof such an account has.
+Whoever holds an open session of an account that had no password, no app and no
+working passkey when it signed in, less than ten minutes ago, can add a passkey: that
+sign in is the only proof such an account has.
 
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a

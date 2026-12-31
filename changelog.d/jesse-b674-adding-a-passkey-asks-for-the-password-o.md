@@ -17,8 +17,11 @@ these gives a sign in made in that session less than ten minutes ago. A passkey 
 through its own ceremony, `POST /user/webauthn/proof/start`. A wrong password or code
 counts in the account's limit and its sign in lock, and each refusal is recorded as
 `account.proof_refused`. `/register/finish` asks again under the account's lock and
-refuses a passkey whose proof would not be accepted now. `/user/passkeys` shows the field
-it needs before the button is pressed.
+refuses a passkey whose proof would not be accepted now, or whose proving passkey or app
+is gone. Removing the password or a passkey ends the session's recent sign in, so it
+cannot be left as the proof that remains. `/user/passkeys` shows the field it needs
+before the button is pressed. The linked account forms are now account forms
+(`user_external_link`, `user_external_unlink`), which plugins cannot alter.
 
 API clients that register a passkey or make recovery codes send the proof in the JSON
 body; a request without one is refused with `403` `proof_required` and the `proofs` the
