@@ -18,10 +18,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, extract_cookies, form_in, run_test};
+use common::{TestApp, extract_cookies, form_in};
 use serde_json::{Value, json};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
+use trovato_kernel::config_storage::DirectConfigStorage;
+use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::content::field_limits::FieldLimits;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -41,6 +43,26 @@ const MENU_FORM: &str = "menu_form";
 const LINK_FORM: &str = "menu_link_form";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// Held by every test while it runs, and by one that counts statements alone: the
+/// caches are the process's, and what another test clears a page reads again.
+static ALONE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Run a test beside the others.
+fn run_test(test: impl Future<Output = ()>) {
+    common::run_test(async {
+        let _beside = ALONE.read().await;
+        test.await;
+    });
+}
+
+/// Run a test that counts statements, with no other beside it.
+fn run_alone(test: impl Future<Output = ()>) {
+    common::run_test(async {
+        let _alone = ALONE.write().await;
+        test.await;
+    });
+}
 
 /// A `host` mode app on a scratch database of its own.
 fn app() -> &'static TestApp {
@@ -388,7 +410,8 @@ async fn statements_of<T>(run: impl Future<Output = T>) -> (T, usize) {
 }
 
 /// The page at `path` for `browser`, and the fewest statements of a few reads of it.
-/// Another test's write clears the caches, so that is what the page itself costs.
+/// The first reads fill the caches, and another process may clear them, so that is what
+/// the page itself costs. Only of a test that runs alone ([`run_alone`]).
 async fn fewest(browser: &Browser, path: &str) -> (String, usize) {
     let (mut page, mut fewest) = (String::new(), usize::MAX);
     for _ in 0..12 {
@@ -1895,7 +1918,7 @@ fn the_choice_decides_where_a_link_leads() {
 }
 
 /// A page the editor may not view is not found, and its id is refused as the id of no
-/// page is. A link that leads to one already keeps it.
+/// page is. A link that follows one already keeps it.
 #[test]
 fn a_page_the_editor_may_not_view_is_neither_found_nor_taken() {
     run_test(async {
@@ -1920,7 +1943,29 @@ fn a_page_the_editor_may_not_view_is_neither_found_nor_taken() {
         assert_eq!(found.status, StatusCode::OK);
         assert!(!found.body.contains("Merger plans"));
         assert!(!found.body.contains("Merger elsewhere"));
-        assert!(found.body.contains("No page you may see"), "{}", found.body);
+        // The same words whether pages were left out or there are none.
+        let none = keeper
+            .submit(
+                &add,
+                LINK_FORM,
+                &[
+                    ("title", "X"),
+                    ("leads", "page"),
+                    ("page_autocomplete", "nothing"),
+                    ("find_pages", "1"),
+                ],
+            )
+            .await;
+        for (answer, typed) in [(&found, "merger"), (&none, "nothing")] {
+            assert!(
+                answer.body.contains(&format!(
+                    "Pages found for “{typed}”: 0. Type more of the title if the page you want \
+                     is not here."
+                )),
+                "{}",
+                answer.body
+            );
+        }
         let listed = keeper
             .page(&format!("{MENUS}/main/pages?type=&q=merger&limit=10"))
             .await;
@@ -1964,16 +2009,20 @@ fn a_page_the_editor_may_not_view_is_neither_found_nor_taken() {
             "{answers:?}"
         );
 
-        // Led there by its address, which anybody may write.
+        // Led there by its address, which anybody may write, it does not follow the
+        // page: that would say which page has the address.
         let id = a.link("main", "Soon", "/merger", None).await;
-        call(
-            a.tenant,
-            keeper_id,
-            "menu_link_update",
-            json!({ "id": id, "page": secret }),
-        )
-        .await
-        .expect("the page the link leads to already");
+        let choose = json!({ "id": id, "page": secret });
+        let refused = call(a.tenant, keeper_id, "menu_link_update", choose.clone()).await;
+        assert!(
+            matches!(refused, Err(ToolError::InvalidInput { .. })),
+            "{refused:?}"
+        );
+        // Once somebody who may view the page has led it there, it stays.
+        a.tool("menu_link_update", choose.clone()).await.unwrap();
+        call(a.tenant, keeper_id, "menu_link_update", choose)
+            .await
+            .expect("the page the link follows already");
         let edit = format!("{MENUS}/main/{id}/edit");
         let html = keeper.page(&edit).await;
         assert!(!html.contains("Merger"), "{html}");
@@ -2034,10 +2083,10 @@ fn words_typed_over_a_chosen_page_are_a_search() {
     });
 }
 
-/// A search offers the first twenty and says when there are more. The search reads
-/// the title index, whatever the size of the site.
+/// A search offers the first twenty and says how to find another, not how many it left
+/// out. The search reads the title index, whatever the size of the site.
 #[test]
-fn a_search_offers_twenty_and_says_when_there_are_more() {
+fn a_search_offers_twenty_and_says_how_to_find_more() {
     run_test(async {
         let a = seed_site("bg15vmanyp").await;
         for n in 1..=23 {
@@ -2086,7 +2135,9 @@ fn a_search_offers_twenty_and_says_when_there_are_more() {
             .await;
         assert_eq!(answer.body.matches("name=\"found\"").count(), 20);
         assert!(
-            answer.body.contains("The first 20 pages"),
+            answer.body.contains(
+                "Pages found for “room”: 20. Type more of the title if the page you want is not here."
+            ),
             "{}",
             answer.body
         );
@@ -2167,9 +2218,10 @@ fn the_page_of_a_menu_says_where_each_link_leads() {
             (merger, "Merger plans", "/merger"),
             (next, "Next season", "/next"),
         ] {
+            // Whoever wrote the address knows no more than the address.
             let row = row_of(&html, id);
             assert!(row.contains(address), "{row}");
-            assert!(row.contains("A page you may not see"), "{row}");
+            assert!(!row.contains("A page you may not see"), "{row}");
             assert!(!html.contains(title), "{title}");
         }
         assert!(
@@ -2183,8 +2235,31 @@ fn the_page_of_a_menu_says_where_each_link_leads() {
         );
         assert!(!row.contains("may not see"), "{row}");
         let delete = keeper.page(&format!("{MENUS}/main/{merger}/delete")).await;
-        assert!(delete.contains("A page you may not see") && delete.contains("/merger"));
+        assert!(delete.contains("/merger") && !delete.contains("A page you may not see"));
         assert!(!delete.contains("Merger plans"));
+
+        // A link that follows such a page says that it does, and nothing of the page.
+        for (id, title, address) in [
+            (merger, "Merger plans", "/merger"),
+            (next, "Next season", "/next"),
+        ] {
+            sqlx::query("UPDATE item SET fields = fields - '_path' WHERE id = $1")
+                .bind(id)
+                .execute(&app().db)
+                .await
+                .unwrap();
+            app().state.items().invalidate(id);
+            for path in [format!("{MENUS}/main"), format!("{MENUS}/main/{id}/delete")] {
+                let html = keeper.page(&path).await;
+                let said = match path.ends_with("delete") {
+                    true => html.as_str(),
+                    false => row_of(&html, id),
+                };
+                assert!(said.contains(address), "{said}");
+                assert!(said.contains("A page you may not see"), "{said}");
+                assert!(!html.contains(title), "{title}");
+            }
+        }
 
         // Its owner may view every page of the site.
         let owner = a.owner().await;
@@ -2199,7 +2274,7 @@ fn the_page_of_a_menu_says_where_each_link_leads() {
 /// the links by their menu.
 #[test]
 fn a_menu_of_a_thousand_links_reads_no_more_than_one_of_ten() {
-    run_test(async {
+    run_alone(async {
         let a = seed_site("bg15vsize").await;
         a.menu("small").await;
         a.menu("large").await;
@@ -2244,8 +2319,9 @@ fn a_menu_of_a_thousand_links_reads_no_more_than_one_of_ten() {
             .await
             .unwrap();
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, \
-                    stage_id, created, changed, target_id \
+            // The rows alone: what each row costs is the same by any index, and hides from
+            // the planner that one of them finds the menu and another only the site.
+            "EXPLAIN SELECT id \
              FROM {} menu_link WHERE menu_name = 'large' AND stage_id = '{LIVE_STAGE_ID}' \
                AND tenant_id = '{}' ORDER BY weight ASC, title ASC, id ASC",
             trovato_kernel::models::menu_link_store::LINK_ROWS,
@@ -2367,7 +2443,7 @@ fn a_link_made_on_a_pages_form_follows_the_page() {
 /// and reads them with the links it reads anyway.
 #[test]
 fn the_form_of_a_page_names_the_links_written_with_its_address() {
-    run_test(async {
+    run_alone(async {
         let a = seed_site("bg15vnote").await;
         let page = a.page("About us", "/about", 1).await;
         let other = a.page("Contact", "/contact", 1).await;
@@ -2420,5 +2496,990 @@ fn the_form_of_a_page_names_the_links_written_with_its_address() {
         let answer = editor.get(&form).await;
         assert!(!answer.body.contains("This page is also in"));
         let _ = other;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A form sent back as it was shown
+// ---------------------------------------------------------------------------
+
+/// The value of the attribute `name` of the `tag`, as a browser reads it.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let at = tag
+        .find(&format!(" {name}=\""))
+        .or_else(|| tag.find(&format!("\n{name}=\"")))?;
+    let value = &tag[at + name.len() + 3..];
+    Some(
+        value[..value.find('"')?]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// What a browser sends of the form `form_id` when nobody touches it and its button is
+/// pressed: every control as it is drawn.
+fn as_drawn(html: &str, form_id: &str) -> Vec<(String, String)> {
+    let form = form_in(html, form_id).unwrap_or_else(|| panic!("no form {form_id}: {html}"));
+    let form = form.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut sent = Vec::new();
+    let mut rest = form.as_str();
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        let end = rest.find('>').expect("a tag ends") + 1;
+        let (tag, after) = rest.split_at(end);
+        rest = after;
+        let Some(name) = attribute(tag, "name").filter(|_| !tag.contains(" disabled")) else {
+            continue;
+        };
+        if tag.starts_with("<input") {
+            let kind = attribute(tag, "type").unwrap_or_default();
+            let ticked =
+                !["checkbox", "radio"].contains(&kind.as_str()) || tag.contains(" checked");
+            if ticked && kind != "submit" && kind != "file" {
+                sent.push((name, attribute(tag, "value").unwrap_or_default()));
+            }
+        } else if tag.starts_with("<select") {
+            let options = &rest[..rest.find("</select>").expect("the select ends")];
+            let chosen = options
+                .split("<option")
+                .skip(1)
+                .find(|option| option[..option.find('>').unwrap()].contains(" selected"))
+                .or_else(|| options.split("<option").nth(1));
+            if let Some(option) = chosen {
+                sent.push((name, attribute(option, "value").unwrap_or_default()));
+            }
+        } else if tag.starts_with("<textarea") {
+            let text = &rest[..rest.find("</textarea>").expect("the box ends")];
+            sent.push((name, text.trim().to_string()));
+        }
+    }
+    sent
+}
+
+/// What the form sends for `name`.
+fn sends<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
+    fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .map_or("", |(_, value)| value)
+}
+
+/// `fields` with other values for these controls.
+fn with(mut fields: Vec<(String, String)>, values: &[(&str, &str)]) -> Vec<(String, String)> {
+    for (name, value) in values {
+        fields.retain(|(field, _)| field != name);
+        fields.push(((*name).to_string(), (*value).to_string()));
+    }
+    fields
+}
+
+/// `fields` without the control `name`, as an unticked box or an older form sends them.
+fn without(mut fields: Vec<(String, String)>, name: &str) -> Vec<(String, String)> {
+    fields.retain(|(field, _)| field != name);
+    fields
+}
+
+/// Put keys in the stored fields of a link, as the upgrade of a link left them.
+async fn put_keys(id: Uuid, keys: Value) {
+    sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+        .bind(id)
+        .bind(keys)
+        .execute(&app().db)
+        .await
+        .expect("give the link its keys");
+    app().state.items().invalidate(id);
+    trovato_kernel::menu::invalidate_config_menus();
+}
+
+// ---------------------------------------------------------------------------
+// A parent the form does not offer
+// ---------------------------------------------------------------------------
+
+/// What both forms say of a parent they do not offer.
+const AS_IT_IS: &str = "As it is now, under a link that is not in this menu";
+
+/// A link in `menu` that nobody is shown, and that it is under another menu's.
+async fn under_a_hidden_link(a: &Site, id: Uuid) -> Uuid {
+    let above = a.link("elsewhere", "Not for all", "/closed", None).await;
+    a.tool("menu_link_update", json!({ "id": above, "hidden": true }))
+        .await
+        .expect("hide the link above");
+    put_keys(id, json!({ "_under": above })).await;
+    above
+}
+
+/// A link under a hidden link of another menu is hidden with it. A save of its text on
+/// its own form leaves it there, and tells nobody the id of the link above.
+#[test]
+fn a_link_stays_under_a_link_of_another_menu_when_its_text_is_saved() {
+    run_test(async {
+        let a = seed_site("bg15vunder").await;
+        a.menu("elsewhere").await;
+        a.link("main", "For everybody", "/open", None).await;
+        let id = a.link("main", "Kept back", "/kept-back", None).await;
+        let above = under_a_hidden_link(&a, id).await;
+        let visitor = Browser::anonymous(&a.host);
+        let front = visitor.page("/").await;
+        assert!(front.contains("For everybody"), "{front}");
+        assert!(!front.contains("Kept back"));
+
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = owner.page(&edit).await;
+        assert!(html.contains(AS_IT_IS), "{html}");
+        assert!(!html.contains(&above.to_string()), "{html}");
+        let before = stored(id).await;
+        let shown = as_drawn(&html, LINK_FORM);
+
+        // A refused save shows the choice as it was made.
+        let refused = owner
+            .post(&edit, &with(shown.clone(), &[("title", "")]))
+            .await;
+        assert_eq!(refused.status, StatusCode::OK);
+        assert!(!refused.body.contains(&above.to_string()));
+        assert_eq!(
+            sends(&as_drawn(&refused.body, LINK_FORM), "parent_id"),
+            sends(&shown, "parent_id")
+        );
+
+        let renamed = with(shown, &[("title", "Kept back still")]);
+        saved(&owner.post(&edit, &renamed).await);
+        let after = stored(id).await;
+        assert_eq!(after.title, "Kept back still");
+        assert_eq!(after.fields, before.fields);
+        let front = visitor.page("/").await;
+        assert!(!front.contains("Kept back"), "{front}");
+
+        // The empty choice is the top of the menu, for an older form too.
+        saved(
+            &owner
+                .submit(
+                    &edit,
+                    LINK_FORM,
+                    &[
+                        ("title", "Kept back no more"),
+                        ("path", "/kept-back"),
+                        ("parent_id", ""),
+                    ],
+                )
+                .await,
+        );
+        assert_eq!(stored(id).await.fields.get("_under"), None);
+        assert!(visitor.page("/").await.contains("Kept back no more"));
+        assert!(!owner.page(&edit).await.contains(AS_IT_IS));
+    });
+}
+
+/// The form of a page keeps its link under a link of another menu too, when the title
+/// of the link is all that changes.
+#[test]
+fn a_pages_form_keeps_its_link_under_a_link_of_another_menu() {
+    run_test(async {
+        let a = seed_site("bg15vunderi").await;
+        a.menu("elsewhere").await;
+        a.link("main", "For everybody", "/open", None).await;
+        let page = a.page("Accounts", "/accounts", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "Kept back", "page": page }),
+            )
+            .await
+            .expect("make the page's link");
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let above = under_a_hidden_link(&a, id).await;
+        let visitor = Browser::anonymous(&a.host);
+        assert!(!visitor.page("/").await.contains("Kept back"));
+
+        let owner = a.owner().await;
+        let form = format!("/admin/content/{page}/edit");
+        let html = owner.page(&form).await;
+        assert!(html.contains(AS_IT_IS), "{html}");
+        assert!(!html.contains(&above.to_string()), "{html}");
+        let before = stored(id).await;
+        let shown = as_drawn(&html, "item_edit_page");
+        saved(
+            &owner
+                .post(&form, &with(shown, &[("menu_title", "Kept back still")]))
+                .await,
+        );
+        let after = stored(id).await;
+        assert_eq!(after.title, "Kept back still");
+        assert_eq!(after.fields, before.fields);
+        let front = visitor.page("/").await;
+        assert!(front.contains("For everybody"));
+        assert!(!front.contains("Kept back"), "{front}");
+
+        // An empty parent is the top of the menu, for an older form too.
+        let html = owner.page(&form).await;
+        let mut fields = hidden(&html, "item_edit_page");
+        fields.push(("title".to_string(), "Accounts".to_string()));
+        fields.extend(menu_settings("main", Some(id)));
+        saved(&owner.post(&form, &fields).await);
+        assert_eq!(stored(id).await.fields.get("_under"), None);
+        assert!(!owner.page(&form).await.contains(AS_IT_IS));
+    });
+}
+
+/// The form of a link on a stage offers the links of that stage and of Live to hang it
+/// under, and selects the one it is under.
+#[test]
+fn a_staged_links_form_offers_the_parents_of_its_stage_and_of_live() {
+    run_test(async {
+        let a = seed_site("bg15vsparent").await;
+        let stage = common::create_test_stage(app(), "bg15vsparent").await;
+        let other = common::create_test_stage(app(), "bg15vsother").await;
+        let live = a.link("main", "On Live", "/on-live", None).await;
+        let above = a.link("main", "Above on stage", "/above", None).await;
+        let id = a
+            .link("main", "Below on stage", "/below", Some(above))
+            .await;
+        let apart = a.link("main", "On another stage", "/apart", None).await;
+        for (id, stage) in [(id, stage), (above, stage), (apart, other)] {
+            a.to_stage(id, stage).await;
+        }
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = owner.page(&edit).await;
+        for offered in [live, above] {
+            assert!(html.contains(&format!("value=\"{offered}\"")), "{html}");
+        }
+        assert!(!html.contains(&apart.to_string()), "{html}");
+        assert!(!html.contains(AS_IT_IS));
+        let shown = as_drawn(&html, LINK_FORM);
+        assert_eq!(sends(&shown, "parent_id"), above.to_string());
+        saved(
+            &owner
+                .post(&edit, &with(shown, &[("title", "Renamed")]))
+                .await,
+        );
+        assert_eq!(stored(id).await.fields["parent"], json!(above));
+        // A link on Live is offered none of a stage.
+        let html = owner.page(&format!("{MENUS}/main/{live}/edit")).await;
+        assert!(!html.contains(&above.to_string()));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// An address nobody changed, and one that was asked for
+// ---------------------------------------------------------------------------
+
+/// A form left open while the page of its link gets another address leaves the link
+/// where it leads, and so does a tool that says the address it knew.
+#[test]
+fn an_address_that_went_meanwhile_is_no_new_address() {
+    run_test(async {
+        let a = seed_site("bg15vmoved").await;
+        let page = a.page("About us", "/about", 1).await;
+        let id = a.link("main", "About", "/about", None).await;
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let leads = json!({ "target_item": page });
+
+        // Drawn as it was written, which the stored link still says.
+        let open = as_drawn(&owner.page(&edit).await, LINK_FORM);
+        assert_eq!(sends(&open, "path"), "/about");
+        move_page(&a, page, "/who-we-are").await;
+        saved(&owner.post(&edit, &with(open, &[("title", "Who")])).await);
+        let after = stored(id).await;
+        assert_eq!(
+            (after.title.as_str(), &after.fields["link"]),
+            ("Who", &leads)
+        );
+        assert_eq!(after.fields["_path"], json!("/about"));
+        assert_eq!(drawn(&a, "main").await, ["/who-we-are"]);
+
+        // Drawn with the page's next address, which is stored nowhere.
+        let open = as_drawn(&owner.page(&edit).await, LINK_FORM);
+        assert_eq!(sends(&open, "path"), "/who-we-are");
+        move_page(&a, page, "/people").await;
+        saved(&owner.post(&edit, &with(open, &[("title", "People")])).await);
+        let after = stored(id).await;
+        assert_eq!(
+            (after.title.as_str(), &after.fields["link"]),
+            ("People", &leads)
+        );
+        assert_eq!(drawn(&a, "main").await, ["/people"]);
+
+        // The tool, with the address it was written with and with the one it has.
+        for path in ["/about", "/people"] {
+            a.tool("menu_link_update", json!({ "id": id, "path": path }))
+                .await
+                .expect("say what is so");
+            assert_eq!(stored(id).await.fields["link"], leads, "{path}");
+            assert_eq!(drawn(&a, "main").await, ["/people"]);
+        }
+
+        // An address somebody typed is one, though it leads nowhere.
+        let open = as_drawn(&owner.page(&edit).await, LINK_FORM);
+        saved(
+            &owner
+                .post(&edit, &with(open, &[("path", "/nowhere")]))
+                .await,
+        );
+        assert_eq!(
+            stored(id).await.fields["link"],
+            json!({ "uri": "/nowhere" })
+        );
+    });
+}
+
+/// "A path or web address" with the address the page has now is stored as written, when
+/// the form says so. An address that is only said again changes nothing.
+#[test]
+fn the_choice_of_an_address_is_stored_though_the_link_has_it() {
+    run_test(async {
+        let a = seed_site("bg15vaswritten").await;
+        let page = a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "About", "page": page }),
+            )
+            .await
+            .expect("a link that follows its page");
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let follows = json!({ "link": { "target_item": page }, "weight": 0 });
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+
+        // An older form, and a tool that echoes what it read.
+        saved(
+            &owner
+                .submit(&edit, LINK_FORM, &[("title", "About"), ("path", "/about")])
+                .await,
+        );
+        assert_eq!(stored(id).await.fields, follows);
+        a.tool("menu_link_update", json!({ "id": id, "path": "/about" }))
+            .await
+            .unwrap();
+        assert_eq!(stored(id).await.fields, follows);
+
+        let open = as_drawn(&owner.page(&edit).await, LINK_FORM);
+        saved(
+            &owner
+                .post(&edit, &with(open, &[("leads", "path"), ("path", "/about")]))
+                .await,
+        );
+        assert_eq!(stored(id).await.fields["_path"], json!("/about"));
+        let next = a.page("About them", "/about-them", 1).await;
+        move_page(&a, page, "/gone-elsewhere").await;
+        move_page(&a, next, "/about").await;
+        assert_eq!(
+            stored(id).await.fields["link"],
+            json!({ "target_item": next }),
+            "it leads where the address does"
+        );
+
+        // The tool, when it says so.
+        a.tool("menu_link_update", json!({ "id": id, "page": next }))
+            .await
+            .unwrap();
+        assert_eq!(stored(id).await.fields.get("_path"), None);
+        a.tool(
+            "menu_link_update",
+            json!({ "id": id, "path": "/about", "as_written": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored(id).await.fields["_path"], json!("/about"));
+
+        // Nobody else in the menu may have it.
+        a.link("main", "Taken", "/taken", None).await;
+        let refused = a
+            .tool(
+                "menu_link_update",
+                json!({ "id": id, "path": "/taken", "as_written": true }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ToolError::InvalidInput { .. })),
+            "{refused:?}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A link changed while the form of its page was open
+// ---------------------------------------------------------------------------
+
+/// The number of links of the site, without the front page's.
+async fn links_of(a: &Site) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM item WHERE tenant_id = $1 AND kind = 7 \
+         AND fields->'link'->>'uri' IS DISTINCT FROM '/'",
+    )
+    .bind(a.tenant)
+    .fetch_one(&app().db)
+    .await
+    .unwrap()
+}
+
+/// The form of a page leaves a link that somebody else changed as it is now. When its
+/// editor changed the menu settings too, nothing of them is written and the form says so,
+/// and no save makes a second link.
+#[test]
+fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
+    const NOTICE: &str = "it was changed elsewhere while the form was open";
+    run_test(async {
+        let a = seed_site("bg15vnewer").await;
+        a.menu("side").await;
+        let page = a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "About", "page": page }),
+            )
+            .await
+            .unwrap();
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let owner = a.owner().await;
+        let form = format!("/admin/content/{page}/edit");
+        let open = async || as_drawn(&owner.page(&form).await, "item_edit_page");
+        let send = async |fields: Vec<(String, String)>| {
+            saved(&owner.post(&form, &fields).await);
+            owner.page(&form).await.contains(NOTICE)
+        };
+        let rename = async |title: &str| {
+            a.tool("menu_link_update", json!({ "id": id, "title": title }))
+                .await
+                .expect("somebody else changes the link");
+        };
+
+        // Nobody touched the menu settings.
+        let shown = open().await;
+        rename("About the house").await;
+        assert!(!send(with(shown, &[("title", "About us all")])).await);
+        assert_eq!(stored(id).await.title, "About the house");
+
+        // Somebody did, or took the link away.
+        let shown = open().await;
+        rename("About the garden").await;
+        let now = stored(id).await;
+        assert!(send(with(shown.clone(), &[("menu_weight", "7")])).await);
+        assert!(send(without(shown, "menu_enabled")).await);
+        let after = stored(id).await;
+        assert_eq!(after.title, "About the garden");
+        assert_eq!(after.current_revision_id, now.current_revision_id);
+
+        // A refused form keeps what it was opened on.
+        let shown = with(open().await, &[("menu_weight", "8")]);
+        rename("About the pond").await;
+        let refused = owner.post(&form, &with(shown, &[("title", "")])).await;
+        assert_eq!(refused.status, StatusCode::OK);
+        let again = with(
+            as_drawn(&refused.body, "item_edit_page"),
+            &[("title", "About us")],
+        );
+        assert_eq!(sends(&again, "menu_weight"), "8");
+        assert!(send(again).await);
+        assert_eq!(stored(id).await.fields["weight"], json!(0));
+
+        // The link went to another menu, which is no revision of it.
+        let shown = open().await;
+        tenant_scope::scope(
+            scope_of(a.tenant),
+            app().state.menu_links().move_to_menu(&[id], "side"),
+        )
+        .await
+        .expect("move the link");
+        assert!(!send(shown.clone()).await);
+        assert!(send(with(shown, &[("menu_weight", "7")])).await);
+        let menu = |id: Uuid| async move {
+            sqlx::query_scalar::<_, String>("SELECT menu_name FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(menu(id).await, "side");
+        assert_eq!(stored(id).await.fields["weight"], json!(0));
+
+        // The link leads elsewhere by now.
+        let shown = open().await;
+        a.tool(
+            "menu_link_update",
+            json!({ "id": id, "path": "/elsewhere" }),
+        )
+        .await
+        .unwrap();
+        assert!(!send(shown.clone()).await);
+        assert!(send(with(shown, &[("menu_weight", "7")])).await);
+        assert_eq!(links_of(&a).await, 1, "and there is no second one");
+        a.tool("menu_link_update", json!({ "id": id, "page": page }))
+            .await
+            .unwrap();
+
+        // The link is gone.
+        let shown = open().await;
+        a.tool("menu_link_delete", json!({ "id": id }))
+            .await
+            .unwrap();
+        assert!(!send(shown.clone()).await);
+        assert!(send(with(shown.clone(), &[("menu_weight", "7")])).await);
+        assert_eq!(links_of(&a).await, 0);
+        // An older form, which says only which link it showed.
+        let older = without(shown, "_menu_was");
+        assert!(send(older).await);
+        assert_eq!(links_of(&a).await, 0);
+
+        // A link was made while the form showed none.
+        let shown = open().await;
+        assert_eq!(sends(&shown, "menu_enabled"), "");
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "Made meanwhile", "page": page }),
+            )
+            .await
+            .unwrap();
+        let made: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        assert!(!send(shown.clone()).await);
+        assert!(
+            send(with(
+                shown,
+                &[("menu_enabled", "1"), ("menu_title", "Mine")]
+            ))
+            .await
+        );
+        assert_eq!(links_of(&a).await, 1);
+        assert_eq!(stored(made).await.title, "Made meanwhile");
+
+        // With nothing in between, the form changes the link.
+        let shown = open().await;
+        assert!(!send(with(shown, &[("menu_weight", "7")])).await);
+        assert_eq!(stored(made).await.fields["weight"], json!(7));
+        let shown = open().await;
+        assert!(!send(without(shown, "menu_enabled")).await);
+        assert_eq!(links_of(&a).await, 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Fields nobody is asked for
+// ---------------------------------------------------------------------------
+
+/// Give the field `from` of the site's links the name `to`, which only a field from
+/// before the forms were made may have.
+async fn rename_field(a: &Site, from: &str, to: &str) {
+    let changed = sqlx::query(
+        "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', \
+             (SELECT jsonb_agg(CASE WHEN f->>'field_name' = $2 \
+                 THEN jsonb_set(f, '{field_name}', to_jsonb($3::text)) ELSE f END) \
+              FROM jsonb_array_elements(settings->'fields') f)) \
+         WHERE type = 'menu_link' AND tenant_id = $1",
+    )
+    .bind(a.tenant)
+    .bind(from)
+    .bind(to)
+    .execute(&app().db)
+    .await
+    .expect("rename the field")
+    .rows_affected();
+    assert_eq!(changed, 1, "the site has a type of its own");
+    app()
+        .state
+        .content_types()
+        .reload_site(a.tenant)
+        .await
+        .expect("read the types again");
+}
+
+/// A field that has the name of a control of the form, from before there was one, is on
+/// no form. The tools set it, and no save of a link asks for it, though it is required.
+/// The same for a field the writer may not change.
+#[test]
+fn a_required_field_nobody_is_shown_is_not_asked_for() {
+    run_test(async {
+        let a = seed_site("bg15vreserved").await;
+        a.link_field("mark", "Mark", "text", true).await;
+        rename_field(&a, "mark", "found").await;
+        let owner = a.owner().await;
+        let add = format!("{MENUS}/main/add");
+        saved(
+            &owner
+                .submit(&add, LINK_FORM, &[("title", "One"), ("path", "/one")])
+                .await,
+        );
+        let id = link_titled(&a, "One").await;
+        assert_eq!(stored(id).await.fields.get("found"), None);
+        a.tool(
+            "menu_link_update",
+            json!({ "id": id, "fields": { "found": "by a tool" } }),
+        )
+        .await
+        .expect("the tools reach every field of the site");
+        assert_eq!(stored(id).await.fields["found"], json!("by a tool"));
+        for kernels in [
+            "link",
+            "weight",
+            "parent",
+            "expanded",
+            "description",
+            "_path",
+        ] {
+            let refused = a
+                .tool(
+                    "menu_link_update",
+                    json!({ "id": id, "fields": { kernels: "x" } }),
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(ToolError::InvalidInput { .. })),
+                "{kernels}: {refused:?}"
+            );
+        }
+
+        a.link_field("rank", "Rank", "integer", true).await;
+        let refused = owner
+            .submit(&add, LINK_FORM, &[("title", "Two"), ("path", "/two")])
+            .await;
+        assert!(
+            error_at(&refused.body, "rank").is_some(),
+            "a field that is shown is asked for: {}",
+            refused.body
+        );
+        assert!(!refused.body.contains("Mark is required"));
+
+        a.limit_link_fields(&["rank"]).await;
+        let (keeper_id, keeper) = a.member("keeper", &["administer site menus"]).await;
+        assert!(!keeper.page(&add).await.contains("name=\"rank\""));
+        saved(
+            &keeper
+                .submit(&add, LINK_FORM, &[("title", "Two"), ("path", "/two")])
+                .await,
+        );
+        call(
+            a.tenant,
+            keeper_id,
+            "menu_link_create",
+            json!({ "menu_name": "main", "title": "Three", "path": "/three" }),
+        )
+        .await
+        .expect("nor by the tool");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Links in config files
+// ---------------------------------------------------------------------------
+
+type Files = std::collections::BTreeMap<String, String>;
+
+/// The files of the site's export whose name begins with one of `kinds`.
+async fn exported(a: &Site, kinds: &[&str]) -> Files {
+    let storage = DirectConfigStorage::new(app().db.clone());
+    let dir = tempfile::tempdir().expect("a directory");
+    tenant_scope::scope(
+        scope_of(a.tenant),
+        config_yaml::export_config(&storage, &app().db, dir.path(), false),
+    )
+    .await
+    .expect("export the site");
+    std::fs::read_dir(dir.path())
+        .expect("read the set")
+        .map(|entry| entry.expect("a file").path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read_to_string(&path).expect("a file"),
+            )
+        })
+        .filter(|(name, _)| kinds.iter().any(|kind| name.starts_with(kind)))
+        .collect()
+}
+
+/// Import `files` into the site, all or none.
+async fn import(a: &Site, files: &Files) -> trovato_kernel::config_storage::yaml::ConfigOpResult {
+    let storage = DirectConfigStorage::new(app().db.clone());
+    let dir = tempfile::tempdir().expect("a directory");
+    for (name, content) in files {
+        std::fs::write(dir.path().join(name), content).expect("write a file");
+    }
+    tenant_scope::scope(
+        scope_of(a.tenant),
+        config_yaml::import_config(&storage, &app().db, dir.path(), false),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("import {files:?}: {e:#}"))
+}
+
+/// A link that follows its page is written to its file so. The file of a set taken
+/// before the page got another address leads the link nowhere else, and is no change.
+#[test]
+fn an_export_says_that_a_link_follows_its_page() {
+    run_test(async {
+        let a = seed_site("bg15vexport").await;
+        let page = a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "About", "page": page }),
+            )
+            .await
+            .unwrap();
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let other = a.page("Contact", "/contact", 1).await;
+        let written = a.link("main", "Contact", "/contact", None).await;
+        let by_id = a
+            .link("footer", "By id", &format!("/item/{other}"), None)
+            .await;
+        let away = a.link("main", "Away", "https://example.org/", None).await;
+
+        let files = exported(&a, &["menu_link."]).await;
+        let file = |id: Uuid| files[&format!("menu_link.{id}.yml")].clone();
+        assert!(
+            file(id).contains(&format!("path: /item/{page}\n")),
+            "{}",
+            file(id)
+        );
+        assert!(file(id).contains("follows_page: true\n"), "{}", file(id));
+        for (id, path) in [
+            (written, "/contact".to_string()),
+            (by_id, format!("/item/{other}")),
+            (away, "https://example.org/".to_string()),
+        ] {
+            assert!(
+                file(id).contains(&format!("path: {path}\n")),
+                "{}",
+                file(id)
+            );
+            assert!(!file(id).contains("follows_page"), "{}", file(id));
+        }
+
+        // What the release before reads: the names it knew, and no other.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            path: String,
+            title: String,
+        }
+        let before: Before = serde_yml::from_str(&file(id)).expect("the older release reads it");
+        assert_eq!(
+            (before.path, before.title.as_str()),
+            (format!("/item/{page}"), "About")
+        );
+
+        let was = stored(id).await;
+        let revisions = async || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(id)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        let counted = revisions().await;
+        move_page(&a, page, "/who-we-are").await;
+        import(&a, &files).await;
+        let after = stored(id).await;
+        assert_eq!(after.fields, was.fields);
+        assert_eq!(after.current_revision_id, was.current_revision_id);
+        assert_eq!(revisions().await, counted, "it is no change");
+        assert!(drawn(&a, "main").await.contains(&"/who-we-are".to_string()));
+
+        // An address nobody else may have is refused as it was.
+        a.tool("menu_link_update", json!({ "id": id, "path": "/moved" }))
+            .await
+            .unwrap();
+        import(&a, &files).await;
+        assert_eq!(
+            stored(id).await.fields,
+            was.fields,
+            "the file is what is so"
+        );
+    });
+}
+
+/// A set taken to another site brings the link and its page, and the link follows the
+/// page there. A set without the page, and one from before, are read as they were.
+#[test]
+fn a_link_that_follows_its_page_does_so_on_another_site() {
+    run_test(async {
+        let a = seed_site("bg15vexfrom").await;
+        let b = seed_site("bg15vexto").await;
+        let page = a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "footer", "title": "Of a page", "page": page }),
+            )
+            .await
+            .unwrap();
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let name = format!("menu_link.{id}.yml");
+        let mut files = exported(&a, &["item.", "url_alias.", "menu_link."]).await;
+        files.retain(|file, _| {
+            file == &name || file.starts_with("url_alias.") || file == &format!("item.{page}.yml")
+        });
+        assert_eq!(files.len(), 3, "{:?}", files.keys());
+        import(&b, &files).await;
+        let copy = link_titled(&b, "Of a page").await;
+        let theirs: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE tenant_id = $1 AND kind = 0 AND title = 'About us'",
+        )
+        .bind(b.tenant)
+        .fetch_one(&app().db)
+        .await
+        .expect("the page came along");
+        assert_ne!(theirs, page);
+        assert_eq!(
+            stored(copy).await.fields,
+            json!({ "link": { "target_item": theirs }, "weight": 0 })
+        );
+        assert_eq!(drawn(&b, "footer").await, ["/about"]);
+        move_page(&b, theirs, "/ours").await;
+        assert_eq!(drawn(&b, "footer").await, ["/ours"]);
+
+        // The file alone, of a page that is nowhere, with the key and without it.
+        let nobody = Uuid::now_v7();
+        let mut said = Vec::new();
+        for with_key in [true, false] {
+            let id = Uuid::now_v7();
+            let mut file = files[&name]
+                .replace(&made["id"].as_str().unwrap().to_string(), &id.to_string())
+                .replace(&page.to_string(), &nobody.to_string());
+            if !with_key {
+                file = file.replace("follows_page: true\n", "");
+                // One of a menu has the address.
+                file = file.replace("menu_name: footer", "menu_name: legal");
+            }
+            import(&b, &Files::from([(format!("menu_link.{id}.yml"), file)])).await;
+            said.push(stored(id).await.fields);
+        }
+        assert_eq!(said[0], said[1]);
+        assert_eq!(said[0]["link"], json!({ "uri": format!("/item/{nobody}") }));
+
+        // A file from before, of a page that is there.
+        let id = Uuid::now_v7();
+        let old = files[&name]
+            .replace(made["id"].as_str().unwrap(), &id.to_string())
+            .replace(&page.to_string(), &theirs.to_string())
+            .replace("follows_page: true\n", "")
+            .replace("menu_name: footer", "menu_name: utility");
+        import(&b, &Files::from([(format!("menu_link.{id}.yml"), old)])).await;
+        let fields = stored(id).await.fields;
+        assert_eq!(fields["link"], json!({ "target_item": theirs }));
+        assert_eq!(fields["_path"], json!(format!("/item/{theirs}")));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Who deletes a link, and what becomes of the links under it
+// ---------------------------------------------------------------------------
+
+/// Make `stage` the stage the browser works in, as the stage switcher does.
+async fn work_in(browser: &Browser, stage: Uuid) {
+    let html = browser.page(MENUS).await;
+    let meta = &html[html.find("name=\"csrf-token\"").expect("a token")..];
+    let token = meta.split('"').nth(3).unwrap().to_string();
+    let answer = browser
+        .send(
+            Request::post("/admin/stage/switch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", token),
+            json!({ "stage_id": stage.to_string() }).to_string(),
+        )
+        .await;
+    assert!(
+        answer.status.is_success(),
+        "{}: {}",
+        answer.status,
+        answer.body
+    );
+}
+
+/// Whoever may change the menus deletes a link, from its screen and with the tool, on
+/// Live and on a stage, on a site and on the network, and nobody else does. The links
+/// under it go under the one it was under, not to the top.
+#[test]
+fn a_link_is_deleted_by_who_may_change_the_menus_and_its_links_move_up() {
+    const FORM: &str = "menu_link_delete_form";
+    run_test(async {
+        let a = seed_site("bg15vdelete").await;
+        let stage = common::create_test_stage(app(), "bg15vdelete").await;
+        let (keeper, at_keepers) = a.member("keeper", &["administer site menus"]).await;
+        let (editor, at_editors) = a
+            .member("editor", &["delete any content", "delete any menu_link"])
+            .await;
+        let admin = a.network_admin().await;
+        let at_admins = Browser::sign_in(NETWORK_HOST, &admin).await;
+        let in_a_stage = Browser::sign_in(NETWORK_HOST, &admin).await;
+        work_in(&in_a_stage, stage).await;
+        let admin = common::user_id_of(app(), &admin).await;
+        let at_owners = a.owner().await;
+        let network = DEFAULT_TENANT_ID;
+        // Who deletes it, and at which browser; with the tool when at none.
+        let ways = [
+            ("the owner", a.tenant, a.owner, Some(&at_owners)),
+            ("the owner's tool", a.tenant, a.owner, None),
+            ("the menus' keeper", a.tenant, keeper, Some(&at_keepers)),
+            ("the keeper's tool", a.tenant, keeper, None),
+            ("an administrator", network, admin, Some(&at_admins)),
+            ("one working in a stage", network, admin, Some(&in_a_stage)),
+            ("an administrator's tool", network, admin, None),
+        ];
+        for (who, tenant, user, browser) in ways {
+            let make = async |title: &str, parent: Option<Uuid>| -> Uuid {
+                let made = call(
+                    tenant,
+                    user,
+                    "menu_link_create",
+                    json!({
+                        "menu_name": "main",
+                        "title": title,
+                        "path": format!("/{}-{}", title.to_lowercase(), Uuid::now_v7()),
+                        "parent_id": parent.map(|id| id.to_string()),
+                    }),
+                )
+                .await
+                .expect("make a link");
+                serde_json::from_value(made["id"].clone()).unwrap()
+            };
+            let top = make("Top", None).await;
+            // The stage of the link, and that of the one under it.
+            for (on, below_on) in [
+                (LIVE_STAGE_ID, LIVE_STAGE_ID),
+                (LIVE_STAGE_ID, stage),
+                (stage, stage),
+            ] {
+                let case = format!("{who}, {on}, {below_on}");
+                let id = make("Middle", Some(top)).await;
+                let below = make("Below", Some(id)).await;
+                for (link, on) in [(below, below_on), (id, on)] {
+                    if on != LIVE_STAGE_ID {
+                        a.to_stage(link, on).await;
+                    }
+                }
+                let path = format!("{MENUS}/main/{id}/delete");
+                let input = json!({ "id": id });
+                if tenant == a.tenant {
+                    assert_eq!(at_editors.get(&path).await.status, StatusCode::FORBIDDEN);
+                    let refused = call(tenant, editor, "menu_link_delete", input.clone()).await;
+                    assert!(
+                        matches!(refused, Err(ToolError::Forbidden { .. })),
+                        "{case}: {refused:?}"
+                    );
+                }
+                match browser {
+                    Some(browser) => saved(&browser.submit(&path, FORM, &[]).await),
+                    None => drop(
+                        call(tenant, user, "menu_link_delete", input)
+                            .await
+                            .unwrap_or_else(|e| panic!("{case}: {e:?}")),
+                    ),
+                }
+                let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&app().db)
+                    .await
+                    .unwrap();
+                assert_eq!(left, 0, "{case}");
+                let lifted = stored(below).await;
+                assert_eq!(lifted.fields["parent"], json!(top), "{case}");
+                assert_eq!(lifted.stage_id, below_on, "{case}");
+            }
+        }
     });
 }
