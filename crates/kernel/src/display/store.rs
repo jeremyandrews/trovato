@@ -46,6 +46,9 @@ impl StoredLens {
     }
 }
 
+/// What an audit row calls a lens, whose id is `<item type>.<lens>`.
+pub const AUDIT_ENTITY: &str = "lens";
+
 /// Lenses by item type and name.
 type Lenses = HashMap<(String, String), StoredLens>;
 
@@ -392,7 +395,7 @@ pub(crate) fn purge_lenses(site: Uuid, item_type: &str, lenses: &[String]) {
 }
 
 /// Give each of `sites` the lenses the main site has of its own for its template
-/// `item_type`, but for those it has, on `conn`. The caller tells the servers
+/// `item_type`, but for those it has, on `conn`: the names given. The caller tells the servers
 /// ([`crate::cache::generation::bump_tenant`]) once it committed.
 ///
 /// # Errors
@@ -402,21 +405,21 @@ pub(crate) async fn copy_from_main_in(
     conn: &mut sqlx::PgConnection,
     sites: &[Uuid],
     item_type: &str,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<Vec<String>> {
+    sqlx::query_scalar(
         "INSERT INTO site_lens_config (tenant_id, item_type, lens, config, changed) \
          SELECT s.id, m.item_type, m.lens, m.config, m.changed \
          FROM site_lens_config m CROSS JOIN unnest($1::uuid[]) AS s(id) \
          WHERE m.tenant_id = $2 AND m.item_type = $3 AND s.id <> $2 \
-         ON CONFLICT (tenant_id, item_type, lens) DO NOTHING",
+         ON CONFLICT (tenant_id, item_type, lens) DO NOTHING \
+         RETURNING lens::text",
     )
     .bind(sites)
     .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .bind(item_type)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
-    .context("failed to copy the template's lenses")?;
-    Ok(())
+    .context("failed to copy the template's lenses")
 }
 
 /// Make the lenses `site` has of its own for `item_type` those of the main

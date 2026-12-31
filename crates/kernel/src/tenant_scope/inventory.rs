@@ -1828,10 +1828,12 @@ mod tests {
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
         // `item_translation` is a view since BG167. S4 added `template_origin`
         // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
-        // (operator), S26 `audit_network_actor` and `audit_placing` (operator).
+        // (operator), S26 `audit_network_actor` and `audit_placing` (operator), S11
+        // `site_lens_config` and `site_search_field_config` (site), after which
+        // `lens_config` and `search_field_config` are the operator's.
         assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 24);
+        assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

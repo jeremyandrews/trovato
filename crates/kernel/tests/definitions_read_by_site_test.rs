@@ -109,20 +109,52 @@ const KINDS: &[Kind] = &[
                 11,
                 "fixtures that put a type and its copies back after a test",
             ),
+            (
+                "crates/kernel/migrations/20270102091613_search_weights_and_lenses_per_site.sql",
+                4,
+                "whether a site has the type it weights or draws, checked and locked in a trigger",
+            ),
+            (
+                "crates/kernel/src/display/store.rs",
+                2,
+                "no table: the column item_type of the lens tables, in an ON CONFLICT",
+            ),
         ],
     },
     Kind {
         tables: &["search_field_config", "site_search_field_config"],
         instead: "In SQL select from `search_weights_of(site, type)`; in Rust use `search::weights`.",
-        since: "20270102082650",
-        allowed: &[],
+        since: "20270102091613",
+        allowed: &[
+            (
+                "crates/kernel/src/search/weights.rs",
+                18,
+                "the model: the rule's callers and the writes of one site's own set",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                4,
+                "which sites hold the weight of an id, asked for every site at once",
+            ),
+        ],
     },
     Kind {
         tables: &["lens_config", "site_lens_config"],
         instead: "Use `display::store`: `resolve` for the request's site and `resolve_for` for a \
                   job's.",
-        since: "20270102082650",
-        allowed: &[],
+        since: "20270102091613",
+        allowed: &[
+            (
+                "crates/kernel/src/display/store.rs",
+                11,
+                "the registry: what is shipped and each site's own, read apart and put together there",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites hold the lens of an id, asked for every site at once",
+            ),
+        ],
     },
 ];
 

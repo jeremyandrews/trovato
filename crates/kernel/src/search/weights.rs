@@ -47,6 +47,10 @@ pub async fn list(pool: &PgPool, site: Uuid, item_type: &str) -> Result<Vec<Fiel
         .collect())
 }
 
+/// What an audit row calls the search weights of a content type, which is the
+/// row's entity id.
+pub const AUDIT_ENTITY: &str = "search_weights";
+
 /// The weights the kernel and the plugins ship for `item_type`, by field: those
 /// of a site that set none.
 ///
@@ -125,7 +129,7 @@ pub(crate) async fn changed_in(
 
 /// Give `field_name` of `item_type` the weight `weight` on `site`, which has its
 /// own set of the type from here on, also when it read that weight already.
-/// Whether that changed what the site reads.
+/// Whether that changed the site's set.
 ///
 /// # Errors
 ///
@@ -153,14 +157,14 @@ pub async fn set(
     .execute(&mut *tx)
     .await
     .context("failed to set the search weight")?;
-    let changed = written.rows_affected() > 0;
-    if changed {
+    let reweighted = written.rows_affected() > 0;
+    if reweighted {
         changed_in(&mut tx, site, item_type).await?;
     }
-    if changed || opened {
+    if reweighted || opened {
         tx.commit().await.context("failed to commit")?;
     }
-    Ok(changed)
+    Ok(reweighted || opened)
 }
 
 /// Take the weight of `field_name` of `item_type` away on `site`, a shipped one
@@ -235,7 +239,7 @@ async fn drop_in(conn: &mut sqlx::PgConnection, site: Uuid, item_type: &str) -> 
 }
 
 /// Give each of `sites` the set the main site has of its own for its template
-/// `item_type`, unless the site has one, on `conn`.
+/// `item_type`, unless the site has one, on `conn`: whether any was given.
 ///
 /// # Errors
 ///
@@ -244,8 +248,8 @@ pub(crate) async fn copy_from_main_in(
     conn: &mut sqlx::PgConnection,
     sites: &[Uuid],
     item_type: &str,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    let given = sqlx::query(
         "INSERT INTO site_search_field_config (tenant_id, item_type, field_name, id, weight) \
          SELECT s.id, m.item_type, m.field_name, m.id, m.weight \
          FROM site_search_field_config m CROSS JOIN unnest($1::uuid[]) AS s(id) \
@@ -260,7 +264,7 @@ pub(crate) async fn copy_from_main_in(
     .execute(&mut *conn)
     .await
     .context("failed to copy the template's search weights")?;
-    Ok(())
+    Ok(given.rows_affected() > 0)
 }
 
 /// Make the weights of `site` for `item_type` those of the main site's template
@@ -342,12 +346,13 @@ pub async fn configured(
 }
 
 /// Write `config` as `site`'s: a weight, or that the site has none for the field
-/// ([`REMOVED`]). Nothing is written when the site reads that already.
+/// ([`REMOVED`]). Nothing is written when the site reads that already: whether
+/// anything was.
 ///
 /// # Errors
 ///
 /// When the weight is none, the site has no such type, or a statement fails.
-pub async fn configure(pool: &PgPool, site: Uuid, config: &SearchFieldConfig) -> Result<()> {
+pub async fn configure(pool: &PgPool, site: Uuid, config: &SearchFieldConfig) -> Result<bool> {
     if let Some(problem) = problem(config) {
         anyhow::bail!("invalid search_field_config.{}: {problem}", config.id);
     }
@@ -363,7 +368,7 @@ pub async fn configure(pool: &PgPool, site: Uuid, config: &SearchFieldConfig) ->
         None => removes,
     };
     if same {
-        return Ok(());
+        return Ok(false);
     }
     let mut tx = pool.begin().await.context("failed to begin")?;
     open_in(&mut tx, site, &config.bundle).await?;
@@ -401,7 +406,7 @@ pub async fn configure(pool: &PgPool, site: Uuid, config: &SearchFieldConfig) ->
         changed_in(&mut tx, site, item_type).await?;
     }
     tx.commit().await.context("failed to commit")?;
-    Ok(())
+    Ok(true)
 }
 
 /// Why `config` names no weight a site could have.
@@ -417,18 +422,19 @@ pub fn problem(config: &SearchFieldConfig) -> Option<String> {
     })
 }
 
-/// Take the weight with the id `id` away from `site`: whether there was one.
+/// Take the weight with the id `id` away from `site`: the weight it was, if there
+/// was one.
 ///
 /// # Errors
 ///
 /// When a statement fails.
-pub async fn unconfigure(pool: &PgPool, site: Uuid, id: Uuid) -> Result<bool> {
-    match configured(pool, site, None, Some(id)).await?.pop() {
-        Some(held) if held.weight != REMOVED => {
-            remove(pool, site, &held.bundle, &held.field_name).await
-        }
-        _ => Ok(false),
-    }
+pub async fn unconfigure(pool: &PgPool, site: Uuid, id: Uuid) -> Result<Option<SearchFieldConfig>> {
+    let held = configured(pool, site, None, Some(id)).await?.pop();
+    let Some(held) = held.filter(|held| held.weight != REMOVED) else {
+        return Ok(None);
+    };
+    let removed = remove(pool, site, &held.bundle, &held.field_name).await?;
+    Ok(removed.then_some(held))
 }
 
 #[cfg(test)]

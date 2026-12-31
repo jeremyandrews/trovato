@@ -8802,7 +8802,8 @@ fn a_site_role_never_edits_a_shared_gather() {
 }
 
 /// A format named like a network permission never makes that permission a site
-/// role's to hold, and a site's search field configuration is never offered.
+/// role's to hold, and a site's owner is offered the search weights of the types
+/// the site has and of no other.
 #[test]
 fn a_site_format_named_like_a_network_permission_grants_nothing() {
     run_test(async {
@@ -8866,23 +8867,29 @@ fn a_site_format_named_like_a_network_permission_grants_nothing() {
             .expect("remove the hand stored format");
         text_format::changed(&app.db).await;
 
-        // Search field configuration is keyed by type name alone: not a site's.
+        // The search weights of a type the site has are its owner's to change
+        // there (BG57 part S11); of one only the main site has they are not.
         let name = bg4l_name("srch");
         own_type(app, tenant_a, &name, "f").await;
+        let others = bg4l_name("srchmain");
+        let main = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        own_type(app, main, &others, "f").await;
+        let (db, theirs) = (app.db.clone(), others.clone());
+        defer_cleanup(move || async move {
+            common::remove_type(&db, &theirs)
+                .await
+                .expect("remove the main site's type");
+        });
         let owner = account(app, "srchowner").await;
         member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
-        assert_eq!(
-            raw_get(
-                app,
-                &host_a,
-                &cookies,
-                &format!("/admin/structure/types/{name}/search/f/delete")
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
+        for (name, expected) in [(&name, StatusCode::OK), (&others, StatusCode::NOT_FOUND)] {
+            for page in ["search", "search/f/delete"] {
+                let path = format!("/admin/structure/types/{name}/{page}");
+                let (status, _) = raw_get(app, &host_a, &cookies, &path).await;
+                assert_eq!(status, expected, "{path}");
+            }
+        }
     });
 }
 

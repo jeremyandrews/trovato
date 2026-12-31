@@ -596,7 +596,17 @@ impl DirectConfigStorage {
         )
         .await?
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let id = format!("{}.{}", lens.item_type, lens.lens);
+                self.record(
+                    "update",
+                    crate::display::store::AUDIT_ENTITY,
+                    &id,
+                    serde_json::json!({}),
+                )
+                .await;
+                Ok(())
+            }
             Err(errors) => anyhow::bail!(lens.refusal(&errors)),
         }
     }
@@ -735,6 +745,34 @@ impl DirectConfigStorage {
 
     // ---- SearchFieldConfig helpers ----
 
+    /// Record on the site's audit log what was changed there: config storage is
+    /// the command line's, which has no server's trail and acts on a site from
+    /// outside it, though the import runs in the site's scope.
+    async fn record(&self, action: &str, entity: &str, id: &str, details: serde_json::Value) {
+        let site = crate::tenant_scope::write_tenant();
+        let trail = crate::services::audit::AuditTrail::offline(self.pool.clone()).await;
+        let outside = crate::tenant_scope::Scope {
+            tenant: crate::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        crate::tenant_scope::scope(
+            outside,
+            trail.record_on(site, action, entity, id, None, details),
+        )
+        .await;
+    }
+
+    async fn save_search_field_config(&self, config: &super::SearchFieldConfig) -> Result<()> {
+        let site = crate::tenant_scope::write_tenant();
+        if weights::configure(&self.pool, site, config).await? {
+            let details =
+                serde_json::json!({ "field": config.field_name, "weight": config.weight });
+            self.record("update", weights::AUDIT_ENTITY, &config.bundle, details)
+                .await;
+        }
+        Ok(())
+    }
+
     /// A weight's id as its config file names it.
     fn search_config_id(id: &str) -> Result<Uuid> {
         id.parse()
@@ -750,7 +788,15 @@ impl DirectConfigStorage {
 
     async fn delete_search_field_config(&self, id: &str) -> Result<bool> {
         let site = crate::tenant_scope::write_tenant();
-        weights::unconfigure(&self.pool, site, Self::search_config_id(id)?).await
+        let id = Self::search_config_id(id)?;
+        let Some(removed) = weights::unconfigure(&self.pool, site, id).await? else {
+            return Ok(false);
+        };
+        let details =
+            serde_json::json!({ "field": removed.field_name, "weight": weights::REMOVED });
+        self.record("update", weights::AUDIT_ENTITY, &removed.bundle, details)
+            .await;
+        Ok(true)
     }
 
     async fn list_search_field_configs(
@@ -2528,9 +2574,7 @@ impl DirectConfigStorage {
         );
         let saved = match entity {
             ConfigEntity::ItemType(t) => self.save_item_type(t).await,
-            ConfigEntity::SearchFieldConfig(f) => {
-                weights::configure(&self.pool, crate::tenant_scope::write_tenant(), f).await
-            }
+            ConfigEntity::SearchFieldConfig(f) => self.save_search_field_config(f).await,
             ConfigEntity::Category(c) => self.save_category(c).await,
             ConfigEntity::Tag(t) => self.save_tag(t).await,
             ConfigEntity::Variable { key, value } => self.save_variable(key, value).await,
@@ -2606,7 +2650,13 @@ impl DirectConfigStorage {
             entity_types::FILE => self.delete_file(id).await,
             entity_types::LENS => match crate::display::store::split_id(id) {
                 Some((item_type, lens)) => {
-                    crate::display::store::delete(&self.pool, item_type, lens).await
+                    let gone = crate::display::store::delete(&self.pool, item_type, lens).await?;
+                    if gone {
+                        let entity = crate::display::store::AUDIT_ENTITY;
+                        self.record("delete", entity, id, serde_json::json!({}))
+                            .await;
+                    }
+                    Ok(gone)
                 }
                 None => Ok(false),
             },

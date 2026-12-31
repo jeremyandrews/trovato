@@ -905,6 +905,16 @@ fn search_weights_restore() -> Tool {
             weights::restore(ctx.state.db(), site, &input.content_type)
                 .await
                 .map_err(internal)?;
+            ctx.state
+                .audit_trail()
+                .record(
+                    "restore",
+                    weights::AUDIT_ENTITY,
+                    &input.content_type,
+                    Some(ctx.user.id),
+                    serde_json::json!({}),
+                )
+                .await;
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, "search weights put back as shipped");
             Ok(SearchWeightsRestoreOutput {
                 content_type: input.content_type,

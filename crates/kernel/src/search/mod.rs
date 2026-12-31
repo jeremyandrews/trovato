@@ -1198,13 +1198,14 @@ impl SearchService {
     }
 
     /// Give a field of the content type `bundle` a search weight (A-D) on the
-    /// request's site ([`weights::set`]). Its items follow at the next cron run.
+    /// request's site ([`weights::set`]), whose items follow at the next cron run.
+    /// Whether that changed the site's set.
     pub async fn configure_field(
         &self,
         bundle: &str,
         field_name: &str,
         weight: char,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !['A', 'B', 'C', 'D'].contains(&weight) {
             anyhow::bail!("weight must be A, B, C, or D");
         }
@@ -1212,9 +1213,9 @@ impl SearchService {
             anyhow::bail!("a weight needs a field");
         }
         let site = crate::tenant_scope::write_tenant();
-        weights::set(&self.pool, site, bundle, field_name, weight).await?;
+        let changed = weights::set(&self.pool, site, bundle, field_name, weight).await?;
         debug!(bundle = %bundle, field = %field_name, weight = %weight, "search field configured");
-        Ok(())
+        Ok(changed)
     }
 
     /// Take a field's search weight away on the request's site, a shipped one

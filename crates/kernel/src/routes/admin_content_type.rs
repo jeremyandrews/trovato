@@ -3877,7 +3877,11 @@ async fn add_search_config(
         .configure_field(&type_name, &field_name, weight)
         .await
     {
-        Ok(_) => {
+        Ok(changed) => {
+            if changed {
+                let details = serde_json::json!({ "field": field_name, "weight": weight });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,
@@ -3938,6 +3942,25 @@ async fn remove_search_config_form(
     render_admin_template(&state, &viewer, "admin/search-weight-delete.html", context).await
 }
 
+/// Record a change of the site's search weights of `type_name` on its audit log.
+async fn record_weights(
+    state: &AppState,
+    user: &crate::models::User,
+    type_name: &str,
+    details: serde_json::Value,
+) {
+    state
+        .audit_trail()
+        .record(
+            "update",
+            weights::AUDIT_ENTITY,
+            type_name,
+            Some(user.id),
+            details,
+        )
+        .await;
+}
+
 /// Remove a search field configuration.
 ///
 /// POST /admin/structure/types/{type}/search/{field}/delete
@@ -3977,7 +4000,12 @@ async fn remove_search_config(
         .remove_field_config(&type_name, &field_name)
         .await
     {
-        Ok(_) => {
+        Ok(removed) => {
+            if removed {
+                let details =
+                    serde_json::json!({ "field": field_name, "weight": weights::REMOVED });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,

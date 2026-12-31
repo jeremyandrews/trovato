@@ -300,21 +300,32 @@ async fn of_the_sites_fields<'a>(
         .collect())
 }
 
+/// What came to a site with an item type for searching and drawing its items.
+#[derive(Debug, Default)]
+struct Drawn {
+    /// Whether the site's search weights are others now.
+    weights: bool,
+    /// The lenses that are others now.
+    lenses: Vec<String>,
+}
+
 /// Give the site `tenant` its own copy of the item type `template`, record its
 /// origin and let the site's `system` role create items of it, on `conn`.
-/// `false`, writing nothing, when the site has a type of the name of its own.
+/// `None`, writing nothing, when the site has a type of the name of its own.
 async fn copy_item_type_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     template: &ItemType,
-) -> Result<bool> {
+) -> Result<Option<Drawn>> {
     let name = template.type_name.as_str();
     if !ItemType::copy_to_site_in(conn, tenant, name).await? {
-        return Ok(false);
+        return Ok(None);
     }
     // What the main site set for searching and drawing its items comes along.
-    weights::copy_from_main_in(conn, &[tenant], name).await?;
-    store::copy_from_main_in(conn, &[tenant], name).await?;
+    let drawn = Drawn {
+        weights: weights::copy_from_main_in(conn, &[tenant], name).await?,
+        lenses: store::copy_from_main_in(conn, &[tenant], name).await?,
+    };
     record_origin_in(
         conn,
         tenant,
@@ -338,7 +349,7 @@ async fn copy_item_type_in(
         .await
         .context("failed to let the site create items of its type")?;
     }
-    Ok(true)
+    Ok(Some(drawn))
 }
 
 /// Copy every template into the new site `tenant`, on its creation's own
@@ -381,7 +392,7 @@ pub async fn copy_into_new_site_in(
             }
             TemplateKind::ItemType => {
                 for template in ItemType::templates_in(conn).await? {
-                    if copy_item_type_in(conn, tenant, &template).await? {
+                    if copy_item_type_in(conn, tenant, &template).await?.is_some() {
                         copied.push(template.type_name);
                     }
                 }
@@ -464,8 +475,9 @@ async fn adopt_item_type(
     };
     let mut fields = crate::content::type_import::field_names(&template.settings);
     let mut reindexed = false;
-    let mut lenses = Vec::new();
-    let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
+    let drawn;
+    let done = if let Some(copied) = copy_item_type_in(&mut tx, tenant, &template).await? {
+        drawn = copied;
         Adopted::Copied { holds: fields }
     } else {
         let own = ItemType::find_own(&mut *tx, tenant, name)
@@ -474,9 +486,11 @@ async fn adopt_item_type(
         if !replace {
             return Ok(Adopted::Unchanged);
         }
-        let weighted = weights::follow_main_in(&mut tx, tenant, name).await?;
-        lenses = store::follow_main_in(&mut tx, tenant, name).await?;
-        if !weighted && lenses.is_empty() && own.same_definition(&template) {
+        drawn = Drawn {
+            weights: weights::follow_main_in(&mut tx, tenant, name).await?,
+            lenses: store::follow_main_in(&mut tx, tenant, name).await?,
+        };
+        if !drawn.weights && drawn.lenses.is_empty() && own.same_definition(&template) {
             return Ok(Adopted::Unchanged);
         }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
@@ -485,7 +499,7 @@ async fn adopt_item_type(
         if !own.indexed_as(&template) {
             crate::search::reindex_type_in(&mut tx, tenant, name).await?;
             reindexed = true;
-        } else if weighted {
+        } else if drawn.weights {
             weights::changed_in(&mut tx, tenant, name).await?;
         }
         record_origin_in(
@@ -512,18 +526,24 @@ async fn adopt_item_type(
         tenant,
     );
     crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Lenses, tenant);
-    store::purge_lenses(tenant, name, &lenses);
+    store::purge_lenses(tenant, name, &drawn.lenses);
     if reindexed {
         crate::search::reindexed(tenant);
     }
     site_roles::roles_changed(tenant);
-    let (action, details) = match &done {
+    let (action, mut details) = match &done {
         Adopted::Replaced { added, removed } => (
             "update",
             serde_json::json!({ "name": name, "added": added, "removed": removed }),
         ),
         _ => ("create", serde_json::json!({ "name": name })),
     };
+    if drawn.weights {
+        details["search_weights"] = true.into();
+    }
+    if !drawn.lenses.is_empty() {
+        details["lenses"] = drawn.lenses.into();
+    }
     AuditTrail::offline(pool.clone())
         .await
         .record_on(tenant, action, "item_type", name, None, details)
