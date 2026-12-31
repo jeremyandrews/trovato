@@ -64,9 +64,10 @@ split one that is.
 On macOS the other four test scripts run beside that one, and the step ends with
 the seconds each group took. If the tests are not done after 200 s, the job prints
 a warning then, while they go on, that names the three slowest groups, with those
-still running by their time so far. It fails nothing. Nothing is printed if
-installing the toolchain, which comes first and alone, is what hangs. Find what was
-added to those groups before raising the limit. Most of what these cases take is
+still running by their time so far, and before one that ended after as many seconds.
+It fails nothing. Nothing is printed if installing the toolchain, which comes first
+and alone, is what hangs. Find what was added to those groups before raising the
+limit. Most of what these cases take is
 starting processes, so a case that starts a hundred is what to look for.
 
 **Test time budgets**, one small job after the Test shards: the weights
@@ -258,8 +259,9 @@ administration. What is decided is in which of its four modes (`light`, `dark`,
   (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
-- *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in one
-  part instead of two.
+- *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in two
+  parts as for all four, each about half as long. In one part they took 14 to 22
+  minutes and were often the last job a pull request waited for.
 
 `light` stays because many of the specs run in it alone. `rtl` was chosen on
 2026-12-30 by reading every run of a pull request or `main` in which these checks
