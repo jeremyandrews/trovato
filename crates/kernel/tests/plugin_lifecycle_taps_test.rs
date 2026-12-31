@@ -877,12 +877,12 @@ async fn own_category(app: &TestApp, hierarchy: i16) -> String {
     let (db, owned) = (app.db.clone(), id.clone());
     defer_cleanup(move || async move {
         let _ = sqlx::query(
-            "DELETE FROM site_config WHERE key IN (SELECT 'plugin.test_lifecycle_taps.t.' || replace(id::text, '-', '') FROM category_tag WHERE category_id = $1)",
+            "DELETE FROM site_config WHERE key IN (SELECT 'plugin.test_lifecycle_taps.t.' || replace(id::text, '-', '') FROM category_tag_rows WHERE category_id = $1)",
         )
         .bind(&owned)
         .execute(&db)
         .await;
-        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
             .bind(&owned)
             .execute(&db)
             .await;
@@ -927,7 +927,7 @@ async fn term_taps(app: &TestApp, id: Uuid) -> Vec<String> {
 }
 
 async fn tag_id_by_label(app: &TestApp, category: &str, label: &str) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1 AND label = $2")
+    sqlx::query_scalar("SELECT id FROM category_tag_rows WHERE category_id = $1 AND label = $2")
         .bind(category)
         .bind(label)
         .fetch_one(&app.db)
@@ -1486,5 +1486,48 @@ fn a_server_without_the_plugin_leaves_its_install_to_one_that_has_it() {
             fixture_state(app).await
         );
         assert_eq!(stored_status(app).await, Some(status::STATUS_ENABLED));
+    });
+}
+
+/// Deleting a category deletes its tag items as a delete of each tag does:
+/// each tag's delete tap is called once, after the commit, and the child left
+/// by its parent hears no update for a parent that went with it.
+#[test]
+fn deleting_a_category_calls_each_tags_delete_tap() {
+    run_test(async {
+        let app = shared_app().await;
+        connect_fixture(app).await;
+        let category = own_category(app, 1).await;
+        let make = |label: &str, parents: Option<Vec<Uuid>>| CreateTag {
+            category_id: category.clone(),
+            label: label.to_string(),
+            description: None,
+            slug: None,
+            weight: None,
+            parent_ids: parents,
+        };
+        let categories = app.state.categories();
+        let root = categories.create_tag(make("Root", None)).await.unwrap();
+        let child = categories
+            .create_tag(make("Child", Some(vec![root.id])))
+            .await
+            .unwrap();
+        let kinds: Vec<i16> =
+            sqlx::query_scalar("SELECT kind FROM item WHERE id = ANY($1) ORDER BY id")
+                .bind(vec![root.id, child.id])
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(kinds, vec![2, 2], "each tag is a tag item");
+
+        assert!(categories.delete_category(&category).await.unwrap());
+        for tag in [root.id, child.id] {
+            forget_term(app, tag);
+            assert_eq!(term_taps(app, tag).await, vec!["insert", "delete"]);
+            assert_eq!(
+                term_calls(app, tag).await[1]["term"],
+                json!(tag.to_string())
+            );
+        }
     });
 }

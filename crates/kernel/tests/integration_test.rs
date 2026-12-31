@@ -2652,7 +2652,7 @@ fn e2e_admin_create_tag() {
 
         // Verify tag was created
         let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM category_tag WHERE label = '{tag_label}')"
+            "SELECT EXISTS(SELECT 1 FROM category_tag_rows WHERE label = '{tag_label}')"
         )))
         .fetch_one(&app.db)
         .await
@@ -2684,21 +2684,10 @@ fn e2e_admin_delete_tag() {
         // Create tag to delete
         let tag_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
-        sqlx::query("INSERT INTO category_tag (id, category_id, label, weight, created, changed) VALUES ($1, $2, 'Delete Me', 0, $3, $4)")
-        .bind(tag_id)
-        .bind(&cat_id)
-        .bind(now)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .expect("Failed to create test tag");
-
-        // Also create hierarchy entry
-        sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL)")
-            .bind(tag_id)
-            .execute(&app.db)
-            .await
-            .expect("Failed to create tag hierarchy");
+        // A tag item, a root (BG11 part 13).
+        let mut tag = common::tags::SeedTag::new(tag_id, &cat_id, "Delete Me");
+        tag.created = now;
+        common::tags::insert_tag(&app.db, tag).await;
 
         let cookies = common::owned_login(app, "admin_cat_6", true).await.1;
 
@@ -2742,7 +2731,7 @@ fn e2e_admin_delete_tag() {
 
         // Verify tag was deleted
         let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM category_tag WHERE id = '{tag_id}')"
+            "SELECT EXISTS(SELECT 1 FROM category_tag_rows WHERE id = '{tag_id}')"
         )))
         .fetch_one(&app.db)
         .await
@@ -2803,7 +2792,7 @@ fn b83c_the_category_and_tag_forms_go_through_the_pipeline() {
         let db = app.db.clone();
         let cleanup_id = cat_id.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+            let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                 .bind(&cleanup_id)
                 .execute(&db)
                 .await;
@@ -2915,7 +2904,7 @@ fn b83c_the_category_and_tag_forms_go_through_the_pipeline() {
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         let tag_id: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1")
+            sqlx::query_scalar("SELECT id FROM category_tag_rows WHERE category_id = $1")
                 .bind(&cat_id)
                 .fetch_one(&app.db)
                 .await
@@ -2949,7 +2938,7 @@ fn b83c_the_category_and_tag_forms_go_through_the_pipeline() {
             assert!(text.contains("expired"), "{text}");
         }
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM category_tag WHERE id = $1)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM category_tag_rows WHERE id = $1)")
                 .bind(tag_id)
                 .fetch_one(&app.db)
                 .await
