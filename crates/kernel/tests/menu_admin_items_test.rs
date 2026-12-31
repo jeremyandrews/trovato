@@ -2948,6 +2948,7 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
         let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
         let owner = a.owner().await;
         let form = format!("/admin/content/{page}/edit");
+        // A form is good for one save, so each is opened by itself.
         let open = async || as_drawn(&owner.page(&form).await, "item_edit_page");
         let send = async |fields: Vec<(String, String)>| {
             saved(&owner.post(&form, &fields).await);
@@ -2966,11 +2967,11 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
         assert_eq!(stored(id).await.title, "About the house");
 
         // Somebody did, or took the link away.
-        let shown = open().await;
+        let (shown, unticked) = (open().await, open().await);
         rename("About the garden").await;
         let now = stored(id).await;
-        assert!(send(with(shown.clone(), &[("menu_weight", "7")])).await);
-        assert!(send(without(shown, "menu_enabled")).await);
+        assert!(send(with(shown, &[("menu_weight", "7")])).await);
+        assert!(send(without(unticked, "menu_enabled")).await);
         let after = stored(id).await;
         assert_eq!(after.title, "About the garden");
         assert_eq!(after.current_revision_id, now.current_revision_id);
@@ -2989,14 +2990,14 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
         assert_eq!(stored(id).await.fields["weight"], json!(0));
 
         // The link went to another menu, which is no revision of it.
-        let shown = open().await;
+        let (untouched, shown) = (open().await, open().await);
         tenant_scope::scope(
             scope_of(a.tenant),
             app().state.menu_links().move_to_menu(&[id], "side"),
         )
         .await
         .expect("move the link");
-        assert!(!send(shown.clone()).await);
+        assert!(!send(untouched).await);
         assert!(send(with(shown, &[("menu_weight", "7")])).await);
         let menu = |id: Uuid| async move {
             sqlx::query_scalar::<_, String>("SELECT menu_name FROM item WHERE id = $1")
@@ -3009,14 +3010,14 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
         assert_eq!(stored(id).await.fields["weight"], json!(0));
 
         // The link leads elsewhere by now.
-        let shown = open().await;
+        let (untouched, shown) = (open().await, open().await);
         a.tool(
             "menu_link_update",
             json!({ "id": id, "path": "/elsewhere" }),
         )
         .await
         .unwrap();
-        assert!(!send(shown.clone()).await);
+        assert!(!send(untouched).await);
         assert!(send(with(shown, &[("menu_weight", "7")])).await);
         assert_eq!(links_of(&a).await, 1, "and there is no second one");
         a.tool("menu_link_update", json!({ "id": id, "page": page }))
@@ -3024,20 +3025,20 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
             .unwrap();
 
         // The link is gone.
-        let shown = open().await;
+        let (untouched, shown, older) = (open().await, open().await, open().await);
         a.tool("menu_link_delete", json!({ "id": id }))
             .await
             .unwrap();
-        assert!(!send(shown.clone()).await);
-        assert!(send(with(shown.clone(), &[("menu_weight", "7")])).await);
+        assert!(!send(untouched).await);
+        assert!(send(with(shown, &[("menu_weight", "7")])).await);
         assert_eq!(links_of(&a).await, 0);
         // An older form, which says only which link it showed.
-        let older = without(shown, "_menu_was");
+        let older = without(older, "_menu_was");
         assert!(send(older).await);
         assert_eq!(links_of(&a).await, 0);
 
         // A link was made while the form showed none.
-        let shown = open().await;
+        let (untouched, shown) = (open().await, open().await);
         assert_eq!(sends(&shown, "menu_enabled"), "");
         let made = a
             .tool(
@@ -3047,7 +3048,7 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
             .await
             .unwrap();
         let made: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
-        assert!(!send(shown.clone()).await);
+        assert!(!send(untouched).await);
         assert!(
             send(with(
                 shown,
@@ -3492,5 +3493,28 @@ fn a_link_is_deleted_by_who_may_change_the_menus_and_its_links_move_up() {
                 assert_eq!(lifted.stage_id, below_on, "{case}");
             }
         }
+    });
+}
+
+/// The copy of an account's own data has the links it made, without what only the
+/// kernel reads of them.
+#[test]
+fn an_accounts_copy_of_its_data_has_no_key_of_the_kernels() {
+    run_test(async {
+        let a = seed_site("bg15vowndata").await;
+        a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "About", "path": "/about" }),
+            )
+            .await
+            .expect("make a link");
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        assert_eq!(stored(id).await.fields["_path"], json!("/about"));
+        let text = a.owner().await.page("/user/data-export.json").await;
+        assert!(text.contains(&id.to_string()), "{text}");
+        assert!(text.contains("target_item"), "{text}");
+        assert!(!text.contains("_path\""), "{text}");
     });
 }
