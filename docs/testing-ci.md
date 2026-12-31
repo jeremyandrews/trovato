@@ -259,8 +259,9 @@ administration. What is decided is in which of its four modes (`light`, `dark`,
   (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
-- *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in one
-  part instead of two.
+- *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in two
+  parts as for all four, each about half as long. In one part they took 14 to 22
+  minutes and were often the last job a pull request waited for.
 
 `light` stays because many of the specs run in it alone. `rtl` was chosen on
 2026-12-30 by reading every run of a pull request or `main` in which these checks
