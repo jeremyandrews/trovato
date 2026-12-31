@@ -425,7 +425,7 @@ pub struct ProofStartRequest {
     pub purpose: Purpose,
 }
 
-/// `POST /user/webauthn/proof/start` — the challenge for one of the account's
+/// `POST /user/webauthn/proof/start`: the challenge for one of the account's
 /// passkeys, as the proof that the account is its owner's (B674).
 ///
 /// Its own ceremony, under its own session key
