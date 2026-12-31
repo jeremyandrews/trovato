@@ -1,0 +1,1 @@
+Taking a field out of the filterable ones no longer makes a page fail now and then with an error while the field's index is removed, and several servers that start at once no longer fail to install the function that keeps the filter values.
