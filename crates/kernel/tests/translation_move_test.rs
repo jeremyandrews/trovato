@@ -6,6 +6,7 @@
 //! given translations in the old table.
 
 mod common;
+mod upgrade_notes;
 
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::{Value, json};
@@ -507,7 +508,7 @@ const SCRIPT: &str = "scripts/upgrade/repair-translations.sql";
 
 /// The first query of the entry of `UPGRADING.md` about this move.
 fn the_query() -> String {
-    let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let guide = upgrade_notes::all();
     let entry = guide
         .split("\n## ")
         .find(|entry| entry.starts_with("Translations are items"))
@@ -792,7 +793,7 @@ async fn kept_words(pool: &PgPool) -> Vec<String> {
 
 /// The query of `UPGRADING.md` with `part` in it, without its semicolon.
 fn guide_query(part: &str) -> String {
-    let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let guide = upgrade_notes::all();
     let query = guide.split("```sql\n").find(|q| {
         let query = q.split("```").next().unwrap_or_default();
         query.contains(part)
@@ -1308,7 +1309,7 @@ fn what_hangs_on_the_table_stops_the_move_at_once() {
         let db = before_the_move("bg167_hang").await;
         let pool = db.pool();
         seed(pool).await;
-        let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+        let guide = upgrade_notes::all();
         let ask = guide
             .split("```sql\n")
             .find(|q| q.contains("pg_describe_object"))
