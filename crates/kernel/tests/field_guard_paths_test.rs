@@ -383,37 +383,138 @@ fn the_edit_form_and_its_save_keep_hidden_values() {
         let app = Box::pin(site.start()).await;
         let note = make_note(&app, "A note").await;
         let cookies = member_cookies(&app).await;
-        let path = format!("/item/{note}/edit");
-        let form = page(&app, &path, &cookies).await;
+        let form = page(&app, &format!("/item/{note}/edit"), &cookies).await;
         holds_no_field("the edit form", &form);
         for name in [PRIVATE, PUBLIC] {
             assert!(!form.contains(&format!("name=\"{name}")), "{form}");
         }
-        let value = |name: &str| common::input_value_in(&form, name).unwrap_or_default();
-        let mut body = url::form_urlencoded::Serializer::new(String::new());
-        for hidden in ["_token", "_form_build_id", "_form_id", "revision_id"] {
-            body.append_pair(hidden, &value(hidden));
-        }
-        body.append_pair("title", "Renamed")
-            .append_pair("status", "1");
-        let request = Request::post(&path)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body.finish()))
-            .unwrap();
-        let answer = app.request_with_cookies(request, &cookies).await;
-        let status = answer.status();
-        let said = axum::body::to_bytes(answer.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert!(
-            status.is_redirection(),
-            "{status}: {}",
-            String::from_utf8_lossy(&said)
-        );
+        let (status, said) = submit_form(&app, note, &cookies, &[]).await;
+        assert!(status.is_redirection(), "{status}: {said}");
         let after = Item::find_by_id(&app.db, note).await.unwrap().unwrap();
         assert_eq!(after.title, "Renamed");
         assert_eq!(after.fields[PRIVATE]["value"], SECRET);
         assert_eq!(after.fields[PUBLIC]["value"], OPEN);
+    });
+}
+
+/// Send the edit form of `note` as `cookies`' account gets it, retitled, with
+/// `more` after it.
+async fn submit_form(
+    app: &TestApp,
+    note: Uuid,
+    cookies: &str,
+    more: &[(&str, &str)],
+) -> (axum::http::StatusCode, String) {
+    let path = format!("/item/{note}/edit");
+    let form = page(app, &path, cookies).await;
+    let mut body = url::form_urlencoded::Serializer::new(String::new());
+    for hidden in ["_token", "_form_build_id", "_form_id", "revision_id"] {
+        let value = common::input_value_in(&form, hidden).unwrap_or_default();
+        body.append_pair(hidden, &value);
+    }
+    body.append_pair("title", "Renamed")
+        .append_pair("status", "1")
+        .extend_pairs(more);
+    let request = Request::post(&path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body.finish()))
+        .unwrap();
+    let answer = app.request_with_cookies(request, cookies).await;
+    let status = answer.status();
+    let said = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&said).into_owned())
+}
+
+/// A preview is made over what the item stores, the values its author was not
+/// shown included.
+#[test]
+fn a_preview_shows_no_hidden_field() {
+    run_test(async {
+        let site = Site::guarded("b663_preview").await;
+        for broken in [false, true] {
+            if broken {
+                break_guard(&site);
+            }
+            let app = Box::pin(site.start()).await;
+            let note = make_note(&app, "A note").await;
+            let cookies = member_cookies(&app).await;
+            let (status, shown) = submit_form(&app, note, &cookies, &[("preview", "1")]).await;
+            assert_eq!(status, 200, "{shown}");
+            assert!(shown.contains("Renamed"), "{shown}");
+            assert!(!shown.contains(SECRET), "{shown}");
+            // With the guard whole, what the form did not send is shown as stored.
+            assert_eq!(shown.contains(OPEN), !broken, "{shown}");
+        }
+    });
+}
+
+/// What `trovato:kernel/item-api` gives a plugin acting for `user`.
+async fn asked_by_a_plugin(app: &TestApp, user: UserContext, func: &str, input: &str) -> String {
+    use trovato_kernel::plugin::{DbPolicy, PluginState, limits::ResourceLimits};
+    use trovato_kernel::tap::{RequestServices, RequestState};
+    let data: String = input.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let probe = format!(
+        r#"(module
+  (import "trovato:kernel/item-api" "{func}" (func $ask (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 8)
+  (data (i32.const 0) "{data}")
+  (func (export "run") (result i32)
+    (call $ask (i32.const 0) (i32.const {}) (i32.const 8192) (i32.const 65536))))"#,
+        input.len()
+    );
+    let engine = wasmtime::Engine::default();
+    let mut linker = wasmtime::Linker::new(&engine);
+    trovato_kernel::host::register_all(&mut linker).unwrap();
+    let module = wasmtime::Module::new(&engine, probe).unwrap();
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
+    services.set_item_service(app.state.items());
+    let state = PluginState::with_db_policy(
+        RequestState::new(user, services),
+        "asker".to_string(),
+        std::sync::Arc::new(DbPolicy::default()),
+        ResourceLimits::default(),
+    );
+    let mut store = wasmtime::Store::new(&engine, state);
+    let asker = linker.instantiate_async(&mut store, &module).await.unwrap();
+    let run = asker.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+    let wrote = run.call_async(&mut store, ()).await.unwrap();
+    let wrote = usize::try_from(wrote).unwrap_or_else(|_| panic!("{func} answered {wrote}"));
+    let mut answer = vec![0; wrote];
+    let memory = asker.get_memory(&mut store, "memory").unwrap();
+    memory.read(&store, 8192, &mut answer).unwrap();
+    String::from_utf8(answer).unwrap()
+}
+
+/// Another plugin reads items for the account it acts for, so it is given what
+/// that account may see.
+#[test]
+fn a_plugin_is_given_no_hidden_field() {
+    run_test(async {
+        let site = Site::guarded("b663_host").await;
+        for broken in [false, true] {
+            if broken {
+                break_guard(&site);
+            }
+            let app = Box::pin(site.start()).await;
+            let note = make_note(&app, "A note").await;
+            let words = json!({ PRIVATE: { "value": SECRET }, PUBLIC: { "value": OPEN } });
+            common::translate(&app.db, note, "it", "A note, translated", words).await;
+            for (func, input) in [
+                ("get-item", note.to_string()),
+                ("query-items", json!({ "type": TYPE }).to_string()),
+                ("list-translations", json!([note]).to_string()),
+            ] {
+                for user in [visitor(), member()] {
+                    let given = asked_by_a_plugin(&app, user, func, &input).await;
+                    assert!(given.contains("A note"), "{func}: {given}");
+                    assert!(!given.contains(SECRET), "{func}: {given}");
+                    assert_eq!(given.contains(OPEN), !broken, "{func}: {given}");
+                }
+            }
+        }
     });
 }
 
