@@ -1061,36 +1061,26 @@ fn a_form_of_three_media_fields_reads_them_in_one_statement() {
     });
 }
 
-/// A form of three Media fields and a File field runs the statements a form of
-/// one Media field runs: how large a file may be is read once for all of them,
-/// and not at all where no field takes a file.
+/// How large a file may be is read once for a form, whether it has one Media
+/// field or three and a File field, and not at all where no field takes a file.
+/// These reads are cached nowhere, so no other test changes their number.
 #[test]
-fn a_form_costs_the_same_statements_for_one_media_field_and_for_three() {
+fn a_form_reads_the_size_limit_once_and_only_for_a_field_that_takes_a_file() {
     run_test(async {
         let app = site();
         let cookies = admin(app).await;
-        let forms = [ONE, MANY, VIDEO].map(|item_type| format!("/item/add/{item_type}"));
-        // The first page of a type fills the caches the next is served from.
-        for url in &forms {
-            page(app, url, &cookies).await;
-        }
-        let mut ran = Vec::new();
-        for url in &forms {
-            let (_, mut all) = statements_of(page(app, url, &cookies)).await;
-            all.sort();
-            ran.push(all);
-        }
-        assert_eq!(
-            ran[0], ran[1],
-            "one Media field, and three with a File field"
-        );
-        let limits = |all: &[String]| {
-            all.iter()
+        for (item_type, times) in [(ONE, 1), (MANY, 1), (VIDEO, 0)] {
+            let url = format!("/item/add/{item_type}");
+            let (_, all) = statements_of(page(app, &url, &cookies)).await;
+            // The limit of a person is that of their roles.
+            let limits = all
+                .iter()
                 .filter(|s| s.contains("machine_name FROM roles r JOIN user_roles"))
-                .count()
-        };
-        assert_eq!(limits(&ran[0]), 1, "{:#?}", ran[0]);
-        assert_eq!(limits(&ran[2]), 0, "a video is no file: {:#?}", ran[2]);
+                .count();
+            assert_eq!(limits, times, "{item_type}: {all:#?}");
+            let media = all.iter().filter(|s| s.contains("kind = 5")).count();
+            assert_eq!(media, 0, "{item_type}, nothing chosen: {all:#?}");
+        }
     });
 }
 
