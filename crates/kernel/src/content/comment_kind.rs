@@ -2408,7 +2408,7 @@ impl ItemService {
         let fields = |stored: &Value| edited(stored).or_else(|| retitled.then(|| stored.clone()));
         input.fields = fields(&item.fields);
         let title = input.title.clone().unwrap_or_else(|| item.title.clone());
-        let (refs, check, _, _) = self
+        let (refs, mut check, _, _) = self
             .checked_file_references(
                 &item.item_type,
                 Some(item.id),
@@ -2453,7 +2453,10 @@ impl ItemService {
             None => None,
         };
         if current.fields != item.fields {
-            input.fields = fields(&current.fields);
+            let given = std::mem::replace(&mut input.fields, fields(&current.fields));
+            if let (Some(fields), Some(given)) = (&mut input.fields, &given) {
+                check.links_moved(fields, given, &item.fields, &current.fields);
+            }
         }
         let found = Item::update_in(
             &mut tx,

@@ -4077,6 +4077,45 @@ impl Linked {
         app.state.items().invalidate(self.comment);
     }
 
+    /// Run `save`, and store `extra` in the comment once it waits for the comment's
+    /// row: after it was judged, before it is written.
+    async fn meanwhile<T>(&self, app: &TestApp, extra: Value, save: impl Future<Output = T>) -> T {
+        let mut other = app.db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar(
+            "UPDATE item SET fields = fields || $2 WHERE id = $1 RETURNING pg_backend_pid()",
+        )
+        .bind(self.comment)
+        .bind(extra)
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+        let done = std::cell::Cell::new(false);
+        let save = async {
+            let answer = save.await;
+            done.set(true);
+            answer
+        };
+        let store = async {
+            loop {
+                let waits: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waits {
+                    break;
+                }
+                assert!(!done.get(), "the save waits for the comment");
+                tokio::task::yield_now().await;
+            }
+            other.commit().await.unwrap();
+        };
+        tokio::join!(save, store).0
+    }
+
     async fn fields(&self, app: &TestApp) -> Value {
         sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
             .bind(self.comment)
@@ -4385,8 +4424,9 @@ fn an_empty_link_is_answered_alike_with_a_hidden_link_and_without() {
     });
 }
 
-/// A save by somebody who is not shown a link keeps the one somebody else stores
-/// while it waits for the comment, whether it leaves the field out or empty.
+/// A link somebody else stores while a save waits for the comment stays, unless the
+/// save has a link of its own there: when its writer was shown none, and when they
+/// cleared the one they saw, left it out or sent it as it was.
 #[test]
 fn a_save_keeps_the_link_another_stores_meanwhile() {
     run_test(async {
@@ -4398,82 +4438,73 @@ fn a_save_keeps_the_link_another_stores_meanwhile() {
         let own = format!("/comment/{}/edit", s.comment);
         let moderate = format!("/admin/content/comments/{}/edit", s.comment);
         let newer = json!({ "uri": "https://example.com/", "title": "Newer" });
+        let mine = json!({ "uri": "https://example.com/mine", "title": "Mine" });
         let body = json!({ "value": "said", "format": "plain_text" });
-        let change = json!({ "fields": { "note": "n", "see": null } });
-        let left_out = json!({ "id": s.comment, "fields": { "body": body, "note": "n" } });
-        let cleared =
-            json!({ "id": s.comment, "fields": { "body": body, "note": "n", "see": null } });
-        let pairs = [
-            ("body", "said"),
-            ("note", "n"),
-            ("see", ""),
-            ("see_title", ""),
-            ("status", "1"),
-        ];
         let mut lost = Vec::new();
-        for held in [json!({ "see": s.link }), json!({})] {
-            for door in ["the API", "left out", "cleared", "own", "moderation"] {
-                s.hold(app, held.clone()).await;
-                let mut other = app.db.begin().await.unwrap();
-                let holder: i32 = sqlx::query_scalar(
-                    "UPDATE item SET fields = fields || $2 WHERE id = $1 RETURNING pg_backend_pid()",
-                )
-                .bind(s.comment)
-                .bind(json!({ "see": newer }))
-                .fetch_one(&mut *other)
-                .await
-                .unwrap();
-                let done = std::cell::Cell::new(false);
-                let save = async {
-                    let status = match door {
-                        "the API" => {
-                            send_json(app, &s.cookies, "PUT", &uri, &change)
-                                .await
-                                .status
+        for (held, status) in [
+            (json!({ "see": s.link }), 0),
+            (json!({}), 0),
+            (json!({ "see": s.link }), 1),
+        ] {
+            s.publish(app, status).await;
+            let mut sends = vec![None, Some(json!(null)), Some(mine.clone())];
+            if status == 1 {
+                sends.push(Some(s.link.clone()));
+            }
+            for door in ["the API", "the tool", "own", "moderation"] {
+                for see in &sends {
+                    // A form always sends its field.
+                    if see.is_none() && ["own", "moderation"].contains(&door) {
+                        continue;
+                    }
+                    s.hold(app, held.clone()).await;
+                    let save = async {
+                        let mut fields = json!({ "note": "n" });
+                        if let Some(see) = see {
+                            fields["see"] = see.clone();
                         }
-                        "left out" | "cleared" => {
-                            let input = if door == "cleared" {
-                                &cleared
-                            } else {
-                                &left_out
-                            };
-                            common::call_tool(app, &raw, "item_update", input.clone())
-                                .await
-                                .0
-                        }
-                        _ => {
-                            let (at, form) = match door {
-                                "own" => (&own, "comment_edit"),
-                                _ => (&moderate, "comment_edit_form"),
-                            };
-                            submit(app, &s.cookies, at, form, at, &pairs).await.status
+                        match door {
+                            "the API" => {
+                                let change = json!({ "fields": fields });
+                                let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
+                                answer.status
+                            }
+                            "the tool" => {
+                                fields["body"] = body.clone();
+                                let input = json!({ "id": s.comment, "fields": fields });
+                                common::call_tool(app, &raw, "item_update", input).await.0
+                            }
+                            _ => {
+                                let (at, form) = match door {
+                                    "own" => (&own, "comment_edit"),
+                                    _ => (&moderate, "comment_edit_form"),
+                                };
+                                let see = fields["see"].clone();
+                                let address = match see["target_item"].as_str() {
+                                    Some(id) => format!("/item/{id}"),
+                                    None => see["uri"].as_str().unwrap_or_default().to_string(),
+                                };
+                                let pairs = [
+                                    ("body", "said"),
+                                    ("note", "n"),
+                                    ("see", &address),
+                                    ("see_title", see["title"].as_str().unwrap_or_default()),
+                                    ("status", "1"),
+                                ];
+                                submit(app, &s.cookies, at, form, at, &pairs).await.status
+                            }
                         }
                     };
-                    done.set(true);
-                    status
-                };
-                let store = async {
-                    loop {
-                        let waits: bool = sqlx::query_scalar(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                        )
-                        .bind(holder)
-                        .fetch_one(&app.db)
-                        .await
-                        .unwrap();
-                        if waits {
-                            break;
-                        }
-                        assert!(!done.get(), "{door} waits for the comment");
-                        tokio::task::yield_now().await;
+                    let answer = s.meanwhile(app, json!({ "see": newer }), save).await;
+                    let now = s.fields(app).await;
+                    let expected = if see.as_ref() == Some(&mine) {
+                        &mine
+                    } else {
+                        &newer
+                    };
+                    if now["see"] != *expected || now["note"] != json!("n") {
+                        lost.push(format!("{door}, {status}, {held}, {see:?}: {answer} {now}"));
                     }
-                    other.commit().await.unwrap();
-                };
-                let (status, ()) = tokio::join!(save, store);
-                let now = s.fields(app).await;
-                if now["see"] != newer || now["note"] != json!("n") {
-                    lost.push(format!("{door} over {held}: {status} {now}"));
                 }
             }
         }
@@ -4481,9 +4512,204 @@ fn a_save_keeps_the_link_another_stores_meanwhile() {
     });
 }
 
+/// The rules across fields say nothing of a link stored while the save waited, which
+/// its writer may not be allowed to see.
+#[test]
+fn a_rule_says_nothing_of_a_link_stored_meanwhile() {
+    run_test(async {
+        let app = shared_app().await;
+        let rules = json!([{ "required_when": {
+            "field": "why", "when": { "field": "see", "not_empty": true } } }]);
+        let s = Linked::new(app, rules, &[]).await;
+        let raw = common::tool_token(app, s.who).await;
+        let uri = format!("/api/v1/comment/{}", s.comment);
+        let mut told = Vec::new();
+        for door in ["the API", "the tool", "the form"] {
+            // The save takes away what the rule asks for with a link.
+            s.hold(app, json!({ "note": "a", "why": "b" })).await;
+            let save = async {
+                match door {
+                    "the API" => {
+                        let change = json!({ "fields": { "why": null } });
+                        let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
+                        answer.status
+                    }
+                    "the tool" => {
+                        let body = json!({ "value": "said", "format": "plain_text" });
+                        let fields = json!({ "body": body, "note": "a" });
+                        let input = json!({ "id": s.comment, "fields": fields });
+                        common::call_tool(app, &raw, "item_update", input).await.0
+                    }
+                    _ => {
+                        let at = format!("/comment/{}/edit", s.comment);
+                        let pairs = [("body", "said"), ("note", "a"), ("why", "")];
+                        submit(app, &s.cookies, &at, "comment_edit", &at, &pairs)
+                            .await
+                            .status
+                    }
+                }
+            };
+            let status = s.meanwhile(app, json!({ "see": s.link }), save).await;
+            let now = s.fields(app).await;
+            let saved = [StatusCode::OK, StatusCode::SEE_OTHER].contains(&status);
+            if !saved || now["see"] != s.link || now["why"] == json!("b") {
+                told.push(format!("{door}: {status} {now}"));
+            }
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}
+
+/// A link its writer saw when they opened the form, or read the comment, is still the
+/// same link when they save it untouched after its item was hidden from them, never the
+/// item's address, which everybody would be shown. Also when the form came back with an
+/// error, and when they change the link's text alone. An address typed where the form
+/// showed no link is a new one, whether a link is there or not.
+#[test]
+fn a_link_hidden_after_the_form_was_drawn_stays_a_link_to_the_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let more = ["administer comments", "access administration"];
+        let s = Linked::new(app, json!([]), &more).await;
+        let raw = common::tool_token(app, s.who).await;
+        let uri = format!("/api/v1/comment/{}", s.comment);
+        let own = format!("/comment/{}/edit", s.comment);
+        let moderate = format!("/admin/content/comments/{}/edit", s.comment);
+        let address = format!("/item/{}", s.shut);
+        let long = "x".repeat(400);
+        let mut lost = Vec::new();
+        for (at, form) in [(&own, "comment_edit"), (&moderate, "comment_edit_form")] {
+            let post = async |html: &str, title: &str, subject: &str| {
+                let pairs = [
+                    ("body", "again"),
+                    ("subject", subject),
+                    ("see", &address),
+                    ("see_title", title),
+                    ("status", "1"),
+                ];
+                let request = Request::post(at)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+                    .body(Body::from(encoded(common::form_fields(html, form), &pairs)))
+                    .unwrap();
+                send(app, &s.cookies, request).await
+            };
+            for (title, refused) in [
+                ("Merger with Acme", false),
+                ("Merger with Acme", true),
+                ("Another text", false),
+            ] {
+                s.publish(app, 1).await;
+                s.hold(app, json!({ "see": s.link })).await;
+                let mut html = page(app, &s.cookies, at).await;
+                assert!(html.contains(&s.shut.to_string()), "{html}");
+                s.publish(app, 0).await;
+                if refused {
+                    html = post(&html, title, &long).await.html;
+                    assert!(common::form_in(&html, form).is_some(), "{html}");
+                }
+                let status = post(&html, title, "").await.status;
+                let now = s.fields(app).await;
+                let expected = json!({ "target_item": s.shut, "title": title });
+                if status != StatusCode::SEE_OTHER || now["see"] != expected {
+                    lost.push(format!(
+                        "{form}, {title}, refused {refused}: {status} {now}"
+                    ));
+                }
+            }
+            // Typed, and shown nothing.
+            let mut two = Vec::new();
+            for held in [json!({ "see": s.link }), json!({})] {
+                s.hold(app, held).await;
+                let html = page(app, &s.cookies, at).await;
+                let status = post(&html, "Merger with Acme", "").await.status;
+                two.push((status, s.fields(app).await));
+            }
+            if two[0] != two[1] || two[0].1["see"]["uri"] != json!(address) {
+                lost.push(format!("{form}, typed: {two:?}"));
+            }
+        }
+        // A client sends back what it read.
+        for door in ["the API", "the tool"] {
+            s.publish(app, 1).await;
+            s.hold(app, json!({ "see": s.link })).await;
+            let mut fields = if door == "the API" {
+                let answer = get(app, &s.cookies, &uri).await;
+                let read: Value = serde_json::from_str(&answer.html).expect("a comment");
+                json!({ "see": read["fields"]["see"] })
+            } else {
+                let input = json!({ "id": s.comment });
+                let read = common::call_tool(app, &raw, "item_get", input).await.1;
+                let read = read.get("output").unwrap_or(&read);
+                json!({ "body": read["fields"]["body"], "see": read["fields"]["see"] })
+            };
+            assert_eq!(fields["see"], s.link, "{door}");
+            s.publish(app, 0).await;
+            fields["note"] = json!("n");
+            let status = if door == "the API" {
+                let change = json!({ "fields": fields });
+                send_json(app, &s.cookies, "PUT", &uri, &change)
+                    .await
+                    .status
+            } else {
+                let input = json!({ "id": s.comment, "fields": fields });
+                common::call_tool(app, &raw, "item_update", input).await.0
+            };
+            let now = s.fields(app).await;
+            if status != StatusCode::OK || now["see"] != s.link || now["note"] != json!("n") {
+                lost.push(format!("{door}: {status} {now}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    });
+}
+
+/// A text in a format its editor may not use is shown and not offered, on the form
+/// drawn again with an error as on the first.
+#[test]
+fn a_locked_text_stays_on_a_form_drawn_again() {
+    run_test(async {
+        let app = shared_app().await;
+        let more = ["administer comments", "access administration"];
+        let mut s = Linked::new(app, json!([]), &more).await;
+        let note = json!({ "field_name": "note", "field_type": "TextLong", "label": "Note",
+                           "required": false, "cardinality": 1, "settings": {} });
+        s.comments = comment_type(app, &[note]).await;
+        let told = "This field is in a text format you may not use";
+        let locked = json!({ "value": "Set in stone", "format": "full_html" });
+        let long = "x".repeat(400);
+        let pairs = [
+            ("subject", long.as_str()),
+            ("body", "said"),
+            ("status", "1"),
+        ];
+        let mut lost = Vec::new();
+        for (at, form) in [
+            (format!("/comment/{}/edit", s.comment), "comment_edit"),
+            (
+                format!("/admin/content/comments/{}/edit", s.comment),
+                "comment_edit_form",
+            ),
+        ] {
+            s.hold(app, json!({ "note": locked })).await;
+            let html = page(app, &s.cookies, &at).await;
+            assert!(
+                html.contains(told) && html.contains("Set in stone"),
+                "{html}"
+            );
+            let again = submit(app, &s.cookies, &at, form, &at, &pairs).await.html;
+            assert!(common::form_in(&again, form).is_some(), "{again}");
+            if !again.contains(told) || !again.contains("Set in stone") {
+                lost.push(form);
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    });
+}
+
 /// Which links were withheld from a form is known only from its saved state. When the
 /// first read of it fails, the save changes no field, whatever a later read says, and
-/// a form drawn again with an error offers none.
+/// a form drawn again with an error offers none to fill in.
 #[test]
 fn a_form_whose_state_was_not_read_clears_no_link() {
     run_test(async {
@@ -4546,6 +4772,14 @@ fn a_form_whose_state_was_not_read_clears_no_link() {
                 .unwrap();
             send(app, &s.cookies, request).await
         };
+        // How often the hidden state was asked for: the first time it was not there.
+        let reads = async || -> i64 {
+            let sql = format!("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {name}");
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
         let pairs = [
             ("body", "again"),
             ("see", ""),
@@ -4563,15 +4797,20 @@ fn a_form_whose_state_was_not_read_clears_no_link() {
                 let mut html = page(app, &s.cookies, uri).await;
                 s.publish(app, 1).await;
                 hide_once(&html, form).await;
+                assert_eq!(reads().await, 0);
                 for _ in 0..refused {
                     html = post(uri, form, &html, &wrong).await.html;
+                    assert!(reads().await > 1, "{form}: hidden once, and read after");
                     assert!(common::form_in(&html, form).is_some(), "{html}");
-                    if html.contains("name=\"see\"") {
+                    let see = html.split("name=\"see\"").nth(1);
+                    let see = see.and_then(|rest| rest.split('>').next());
+                    if see.is_some_and(|input| !input.contains("disabled")) {
                         lost.push(format!("{form} offers the field"));
                     }
                 }
                 let answer = post(uri, form, &html, &pairs).await;
                 assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+                assert!(reads().await > 1, "{form}: hidden once, and read after");
                 let now = s.fields(app).await;
                 assert_eq!(now["body"]["value"], json!("again"));
                 if now["see"] != s.link {

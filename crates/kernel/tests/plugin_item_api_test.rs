@@ -2237,6 +2237,8 @@ fn save_item_keeps_the_links_its_user_is_not_shown() {
             (json!({ "body": body }), &secret),
             (json!({ "body": body, "see": null }), &secret),
             (json!({ "body": body, "see": away }), &away),
+            // Sent back as it was read before the item was hidden.
+            (json!({ "body": body, "see": secret }), &secret),
         ] {
             let (code, held) = save(Some(&secret), sent.clone()).await;
             assert!(code > 0, "{sent}: {code}");

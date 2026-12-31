@@ -338,6 +338,39 @@ pub struct LockedCheck {
 }
 
 impl LockedCheck {
+    /// Bring `fields`, what the update of a comment makes of `locked`, the row as read
+    /// under its lock, in line with what was judged over `judged`, when another save
+    /// changed a `Link` between the two. Such a field keeps its locked value unless
+    /// `given`, what was judged, has a new one of the writer's own there. Whether they
+    /// may see the locked one was not asked, so the rules count it as missing.
+    pub(crate) fn links_moved(
+        &mut self,
+        fields: &mut Value,
+        given: &Value,
+        judged: &Value,
+        locked: &Value,
+    ) {
+        let Some(fields) = fields.as_object_mut() else {
+            return;
+        };
+        for name in crate::display::link_targets::link_fields(&self.definitions) {
+            if judged.get(name) == locked.get(name) {
+                continue;
+            }
+            let rules = Arc::make_mut(&mut self.type_rules);
+            rules.unseen.push(name.to_string());
+            let new = given.get(name);
+            if !constraints::is_empty(new) && new != judged.get(name) {
+                continue;
+            }
+            rules.kept.push(name.to_string());
+            match locked.get(name) {
+                Some(value) => fields.insert(name.to_string(), value.clone()),
+                None => fields.remove(name),
+            };
+        }
+    }
+
     /// The field definitions the write was judged with.
     pub fn definitions(&self) -> &[FieldDefinition] {
         &self.definitions

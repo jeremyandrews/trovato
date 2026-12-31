@@ -193,9 +193,10 @@ A site may give comments fields of its own
   link. So does a link to an item that is gone. An empty value for a link field in
   which its writer is shown nothing is taken as not sent, whether a link is there or
   not, so the answer is the same and the stored comment keeps what it has by the time
-  it is written. A form remembers which fields it left
-  empty for this, so one saved as it was drawn keeps the link although its writer may
-  open the item by then. No answer tells of the link: the rules across fields judge
+  it is written. A form remembers the links it showed, and one that comes back as it
+  was shown, or empty where none was, is no change, whoever may open the item by then:
+  a link to an item never becomes the item's address. A link somebody else stores while
+  a save waits stays, unless the save has a new one of its own. No answer tells of the link: the rules across fields judge
   the comment as its writer sees it, and the link sent as it is stored is a value like
   any other.
 - A name a comment type has ever used for a `Link` is never another kind of field on
