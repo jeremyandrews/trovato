@@ -1581,6 +1581,16 @@ pub(crate) async fn apply_menu(
     }
     if let Err(problem) = save_menu_link(state, item, posted).await {
         let text = match problem {
+            MenuProblem::Refused(reason) => {
+                let saved = "The menu link could not be saved: {reason}";
+                super::flash::set(
+                    session,
+                    super::flash::Level::Warning,
+                    crate::i18n::UiMessage::new(saved).arg("reason", reason),
+                )
+                .await;
+                return;
+            }
             MenuProblem::ChangedMeanwhile => {
                 "The menu link was not changed: it was changed elsewhere while the form was open."
             }
@@ -1609,6 +1619,9 @@ enum MenuProblem {
     /// The item's link is on Live and the save is in a stage (B441): a
     /// stage never changes Live.
     OnLive,
+    /// The menu takes no such link: it has all the levels or all the links it may
+    /// have, as the reason says.
+    Refused(String),
     /// Reading or writing the links failed.
     Failed(anyhow::Error),
 }
@@ -1618,9 +1631,18 @@ impl MenuProblem {
     /// database failed.
     fn of_write(error: anyhow::Error) -> Self {
         if crate::models::menu_link::ParentProblem::of_error(&error).is_some() {
-            Self::ParentGone
-        } else {
-            Self::Failed(error)
+            return Self::ParentGone;
+        }
+        let reason = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::content::InvalidFieldValues>())
+            .map(|refused| {
+                let reasons: Vec<&str> = refused.0.iter().map(|e| e.message.as_str()).collect();
+                reasons.join(" ")
+            });
+        match reason {
+            Some(reason) => Self::Refused(reason),
+            None => Self::Failed(error),
         }
     }
 }
