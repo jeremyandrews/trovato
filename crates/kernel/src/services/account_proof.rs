@@ -764,7 +764,7 @@ async fn flag_regression(
 /// now, would be accepted now: the account still takes that kind of proof (no
 /// app was turned on, no role began to require a factor), and its password
 /// is the one it had. On the transaction that holds
-/// [`second_factor::lock_account`], where the change is stored.
+/// `second_factor::lock_account`, where the change is stored.
 ///
 /// # Errors
 ///
