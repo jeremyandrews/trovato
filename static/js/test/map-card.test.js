@@ -10,16 +10,20 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-async function moveFor(...args) {
+async function load() {
   globalThis.window = { matchMedia: () => ({ matches: false }) };
   globalThis.document = { readyState: 'complete', querySelectorAll: () => [], addEventListener() {} };
-  const file = path.join(__dirname, '..', 'behaviours', 'map.js');
-  return (await import(pathToFileURL(file).href)).moveFor(...args);
+  return import(pathToFileURL(path.join(__dirname, '..', 'behaviours', 'map.js')).href);
 }
 
+const moveFor = async (card, size, margin, route) => (await load()).moveFor(card, size, margin, () => route);
+
 test('a card that fits moves nothing', async () => {
-  assert.equal(await moveFor([16, 200], 300, 16, null), 0);
-  assert.equal(await moveFor([100, 284], 300, 16, [-50, 900]), 0);
+  const { moveFor: move } = await load();
+  // Nor is its route measured, which may have 2,000 points.
+  const never = () => assert.fail('the route was measured');
+  assert.equal(move([16, 200], 300, 16, never), 0);
+  assert.equal(move([100, 284], 300, 16, never), 0);
 });
 
 test('a card past an edge is brought to the margin and no further', async () => {

@@ -342,6 +342,9 @@ function fit(L, map, root, found) {
 
 /** How far the pointer may drift, in pixels, and still count as at rest. */
 const AT_REST = 24;
+/** How far it may, once a map moved a pin out from under it, before it counts
+ * as having left that pin. */
+const LEAVING = 8;
 
 /** How long the mouse rests on a pin before its popup opens, and how long the
  * popup stays once the mouse has left both, in milliseconds. */
@@ -363,7 +366,8 @@ const CONTROLS = "a, button, summary, input, select, textarea, label";
  *
  * Where a pin opens a popup, `popups` is told what the mouse points at
  * (`pointed(place)`), what the keyboard focuses (`focused(place, element)`)
- * and to close everything (`dismiss()`, true when a popup was open), and the
+ * and to close everything (`dismiss()`, true when a popup was open); while it
+ * moves focus itself (`busy()`) the focus says nothing of the visitor. The
  * open popup's place stands for the one pointed at: route and popup are of
  * one place.
  */
@@ -400,6 +404,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
   // Where the pointer was when the map moved under it, or a finger touched:
   // until it leaves there, what now lies under it was not pointed at.
   let rest = null;
+  let over = false; // since `rest`, the mouse was on the open popup or its pin
   let zooming = false;
   let waiting = false;
   let moving = false;
@@ -412,6 +417,28 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
       if (at === scope) break;
     }
     return null;
+  };
+
+  /** What comes under the mouse where it is now was not pointed at. */
+  const settleMouse = () => {
+    rest = pointer;
+    over = false;
+  };
+
+  /**
+   * The mouse moved, but not far enough from `rest` to point at anything new.
+   * It can still leave the open popup and its pin, or come back to them.
+   */
+  const near = (event) => {
+    if (!popups || !opened || tapping() || event.buttons) return;
+    const place = placeAt(event.target);
+    if (place === opened) over = true;
+    else if (over) over = false;
+    else if (place || Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < LEAVING) return;
+    const next = place === opened ? place : null;
+    if (next === pointed) return;
+    pointed = next;
+    popups.pointed(next);
   };
 
   /** The map moved to hold the whole route, only when it does not. */
@@ -428,7 +455,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
       return x >= 0 && y >= 0 && x <= size.x && y <= size.y;
     });
     if (fits) return;
-    rest = pointer;
+    settleMouse();
     map.fitBounds(L.latLngBounds(points), { ...CLEAR, maxZoom: map.getZoom(), animate: !reducedMotion() });
   };
   map.on("movestart", () => (moving = true));
@@ -477,7 +504,10 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
   scope.addEventListener("pointermove", (event) => {
     if (event.pointerType !== "mouse") return;
     pointer = { x: event.clientX, y: event.clientY };
-    if (rest && Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < AT_REST) return;
+    if (rest && Math.hypot(pointer.x - rest.x, pointer.y - rest.y) < AT_REST) {
+      near(event);
+      return;
+    }
     rest = null;
     // A mouse in use after a finger.
     if (tapping()) began = "mouse";
@@ -497,6 +527,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
     update();
   });
   scope.addEventListener("focusin", (event) => {
+    if (popups?.busy()) return;
     focused = event.target.matches(":focus-visible") ? placeAt(event.target) : null;
     focusLast = focused !== null;
     if (focused) popups?.focused(focused, event.target);
@@ -538,7 +569,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
     /** The map moved by `offset` pixels, what comes under the mouse then not
      * pointed at. */
     move: (offset) => {
-      rest = pointer;
+      settleMouse();
       map.panBy(offset, { animate: !reducedMotion() });
     },
     /** The shown route's box in the map, its line's width included, or null. */
@@ -567,7 +598,7 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
       // What lay under the popup, and so under the mouse, was not pointed at.
       if (pointed && placeAt(document.elementFromPoint(pointer.x, pointer.y)) !== pointed) {
         pointed = null;
-        rest = pointer;
+        settleMouse();
       }
       update();
     },
@@ -577,10 +608,13 @@ function showRoutes(L, map, root, canvas, scope, { tapped = () => {}, popups = n
 /**
  * How far to move a map `size` pixels long, along one axis, for all of `card`
  * (its start and end) to be in it, `margin` from the edge. The margin gives
- * way before `route` does: a route wholly on show stays so when both fit.
+ * way before the route does: one wholly on show stays so when both fit.
+ * `routeSpan` answers with the route's start and end, or null, and is asked
+ * only when the card does not fit: a route may have 2,000 points.
  */
-export function moveFor([start, end], size, margin, route) {
+export function moveFor([start, end], size, margin, routeSpan) {
   if (start >= margin && end <= size - margin) return 0;
+  const route = routeSpan();
   const back = start < margin;
   const wanted = back ? start - margin : end - size + margin;
   const least = back ? Math.min(0, start) : Math.max(0, end - size);
@@ -601,11 +635,13 @@ export function moveFor([start, end], size, margin, route) {
  */
 function drawPopups(L, map, root, canvas, found) {
   const close = word(root, "labelClose", "Close");
-  const cards = new Map(); // place -> { popup, settle }
+  const cards = new Map(); // place -> { popup, button, settle }
   let kept = null;
   let passing = null;
   let shown = null;
   let changing = false; // a popup opens or closes because `show` says so
+  // Where the keyboard was in the kept popup when a passing one replaced it.
+  let left = null; // { place, element }
   let opening = 0;
   let closing = 0;
 
@@ -615,16 +651,30 @@ function drawPopups(L, map, root, canvas, found) {
     opening = closing = 0;
   };
 
-  /** The popup of the passing place, else of the kept one, else none. */
-  const show = () => {
+  /**
+   * The popup of the passing place, else of the kept one, else none. Focus in
+   * a popup that goes waits on its marker, and is back where it was when a
+   * passing popup gives way to the kept one again. `settled`: not when the
+   * caller measures the popup itself.
+   */
+  const show = (settled = true) => {
     const next = passing || kept;
     if (next === shown) return;
     changing = true;
+    const inside = document.activeElement;
+    if (shown && cards.get(shown).popup.getElement().contains(inside)) {
+      if (passing && shown === kept) left = { place: shown, element: inside };
+      cards.get(shown).button.focus({ preventScroll: true });
+    }
     if (next) {
       cards.get(next).popup.openOn(map);
-      cards.get(next).settle();
+      if (settled) cards.get(next).settle();
     } else {
       cards.get(shown).popup.close();
+    }
+    if (left && next === left.place) {
+      if (document.activeElement === cards.get(next).button) left.element.focus({ preventScroll: true });
+      left = null;
     }
     changing = false;
   };
@@ -633,17 +683,18 @@ function drawPopups(L, map, root, canvas, found) {
   const dismiss = () => {
     stay();
     const open = shown !== null;
-    kept = passing = null;
+    kept = passing = left = null;
     show();
     return open;
   };
 
   /** `place`'s popup stays until it is closed. */
-  const keep = (place) => {
+  const keep = (place, settled) => {
     stay();
+    if (left?.place !== place) left = null;
     kept = place;
     passing = null;
-    show();
+    show(settled);
   };
 
   const drives = showRoutes(L, map, root, canvas, root, {
@@ -679,6 +730,7 @@ function drawPopups(L, map, root, canvas, found) {
         }
       },
       dismiss,
+      busy: () => changing,
     },
   });
   map.on("click", dismiss);
@@ -723,9 +775,12 @@ function drawPopups(L, map, root, canvas, found) {
       if (shown !== place) return;
       const [card, box] = [popup.getElement().getBoundingClientRect(), canvas.getBoundingClientRect()];
       const tip = Number.parseFloat(window.getComputedStyle(popup.getElement()).marginBottom);
-      const route = drives.routeBox();
-      const x = moveFor([card.left - box.left, card.right - box.left], box.width, 16, route && [route.left, route.right]);
-      const y = moveFor([card.top - box.top, card.bottom + tip - box.top], box.height, timed ? 8 : 16, route && [route.top, route.bottom]);
+      const span = (from, to) => () => {
+        const route = drives.routeBox();
+        return route && [route[from], route[to]];
+      };
+      const x = moveFor([card.left - box.left, card.right - box.left], box.width, 16, span("left", "right"));
+      const y = moveFor([card.top - box.top, card.bottom + tip - box.top], box.height, timed ? 8 : 16, span("top", "bottom"));
       if (x || y) drives.move([x, y]);
     };
 
@@ -743,7 +798,7 @@ function drawPopups(L, map, root, canvas, found) {
       if (popup.isOpen()) popup.update();
       drives.whenStill(makeRoom);
     };
-    cards.set(place, { popup, settle });
+    cards.set(place, { popup, button, settle });
 
     // Leaflet's click, not the button's: it leaves out the end of a drag.
     marker.on("click", () => {
@@ -752,7 +807,7 @@ function drawPopups(L, map, root, canvas, found) {
         return;
       }
       const keyboard = drives.byKeyboard();
-      keep(place);
+      keep(place, false);
       // After the click has reached the document, where the maps menu module
       // closes every open menu outside the one clicked. Opened from the
       // keyboard, the popup takes focus.

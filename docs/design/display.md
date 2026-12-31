@@ -1334,13 +1334,15 @@ hides the list:
   keeps the card until it is closed with its button, Escape, a click elsewhere
   on the map or a second click; keyboard focus moved into a card keeps it too.
   While one is kept, a marker pointed at shows its own, and the kept one is
-  back once the mouse leaves. Escape closes a card without the mouse moving,
+  back once the mouse leaves, with keyboard focus where it was in it; until
+  then focus waits on its marker. Escape closes a card without the mouse moving,
   and it opens again only after the mouse has left the marker. A card opened by
   pointing never takes focus, and touch opens nothing by pointing.
 - **Room for a card.** The map moves no further than it takes to have the whole
   card inside it. The margin kept at the edge gives way before a route that is
   wholly on show does (`moveFor`). What then lies under a mouse at rest was not
-  pointed at: it opens nothing until the mouse has moved 24 pixels away.
+  pointed at: it opens nothing until the mouse has moved 24 pixels away. The
+  mouse leaving the card and its marker closes the card within that too.
 - With reduced motion asked for, nothing animates: zooms, pans (the
   keyboard's and a popup's, which Leaflet would animate) and the glide after
   a drag.

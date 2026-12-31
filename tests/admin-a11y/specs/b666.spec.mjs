@@ -15,8 +15,10 @@ const SIENA_TIME = 'About 1 h 10 min by car, 41 km';
 const PLACE = '/item/b5470000-0000-4000-8000-000000000302';
 const VOLTERRA_TIME = 'About 45 min by car';
 const MONTERIGGIONI_TIME = 'About 1 h 10 min by car, 28 km';
-/** Longer than a card takes to open and to close together. */
-const LONG_ENOUGH = 700;
+/** Longer than the 100 ms a card takes to open, and the 300 ms to close: what
+ * has not happened by then does not. */
+const OPENED = 250;
+const CLOSED = 450;
 
 test.beforeEach(async ({}, info) => {
   test.skip(!['light', 'webkit'].includes(info.project.name), 'checked in Chromium (light) and WebKit');
@@ -131,7 +133,7 @@ for (const width of WIDTHS) {
       await expectCardInside(map);
       const google = cards(map).locator('a.look-maps__link--google');
       await pointAt(page, google);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Volterra');
       await expect(map.locator('.map__route')).toHaveText(VOLTERRA_TIME);
       await away(page);
@@ -176,12 +178,12 @@ for (const width of WIDTHS) {
       await pointAt(page, volterra);
       const at = await middle(volterra);
       await page.mouse.click(at.x, at.y);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Volterra');
       // The click closes the maps menus of the page, not this card's.
       await expect(cards(map).locator('a.look-maps__link--google')).toBeVisible();
       await away(page);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Volterra');
       // Another pin pointed at shows its own; leaving it, the kept one is back.
       await pointAt(page, pin(map, 'Monteriggioni'));
@@ -197,7 +199,7 @@ for (const width of WIDTHS) {
       await page.mouse.click(again.x, again.y);
       await expectNoCard(map);
       await page.mouse.move(again.x + 3, again.y + 2);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(OPENED);
       await expectNoCard(map);
       // Kept, then closed with its button.
       await away(page);
@@ -209,7 +211,7 @@ for (const width of WIDTHS) {
       await page.mouse.click(close.x, close.y);
       await expectNoCard(map);
       await away(page);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectNoCard(map);
       await context.close();
     });
@@ -229,7 +231,7 @@ for (const width of WIDTHS) {
       expect(await focusIn(page), 'focus stays where it was').toBe('BODY');
       const at = await middle(volterra);
       for (const by of [3, -3, 0]) await page.mouse.move(at.x + by, at.y + by);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(OPENED);
       await expectNoCard(map);
       // Just off the pin and back: no further than it takes to leave it.
       await page.mouse.move(at.x - 20, at.y, { steps: 5 });
@@ -238,7 +240,7 @@ for (const width of WIDTHS) {
       await pointAt(page, cards(map).locator('.map__time'));
       await page.keyboard.press('Escape');
       await expectNoCard(map);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(OPENED);
       await expectNoCard(map);
       await context.close();
     });
@@ -269,9 +271,38 @@ for (const width of WIDTHS) {
       expect(Math.hypot(under.x - mouse.x, under.y - mouse.y), 'the northern pin came under the mouse').toBeLessThan(12);
       expect(Math.abs((await cards(map).boundingBox()).y - (await top()) - 16), 'moved no further than needed').toBeLessThan(3);
       for (const by of [2, -2, 0]) await page.mouse.move(mouse.x + by, mouse.y);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Mercato');
       await expectCardInside(map);
+      await context.close();
+    });
+
+    test('after the map moved for a card, a short way off its pin still closes it', async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, PLUGIN, { width });
+      const map = await drawn(page);
+      const south = pin(map, 'Mercato');
+      await pointAt(page, south);
+      await expectCard(map, 'Mercato');
+      await expectCardInside(map);
+      const box = await map.locator('.map__canvas').boundingBox();
+      const needs = (await middle(south)).y - (await cards(map).boundingBox()).y + 16;
+      await away(page);
+      await expectNoCard(map);
+      // Ten pixels too high: the map moves by ten, and the mouse is on the pin.
+      await drag(page, map, 0, box.y + needs - 10 - (await middle(south)).y);
+      const mouse = await middle(south);
+      await page.mouse.move(mouse.x, mouse.y, { steps: 4 });
+      await expectCard(map, 'Mercato');
+      await expectCardInside(map);
+      expect(Math.abs((await middle(south)).y - mouse.y - 10), 'the map moved by ten').toBeLessThan(3);
+      await page.mouse.move(mouse.x + 2, mouse.y);
+      await page.waitForTimeout(CLOSED);
+      await expectCard(map, 'Mercato');
+      // Off the pin, sideways, by less than it takes to point at another.
+      await page.mouse.move(mouse.x + 20, mouse.y);
+      const hit = await page.evaluate(([x, y]) => document.elementFromPoint(x, y).closest('.map__marker, .leaflet-popup') === null, [mouse.x + 20, mouse.y]);
+      expect(hit, 'nothing but the map is under the mouse').toBe(true);
+      await expectNoCard(map);
       await context.close();
     });
 
@@ -285,19 +316,45 @@ for (const width of WIDTHS) {
       await expectCardInside(map);
       await expectNoAxeViolations(page, `the look's card opened by pointing at ${width}`);
       const link = cards(map).locator('a.look-maps__link--google');
+      // On a short map the links scroll inside the card.
+      await link.evaluate((a) => a.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
       await pointAt(page, link);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Siena');
+      await away(page);
+      await expectNoCard(map);
+      // Escape, the mouse still on the pin, then gone and back.
+      const siena = pin(map, 'Siena');
+      await pointAt(page, siena);
+      await expectCard(map, 'Siena');
+      await expectCardInside(map);
+      await pointAt(page, siena);
       await page.keyboard.press('Escape');
       await expectNoCard(map);
+      const at = await middle(siena);
+      await page.mouse.move(at.x + 3, at.y + 3);
+      await page.waitForTimeout(OPENED);
+      await expectNoCard(map);
       await away(page);
-      await pointAt(page, pin(map, 'Siena'));
+      await pointAt(page, siena);
       await expectCard(map, 'Siena');
-      const at = await middle(pin(map, 'Siena'));
+      // A click keeps it, a second closes it.
       await page.mouse.click(at.x, at.y);
       await away(page);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Siena');
+      await page.mouse.click(at.x, at.y);
+      await expectNoCard(map);
+      await away(page);
+      // Its pin close to the top edge, and its link followed.
+      await drag(page, map, 0, (await map.locator('.map__canvas').boundingBox()).y + 40 - at.y);
+      await pointAt(page, siena);
+      await expectCard(map, 'Siena');
+      await expectCardInside(map);
+      await link.evaluate((a) => a.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
+      await pointAt(page, link);
+      const { x, y } = await middle(link);
+      await Promise.all([page.waitForURL(/^https:\/\/www\.google\.com\/maps\/dir\//), page.mouse.click(x, y)]);
       await context.close();
 
       const plain = await open(browser, info, PLACE, { width });
@@ -322,13 +379,13 @@ for (const width of WIDTHS) {
       });
       await pin(map, 'viewpoint').tap();
       await expectCard(map, 'viewpoint');
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'viewpoint');
       await expectCardInside(map);
       expect(await page.evaluate(() => window.opened), 'opened once').toEqual(['true']);
       await pin(map, 'viewpoint').tap();
       await expectNoCard(map);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(OPENED);
       await expectNoCard(map);
       // A mouse on the same page, after the finger.
       await away(page);
@@ -347,7 +404,7 @@ for (const width of WIDTHS) {
       // Focus alone draws the route and says the time, and opens nothing.
       await expect(map.locator('.map__route')).toHaveText(VOLTERRA_TIME);
       await expect(map.locator('.map__route')).not.toHaveClass(/visually-hidden/);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(OPENED);
       await expectNoCard(map);
       await page.keyboard.press('Enter');
       await expect(cards(map).locator('a.look-maps__link--apple')).toBeFocused();
@@ -361,7 +418,7 @@ for (const width of WIDTHS) {
       await page.keyboard.press('Enter');
       await expect(cards(map).locator('a.look-maps__link--apple')).toBeFocused();
       await away(page);
-      await page.waitForTimeout(LONG_ENOUGH);
+      await page.waitForTimeout(CLOSED);
       await expectCard(map, 'Volterra');
       await expect(cards(map).locator('a.look-maps__link--apple')).toBeFocused();
       await context.close();
@@ -378,7 +435,7 @@ test('focus moved into a card opened by pointing keeps it', async ({ browser }, 
   const link = cards(map).locator('a.look-maps__link--google');
   await link.focus();
   await away(page);
-  await page.waitForTimeout(LONG_ENOUGH);
+  await page.waitForTimeout(CLOSED);
   await expectCard(map, 'Volterra');
   await expect(link).toBeFocused();
   // Escape in a card gives focus back to its pin.
@@ -387,6 +444,33 @@ test('focus moved into a card opened by pointing keeps it', async ({ browser }, 
   await expect(pin(map, 'Volterra')).toBeFocused();
   await context.close();
 });
+
+for (const reducedMotion of ['no-preference', 'reduce']) {
+  test(`focus in a kept card is back after another was pointed at (motion: ${reducedMotion})`, async ({ browser }, info) => {
+    const { context, page, errors } = await open(browser, info, PLUGIN, { reducedMotion });
+    const map = await drawn(page);
+    await page.keyboard.press('Shift');
+    await pin(map, 'Volterra').focus();
+    await page.keyboard.press('Enter');
+    await expect(cards(map).locator('a.look-maps__link--apple')).toBeFocused();
+    const google = cards(map).filter({ hasText: 'Volterra' }).locator('a.look-maps__link--google');
+    await google.focus();
+    await expectCardInside(map);
+    await pointAt(page, pin(map, 'Monteriggioni'));
+    await expectCard(map, 'Monteriggioni');
+    // Its card gone for now, focus waits on the pin; the route is the shown card's.
+    await expect(pin(map, 'Volterra')).toBeFocused();
+    await expect(map.locator('.map__route')).toHaveText(MONTERIGGIONI_TIME);
+    await page.waitForTimeout(CLOSED);
+    await expectCard(map, 'Monteriggioni');
+    await away(page);
+    await expectCard(map, 'Volterra');
+    await expect(google).toBeFocused();
+    await expect(map.locator('.map__route')).toHaveText(VOLTERRA_TIME);
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+}
 
 test('with reduced motion the map jumps to make room for the card', async ({ browser }, info) => {
   const { context, page } = await open(browser, info, PLUGIN, { width: 390, reducedMotion: 'reduce' });
@@ -412,7 +496,7 @@ test("a list's map opens no card on its pins", async ({ browser }, info) => {
   const map = await drawn(page);
   await pointAt(page, pin(map, 'Volterra'));
   await expect(map.locator('.map__route')).toHaveText(VOLTERRA_TIME);
-  await page.waitForTimeout(LONG_ENOUGH);
+  await page.waitForTimeout(OPENED);
   await expectNoCard(map);
   await expect(map.locator('.map__route')).not.toHaveClass(/visually-hidden/);
   await context.close();
