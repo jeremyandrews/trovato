@@ -39,7 +39,7 @@ fn is_safe_jsonb_path(path: &str) -> bool {
 /// recursive CTE, then generates an `IN (...)` clause.
 ///
 /// Config keys:
-/// - `hierarchy_table`: Table containing the hierarchy (e.g. "category_tag_hierarchy")
+/// - `hierarchy_table`: Table containing the hierarchy (default `item_tag_parent`; the old name `category_tag_hierarchy` reads it too)
 /// - `id_column`: Child ID column (e.g. "tag_id")
 /// - `parent_column`: Parent ID column (e.g. "parent_id")
 /// - `expand_descendants`: If true, run recursive CTE to find descendants
@@ -110,7 +110,14 @@ impl FilterHandler for HierarchicalInFilterHandler {
             let hierarchy_table = config
                 .get("hierarchy_table")
                 .and_then(|v| v.as_str())
-                .unwrap_or("category_tag_hierarchy");
+                .unwrap_or("item_tag_parent");
+            // The old table's name (a view since BG11 part 13) reads the
+            // edges it is a view of.
+            let hierarchy_table = if hierarchy_table == "category_tag_hierarchy" {
+                "item_tag_parent"
+            } else {
+                hierarchy_table
+            };
             let id_column = config
                 .get("id_column")
                 .and_then(|v| v.as_str())

@@ -869,7 +869,7 @@ pub async fn check_item_terms(
         .collect();
     let rows: Vec<(Uuid, Option<String>, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT t.id, c.owner_type, c.owner_id FROM category_tag t \
+            "SELECT t.id, c.owner_type, c.owner_id FROM category_tag_rows t \
          JOIN category c ON c.id = t.category_id WHERE t.id = ANY($1){}",
             crate::tenant_scope::sql_filter_tag("t.")
         )))

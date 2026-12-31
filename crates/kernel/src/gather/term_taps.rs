@@ -85,7 +85,7 @@ async fn payload(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<TermEventData
         "SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.tenant_id, \
          ARRAY(SELECT h.parent_id FROM category_tag_hierarchy h \
                WHERE h.tag_id = t.id AND h.parent_id IS NOT NULL ORDER BY h.parent_id) \
-         FROM category_tag t WHERE t.id = $1",
+         FROM category_tag_rows t WHERE t.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
