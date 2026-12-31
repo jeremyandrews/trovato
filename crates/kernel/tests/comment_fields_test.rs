@@ -1890,29 +1890,103 @@ fn a_comment_type_survives_an_export_and_an_import() {
     });
 }
 
-/// Counts the statements sqlx runs.
-struct Statements(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+/// Lists the statements sqlx runs.
+#[derive(Clone, Default)]
+struct Statements(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() == "sqlx::query" {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+/// The text of a statement: whole where the event has it, else its summary.
+#[derive(Default)]
+struct StatementText(String);
+
+impl tracing::field::Visit for StatementText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let text = matches!(field.name(), "summary" | "db.statement");
+        if text && value.len() > self.0.len() {
+            self.0 = value.split_whitespace().collect::<Vec<_>>().join(" ");
         }
     }
 }
 
-/// How many statements a second GET of `uri` runs.
-async fn statements_of(app: &TestApp, cookies: &str, uri: &str) -> usize {
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            let mut text = StatementText::default();
+            event.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+    }
+}
+
+/// The page at `path` of `site` and the statements a GET of it runs with every
+/// cache of the server empty.
+///
+/// Empty, because a cache one of the two compared reads finds full and the other
+/// does not is one statement more for the other: an account made by any other
+/// test clears every server's users, and a permission is read again after a
+/// minute. The app hears no other test's clears ([`common::own_site`]), and those
+/// of the caches the whole process shares find nothing to clear.
+async fn read_cold(
+    site: &common::own_site::OwnSite,
+    cookies: &str,
+    path: &str,
+) -> (String, Vec<String>) {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
+    let app = common::own_site::host_app();
     common::scoped_subscribers_see_every_callsite();
-    common::settle_cache_generations().await;
-    page(app, cookies, uri).await;
-    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(Statements(count.clone()));
-    let answer = get(app, cookies, uri).with_subscriber(subscriber).await;
-    assert_eq!(answer.status, StatusCode::OK);
-    count.load(std::sync::atomic::Ordering::SeqCst)
+    app.state.clear_local_caches().await;
+    let statements = Statements::default();
+    let subscriber = tracing_subscriber::registry().with(statements.clone());
+    let answer = app
+        .request_with_cookies(site.get(path), cookies)
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK, "GET {path}");
+    let bytes = to_bytes(answer.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    let run = statements.0.lock().unwrap().clone();
+    (String::from_utf8_lossy(&bytes).into_owned(), run)
+}
+
+/// The cookies of a new account of `site` that holds what a commenter does.
+async fn commenter_of(site: &common::own_site::OwnSite) -> String {
+    let app = common::own_site::host_app();
+    let (name, password) = (common::owned_name("bg11p10-many"), "test-password-123");
+    app.create_test_user(&name, password, &format!("{name}@example.com"))
+        .await;
+    sqlx::query("UPDATE users SET tenant_id = $2 WHERE name = $1")
+        .bind(&name)
+        .bind(site.tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id, permission) SELECT r.id, p FROM roles r, \
+         unnest($2::text[]) AS p WHERE r.tenant_id = $1 AND r.machine_name = 'authenticated' \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(site.tenant)
+    .bind(COMMENTER)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    app.state.clear_local_caches().await;
+    let login = Request::post("/user/login/json")
+        .header(header::HOST, &site.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", common::test_ip_for(&name))
+        .body(Body::from(
+            json!({ "username": name, "password": password }).to_string(),
+        ))
+        .unwrap();
+    let response = app.request(login).await;
+    assert_eq!(response.status(), StatusCode::OK, "sign in on the site");
+    common::extract_cookies(&response)
 }
 
 /// A page of 50 comments with fields, one of them a link to another item, runs
@@ -1920,18 +1994,21 @@ async fn statements_of(app: &TestApp, cookies: &str, uri: &str) -> usize {
 #[test]
 fn a_page_of_fifty_comments_reads_as_often_as_one_of_two() {
     run_test(async {
-        let app = shared_app().await;
+        let app = common::own_site::host_app();
+        let site = common::own_site::own_site("p10many").await;
         let target_type = host_type(app, None).await;
         let link = json!({ "field_name": "about", "field_type": { "RecordReference": target_type },
                            "label": "About", "required": false, "cardinality": 1, "settings": {} });
         let comments = comment_type(app, &[rating(true), text("mood", "Mood"), link]).await;
         let host_name = host_type(app, Some(&comments)).await;
-        let (_, cookies) = account(app, "bg11p10-many", COMMENTER).await;
+        let cookies = commenter_of(&site).await;
         let mut hosts = Vec::new();
         for many in [2, 50] {
-            let host = host_of(app, &host_name, "bg11p10 many").await;
+            let host = site.within(host_of(app, &host_name, "bg11p10 many")).await;
             for n in 0..many {
-                let about = host_of(app, &target_type, &format!("bg11p10 about {n}")).await;
+                let about = site
+                    .within(host_of(app, &target_type, &format!("bg11p10 about {n}")))
+                    .await;
                 let id = common::comments::Seed::new(host, Uuid::nil(), "counted")
                     .store(&app.db)
                     .await;
@@ -1948,12 +2025,21 @@ fn a_page_of_fifty_comments_reads_as_often_as_one_of_two() {
         for uri in ["/item/{id}", "/api/v1/item/{id}/comments"] {
             for cookies in [cookies.as_str(), ""] {
                 let of = |host: Uuid| uri.replace("{id}", &host.to_string());
-                let html = page(app, cookies, &of(hosts[1])).await;
+                let (_, few) = read_cold(&site, cookies, &of(hosts[0])).await;
+                let (html, many) = read_cold(&site, cookies, &of(hosts[1])).await;
                 assert!(html.contains("m49") && html.contains("ating"), "{html}");
-                let few = statements_of(app, cookies, &of(hosts[0])).await;
-                let many = statements_of(app, cookies, &of(hosts[1])).await;
-                assert!(few > 0 || cookies.is_empty(), "the counter sees them");
-                assert!(many <= few, "{uri}: {many} statements for 50, {few} for 2");
+                assert_eq!(
+                    html.contains("id=\"comment_form\""),
+                    uri == "/item/{id}" && !cookies.is_empty(),
+                    "who is signed in is offered the form: {html}"
+                );
+                assert!(!few.is_empty(), "the list sees them");
+                assert!(
+                    many.len() <= few.len(),
+                    "{uri}: {} statements for 50, {} for 2: {many:#?} and {few:#?}",
+                    many.len(),
+                    few.len()
+                );
             }
         }
     });
