@@ -184,6 +184,22 @@ impl PluginTools {
         self.inner.read().tools.keys().cloned().collect()
     }
 
+    /// The names of the live tools of the plugins this host runs that `viewer` may
+    /// call, sorted: what a site's own people may learn of the install's plugins.
+    pub fn names_for(&self, viewer: &crate::tap::UserContext) -> Vec<String> {
+        let inner = self.inner.read();
+        inner
+            .tools
+            .iter()
+            .filter(|(_, (plugin, tool))| {
+                inner.live.contains(plugin)
+                    && crate::plugin::site_plugins::active_here(plugin)
+                    && viewer.can(tool.permission())
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Every dropped declaration, with its reason.
     pub fn rejections(&self) -> Vec<ToolRejection> {
         self.inner.read().rejections.clone()
@@ -506,6 +522,45 @@ mod tests {
         }
         // Alone, it may use the name.
         assert_eq!(PluginTools::from_tap_results(vec![short]).names().len(), 2);
+    }
+
+    /// A site's people learn of the tools of the plugins it runs that they may
+    /// use: not of another site's, a disabled plugin's or one they may not use.
+    #[tokio::test]
+    async fn a_site_is_offered_only_its_own_plugins_tools() {
+        use crate::plugin::site_plugins::{SitePolicy, set_for_tests};
+        use crate::tenant_scope::{Scope, scope};
+        use uuid::Uuid;
+        let (here, elsewhere) = (Uuid::now_v7(), Uuid::now_v7());
+        let names = ["s26_unit_here", "s26_unit_else", "s26_unit_off"];
+        set_for_tests(
+            &names.map(|name| (name, SitePolicy::OperatorAssigned)),
+            &[(here, names[0]), (elsewhere, names[1]), (here, names[2])],
+        );
+        let tools = PluginTools::from_tap_results(
+            names
+                .map(|name| {
+                    let own = [
+                        declaration(&format!("{name}_open"), "access content"),
+                        declaration(&format!("{name}_shut"), "administer it"),
+                    ];
+                    (name.to_string(), serde_json::json!(own).to_string())
+                })
+                .to_vec(),
+        );
+        tools.set_plugin_live(names[2], false);
+        let viewer = crate::tap::UserContext::authenticated(
+            Uuid::now_v7(),
+            vec!["access content".to_string()],
+        );
+        let on = |tenant| Scope {
+            tenant,
+            network_host: false,
+        };
+        let offered = scope(on(here), async { tools.names_for(&viewer) }).await;
+        assert_eq!(offered, ["s26_unit_here_open"]);
+        let offered = scope(on(elsewhere), async { tools.names_for(&viewer) }).await;
+        assert_eq!(offered, ["s26_unit_else_open"]);
     }
 
     #[test]
