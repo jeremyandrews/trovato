@@ -295,6 +295,8 @@ pub async fn for_editing(pool: &PgPool, account: Uuid) -> Result<Option<Uuid>> {
 
 /// The menu links that lead to an account's profile, on the site it is on: by the
 /// profile's own path, by an address of it or by the person's page, `/user/{id}`.
+/// None for an account that has no profile yet, one a server of the release before made
+/// during an upgrade: a link to its page stays then, and leads nowhere.
 pub(crate) struct LinksTo {
     links: Vec<Uuid>,
     site: Option<Uuid>,
