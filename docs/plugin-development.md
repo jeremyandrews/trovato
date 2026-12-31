@@ -357,6 +357,8 @@ files = [
 
 **Forward-only:** Migrations have no rollback mechanism. Each file runs exactly once, tracked in the `plugin_migration` table. Use idempotent SQL patterns (`ON CONFLICT ... DO UPDATE/DO NOTHING`) so migrations are safe to re-run if the tracking state is lost.
 
+**An index on a table that already has rows:** the pending files of a plugin run in one transaction, and a plain `CREATE INDEX` there blocks every write to the table while it is built. Give the index a file of its own whose first line is `-- no-transaction` and whose only statement is `CREATE INDEX CONCURRENTLY <name> ON ...`, without `IF NOT EXISTS`. The files before it are committed first, and it runs with no time limit. A build that is interrupted leaves an invalid index, and the next run stops with an error that prints the command that clears it: run that, then migrate again. A valid index of that name counts as built.
+
 **Gather query field references:** Filter and sort field paths (e.g., `"fields.display_name"`) are not validated against content type definitions at registration time. Double-check that field names in your gather query JSON match the `field_name` values in your `tap_item_info` definitions — a typo will silently produce NULL comparisons at query time.
 
 ### Lightweight record types
@@ -2995,7 +2997,7 @@ the main site) the statement runs exactly as written. What to know:
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
   `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
   as a function, `ts_stat`, `item_search_vector`, `group_stats`,
-  `group_membership_role`, `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
+  `group_membership_role`, `tool_invocation`, `erased_account`, `audit_network_actor`, a write to `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
   CONSTRAINT`, and a write to `item_unique` or `item_reference`.
 
 ### The static search index: queue what you change

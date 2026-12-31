@@ -21,6 +21,7 @@
             <thead>
                 <tr>
                     {{ list::sort_th(label=t(s="Time"), key="time", list=list) }}
+                    {% if names_sites %}<th scope="col">{{ t(s="Site") }}</th>{% endif %}
                     {{ list::sort_th(label=t(s="User"), key="user", list=list) }}
                     {{ list::sort_th(label=t(s="Action"), key="action", list=list) }}
                     {{ list::sort_th(label=t(s="Type"), key="type", list=list) }}
@@ -33,7 +34,8 @@
                 {% for entry in entries %}
                 <tr>
                     <th scope="row" class="log-time">{{ admin_time(ts=entry.created, seconds=true) }}</th>
-                    <td>{% if entry.user_name %}{{ entry.user_name }}{% elif entry.user_id %}{{ entry.user_id }}{% else %}-{% endif %}</td>
+                    {% if names_sites %}<td>{% if entry.site_name %}{{ entry.site_name }}{% else %}{{ t(s="No site") }}{% endif %}</td>{% endif %}
+                    <td>{% if entry.by_network %}{{ t(s="Network administrator") }}{% elif entry.user_name %}{{ entry.user_name }}{% elif entry.user_id %}{{ entry.user_id }}{% else %}-{% endif %}</td>
                     <td>{{ entry.action }}</td>
                     <td>{{ entry.entity_type }}</td>
                     <td>{% if entry.has_page %}<a href="/item/{{ entry.entity_id }}">{{ entry.entity_id }}</a>{% else %}{{ entry.entity_id }}{% endif %}</td>
