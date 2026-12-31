@@ -165,6 +165,10 @@ msgstr ""
 msgid "A few words on how it speaks, for example cheerful and patient."
 msgstr ""
 
+#: templates/script-text.html:159
+msgid "A fixed value"
+msgstr ""
+
 #: plugins/test_plugin_api/src/lib.rs:77
 msgid "A form"
 msgstr ""
@@ -203,6 +207,10 @@ msgstr ""
 
 #: crates/kernel/src/services/menu_edit.rs:435
 msgid "A link with this path is already in this menu."
+msgstr ""
+
+#: crates/kernel/src/content/page_builder.rs:1011
+msgid "A listing in the {label} component is not shown: a page may hold at most {limit} gather listings."
 msgstr ""
 
 #: crates/kernel/src/services/tile_edit.rs:806
@@ -520,12 +528,12 @@ msgid "API tokens"
 msgstr ""
 
 #: templates/looks/_drive_time.html:3
-#: templates/script-text.html:166
+#: templates/script-text.html:176
 msgid "About {time} by car"
 msgstr ""
 
 #: templates/looks/_drive_time.html:3
-#: templates/script-text.html:167
+#: templates/script-text.html:177
 msgid "About {time} by car, {distance} km"
 msgstr ""
 
@@ -751,8 +759,12 @@ msgstr ""
 msgid "Add image style"
 msgstr ""
 
-#: templates/admin/gather-builder.html:107
+#: templates/admin/gather-builder.html:108
 msgid "Add include"
+msgstr ""
+
+#: templates/script-text.html:160
+msgid "Add item"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_language.rs:297
@@ -803,7 +815,7 @@ msgstr ""
 msgid "Add redirect"
 msgstr ""
 
-#: templates/admin/gather-builder.html:59
+#: templates/admin/gather-builder.html:60
 msgid "Add relationship"
 msgstr ""
 
@@ -822,7 +834,7 @@ msgstr ""
 msgid "Add section"
 msgstr ""
 
-#: templates/admin/gather-builder.html:52
+#: templates/admin/gather-builder.html:53
 msgid "Add sort"
 msgstr ""
 
@@ -1128,7 +1140,7 @@ msgstr ""
 msgid "Also copy translations"
 msgstr ""
 
-#: templates/admin/gather-builder.html:92
+#: templates/admin/gather-builder.html:93
 msgid "Also offer every result on one page"
 msgstr ""
 
@@ -1213,6 +1225,10 @@ msgstr ""
 msgid "An image style makes one version of an image: a size, a crop, a format. An image set is a list of widths and formats a page offers a browser, which picks the smallest that fills the space."
 msgstr ""
 
+#: crates/kernel/src/content/page_builder.rs:1018
+msgid "An item in the {label} component is not shown: a page may refer to at most {limit} items."
+msgstr ""
+
 #: templates/admin/site-role-permissions.html:24
 msgid "An owner holds every permission of this site, so there is nothing to change here: that way someone can always manage the site. To let somebody do less, give them another role."
 msgstr ""
@@ -1242,10 +1258,10 @@ msgstr ""
 msgid "Another key to open search"
 msgstr ""
 
-#: crates/kernel/src/routes/gather.rs:2155
-#: crates/kernel/src/routes/gather.rs:2171
-#: crates/kernel/src/routes/gather.rs:2197
-#: crates/kernel/src/routes/gather.rs:2216
+#: crates/kernel/src/routes/gather.rs:2168
+#: crates/kernel/src/routes/gather.rs:2184
+#: crates/kernel/src/routes/gather.rs:2210
+#: crates/kernel/src/routes/gather.rs:2229
 #: templates/admin/redirects.html:27
 msgid "Any"
 msgstr ""
@@ -1292,7 +1308,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_content.rs:72
 #: crates/kernel/src/routes/admin_proposals.rs:210
-#: crates/kernel/src/routes/gather.rs:2271
+#: crates/kernel/src/routes/gather.rs:2284
 #: templates/assistant/conversation.html:75
 #: templates/search.html:60
 msgid "Apply"
@@ -1771,7 +1787,7 @@ msgstr ""
 msgid "Cannot send test email: site email is not configured."
 msgstr ""
 
-#: templates/admin/gather-builder.html:82
+#: templates/admin/gather-builder.html:83
 msgid "Canonical URL"
 msgstr ""
 
@@ -2363,7 +2379,7 @@ msgstr ""
 msgid "Copy it now."
 msgstr ""
 
-#: crates/kernel/src/content/item_service.rs:2244
+#: crates/kernel/src/content/item_service.rs:2282
 msgid "Copy of {title}"
 msgstr ""
 
@@ -2375,7 +2391,7 @@ msgstr ""
 msgid "Correct a comment's subject or text, or change whether it is shown on the site."
 msgstr ""
 
-#: templates/admin/gather-builder.html:87
+#: templates/admin/gather-builder.html:88
 msgid "Count {parameter} from 0 (keeps older links working)"
 msgstr ""
 
@@ -2636,7 +2652,7 @@ msgstr ""
 msgid "Dedupe key"
 msgstr ""
 
-#: crates/kernel/src/routes/gather.rs:2238
+#: crates/kernel/src/routes/gather.rs:2251
 #: templates/admin/languages.html:29
 #: templates/admin/stages.html:19
 msgid "Default"
@@ -3046,7 +3062,7 @@ msgstr ""
 msgid "Dismiss"
 msgstr ""
 
-#: templates/admin/gather-builder.html:64
+#: templates/admin/gather-builder.html:65
 msgid "Display configuration"
 msgstr ""
 
@@ -3162,7 +3178,7 @@ msgstr ""
 msgid "Each change to content rewrites only its own part of the search index. A deleted or unpublished item leaves a freed slot that the next new item reuses; while freed slots are left over they shift ranking slightly, so past this share of a language's slots the whole index is rebuilt densely at the next cron run."
 msgstr ""
 
-#: templates/admin/gather-builder.html:99
+#: templates/admin/gather-builder.html:100
 msgid "Each entry carries the full text, not only the summary"
 msgstr ""
 
@@ -3190,7 +3206,7 @@ msgstr ""
 msgid "Each part holds up to {max_bytes} bytes. A file can span parts. Download every part into the same folder and open the first volume with 7-Zip to extract your files. The manifest lists each file’s starting part. Archives expire after {hours} hours."
 msgstr ""
 
-#: templates/admin/gather-builder.html:72
+#: templates/admin/gather-builder.html:73
 msgid "Each row"
 msgstr ""
 
@@ -3404,7 +3420,7 @@ msgstr ""
 msgid "Embed items again"
 msgstr ""
 
-#: templates/admin/gather-builder.html:78
+#: templates/admin/gather-builder.html:79
 msgid "Empty text"
 msgstr ""
 
@@ -3412,7 +3428,7 @@ msgstr ""
 msgid "Enable RAG context injection"
 msgstr ""
 
-#: templates/admin/gather-builder.html:85
+#: templates/admin/gather-builder.html:86
 msgid "Enable pager"
 msgstr ""
 
@@ -3670,7 +3686,7 @@ msgstr ""
 msgid "Feature"
 msgstr ""
 
-#: templates/admin/gather-builder.html:97
+#: templates/admin/gather-builder.html:98
 msgid "Feed"
 msgstr ""
 
@@ -3692,6 +3708,10 @@ msgstr ""
 
 #: templates/admin/field-access.html:4
 msgid "Field access: {type}"
+msgstr ""
+
+#: templates/script-text.html:163
+msgid "Field for {label}"
 msgstr ""
 
 #: templates/script-text.html:73
@@ -3780,6 +3800,14 @@ msgstr ""
 
 #: templates/admin/field-list.html:26
 msgid "Filter and sort index"
+msgstr ""
+
+#: templates/script-text.html:162
+msgid "Filter by {label}"
+msgstr ""
+
+#: templates/script-text.html:164
+msgid "Filter the listing"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_text_format.rs:348
@@ -3879,7 +3907,7 @@ msgstr ""
 msgid "For new recovery codes or another phone, ask the site's administrator to reset your second factor."
 msgstr ""
 
-#: templates/admin/gather-builder.html:74
+#: templates/admin/gather-builder.html:75
 msgid "For rows drawn through a lens that shows the title: the title's link covers the card, and links to anything else in it still work."
 msgstr ""
 
@@ -3949,6 +3977,10 @@ msgstr ""
 
 #: templates/admin/revision-compare.html:12
 msgid "From the revision of {date} by {author}."
+msgstr ""
+
+#: templates/script-text.html:165
+msgid "From this page's field"
 msgstr ""
 
 #: templates/admin/ai-assistant-scopes.html:14
@@ -4373,7 +4405,7 @@ msgstr ""
 msgid "Include this content type in search"
 msgstr ""
 
-#: templates/admin/gather-builder.html:104
+#: templates/admin/gather-builder.html:105
 msgid "Includes (sub-queries)"
 msgstr ""
 
@@ -4508,6 +4540,10 @@ msgstr ""
 msgid "Italic"
 msgstr ""
 
+#: templates/script-text.html:161
+msgid "Item"
+msgstr ""
+
 #: plugins/trovato_book/src/lib.rs:317
 #: templates/script-text.html:84
 msgid "Item id"
@@ -4539,7 +4575,7 @@ msgid "Items on Live"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:450
-#: templates/admin/gather-builder.html:76
+#: templates/admin/gather-builder.html:77
 msgid "Items per page"
 msgstr ""
 
@@ -4741,7 +4777,7 @@ msgstr ""
 msgid "Layout preview"
 msgstr ""
 
-#: templates/pb/card-grid.html:21
+#: templates/pb/card-grid.html:23
 #: templates/pb/content-feature.html:12
 #: templates/script-text.html:90
 msgid "Learn more"
@@ -4807,7 +4843,7 @@ msgstr ""
 msgid "Let apps register themselves"
 msgstr ""
 
-#: templates/admin/gather-builder.html:90
+#: templates/admin/gather-builder.html:91
 msgid "Lets visitors choose how many results a page shows, beside the filters."
 msgstr ""
 
@@ -4935,7 +4971,7 @@ msgstr ""
 msgid "Load more"
 msgstr ""
 
-#: templates/admin/gather-builder.html:114
+#: templates/admin/gather-builder.html:115
 msgid "Load preview"
 msgstr ""
 
@@ -5099,7 +5135,7 @@ msgstr ""
 msgid "Machine name"
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:584
+#: crates/kernel/src/routes/gather_admin.rs:585
 msgid "Machine name (e.g., \"site.recent_posts\"). Lowercase letters, numbers, dots, colons, hyphens and underscores. Cannot be changed after creation."
 msgstr ""
 
@@ -5173,7 +5209,7 @@ msgid "Manage your passkeys"
 msgstr ""
 
 #: templates/looks/map.html:3
-#: templates/script-text.html:160
+#: templates/script-text.html:170
 msgid "Map"
 msgstr ""
 
@@ -5237,7 +5273,7 @@ msgstr ""
 msgid "Maximum rows"
 msgstr ""
 
-#: templates/admin/gather-builder.html:76
+#: templates/admin/gather-builder.html:77
 msgid "Maximum: 100. Leave blank to use the site's items per page (Site settings)."
 msgstr ""
 
@@ -5505,7 +5541,7 @@ msgstr ""
 msgid "Needs a decision"
 msgstr ""
 
-#: templates/admin/gather-builder.html:105
+#: templates/admin/gather-builder.html:106
 msgid "Nest child query results into parent items. Each include runs a batched sub-query, matching child rows to parent rows by field."
 msgstr ""
 
@@ -5789,7 +5825,7 @@ msgstr ""
 msgid "No mail has been queued yet."
 msgstr ""
 
-#: templates/admin/gather-builder.html:80
+#: templates/admin/gather-builder.html:81
 msgid "No matches text"
 msgstr ""
 
@@ -6179,7 +6215,7 @@ msgstr ""
 msgid "Notify user of new account"
 msgstr ""
 
-#: templates/admin/gather-builder.html:98
+#: templates/admin/gather-builder.html:99
 msgid "Number of items in the feed"
 msgstr ""
 
@@ -6229,7 +6265,7 @@ msgstr ""
 msgid "Off: this server's runner is idle and queued jobs are drained at each cron run."
 msgstr ""
 
-#: templates/admin/gather-builder.html:92
+#: templates/admin/gather-builder.html:93
 msgid "Offered as All while the results fit under the site's limit (Site settings), and as that number when there are more."
 msgstr ""
 
@@ -6481,7 +6517,7 @@ msgstr ""
 msgid "Optional. The owner account's address on this site."
 msgstr ""
 
-#: templates/admin/gather-builder.html:82
+#: templates/admin/gather-builder.html:83
 msgid "Optional. When set, pager links and filter form actions use this URL instead of {path}, for example {example}."
 msgstr ""
 
@@ -6489,7 +6525,7 @@ msgstr ""
 msgid "Or verify with your passkey instead:"
 msgstr ""
 
-#: crates/kernel/src/routes/gather.rs:2249
+#: crates/kernel/src/routes/gather.rs:2262
 msgid "Order"
 msgstr ""
 
@@ -6579,7 +6615,7 @@ msgstr ""
 msgid "Page not found report settings"
 msgstr ""
 
-#: templates/admin/gather-builder.html:91
+#: templates/admin/gather-builder.html:92
 msgid "Page sizes offered"
 msgstr ""
 
@@ -6597,7 +6633,7 @@ msgstr ""
 msgid "Page {page} of {total}"
 msgstr ""
 
-#: templates/admin/gather-builder.html:84
+#: templates/admin/gather-builder.html:85
 msgid "Pager"
 msgstr ""
 
@@ -7234,7 +7270,7 @@ msgstr ""
 msgid "Query"
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:583
+#: crates/kernel/src/routes/gather_admin.rs:584
 msgid "Query ID"
 msgstr ""
 
@@ -7274,7 +7310,7 @@ msgstr ""
 msgid "RAG (Retrieval-Augmented Generation)"
 msgstr ""
 
-#: templates/admin/gather-builder.html:97
+#: templates/admin/gather-builder.html:98
 msgid "RSS and Atom alike. Saving keeps the feed's path and title."
 msgstr ""
 
@@ -7481,7 +7517,7 @@ msgstr ""
 msgid "Related"
 msgstr ""
 
-#: templates/admin/gather-builder.html:56
+#: templates/admin/gather-builder.html:57
 msgid "Relationships (joins)"
 msgstr ""
 
@@ -7779,8 +7815,8 @@ msgstr ""
 msgid "Results below this score are excluded (0.0 = include all, 1.0 = only exact matches)."
 msgstr ""
 
-#: crates/kernel/src/routes/gather.rs:2259
-#: templates/admin/gather-builder.html:90
+#: crates/kernel/src/routes/gather.rs:2272
+#: templates/admin/gather-builder.html:91
 msgid "Results per page"
 msgstr ""
 
@@ -8608,7 +8644,7 @@ msgstr ""
 msgid "Show only on a page showing an item of one of these types. None ticked means every page."
 msgstr ""
 
-#: templates/admin/gather-builder.html:86
+#: templates/admin/gather-builder.html:87
 msgid "Show result count"
 msgstr ""
 
@@ -8652,7 +8688,7 @@ msgstr ""
 msgid "Shown in the header in place of the site's name. PNG, JPEG, GIF or WebP, at most 512 KB and 2000 by 1000 pixels."
 msgstr ""
 
-#: templates/admin/gather-builder.html:80
+#: templates/admin/gather-builder.html:81
 msgid "Shown instead when a visitor's filters match nothing, such as “{example}”."
 msgstr ""
 
@@ -8664,7 +8700,7 @@ msgstr ""
 msgid "Shown to readers in place of your username (item bylines, comments, feeds). Leave blank to show your username."
 msgstr ""
 
-#: templates/admin/gather-builder.html:78
+#: templates/admin/gather-builder.html:79
 msgid "Shown when the query finds nothing, such as “{example}”."
 msgstr ""
 
@@ -8871,7 +8907,7 @@ msgstr ""
 msgid "Something went wrong"
 msgstr ""
 
-#: crates/kernel/src/routes/gather.rs:2239
+#: crates/kernel/src/routes/gather.rs:2252
 #: templates/search.html:53
 msgid "Sort by"
 msgstr ""
@@ -8911,7 +8947,7 @@ msgstr ""
 msgid "Speaker Profiles"
 msgstr ""
 
-#: templates/admin/gather-builder.html:70
+#: templates/admin/gather-builder.html:71
 msgid "Spread"
 msgstr ""
 
@@ -8937,7 +8973,7 @@ msgstr ""
 msgid "Stages and what they will change on Live"
 msgstr ""
 
-#: templates/script-text.html:161
+#: templates/script-text.html:171
 msgid "Start"
 msgstr ""
 
@@ -8962,7 +8998,7 @@ msgstr ""
 msgid "Start writing or click + to add a block..."
 msgstr ""
 
-#: templates/script-text.html:162
+#: templates/script-text.html:172
 msgid "Start: {name}"
 msgstr ""
 
@@ -9180,7 +9216,7 @@ msgstr ""
 msgid "Text for AI assistants"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:898
+#: crates/kernel/src/content/form.rs:914
 #: crates/kernel/src/routes/tile_admin.rs:651
 msgid "Text format"
 msgstr ""
@@ -9455,7 +9491,7 @@ msgid "The mail this site sent and is sending, kept for {days} days."
 msgstr ""
 
 #: templates/looks/map.html:3
-#: templates/script-text.html:170
+#: templates/script-text.html:180
 #: templates/spreads/map.html:25
 msgid "The map's background could not be loaded. The places and their links still work."
 msgstr ""
@@ -9766,7 +9802,7 @@ msgstr ""
 msgid "The visible label above the search box. \"Search\" when blank."
 msgstr ""
 
-#: templates/admin/gather-builder.html:74
+#: templates/admin/gather-builder.html:75
 msgid "The whole card is a link to its item"
 msgstr ""
 
@@ -9782,7 +9818,7 @@ msgstr ""
 msgid "The zone the time zone select starts on for new values. Leave empty for UTC."
 msgstr ""
 
-#: crates/kernel/src/content/page_builder.rs:788
+#: crates/kernel/src/content/page_builder.rs:1182
 #: templates/pb/render-error.html:4
 msgid "The {label} component could not be shown."
 msgstr ""
@@ -9954,7 +9990,7 @@ msgstr ""
 msgid "This format is edited as plain text."
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:652
+#: crates/kernel/src/routes/gather_admin.rs:653
 msgid "This gather uses filter groups or a summary (group_by, aggregates, having, distinct), which this builder cannot show. Saving is off here, because saving would lose them. Change it where it is defined: its config file or the plugin that installs it."
 msgstr ""
 
@@ -10240,6 +10276,10 @@ msgstr ""
 #: templates/admin/reports/mail.html:42
 #: templates/admin/revisions.html:34
 msgid "To"
+msgstr ""
+
+#: templates/admin/gather-builder.html:51
+msgid "To show hand picked items in the order you list them, filter on id with \"in\", list the items, then sort by id with the direction \"In the order listed\"."
 msgstr ""
 
 #: templates/admin/revision-compare.html:17
@@ -10645,7 +10685,7 @@ msgstr ""
 msgid "Untitled"
 msgstr ""
 
-#: templates/admin/gather-builder.html:57
+#: templates/admin/gather-builder.html:58
 msgid "Up to 3 joined relationships, and up to 8 that only check that a matching row exists."
 msgstr ""
 
@@ -10815,6 +10855,10 @@ msgstr ""
 msgid "Value"
 msgstr ""
 
+#: templates/script-text.html:166
+msgid "Value for {label}"
+msgstr ""
+
 #: templates/user/recover.html:40
 msgid "Verify"
 msgstr ""
@@ -10895,7 +10939,7 @@ msgid "Warning"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:311
-#: crates/kernel/src/routes/gather_admin.rs:651
+#: crates/kernel/src/routes/gather_admin.rs:652
 #: templates/admin/config/site.html:20
 #: templates/admin/elements/content-lock.html:11
 #: templates/admin/gather-builder.html:27
@@ -11192,7 +11236,7 @@ msgstr ""
 msgid "Who:"
 msgstr ""
 
-#: templates/admin/gather-builder.html:91
+#: templates/admin/gather-builder.html:92
 msgid "Whole numbers separated by commas, such as {example}. Leave blank to offer none."
 msgstr ""
 
@@ -11286,7 +11330,7 @@ msgstr ""
 msgid "You"
 msgstr ""
 
-#: crates/kernel/src/routes/helpers.rs:1295
+#: crates/kernel/src/routes/helpers.rs:1296
 msgid "You are not authorized to access this page."
 msgstr ""
 
@@ -11534,13 +11578,13 @@ msgid "Zoom"
 msgstr ""
 
 #: templates/looks/map.html:3
-#: templates/script-text.html:168
+#: templates/script-text.html:178
 #: templates/spreads/map.html:25
 msgid "Zoom in"
 msgstr ""
 
 #: templates/looks/map.html:3
-#: templates/script-text.html:169
+#: templates/script-text.html:179
 #: templates/spreads/map.html:25
 msgid "Zoom out"
 msgstr ""
@@ -12370,12 +12414,12 @@ msgid "{filename} ({type})"
 msgstr ""
 
 #: templates/looks/_drive_time.html:2
-#: templates/script-text.html:164
+#: templates/script-text.html:174
 msgid "{hours} h"
 msgstr ""
 
 #: templates/looks/_drive_time.html:2
-#: templates/script-text.html:165
+#: templates/script-text.html:175
 msgid "{hours} h {minutes} min"
 msgstr ""
 
@@ -12406,6 +12450,14 @@ msgstr ""
 
 #: templates/script-text.html:155
 msgid "{label}: alt text"
+msgstr ""
+
+#: templates/script-text.html:167
+msgid "{label}: content type"
+msgstr ""
+
+#: templates/script-text.html:168
+msgid "{label}: gather"
 msgstr ""
 
 #: templates/script-text.html:156
@@ -12443,7 +12495,7 @@ msgid "{menu} still has {count} link, on this stage: {stages}. It is also shown 
 msgstr ""
 
 #: templates/looks/_drive_time.html:2
-#: templates/script-text.html:163
+#: templates/script-text.html:173
 msgid "{minutes} min"
 msgstr ""
 
@@ -12655,7 +12707,7 @@ msgid "© {site}. Powered by Trovato."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:449
-#: templates/script-text.html:159
+#: templates/script-text.html:169
 msgid "— None —"
 msgstr ""
 
