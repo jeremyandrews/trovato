@@ -1007,7 +1007,7 @@ sites, do this before you run any script again, **also when a site still has its
    of the group type `translation`, and its place on every list that has `translation`.
    It says on which sites. A site that always had a type of that name is one of them.
 3. Run the rename script for the name that is left, with its site, or with none where
-   several sites have that name. Where a group type of a site's own is still printed, run
+   several sites have that name or still have a type `translation`: those get one name. Where a group type of a site's own is still printed, run
    it for that site too.
 4. Run `trovato cache clear`, when the site is running.
 

@@ -22,6 +22,7 @@ DECLARE
     old CONSTANT TEXT := current_setting('copy.old');
     new CONSTANT TEXT := current_setting('copy.new');
     made BIGINT;
+    own  BOOLEAN;  -- a site has a group type of the new name for itself
     listed BIGINT;
     whose TEXT;
 BEGIN
@@ -37,14 +38,15 @@ BEGIN
         UNION ALL
         SELECT 'the site "' || s.machine_name || '"' FROM site_item_type t JOIN tenant s ON s.id = t.tenant_id
             WHERE t.type = new AND COALESCE(to_jsonb(t) ->> 'kind', 'content') = 'content') o(w);
-    IF whose IS NULL OR new IN ('translation', 'profile') THEN
+    IF new IN ('translation', 'profile') THEN
+        RAISE EXCEPTION '"%" is the name of a type of the kernel''s own', new;
+    END IF;
+    IF whose IS NULL THEN
         RAISE EXCEPTION 'no site has a type of its own named "%"', new;
     END IF;
-    IF EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
-       AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = new AND tenant_id IS NOT NULL) THEN
-        RAISE EXCEPTION 'a site has a group type of its own named "%", so there can be no copy of that name for the others', new
-            USING HINT = 'Its groups on another site have no rules until that group type, or the item type there, has another name. Nothing was changed.';
-    END IF;
+    -- Then the network can have none of that name, and each other site with the type
+    -- gets a copy for itself.
+    own := EXISTS (SELECT 1 FROM group_type WHERE machine_name = new AND tenant_id IS NOT NULL);
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
             SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
             FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
@@ -53,14 +55,24 @@ BEGIN
           AND NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new));
     GET DIAGNOSTICS listed = ROW_COUNT;
     INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id)
-        SELECT new, label, config, created, changed, tenant_id
-        FROM group_type WHERE machine_name = old AND tenant_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM group_type WHERE machine_name = new);
+        SELECT new, g.label, g.config, g.created, g.changed, s.id
+        FROM group_type g
+        JOIN (SELECT NULL::uuid WHERE NOT own
+              UNION ALL
+              SELECT t.id FROM tenant t WHERE own AND EXISTS (
+                  SELECT 1 FROM site_item_type i WHERE i.tenant_id = t.id AND i.type = new
+                  UNION ALL
+                  SELECT 1 FROM item_type i WHERE i.type = new)) s(id)
+            ON NOT EXISTS (SELECT 1 FROM group_type o WHERE o.machine_name = new
+                           AND (o.tenant_id IS NULL OR o.tenant_id = s.id))
+        WHERE g.machine_name = old AND g.tenant_id IS NULL;
     GET DIAGNOSTICS made = ROW_COUNT;
     IF made + listed = 0 THEN
         RAISE EXCEPTION 'no group type of the network has or lists "%" and not "%" too', old, new;
     END IF;
-    IF made = 1 THEN
+    IF made > 0 AND own THEN
+        RAISE NOTICE 'a site has a group type "%" of its own, so % other(s) with the type got one each', new, made;
+    ELSIF made > 0 THEN
         RAISE NOTICE 'the group type "%" governs every item of that type now, on %', new, whose;
     END IF;
     IF listed > 0 THEN

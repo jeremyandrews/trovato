@@ -27,7 +27,8 @@ BEGIN;
 SET LOCAL rename.old = 'translation';
 -- The type's new machine name: lower case letters, digits and underscores, at
 -- most 32 characters, not in use. And whose type it is: '' for the main site's,
--- with every copy other sites have of it, or the machine name of the site.
+-- with every copy other sites have of it, or for the types of every site at once, or
+-- the machine name of the site.
 SET LOCAL rename.new = 'article_translation';
 SET LOCAL rename.site = '';
 
@@ -44,6 +45,8 @@ DECLARE
         SELECT 1 FROM item_type t WHERE type = old AND to_jsonb(t) ->> 'kind' <> 'content');
     old_here BOOLEAN;  -- the type has its old name here
     left_behind BOOLEAN;  -- it has the new one, and a group type has or lists the old one
+    theirs UUID[];  -- the sites whose own group types go with the type renamed here
+    m    BIGINT;
     whose TEXT;
     several BOOLEAN;
     waiting TEXT[];  -- the group types that go on listing the old name
@@ -57,6 +60,11 @@ BEGIN
     IF of <> '' THEN
         SELECT id INTO STRICT site FROM tenant WHERE machine_name = of;
     END IF;
+    -- One that has the type under another new name keeps its group type for that.
+    SELECT COALESCE(array_agg(t.id), '{}') INTO theirs FROM tenant t WHERE t.id = site OR (site IS NULL AND EXISTS (
+        SELECT 1 FROM item_type WHERE type = new OR (type = old AND NOT kernels)
+        UNION ALL
+        SELECT 1 FROM site_item_type s WHERE s.tenant_id = t.id AND (s.type = new OR (s.type = old AND NOT kernels))));
     old_here := NOT kernels AND (
         EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND (site IS NULL OR tenant_id = site))
         OR (site IS NULL AND EXISTS (SELECT 1 FROM item_type WHERE type = old)));
@@ -68,7 +76,7 @@ BEGIN
        AND ((NOT kernels AND EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND tenant_id <> site))
             OR (NOT kernels AND EXISTS (SELECT 1 FROM item_type WHERE type = old))) THEN
         RAISE EXCEPTION 'the group type "%" is the network''s and governs the groups of other sites too: renamed for the site "%" alone, its groups there or those of the others would lose their rules', old, of
-            USING HINT = 'Rename or delete the type of that name on the other sites by hand first, with their groups in mind; nothing was changed.';
+            USING HINT = 'Run this with nothing between the quotes of the site''s line: it gives the types of that name on every site the one new name, and the group type with them. Nothing was changed.';
     END IF;
     -- And it would come over the groups of a site that has a type of the new name.
     IF site IS NOT NULL
@@ -92,7 +100,7 @@ BEGIN
         JOIN item i ON i.tenant_id = COALESCE(g.tenant_id, i.tenant_id) AND i.type <> old
         JOIN (SELECT id, machine_name, id = '0193a5a0-0001-7000-8000-000000000001' FROM tenant) t(id, machine_name, is_main)
             ON t.id = i.tenant_id
-        WHERE g.machine_name = old AND (site IS NULL OR g.tenant_id IS NULL OR g.tenant_id = site)
+        WHERE g.machine_name = old AND (g.tenant_id IS NULL OR g.tenant_id = ANY (theirs))
           AND EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
           AND NOT EXISTS (SELECT 1 FROM group_type o WHERE o.machine_name = i.type
                           AND (o.tenant_id IS NULL OR o.tenant_id = i.tenant_id));
@@ -108,12 +116,12 @@ BEGIN
         AND (EXISTS (SELECT 1 FROM site_item_type WHERE type = new AND (site IS NULL OR tenant_id = site))
              OR (site IS NULL AND EXISTS (SELECT 1 FROM item_type WHERE type = new)))
         AND EXISTS (SELECT 1 FROM group_type
-                    WHERE (site IS NULL OR tenant_id IS NULL OR tenant_id = site)
+                    WHERE (tenant_id IS NULL OR tenant_id = ANY (theirs))
                       AND (machine_name = old
                            OR (config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
                                -- The network's lists both names while another
                                -- site has a type of the old one.
-                               AND (site IS NULL OR tenant_id = site
+                               AND (site IS NULL OR tenant_id = ANY (theirs)
                                     OR NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new))
                                     OR kernels
                                     OR NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old
@@ -122,13 +130,13 @@ BEGIN
         RAISE EXCEPTION 'there is no type "%" to rename here, and no group type left to put right', old;
     END IF;
     IF EXISTS (SELECT 1 FROM group_type
-               WHERE machine_name = new AND (site IS NULL OR tenant_id IS NULL OR tenant_id = site))
+               WHERE machine_name = new AND (tenant_id IS NULL OR tenant_id = ANY (theirs)))
        AND (old_here OR EXISTS (SELECT 1 FROM group_type WHERE machine_name = old
-                                AND (site IS NULL OR tenant_id IS NULL OR tenant_id = site))) THEN
+                                AND (tenant_id IS NULL OR tenant_id = ANY (theirs)))) THEN
         RAISE EXCEPTION 'there is a group type named "%" already', new;
     END IF;
     UPDATE group_type SET machine_name = new
-        WHERE machine_name = old AND (site IS NULL OR tenant_id IS NULL OR tenant_id = site);
+        WHERE machine_name = old AND (tenant_id IS NULL OR tenant_id = ANY (theirs));
 
     IF old_here THEN
         IF EXISTS (SELECT 1 FROM item_type WHERE type = new)
@@ -149,6 +157,8 @@ BEGIN
             CREATE TEMP TABLE renamed_copies ON COMMIT DROP AS SELECT * FROM site_item_type WHERE type = old;
             UPDATE renamed_copies SET type = new;
             INSERT INTO site_item_type SELECT * FROM renamed_copies;
+            GET DIAGNOSTICS m = ROW_COUNT;
+            n := n + m;
         ELSE
             CREATE TEMP TABLE renamed ON COMMIT DROP AS
                 SELECT * FROM site_item_type WHERE type = old AND tenant_id = site;
@@ -156,7 +166,7 @@ BEGIN
             INSERT INTO site_item_type SELECT * FROM renamed;
             GET DIAGNOSTICS n = ROW_COUNT;
         END IF;
-        IF n <> 1 THEN
+        IF n = 0 THEN
             RAISE EXCEPTION 'there is no type "%" to rename here', old;
         END IF;
         UPDATE item SET type = new WHERE type = old AND (site IS NULL OR tenant_id = site);
@@ -272,8 +282,8 @@ BEGIN
                OR NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new))))
         WHERE config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
           AND (tenant_id IS NOT NULL OR machine_name <> ALL (COALESCE(waiting, '{}')))
-          AND (site IS NULL OR tenant_id = site
-               OR (tenant_id IS NULL AND (kernels OR NOT EXISTS (
+          AND (tenant_id = ANY (theirs)
+               OR (tenant_id IS NULL AND (site IS NULL OR kernels OR NOT EXISTS (
                    SELECT 1 FROM site_item_type WHERE type = old
                    UNION ALL SELECT 1 FROM item_type WHERE type = old))));
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (

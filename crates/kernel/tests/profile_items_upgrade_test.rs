@@ -1204,13 +1204,98 @@ fn a_site_renamed_before_the_others_keeps_its_group_type() {
     });
 }
 
+/// Two sites still have a type `translation` beside one renamed before: neither can
+/// have the group type of the network alone, and the script says what can be done,
+/// which gives both one name.
+#[test]
+fn types_left_on_several_sites_are_renamed_at_once() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "translation", "page")).await;
+        for site in [one, two] {
+            run(db, &a_type(Some(site), "translation")).await;
+            run(db, &a_group(site, "translation", "page")).await;
+        }
+        run(db, &a_type(Some(one), "people")).await;
+        run(db, &copy_for("people")).await;
+        let (_, hint) = refusal(db, &rename("translation", "members", "two")).await;
+        assert!(hint.contains("nothing between the quotes"), "{hint}");
+        run(db, &rename("translation", "members", "")).await;
+        let types = "SELECT type FROM site_item_type ORDER BY tenant_id, type";
+        assert_eq!(texts(db, types).await, ["members", "people", "members"]);
+        let groups = "SELECT DISTINCT type FROM item WHERE type <> 'page'";
+        assert_eq!(texts(db, groups).await, ["members"]);
+        let group_types = "SELECT machine_name FROM group_type ORDER BY 1";
+        assert_eq!(texts(db, group_types).await, ["members", "people"]);
+        assert!(texts(db, &check_query("translation")).await.is_empty());
+    });
+}
+
+/// A site whose type got another name than the rest keeps its own group type, and
+/// its own list, for that name when the rest are done at once: the query goes on
+/// printing it until the script is run for the site.
+#[test]
+fn a_sites_own_group_type_does_not_go_with_the_types_of_others() {
+    for filled in [false, true] {
+        run_test(async move {
+            let (scratch, one, two) = two_sites(TRANSLATIONS).await;
+            let db = scratch.pool();
+            run(db, &a_group_type(None, "club", "translation")).await;
+            run(db, &a_group_type(Some(one), "translation", "page")).await;
+            run(db, &a_group_type(Some(one), "team", "translation")).await;
+            run(db, &a_type(Some(one), "people")).await;
+            run(db, &a_type(Some(two), "members")).await;
+            if filled {
+                run(db, &a_group(one, "people", "page")).await;
+            }
+            run(db, &copy_for("people")).await;
+            run(db, &rename("translation", "members", "")).await;
+            let open = texts(db, &check_query("translation")).await.join("\n");
+            assert!(open.contains("translation"), "{open}");
+            run(db, &rename("translation", "people", "one")).await;
+            let group_types = "SELECT machine_name FROM group_type ORDER BY 1";
+            assert_eq!(texts(db, group_types).await, ["club", "people", "team"]);
+            assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+            let team = texts(db, &LISTED.replace("club", "team")).await;
+            assert_eq!(team, ["people"]);
+            assert!(texts(db, &check_query("translation")).await.is_empty());
+        });
+    }
+}
+
+/// Where a site has a group type of the new name for itself, the network can have
+/// none: the other sites with the type each get a copy, and that site keeps its own.
+#[test]
+fn a_copy_leaves_a_sites_own_group_type_of_the_name() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "translation", "page")).await;
+        run(db, &a_group_type(None, "club", "translation")).await;
+        run(db, &a_group_type(Some(two), "people", "tile_like")).await;
+        for site in [one, two] {
+            run(db, &a_type(Some(site), "people")).await;
+            run(db, &a_group(site, "people", "page")).await;
+        }
+        run(db, &a_type(Some(one), "members")).await;
+        run(db, &copy_for("people")).await;
+        run(db, &rename("translation", "members", "one")).await;
+        let held = "SELECT t.machine_name || ' ' || (g.config #>> '{content_types,0,item_type}') \
+                    FROM group_type g JOIN tenant t ON t.id = g.tenant_id \
+                    WHERE g.machine_name = 'people' ORDER BY 1";
+        assert_eq!(texts(db, held).await, ["one page", "two tile_like"]);
+        assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+    });
+}
+
 /// The script that copies takes no name that would leave groups without rules
 /// unnoticed: one no type has, and the kernel's own. Nor does it do a thing twice,
-/// or where nothing has the old name, or a site has the new one for itself.
+/// or where nothing has the old name.
 #[test]
 fn a_group_type_is_copied_for_a_type_there_is_and_once() {
     run_test(async {
-        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
+        let (scratch, one, _) = two_sites(TRANSLATIONS).await;
         let db = scratch.pool();
         run(db, &a_type(Some(one), "members")).await;
         let none = "no group type of the network";
@@ -1222,16 +1307,14 @@ fn a_group_type_is_copied_for_a_type_there_is_and_once() {
         };
         refused("members", none).await;
         run(db, &a_group_type(None, "translation", "page")).await;
-        for name in ["memebers", "translation", "profile", "comment", "Members"] {
+        for name in ["memebers", "comment", "Members"] {
             refused(name, "no site has a type of its own").await;
+        }
+        for name in ["translation", "profile"] {
+            refused(name, "the kernel's own").await;
         }
         run(db, &copy_for("members")).await;
         refused("members", none).await;
-        // A site's own group type of the name is no copy for the others.
-        run(db, &a_type(Some(one), "people")).await;
-        run(db, &a_group_type(Some(two), "people", "page")).await;
-        run(db, &a_group_type(None, "club", "translation")).await;
-        refused("people", "a site has a group type of its own").await;
     });
 }
 
