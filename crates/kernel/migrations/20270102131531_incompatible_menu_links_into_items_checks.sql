@@ -6,28 +6,37 @@
 -- stage, with its text, its dates, the place the first file planned for it and
 -- one revision. Then it drops the table with its triggers and what only the move
 -- used, and gives the items the rules the table had.
+
+-- The move has just made these rows. Without their numbers the planner takes the
+-- links for a few and compares each with all.
+ANALYZE item;
+ANALYZE item_revision;
+
 DO $$
 DECLARE
     wrong RECORD;
 BEGIN
-    SELECT b.machine_name AS site, count(*) AS links, count(done.id) AS moved,
-           min(l.id::text) FILTER (WHERE done.id IS NULL) AS example
+    -- Joined by the ids alone, so that the planner hashes them: a comparison of the
+    -- rows in the join made it read every item for every link.
+    SELECT s.site, count(*) AS links, count(*) FILTER (WHERE s.done) AS moved,
+           min(s.id::text) FILTER (WHERE NOT s.done) AS example
     INTO wrong
-    FROM menu_link l
-    JOIN tenant b ON b.id = l.tenant_id
-    LEFT JOIN LATERAL (
-        SELECT i.id
-        FROM menu_link_move m
-        JOIN item i ON i.id = m.id AND i.kind = 7
-        WHERE m.id = l.id
-          AND (i.tenant_id, i.type, i.title, i.created, i.changed, i.stage_id, i.menu_name, i.status, i.fields)
-              = (l.tenant_id, 'menu_link', l.title, l.created, l.changed, l.stage_id, l.menu_name, m.status, m.fields)
-          AND (SELECT array_agg(r.id) FROM item_revision r WHERE r.item_id = i.id)
-              = ARRAY[i.current_revision_id]
-    ) done ON TRUE
-    GROUP BY b.machine_name
-    HAVING count(*) <> count(done.id)
-    ORDER BY b.machine_name LIMIT 1;
+    FROM (
+        SELECT b.machine_name AS site, l.id,
+               COALESCE(
+                   (i.tenant_id, i.type, i.title, i.created, i.changed, i.stage_id, i.menu_name, i.status, i.fields)
+                   = (l.tenant_id, 'menu_link', l.title, l.created, l.changed, l.stage_id, l.menu_name, m.status, m.fields)
+                   AND (SELECT array_agg(r.id) FROM item_revision r WHERE r.item_id = i.id)
+                       = ARRAY[i.current_revision_id],
+                   FALSE) AS done
+        FROM menu_link l
+        JOIN tenant b ON b.id = l.tenant_id
+        LEFT JOIN menu_link_move m ON m.id = l.id
+        LEFT JOIN item i ON i.id = l.id AND i.kind = 7
+    ) s
+    GROUP BY s.site
+    HAVING count(*) <> count(*) FILTER (WHERE s.done)
+    ORDER BY s.site LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'the site % has % menu link(s), and % of them are items as they were: % is not',
             wrong.site, wrong.links, wrong.moved, wrong.example

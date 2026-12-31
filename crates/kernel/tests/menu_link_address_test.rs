@@ -31,7 +31,9 @@ use trovato_kernel::models::language::{CreateLanguage, Language};
 use trovato_kernel::models::menu_link::{CreateMenuLink, MenuLink};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::url_alias::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
-use trovato_kernel::models::{CreateItem, Item, UpdateItem};
+use trovato_kernel::models::{
+    Category, CreateCategory, CreateItem, CreateTag, Item, Tag, UpdateItem,
+};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -53,6 +55,18 @@ async fn apart() -> sqlx::PgConnection {
         .connect()
         .await
         .expect("connect apart from the app")
+}
+
+/// The turn of a test that changes the default language, or that looks for the one
+/// write waiting for a menu while it does: a change asks for the menus of every site,
+/// in another process too. It ends with the connection.
+async fn languages_turn() -> sqlx::PgConnection {
+    let mut turn = apart().await;
+    sqlx::query("SELECT pg_advisory_lock(hashtext('menu_link_address_test: default language'))")
+        .execute(&mut turn)
+        .await
+        .expect("a turn with the default language");
+    turn
 }
 
 async fn site(label: &str) -> Arc<Site> {
@@ -498,6 +512,7 @@ fn a_shared_address_leads_to_one_page_and_only_its_delete_takes_the_link() {
 fn another_default_language_leads_a_shared_address_elsewhere() {
     run_test(async {
         let site = site("bg15u-default").await;
+        let _turn = languages_turn().await;
         let english = site.page("/shared").await;
         let italian = site.page_by(site.owner, LIVE_STAGE_ID).await;
         site.alias(italian, "/shared", "it", LIVE_STAGE_ID).await;
@@ -534,6 +549,7 @@ fn another_default_language_leads_a_shared_address_elsewhere() {
 fn a_language_stored_as_the_default_leads_a_shared_address_elsewhere() {
     run_test(async {
         let site = site("bg15u-new-default").await;
+        let _turn = languages_turn().await;
         let english = site.page("/shared").await;
         let italian = site.page_by(site.owner, LIVE_STAGE_ID).await;
         site.alias(italian, "/shared", "it", LIVE_STAGE_ID).await;
@@ -740,6 +756,16 @@ async fn waits_for_the_menu_without_the_page<F>(site: &Arc<Site>, page: Uuid, wr
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let share = "SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE NOWAIT";
+    waits_for_the_menu_without(site, share, page, write).await;
+}
+
+/// [`waits_for_the_menu_without_the_page`] with the next lock of the save it stands
+/// for: `share` takes it, of the row `id`.
+async fn waits_for_the_menu_without<F>(site: &Arc<Site>, share: &'static str, id: Uuid, write: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let pool = &host_app().db;
     let mut link = apart().await;
     let mut link = link.begin().await.unwrap();
@@ -766,13 +792,10 @@ where
         assert!(!write.is_finished(), "it changes the menu's links unlocked");
         tokio::task::yield_now().await;
     }
-    let page_is_free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE NOWAIT")
-        .bind(page)
-        .execute(&mut *link)
-        .await;
+    let is_free = sqlx::query(share).bind(id).execute(&mut *link).await;
     link.rollback().await.unwrap();
     write.await.expect("the write ends");
-    page_is_free.expect("the page is locked by a write that waits for the menu");
+    is_free.expect("the row is locked by a write that waits for the menu");
 }
 
 /// Run `write`, which changes the links of the menu `side`, while another
@@ -1176,13 +1199,60 @@ fn an_undo_waits_for_the_menus_of_its_links_before_it_puts_an_item_back() {
 }
 
 #[test]
-fn an_erasure_waits_for_the_menus_before_it_holds_the_account() {
+fn a_deleted_category_waits_for_the_menus_of_all_its_tags_before_it_holds_one() {
+    run_test(async {
+        let site = site("bg15u-lock-category").await;
+        let category = format!("bg15u_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let pool = &host_app().db;
+        let input: CreateCategory =
+            serde_json::from_value(json!({ "id": category, "label": "Topics" })).unwrap();
+        site.own
+            .within(Category::create(pool, input))
+            .await
+            .expect("create the category");
+        let mut tags = Vec::new();
+        for label in ["First", "Second"] {
+            let input: CreateTag =
+                serde_json::from_value(json!({ "category_id": category, "label": label })).unwrap();
+            let tag = site
+                .own
+                .within(Tag::create(pool, input))
+                .await
+                .expect("create the tag");
+            tags.push(tag.id);
+        }
+        tags.sort();
+        // Only the tag that goes last is in the menu.
+        let link = site
+            .link(&format!("/item/{}", tags[1]), LIVE_STAGE_ID)
+            .await;
+        let of = Arc::clone(&site);
+        let delete = async move {
+            let deleted = of
+                .own
+                .within(Category::delete(&host_app().db, &category))
+                .await
+                .expect("delete the category");
+            assert!(deleted);
+        };
+        waits_for_the_menu_first(&site, delete).await;
+        assert!(!is_there(link).await);
+        assert!(!is_there(tags[0]).await && !is_there(tags[1]).await);
+    });
+}
+
+/// An erasure holds no menu while the plugins are told of it, since one may change a
+/// link then: it asks for the menus with the account held. Not against a new item of
+/// the account's, though, whose writer may hold a menu and ask for a share of it.
+#[test]
+fn an_erasure_waits_for_the_menus_and_leaves_the_account_to_a_new_link() {
     run_test(async {
         let site = site("bg15u-lock-account").await;
         let account = account(&site).await;
         let page = site.page_by(account, LIVE_STAGE_ID).await;
         site.link(&format!("/item/{page}"), LIVE_STAGE_ID).await;
-        waits_for_the_menu_first(&site, erase(account)).await;
+        let share = "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE NOWAIT";
+        waits_for_the_menu_without(&site, share, account, erase(account)).await;
     });
 }
 
@@ -1193,6 +1263,7 @@ fn an_erasure_waits_for_the_menus_before_it_holds_the_account() {
 fn another_default_language_waits_for_the_menus_before_it_holds_a_language() {
     run_test(async {
         let site = site("bg15u-lock-default").await;
+        let _turn = languages_turn().await;
         let english = site.page("/shared").await;
         let italian = site.page_by(site.owner, LIVE_STAGE_ID).await;
         site.alias(italian, "/shared", "it", LIVE_STAGE_ID).await;

@@ -86,9 +86,11 @@ menu is drawn by the address, and a delete asks `menu_link_page`, which reads th
 it may change first, then its items: the save of a link, which takes a share of its
 page's row, a new page with an address, the save of a page's address or stage, the
 address screens, the imports of addresses, a publish and its undo, the discard of a
-staged item, the erasure of an account, and a change of the default language
-(`menu_link_store::hold_menus_of_links_to`). A page saved with the address it has
-changes no link and waits for no menu.
+staged item, the delete of a category with its tags, the erasure of an account, and a
+change of the default language (`menu_link_store::hold_menus_of_links_to`). An erasure
+tells the plugins first, then locks the menus, and only then shuts the account to new
+items, whose writers may hold a menu. A page saved with the address it has changes no
+link and waits for no menu.
 
 A plugin's own SQL on `url_alias` cannot be ordered so: its statement locks the address
 first, and the trigger asks for the menus after it. When a save of a link of the same

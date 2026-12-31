@@ -968,6 +968,10 @@ pub(crate) async fn delete_tag_items(
         .fetch_all(&mut *tx)
         .await
         .context("failed to read the category's tags")?;
+        // The menus of every link that goes with a tag, before the first tag's row: a
+        // save of a link holds its menu when it takes a share of its tag's.
+        let ids: Vec<Uuid> = of_category.iter().map(|(id, _)| *id).collect();
+        crate::models::menu_link_store::hold_menus_of_links_to(&mut tx, &ids, &[], &[]).await?;
         tags.extend(of_category.into_iter().map(|(id, tenant)| {
             let scope = crate::tenant_scope::Scope {
                 tenant,
