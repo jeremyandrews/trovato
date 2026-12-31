@@ -598,7 +598,10 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(columns, 2, "the id and the time, nothing else");
+        assert_eq!(
+            columns, 3,
+            "the id, the time and the account's site, nothing else"
+        );
 
         // A restore from a backup taken before the deletion: the account and
         // one of its items are back.
@@ -856,7 +859,18 @@ fn a_sites_revisions_expire_only_as_its_system_role_allows() {
         .await
         .unwrap();
         trovato_kernel::services::system_account::clear_cached_tenant(tenant);
+        common::ensure_plugin_tables(app, "trovato_audit_log");
+        app.ensure_plugin_enabled("trovato_audit_log").await;
         app.state.items().enforce_retention(now).await.unwrap();
         assert!(!alive().await, "granted, the revision goes");
+        let sites: Vec<Option<uuid::Uuid>> = sqlx::query_scalar(
+            "SELECT tenant_id FROM audit_log \
+             WHERE action = 'delete_revision' AND entity_id = $1",
+        )
+        .bind(item.to_string())
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(sites, [Some(tenant)], "in the item's site's own trail");
     });
 }

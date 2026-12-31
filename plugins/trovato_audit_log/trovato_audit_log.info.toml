@@ -17,6 +17,8 @@ weight = 0
 files = [
     "migrations/001_create_audit_log.sql",
     "migrations/002_gather_queries.sql",
+    "migrations/003_site.sql",
+    "migrations/004_site_index.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel
@@ -26,4 +28,7 @@ files = [
 [capabilities]
 host_interfaces = ["logging", "db"]
 db_tables = ["audit_log"]
+# Each site has its own rows, read on its own host by its own people
+# (BG57s26). A row that names no site is the operator's alone.
+site_tables = ["audit_log"]
 raw_sql = true

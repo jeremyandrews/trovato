@@ -123,8 +123,10 @@ trovato migrate --dry-run    # list what would be applied; change nothing
   holder's query is cut at its first literal value, which can be a secret, and
   when the connection cannot be made the error is the timeout alone. Nothing of
   that file is recorded, and the Job's `backoffLimit` is the last backstop.
-  A `-- no-transaction` kernel migration runs with the timeout cleared, and
-  only that file: each pending kernel migration runs on its own.
+  A `-- no-transaction` migration runs with the timeout cleared, and only that
+  file: each pending kernel migration runs on its own, and a plugin's such
+  file splits its transaction in two, with what came before it committed and
+  recorded first. It has no statement time limit either.
 - **Which plugins.** The same set `serve` would run: plugins enabled in
   `plugin_status`, plus discovered plugins not yet in `plugin_status` that
   `serve` would auto-enable (`default_enabled`, not in `DISABLED_PLUGINS`). The
@@ -183,8 +185,8 @@ Allowed at any time ("expand"):
 - new tables, new views, new functions;
 - new nullable columns, or columns with a `DEFAULT`;
 - non-unique indexes on existing tables built `CONCURRENTLY`, each as the only
-  statement of a kernel file whose first line is `-- no-transaction` (sqlx's
-  directive). `CONCURRENTLY` cannot run in a transaction block, and Postgres
+  statement of a file whose first line is `-- no-transaction` (sqlx's
+  directive, which the plugin runner follows too). `CONCURRENTLY` cannot run in a transaction block, and Postgres
   runs a string of several statements, which is how sqlx sends such a file, as
   one. `IF NOT EXISTS` is refused: a failed or cancelled build leaves an
   INVALID index under its name, and the retry must fail on it loudly (fix:

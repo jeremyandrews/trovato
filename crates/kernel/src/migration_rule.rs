@@ -9,8 +9,8 @@
 //! column, `SET NOT NULL`, `DROP DEFAULT`, a `NOT NULL` column without a
 //! default, a new constraint or unique index, `TRUNCATE`, and a plain
 //! `CREATE INDEX` on a table the file did not create (it blocks writes for the
-//! whole build; build it `CONCURRENTLY`, alone in a `-- no-transaction` kernel
-//! file).
+//! whole build; build it `CONCURRENTLY`, alone in a `-- no-transaction`
+//! file). The rule is one for the kernel's migrations and the plugins'.
 //!
 //! A refused statement is allowed in a file that names the release whose code
 //! stopped using the object. The marker waives these compatibility refusals,
@@ -70,10 +70,9 @@ pub fn check_file(
     file_name: &str,
     sql: &str,
     workspace_version: &str,
-    source: Source,
 ) -> Result<(), Vec<Violation>> {
     if !is_incompatible_name(file_name) {
-        return check(sql, workspace_version, source);
+        return check(sql, workspace_version);
     }
     match parse_version(workspace_version) {
         Some((major, _, _)) if major >= 1 => Err(vec![Violation {
@@ -85,22 +84,12 @@ pub fn check_file(
     }
 }
 
-/// Where a migration runs, which decides what it may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// A kernel migration, run by sqlx: a first line `-- no-transaction`
-    /// runs it outside a transaction.
-    Kernel,
-    /// A plugin migration: always inside a transaction.
-    Plugin,
-}
-
 /// Check one migration's SQL against the rule.
 ///
 /// `workspace_version` is the release being built; a contract marker must name
 /// an older release, the one whose code stopped using the object. The checker
 /// cannot see tags, so "older" is all it can hold a marker to.
-pub fn check(sql: &str, workspace_version: &str, source: Source) -> Result<(), Vec<Violation>> {
+pub fn check(sql: &str, workspace_version: &str) -> Result<(), Vec<Violation>> {
     // A marker waives the compatibility refusals only; a statement that
     // cannot run where it is (CONCURRENTLY in a transaction) is refused anyway.
     let marked = match contract_marker(sql) {
@@ -121,7 +110,7 @@ pub fn check(sql: &str, workspace_version: &str, source: Source) -> Result<(), V
         .filter(|s| !s.is_empty())
         .collect();
     let created: Vec<String> = statements.iter().filter_map(|s| created_table(s)).collect();
-    let no_transaction = source == Source::Kernel && sql.starts_with("-- no-transaction");
+    let no_transaction = sql.starts_with("-- no-transaction");
 
     let violations: Vec<Violation> = statements
         .iter()
@@ -214,9 +203,8 @@ fn refusal(s: &str, created: &[String]) -> Option<&'static str> {
                  previous release's writes may break, so it needs a contract marker"
         } else {
             "builds an index on an existing table without CONCURRENTLY, which blocks \
-                 its writes for the whole build (kernel: CREATE INDEX CONCURRENTLY alone \
-                 in a `-- no-transaction` file; a plugin migration always runs in a \
-                 transaction, so it needs a contract marker)"
+                 its writes for the whole build (build it with CREATE INDEX CONCURRENTLY alone in a \
+                 `-- no-transaction` file)"
         });
     }
     None
@@ -225,7 +213,7 @@ fn refusal(s: &str, created: &[String]) -> Option<&'static str> {
 /// `CONCURRENTLY` cannot run in a transaction block, and Postgres runs a
 /// string of several statements (which is how sqlx sends a `-- no-transaction`
 /// file) as one. So a concurrent build or drop must be the only statement of a
-/// `-- no-transaction` kernel file. A failed or cancelled build leaves an
+/// `-- no-transaction` file. A failed or cancelled build leaves an
 /// INVALID index under its name; without `IF NOT EXISTS`, the retry fails on it
 /// loudly (recovery: `DROP INDEX CONCURRENTLY <name>`, then rerun) instead of
 /// recording the migration as done over a broken index.
@@ -239,7 +227,7 @@ fn concurrent_index_refusal(
     }
     if !no_transaction {
         return Some(
-            "uses CONCURRENTLY, which cannot run in a transaction: only a kernel \
+            "uses CONCURRENTLY, which cannot run in a transaction: only a \
              migration whose first line is `-- no-transaction` can",
         );
     }
@@ -453,19 +441,19 @@ mod tests {
     const V: &str = "0.207.0";
 
     fn refused(sql: &str) -> bool {
-        check(sql, V, Source::Kernel).is_err()
+        check(sql, V).is_err()
     }
 
     #[test]
     fn drop_column_without_the_marker_fails_and_with_it_passes() {
         let sql = "ALTER TABLE item DROP COLUMN legacy_flag;";
-        let err = check(sql, V, Source::Kernel).unwrap_err();
+        let err = check(sql, V).unwrap_err();
         assert_eq!(err.len(), 1);
         assert!(err[0].reason.contains("drops a column"), "{err:?}");
 
         let marked = "-- trovato:contract 0.206.0: item.legacy_flag unread since 0.206.0\n\
                       ALTER TABLE item DROP COLUMN legacy_flag;";
-        assert_eq!(check(marked, V, Source::Kernel), Ok(()));
+        assert_eq!(check(marked, V), Ok(()));
     }
 
     #[test]
@@ -551,7 +539,7 @@ mod tests {
              ALTER TABLE thing ALTER COLUMN name SET NOT NULL;\n\
              ALTER TABLE thing ADD CONSTRAINT thing_pk PRIMARY KEY (id);",
         ] {
-            assert_eq!(check(sql, V, Source::Kernel), Ok(()), "should pass: {sql}");
+            assert_eq!(check(sql, V), Ok(()), "should pass: {sql}");
         }
     }
 
@@ -562,11 +550,7 @@ mod tests {
             "INSERT INTO t (v) VALUES (E'it\\'s');\nDROP TABLE item;"
         ));
         assert_eq!(
-            check(
-                "INSERT INTO t (v) VALUES (E'x\\'; DROP TABLE y');",
-                V,
-                Source::Kernel
-            ),
+            check("INSERT INTO t (v) VALUES (E'x\\'; DROP TABLE y');", V,),
             Ok(())
         );
         for sql in [
@@ -576,7 +560,7 @@ mod tests {
             "CREATE FUNCTION f() RETURNS void AS $$ BEGIN DROP TABLE tmp; END $$ LANGUAGE plpgsql;",
             "CREATE FUNCTION g() RETURNS void AS $body$ TRUNCATE x; $body$ LANGUAGE plpgsql;",
         ] {
-            assert_eq!(check(sql, V, Source::Kernel), Ok(()), "should pass: {sql}");
+            assert_eq!(check(sql, V), Ok(()), "should pass: {sql}");
         }
     }
 
@@ -622,20 +606,10 @@ mod tests {
             "-- no-transaction\n{marker}\n\
              CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS u ON item (slug);"
         )));
-        assert!(
-            check(
-                &format!("-- no-transaction\n{marker}\n{unique}"),
-                V,
-                Source::Plugin
-            )
-            .is_err()
-        );
         // A unique one is a new constraint on existing rows and writes.
         assert!(refused(
             "-- no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY u ON item (slug);"
         ));
-        // A plugin migration always runs in a transaction.
-        assert!(check(&format!("-- no-transaction\n{build}"), V, Source::Plugin).is_err());
     }
 
     #[test]
@@ -669,9 +643,9 @@ mod tests {
     fn an_incompatible_file_is_refused_from_1_0_0_on() {
         let marker = "-- trovato:contract 0.5.0: unread since 0.5.0\n";
         let sql = "ALTER TABLE item DROP COLUMN legacy_flag;";
-        for (name, source) in [
-            ("20270101000001_incompatible_drop_flag.sql", Source::Kernel),
-            ("migrations/002_incompatible_drop_flag.sql", Source::Plugin),
+        for name in [
+            "20270101000001_incompatible_drop_flag.sql",
+            "migrations/002_incompatible_drop_flag.sql",
         ] {
             for (version, refused) in [
                 ("0.106.0", false),
@@ -681,7 +655,7 @@ mod tests {
             ] {
                 for body in [sql.to_string(), format!("{marker}{sql}")] {
                     assert_eq!(
-                        check_file(name, &body, version, source).is_err(),
+                        check_file(name, &body, version).is_err(),
                         refused,
                         "{name} at {version}"
                     );
@@ -689,16 +663,8 @@ mod tests {
             }
         }
         // Only the name makes it an escape hatch; any other file is checked.
-        assert!(check_file("20270101000001_drop_flag.sql", sql, "1.0.0", Source::Kernel).is_err());
-        assert!(
-            check_file(
-                "20270101000001_ok.sql",
-                "SELECT 1;",
-                "1.0.0",
-                Source::Kernel
-            )
-            .is_ok()
-        );
+        assert!(check_file("20270101000001_drop_flag.sql", sql, "1.0.0").is_err());
+        assert!(check_file("20270101000001_ok.sql", "SELECT 1;", "1.0.0",).is_ok());
     }
 
     /// The `moderation.workflows` variable B301's migration seeds parses to
@@ -832,10 +798,10 @@ mod tests {
         let mut failures = Vec::new();
         let mut history = 0;
 
-        let mut check_file = |path: &std::path::Path, label: String, source: Source| {
+        let mut check_file = |path: &std::path::Path, label: String| {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             let sql = std::fs::read_to_string(path).unwrap();
-            if let Err(violations) = check_file(&name, &sql, version, source) {
+            if let Err(violations) = check_file(&name, &sql, version) {
                 for v in violations {
                     failures.push(format!("{label}: {} — {}", v.reason, v.statement));
                 }
@@ -852,11 +818,7 @@ mod tests {
                 continue;
             }
             if version > KERNEL_CUTOFF {
-                check_file(
-                    &path,
-                    format!("crates/kernel/migrations/{name}"),
-                    Source::Kernel,
-                );
+                check_file(&path, format!("crates/kernel/migrations/{name}"));
             } else {
                 history += 1;
             }
@@ -877,7 +839,7 @@ mod tests {
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .to_string();
-                check_file(&path, label, Source::Plugin);
+                check_file(&path, label);
             }
         }
 

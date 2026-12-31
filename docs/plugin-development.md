@@ -357,6 +357,8 @@ files = [
 
 **Forward-only:** Migrations have no rollback mechanism. Each file runs exactly once, tracked in the `plugin_migration` table. Use idempotent SQL patterns (`ON CONFLICT ... DO UPDATE/DO NOTHING`) so migrations are safe to re-run if the tracking state is lost.
 
+**An index on a table that already has rows:** the pending files of a plugin run in one transaction, and a plain `CREATE INDEX` there blocks every write to the table while it is built. Give the index a file of its own whose first line is `-- no-transaction` and whose only statement is `CREATE INDEX CONCURRENTLY <name> ON ...`, without `IF NOT EXISTS`. The files before it are committed first, and it runs with no time limit. A build that is interrupted leaves an invalid index, and the next run stops with an error that prints the command that clears it: run that, then migrate again. A valid index of that name counts as built.
+
 **Gather query field references:** Filter and sort field paths (e.g., `"fields.display_name"`) are not validated against content type definitions at registration time. Double-check that field names in your gather query JSON match the `field_name` values in your `tap_item_info` definitions — a typo will silently produce NULL comparisons at query time.
 
 ### Lightweight record types
@@ -2947,7 +2949,7 @@ the main site) the statement runs exactly as written. What to know:
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
   `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
   as a function, `ts_stat`, `item_search_vector`, `group_stats`,
-  `group_membership_role`, `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
+  `group_membership_role`, `tool_invocation`, `erased_account`, `audit_network_actor`, a write to `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
   CONSTRAINT`, and a write to `item_unique` or `item_reference`.
 
 ### The static search index: queue what you change
@@ -3654,12 +3656,47 @@ shows it above the editor, and the JSON API returns it in a 422.
 | `select` | string | `options = [{ value, label, class }]` | the value is one of the options | the value; its `class`, if any, goes into `variant_classes` |
 | `boolean` | `true` / `false` | none | is a boolean | the boolean |
 | `list` | array of objects | `fields` (the entry's own fields, any type but `list`), `min_items`, `max_items`, `default_item` | count, and every entry's fields by their own rules | an array of entries, each normalized the same way |
-| `reference` | string id | `target = "item"` or `"gather"`; `item_type` (item); `limit` (gather, default 10, at most 50) | an item UUID, or a gather query id | item: `{ id, title, type, url }`; gather: `{ id, label, url, total, rows }` |
+| `reference` | string id; a gather reference may be `{ "id": …, "args": { … } }` | `target = "item"` or `"gather"`; `item_type` (item); `lens` (item, default `summary`); `limit` (gather, default 10, at most 50) | an item UUID, or a gather query id; each argument one the gather declares, a fixed string or `{ "from": "item.<field>" }` naming a field of the page's type; at most 200 item references and 20 gather references a page | item: `{ id, title, type, url, rendered }`; gather: `{ id, label, url, total, rows, html }`; and `<name>_unavailable` when the reference names something that is gone or not for this viewer |
+| `lens` | string | none | a lens name | the lens name: the lens this component's item references are drawn through |
 
 A reference is resolved when the page is viewed, as the viewer: an item the
 viewer may not see, an item of another type than `item_type`, a gather the
 viewer may not run, or one that no longer exists is simply absent, and the
 template renders without it.
+
+**Items through a lens.** An item reference's `rendered` is the item drawn
+through a lens by the display plan, as a listing draws its rows, with the
+item's field access applied exactly as on its own page: a field the viewer
+may not see is not in it. The lens is the component's own `lens` field when
+it has one and the page sets it (so the editor picks), else the reference
+field's `lens`, else `summary`. Every item reference of a page is loaded in
+one statement, checked for the viewer in one batch, its address read in one
+query and drawn in one batch whatever lenses they use, so the page's statements
+do not grow with its references. The page links the stylesheets and modules
+the lenses need. `rendered` is markup the plan produced and the
+component is sanitised again after it is drawn: print it with
+`{{ ref.rendered | safe }}` and a `{# SAFE: … #}` comment. A template that
+reads only `id`, `title`, `type` and `url` renders as before.
+
+**Gather arguments.** A gather reference may give its gather arguments: the
+names its filters and its relationships' conditions read as a URL argument
+(`{ "url_arg": "topic" }`). A fixed
+value reaches the gather as `?topic=…` would; `{ "from": "item.field_topic" }`
+reads the page item's own field, after its field access filter. A `from`
+field that is empty on the page, or that the viewer may not see, makes the
+listing show its empty text, never every row. An argument the gather does
+not declare, or a `from` field the page's type lacks, is refused on save, at
+the component and field holding it; a gather the writer may not run is
+checked as one that does not exist. The
+editor offers one input per argument the gather declares, each "a fixed
+value" or "from this page's field".
+
+**Limits.** A page resolves at most 200 item references and 20 gather
+references; a save past either is refused with the limit named. A page
+stored before the limits that holds more listings draws its first 20; a
+viewer who may compose layouts sees each component drawn, with a note naming
+the limit before it for each reference it holds past the limit. References in
+zones count in the order the zones are drawn.
 
 #### Markdown
 

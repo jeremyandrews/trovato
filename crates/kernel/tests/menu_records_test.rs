@@ -635,7 +635,7 @@ fn a_menu_in_use_is_not_deleted() {
         let (page, tool) = delete().await;
         assert!(page.contains("1 link"), "{page}");
         // Which stage it is on, since the menu's own page shows Live alone.
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+        let label: String = sqlx::query_scalar("SELECT label FROM category_tag_rows WHERE id = $1")
             .bind(stage)
             .fetch_one(&app().db)
             .await

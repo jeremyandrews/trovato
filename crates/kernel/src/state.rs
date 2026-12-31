@@ -1698,6 +1698,23 @@ impl AppState {
             groups.set_email(email.clone());
         }
         items.set_page_builder_components(page_builder_components.clone());
+        // A page builder gather reference's arguments are checked on save
+        // against the gather's own (B540), for a gather the writer may run:
+        // one they may not is treated as one that does not exist. Weak: the
+        // gather service holds the item service, so a strong handle here
+        // would keep both alive.
+        {
+            let gather = Arc::downgrade(&gather);
+            items.set_gather_arguments(Arc::new(
+                move |id: &str, writer: &crate::tap::UserContext| {
+                    gather
+                        .upgrade()?
+                        .get_query(id)
+                        .filter(|query| crate::gather::authorize_gather(writer, query).is_ok())
+                        .map(|query| query.definition.declared_arguments())
+                },
+            ));
+        }
         items.set_audit_trail(audit_trail.clone());
         items.set_field_kinds(field_kinds.clone());
         items.set_content_types((*content_types).clone());
