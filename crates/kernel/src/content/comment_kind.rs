@@ -2720,10 +2720,13 @@ impl ItemService {
         comment: &CommentItem,
         user: &UserContext,
     ) -> Result<()> {
-        let public = self.public_fields_of(&comment.item_type).await;
-        let json = comment.payload(public).context("serialize comment")?;
+        // Nothing is asked for a payload no plugin is sent.
+        if self.inner.dispatcher.registry().has_tap(tap) {
+            let public = self.public_fields_of(&comment.item_type).await;
+            let json = comment.payload(public).context("serialize comment")?;
+            self.dispatch_write_tap(tap, &json, user).await;
+        }
         let comment = &comment.comment;
-        self.dispatch_write_tap(tap, &json, user).await;
         let item_tap = match tap {
             "tap_comment_insert" => "tap_item_insert",
             "tap_comment_update" => "tap_item_update",
