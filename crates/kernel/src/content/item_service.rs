@@ -236,7 +236,7 @@ pub(crate) struct ViewedThrough {
 }
 
 /// The rows of a page that are of profiles, for the decision of their fields
-/// ([`ItemService::profile_rows`]).
+/// (`ItemService::profile_rows`).
 #[derive(Debug, Default)]
 pub struct ProfileRows {
     /// The viewer's own profile, whose fields they are all shown.
