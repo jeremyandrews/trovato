@@ -196,13 +196,14 @@ holds 2026/02/later.txt >/dev/null && bad "a file uploaded since is still served
 docker exec "$ID-pg" createdb -U trovato copy
 docker exec -i "$ID-pg" pg_restore -U trovato -d copy --exit-on-error <"$WORK/site.dump"
 site_sql() { psql -XAtq "$SITE_DB" -v ON_ERROR_STOP=1 "$@"; }
-site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind <> 6" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
+site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind NOT IN (4, 6)" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
 back() {
     docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
         "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
 }
 # The four items are the two pages and the media items of the two files they use:
-# the tiles of the standard menus are items too, and are left as they are.
+# the tiles of the standard menus and the profiles of the accounts are items too,
+# and are left as they are.
 state() { site_sql -c "SELECT (SELECT count(*) FROM item WHERE title = 'spoiled'), to_regclass('went_wrong') IS NOT NULL, (SELECT count(*) FROM erased_account), (SELECT count(*) FROM mail_outbox WHERE status = 'queued')"; }
 if back replace "then"; then bad "restore-site.sh replaced data with no dump"; else ok "restore-site.sh changes nothing without a dump"; fi
 back dump && ok "it dumps the copy and the site" || { bad "the dump failed"; cat "$WORK/out"; }
