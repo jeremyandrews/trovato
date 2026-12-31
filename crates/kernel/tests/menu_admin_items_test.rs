@@ -3059,6 +3059,18 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
         assert_eq!(links_of(&a).await, 1);
         assert_eq!(stored(made).await.title, "Made meanwhile");
 
+        // Nor does the form take a link for changed that was written with the page's id
+        // before the page was there, and names no page.
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(made)
+            .bind(json!({ "link": { "uri": format!("/item/{page}") }, "weight": 0 }))
+            .execute(&app().db)
+            .await
+            .expect("a link from before its page");
+        let shown = open().await;
+        assert!(!send(with(shown, &[("menu_weight", "6")])).await);
+        assert_eq!(stored(made).await.fields["weight"], json!(6));
+
         // With nothing in between, the form changes the link.
         let shown = open().await;
         assert!(!send(with(shown, &[("menu_weight", "7")])).await);
@@ -3076,7 +3088,7 @@ fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
     const NOTICE: &str = "it was changed elsewhere while the form was open";
     run_test(async {
         let a = seed_site("bg15vwaits").await;
-        a.menu("side").await;
+        a.menu("aside").await;
         let page = a.page("About us", "/about", 1).await;
         let made = a
             .tool(
@@ -3087,6 +3099,15 @@ fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
             .unwrap();
         let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
         let first = stored(id).await.current_revision_id;
+        // One under it in a third menu, the first by name: a move holds all three in the
+        // order of their names, and so none while it waits for this one.
+        let far = a.link("aside", "Far", "/far", None).await;
+        sqlx::query("UPDATE item SET fields = fields || jsonb_build_object('_under', $2::text) WHERE id = $1")
+            .bind(far)
+            .bind(id)
+            .execute(&app().db)
+            .await
+            .expect("hang it under a link of another menu");
         let owner = a.owner().await;
         let form = format!("/admin/content/{page}/edit");
         for touched in ["weight", "menu", "gone"] {
@@ -3099,17 +3120,19 @@ fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
             let shown = as_drawn(&owner.page(&form).await, "item_edit_page");
             let sent = match touched {
                 "weight" => with(shown, &[("menu_weight", "7")]),
-                "menu" => with(shown, &[("menu_parent", "side:")]),
+                "menu" => with(shown, &[("menu_parent", "footer:")]),
                 _ => without(shown, "menu_enabled"),
             };
 
+            let held = if touched == "menu" { "aside" } else { "main" };
             let mut other = app().db.begin().await.unwrap();
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *other)
                 .await
                 .unwrap();
-            sqlx::query("SELECT 1 FROM menu WHERE name = 'main' AND tenant_id = $1 FOR UPDATE")
+            sqlx::query("SELECT 1 FROM menu WHERE name = $2 AND tenant_id = $1 FOR UPDATE")
                 .bind(a.tenant)
+                .bind(held)
                 .fetch_one(&mut *other)
                 .await
                 .expect("hold the menu");
@@ -3128,6 +3151,16 @@ fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if touched == "menu" {
+                    sqlx::query(
+                        "SELECT 1 FROM menu WHERE name = 'main' AND tenant_id = $1 \
+                         FOR UPDATE NOWAIT",
+                    )
+                    .bind(a.tenant)
+                    .fetch_one(&app().db)
+                    .await
+                    .expect("the save holds no menu while it waits for one before it");
                 }
                 sqlx::query(
                     "UPDATE item SET title = 'Theirs', current_revision_id = $2 WHERE id = $1",

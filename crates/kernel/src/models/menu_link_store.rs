@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::item::RevisionChanged;
 use super::menu_link::{MenuLink, ParentProblem};
 use super::stage::LIVE_STAGE_ID;
 use crate::content::item_write::{self, ItemRow, WriteStage};
@@ -399,6 +400,46 @@ pub(crate) async fn lock(
             Some(stored) if stored.link.menu_name != menu => {}
             stored => return Ok(stored),
         }
+    }
+}
+
+/// A link as a form showed it to who saves it.
+#[derive(Debug, Clone)]
+pub(crate) struct SeenLink {
+    pub(crate) id: Uuid,
+    pub(crate) menu_name: String,
+    pub(crate) revision: Option<Uuid>,
+}
+
+impl SeenLink {
+    /// Hold the link as [`lock`] does and refuse when it is no more what was seen. A move
+    /// to another menu is no revision, so the menu counts too. A caller that holds more
+    /// menus has them before.
+    ///
+    /// # Errors
+    ///
+    /// [`RevisionChanged`], or a statement's failure.
+    pub(crate) async fn hold(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Option<Uuid>,
+        beside: &[&str],
+    ) -> Result<()> {
+        let stored = lock(&mut *conn, self.id, tenant, beside).await?;
+        let stored = stored.ok_or(RevisionChanged)?;
+        // The row is held, so this is its last word.
+        let revision: Option<Uuid> = sqlx::query_scalar(
+            "SELECT current_revision_id FROM item WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(self.id)
+        .bind(stored.tenant_id)
+        .fetch_one(conn)
+        .await
+        .context("failed to read the revision of a menu link")?;
+        if stored.link.menu_name != self.menu_name || revision != self.revision {
+            return Err(RevisionChanged.into());
+        }
+        Ok(())
     }
 }
 

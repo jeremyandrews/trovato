@@ -112,7 +112,9 @@ its page says `path: /item/<id of the page>` and `follows_page: true`, so the fi
 to the page whatever address the page has when it is read. An import with that key makes
 a link that follows the page, and changes nothing about a link that does so already.
 Where the page is not there, and in a release that does not know the key, the link is
-written with `/item/<id>`, as one without the key is. An import keeps
+written with `/item/<id>`, as one without the key is. An import into a
+hosted site refuses the file when another hosted site holds the page and the set does not
+carry it. With the page in the set, the site gets a copy and the link follows that. An import keeps
 what such a set holds: a link under one of another menu, a menu of more than
 10,000 links, one deeper than its `max_depth` and two links of the set that are drawn
 with one path are taken with a warning. A path that a link outside the set has is
@@ -180,8 +182,10 @@ meanwhile, the item is saved, the menu is not, and the form says so.
 
 An address equal to the one a link is drawn with, was written with or was shown with on
 its form is no change, so a link keeps following its page when the page got another address
-while the form was open. To write an address for good, choose "A path or web address"
-on the form. A tool says `as_written` for the same.
+while the form was open. To have a link that follows its page lead by an address, choose
+"A path or web address" on the form and write it. A link written with an address the page
+had before shows the one it has now, and keeps the one it was written with until somebody
+writes another. A tool says `as_written` to store an address as it stands.
 
 A save asks for a required field of a link only where its writer is shown one: not for a
 field that a limit keeps from them, nor for one with the name of a control of the form. The

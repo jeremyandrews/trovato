@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use super::menu_link_store::{self, Checks, LeadsTo, follows_page, links};
+use super::menu_link_store::{self, Checks, LeadsTo, SeenLink, follows_page, links};
 use super::stage::LIVE_STAGE_ID;
 
 /// [`scoped`] for a statement that lists links, which outside a scope leaves
@@ -351,7 +351,8 @@ impl MenuLink {
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
                    COALESCE(written_path = '/item/' || $2, FALSE) AS written,
                    COALESCE(target_id = $2, FALSE) AS leads,
-                   CASE WHEN target_id = $2 THEN (SELECT i.current_revision_id FROM item i
+                   CASE WHEN target_id = $2 OR written_path = '/item/' || $2
+                        THEN (SELECT i.current_revision_id FROM item i
                         WHERE i.id = menu_link.id AND i.tenant_id = menu_link.tenant_id) END AS revision_id
             FROM "#,
             links!(),
@@ -411,10 +412,25 @@ impl MenuLink {
     ///
     /// As [`Self::create`].
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateMenuLink) -> Result<Option<Self>> {
+        Self::update_seen(pool, id, None, input).await
+    }
+
+    /// [`Self::update`], only while the link is as it was `seen`
+    /// ([`crate::models::item::RevisionChanged`]). The link stays in its menu then.
+    pub(crate) async fn update_seen(
+        pool: &PgPool,
+        id: Uuid,
+        seen: Option<&SeenLink>,
+        input: UpdateMenuLink,
+    ) -> Result<Option<Self>> {
         let mut tx = pool
             .begin()
             .await
             .context("failed to start updating a menu link")?;
+        if let Some(seen) = seen {
+            seen.hold(&mut tx, crate::tenant_scope::tenant(), &[])
+                .await?;
+        }
         let beside: Vec<&str> = input.menu_name.as_deref().into_iter().collect();
         let Some(before) =
             menu_link_store::lock(&mut tx, id, crate::tenant_scope::tenant(), &beside).await?
@@ -458,6 +474,17 @@ impl MenuLink {
     ///
     /// As [`Self::create`].
     pub async fn move_to_menu(pool: &PgPool, ids: &[Uuid], menu_name: &str) -> Result<u64> {
+        Self::move_seen(pool, ids, None, menu_name).await
+    }
+
+    /// [`Self::move_to_menu`], only while the link `seen` is as it was
+    /// ([`crate::models::item::RevisionChanged`]).
+    pub(crate) async fn move_seen(
+        pool: &PgPool,
+        ids: &[Uuid],
+        seen: Option<&SeenLink>,
+        menu_name: &str,
+    ) -> Result<u64> {
         let mut tx = pool
             .begin()
             .await
@@ -483,6 +510,9 @@ impl MenuLink {
         }
         for (site, names) in &menus {
             menu_link_store::hold_menus(&mut tx, *site, names).await?;
+        }
+        if let Some(seen) = seen {
+            seen.hold(&mut tx, tenant, &[menu_name]).await?;
         }
         let sites: Vec<Uuid> = menus.into_keys().collect();
         let mut moved = 0;

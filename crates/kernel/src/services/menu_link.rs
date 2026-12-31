@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::models::menu_link_store::SeenLink;
 use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink};
 use crate::services::audit::AuditTrail;
 
@@ -60,7 +61,17 @@ impl MenuLinkService {
 
     /// Update a link. `None` when there is no such link.
     pub async fn update(&self, id: Uuid, input: UpdateMenuLink) -> Result<Option<MenuLink>> {
-        let link = MenuLink::update(&self.pool, id, input).await?;
+        self.update_seen(id, None, input).await
+    }
+
+    /// [`Self::update`], only while the link is as it was `seen`.
+    pub(crate) async fn update_seen(
+        &self,
+        id: Uuid,
+        seen: Option<&SeenLink>,
+        input: UpdateMenuLink,
+    ) -> Result<Option<MenuLink>> {
+        let link = MenuLink::update_seen(&self.pool, id, seen, input).await?;
         if let Some(link) = &link {
             self.audit("update", link).await;
         }
@@ -69,7 +80,17 @@ impl MenuLinkService {
 
     /// Move a link and the links under it, `ids`, into `menu_name` together.
     pub async fn move_to_menu(&self, ids: &[Uuid], menu_name: &str) -> Result<u64> {
-        let moved = MenuLink::move_to_menu(&self.pool, ids, menu_name).await?;
+        self.move_seen(ids, None, menu_name).await
+    }
+
+    /// [`Self::move_to_menu`], only while the link `seen` is as it was.
+    pub(crate) async fn move_seen(
+        &self,
+        ids: &[Uuid],
+        seen: Option<&SeenLink>,
+        menu_name: &str,
+    ) -> Result<u64> {
+        let moved = MenuLink::move_seen(&self.pool, ids, seen, menu_name).await?;
         for id in ids {
             self.audit
                 .record(
@@ -88,11 +109,20 @@ impl MenuLinkService {
     /// to the top of the menu, all in one transaction. `false` when there is
     /// no such link.
     pub async fn delete(&self, id: Uuid) -> Result<bool> {
+        self.delete_seen(id, None).await
+    }
+
+    /// [`Self::delete`], only while the link is as it was `seen`.
+    pub(crate) async fn delete_seen(&self, id: Uuid, seen: Option<&SeenLink>) -> Result<bool> {
         let mut tx = self
             .pool
             .begin()
             .await
             .context("failed to start menu link delete")?;
+        if let Some(seen) = seen {
+            seen.hold(&mut tx, crate::tenant_scope::tenant(), &[])
+                .await?;
+        }
         let deleted = MenuLink::delete_in(&mut tx, id).await?;
         tx.commit()
             .await

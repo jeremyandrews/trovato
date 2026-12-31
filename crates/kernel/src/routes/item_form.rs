@@ -22,7 +22,9 @@ use crate::content::submission::{
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
+use crate::models::item::RevisionChanged;
 use crate::models::menu_link::LinksOfPage;
+use crate::models::menu_link_store::SeenLink;
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
 
@@ -1820,9 +1822,12 @@ enum MenuProblem {
 }
 
 impl MenuProblem {
-    /// A failed write: the parent was moved while the form was saved, or the
-    /// database failed.
+    /// A failed write: the link or its parent was changed while the form was saved, or
+    /// the database failed.
     fn of_write(error: anyhow::Error) -> Self {
+        if error.downcast_ref::<RevisionChanged>().is_some() {
+            return Self::ChangedMeanwhile;
+        }
         if crate::models::menu_link::ParentProblem::of_error(&error).is_some() {
             return Self::ParentGone;
         }
@@ -1891,6 +1896,12 @@ async fn save_menu_link(
         // Another link than the form showed, or none to change: a second is not made.
         return Err(MenuProblem::ChangedMeanwhile);
     }
+    // Asked again by the write, which holds the link.
+    let seen = current.as_ref().map(|link| SeenLink {
+        id: link.id,
+        menu_name: link.menu_name.clone(),
+        revision,
+    });
     // A save in a stage writes the stage's rows; a link on Live is Live's
     // (B441): a change to it is refused, an unchanged one is left alone.
     let on_live = |link: &crate::models::MenuLink| {
@@ -1904,9 +1915,9 @@ async fn save_menu_link(
             }
             state
                 .menu_links()
-                .delete(link.id)
+                .delete_seen(link.id, seen.as_ref())
                 .await
-                .map_err(MenuProblem::Failed)?;
+                .map_err(MenuProblem::of_write)?;
         }
         return Ok(());
     }
@@ -1987,19 +1998,22 @@ async fn save_menu_link(
     if on_live(&link) {
         return Err(MenuProblem::OnLive);
     }
-    if link.menu_name != menu {
+    let moves = link.menu_name != menu;
+    if moves {
         // The links under it move with it.
         let subtree: Vec<Uuid> = own_subtree.into_iter().collect();
         state
             .menu_links()
-            .move_to_menu(&subtree, menu)
+            .move_seen(&subtree, seen.as_ref(), menu)
             .await
             .map_err(MenuProblem::of_write)?;
     }
     state
         .menu_links()
-        .update(
+        .update_seen(
             link.id,
+            // Asked just now by the move, a write of its own.
+            seen.as_ref().filter(|_| !moves),
             crate::models::UpdateMenuLink {
                 menu_name: None,
                 path: None,

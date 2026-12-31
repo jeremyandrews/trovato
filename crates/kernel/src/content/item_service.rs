@@ -5728,6 +5728,11 @@ impl ItemService {
     ) {
         use super::menu_link_kind::{KERNEL_FIELDS, takes_name};
         use super::rules::TypeRule;
+        // A rule that names the title means the link's own, which is on the form. A field
+        // of that name is not.
+        for field in definitions.iter_mut() {
+            field.required &= !takes_name(item_type, &field.field_name);
+        }
         let asked: Vec<String> = definitions
             .iter()
             .filter(|field| field.required)
