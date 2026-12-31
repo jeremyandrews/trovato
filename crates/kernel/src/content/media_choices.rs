@@ -68,7 +68,8 @@ impl Place {
         })
     }
 
-    /// The place as a form posts it.
+    /// The place as a form's state keeps it. It is never sent to a browser: the
+    /// row it names may be one the editor may not see.
     pub fn token(&self) -> String {
         format!("{}.{}", self.id, self.created)
     }
@@ -146,7 +147,8 @@ fn merged(rows: Vec<FoundRow>, bound: i64) -> Found {
         .filter(|(place, _)| older.is_none_or(|end| *place >= end))
         .collect();
     media.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
-    if media.len() > NEWEST {
+    // A full list goes on from its last row, also when every scan ended.
+    if media.len() > NEWEST || (media.len() == NEWEST && older.is_none()) {
         media.truncate(NEWEST);
         older = media.last().map(|(place, _)| *place);
     }
@@ -393,6 +395,18 @@ mod tests {
         );
         assert_eq!(times(&found), [9, 7]);
         assert_eq!(found.older.map(|p| p.created), Some(6));
+    }
+
+    #[test]
+    fn scans_that_end_with_a_full_list_say_there_may_be_more() {
+        let half = NEWEST as i64 / 2;
+        let rows = (0..half)
+            .map(|n| row(1, 1000 - 2 * n, true, n + 1))
+            .chain((0..half).map(|n| row(2, 999 - 2 * n, true, n + 1)))
+            .collect();
+        let found = merged(rows, 2500);
+        assert_eq!(found.media.len(), NEWEST);
+        assert_eq!(found.older.map(|p| p.created), Some(951));
     }
 
     #[test]

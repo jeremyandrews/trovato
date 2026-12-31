@@ -74,9 +74,12 @@ pub(crate) struct NewMedia<'a> {
 }
 
 impl NewMedia<'_> {
-    /// Their ids.
-    pub(super) fn ids(&self) -> std::collections::HashSet<Uuid> {
-        self.items.iter().map(|media| media.id).collect()
+    /// The media type of each, by its id.
+    pub(super) fn types(&self) -> std::collections::HashMap<Uuid, String> {
+        self.items
+            .iter()
+            .map(|media| (media.id, media.input.item_type.clone()))
+            .collect()
     }
 
     /// Whether there are none.

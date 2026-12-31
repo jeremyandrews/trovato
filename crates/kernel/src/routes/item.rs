@@ -1812,12 +1812,12 @@ async fn item_form_page(
 /// form state, the submission builder, `tap_form_validate`); a refusal
 /// re-renders the form with its errors. A JSON body keeps its contract: the
 /// `X-CSRF-Token` header, and `fields` sent as is.
-enum Submitted {
+enum Submitted<'a> {
     /// Save this, with (for a form) its uploads, then dispatch
     /// `tap_form_submit` for it.
     Fields(
         Option<serde_json::Value>,
-        Option<Box<super::item_form::Processed>>,
+        Option<Box<super::item_form::Processed<'a>>>,
     ),
     /// The form, re-rendered with what refused it, or under a preview of
     /// what was submitted: a page to answer with, and nothing to save.
@@ -1857,15 +1857,15 @@ async fn validate_json_fields(
     }
 }
 
-async fn submitted_fields(
+async fn submitted_fields<'a>(
     state: &AppState,
     session: &Session,
     headers: &HeaderMap,
     user: &UserContext,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
     item: Option<&crate::models::Item>,
-    request: &ItemSubmission,
-) -> Result<Submitted, AppError> {
+    request: &'a ItemSubmission,
+) -> Result<Submitted<'a>, AppError> {
     let Some(ref post) = request.posted else {
         crate::routes::helpers::require_csrf_header(session, headers)
             .await
@@ -1875,7 +1875,7 @@ async fn submitted_fields(
         return Ok(Submitted::Fields(request.fields.clone(), None));
     };
     let posted = &post.form;
-    match super::item_media::searches(state, session, user, posted).await {
+    match super::item_media::searches(state, session, user, content_type, item, posted).await {
         Ok(false) => {}
         // Media were asked for: the form again, listing what is found.
         Ok(true) => {

@@ -1849,7 +1849,7 @@ impl ItemService {
             retention_days,
             alias,
             menu,
-            &uploads.ids(),
+            &uploads.types(),
         ))
         .await?;
         let group = group.or(ready.new_group.as_ref());
@@ -1889,7 +1889,7 @@ impl ItemService {
         retention_days: Option<i32>,
         alias: crate::content::item_alias::AliasWrite,
         menu: Option<&str>,
-        known: &HashSet<Uuid>,
+        known: &HashMap<Uuid, String>,
     ) -> Result<ReadyItem> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
@@ -2291,7 +2291,7 @@ impl ItemService {
                 None,
                 crate::content::item_alias::AliasWrite::Keep,
                 None,
-                &HashSet::new(),
+                &HashMap::new(),
             ))
             .await
             .map_err(|e| media_uploads::beside_the_upload(e, &upload.field))?;
@@ -5398,7 +5398,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::With(user, &uploads.ids()),
+                        LinkTargets::With(user, &uploads.types()),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -5827,7 +5827,24 @@ impl ItemService {
         // Decided before the check, which then answers for them as for ids that
         // name nothing, with whatever else it refuses.
         let known = match links {
-            LinkTargets::With(_, known) => known.clone(),
+            LinkTargets::With(_, made) => {
+                // Whatever field names one, whether it was uploaded for it or not.
+                let refused: Vec<_> =
+                    super::field_values::link_targets(fields, &definitions, previous)
+                        .iter()
+                        .filter_map(|target| {
+                            let named = super::field_values::NamedItem {
+                                kind: super::kind::MEDIA_CODE,
+                                item_type: made.get(&target.item)?.clone(),
+                            };
+                            target.problem(Some(&named))
+                        })
+                        .collect();
+                if !refused.is_empty() {
+                    return Err(super::InvalidFieldValues(refused).into());
+                }
+                made.keys().copied().collect()
+            }
             _ => HashSet::new(),
         };
         let (conn, unseen) = match links {

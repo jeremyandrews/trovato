@@ -89,6 +89,9 @@ pub struct FormBuilder {
     /// How many slots a multi value field shows at least, by field name
     /// (`with_slots`).
     slots: std::collections::HashMap<String, usize>,
+    /// Whether each field with a `visible_when` condition shows, by field name
+    /// (`with_shown`).
+    shown: std::collections::HashMap<String, bool>,
     /// Per-field render mode, keyed by field name. A field with no entry is
     /// [`FieldMode::Editable`].
     field_modes: std::collections::HashMap<String, FieldMode>,
@@ -128,10 +131,9 @@ pub struct MediaWidget {
     /// What the select says beside itself: how to choose from it, or why it is
     /// empty.
     pub help: Option<&'static str>,
-    /// The line saying there may be more than is listed, escaped, and where a
-    /// search for older media goes on
-    /// (`crate::content::media_choices::Place::token`).
-    pub older: Option<(String, String)>,
+    /// The line saying there may be more than is listed, escaped. Where a search
+    /// for older media goes on stays in the form's state, on the server.
+    pub older: Option<String>,
     /// The words last searched for.
     pub words: String,
     /// The upload; `None` for a person who may not create media.
@@ -205,6 +207,7 @@ impl FormBuilder {
             field_kinds: Default::default(),
             media: Default::default(),
             slots: Default::default(),
+            shown: Default::default(),
             upload_limit: None,
             title_optional: false,
         }
@@ -284,6 +287,14 @@ impl FormBuilder {
     /// room for.
     pub fn with_slots(mut self, slots: std::collections::HashMap<String, usize>) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// Whether each field with a `visible_when` condition shows on a form shown
+    /// again, by field name: what was posted decides it. The stored values decide
+    /// it for a field that is not named.
+    pub fn with_shown(mut self, shown: std::collections::HashMap<String, bool>) -> Self {
+        self.shown = shown;
         self
     }
 
@@ -416,13 +427,16 @@ impl FormBuilder {
             form = match field.visible_when_condition() {
                 None => form.elements(elements),
                 Some(when) => {
-                    let shown = crate::content::submission::is_visible(
-                        field,
-                        &self.content_type,
-                        stored,
-                        &[],
-                        None,
-                    );
+                    let shown = self.shown.get(&field.field_name).copied();
+                    let shown = shown.unwrap_or_else(|| {
+                        crate::content::submission::is_visible(
+                            field,
+                            &self.content_type,
+                            stored,
+                            &[],
+                            None,
+                        )
+                    });
                     form.element(
                         format!("{}--when", field.field_name),
                         visible_when_wrapper(&when, shown, weight, elements),
@@ -635,7 +649,7 @@ impl FormBuilder {
                 "Required: choose a media item."
             });
         }
-        if let Some((line, place)) = &media.older {
+        if let Some(line) = &media.older {
             let id = media_parts::more(name);
             group = group
                 .child(
@@ -648,7 +662,7 @@ impl FormBuilder {
                 .child(
                     media_parts::older(name),
                     button("Show older", "data-media-older")
-                        .attribute("value", place.clone())
+                        .attribute("value", "1")
                         .attribute("aria-describedby", id)
                         .weight(2),
                 );
@@ -953,20 +967,13 @@ impl FormBuilder {
                     .iter()
                     .map(ToString::to_string)
                     .collect();
-                let mut choices = self
-                    .media
-                    .get(&field.field_name)
-                    .map(|media| media.options.clone())
-                    .unwrap_or_default();
-                // A form no route gave choices still keeps what is stored.
-                let listed: std::collections::HashSet<&str> =
-                    choices.iter().map(|(choice, _)| choice.as_str()).collect();
-                let mut options: Vec<(String, String)> = chosen
-                    .iter()
-                    .filter(|id| !listed.contains(id.as_str()))
-                    .map(|id| (id.clone(), id.clone()))
-                    .collect();
-                options.append(&mut choices);
+                let options: Vec<(String, String)> = match self.media.get(&field.field_name) {
+                    // All there is to choose from: a stored one that is missing
+                    // was left out by the editor.
+                    Some(media) => media.options.clone(),
+                    // A form no route gave choices still keeps what is stored.
+                    None => chosen.iter().map(|id| (id.clone(), id.clone())).collect(),
+                };
                 let select = if crate::content::field_values::stores_a_list(field) {
                     FormElement::multi_select(options).default_value(serde_json::json!(chosen))
                 } else {

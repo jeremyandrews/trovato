@@ -1072,7 +1072,9 @@ async fn add_content_submit(
     };
     let user_ctx = admin_user_context(&state, &user).await;
 
-    match super::item_media::searches(&state, &session, &user_ctx, posted).await {
+    match super::item_media::searches(&state, &session, &user_ctx, &content_type, None, posted)
+        .await
+    {
         Ok(false) => {}
         // Media were asked for: the form again, listing what is found.
         Ok(true) => {
@@ -1445,7 +1447,16 @@ async fn edit_content_submit(
         return render_server_error("Content type not found.");
     };
 
-    match super::item_media::searches(&state, &session, &user_ctx, posted).await {
+    match super::item_media::searches(
+        &state,
+        &session,
+        &user_ctx,
+        &content_type,
+        Some(&item),
+        posted,
+    )
+    .await
+    {
         Ok(false) => {}
         // Media were asked for: the form again, listing what is found.
         Ok(true) => {

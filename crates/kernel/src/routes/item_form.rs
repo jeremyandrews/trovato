@@ -8,6 +8,7 @@
 //! submission goes through `FormService::process`, whose built-in validation
 //! is the submission builder, and a save through `FormService::submitted`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
@@ -76,12 +77,16 @@ pub(crate) async fn build(
         super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
             .await?;
     let previewed = previewed || media.previewed;
+    let shown = posted
+        .map(|posted| shown(content_type, item, &modes, posted))
+        .unwrap_or_default();
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
         .with_media(std::mem::take(&mut media.widgets))
         .with_slots(posted.map(|p| slots(content_type, p)).unwrap_or_default())
+        .with_shown(shown)
         .with_item_id(item.map(|i| i.id))
         .with_placeholders(record_reference_placeholders(
             state,
@@ -101,8 +106,15 @@ pub(crate) async fn build(
         crate::content::file_refs::is_file_field(f)
             || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
     });
-    if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
-        builder = builder.with_upload_limit(limit);
+    if has_file_field {
+        // Read already when a `Media` field shows it too.
+        let limit = match media.limit.take() {
+            Some(limit) => Some(limit),
+            None => state.files().upload_limit_summary(user.id).await.ok(),
+        };
+        if let Some(limit) = limit {
+            builder = builder.with_upload_limit(limit);
+        }
     }
     let mut extra = extra;
     if let Some(moderation) = &moderation {
@@ -170,10 +182,38 @@ pub(crate) async fn build(
         .await
 }
 
+/// Whether each field of `content_type` with a `visible_when` condition shows
+/// for what `posted` says, as a save of it decides: with no script this is how
+/// an editor reaches a field that another one opens.
+fn shown(
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    modes: &HashMap<String, FieldMode>,
+    posted: &PostedForm,
+) -> HashMap<String, bool> {
+    let stored = item.and_then(|i| i.fields.as_object());
+    let rendered: Vec<String> = content_type
+        .fields
+        .iter()
+        .map(|f| &f.field_name)
+        .filter(|name| modes.get(*name).copied().unwrap_or_default() == FieldMode::Editable)
+        .cloned()
+        .collect();
+    content_type
+        .fields
+        .iter()
+        .filter(|f| f.visible_when_condition().is_some())
+        .map(|f| {
+            let shown = is_visible(f, content_type, stored, &rendered, Some(posted));
+            (f.field_name.clone(), shown)
+        })
+        .collect()
+}
+
 /// How many slots each multi value field of `posted` had: a script adds them
-/// one by one, and a form shown again has to have room for what was typed.
+/// one by one, and a form shown again has to have room for what was typed. All
+/// the fields together get no more than `posted` has values.
 fn slots(content_type: &ContentTypeDefinition, posted: &PostedForm) -> HashMap<String, usize> {
-    // No form has more slots than it posts values.
     let most = posted.0.len();
     let mut slots: HashMap<String, usize> = HashMap::new();
     for (key, _) in &posted.0 {
@@ -190,6 +230,13 @@ fn slots(content_type: &ContentTypeDefinition, posted: &PostedForm) -> HashMap<S
         if content_type.fields.iter().any(|f| f.field_name == field) {
             let count = slots.entry(field.to_string()).or_default();
             *count = (*count).max(delta + 1);
+        }
+    }
+    let mut left = most;
+    for field in &content_type.fields {
+        if let Some(count) = slots.get_mut(&field.field_name) {
+            *count = (*count).min(left);
+            left -= *count;
         }
     }
     slots
@@ -640,7 +687,7 @@ pub(crate) async fn type_rules(
 }
 
 /// A submission found fit to save.
-pub(crate) struct Processed {
+pub(crate) struct Processed<'a> {
     pub form_state: FormState,
     /// The field map to save. A field an upload was sent for holds the id its
     /// media item gets.
@@ -648,14 +695,14 @@ pub(crate) struct Processed {
     /// The uploads to store and to save with the item.
     pub uploads: Vec<Pending>,
     /// The submission with those ids among its values, for `tap_form_submit`.
-    pub posted: PostedForm,
+    pub posted: Cow<'a, PostedForm>,
 }
 
-impl Processed {
+impl Processed<'_> {
     /// The field map for a preview, which makes no media item: the fields
     /// without what is uploaded.
-    pub fn without_uploads(&self) -> Map<String, Value> {
-        let mut fields = self.fields.clone();
+    pub fn without_uploads(self) -> Map<String, Value> {
+        let mut fields = self.fields;
         for upload in &self.uploads {
             let (field, id) = upload.names();
             let id = id.to_string();
@@ -673,21 +720,24 @@ impl Processed {
 /// Check a submission: CSRF, the form state, the title, the uploads, the
 /// submission builder and `tap_form_validate`. Nothing is stored: that is the
 /// caller's, once it is about to save ([`super::item_media::store`]).
-pub(crate) async fn process(
+pub(crate) async fn process<'a>(
     state: &AppState,
     session: &Session,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
     item: Option<&Item>,
-    post: &ItemPost,
-) -> Result<Processed, ProcessError> {
+    post: &'a ItemPost,
+) -> Result<Processed<'a>, ProcessError> {
     // Each upload is a choice of the media item it will be.
     let mut sent = Pending::of(state, content_type, post);
-    let mut with_uploads = post.form.clone();
+    let mut with_uploads = Cow::Borrowed(&post.form);
     for (field, id) in sent.uploads.iter().map(Pending::names) {
-        with_uploads.0.push((format!("{field}[]"), id.to_string()));
+        with_uploads
+            .to_mut()
+            .0
+            .push((format!("{field}[]"), id.to_string()));
     }
-    let posted = &with_uploads;
+    let posted: &PostedForm = &with_uploads;
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
     // An empty title the type's rules or title constraints judge is left to
@@ -1942,5 +1992,53 @@ mod publishing_tests {
         );
         assert_eq!(parse_authored_on("yesterday"), None);
         assert_eq!(parse_authored_on("2026-13-02T03:04"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trovato_sdk::types::FieldDefinition;
+
+    fn lists(names: &[&str]) -> ContentTypeDefinition {
+        ContentTypeDefinition {
+            machine_name: "t".to_string(),
+            label: "T".to_string(),
+            description: String::new(),
+            title_label: None,
+            fields: names
+                .iter()
+                .map(|name| {
+                    FieldDefinition::new(*name, FieldType::Text { max_length: None })
+                        .cardinality(-1)
+                })
+                .collect(),
+        }
+    }
+
+    fn posted(names: &[&str]) -> PostedForm {
+        PostedForm(
+            names
+                .iter()
+                .map(|name| (name.to_string(), String::new()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_form_shown_again_has_room_for_every_value_it_sent() {
+        let form = posted(&["title", "_token", "a[0]", "a[2]", "b[1]_part", "other[1]"]);
+        let slots = slots(&lists(&["a", "b", "c"]), &form);
+        assert_eq!(slots.get("a"), Some(&3), "the second was left out");
+        assert_eq!(slots.get("b"), Some(&2));
+        assert_eq!(slots.len(), 2);
+    }
+
+    #[test]
+    fn a_form_has_no_more_slots_than_it_sent_values() {
+        let names = ["a", "b", "c", "d"];
+        let form = posted(&["a[3]", "b[3]", "c[3]", "d[3]"]);
+        let slots = slots(&lists(&names), &form);
+        assert_eq!(slots.values().sum::<usize>(), 4, "{slots:?}");
     }
 }

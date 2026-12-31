@@ -158,9 +158,10 @@ pub(crate) enum LinkTargets<'a> {
     /// must be one this writer may view (`ItemService` decides that part). `None`
     /// for a comment written from a subject and a body, which name no media.
     Now(Option<&'a crate::tap::UserContext>),
-    /// [`Self::Now`] for a writer whose save makes the media items of these ids
-    /// with it: they are not there yet, and `ItemService` has judged them.
-    With(&'a crate::tap::UserContext, &'a HashSet<Uuid>),
+    /// [`Self::Now`] for a writer whose save makes media items with it, each
+    /// given by its id and its type: they are not there yet, so `ItemService`
+    /// judges every field that names one by that type.
+    With(&'a crate::tap::UserContext, &'a HashMap<Uuid, String>),
     /// By the caller, once everything it writes is stored: an import, whose
     /// record may name an item a later one brings.
     Later,

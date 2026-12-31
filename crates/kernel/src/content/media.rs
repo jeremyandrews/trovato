@@ -607,19 +607,28 @@ async fn types_for(
 /// any), the source's default type first among equals, then by name; else
 /// [`FALLBACK_TYPE`] when it is a media type.
 fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
+    let files = types.iter().filter(|t| t.source.field == SourceField::File);
+    closest(files, mime, |t| (&t.name, t.source))
+        .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
+}
+
+/// Which of `types`, each with its name and its source (`of`), takes a file of
+/// `mime` most closely: an exact type, then its family, then any; the source's
+/// default type first among equals, then by name.
+pub(crate) fn closest<'a, T>(
+    types: impl Iterator<Item = &'a T>,
+    mime: &str,
+    of: impl Fn(&T) -> (&str, &'static MediaSource),
+) -> Option<&'a T> {
     types
-        .iter()
-        .filter(|t| t.source.field == SourceField::File)
-        .filter_map(|t| t.source.accepts(mime).map(|rank| (rank, t)))
+        .filter_map(|t| of(t).1.accepts(mime).map(|rank| (rank, t)))
         .max_by(|(ra, a), (rb, b)| {
+            let ((a, of_a), (b, of_b)) = (of(a), of(b));
             ra.cmp(rb)
-                .then_with(|| {
-                    (a.name == a.source.default_type).cmp(&(b.name == b.source.default_type))
-                })
-                .then_with(|| b.name.cmp(&a.name))
+                .then_with(|| (a == of_a.default_type).cmp(&(b == of_b.default_type)))
+                .then_with(|| b.cmp(a))
         })
         .map(|(_, t)| t)
-        .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
 }
 
 /// The fields that hold a media item's alternative text, in the order they are

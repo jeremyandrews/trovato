@@ -34,6 +34,17 @@ use uuid::Uuid;
 const POST: &str = "bg15l_post";
 /// Its one field, a Media field, must have a value.
 const COVER: &str = "bg15l_cover";
+/// One Media field, of images.
+const ONE: &str = "bg15l_one";
+/// Three Media fields, of images, of documents and of any type, and a File
+/// field.
+const MANY: &str = "bg15l_many";
+/// One Media field, of remote videos, which no file makes.
+const VIDEO: &str = "bg15l_video";
+/// Must be previewed before it is saved.
+const CHECKED: &str = "bg15l_checked";
+/// Its Media field shows only while `field_with` is checked.
+const OPENED: &str = "bg15l_opened";
 
 // =============================================================================
 // The sites
@@ -84,7 +95,7 @@ async fn build_site() -> TestApp {
     db.keep_until_exit().await;
     let app = TestApp::with_config(|config| {
         config.database_url = database_url;
-        config.plugins_dirs = Vec::new();
+        config.plugins_dirs = vec![common::project_root().join("plugins")];
         common::without_jit(config);
     })
     .await;
@@ -102,6 +113,12 @@ async fn build_site() -> TestApp {
     });
     let mut cover = media("field_cover", "Cover", 1, json!(["image"]));
     cover["required"] = json!(true);
+    let images = || media("field_photos", "Photos", 2, json!(["image"]));
+    let mut opened = images();
+    opened["settings"]["visible_when"] = json!({ "field": "field_with", "equals": "1" });
+    let with =
+        json!({ "field_name": "field_with", "label": "With photos", "field_type": "Boolean" });
+    let file = json!({ "field_name": "field_file", "label": "File", "field_type": "File" });
     for (name, fields) in [
         (
             POST,
@@ -113,7 +130,27 @@ async fn build_site() -> TestApp {
             ]),
         ),
         (COVER, json!([cover])),
+        (ONE, json!([images()])),
+        (
+            MANY,
+            json!([
+                images(),
+                media("field_paper", "Papers", 2, json!(["document"])),
+                media("field_any", "Attachments", -1, json!([])),
+                file,
+            ]),
+        ),
+        (
+            VIDEO,
+            json!([media("field_video", "Video", 1, json!(["remote_video"]))]),
+        ),
+        (CHECKED, json!([images()])),
+        (OPENED, json!([with, opened])),
     ] {
+        let mut settings = json!({ "fields": fields });
+        if name == CHECKED {
+            settings["preview_mode"] = json!("required");
+        }
         ItemType::create(
             &app.db,
             CreateItemType {
@@ -123,7 +160,7 @@ async fn build_site() -> TestApp {
                 has_title: Some(true),
                 title_label: None,
                 plugin: "core".to_string(),
-                settings: Some(json!({ "fields": fields })),
+                settings: Some(settings),
                 kind: "content".to_string(),
             },
         )
@@ -131,6 +168,16 @@ async fn build_site() -> TestApp {
         .unwrap_or_else(|e| panic!("create {name}: {e:#}"));
     }
     app.state.content_types().reload_from_db().await.unwrap();
+    // Images are held to less than the other files.
+    sqlx::query(
+        "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'upload_limits', $2) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .bind(json!({ "types": { "image": 1024 * 1024 } }))
+    .execute(&app.db)
+    .await
+    .expect("limit the size of images");
     app
 }
 
@@ -166,11 +213,17 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KeepStatements {
     }
 }
 
-/// What `run` answers, and the statements it ran that read media items.
-async fn media_statements_of<F: Future>(run: F) -> (F::Output, Vec<String>) {
+/// What `run` answers, and the statements it ran.
+async fn statements_of<F: Future>(run: F) -> (F::Output, Vec<String>) {
     let kept = Arc::new(Mutex::new(Vec::new()));
     let out = Box::pin(STATEMENTS_OF.scope(kept.clone(), run)).await;
-    let mut kept = kept.lock().unwrap().clone();
+    let kept = kept.lock().unwrap().clone();
+    (out, kept)
+}
+
+/// What `run` answers, and the statements it ran that read media items.
+async fn media_statements_of<F: Future>(run: F) -> (F::Output, Vec<String>) {
+    let (out, mut kept) = statements_of(run).await;
     kept.retain(|s| s.contains("kind = 5"));
     (out, kept)
 }
@@ -889,6 +942,66 @@ fn every_cardinality_takes_what_it_has_room_for() {
     });
 }
 
+/// A tool call that makes a media item for one field cannot put it into another
+/// that does not take its type.
+#[test]
+fn an_uploaded_media_item_goes_only_into_fields_that_take_its_type() {
+    run_test(async {
+        use trovato_kernel::tools::{Channel, Mode, Principal, invoke};
+        let app = site();
+        let create = format!("create {MANY} content");
+        let rights = ["access content", create.as_str(), "create media"];
+        let (user, _) = common::user_holding(app, "bg15l", &rights).await;
+        let word = own("bg15lboth");
+        forget_files(app, &word);
+        let files = app.state.files();
+        let file = files
+            .upload(user, &format!("{word}.png"), "image/png", &png())
+            .await
+            .expect("store a file");
+        let who = Principal::session(user);
+        let call = |title: String, fields: Value, id: Uuid| {
+            let call = json!({
+                "content_type": MANY, "title": title, "fields": fields,
+                "uploads": [{ "field": "field_photos", "id": id, "file": file.id,
+                              "media_type": "image", "name": format!("{word}.png"),
+                              "alt": "A blue square" }]
+            });
+            invoke(
+                &app.state,
+                &who,
+                Channel::Form,
+                "item_create",
+                call,
+                Mode::Execute,
+            )
+        };
+        let id = Uuid::now_v7();
+        let refused = call(
+            format!("{word} page"),
+            json!({ "field_photos": [id], "field_paper": [id] }),
+            id,
+        )
+        .await
+        .expect_err("an image is no document");
+        assert!(
+            format!("{refused:?}").contains("this field takes: document"),
+            "{refused:?}"
+        );
+        assert!(items_named(app, &word).await.is_empty(), "nothing is made");
+
+        let id = Uuid::now_v7();
+        call(
+            format!("{word} page"),
+            json!({ "field_photos": [id], "field_any": [id] }),
+            id,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("both take an image: {e:?}"));
+        assert_eq!(items_named(app, &word).await.len(), 2);
+    });
+}
+
 // =============================================================================
 // The select and the search
 // =============================================================================
@@ -944,6 +1057,172 @@ fn a_form_of_three_media_fields_reads_them_in_one_statement() {
                     assert!(choice.selected);
                 }
             }
+        }
+    });
+}
+
+/// A form of three Media fields and a File field runs the statements a form of
+/// one Media field runs: how large a file may be is read once for all of them,
+/// and not at all where no field takes a file.
+#[test]
+fn a_form_costs_the_same_statements_for_one_media_field_and_for_three() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let forms = [ONE, MANY, VIDEO].map(|item_type| format!("/item/add/{item_type}"));
+        // The first page of a type fills the caches the next is served from.
+        for url in &forms {
+            page(app, url, &cookies).await;
+        }
+        let mut ran = Vec::new();
+        for url in &forms {
+            let (_, mut all) = statements_of(page(app, url, &cookies)).await;
+            all.sort();
+            ran.push(all);
+        }
+        assert_eq!(
+            ran[0], ran[1],
+            "one Media field, and three with a File field"
+        );
+        let limits = |all: &[String]| {
+            all.iter()
+                .filter(|s| s.contains("machine_name FROM roles r JOIN user_roles"))
+                .count()
+        };
+        assert_eq!(limits(&ran[0]), 1, "{:#?}", ran[0]);
+        assert_eq!(limits(&ran[2]), 0, "a video is no file: {:#?}", ran[2]);
+    });
+}
+
+/// Each field says how large a file of the types it takes may be.
+#[test]
+fn the_size_beside_an_upload_is_that_of_the_types_the_field_takes() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let html = page(app, &format!("/item/add/{MANY}"), &cookies).await;
+        let said = |field: &str| {
+            let at = html.find(&format!("name=\"{field}--upload\"")).unwrap();
+            let line = &html[at + html[at..].find("A file may have up to").unwrap()..];
+            line[..line.find('<').unwrap()].to_string()
+        };
+        assert_eq!(said("field_photos"), "A file may have up to 1 MiB.");
+        assert_ne!(said("field_paper"), said("field_photos"));
+        assert_eq!(said("field_any"), said("field_paper"));
+    });
+}
+
+/// A stored media item the editor has taken out of the choice is not put back by
+/// a search it does not match.
+#[test]
+fn a_search_does_not_bring_back_what_was_left_out() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let stored = media(app, "image", &own("bg15lout"), Uuid::nil(), 3500)
+            .await
+            .to_string();
+        let title = own("bg15lleft");
+        let url = format!("/item/add/{POST}");
+        let html = page(app, &url, &cookies).await;
+        let pairs = [
+            ("title", title.as_str()),
+            ("field_photos[]", &stored),
+            ("field_one", &stored),
+        ];
+        submit(app, &url, &cookies, &html, &pairs, vec![]).await;
+        let (id, _) = saved(app, &title).await;
+        for url in [
+            format!("/item/{id}/edit"),
+            format!("/admin/content/{id}/edit"),
+        ] {
+            let html = page(app, &url, &cookies).await;
+            let words = own("nothing");
+            let pairs = [
+                ("title", title.as_str()),
+                ("field_one", ""),
+                ("field_photos--words", &words),
+                ("field_photos--find", ""),
+            ];
+            let (status, body) = submit(app, &url, &cookies, &html, &pairs, vec![]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                choices(&body, "field_photos[]").is_empty(),
+                "{:?}",
+                choices(&body, "field_photos[]")
+            );
+            // The field not searched still lists it, to be chosen again.
+            let one = choices(&body, "field_one");
+            assert_eq!(ids(&one), [stored.as_str()]);
+            assert!(!one[0].selected && one[0].text != stored, "{one:?}");
+        }
+    });
+}
+
+/// A search on a form made under a preview keeps what the preview allowed, for
+/// that item alone: sent to another item's form it offers no Save.
+#[test]
+fn a_preview_of_one_item_allows_no_save_of_another() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        for form in FORMS {
+            let add = format!("{form}{CHECKED}");
+            let mut edits = Vec::new();
+            for _ in 0..2 {
+                let title = own("bg15lchecked");
+                let html = page(app, &add, &cookies).await;
+                let previewed = [("title", title.as_str()), ("preview", "1")];
+                let (_, html) = submit(app, &add, &cookies, &html, &previewed, vec![]).await;
+                let (status, body) =
+                    submit(app, &add, &cookies, &html, &[("title", &title)], vec![]).await;
+                assert!(status.is_redirection(), "{status} {body}");
+                let (id, _) = saved(app, &title).await;
+                edits.push(if form.starts_with("/admin") {
+                    format!("/admin/content/{id}/edit")
+                } else {
+                    format!("/item/{id}/edit")
+                });
+            }
+            let previewed = [("title", "Seen"), ("preview", "1")];
+            let search = [("title", "Unseen"), ("field_photos--find", "")];
+            let html = page(app, &edits[0], &cookies).await;
+            let (_, under) = submit(app, &edits[0], &cookies, &html, &previewed, vec![]).await;
+            let (_, body) = submit(app, &edits[0], &cookies, &under, &search, vec![]).await;
+            assert!(control(&body, "op").is_some(), "its own form keeps Save");
+
+            let html = page(app, &edits[0], &cookies).await;
+            let (_, under) = submit(app, &edits[0], &cookies, &html, &previewed, vec![]).await;
+            let (_, body) = submit(app, &edits[1], &cookies, &under, &search, vec![]).await;
+            assert!(control(&body, "op").is_none(), "another's offers none");
+            let (_, body) = submit(app, &edits[1], &cookies, &body, &search[..1], vec![]).await;
+            assert!(items_named(app, "Unseen").await.is_empty(), "{body}");
+        }
+    });
+}
+
+/// With no script a Media field another field opens is reached by any button
+/// that brings the form back: it shows for what was posted.
+#[test]
+fn a_field_opened_by_another_shows_on_the_form_that_comes_back() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let hidden = |html: &str| {
+            let at = html.find("data-visible-when-field=\"field_with\"").unwrap();
+            let start = html[..at].rfind('<').unwrap();
+            html[start..at + html[at..].find('>').unwrap()].contains(" hidden")
+        };
+        for form in FORMS {
+            let url = format!("{form}{OPENED}");
+            let html = page(app, &url, &cookies).await;
+            assert!(hidden(&html), "nothing opens it yet");
+            let pairs = [("title", "Opened"), ("field_with", "1"), ("preview", "1")];
+            let (_, html) = submit(app, &url, &cookies, &html, &pairs, vec![]).await;
+            assert!(!hidden(&html), "{html}");
+            let pairs = [("title", "Opened"), ("field_photos--find", "")];
+            let (_, html) = submit(app, &url, &cookies, &html, &pairs, vec![]).await;
+            assert!(hidden(&html), "it is closed again");
         }
     });
 }
@@ -1033,10 +1312,11 @@ fn find_media_filters_one_select_and_keeps_the_rest() {
     });
 }
 
-/// Enter in the words input finds, as its own button would; Enter in any other
-/// input saves, though "Find media" stands before "Save" in the form.
+/// The form's first button, which a browser presses for Enter in any input,
+/// searches when the words of a field are not those last searched for and saves
+/// when they are, though "Find media" stands before "Save" in the form.
 #[test]
-fn enter_finds_in_the_words_input_and_saves_elsewhere() {
+fn the_button_enter_presses_searches_for_new_words_and_saves_otherwise() {
     run_test(async {
         let app = site();
         let cookies = admin(app).await;
@@ -1129,6 +1409,8 @@ fn two_types_are_merged_and_show_older_goes_on() {
         assert!(body.contains("There may be more"), "{body}");
         let older = control(&body, "field_one--older").expect("Show older");
         let older = attribute(&older, "value").unwrap();
+        // Where it goes on may be a row this editor may not see.
+        assert_eq!(older, "1", "the page does not say where it goes on");
 
         let chosen = want[7].as_str();
         let pairs = [
@@ -1161,6 +1443,36 @@ fn nodes(plan: &Value, all: &mut Vec<Value>) {
     for child in plan["Plans"].as_array().into_iter().flatten() {
         nodes(child, all);
     }
+}
+
+/// Two types with twenty five media items each fill the list exactly: it says
+/// there may be more, as every full list does.
+#[test]
+fn a_list_two_types_fill_exactly_offers_to_go_on() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let word = own("glacier");
+        for n in 0..50_i64 {
+            let kind = if n % 2 == 0 { "document" } else { "image" };
+            media(app, kind, &format!("{word} {n}"), Uuid::nil(), 7000 + n).await;
+        }
+        let url = format!("/item/add/{POST}");
+        let html = page(app, &url, &cookies).await;
+        let words = ("field_one--words", word.as_str());
+        let find = [words, ("field_one--find", "")];
+        let (_, body) = submit(app, &url, &cookies, &html, &find, vec![]).await;
+        assert_eq!(choices(&body, "field_one").len(), 50);
+        let older = control(&body, "field_one--older").expect("Show older");
+        let older = attribute(&older, "value").unwrap();
+        let on = [words, ("field_one--older", older.as_str())];
+        let (_, body) = submit(app, &url, &cookies, &body, &on, vec![]).await;
+        assert!(
+            choices(&body, "field_one").is_empty(),
+            "and nothing more is there"
+        );
+        assert!(control(&body, "field_one--older").is_none());
+    });
 }
 
 /// On a site of 12,000 media items a search for a word only the oldest holds

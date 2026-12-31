@@ -12,7 +12,7 @@
 //! own transaction ([`crate::content::media_uploads`]). The file of a save that
 //! is refused is taken away again (`discard`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::multipart::MultipartError;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::admin_nav::AdminText;
 use crate::access::ViewerFacts;
 use crate::access::media::may_create_media;
-use crate::content::media::{ALT_FIELDS, DECORATIVE_FIELD};
+use crate::content::media::{ALT_FIELDS, DECORATIVE_FIELD, closest};
 use crate::content::media_choices::{Found, Place};
 use crate::content::media_uploads::MediaUpload;
 use crate::content::submission::PostedForm;
@@ -36,7 +36,7 @@ use crate::content::{
     FieldMode, MediaUploadInput, MediaWidget, file_refs, media_field, media_parts,
 };
 use crate::error::AppError;
-use crate::file::{UploadRejected, format_size, resolve_mime_type};
+use crate::file::{UploadLimitSummary, UploadRejected, format_size, resolve_mime_type};
 use crate::form::{FormState, ProcessError, ValidationError};
 use crate::models::Item;
 use crate::state::AppState;
@@ -126,16 +126,19 @@ impl FromRequest<AppState> for ItemPost {
             .await
             .map_err(|_| AppError::bad_request("The form could not be read."))?;
         let mut post = Self::default();
+        let mut names = HashSet::new();
         while let Some(part) = parts.next_field().await.map_err(refused)? {
             let name = part.name().unwrap_or_default().to_string();
             let Some(filename) = part.file_name().map(str::to_string) else {
+                names.insert(name.clone());
                 post.form
                     .0
                     .push((name, part.text().await.map_err(refused)?));
                 continue;
             };
             // An input no file was chosen with is sent all the same.
-            if filename.is_empty() || post.form.contains(&name) {
+            // Of several files with one input the first is taken.
+            if filename.is_empty() || !names.insert(name.clone()) {
                 continue;
             }
             if takes_files {
@@ -166,7 +169,8 @@ struct Listed {
     words: String,
     /// Whether it was searched at all.
     searched: bool,
-    /// Where a search for older media goes on.
+    /// Where a search for older media goes on ([`Place::token`]). It is kept
+    /// here and not on the page: it may name a media item the editor may not see.
     older: Option<String>,
 }
 
@@ -202,12 +206,12 @@ fn asked<'a>(posted: &PostedForm, listed: &'a HashMap<String, Listed>) -> Option
     let enter =
         posted.contains(ENTER) || posted.get(crate::content::preview::BUTTON) == Some(ENTER_VALUE);
     for (field, was) in &fields {
-        if let Some(token) = posted.get(&media_parts::older(field)) {
+        if posted.contains(&media_parts::older(field)) {
             // Older than what other words found means nothing for these.
             let same = words(field) == was.words;
             return Some(Asked {
                 field,
-                after: Place::parse(token).filter(|_| same),
+                after: was.older.as_deref().and_then(Place::parse).filter(|_| same),
             });
         }
         if posted.contains(&media_parts::find(field)) {
@@ -243,12 +247,14 @@ pub(crate) async fn searches(
     state: &AppState,
     session: &Session,
     user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
     posted: &PostedForm,
 ) -> Result<bool, ProcessError> {
     if !may_ask(posted) {
         return Ok(false);
     }
-    let Some(form_state) = recall(state, user, posted).await else {
+    let Some(form_state) = recall(state, user, content_type, item, posted).await else {
         // The save answers that the form has expired.
         return Ok(false);
     };
@@ -266,10 +272,21 @@ pub(crate) async fn searches(
     }
 }
 
-/// The state of the form `posted` was sent from.
-async fn recall(state: &AppState, user: &UserContext, posted: &PostedForm) -> Option<FormState> {
+/// The state of the form `posted` was sent from, when that was a form of `item`
+/// (or of a new item of `content_type`): a preview of one item allows no save of
+/// another.
+async fn recall(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    posted: &PostedForm,
+) -> Option<FormState> {
     let build_id = posted.get("_form_build_id").unwrap_or_default();
-    state.forms().recall(build_id, user.id).await
+    let found = state.forms().recall(build_id, user.id).await?;
+    (found.item_type.as_deref() == Some(content_type.machine_name.as_str())
+        && found.item_id == item.map(|i| i.id))
+    .then_some(found)
 }
 
 /// The `Media` fields of a form about to be built.
@@ -283,6 +300,8 @@ pub(crate) struct FormMedia {
     pub previewed: bool,
     /// Whether one of them can be changed.
     pub editable: bool,
+    /// How large a file `user` may upload, when a field offers one.
+    pub limit: Option<UploadLimitSummary>,
     text: Option<AdminText>,
     listed: HashMap<String, Listed>,
 }
@@ -351,7 +370,7 @@ pub(crate) async fn form_media(
     }
     let text = AdminText::for_page(state, user, action).await;
     let before_state = match posted {
-        Some(posted) => recall(state, user, posted).await,
+        Some(posted) => recall(state, user, content_type, item, posted).await,
         None => None,
     };
     let before = before_state.as_ref().map(listed_in).unwrap_or_default();
@@ -421,12 +440,15 @@ pub(crate) async fn form_media(
 
     let unseen = text.plain("A media item you may not see", &[]);
     let hidden = text.plain("not shown to visitors", &[]);
-    let offers = Uploads::offered(state, user, item).await;
+    let editable = fields
+        .iter()
+        .filter(|field| mode(field) == FieldMode::Editable);
+    let offers = Uploads::offered(state, user, item, editable.copied()).await;
     for field in fields {
         let name = &field.field_name;
         let selected = chosen.remove(name.as_str()).unwrap_or_default();
         let listed = out.listed.get(name).cloned().unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let options: Vec<(String, String)> = selected
             .iter()
             .chain(&listed.offered)
@@ -467,13 +489,13 @@ pub(crate) async fn form_media(
                     field,
                     upload.is_some(),
                 ),
-                older: listed.older.clone().map(|place| {
+                older: listed.older.is_some().then(|| {
                     let line = if none_found {
                         "There may be more, older ones: not all of the media were looked through."
                     } else {
                         "There may be more, older ones than these."
                     };
-                    (text.html(line, &[]), place)
+                    text.html(line, &[])
                 }),
                 options,
                 words: listed.words,
@@ -483,6 +505,7 @@ pub(crate) async fn form_media(
         );
     }
     out.text = Some(text);
+    out.limit = offers.limit;
     Ok(out)
 }
 
@@ -527,26 +550,33 @@ struct UploadType {
 struct Uploads {
     /// The media types of a file; none for a person who may not create media.
     types: Vec<UploadType>,
-    /// How large a file they may upload, in words.
-    limit: Option<String>,
+    /// How large a file they may upload.
+    limit: Option<UploadLimitSummary>,
 }
 
 impl Uploads {
-    /// The uploads offered to `user` on the form of `item`: none to who may not
-    /// create media, nor on a comment or a tag, which are saved by their own
-    /// rules.
-    async fn offered(state: &AppState, user: &UserContext, item: Option<&Item>) -> Self {
+    /// The uploads offered to `user` on the form of `item`, for the `Media`
+    /// fields they can change: none to who may not create media, nor on a
+    /// comment or a tag, which are saved by their own rules. The limit is read
+    /// only when one of the `fields` takes a file.
+    async fn offered<'f>(
+        state: &AppState,
+        user: &UserContext,
+        item: Option<&Item>,
+        mut fields: impl Iterator<Item = &'f FieldDefinition>,
+    ) -> Self {
         use crate::content::kind::{COMMENT_CODE, TAG_CODE};
         let apart = item.is_some_and(|i| matches!(i.kind, COMMENT_CODE | TAG_CODE));
         if apart || !may_create_media(&ViewerFacts::of(user)) {
             return Self::default();
         }
+        let types = upload_types(state);
+        if !fields.any(|field| taken_by(&types, field).next().is_some()) {
+            return Self::default();
+        }
         // The limit is only shown: the upload enforces it.
         let limit = state.files().upload_limit_summary(user.id).await.ok();
-        Self {
-            types: upload_types(state),
-            limit: limit.map(|limit| limit.max_text()),
-        }
+        Self { types, limit }
     }
 
     /// The upload of `field`, when it takes a type a file makes.
@@ -558,12 +588,17 @@ impl Uploads {
         let mut accept: Vec<&str> = types.iter().flat_map(|t| t.accepts).copied().collect();
         accept.sort_unstable();
         accept.dedup();
+        // Of the types this field takes: another may be allowed larger files.
+        let takes = |mime: &str| types.iter().any(|t| t.source.accepts(mime).is_some());
+        let limit = self
+            .limit
+            .as_ref()
+            .map(|limit| format_size(limit.largest_of(takes)));
         Some(MediaUploadInput {
             accept: (!accept.contains(&"*")).then(|| accept.join(",")),
             alt: types.iter().any(|t| t.alt),
             decorative: types.iter().any(|t| t.decorative),
-            limit: self
-                .limit
+            limit: limit
                 .as_deref()
                 .map(|size| text.html("A file may have up to {size}.", &[("size", size)])),
             again: false,
@@ -646,15 +681,8 @@ impl Pending {
             let mime = resolve_mime_type(file.content_type.as_deref(), &file.name);
             let types = types.get_or_insert_with(|| upload_types(state));
             // The closest of the types: an image type before one of any file.
-            let best = taken_by(types, field)
-                .filter_map(|t| t.source.accepts(&mime).map(|rank| (rank, t)))
-                .max_by(|(ra, a), (rb, b)| {
-                    let default = |t: &UploadType| t.name == t.source.default_type;
-                    ra.cmp(rb)
-                        .then_with(|| default(a).cmp(&default(b)))
-                        .then_with(|| b.name.cmp(&a.name))
-                });
-            let Some((_, taken)) = best else {
+            let best = closest(taken_by(types, field), &mime, |t| (&t.name, t.source));
+            let Some(taken) = best else {
                 let refused = ValidationError::field(
                     element,
                     format!("{} does not take a file of this type.", field.label),
@@ -794,16 +822,20 @@ mod tests {
 
     #[test]
     fn older_media_of_other_words_are_not_older() {
-        let listed = listed("sea");
+        let mut listed = listed("sea");
         let place = format!("{}.7", Uuid::from_u128(1));
-        let ask = |words: &str| {
+        let ask = |listed: &HashMap<String, Listed>, words: &str| {
             asked(
-                &posted(&[("photos--words", words), ("photos--older", &place)]),
-                &listed,
+                &posted(&[("photos--words", words), ("photos--older", "1")]),
+                listed,
             )
-            .is_some_and(|a| a.after.is_some())
+            .and_then(|a| a.after)
         };
-        assert!(ask("sea"));
-        assert!(!ask("land"));
+        assert_eq!(ask(&listed, "sea"), None, "it listed all there were");
+        if let Some(photos) = listed.get_mut("photos") {
+            photos.older = Some(place.clone());
+        }
+        assert_eq!(ask(&listed, "sea").map(|p| p.token()), Some(place));
+        assert_eq!(ask(&listed, "land"), None);
     }
 }
