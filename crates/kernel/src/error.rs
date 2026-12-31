@@ -337,6 +337,7 @@ impl AppError {
                 retry_after_secs,
                 category,
             } => {
+                // RATE_LIMITED_MESSAGE, filled.
                 let msg =
                     format!("Rate limit exceeded for {category}. Retry after {retry_after_secs}s.");
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg, None)
@@ -419,6 +420,11 @@ fn status_code_name(status: StatusCode) -> &'static str {
     }
 }
 
+/// The message of [`AppError::RateLimited`], as an interface sentence: the
+/// JSON body fills it in English, the error page in the page's language.
+pub const RATE_LIMITED_MESSAGE: &str =
+    "Rate limit exceeded for {category}. Retry after {retry_after_secs}s.";
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let body = self.body();
@@ -457,9 +463,22 @@ impl IntoResponse for AppError {
 
         // Add Retry-After header for rate limiting
         if let AppError::RateLimited {
-            retry_after_secs, ..
+            retry_after_secs,
+            category,
         } = &self
         {
+            // The message as a sentence with placeholders, so the error page
+            // shows it in the page's language; the JSON body keeps the
+            // English text above.
+            response
+                .extensions_mut()
+                .insert(crate::middleware::error_page::ErrorPageText {
+                    source: RATE_LIMITED_MESSAGE,
+                    args: vec![
+                        ("category".to_string(), category.clone()),
+                        ("retry_after_secs".to_string(), retry_after_secs.to_string()),
+                    ],
+                });
             // Infallible: numeric string is always a valid header value
             response.headers_mut().insert(
                 "Retry-After",

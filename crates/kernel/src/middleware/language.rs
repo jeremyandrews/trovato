@@ -435,26 +435,7 @@ pub async fn negotiate_language(
     //    Only negotiators that rewrite the URI (i.e., return Some(rewritten_path))
     //    set url_language. Non-rewriting negotiators (e.g., AcceptLanguage) are
     //    handled later in select_language via negotiate().
-    let mut url_language: Option<String> = None;
-    for negotiator in negotiators {
-        if let Some((lang, rewritten)) = negotiator.negotiate_with_rewrite(&request)
-            && let Some(rewritten) = rewritten
-        {
-            url_language = Some(lang);
-            if let Ok(new_uri) = rewrite_uri_path(request.uri(), &rewritten) {
-                // The URIs are not logged: a path can carry a secret, such as
-                // the key of `POST /cron/{key}`.
-                tracing::debug!(
-                    url_language = ?url_language,
-                    "stripped language prefix from URI"
-                );
-                *request.uri_mut() = new_uri;
-            }
-            break;
-        }
-        // Non-rewriting negotiator matched but doesn't set url_language;
-        // it will be consulted again via negotiate() in select_language.
-    }
+    let url_language = strip_url_language(negotiators, &mut request);
 
     // An old link with the default language's prefix (`/en/about`) on a site
     // that does not prefix it: one permanent redirect to the unprefixed
@@ -481,12 +462,7 @@ pub async fn negotiate_language(
     }
 
     // 2. Read session language (async) then select language (sync, testable).
-    let session_lang: Option<String> = session
-        .get::<Option<String>>(SESSION_ACTIVE_LANGUAGE)
-        .await
-        .ok()
-        .flatten()
-        .flatten();
+    let session_lang = session_language(&session).await;
 
     let (language, source) = select_language(
         session_lang.as_deref(),
@@ -514,6 +490,82 @@ pub async fn negotiate_language(
         .extensions_mut()
         .insert(ResolvedLanguageSource(source));
     response
+}
+
+/// The language a URL prefix names, with the prefix stripped from `request`'s
+/// path: the first negotiator that rewrites the path decides it. A
+/// negotiator that matches without rewriting (`Accept-Language`) is left to
+/// [`select_language`].
+fn strip_url_language(
+    negotiators: &[std::sync::Arc<dyn LanguageNegotiator>],
+    request: &mut Request<Body>,
+) -> Option<String> {
+    for negotiator in negotiators {
+        if let Some((lang, rewritten)) = negotiator.negotiate_with_rewrite(request)
+            && let Some(rewritten) = rewritten
+        {
+            if let Ok(new_uri) = rewrite_uri_path(request.uri(), &rewritten) {
+                // The URIs are not logged: a path can carry a secret, such as
+                // the key of `POST /cron/{key}`.
+                tracing::debug!(url_language = %lang, "stripped language prefix from URI");
+                *request.uri_mut() = new_uri;
+            }
+            return Some(lang);
+        }
+    }
+    None
+}
+
+/// The visitor's language override, kept in the session by the switcher.
+async fn session_language(session: &Session) -> Option<String> {
+    session
+        .get::<Option<String>>(SESSION_ACTIVE_LANGUAGE)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+/// Record the language of a request that was answered before
+/// [`negotiate_language`] saw it: one an outer layer refused (the rate limit,
+/// maintenance mode, the installation check). It is chosen the way
+/// `negotiate_language` chooses it, from the same negotiators, so the error
+/// page for `/it/user/login` refused by the rate limit is Italian like every
+/// other page under `/it/`. Does nothing when the request's language is
+/// already recorded.
+pub async fn record_language_of_refused(
+    state: &AppState,
+    session: &Session,
+    uri: &Uri,
+    headers: &axum::http::HeaderMap,
+) {
+    if crate::i18n::request_language().is_some() {
+        return;
+    }
+    let languages = state.languages();
+    let default_language = languages.default_language();
+    if !is_served_per_language(uri.path()) {
+        crate::i18n::set_request_language(default_language, "");
+        return;
+    }
+    let mut request = Request::new(Body::empty());
+    *request.uri_mut() = uri.clone();
+    *request.headers_mut() = headers.clone();
+    let negotiators = languages.negotiators();
+    let url_language = strip_url_language(negotiators, &mut request);
+    let session_lang = session_language(session).await;
+    let (language, _) = select_language(
+        session_lang.as_deref(),
+        url_language.as_deref(),
+        &languages.known(),
+        negotiators,
+        &request,
+        default_language,
+    );
+    if let Some(locale) = state.locale() {
+        locale.ensure_loaded(&language).await;
+    }
+    crate::i18n::set_request_language(&language, &languages.prefix(&language));
 }
 
 /// `path` without a leading `/{language}`: `/en/about` is `/about`, `/en` is

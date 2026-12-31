@@ -48,6 +48,19 @@ pub struct ErrorPage {
     pub message: String,
 }
 
+/// The message of an [`ErrorPage`] as an interface sentence with placeholders,
+/// for a marker whose `message` was filled in English with values
+/// (`AppError::RateLimited`'s "Retry after 60s."): the themed page translates
+/// `source` into the page's language and fills it from `args`, where the
+/// message alone could only be shown as written.
+#[derive(Debug, Clone)]
+pub struct ErrorPageText {
+    /// The English sentence, the msgid, with `{name}` placeholders.
+    pub source: &'static str,
+    /// The value of each placeholder: data, never looked up.
+    pub args: Vec<(String, String)>,
+}
+
 /// Marks a response whose body a plugin wrote, which this layer never rewrites.
 #[derive(Debug, Clone, Copy)]
 pub struct PluginBody;
@@ -70,6 +83,9 @@ pub async fn render_error_pages(
     next: Next,
 ) -> Response {
     let wants_html = accepts_html(request.headers());
+    // What negotiating the language of a request refused before
+    // `negotiate_language` saw it needs (`record_language_of_refused`).
+    let asked = wants_html.then(|| (request.uri().clone(), request.headers().clone()));
     let path = request.uri().path().to_string();
     // Where the login form on an access-denied page sends the visitor once
     // they are signed in: the page they asked for, query and all. Only a GET
@@ -109,7 +125,8 @@ pub async fn render_error_pages(
         // refuse them: `403` "Access denied", with the login form on the page.
         // It was a redirect to `/user/login`, which lost the page asked for and
         // answered a crawler or an old link `200`.
-        let (response, marker) = if marker.status == StatusCode::UNAUTHORIZED {
+        let page_text = response.extensions().get::<ErrorPageText>().cloned();
+        let (response, marker, page_text) = if marker.status == StatusCode::UNAUTHORIZED {
             let (mut parts, body) = response.into_parts();
             parts.status = StatusCode::FORBIDDEN;
             parts.headers.remove(header::WWW_AUTHENTICATE);
@@ -117,19 +134,33 @@ pub async fn render_error_pages(
                 status: StatusCode::FORBIDDEN,
                 message: crate::routes::helpers::LOGIN_REQUIRED_MESSAGE.to_string(),
             };
-            (Response::from_parts(parts, body), marker)
+            (Response::from_parts(parts, body), marker, None)
         } else {
-            (response, marker)
+            (response, marker, page_text)
         };
-        let html = themed_page(&state, &session, &path, destination.as_deref(), &marker)
-            .await
-            .unwrap_or_else(|| {
-                fallback_page(
-                    &marker,
-                    home_for(&path),
-                    &state.theme().asset_address(STYLESHEET),
-                )
-            });
+        // A refusal from a layer outside language negotiation (the rate
+        // limit, maintenance) has no language recorded: choose it the same
+        // way, so the page is in the language of every other page there.
+        if let Some((uri, headers)) = &asked {
+            crate::middleware::language::record_language_of_refused(&state, &session, uri, headers)
+                .await;
+        }
+        let html = themed_page(
+            &state,
+            &session,
+            &path,
+            destination.as_deref(),
+            &marker,
+            page_text.as_ref(),
+        )
+        .await
+        .unwrap_or_else(|| {
+            fallback_page(
+                &marker,
+                home_for(&path),
+                &state.theme().asset_address(STYLESHEET),
+            )
+        });
         return replace_body(response, "text/html; charset=utf-8", html);
     }
 
@@ -236,6 +267,7 @@ async fn themed_page(
     path: &str,
     destination: Option<&str>,
     marker: &ErrorPage,
+    page_text: Option<&ErrorPageText>,
 ) -> Option<String> {
     let viewer = crate::routes::helpers::get_user_context(session, state).await;
     let (home, home_label) = home_for(path);
@@ -303,10 +335,15 @@ async fn themed_page(
     context.insert("error_title", &title);
     context.insert(
         "message",
-        &if marker.message == title_for(marker.status) {
-            title.clone()
-        } else {
-            text(&marker.message)
+        &match page_text {
+            Some(page_text) => crate::i18n::translate(
+                state.locale().map(|l| l.as_ref()),
+                &lang,
+                &crate::i18n::Message::new(page_text.source),
+                &page_text.args,
+            ),
+            None if marker.message == title_for(marker.status) => title.clone(),
+            None => text(&marker.message),
         },
     );
     context.insert("home_label", &text(home_label));

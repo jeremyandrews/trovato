@@ -1687,7 +1687,9 @@ async fn check_plugin_form(
     }
 }
 
-/// An "is required" error for each required input the submission left empty.
+/// An "is required" error for each required input the submission left empty,
+/// in the language of the request: one sentence, "{title} is required.", with
+/// the input's title (the plugin's interface text) translated into it.
 fn missing_required(form_state: &FormState, posted: &PostedForm) -> Vec<ValidationError> {
     let Some(required) = form_state
         .extra
@@ -1705,7 +1707,13 @@ fn missing_required(form_state: &FormState, posted: &PostedForm) -> Vec<Validati
                 .values_of(name)
                 .iter()
                 .all(|v| v.trim().is_empty())
-                .then(|| ValidationError::field(name, format!("{title} is required.")))
+                .then(|| {
+                    let title = crate::i18n::text(title, &[]);
+                    ValidationError::field(
+                        name,
+                        crate::i18n::text("{title} is required.", &[("title", &title)]),
+                    )
+                })
         })
         .collect()
 }
@@ -2409,6 +2417,19 @@ async fn themed_response(
     // `page_heading` is how a caller whose content carries no heading of its own
     // asks the template for one — an item or a gather page renders its own, so
     // they do not set it and do not get a second.
+    //
+    // The title is the plugin's interface text, in English: translated here,
+    // in the language the page renders in (the viewer's admin language on an
+    // admin path, the request's elsewhere), through the catalog the kernel's
+    // own titles use. A title the plugin marked as the site's data is shown
+    // as it is.
+    if !parsed.title_is_data {
+        let lang = match &shell {
+            Some(shell) => shell.lang.clone(),
+            None => crate::i18n::current_language().unwrap_or_else(|| state.default_language()),
+        };
+        parsed.title = plugin_text(state, &lang, &parsed.title);
+    }
     if !parsed.title.trim().is_empty() {
         context.insert("page_heading", &parsed.title);
     }
@@ -2454,6 +2475,21 @@ async fn themed_response(
     );
     apply_plugin_headers(plugin, &parsed.headers, true, &mut response);
     response
+}
+
+/// A plugin's interface string, `source` (English, the msgid), in `lang`
+/// from the site's catalog, or as written when the catalog has none. Not a
+/// template: no placeholder in it is filled.
+fn plugin_text(state: &AppState, lang: &str, source: &str) -> String {
+    if source.trim().is_empty() {
+        return source.to_string();
+    }
+    crate::i18n::translate(
+        state.locale().map(|l| l.as_ref()),
+        lang,
+        &crate::i18n::Message::new(source),
+        &[],
+    )
 }
 
 /// The status and `Location` of a redirect the kernel follows, or `None`.

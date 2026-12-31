@@ -10,7 +10,10 @@
 #     .plural("...", n), and the words a form builder or handler writes
 #     (.title("..."), .description("..."), .placeholder("..."),
 #     FormElement::submit("..."), ui_html(.., "..."), text.html("..."),
-#     i18n::text("..."), i18n::html("...")).
+#     i18n::text("..."), i18n::html("...")), a plugin's themed page title
+#     (ApiResponse::themed("...")), the words of a form a plugin describes in
+#     JSON ("title": "...", a submit's "value"), and the messages the error
+#     page shows (error_response(.., "..."), const ..._MESSAGE, the headings).
 #
 # A string whose source is a variable (t(s=element.title)) is found where the
 # variable is set, in Rust. The output is sorted, one entry per
@@ -26,6 +29,9 @@ my %entries;    # "ctx\x04msgid" => { id, plural, ctx, refs => {file:line => 1} 
 
 sub unescape_dq {
     my ($s) = @_;
+    # A Rust string continued on the next line: the backslash, the newline
+    # and the next line's leading spaces are not part of it.
+    $s =~ s/\\\n\s*//g;
     $s =~ s/\\(["\\nt])/$1 eq 'n' ? "\n" : $1 eq 't' ? "\t" : $1/ge;
     return $s;
 }
@@ -72,7 +78,25 @@ sub scan_rust {
         qr/\btext\.html\(\s*$rs/,
         qr/\bi18n::Message::new\(\s*$rs/,
         qr/\bi18n::(?:text|html)\(\s*$rs/,
+        # A plugin's themed page title, which the kernel translates.
+        qr/\bApiResponse::themed\(\s*$rs/,
+        qr/\bApiResponse::themed_with_status\(\s*\d+\s*,\s*$rs/,
+        # A message a refusal shows on the error page.
+        qr/\berror_response\(\s*StatusCode::\w+\s*,\s*$rs/,
+        qr/\bconst [A-Z_]*MESSAGE: &str =\s*$rs/,
     );
+    # The words of a form a plugin describes in JSON (`ApiResponse::form`),
+    # which the kernel renders through `t`: its titles, descriptions,
+    # placeholders and submit buttons.
+    if ($file =~ m{^plugins/trovato_}) {
+        push @patterns,
+          qr/"(?:title|description|placeholder)"\s*:\s*$rs/,
+          qr/"type"\s*:\s*"submit"\s*,\s*"value"\s*:\s*$rs/;
+    }
+    # The error page's headings, by status.
+    if ($file eq 'crates/kernel/src/middleware/error_page.rs') {
+        push @patterns, qr/^\s*(?:\d{3}|s if s >= \d+) => $rs/m;
+    }
     for my $re (@patterns) {
         while ($text =~ /$re/g) {
             add(unescape_dq($1), undef, undef, "$file:" . line_of($text, $-[0]));
