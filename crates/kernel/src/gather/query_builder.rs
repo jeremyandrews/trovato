@@ -1234,9 +1234,22 @@ impl GatherQueryBuilder {
 
     /// That a row of `table` is no comment of `types`, whose names no item of
     /// another kind has; `None` for no types.
-    fn no_comment_of(table: &str, types: Vec<String>) -> Option<SimpleExpr> {
-        let item_type = Expr::col((Alias::new(table), Alias::new("type")));
-        (!types.is_empty()).then(|| item_type.is_not_in(types))
+    ///
+    /// Across the sites one's comment type can have the name of another's content
+    /// type, so there the kind is asked too.
+    fn no_comment_of(&self, table: &str, types: Vec<String>) -> Option<SimpleExpr> {
+        if types.is_empty() {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        Some(if self.definition.network_wide {
+            column("kind")
+                .eq(crate::content::kind::COMMENT_CODE)
+                .and(column("type").is_in(types))
+                .not()
+        } else {
+            column("type").is_not_in(types)
+        })
     }
 
     /// Leave out the comments whose type hides from the viewer a field this
@@ -1275,7 +1288,7 @@ impl GatherQueryBuilder {
             local.into_iter().chain(conditions)
         });
         let types = self.comment_types_hiding(filters.chain(sorts).chain(relationships));
-        if let Some(rule) = Self::no_comment_of(&def.base_table, types) {
+        if let Some(rule) = self.no_comment_of(&def.base_table, types) {
             query.and_where(rule);
         }
     }
@@ -1321,7 +1334,7 @@ impl GatherQueryBuilder {
             .chain(sorts)
             .chain(locals)
             .map(Reads::of);
-        Self::no_comment_of(&rel.name, self.comment_types_hiding(names.chain(filters)))
+        self.no_comment_of(&rel.name, self.comment_types_hiding(names.chain(filters)))
     }
 
     /// The registered row scope and the `conditions` of `rel`, as predicates

@@ -3604,6 +3604,8 @@ async fn delete_field_form(
     let mut context = tera::Context::new();
     context.insert("type_name", &type_name);
     context.insert("field", field);
+    let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
+    context.insert("limited", &(limits.view || limits.edit));
     context.insert("form", &form_html);
     context.insert("path", &path);
     render_admin_template(&state, &viewer, "admin/field-delete.html", context).await

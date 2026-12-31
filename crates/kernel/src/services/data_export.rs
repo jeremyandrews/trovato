@@ -157,8 +157,8 @@ fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
     if let Some(subject) = row["subject"].as_str().filter(|s| !s.is_empty()) {
         object["name"] = json!(subject);
     }
-    // What its writer gave the fields its type adds: all of it, as with the
-    // raw values of their items.
+    // What the comment holds in the fields its type adds, whoever put it there
+    // and whoever may see it: all of it, as with the raw values of their items.
     if row["fields"].is_object() {
         object["trovato:fields"] = row["fields"].clone();
     }

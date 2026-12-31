@@ -444,6 +444,8 @@ pub(crate) struct RowItem {
     pub(crate) item_type: String,
     /// The item's author.
     pub(crate) author_id: Uuid,
+    /// The code of the item's kind.
+    pub(crate) kind: i16,
 }
 
 impl From<&Item> for RowItem {
@@ -452,6 +454,7 @@ impl From<&Item> for RowItem {
             id: item.id,
             item_type: item.item_type.clone(),
             author_id: item.author_id,
+            kind: item.kind,
         }
     }
 }

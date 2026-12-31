@@ -389,19 +389,23 @@ impl CommentItem {
         }
     }
 
-    /// The JSON the comment taps are sent: the comment, and the fields its type
-    /// adds under `fields` when it holds any.
-    fn payload(&self) -> serde_json::Result<String> {
+    /// The JSON the comment taps are sent: the comment, the fields its type adds
+    /// under `fields` when it holds any, and `public`, the names of those the
+    /// type shows everybody, under `public_fields` when it adds any.
+    fn payload(&self, public: Option<Vec<String>>) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct Payload<'a> {
             #[serde(flatten)]
             comment: &'a Comment,
             #[serde(skip_serializing_if = "Map::is_empty")]
             fields: &'a Map<String, Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            public_fields: Option<Vec<String>>,
         }
         serde_json::to_string(&Payload {
             comment: &self.comment,
             fields: &self.fields,
+            public_fields: public,
         })
     }
 }
@@ -2032,10 +2036,10 @@ impl ItemService {
 
     /// The values `submitted` gives the fields the type `item_type` adds, a null
     /// taking one away, once `user` may write each: refused for a name the type
-    /// adds no field by, for a field they may not write
-    /// ([`ItemService::gate_field_writes_for`]) and for a text in a format they
-    /// may not use. `stored` is what an edited comment holds: a value sent as it
-    /// is stored is no change.
+    /// adds no field by, for a field they may not write, whatever is sent for it
+    /// and whatever is stored, and for a text in a format they may not use.
+    /// `stored` is what an edited comment holds: a value sent as it is stored is
+    /// no change.
     async fn gate_comment_fields(
         &self,
         item_type: &str,
@@ -2047,6 +2051,8 @@ impl ItemService {
             return Ok(None);
         };
         self.refuse_unknown_fields(item_type, &submitted).await?;
+        self.refuse_unwritable_fields(item_type, &submitted, user, &["edit"])
+            .await?;
         let stored: Map<String, Value> = submitted
             .keys()
             .filter_map(|name| Some((name.clone(), stored?.get(name)?.clone())))
@@ -2084,6 +2090,35 @@ impl ItemService {
             Some(Value::Object(fields)) => Some(fields),
             _ => None,
         })
+    }
+
+    /// Refuse a value for a field of `submitted` that `user` may do none of
+    /// `operations` to, by the field's name alone: a refusal that came only when
+    /// the value differs from the stored one would tell a writer who may not see
+    /// the field what it holds, or whether it holds anything.
+    async fn refuse_unwritable_fields(
+        &self,
+        item_type: &str,
+        submitted: &Map<String, Value>,
+        user: &UserContext,
+        operations: &[&str],
+    ) -> Result<()> {
+        let mut refused: Vec<String> = submitted.keys().cloned().collect();
+        for operation in operations {
+            if refused.is_empty() {
+                return Ok(());
+            }
+            let may = self
+                .field_access_decisions(user, item_type, &refused, operation)
+                .await;
+            // One nothing decides is open, as everywhere.
+            refused.retain(|name| may.get(name) == Some(&false));
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        refused.sort();
+        Err(super::WriteDenied::Fields(refused).into())
     }
 
     /// Refuse a value for what is no field the comment type `item_type` adds.
@@ -2230,6 +2265,15 @@ impl ItemService {
         input.title = input
             .title
             .map(|t| normalize_subject(Some(&t)).unwrap_or_default());
+        // A whole item sent back as it was read holds the fields its reader may
+        // see and not change: those are judged by their values below. One they may
+        // not see either is refused whatever is sent for it.
+        if let Some(Value::Object(sent)) = &input.fields {
+            let mut added = sent.clone();
+            added.retain(|name, _| !comment_fields::OWN.contains(&name.as_str()));
+            self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])
+                .await?;
+        }
         let submitted = self
             .gate_field_writes_for(
                 user,
@@ -2676,7 +2720,8 @@ impl ItemService {
         comment: &CommentItem,
         user: &UserContext,
     ) -> Result<()> {
-        let json = comment.payload().context("serialize comment")?;
+        let public = self.public_fields_of(&comment.item_type).await;
+        let json = comment.payload(public).context("serialize comment")?;
         let comment = &comment.comment;
         self.dispatch_write_tap(tap, &json, user).await;
         let item_tap = match tap {
@@ -2694,6 +2739,30 @@ impl ItemService {
                 .await;
         }
         Ok(())
+    }
+
+    /// The fields the comment type `item_type` adds that a visitor with no
+    /// permission is shown, in the type's order: one limited to some roles is not
+    /// among them. `None` when it adds none, or cannot be read: a plugin is then
+    /// told nothing of who sees them.
+    async fn public_fields_of(&self, item_type: &str) -> Option<Vec<String>> {
+        let definition = match self.definition_of(item_type).await {
+            Ok(found) => comment_fields::extra_definition(found?)?,
+            Err(e) => {
+                tracing::error!(error = %e, item_type, "failed to read a comment type");
+                return None;
+            }
+        };
+        let mut names: Vec<String> = definition
+            .fields
+            .into_iter()
+            .map(|f| f.field_name)
+            .collect();
+        let may = self
+            .field_access_decisions(&UserContext::anonymous(), item_type, &names, "view")
+            .await;
+        names.retain(|name| may.get(name) != Some(&false));
+        Some(names)
     }
 
     /// What follows a committed write: the host's pages are out of date, the

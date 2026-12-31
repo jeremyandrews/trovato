@@ -1496,11 +1496,12 @@ impl ContentTypeRegistry {
                 description = $3, \
                 has_title = true, \
                 title_label = COALESCE($4, {table}.title_label, 'Title'), \
-                settings = {merge} \
+                settings = {merge} || {kept} \
              WHERE {filter} \
              RETURNING {ITEM_TYPE_COLS}",
             table = target.table,
             merge = merge_settings_sql(target.table, "$5"),
+            kept = ItemType::kept_settings_sql(target.table),
             filter = target.filter(5),
         );
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))

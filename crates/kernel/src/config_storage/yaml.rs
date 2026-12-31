@@ -2616,13 +2616,26 @@ async fn comment_type_of_no_site(pool: &PgPool, item_type: &ItemType) -> Option<
 }
 
 /// What makes `item_type`, of the kind comment, no comment type: one of the
-/// fields every comment has is not there, or it has one no comment can have.
+/// fields every comment has is not there or has a limit, which nothing honours,
+/// or it has one no comment can have.
 fn comment_type_problem(item_type: &ItemType) -> Option<String> {
     use crate::content::comment_fields::{OWN, definitions_problem};
     let fields = crate::content::type_registry::definitions_of(&item_type.settings);
     OWN.iter()
         .find(|own| !fields.iter().any(|f| f.field_name == **own))
         .map(|own| format!("a comment type has the field '{own}', and this one does not"))
+        .or_else(|| {
+            let limited = fields.iter().find(|f| {
+                OWN.contains(&f.field_name.as_str())
+                    && f.settings.get("access").is_some_and(|a| !a.is_null())
+            })?;
+            Some(format!(
+                "field '{}': `settings.access` limits a field a comment type adds, and this one is \
+                 a comment's own, which everybody who reads the comment is shown. Take `access` \
+                 out of it",
+                limited.field_name
+            ))
+        })
         .or_else(|| definitions_problem(&fields))
 }
 

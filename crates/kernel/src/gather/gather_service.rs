@@ -2121,7 +2121,7 @@ impl GatherService {
         // which is the gather's and not the visitor's, is dropped here.
         if record_ctx.is_none() && !plain_rows && lists_comments(&resolved_definition) {
             let hidden: Vec<String> = self
-                .hidden_comment_fields(&viewer)
+                .hidden_comment_fields(&viewer, crosses_sites(&resolved_definition))
                 .await?
                 .into_iter()
                 .filter(|(name, _)| {
@@ -2380,6 +2380,7 @@ impl GatherService {
                     &mut tx,
                     items,
                     &viewer,
+                    crosses_sites(builder.definition()),
                     &mut rows,
                     is_star,
                     &field_map,
@@ -3076,9 +3077,7 @@ impl GatherService {
                 // site's rows, but the rules it reads are the network's
                 // types alone: a row a site's own group type governs is left
                 // out, failing closed (hosted tenancy part 7).
-                let crosses_sites = builder_def.network_wide
-                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
-                if crosses_sites && !crate::group::skips_group_facts(viewer) {
+                if crosses_sites(&builder_def) && !crate::group::skips_group_facts(viewer) {
                     Some(crate::group::GroupPredicate::outside_site_types(predicate))
                 } else {
                     predicate
@@ -3120,8 +3119,11 @@ impl GatherService {
         // A plugin's own table joined to `item` too, whose rows no pass filters.
         let hidden_comment_fields = if reaches_comments {
             let nobody = UserContext::anonymous();
-            self.hidden_comment_fields(context.viewer.as_ref().unwrap_or(&nobody))
-                .await?
+            self.hidden_comment_fields(
+                context.viewer.as_ref().unwrap_or(&nobody),
+                crosses_sites(&builder_def),
+            )
+            .await?
         } else {
             Default::default()
         };
@@ -3304,6 +3306,7 @@ impl GatherService {
             tx,
             items,
             viewer,
+            crosses_sites(builder.definition()),
             &mut visible,
             is_star,
             field_map,
@@ -3482,6 +3485,7 @@ impl GatherService {
                 tx,
                 items,
                 viewer,
+                crosses_sites(builder.definition()),
                 &mut visible,
                 is_star,
                 field_map,
@@ -3647,6 +3651,11 @@ impl GatherService {
     /// The fields of each comment type that `viewer` may not see; a comment type
     /// with none is not in it.
     ///
+    /// Of a gather that lists the comments of every site (`every_site`,
+    /// [`crosses_sites`]) those are all the fields any site's comment types add,
+    /// for everyone but an administrator of the network: the types this request
+    /// reads are the main site's, which say nothing of another site's own.
+    ///
     /// # Errors
     ///
     /// When a comment type cannot be read: what it hides is not known then, and
@@ -3654,8 +3663,25 @@ impl GatherService {
     async fn hidden_comment_fields(
         &self,
         viewer: &UserContext,
+        every_site: bool,
     ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-        let mut hidden = std::collections::BTreeMap::new();
+        let mut hidden = std::collections::BTreeMap::<String, Vec<String>>::new();
+        if every_site {
+            if viewer.is_network_admin() {
+                return Ok(hidden);
+            }
+            for (name, settings) in
+                crate::models::ItemType::comment_types_of_every_site(&self.pool).await?
+            {
+                let added = crate::content::type_registry::definitions_of(&settings)
+                    .into_iter()
+                    .map(|f| f.field_name)
+                    .filter(|f| !is_a_comments_own(f));
+                hidden.entry(name).or_default().extend(added);
+            }
+            hidden.retain(|_, fields| !fields.is_empty());
+            return Ok(hidden);
+        }
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
             return Ok(hidden);
         };
@@ -3692,12 +3718,17 @@ impl GatherService {
     /// originally-requested output keys minus denied dynamic fields. A
     /// projection of the whole `fields` column is filtered like `item.*`: its
     /// nested object loses the denied keys.
+    ///
+    /// Of a comment in a listing of `every_site` no field but its own is shown to
+    /// anyone but an administrator of the network
+    /// ([`Self::hidden_comment_fields`]).
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
         db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
+        every_site: bool,
         page: &mut access::ItemRows,
         is_star: bool,
         field_map: &[(String, String)],
@@ -3721,9 +3752,22 @@ impl GatherService {
             .collect();
 
         // A `false` decision means "drop this field".
-        let decisions = items
+        let mut decisions = items
             .field_access_decisions_page_on(db, viewer, &asked, "view")
             .await;
+        if every_site && !viewer.is_network_admin() {
+            let comments = page
+                .items
+                .iter()
+                .map(|i| i.kind == crate::content::kind::COMMENT_CODE);
+            for ((decided, (_, _, names)), comment) in
+                decisions.iter_mut().zip(&asked).zip(comments)
+            {
+                for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
+                    decided.insert(name.clone(), false);
+                }
+            }
+        }
 
         for (row, decisions) in page.rows.iter_mut().zip(&decisions) {
             access::filter_row_fields(
@@ -5755,6 +5799,18 @@ fn route_pattern_matches(pattern: &str, path: &str) -> bool {
                 pat == actual
             }
         })
+}
+
+/// Whether `definition` lists the rows of every site: a network wide one, on the
+/// network's own host.
+fn crosses_sites(definition: &QueryDefinition) -> bool {
+    definition.network_wide
+        && crate::tenant_scope::current().is_some_and(|scope| scope.network_host)
+}
+
+/// Whether `field` is one every comment has, and no comment type adds.
+fn is_a_comments_own(field: &str) -> bool {
+    crate::content::comment_fields::OWN.contains(&field)
 }
 
 /// Whether `definition` lists comment items, beside others or not.

@@ -3171,6 +3171,22 @@ impl ItemService {
         .context("failed to load item translation")
     }
 
+    /// The definition of `item_type`, loaded when it is not yet: `None` for no
+    /// such type, or from a service built without the registry.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub(super) async fn definition_of(
+        &self,
+        item_type: &str,
+    ) -> Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
+        match self.inner.content_types.get() {
+            Some(types) => types.get_or_load(item_type).await,
+            None => Ok(None),
+        }
+    }
+
     /// The fields of `item_type`, from the loaded types: what a translation of
     /// one of its items is laid over it by. None from a service built without
     /// the registry.

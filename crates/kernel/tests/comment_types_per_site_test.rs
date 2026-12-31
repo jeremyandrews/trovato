@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::content::comment_kind::NewComment;
+use trovato_kernel::content::field_limits::FieldLimits;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -247,22 +248,41 @@ struct Browser {
 
 impl Browser {
     async fn owner_of(site: &Site) -> Self {
-        let ip = common::test_ip_for(&Uuid::now_v7().to_string());
+        Self::signed_in(site, "owner").await
+    }
+
+    /// An administrator of the network, on its host.
+    async fn administrator() -> Self {
+        let name = type_name("boss");
+        app()
+            .create_test_admin(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        Self::signed_in(&Site::main(), &name).await
+    }
+
+    /// Somebody who is not signed in.
+    fn visitor_of(site: &Site) -> Self {
+        Self {
+            host: site.host.clone(),
+            ip: common::test_ip_for(&Uuid::now_v7().to_string()),
+            cookies: String::new(),
+        }
+    }
+
+    async fn signed_in(site: &Site, name: &str) -> Self {
+        let mut browser = Self::visitor_of(site);
         let login = Request::post("/user/login/json")
             .header(header::HOST, &site.host)
             .header("content-type", "application/json")
-            .header("x-forwarded-for", &ip)
+            .header("x-forwarded-for", &browser.ip)
             .body(Body::from(
-                json!({ "username": "owner", "password": PASSWORD }).to_string(),
+                json!({ "username": name, "password": PASSWORD }).to_string(),
             ))
             .unwrap();
         let response = app().request(login).await;
-        assert_eq!(response.status(), StatusCode::OK, "sign the owner in");
-        Self {
-            host: site.host.clone(),
-            ip,
-            cookies: extract_cookies(&response),
-        }
+        assert_eq!(response.status(), StatusCode::OK, "sign {name} in");
+        browser.cookies = extract_cookies(&response);
+        browser
     }
 
     async fn send(
@@ -540,5 +560,337 @@ fn a_comment_type_that_is_named_is_not_deleted() {
         app().state.content_types().reload_from_db().await.unwrap();
         let (of, _) = site.comment(&hosts, json!({})).await.expect("a comment");
         assert_eq!(of, comments);
+    });
+}
+
+/// Limit `field` of the site's own copy of `comments`, to view and to edit.
+async fn limit(site: &Site, comments: &str, field: &str) {
+    let both = FieldLimits {
+        view: true,
+        edit: true,
+    };
+    site.on(app()
+        .state
+        .content_types()
+        .set_field_limits(comments, &[(field.to_string(), both)]))
+        .await
+        .expect("limit the field");
+}
+
+/// Each site limits the fields of its own copy: what one keeps from a visitor
+/// another shows, in the thread, the API and a gather.
+#[test]
+fn a_site_limits_its_comment_fields_for_itself() {
+    run_test(async {
+        let (hosts, comments) = templates().await;
+        let (shut, open) = (seed_site("p10shut").await, seed_site("p10open").await);
+        limit(&shut, &comments, "mood").await;
+        let query = format!("bg11p10_{}", suffix());
+        register(&query, &comments, json!({})).await;
+        for (site, shown) in [(&shut, false), (&open, true), (&shut, false)] {
+            let word = format!("glad{}", suffix());
+            site.comment(&hosts, json!({ "mood": word }))
+                .await
+                .expect("a comment");
+            let host: Uuid = sqlx::query_scalar(
+                "SELECT host_id FROM item WHERE tenant_id = $1 AND fields ->> 'mood' = $2",
+            )
+            .bind(site.tenant)
+            .bind(&word)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+            let visitor = Browser::visitor_of(site);
+            for path in [
+                format!("/item/{host}"),
+                format!("/api/v1/item/{host}/comments"),
+                format!("/api/v1/query/{query}/execute"),
+            ] {
+                let html = visitor.page(&path).await;
+                assert!(
+                    html.contains("said here") || path.contains("query"),
+                    "{path}: {html}"
+                );
+                assert_eq!(
+                    html.contains(&word),
+                    shown,
+                    "{} {path}: {html}",
+                    site.machine
+                );
+            }
+        }
+    });
+}
+
+/// Register the gather `id` of comments of the type `comments`, with `more`.
+async fn register(id: &str, comments: &str, more: Value) {
+    let mut definition = json!({
+        "base_table": "item", "kinds": ["comment"], "item_type": comments,
+        "sorts": [{ "field": "created", "direction": "desc" }]
+    });
+    for (key, value) in more.as_object().unwrap() {
+        definition[key] = value.clone();
+    }
+    let query = serde_json::from_value(json!({
+        "query_id": id, "label": "BG11p10", "definition": definition,
+        "display": { "items_per_page": 50 }, "plugin": "core"
+    }))
+    .expect("a gather");
+    app()
+        .state
+        .gather()
+        .register_query(query)
+        .await
+        .expect("register the gather");
+}
+
+/// A gather over every site shows a comment's added fields to an administrator
+/// alone: the rows are of many sites, each with limits, fields and types of its
+/// own, which the main site's say nothing of.
+#[test]
+fn a_network_wide_gather_shows_no_added_field() {
+    run_test(async {
+        let (hosts, comments) = templates().await;
+        let site = seed_site("p10wide").await;
+        limit(&site, &comments, "mood").await;
+        let types = app().state.content_types();
+        site.on(types.add_field(&comments, "place", "Place", "text"))
+            .await
+            .expect("a field of the site's own");
+        app().state.content_types().reload_from_db().await.unwrap();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            let (mood, place) = (format!("glad{}", suffix()), format!("oslo{}", suffix()));
+            site.comment(&hosts, json!({ "mood": mood, "place": place }))
+                .await
+                .expect("a comment");
+            words.push((mood, place));
+        }
+        // Two of the main site's own: the others' are on items a visitor of this
+        // host may not see, so only these show what a listing would print.
+        let speaker = type_name("speaker");
+        app()
+            .create_test_admin(&speaker, PASSWORD, &format!("{speaker}@{BASE_DOMAIN}"))
+            .await;
+        let mut main = Site::main();
+        main.owner = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&speaker)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let ours = format!("glad{}", suffix());
+            main.comment(&hosts, json!({ "mood": ours }))
+                .await
+                .expect("a comment");
+            words.push((ours, format!("oslo{}", suffix())));
+        }
+        let gathers: Vec<(String, Value)> = vec![
+            ("listed".to_string(), json!({})),
+            ("of any type".to_string(), json!({ "item_type": null })),
+        ]
+        .into_iter()
+        .chain(["mood", "place"].into_iter().flat_map(|field| {
+            let path = format!("fields.{field}");
+            let word = if field == "mood" {
+                &words[0].0
+            } else {
+                &words[0].1
+            };
+            let chosen = json!({ "field": path, "operator": "equals", "value": word });
+            let options = json!({ "field": path, "operator": "equals", "value": null,
+                                  "exposed": true });
+            let joined = json!({ "item_type": hosts, "kinds": ["content"],
+                "relationships": [{ "name": "said", "target_table": "item", "join_type": "inner",
+                    "local_field": "id", "foreign_field": "host_id", "conditions": [chosen] }],
+                "fields": [{ "field_name": "id" },
+                           { "field_name": path, "table_alias": "said", "label": "told" }] });
+            let there = json!({ "item_type": hosts, "kinds": ["content"],
+                "relationships": [{ "name": "said", "target_table": "item", "mode": "exists",
+                    "local_field": "id", "foreign_field": "host_id", "conditions": [chosen] }] });
+            [
+                (format!("{field} filtered"), json!({ "filters": [chosen] })),
+                (
+                    format!("{field} shown"),
+                    json!({ "fields": [{ "field_name": path, "label": "told" }] }),
+                ),
+                (
+                    format!("{field} ordered"),
+                    json!({ "sorts": [{ "field": path, "direction": "asc" }] }),
+                ),
+                (format!("{field} offered"), json!({ "filters": [options] })),
+                (format!("{field} joined"), joined),
+                (format!("{field} exists"), there),
+            ]
+        }))
+        .collect();
+        let visitor = Browser::visitor_of(&Site::main());
+        let boss = Browser::administrator().await;
+        for (what, more) in &gathers {
+            let id = format!("bg11p10_{}", suffix());
+            let mut more = more.clone();
+            more["network_wide"] = json!(true);
+            if more["item_type"].is_null() && more.get("item_type").is_some() {
+                more["filters"] =
+                    json!([{ "field": "type", "operator": "equals", "value": comments }]);
+            }
+            register(&id, &comments, more).await;
+            let mut told = Vec::new();
+            for browser in [&visitor, &boss] {
+                let mut all = String::new();
+                for path in [
+                    format!("/api/v1/query/{id}/execute"),
+                    format!("/gather/{id}"),
+                ] {
+                    all.push_str(&browser.page(&path).await);
+                }
+                let holds = |word: &String| all.contains(word);
+                let found = words.iter().filter(|(m, p)| holds(m) || holds(p)).count();
+                let answer = browser.page(&format!("/api/v1/query/{id}/execute")).await;
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                told.push((found, answer["total"].as_i64().unwrap()));
+            }
+            assert_eq!(told[0].0, 0, "{what}: a visitor is told a value");
+            assert!(
+                told[1].1 > 0,
+                "{what}: an administrator is given the rows: {told:?}"
+            );
+            if ["filtered", "joined", "exists"]
+                .iter()
+                .any(|w| what.ends_with(w))
+            {
+                assert_eq!(told[0].1, 0, "{what}: the count tells a visitor");
+            } else {
+                assert!(told[0].1 > 0, "{what}: a visitor is given the comments");
+            }
+        }
+        // By order: the rows come the same whatever they hold.
+        for field in ["mood", "place"] {
+            let id = format!("bg11p10_{}", suffix());
+            let sorts = json!([{ "field": format!("fields.{field}"), "direction": "asc" }]);
+            register(
+                &id,
+                &comments,
+                json!({ "network_wide": true, "sorts": sorts }),
+            )
+            .await;
+            let order = async || -> Vec<String> {
+                let answer = visitor.page(&format!("/api/v1/query/{id}/execute")).await;
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                let rows = answer["data"].as_array().unwrap().clone();
+                rows.iter()
+                    .map(|r| r["id"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let before = order().await;
+            assert!(before.len() > 1, "{field}: rows to put in order");
+            sqlx::query(
+                "UPDATE item SET fields = jsonb_set(fields, ARRAY[$2], \
+                     CASE WHEN id = (SELECT min(id::text)::uuid FROM item \
+                                       WHERE type = $1 AND tenant_id = $3) \
+                          THEN '\"zz\"'::jsonb ELSE '\"aa\"'::jsonb END) WHERE type = $1",
+            )
+            .bind(&comments)
+            .bind(field)
+            .bind(DEFAULT_TENANT_ID)
+            .execute(&app().db)
+            .await
+            .unwrap();
+            assert_eq!(before, order().await, "{field}: the order tells it");
+            sqlx::query(
+                "UPDATE item SET fields = jsonb_set(fields, ARRAY[$2], \
+                     CASE WHEN id = (SELECT min(id::text)::uuid FROM item \
+                                       WHERE type = $1 AND tenant_id = $3) \
+                          THEN '\"aa\"'::jsonb ELSE '\"zz\"'::jsonb END) WHERE type = $1",
+            )
+            .bind(&comments)
+            .bind(field)
+            .bind(DEFAULT_TENANT_ID)
+            .execute(&app().db)
+            .await
+            .unwrap();
+            assert_eq!(before, order().await, "{field}: the order tells it");
+        }
+        sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND type = ANY($2)")
+            .bind(DEFAULT_TENANT_ID)
+            .bind([&comments, &hosts])
+            .execute(&app().db)
+            .await
+            .unwrap();
+    });
+}
+
+/// A network may have a content type of its own named `comment`: its comments
+/// then have the kernel's fields and no type to copy. A site adopts any content
+/// type there, is made without a copy of that one, and the type can be deleted.
+#[test]
+fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p10_named").await;
+        let pool = db.pool();
+        let make = async |machine: &str| {
+            tenant_service::create_site_with_new_owner(
+                pool,
+                machine,
+                machine,
+                "owner",
+                &format!("owner-{machine}@{BASE_DOMAIN}"),
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+                None,
+            )
+            .await
+            .expect("create site")
+        };
+        let before = make("before").await;
+        sqlx::query("DELETE FROM site_item_type WHERE type = 'comment'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM item_type WHERE type = 'comment'")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (name, settings) in [
+            ("comment", json!({ "fields": [] })),
+            ("plain", json!({ "fields": [] })),
+            ("naming", json!({ "fields": [], "comment_type": "comment" })),
+        ] {
+            sqlx::query(
+                "INSERT INTO item_type (type, label, plugin, settings, template) \
+                 VALUES ($1, $1, 'core', $2, true)",
+            )
+            .bind(name)
+            .bind(settings)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let mut told = Vec::new();
+        for name in ["plain", "naming"] {
+            let adopted = site_templates::adopt(pool, "before", "item_type", name, false).await;
+            told.push((name, adopted.map(|_| ()).map_err(|e| format!("{e:#}"))));
+        }
+        assert_eq!(told, [("plain", Ok(())), ("naming", Ok(()))]);
+        let has = async |tenant: Uuid| -> i64 {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM site_item_type WHERE type = 'comment' AND tenant_id = $1",
+            )
+            .bind(tenant)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(has(before.tenant.id).await, 0, "adoption copied it");
+        // A site made now takes it as it takes any content type of the network;
+        // what a plugin's types bring to the sites that are there does not.
+        site_templates::give_item_types(pool, &["naming".to_string(), "plain".to_string()])
+            .await
+            .expect("give the sites the types");
+        assert_eq!(has(before.tenant.id).await, 0, "every site was given it");
+        make("after").await;
+        let deleted = ItemType::delete(pool, "comment").await;
+        assert!(deleted.expect("it is no comment type, so nothing names it"));
+        db.drop_at_exit();
     });
 }

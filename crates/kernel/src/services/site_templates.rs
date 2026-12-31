@@ -350,8 +350,11 @@ async fn copy_comment_type_in(
 ) -> Result<Option<String>> {
     let named = crate::content::comment_fields::type_of(Some(&template.settings));
     let comments = |t: &ItemType| t.kind == crate::content::kind::COMMENT_KIND;
+    // A network may have a type of its own of the name the kernel's comment type
+    // has: comments then have the kernel's fields alone, and there is none to copy.
+    let kernels = named == crate::content::comment_kind::COMMENT_TYPE;
     match ItemType::find_for(&mut *conn, tenant, named).await? {
-        Some(own) if comments(&own) => return Ok(None),
+        Some(own) if kernels || comments(&own) => return Ok(None),
         Some(_) => bail!(
             "the comments of {:?} are of the comment type {named:?}, and the site has a type of \
              that name which is none",
@@ -363,6 +366,9 @@ async fn copy_comment_type_in(
         .await?
         .filter(|row| row.template && comments(&row.item_type))
     else {
+        if kernels {
+            return Ok(None);
+        }
         bail!(
             "the comments of {:?} are of the comment type {named:?}, which the main site does not \
              have",
@@ -597,6 +603,7 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         let named = crate::content::comment_fields::type_of(Some(&template.item_type.settings));
         if let Some(comments) = ItemType::hold_shared(&mut tx, named).await?
             && comments.template
+            && comments.item_type.kind == crate::content::kind::COMMENT_KIND
         {
             crate::services::catalogue_split::copy_to_sites(&mut tx, &comments.item_type, false)
                 .await?;
