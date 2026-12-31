@@ -360,13 +360,46 @@ impl GatherQueryBuilder {
     /// The table `name` to read rows of: for the item types, those the site
     /// reads ([`crate::models::item_type`]), which no plain read of the table
     /// answers.
+    ///
+    /// For the audit log, off a site's own host, each row with who acted: what
+    /// `audit_network_actor` keeps of a network administrator's row on a site
+    /// takes the place of what the row leaves out, as on the operator's report. A
+    /// site's host reads the table alone.
     fn table(&self, name: &str) -> TableRef {
-        if name != "item_type" {
-            return Alias::new(name).into_table_ref();
-        }
         let site = self
             .join_tenant_id
             .unwrap_or_else(crate::tenant_scope::write_tenant);
+        if name == "audit_log"
+            && site == crate::models::tenant::DEFAULT_TENANT_ID
+            && !crate::tenant_scope::on_site_host()
+        {
+            let of = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
+            let mut rows = Query::select();
+            for column in [
+                "id",
+                "action",
+                "entity_type",
+                "created",
+                "tenant_id",
+                "by_network",
+            ] {
+                rows.expr_as(of("r", column), Alias::new(column));
+            }
+            for column in ["entity_id", "user_id", "ip_address", "details"] {
+                let known = Func::coalesce([of("n", column).into(), of("r", column).into()]);
+                rows.expr_as(known, Alias::new(column));
+            }
+            rows.from_as(Alias::new(name), Alias::new("r")).join_as(
+                sea_query::JoinType::LeftJoin,
+                Alias::new("audit_network_actor"),
+                Alias::new("n"),
+                of("n", "row_id").equals((Alias::new("r"), Alias::new("id"))),
+            );
+            return TableRef::SubQuery(rows, Alias::new(name).into_iden());
+        }
+        if name != "item_type" {
+            return Alias::new(name).into_table_ref();
+        }
         TableRef::FunctionCall(
             Func::cust(Alias::new("item_types_of")).arg(site),
             Alias::new(name).into_iden(),

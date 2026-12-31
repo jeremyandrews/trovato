@@ -162,6 +162,23 @@ async fn network_admin(state: &AppState, session: &Session) -> Result<User, Resp
     require_permission(state, session, PERMISSION).await
 }
 
+/// Record on `site`'s own audit trail what `user` did to it here. The site's
+/// owner reads it as a network administrator's; the operator reads who.
+async fn record(
+    state: &AppState,
+    site: uuid::Uuid,
+    user: &User,
+    action: &str,
+    entity: (&str, &str),
+    details: serde_json::Value,
+) {
+    let (entity_type, entity_id) = entity;
+    state
+        .audit_trail()
+        .record_on(site, action, entity_type, entity_id, Some(user.id), details)
+        .await;
+}
+
 /// The site `machine_name`, or the not found page when no site has the name
 /// (the default tenant is the network itself, never a site here). A failed
 /// lookup is a server error, not a missing site.
@@ -488,6 +505,15 @@ async fn create_site(
                 site = %created.tenant.machine_name,
                 "site created"
             );
+            record(
+                &state,
+                created.tenant.id,
+                &user,
+                "create",
+                ("site", &created.tenant.machine_name),
+                serde_json::json!({}),
+            )
+            .await;
             state.permissions().invalidate_all();
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(
@@ -806,6 +832,15 @@ async fn add_domain(
     .await
     {
         Ok(added) => {
+            record(
+                &state,
+                site.id,
+                &user,
+                "create",
+                ("domain", &added),
+                serde_json::json!({}),
+            )
+            .await;
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %added, "site domain added");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(
@@ -886,6 +921,15 @@ async fn set_primary_domain(
     let hostname = field(&posted, "hostname");
     match tenant_service::set_primary_domain(state.db(), &site.machine_name, &hostname).await {
         Ok(_) => {
+            record(
+                &state,
+                site.id,
+                &user,
+                "update",
+                ("domain", &hostname),
+                serde_json::json!({ "primary": true }),
+            )
+            .await;
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %hostname, "site primary domain set");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             back_to_site(
@@ -924,6 +968,15 @@ async fn remove_domain(
     let hostname = field(&posted, "hostname");
     match tenant_service::remove_domain(state.db(), &site.machine_name, &hostname).await {
         Ok(removed) => {
+            record(
+                &state,
+                site.id,
+                &user,
+                "delete",
+                ("domain", &removed),
+                serde_json::json!({}),
+            )
+            .await;
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %removed, "site domain removed");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             back_to_site(
@@ -1018,6 +1071,16 @@ async fn add_member(
         return render_server_error("The member could not be added.");
     }
     state.permissions().invalidate_all();
+    // Without the name typed: whether an account has it is not said here either.
+    record(
+        &state,
+        site.id,
+        &user,
+        "add_member",
+        ("site", &site.machine_name),
+        serde_json::json!({ "roles": chosen }),
+    )
+    .await;
     tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, "site member added");
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     back_to_site(
@@ -1056,6 +1119,15 @@ async fn remove_member(
             state.permissions().invalidate_all();
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let message = if removed {
+                record(
+                    &state,
+                    site.id,
+                    &user,
+                    "remove_member",
+                    ("user", &member.to_string()),
+                    serde_json::json!({}),
+                )
+                .await;
                 tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, member = %member, "site member removed");
                 UiMessage::new("The member has been removed from this site.")
             } else {
@@ -1104,6 +1176,15 @@ async fn set_status(
     };
     match site_roles::set_enabled(state.db(), &site.machine_name, enabled).await {
         Ok(_) => {
+            record(
+                &state,
+                site.id,
+                &user,
+                "update",
+                ("site", &site.machine_name),
+                serde_json::json!({ "enabled": enabled }),
+            )
+            .await;
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, enabled, "site state changed");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let message = if enabled {
@@ -1225,6 +1306,16 @@ async fn switch_plugin(
                 )
                 .await;
             }
+            let action = if enabled { "enable" } else { "disable" };
+            record(
+                state,
+                site.id,
+                &user,
+                action,
+                ("plugin", &plugin),
+                serde_json::json!({}),
+            )
+            .await;
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, plugin = %plugin, enabled, "site plugin switched");
             admin_form::submitted(state, &user, &form_state, &posted).await;
             let message = if enabled {

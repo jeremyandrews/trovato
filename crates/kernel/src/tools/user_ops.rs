@@ -216,7 +216,14 @@ fn second_factor_reset() -> Tool {
                     "second_factor_reset",
                 )
                 .await;
-                second_factor::record_reset(ctx.state.audit_trail(), target.id, reset, by).await;
+                second_factor::record_reset(
+                    ctx.state.audit_trail(),
+                    target.tenant_id,
+                    target.id,
+                    reset,
+                    by,
+                )
+                .await;
             }
             Ok(SecondFactorResetOutput {
                 id: target.id,
