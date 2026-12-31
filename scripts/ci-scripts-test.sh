@@ -108,6 +108,10 @@ timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
     -f "$ROOT/scripts/ci-test-timings.awk" < "$2" > /dev/null
 }
 
+# No groups but the ones a case makes (.config/ci-test-groups.txt): the made up
+# workspaces have none of its targets.
+export TEST_GROUPS=/dev/null
+
 budget_cases() {
 # ── ci-test-timings.awk ──────────────────────────────────────────────────────
 
@@ -304,7 +308,8 @@ if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TI
 # FAKE_METADATA, `test --no-run` with the bundle as the one artifact, and
 # `test` (the targets outside the bundle) with one passing test each; every
 # call is logged. The bundle lists FAKE_LIST (or fails if FAKE_LIST_FAIL is
-# set) and runs the names it is given, failing those in FAKE_FAIL.
+# set) and runs the names it is given, failing FAKE_FAIL, dying at FAKE_ABORT
+# and leaving FAKE_SKIP out without a word. FAKE_EXTRA is a test it was not given.
 mkdir -p "$WORK/bb" "$WORK/bk/tests"
 cat > "$WORK/bb/cargo" <<'EOF'
 #!/bin/sh
@@ -358,8 +363,12 @@ printf '\nrunning %d tests\n' "$n"
 bad=0
 for a in "$@"; do
   case "$a" in -Z) break ;; esac
+  if [ "$a" = "${FAKE_ABORT:-}" ]; then echo "thread '$a' has overflowed its stack" >&2; exit 134; fi
+  if [ "$a" = "${FAKE_SKIP:-}" ]; then continue; fi
   if [ "$a" = "${FAKE_FAIL:-}" ]; then echo "test $a ... FAILED <0.010s>"; bad=1; else echo "test $a ... ok <0.010s>"; fi
 done
+if [ -n "${FAKE_EXTRA:-}" ]; then echo "test $FAKE_EXTRA ... ok <0.010s>"; fi
+if [ "$bad" = 1 ]; then printf '\nfailures:\n\n---- %s stdout ----\nthread %s panicked at x.rs:1:1:\nit broke\n\n\nfailures:\n    %s\n' "$FAKE_FAIL" "$FAKE_FAIL" "$FAKE_FAIL"; fi
 if [ "$bad" = 1 ]; then r=FAILED; else r=ok; fi
 printf '\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n' "$r" "$((n - bad))" "$bad"
 exit "$bad"
@@ -381,7 +390,7 @@ EOF
 printf 'a_test::one: test\na_test::two: test\ndir_test::inner: test\n' > "$WORK/bundle.list"
 bshard() {
   rm -f "$WORK/bundle.log"
-  env PATH="$WORK/bb:$PATH" WORK_LOG="$WORK/bundle.log" FAKE_METADATA="${META:-$WORK/bundle.json}" FAKE_LIST="${LIST:-$WORK/bundle.list}" \
+  env PATH="$WORK/bb:$PATH" TEST_GROUPS="${GROUPED:-/dev/null}" WORK_LOG="$WORK/bundle.log" FAKE_METADATA="${META:-$WORK/bundle.json}" FAKE_LIST="${LIST:-$WORK/bundle.list}" \
     FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
     SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
 }
@@ -481,6 +490,97 @@ expect "prebuild: BUNDLE_PARTS without PREBUILD is refused" 1 bshard BUNDLE_PART
 expect "prebuilt: a missing manifest fails" 1 pshard PREBUILT="$WORK/prebuilt/none.txt"
 expect "prebuilt: PREBUILD and PREBUILT at once fail" 1 pshard PREBUILD="$M.2" PREBUILT="$M"
 expect "prebuilt: BUNDLE=0 is refused" 1 pshard PREBUILT="$M" BUNDLE=0
+# GROUPS (B575ci, .config/ci-test-groups.txt): the targets of a group run in one
+# process, and each is still reported as its own.
+cat > "$WORK/groups.txt" <<'EOF'
+# made up
+trovato-kernel::a_test small
+trovato-kernel::b_test small
+EOF
+printf 'a_test::one: test\na_test::two: test\nb_test::solo: test\ndir_test::inner: test\n' > "$WORK/group.list"
+gshard() { GROUPED="${GROUPED:-$WORK/groups.txt}" LIST="$WORK/group.list" bshard "$@"; }
+nolog() { # nolog <name> <text>: nothing was called with the text
+  if grep -qF -- "$2" "$WORK/bundle.log"; then fail "$1"; sed 's/^/     log:    /' "$WORK/bundle.log"; else pass "$1"; fi
+}
+says() { # says <name> <text>: the shard's output (kept in group.out) has it
+  if grep -qF -- "$2" "$WORK/group.out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/group.out"; fi
+}
+rm -f "$WORK/g.txt" "$WORK/g.tests"
+expect "group: a shard with a group passes" 0 gshard TIMINGS_FILE="$WORK/g.txt" TEST_TIMINGS_FILE="$WORK/g.tests"
+cp "$WORK/out" "$WORK/group.out"
+logs "group: its targets run in one process" "bundle --exact a_test::one a_test::two b_test::solo -Z"
+nolog "group: and in no other" "bundle --exact a_test::one a_test::two -Z"
+logs "group: a target outside it runs alone" "bundle --exact dir_test::inner -Z"
+has "group: each test is recorded under its own target and name" "$WORK/g.tests" "trovato-kernel::b_test solo 0.010"
+has "group: a target is announced as when it runs alone" "$WORK/group.out" "     Running tests/b_test.rs (ci_shard_bundle::b_test)"
+has "group: and its tests are named as when it runs alone" "$WORK/group.out" "test two ... ok <0.010s>"
+if [ "$(grep -c 'test two \.\.\.' "$WORK/group.out")" = 1 ]; then pass "group: once"; else fail "group: once"; cat "$WORK/group.out"; fi
+# The process says 0.02 s; a_test had two of its three equal tests.
+if awk '$1 ~ /::a_test$/ { a = $2 } $1 ~ /::b_test$/ { b = $2 } END { exit !(a > b && b > 0 && a + b > 0.019 && a + b < 0.021) }' "$WORK/g.txt"; then pass "group: the times of its targets add up to the process's, by their tests' own"; else fail "group: the times of its targets add up to the process's, by their tests' own"; cat "$WORK/g.txt"; fi
+
+expect "group: a failing member fails the shard" 1 gshard FAKE_FAIL=b_test::solo
+cp "$WORK/out" "$WORK/group.out"
+has "group: the failed test is named under its target" "$WORK/group.out" "test solo ... FAILED <0.010s>"
+says "group: with what it printed" "it broke"
+if awk '/^ *Running tests\/a_test/ { a = 1; next } /^ *Running / { a = 0 } a && /^test result: ok\. 2 passed; 0 failed/ { ok = 1 } END { exit !ok }' "$WORK/group.out"; then pass "group: and the other member passed"; else fail "group: and the other member passed"; cat "$WORK/group.out"; fi
+logs "group: the targets after it still run" "bundle --exact dir_test::inner -Z"
+expect "group: a process that dies partway fails the shard" 1 gshard FAKE_ABORT=a_test::two
+cp "$WORK/out" "$WORK/group.out"
+says "group: the test it died in is named" "a_test: two did not finish"
+says "group: and those it never reached" "b_test: solo did not finish"
+says "group: and what the process said last" "has overflowed its stack"
+says "group: a member that did not finish has no time" "target trovato-kernel::b_test ran but reported no time"
+logs "group: the targets after a dead one still run" "bundle --exact dir_test::inner -Z"
+expect "group: a process that dies after a failure fails the shard" 1 gshard FAKE_FAIL=a_test::one FAKE_ABORT=a_test::two
+cp "$WORK/out" "$WORK/group.out"
+says "group: the failure is named" "test one ... FAILED <0.010s>"
+says "group: and the test of the same target that never ended" "a_test: two did not finish"
+expect "group: a test it was not given fails the shard, though the process passed" 1 gshard FAKE_EXTRA=dir_test::inner
+if grep -qF "group small ran dir_test::inner, which it was not given" "$WORK/out"; then pass "group: and is named"; else fail "group: and is named"; cat "$WORK/out"; fi
+expect "group: a test that did not run fails the shard, though the process passed" 1 gshard FAKE_SKIP=b_test::solo
+cp "$WORK/out" "$WORK/group.out"
+says "group: the count says so" "group small ran 2 of its 3 listed tests"
+says "group: and names it" "b_test: solo did not finish"
+
+expect "group: ONLY with one member passes" 0 gshard ONLY=b_test
+logs "group: and runs that member alone" "bundle --exact b_test::solo -Z"
+nolog "group: with none of the others" "a_test::one"
+expect "group: GROUP_TARGETS=0 passes" 0 gshard GROUP_TARGETS=0
+logs "group: and runs each member alone" "bundle --exact a_test::one a_test::two -Z"
+nolog "group: with no group" "a_test::two b_test::solo"
+expect "group: GROUP_TARGETS is 0 or 1" 1 gshard GROUP_TARGETS=no
+echo "trovato-kernel::gone_test small" | cat "$WORK/groups.txt" - > "$WORK/groups-gone.txt"
+GROUPED="$WORK/groups-gone.txt" expect "group: an entry that names no target fails" 1 gshard
+if grep -qF "trovato-kernel::gone_test" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "group: by name, before anything builds"; else fail "group: by name, before anything builds"; cat "$WORK/out"; fi
+echo "trovato-mcp::mcp_test small" | cat "$WORK/groups.txt" - > "$WORK/groups-out.txt"
+GROUPED="$WORK/groups-out.txt" expect "group: a target no bundle can hold is refused" 1 gshard
+echo "trovato-kernel::a_test other" | cat "$WORK/groups.txt" - > "$WORK/groups-twice.txt"
+GROUPED="$WORK/groups-twice.txt" expect "group: a target in two groups is refused" 1 gshard
+echo "trovato-kernel::dir_test" | cat "$WORK/groups.txt" - > "$WORK/groups-short.txt"
+GROUPED="$WORK/groups-short.txt" expect "group: an entry with no group is refused" 1 gshard
+GROUPED="$WORK/no-such-groups.txt" expect "group: a missing groups file fails" 1 gshard
+# One bundle holds a group, whatever the number of bundles.
+printf 'trovato-kernel::a_test small\ntrovato-kernel::dir_test small\n' > "$WORK/groups-apart.txt"
+G="$WORK/prebuilt/group.txt"
+GROUPED="$WORK/groups-apart.txt" expect "group: BUNDLE_PARTS splits round it" 0 gshard FAKE_REST="$WORK/rest" FAKE_PKG="$WORK/pkg" FAKE_PARTS=1 PREBUILD="$G" BUNDLE_PARTS=2 SHARD= TOTAL_SHARDS=
+gpart() { awk -v t="$1" '$1 == "module" && $2 == t { print $3 }' "$G"; }
+if [ "$(gpart a_test)" = "$(gpart dir_test)" ] && [ "$(gpart a_test)" != "$(gpart b_test)" ]; then pass "group: its targets are in one bundle, the other in the next"; else fail "group: its targets are in one bundle, the other in the next"; cat "$G"; fi
+awk -v other="$(gpart b_test)" '$1 == "module" && $2 == "a_test" { $3 = other } { print }' "$G" > "$G.apart"
+GROUPED="$WORK/groups-apart.txt" expect "group: a build that split it fails the shard" 1 gshard FAKE_REST="$WORK/rest" FAKE_PKG="$WORK/pkg" PREBUILT="$G.apart"
+if grep -qF "group small is in more than one bundle" "$WORK/out"; then pass "group: and says why"; else fail "group: and says why"; cat "$WORK/out"; fi
+# One shard holds a group, at the sum of its weights and one start.
+cat > "$WORK/gweights.txt" <<'EOF'
+@per_target 1
+trovato-kernel::a_test 6
+trovato-kernel::b_test 6
+trovato-kernel::dir_test 9
+trovato-kernel::dashed-test 1
+trovato-mcp::mcp_test 1
+EOF
+expect "group: the partition is made" 0 gshard WEIGHTS="$WORK/gweights.txt" SHARD=1 TOTAL_SHARDS=2 PLAN_FILE="$WORK/gplan1.txt"
+if grep -qF "planned load, shard 1: 13 s" "$WORK/out"; then pass "group: planned at its members' weights and one start"; else fail "group: planned at its members' weights and one start"; cat "$WORK/out"; fi
+if [ "$(awk '{ printf "%s ", $2 }' "$WORK/gplan1.txt")" = "a_test b_test " ]; then pass "group: is one unit of the partition, on one shard"; else fail "group: is one unit of the partition, on one shard"; cat "$WORK/gplan1.txt"; fi
+expect "group: every entry of .config/ci-test-groups.txt is a target that exists, in one group" 0 env -u TEST_GROUPS SHARD=1 TOTAL_SHARDS=6 PLAN_FILE="$WORK/real-plan.txt" "$ROOT/scripts/ci-test-shard.sh"
 # PLAN_FILE (what scripts/test-all.sh asks the partition through): the lanes
 # together hold every target exactly once, and nothing is built.
 cat > "$WORK/plan.json" <<'EOF'
@@ -2426,6 +2526,14 @@ expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md
 " "      - 'NOTES.md'"
 printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
 expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+# A directory of notes, read whole (B575cj).
+printf 'fn t() { std::fs::read_dir(repo_root().join("notes.d")); }\n' > "$WORK/md/crates/k/tests/t.rs"
+expect "md inputs: a directory of notes in neither filter fails" 1 trig '' ''
+expect "md inputs: one named without its files fails" 1 trig "      - 'notes.d'
+" "      - 'notes.d'
+"
+expect "md inputs: one in both filters passes" 0 trig "      - 'notes.d/*.md'
+" "      - 'notes.d/*.md'"
 
 # ── ci-check-no-gha-cache-to.sh (B421) ──────────────────────────────────────
 # A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
