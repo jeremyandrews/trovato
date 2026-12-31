@@ -16,6 +16,9 @@
 //! * `flake-gate-issues`: the daily flake gate run on `main` opens or
 //!   comments on a `flake` issue for each test it finds failing
 //!   ([`flake_gate::issues`]).
+//! * `ci-time-issues`: opens or comments on a `ci-time` issue for each test,
+//!   target or suite whose median time on `main` is over its limit
+//!   ([`time_issues`]).
 //! * `flake-lint`: no test skips where CI would report it green
 //!   ([`flake_lint`]).
 //! * `ci-check-cache-env`: the Flake gate's rust-cache step computes the key
@@ -53,6 +56,7 @@ pub mod pystr;
 pub mod self_hosted_actor;
 pub mod shared_files;
 pub mod site_manifests;
+pub mod time_issues;
 
 /// A GitHub Actions warning annotation for `message`, escaped as [`error_line`]
 /// escapes it.

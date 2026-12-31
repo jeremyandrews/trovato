@@ -32,6 +32,24 @@ use crate::pystr::re;
 /// The label of every issue the daily run and the nightly hunt open.
 pub const LABEL: &str = "flake";
 
+/// A label an issue tool opens its issues under, made when it is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Label {
+    /// Its name.
+    pub name: &'static str,
+    /// Its colour, six hexadecimal digits.
+    pub color: &'static str,
+    /// What GitHub shows beside it.
+    pub description: &'static str,
+}
+
+/// [`LABEL`], as GitHub shows it.
+const FLAKE: Label = Label {
+    name: LABEL,
+    color: "d93f0b",
+    description: "A test the daily flake gate run found failing",
+};
+
 /// What an issue of a run that names no failing test is keyed by.
 pub const NO_TEST: &str = "the daily flake gate run failed before any test failed";
 
@@ -276,13 +294,17 @@ pub fn no_test_body(run_url: &str, sha: &str) -> String {
 /// What talks to GitHub: `gh` with these arguments, returning its stdout.
 pub type Gh<'a> = dyn FnMut(&[String]) -> Result<String, String> + 'a;
 
-/// The open issues labelled [`LABEL`].
-fn open_issues(gh: &mut Gh<'_>) -> Result<Vec<Issue>, String> {
+/// Whether the open issue that covers a report is to get its comment. It may
+/// ask GitHub more about the issue.
+pub type Again<'a> = dyn FnMut(&Issue, &Report, &mut Gh<'_>) -> Result<bool, String> + 'a;
+
+/// The open issues labelled `label`.
+fn open_issues(label: &str, gh: &mut Gh<'_>) -> Result<Vec<Issue>, String> {
     let text = gh(&strings(&[
         "issue",
         "list",
         "--label",
-        LABEL,
+        label,
         "--state",
         "open",
         "--limit",
@@ -343,36 +365,53 @@ pub fn reports(log: &str, run_url: &str, sha: &str) -> Vec<Report> {
 /// Opens an issue for each of `items`, or comments on the open one about it.
 /// Tries them all; the error names those that failed.
 pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<(), String> {
+    post_as(&FLAKE, items, &mut |_, _, _| Ok(true), gh, out)
+}
+
+/// [`post`] under `label`, with a comment on an open issue only when `again`
+/// says so.
+pub fn post_as(
+    label: &Label,
+    items: &[Report],
+    again: &mut Again<'_>,
+    gh: &mut Gh<'_>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let w = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
     // The label, once: an error only says it exists already.
     let _ = gh(&strings(&[
         "label",
         "create",
-        LABEL,
+        label.name,
         "--color",
-        "d93f0b",
+        label.color,
         "--description",
-        "A test the daily flake gate run found failing",
+        label.description,
     ]));
-    let issues = open_issues(gh)?;
+    let issues = open_issues(label.name, gh)?;
     // One that GitHub refuses (a locked issue) keeps none of the others back.
     let mut refused = Vec::new();
     for item in items {
         let done = if let Some(i) = find_open(&issues, item) {
-            gh(&[
-                "issue".into(),
-                "comment".into(),
-                i.number.to_string(),
-                "--body".into(),
-                item.again.clone(),
-            ])
-            .map(|_| format!("commented on #{} for {}", i.number, item.name))
+            again(i, item, gh).and_then(|wanted| {
+                if !wanted {
+                    return Ok(format!("#{} already covers {}", i.number, item.name));
+                }
+                gh(&[
+                    "issue".into(),
+                    "comment".into(),
+                    i.number.to_string(),
+                    "--body".into(),
+                    item.again.clone(),
+                ])
+                .map(|_| format!("commented on #{} for {}", i.number, item.name))
+            })
         } else {
             gh(&[
                 "issue".into(),
                 "create".into(),
                 "--label".into(),
-                LABEL.into(),
+                label.name.into(),
                 "--title".into(),
                 item.title.clone(),
                 "--body".into(),
@@ -389,6 +428,33 @@ pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<()
         Ok(())
     } else {
         Err(format!("not reported: {}", refused.join("; ")))
+    }
+}
+
+/// Runs `gh` with `args` and returns its stdout. With `dry` it only prints
+/// them, and answers as GitHub does when nothing is open.
+pub fn call_gh(args: &[String], dry: bool) -> Result<String, String> {
+    if dry {
+        let _ = writeln!(std::io::stderr(), "dry run: gh {}", args.join(" "));
+        return Ok(if args.get(1).map(String::as_str) == Some("list") {
+            "[]".into()
+        } else {
+            String::new()
+        });
+    }
+    let o = std::process::Command::new("gh")
+        .args(args)
+        .output()
+        .map_err(|e| format!("gh: {e}"))?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        Err(format!(
+            "gh {} {}: {}",
+            args.first().map_or("", String::as_str),
+            args.get(1).map_or("", String::as_str),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
     }
 }
 
@@ -458,30 +524,7 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         let _ = writeln!(out, "no test failed: nothing to report");
         return 0;
     }
-    let mut gh_real = |args: &[String]| -> Result<String, String> {
-        if dry {
-            let _ = writeln!(std::io::stderr(), "dry run: gh {}", args.join(" "));
-            return Ok(if args.get(1).map(String::as_str) == Some("list") {
-                "[]".into()
-            } else {
-                String::new()
-            });
-        }
-        let o = std::process::Command::new("gh")
-            .args(args)
-            .output()
-            .map_err(|e| format!("gh: {e}"))?;
-        if o.status.success() {
-            Ok(String::from_utf8_lossy(&o.stdout).into_owned())
-        } else {
-            Err(format!(
-                "gh {} {}: {}",
-                args.first().map_or("", String::as_str),
-                args.get(1).map_or("", String::as_str),
-                String::from_utf8_lossy(&o.stderr).trim()
-            ))
-        }
-    };
+    let mut gh_real = |args: &[String]| call_gh(args, dry);
     match post(&items, &mut gh_real, out) {
         Ok(()) => 0,
         Err(e) => {
