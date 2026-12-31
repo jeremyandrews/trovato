@@ -4,14 +4,23 @@
 -- review proposals are not shown it, and it goes when the profile does: with the
 -- account. Empty for every other proposal.
 --
+-- The profiles are new, so nothing is known of how many there are: without ANALYZE the
+-- update below may compare each proposal with each of them, with both tables held.
+--
 -- An autovacuum of `item` is likely now, as every account was just given a row there.
 -- PostgreSQL ends one that is in the way after a second (`deadlock_timeout`), which is
--- when `trovato migrate` gives up a wait: this file waits longer.
-SET LOCAL lock_timeout = '3s';
-
--- The profiles are new, so nothing is known of how many there are: without this the
--- update below may compare each proposal with each of them, with both tables held.
-ANALYZE item;
+-- when `trovato migrate` gives up a wait. So this one statement, whose wait holds up no
+-- reader or writer, waits three; what follows it waits as the runner says.
+DO $$
+DECLARE
+    own TEXT := current_setting('lock_timeout');
+BEGIN
+    IF own::interval > '0' AND own::interval < '3s' THEN
+        PERFORM set_config('lock_timeout', '3s', true);
+    END IF;
+    ANALYZE item;
+    PERFORM set_config('lock_timeout', own, true);
+END $$;
 
 ALTER TABLE tool_proposal
     ADD COLUMN profile_id UUID REFERENCES item (id) ON DELETE CASCADE;
