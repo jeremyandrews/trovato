@@ -27,7 +27,8 @@ use uuid::Uuid;
 
 use crate::config::MailConfig;
 use crate::services::email::{
-    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, resolve_base,
+    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, is_later_secret,
+    resolve_base,
 };
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
@@ -116,6 +117,8 @@ pub struct DrainStats {
     pub held: u64,
     /// Put back unsent because the worker was asked to stop.
     pub released: u64,
+    /// Put back for the later release that queued it.
+    pub left: u64,
 }
 
 impl DrainStats {
@@ -126,11 +129,18 @@ impl DrainStats {
         self.suppressed += other.suppressed;
         self.held += other.held;
         self.released += other.released;
+        self.left += other.left;
     }
 
     /// Rows this pass claimed.
     pub fn claimed(&self) -> u64 {
-        self.sent + self.retried + self.failed + self.suppressed + self.held + self.released
+        self.sent
+            + self.retried
+            + self.failed
+            + self.suppressed
+            + self.held
+            + self.released
+            + self.left
     }
 }
 
@@ -269,6 +279,19 @@ impl MailWorker {
         let batch = self.claim().await?;
         if batch.is_empty() {
             return Ok(stats);
+        }
+        // Before the limits, so mail this worker cannot send spends no allowance.
+        let (later, batch): (Vec<Claimed>, Vec<Claimed>) = batch
+            .into_iter()
+            .partition(|r| r.secret.as_ref().is_some_and(is_later_secret));
+        if !later.is_empty() {
+            let ids: Vec<i64> = later.iter().map(|r| r.id).collect();
+            stats.left += self
+                .release(
+                    &ids,
+                    Some("held: queued by a later release, left for its workers"),
+                )
+                .await;
         }
         let (batch, over) = self.apply_limits(batch).await;
         for (key, ids, reason) in over {
@@ -848,7 +871,7 @@ impl MailWorker {
 }
 
 /// Decode stored attachments.
-fn decode_attachments(
+pub(crate) fn decode_attachments(
     value: Option<&serde_json::Value>,
 ) -> Result<Vec<Attachment>, TransportError> {
     use base64::Engine as _;

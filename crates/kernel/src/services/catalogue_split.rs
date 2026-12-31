@@ -421,7 +421,7 @@ pub(crate) async fn queue_vectors_in(
     tenant: Uuid,
     item_type: &str,
 ) -> Result<()> {
-    let payload = serde_json::json!({ "type": item_type });
+    let payload = serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type });
     let waiting: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM plugin_queue \
          WHERE plugin_name = $1 AND queue_name = $2 AND status = 'ready' AND payload = $3 \
@@ -449,6 +449,11 @@ pub(crate) async fn queue_vectors_in(
     Ok(())
 }
 
+/// The item type a job of [`VECTORS_QUEUE`] names.
+pub(crate) fn vectors_job_type(payload: &serde_json::Value) -> Option<&str> {
+    payload.get("type").and_then(serde_json::Value::as_str)
+}
+
 /// Build the search vectors of the items of one site's own type again, as a job
 /// of [`VECTORS_QUEUE`] asks. In `tenant`'s scope.
 ///
@@ -460,7 +465,7 @@ pub(crate) async fn rebuild_vectors(
     tenant: Option<Uuid>,
     payload: &serde_json::Value,
 ) -> Result<()> {
-    let Some(item_type) = payload.get("type").and_then(serde_json::Value::as_str) else {
+    let Some(item_type) = vectors_job_type(payload) else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!("malformed search vector job payload; discarding");
         return Ok(());

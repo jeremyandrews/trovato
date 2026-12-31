@@ -224,7 +224,12 @@ fn a_password_reset_waits_out_a_mail_server_outage() {
         let path = reset_path(&delivered[0]);
         assert!(!path.contains(SECRET_MARKER), "{path}");
         let page = app
-            .request(Request::get(&path).body(Body::empty()).unwrap())
+            .request(
+                Request::get(&path)
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_eq!(page.status(), StatusCode::OK, "the reset link is valid");
 
@@ -282,6 +287,58 @@ fn temporary_failures_stop_at_the_attempt_cap_and_stay_visible() {
             error.unwrap_or_default().contains("after 2 attempts"),
             "the reason says why it stopped"
         );
+    });
+}
+
+/// Mail whose secret reference a later release wrote is left for that
+/// release's worker: held, not failed, its attempt not counted, and spending
+/// none of the site's allowance, so the mail behind it, in the next batch, is
+/// still sent in the same drain.
+#[test]
+fn a_secret_from_a_later_release_is_left_for_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let sink = SmtpSink::start().await;
+        let mail = outbox(
+            &app.db,
+            sink.port,
+            MailConfig {
+                batch: 1,
+                ..MailConfig::default()
+            },
+        );
+        let tenant = site(
+            &app.db,
+            Some(serde_json::json!({ "transactional_hourly": 1 })),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for name in ["later", "mine"] {
+            let id = mail
+                .queue_now(
+                    NewMail::notification("test", &address(name), "Subject", "Body").tenant(tenant),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(id);
+        }
+        sqlx::query("UPDATE mail_outbox SET secret = $2 WHERE id = $1")
+            .bind(ids[0])
+            .bind(serde_json::json!({ "v": 2, "kind": "a_later_kind" }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!((stats.left, stats.sent, stats.held), (1, 1, 0), "{stats:?}");
+        let (status, attempts, _, held) = row(&app.db, ids[0]).await;
+        assert_eq!((status.as_str(), attempts), ("queued", 0));
+        assert!(held.is_some(), "the row says why it waits");
+        assert_eq!(row(&app.db, ids[1]).await.0, "sent");
     });
 }
 
@@ -454,8 +511,15 @@ fn a_registration_queues_its_verification_with_the_account() {
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))
             .collect();
         assert!(!path.contains(SECRET_MARKER), "{path}");
-        app.request(Request::get(&path).body(Body::empty()).unwrap())
-            .await;
+        // The link route counts per client: a client of its own, not the
+        // 127.0.0.1 every other process on this Redis shares.
+        app.request(
+            Request::get(&path)
+                .header("x-forwarded-for", common::test_ip_for(&name))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         let status: i16 = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
             .bind(user.id)
             .fetch_one(&app.db)
@@ -1199,9 +1263,10 @@ fn a_site_over_its_limit_is_held_not_dropped() {
 // Retention
 // ---------------------------------------------------------------------------
 
-/// The purge is network wide, so the two retention tests take turns: one's
-/// purge would otherwise act on the other's rows mid-test.
-static PURGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The purge is network wide, so the retention tests take turns, across
+/// processes too: one's purge would otherwise act on, or wait behind, the
+/// other's rows mid-test.
+static PURGE: common::SiteLock = common::SiteLock::new("mail_outbox_purge");
 
 /// A row requeued (an administrator's Retry) while the purge waits on its
 /// lock is rechecked on the row itself: its body is not cleared and the row
@@ -1209,7 +1274,7 @@ static PURGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[test]
 fn retention_skips_a_row_requeued_while_it_waited() {
     run_test(async {
-        let _turn = PURGE_LOCK.lock().await;
+        PURGE.hold().await;
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
@@ -1305,7 +1370,7 @@ fn retention_skips_a_row_requeued_while_it_waited() {
 #[test]
 fn retention_clears_old_bodies_and_deletes_old_rows() {
     run_test(async {
-        let _turn = PURGE_LOCK.lock().await;
+        PURGE.hold().await;
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
