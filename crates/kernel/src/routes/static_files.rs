@@ -157,6 +157,11 @@ async fn serve_static(
         if crate::cron::static_index_off(runtime.tenant_resolution) {
             return not_found();
         }
+        // While a plugin that guards fields is missing, an index from before may
+        // hold what it hides, and no run has yet replaced it.
+        if state.plugin_runtime().guard_missing_here() {
+            return not_found();
+        }
         // The index's content addressed files never change under their names,
         // so they are immutable for as long as a cache may keep them (one
         // day, as before: removed content must not outlive that).

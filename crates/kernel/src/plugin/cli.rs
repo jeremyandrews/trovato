@@ -1,7 +1,8 @@
 //! CLI command implementations for plugin management.
 //!
 //! These commands operate with a minimal context (database pool only),
-//! without starting the full server or loading WASM modules.
+//! without starting the full server. `plugin list` alone compiles the enabled
+//! plugins, to say which do not load.
 
 use std::path::Path;
 
@@ -286,8 +287,20 @@ fn append_workspace_member(workspace_root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// List all discovered plugins and their status.
-pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
+/// List the plugins on `path` and the installed ones, saying of each enabled one
+/// that does not load why. It writes nothing, and works on a database the last
+/// release left, so it can be run before an upgrade. `loaded` is the enabled
+/// plugins as a server loads them, when the caller has them; without it they are
+/// loaded here.
+///
+/// # Errors
+///
+/// When the stored statuses cannot be read.
+pub async fn cmd_plugin_list(
+    pool: &PgPool,
+    path: &PluginPath,
+    loaded: Option<&super::PluginRuntime>,
+) -> Result<()> {
     let discovery = discovery::discover(path).await;
     let discovered = &discovery.found;
     let statuses = status::get_all_statuses(pool).await?;
@@ -299,17 +312,23 @@ pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
         return Ok(());
     }
 
+    let failures = load_failures(pool, &discovery, &statuses, loaded).await;
+    let status_of = |ps: &status::PluginStatus| match ps.status {
+        status::STATUS_ENABLED if failures.contains_key(&ps.name) => "enabled, failed to load",
+        status::STATUS_ENABLED => "enabled",
+        _ => "disabled",
+    };
+
     println!(
-        "{:<20} {:<12} {:<14} {:<13} {:<10}",
+        "{:<20} {:<12} {:<24} {:<13} {:<10}",
         "PLUGIN", "VERSION", "STATUS", "AUTO-ENABLE", "MIGRATIONS"
     );
-    println!("{}", "-".repeat(71));
+    println!("{}", "-".repeat(81));
 
     // Show all discovered plugins
     for (name, (info, _dir)) in discovered {
         let status_str = match status_map.get(name) {
-            Some(s) if s.status == status::STATUS_ENABLED => "enabled",
-            Some(_) => "disabled",
+            Some(s) => status_of(s),
             None => "not installed",
         };
 
@@ -317,7 +336,7 @@ pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
         let migration_count = info.migrations.files.len();
 
         println!(
-            "{:<20} {:<12} {:<14} {:<13} {}",
+            "{:<20} {:<12} {:<24} {:<13} {}",
             name, info.version, status_str, auto_enable, migration_count
         );
     }
@@ -325,25 +344,84 @@ pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
     // Show installed plugins not on disk
     for ps in &statuses {
         if !discovered.contains_key(&ps.name) {
-            let status_str = if ps.status == status::STATUS_ENABLED {
-                "enabled"
-            } else {
-                "disabled"
-            };
             let why = if discovery.refusal(&ps.name).is_some() {
                 "not loaded, see below"
             } else {
                 "not on disk"
             };
             println!(
-                "{:<20} {:<12} {:<14} {:<13} ? ({why})",
-                ps.name, ps.version, status_str, "?"
+                "{:<20} {:<12} {:<24} {:<13} ? ({why})",
+                ps.name,
+                ps.version,
+                status_of(ps),
+                "?"
             );
         }
     }
     print_refused(&discovery);
+    let failed: Vec<_> = failures
+        .iter()
+        .filter(|(name, _)| discovery.refusal(name).is_none())
+        .collect();
+    if !failed.is_empty() {
+        println!();
+        println!("Enabled plugins that fail to load:");
+        for (name, why) in failed {
+            println!("  {name}: {why}");
+        }
+    }
 
     Ok(())
+}
+
+/// Why each enabled plugin that does not load does not, by name, as `loaded` has
+/// it or by loading them as a server does. It calls none.
+async fn load_failures(
+    pool: &PgPool,
+    discovery: &Discovery,
+    statuses: &[status::PluginStatus],
+    loaded: Option<&super::PluginRuntime>,
+) -> std::collections::BTreeMap<String, String> {
+    let enabled: std::collections::HashSet<String> = statuses
+        .iter()
+        .filter(|s| s.status == status::STATUS_ENABLED)
+        .map(|s| s.name.clone())
+        .collect();
+    let mut failures: std::collections::BTreeMap<String, String> = enabled
+        .iter()
+        .filter(|name| !discovery.found.contains_key(*name))
+        .map(|name| {
+            let why = discovery
+                .refusal(name)
+                .map_or("not on disk", |refusal| refusal.error.as_str());
+            (name.clone(), why.to_string())
+        })
+        .collect();
+    let refused = |runtime: &super::PluginRuntime| -> Vec<(String, String)> {
+        let errors = runtime.load_errors().iter();
+        errors
+            .map(|e| (e.plugin.clone(), e.error.clone()))
+            .collect()
+    };
+    if let Some(runtime) = loaded {
+        failures.extend(refused(runtime));
+        return failures;
+    }
+    if enabled.is_empty() {
+        return failures;
+    }
+    let loaded = async {
+        let mut runtime = super::PluginRuntime::new(&super::PluginConfig::from_env())?;
+        runtime.load_discovered(discovery, &enabled).await?;
+        runtime.refuse_unknown_item_kinds(pool).await?;
+        anyhow::Ok(runtime)
+    }
+    .await;
+    match loaded {
+        Ok(runtime) => failures.extend(refused(&runtime)),
+        Err(e) => println!("The enabled plugins were not tried, their manifests alone read: {e:#}"),
+    }
+    failures
 }
 
 /// Print why each refused plugin does not load.

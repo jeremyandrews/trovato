@@ -1907,7 +1907,8 @@ The access verdicts `AccessResult` and `FieldAccessResult` are
 `#[non_exhaustive]` for the same reason: return their variants as before and
 match them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
 variants and malformed JSON. An unreadable field vote hides that field. An
-unreadable batch hides every requested field because its coverage is unknown.
+unreadable batch is no answer at all and hides every field of the request, because
+its coverage is unknown ("Field access" below).
 These rules keep a broken or newer plugin from opening access.
 
 ### Reaching private addresses from plugins
@@ -2231,7 +2232,32 @@ the wrong item. When the group facts cannot be read the block is sent with
 
 `item` is optional with a serde default: a plugin built before it existed
 still parses the input. A field a plugin leaves out of its result is
-`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins.
+
+**No answer is not "no opinion".** "Visible" is what the kernel makes of a plugin
+that answered and said nothing of a field. Only the plugin knows which fields it
+guards, so when it cannot be asked the kernel hides all of them:
+
+- **An enabled plugin that implements this tap and did not load** (its module is
+  missing or broken, its manifest does not parse or was refused, two directories
+  hold it) hides **every field of every type** from everyone but administrators,
+  for viewing and editing, until it is repaired or disabled and the server
+  restarted. Titles, addresses, authors and dates stay. On a network it does so on
+  the sites that run the plugin. The kernel reads whether the plugin implements the
+  tap from its manifest, else from what it stored when the plugin last loaded, and
+  when neither says so it assumes it does.
+- **A plugin that fails while answering** (it traps, runs out of time or memory, or
+  returns nothing readable) hides every field for the rest of that request, those
+  asked about elsewhere on the page included. The next request asks again.
+
+Saving an item meanwhile keeps the values its author cannot see and refuses a
+change to one. No cache keeps a page made without its fields. The static search
+index leaves the fields out and gets them back with cron once the plugins answer.
+The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
+`trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and
+answer `NoOpinion`, never a panic, for a type you do not know.
+
+See
 `plugins/trovato_field_access_ref` for the three rule patterns, including
 `group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
 
@@ -2651,6 +2677,58 @@ than showing the JSON, as it does for `tap_item_view` output.
 `ApiResponse::form`, `ApiResponse::with_form`, `ApiRequest::form_values` and
 `ApiRequest::form_value` were added in 0.106.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
+
+### Your Page in the Visitor's Language
+
+Write a page's words in English. On a site with more than one language the
+kernel translates the interface text you hand it into the language the page
+is served in (`/it/contact` is Italian), through the same catalog and the
+same lookup its own words use; you call nothing. What it translates:
+
+- **The title of a themed page**, `ApiResponse::themed("Contact", ...)`: the
+  `<title>` and the page heading. On an admin path it is the viewer's admin
+  language.
+- **The words of a form you return in `ApiResponse::form`**: every element's
+  `title`, `description` and `placeholder`, a submit's `value`, the option
+  labels of a `select`, `checkboxes` or `radio`, and the form's own `title`
+  and `description`.
+- **Validation messages**: the "is required" message the kernel writes for an
+  empty required input (with your input's title translated in it), and every
+  `message` your `tap_form_validate` returns.
+
+Your English string is the msgid, exactly as written; a string the catalog
+has no translation of is shown as you wrote it. Write each one as a whole
+sentence, never one built with `format!` from pieces, or the catalog cannot
+hold it: a value filled into it (`"Your name is longer than 100
+characters."`) makes a different msgid for every value.
+
+What the kernel never translates is the site's data. A title made of an
+item's title, a group's name or anything a visitor typed is shown as it is
+only when you say so: `ApiResponse::themed(&group_name, body)
+.with_data_title()`. Option labels that are data are marked with
+`"data_options": true` on the element, as on the kernel's own forms. The body
+of your page is your own HTML and is served as you wrote it, as are status
+messages (`with_message`), which the kernel shows as plain text.
+
+**Shipping your strings.** A translator works from the gettext template
+`translations/trovato.pot`, which `scripts/extract-pot.pl` writes from the
+source tree. It picks up a plugin's `ApiResponse::themed("...")` and
+`themed_with_status(n, "...")` titles, its menu routes' `.title("...")`, and
+the `"title"`, `"description"`, `"placeholder"` and submit `"value"`
+literals of the forms it describes in JSON, and every `const` string in a
+module named `s` (`mod s { pub const GROUPS: &str = "Groups"; }`), for every
+`plugins/trovato_*` plugin in this repository. A sentence the extractor
+cannot see as a literal in one of those places, such as a validation message
+your `tap_form_validate` returns, goes in `mod s`. A plugin outside the tree
+ships its own `.pot` or `.po` beside it; a site loads the Italian one with
+`trovato locale import --language it it.po`, into the one catalog every
+string of the site is looked up in. There is no catalog per plugin.
+
+The automatic title translation and `ApiResponse::with_data_title` were added
+in 0.108.0 (B397), for a plugin whose manifest declares `api_version =
+"0.108"` or later. A plugin built for an earlier API keeps working and has
+its titles shown as written: it had no way to mark a title made of the
+site's data.
 
 ### Showing a Status Message
 

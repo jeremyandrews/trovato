@@ -32,8 +32,9 @@
 //!
 //! It returns `Deny` for a governed field the viewer may not see, `Allow` for a
 //! governed field the viewer may see, and **omits** ungoverned fields (an absent
-//! field is `NoOpinion`, which the kernel defaults to visible — fail-open). The
-//! kernel aggregates `Deny`-wins across all implementing plugins.
+//! field is `NoOpinion`, which the kernel defaults to visible). The
+//! kernel aggregates `Deny`-wins across all implementing plugins, and hides every
+//! field while one of them did not load or does not answer.
 
 use std::collections::HashMap;
 
