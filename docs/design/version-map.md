@@ -107,10 +107,10 @@ to leave as literals.
 
 ## Still a human act
 
-`CHANGELOG.md` gets a new section per release, `scripts/upgrading-fold.sh` moves
-the notes of `upgrading.d/` into `UPGRADING.md`, and `UPGRADING.md` closes its
-`## Unreleased` heading when the release has operator notes. Both are writing,
-not bookkeeping, and neither is generated.
+`CHANGELOG.md` gets a new section per release. `scripts/upgrading-fold.sh` moves
+the notes of `upgrading.d/` into `UPGRADING.md`, and when the release has
+operator notes, its `## vX.Y.Z` heading is written above them there. Both are
+writing, not bookkeeping, and neither is generated.
 
 ## Deliberately not the project version
 

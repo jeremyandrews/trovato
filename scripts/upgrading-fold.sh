@@ -18,9 +18,11 @@
 #
 # Every note is checked before anything is written. One the release could not
 # use stops the script with nothing changed: a file with another kind of name,
-# an empty one, one that does not start with a `## ` title, or one with a
-# release heading (`## v1.2.3`), below which every older entry would read as
-# that release's. With no notes the script exits 0 having changed nothing.
+# a symbolic link or anything else that is not a plain file, an empty one, one
+# that does not start with a `## ` title, one with a code block left open, or
+# one with a release heading (`## v1.2.3`) outside a code block, below which
+# every older entry would read as that release's. With no notes the script
+# exits 0 having changed nothing.
 set -euo pipefail
 export LC_ALL=C
 
@@ -74,6 +76,10 @@ while IFS= read -r note; do
         refuse "$note" "is not named <UTC time as YYYYMMDDHHMM>-<branch>.md"
         continue
     fi
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+        refuse "$note" "is not a plain file"
+        continue
+    fi
     # The first and last lines that are not blank.
     range="$(awk 'NF { if (!first) first = NR; last = NR } END { if (first) print first, last }' "$file")"
     if [ -z "$range" ]; then
@@ -85,8 +91,14 @@ while IFS= read -r note; do
     if ! grep -qE '^## +[^ ]' <<< "$(head -n 1 "$tmp/note")"; then
         refuse "$note" "does not start with a '## ' title"
     fi
-    if grep -qE '^## v[0-9]' "$tmp/note"; then
+    found="$(awk '/^ *```/ { code = !code; next }
+        !code && /^## v[0-9]/ { release = 1 }
+        END { print (release ? "release" : ""), (code ? "open" : "") }' "$tmp/note")"
+    if [[ "$found" == release* ]]; then
         refuse "$note" "has a release heading; the release adds that to UPGRADING.md"
+    fi
+    if [[ "$found" == *open ]]; then
+        refuse "$note" "has a code block that is not closed"
     fi
     cat "$tmp/note" >> "$tmp/block"
     echo >> "$tmp/block"

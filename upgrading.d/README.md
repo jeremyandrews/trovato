@@ -58,5 +58,6 @@ it stands, without the blank lines at the start and the end. `--dry-run` prints
 what it would add and changes nothing. With no notes it does nothing.
 
 It refuses to run, and changes nothing, when a note is empty, does not start
-with a `## ` title, has a release heading (`## v1.2.3`), or has another kind of
-name. CI does a dry run on every pull request that adds a note.
+with a `## ` title, leaves a code block open, has a release heading (`## v1.2.3`)
+outside a code block, is a symbolic link, or has another kind of name. CI does a
+dry run on every pull request that adds a note.

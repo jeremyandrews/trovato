@@ -147,7 +147,11 @@ expect "sync: which is not a floor" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &[];'
 printf '## A fix\n\nRollback floor: yes\n' > upgrading.d/202701020304-fix.md
 printf '# Upgrading\n\n## v2.10.0 — 2026-01-02\n\n## v2.9.0 — 2026-01-01\n\nRollback floor: yes\n' > UPGRADING.md
 expect "sync: runs with a floor in a note" 0 ./scripts/sync-version.sh
-expect "sync: a floor named only in a note is this release's" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &["2.9.0", "2.11.0"];' crates/kernel/src/release.rs
+EXAMPLE='```md\n## v2.10.0 — 2026-01-02\n\nRollback floor: yes\n```\n'
+# shellcheck disable=SC2059  # the text is a format, for its line breaks
+printf "## Version checks\n\nAn example:\n\n$EXAMPLE" > upgrading.d/202701020303-example.md
+expect "sync: runs with a release heading and a floor in a code block" 0 ./scripts/sync-version.sh
+expect "sync: a floor named only in a note is this release's, an example is nobody's" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &["2.9.0", "2.11.0"];' crates/kernel/src/release.rs
 git tag -l | xargs git tag -d > /dev/null
 expect "sync: without the tags it stops" 1 ./scripts/sync-version.sh
 
@@ -306,6 +310,30 @@ refused "a note with no title" 202701020305-bad.md 'Words.\n\n## Late\n' "does n
 refused "a note under a release heading" 202701020305-bad.md '## Fix\n\n## v2.5.0 — 2027-01-01\n' "has a release heading"
 refused "a note whose name has no time" bad.md '## Fix\n\nWords.\n' "is not named"
 
+refused "a note with a code block left open" 202701020305-bad.md '## Fix\n\n```sh\nls\n' "has a code block that is not closed"
+
+# A link is refused before what it points to is read.
+notes_fixture notes-link
+printf '## Elsewhere\n\nNot a note.\n' > "$WORK/elsewhere.md"
+ln -s "$WORK/elsewhere.md" upgrading.d/202701020305-link.md
+commit_all "a link"
+for how in --dry-run ""; do
+    # shellcheck disable=SC2086  # no argument at all when empty
+    expect "notes: a symbolic link is refused (${how:-a fold})" 1 ./scripts/upgrading-fold.sh $how
+    said "notes: the refusal names it" "202701020305-link.md is not a plain file"
+    if grep -qF "Not a note." "$WORK/out"; then fail "notes: and nothing of its target is printed"; else
+        pass "notes: and nothing of its target is printed"; fi
+    untouched "notes: a symbolic link: nothing changed"
+done
+
+# A release heading and a floor in a code block are an example, not the guide's.
+notes_fixture notes-example
+EXAMPLE='```md\n## v2.5.0 — 2027-01-01\n\nRollback floor: yes\n```'
+# shellcheck disable=SC2059
+printf "## Version checks\n\n$EXAMPLE\n" > upgrading.d/202701020304-example.md
+expect "notes: a release heading in a code block is folded" 0 ./scripts/upgrading-fold.sh
+same "notes: and copied verbatim" UPGRADING.md "$OPENING## Version checks\n\n$EXAMPLE\n\n$OLD_ENTRIES"
+
 notes_fixture notes-merge
 # The command upgrading.d/README.md gives prints the file name.
 name_command=$(grep -m 1 '^echo "upgrading\.d/' upgrading.d/README.md 2> /dev/null || echo 'echo no-command')
@@ -338,8 +366,10 @@ expect "no sql: an allowed line of UPGRADING.md passes" 0 ./scripts/docs-no-sql-
 git_q checkout -q -- UPGRADING.md
 printf '## Rows\n\nDELETE FROM old_rows;\n' > upgrading.d/202701020304-rows.md
 expect "no sql: the same line in a note passes" 0 ./scripts/docs-no-sql-check.sh
-./scripts/upgrading-fold.sh > /dev/null 2>&1 || true
-expect "no sql: and once it is folded" 0 ./scripts/docs-no-sql-check.sh
+expect "no sql: the note folds" 0 ./scripts/upgrading-fold.sh
+expect "no sql: its line is in UPGRADING.md" 0 grep -qxF "DELETE FROM old_rows;" UPGRADING.md
+expect "no sql: and its file is gone" 1 test -e upgrading.d/202701020304-rows.md
+expect "no sql: the check passes once it is folded" 0 ./scripts/docs-no-sql-check.sh
 printf '## More\n\nDELETE FROM new_rows;\n' > upgrading.d/202701020305-more.md
 expect "no sql: any other in a note fails" 1 ./scripts/docs-no-sql-check.sh
 said "no sql: and the failure names the note" "upgrading.d/202701020305-more.md:3:DELETE FROM new_rows;"

@@ -139,7 +139,8 @@ done < <(find "$root/plugins" -name '*.info.toml' | sort)
 # (crates/kernel/src/release.rs), and the image labels that say the same. The
 # releases come from the tags; the floors from UPGRADING.md, where an entry
 # above the first release heading belongs to this version, and from the notes
-# not yet folded into it (upgrading.d/), which all belong to this version.
+# not yet folded into it (upgrading.d/), which all belong to this version. What
+# a code block shows is an example.
 earlier="$({ git -C "$root" tag --list 'v*' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'; echo "$version"; } |
     sort -uV | awk -v v="$version" '$0 == v { stop = 1 } !stop')"
 [ -n "$earlier" ] || die "no release tag before $version: run git fetch --tags"
@@ -148,7 +149,9 @@ for note in "$root"/upgrading.d/*.md; do
     case "$note" in */README.md) ;; *) [ ! -f "$note" ] || notes+=("$note") ;; esac
 done
 floors="$(awk -v version="$version" '
-    FNR == 1 { release = version }
+    FNR == 1 { release = version; code = 0 }
+    /^ *```/ { code = !code }
+    code { next }
     /^## v[0-9]/ { release = substr($2, 2) }
     /^Rollback floor: yes$/ { print release }' ${notes[@]+"${notes[@]}"} "$root/UPGRADING.md" | sort -uV)"
 
