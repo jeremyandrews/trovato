@@ -288,8 +288,8 @@ fn append_workspace_member(workspace_root: &Path, name: &str) -> Result<()> {
 }
 
 /// List the plugins on `path` and the installed ones, saying of each enabled one
-/// that does not load why. It reads the database and writes nothing, and works on
-/// one the last release left, so it can be run before an upgrade.
+/// that does not load why. It writes nothing, and works on a database the last
+/// release left, so it can be run before an upgrade.
 ///
 /// # Errors
 ///

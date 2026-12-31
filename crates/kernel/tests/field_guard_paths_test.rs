@@ -584,7 +584,7 @@ fn a_data_export_leaves_the_fields_out_and_says_so() {
             .execute(&app.db)
             .await
             .unwrap();
-        let export = page(&app, &"/user/data-export.json", &cookies).await;
+        let export = page(&app, "/user/data-export.json", &cookies).await;
         assert!(export.contains("My note"), "{export}");
         holds_no_field("the export", &export);
         assert!(export.contains("unavailable at the moment"), "{export}");

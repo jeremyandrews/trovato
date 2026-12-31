@@ -1720,6 +1720,26 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
     check_schema_for_cli(config).await
 }
 
+/// Whether the database is a site's and has kernel migrations of this binary to
+/// run. An empty one is no site's yet.
+async fn is_behind(pool: &sqlx::PgPool, config: &Config) -> Result<bool> {
+    let installed: bool = sqlx::query_scalar("SELECT to_regclass('plugin_status') IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the site's tables")?;
+    if !installed {
+        return Ok(false);
+    }
+    let report = migrate::read_report(
+        &config.database_url,
+        db::migrator(),
+        &config.plugin_path(),
+        &config.disabled_plugins,
+    )
+    .await?;
+    Ok(!report.kernel.pending.is_empty())
+}
+
 /// Read-only commands must never apply pending migrations.
 async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
@@ -2679,6 +2699,18 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
+
+    // Listing with a new release what would not load, before upgrading, must not
+    // be the upgrade: a site behind this binary is listed as it is.
+    if matches!(action, PluginAction::List) && is_behind(&pool, &config).await? {
+        plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
+        println!();
+        println!(
+            "The database has migrations to run: none were applied, and the plugins' routes \
+             were not checked."
+        );
+        return Ok(());
+    }
 
     // The kernel schema has to be current: plugin_status is a kernel table.
     prepare_schema_for_cli(&pool, &config).await?;

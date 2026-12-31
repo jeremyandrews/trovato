@@ -19,7 +19,7 @@ request when the plugin fails while answering it.
   trovato plugin list
   ```
 
-  It writes nothing. Look for `enabled, failed to load`; the reasons are at the end.
+  This release's command applies no migration. Look for `enabled, failed to load`; the reasons are at the end.
   Repair each plugin, or turn it off with `trovato plugin disable <name>`, which stops its
   rules: the fields it hid are then shown to whoever may see the content.
 - **After upgrading,** the start logs an error for each plugin that hides the fields this

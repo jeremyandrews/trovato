@@ -419,6 +419,31 @@ fn an_administrator_is_told_and_nobody_else() {
         assert!(line.contains("enabled, failed to load"), "{list}");
         assert!(list.contains(&format!("  {GUARD}: ")), "the reason: {list}");
 
+        // The same command of a new release, on a site not upgraded yet: it
+        // says the same, and does not upgrade it.
+        drop(app);
+        let before = Site::guarded("b663_before").await;
+        sqlx::raw_sql(
+            "ALTER TABLE plugin_status DROP COLUMN guards_fields; \
+             DROP TABLE search_index_incomplete; \
+             DELETE FROM _sqlx_migrations \
+             WHERE version = (SELECT max(version) FROM _sqlx_migrations \
+                              WHERE description = 'plugin guards fields')",
+        )
+        .execute(before.pool())
+        .await
+        .unwrap();
+        std::fs::write(before.guard_file("wasm"), "(module").unwrap();
+        let list = plugin_list(&before).await;
+        assert!(list.contains("enabled, failed to load"), "{list}");
+        let upgraded: bool =
+            sqlx::query_scalar("SELECT to_regclass('search_index_incomplete') IS NOT NULL")
+                .fetch_one(before.pool())
+                .await
+                .unwrap();
+        assert!(!upgraded, "listing applied the migration: {list}");
+
+        let app = Box::pin(site.start()).await;
         let note = make_note(&app, "A note").await;
         let (_, member) = common::user_holding(&app, "guards", &["access content"]).await;
         let path = site.plugins.display().to_string();

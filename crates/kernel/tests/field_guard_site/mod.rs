@@ -176,6 +176,10 @@ impl Site {
         &self,
         customize: impl FnOnce(&mut trovato_kernel::config::Config),
     ) -> TestApp {
+        // Each server reserves address space for its whole plugin pool, 4 GiB an
+        // instance, and keeps it for the life of the process. These tests start
+        // dozens and run a plugin or two in each: a small pool is enough.
+        trovato_test_utils::env::set_env_default("PLUGIN_MAX_INSTANCES", "50");
         // The server before this one is gone, and its background tasks would
         // hold its connections for the life of the process.
         let before = self.running.lock().unwrap().take();
