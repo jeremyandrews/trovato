@@ -715,6 +715,58 @@ fn a_member_who_wants_no_mail_is_sent_none() {
     });
 }
 
+/// A program that posts the account's elements of `/user/profile` alone says nothing of
+/// mail, and the member is mailed as before.
+#[test]
+fn a_post_of_the_account_alone_turns_no_mail_off() {
+    common::run_test(async {
+        let fixture = capable();
+        let app = &fixture.app;
+        BUCKET_LOCK.hold().await;
+        let name = common::username("bg11-alone");
+        let mail = format!("{name}@member.bl94.example.test");
+        let cookies = app
+            .create_and_login_user(&name, "bl94-Password-123", &mail)
+            .await;
+        let user = common::user_id_of(app, &name).await;
+        let page = app
+            .request_with_cookies(
+                Request::get("/user/profile").body(Body::empty()).unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(page).await;
+        let form = common::form_in(&html, "user_profile_form").expect("the form");
+        let of = |name: &str| common::input_value_in(form, name).expect("its value");
+        let body = [
+            ("_token", of("_token")),
+            ("_form_build_id", of("_form_build_id")),
+            ("name", name.clone()),
+            ("mail", mail.clone()),
+            ("timezone", "Europe/Rome".to_string()),
+            ("current_password", String::new()),
+        ]
+        .map(|(n, v)| format!("{n}={}", urlencoding::encode(&v)))
+        .join("&");
+        let saved = app
+            .request_with_cookies(
+                Request::post("/user/profile")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(saved).await;
+        assert!(html.contains("Profile updated successfully."), "{html}");
+        reset_buckets(app, user).await;
+        let about = subject("Alone");
+        let (json, text) = mail_user(app, &user.to_string(), &about, "body").await;
+        assert_eq!(json["sent"], true, "{text}");
+        assert_eq!(messages_for(&fixture.sink, &about).len(), 1);
+    });
+}
+
 /// Deleting a user deletes their preference rows.
 #[test]
 fn deleting_the_user_deletes_their_rows() {

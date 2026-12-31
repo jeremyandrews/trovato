@@ -278,3 +278,134 @@ fn a_file_carries_a_fields_visibility_to_another_site() {
         assert_eq!(said(&to.get("", &page).await.2), [TOWN]);
     });
 }
+
+/// Set, or with `None` take away, the unique rule `field` has in a file.
+fn with_unique(file: &mut serde_yml::Value, field: &str, to: Option<serde_yml::Value>) {
+    let found = file["settings"]["fields"]
+        .as_sequence_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["field_name"] == field)
+        .expect("the field in the file");
+    let settings = found["settings"].as_mapping_mut().unwrap();
+    match to {
+        Some(rule) => {
+            let mut held = serde_yml::Mapping::new();
+            held.insert("unique".into(), rule);
+            settings.insert("constraints".into(), held.into())
+        }
+        None => settings.remove("constraints"),
+    };
+}
+
+/// A rule that no two people have one value answers whoever guesses it, so only a field
+/// everybody sees can have it: whichever of the two is set last is refused, by a file,
+/// by a write and on the screen. One that is stored already is in the way of nothing.
+#[test]
+fn a_closed_field_cannot_be_unique() {
+    run_test(async {
+        let site = ProfileSite::new("pfuni").await;
+        let types = site.app.state.content_types();
+        let rule = |on: Value| json!({ "unique": on });
+        let set = async |name: &str, setting: &str, to: Value| {
+            let done = types.set_field_setting("profile", name, setting, to);
+            site.within(done).await.map_err(|e| format!("{e:#}"))
+        };
+        // The rule on a closed field.
+        for name in ["field_phone", "field_diary", "quiet_hours_end"] {
+            for on in [json!(true), json!({ "case_insensitive": true })] {
+                let why = set(name, "constraints", rule(on)).await.expect_err(name);
+                assert!(why.contains(name) && why.contains("unique"), "{why}");
+            }
+        }
+        set("field_phone", "constraints", rule(json!(false)))
+            .await
+            .expect("no rule");
+        // Closing one that has it.
+        set("field_town", "constraints", rule(json!(true)))
+            .await
+            .expect("a public field");
+        for to in ["members", "private"] {
+            let why = set("field_town", "visibility", json!(to))
+                .await
+                .expect_err(to);
+            assert!(
+                why.contains("field_town") && why.contains("unique"),
+                "{why}"
+            );
+        }
+
+        // On the screen: beside the choice, with what was typed.
+        let owner = site.owner().await;
+        let at = edit("field_town");
+        let typed = [("visibility", "members"), ("label", "Home town")];
+        let (status, _, html) = site
+            .submit(&owner.cookies, &at, EDIT_FORM, &at, &typed)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let beside = html
+            .split_once(r#"id="error-visibility""#)
+            .or_else(|| html.split_once(r#"id="error-edit-visibility""#))
+            .unwrap_or_else(|| panic!("no error beside the choice: {html}"))
+            .1;
+        let error = &beside[..beside.find("</div>").unwrap()];
+        assert!(error.contains("unique"), "{error}");
+        assert!(html.contains("Home town"), "{html}");
+        assert_eq!(choice(&html).as_deref(), Some("members"));
+        assert_eq!(stored(&site).await["field_town"], "public");
+
+        // By a file, both ways round.
+        let before = stored(&site).await;
+        for (field, visibility) in [("field_town", "private"), ("field_phone", "members")] {
+            let file = file_of(&site, |f| {
+                with_unique(f, field, Some(true.into()));
+                with_visibility(f, field, Some(visibility.into()));
+            })
+            .await;
+            let refused = import(&site, file.path()).await.expect_err(field);
+            let why = format!("{refused:#}");
+            assert!(why.contains(field) && why.contains("unique"), "{why}");
+            assert_eq!(stored(&site).await, before, "{field}");
+        }
+        // One write may take the rule away and close the field.
+        let file = file_of(&site, |f| {
+            with_unique(f, "field_town", None);
+            with_visibility(f, "field_town", Some("private".into()));
+        })
+        .await;
+        import(&site, file.path()).await.expect("no rule is left");
+        assert_eq!(stored(&site).await["field_town"], "private");
+
+        // Stored already, by whatever wrote it: other changes go on, and it can be opened.
+        sqlx::query(
+            "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
+               SELECT jsonb_agg(CASE f->>'field_name' WHEN 'field_diary' THEN \
+                 jsonb_set(f, '{settings,constraints}', '{\"unique\": true}') ELSE f END) \
+               FROM jsonb_array_elements(settings->'fields') f)) \
+             WHERE tenant_id = $1 AND type = 'profile'",
+        )
+        .bind(site.site.tenant)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.within(types.reload_site(site.site.tenant))
+            .await
+            .unwrap();
+        let at = edit("field_diary");
+        let (status, _, html) = site
+            .submit(&owner.cookies, &at, EDIT_FORM, &at, &[("label", "Notes")])
+            .await;
+        assert!(status.is_redirection(), "{html}");
+        set("field_phone", "visibility", json!("public"))
+            .await
+            .expect("another field");
+        let same = file_of(&site, |_| {}).await;
+        import(&site, same.path()).await.expect("its own file");
+        set("field_diary", "visibility", json!("public"))
+            .await
+            .expect("opened");
+        set("field_diary", "visibility", json!("private"))
+            .await
+            .expect_err("closed again");
+    });
+}

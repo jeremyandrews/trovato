@@ -578,8 +578,8 @@ fn two_saves_of_an_account_with_its_profile_take_turns() {
         let profile = one_profile(&app.db, id, "the account").await;
         let mut gate = app.db.begin().await.unwrap();
         let held = backend(&mut gate).await;
-        // Held as a row that refers to the account holds it: both get as far as they can.
-        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        // Held as another change of the account holds it: both get as far as they can.
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(id)
             .execute(&mut *gate)
             .await
@@ -607,6 +607,84 @@ fn two_saves_of_an_account_with_its_profile_take_turns() {
             format!("Told {digest}"),
             "one save, not half of each"
         );
+    });
+}
+
+/// A save of an account with its profile holds the account as its own update does: what
+/// refers to the account, as each row somebody writes does, waits for neither.
+#[test]
+fn a_save_of_both_passes_who_refers_to_the_account() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_refers").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let mut other = app.db.begin().await.unwrap();
+        let held = backend(&mut other).await;
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let save = tokio::spawn(save_both(app, id, profile, "weekly"));
+        assert!(!waits_for(&app.db, &save, held, "users").await);
+        assert!(save.await.unwrap().expect("no wait"));
+        other.rollback().await.unwrap();
+    });
+}
+
+/// Somebody saves an item, and at that moment their profile that refers to it: the
+/// item's save has the item and then refers to its author, and the profile's has the
+/// author and then refers to the item.
+#[test]
+fn an_item_and_the_profile_that_refers_to_it_are_saved_at_once() {
+    run_test(async {
+        let (_own, app) = own_app("bg11p14_ref").await;
+        app.state
+            .content_types()
+            .add_field("profile", "field_club", "Club", "record_reference")
+            .await
+            .unwrap();
+        let id = person(app, "bg11p14_ref").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let club: Uuid = sqlx::query_scalar(
+            "INSERT INTO item (id, type, title, author_id, status, fields, created, changed) \
+             VALUES ($2, 'page', 'The club', $1, 1, '{}', 1, 1) RETURNING id",
+        )
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let mut item = app.db.begin().await.unwrap();
+        let held = backend(&mut item).await;
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(club)
+            .execute(&mut *item)
+            .await
+            .unwrap();
+        let save = tokio::spawn(async move {
+            let by = owner(id);
+            let named = UpdateUser {
+                display_name: Some("Member".to_string()),
+                ..Default::default()
+            };
+            let account = AccountWrite::new(app.state.users(), id, named, &by);
+            let words = change(json!({ "field_club": club }));
+            let items = app.state.items();
+            items.update_with_account(profile, words, &account).await
+        });
+        assert!(
+            waits_for(&app.db, &save, held, "item").await,
+            "the profile's save has the account and waits for the item"
+        );
+        // As the item's save writes its version.
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .execute(&mut *item)
+            .await
+            .expect("the item's save goes on");
+        item.commit().await.unwrap();
+        assert!(save.await.unwrap().expect("no deadlock").is_some());
     });
 }
 

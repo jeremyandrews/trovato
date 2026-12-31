@@ -229,7 +229,7 @@ fn a_refused_account_value_changes_nothing_and_loses_nothing_typed() {
 fn a_value_refused_by_the_save_leaves_the_account_as_it_was() {
     run_test(async {
         let site = ProfileSite::new("pfuniq").await;
-        site.add_field("field_badge", "private").await;
+        site.add_field("field_badge", "public").await;
         let types = site.app.state.content_types();
         site.within(types.set_field_setting(
             "profile",
@@ -476,6 +476,259 @@ async fn text(response: axum::response::Response) -> String {
         .await
         .unwrap();
     String::from_utf8_lossy(&body).into_owned()
+}
+
+/// Merge `patch` into the definition of the field `name` of the site's profile type.
+async fn redefine(site: &ProfileSite, name: &str, patch: Value) {
+    sqlx::query(
+        "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
+           SELECT jsonb_agg(CASE f->>'field_name' WHEN $2 THEN f || $3 ELSE f END) \
+           FROM jsonb_array_elements(settings->'fields') f)) \
+         WHERE tenant_id = $1 AND type = 'profile'",
+    )
+    .bind(site.site.tenant)
+    .bind(name)
+    .bind(patch)
+    .execute(&site.app.db)
+    .await
+    .unwrap();
+    let types = site.app.state.content_types();
+    site.within(types.reload_site(site.site.tenant))
+        .await
+        .unwrap();
+}
+
+/// Post `sent` and no more, with the token and the state of the form on `html`.
+async fn post_only(
+    site: &ProfileSite,
+    person: &Person,
+    html: &str,
+    sent: &[(&str, &str)],
+) -> String {
+    let form = common::form_in(html, FORM).expect("the profile form");
+    let mut all = vec![
+        ("_token", common::input_value_in(form, "_token").unwrap()),
+        (
+            "_form_build_id",
+            common::input_value_in(form, "_form_build_id").unwrap(),
+        ),
+    ];
+    all.extend(sent.iter().map(|(n, v)| (*n, (*v).to_string())));
+    let body: Vec<String> = all
+        .iter()
+        .map(|(n, v)| format!("{}={}", urlencoding::encode(n), urlencoding::encode(v)))
+        .collect();
+    let request = axum::http::Request::post(PAGE)
+        .header("host", &site.site.host)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(body.join("&")))
+        .unwrap();
+    text(
+        site.app
+            .request_with_cookies(request, &person.cookies)
+            .await,
+    )
+    .await
+}
+
+/// A program that posts the account's elements, as it did before the form held the
+/// profile, changes nothing of the profile; one that posts a field changes that field.
+#[test]
+fn what_is_not_posted_of_the_profile_stays_as_it_is() {
+    run_test(async {
+        let site = ProfileSite::new("pfpart").await;
+        site.add_field("field_langs", "private").await;
+        redefine(&site, "field_langs", json!({ "cardinality": -1 })).await;
+        let ada = site.person("pfpart").await;
+        site.tell(&ada, json!({ "field_langs": ["Dutch", "Drents"] }))
+            .await;
+        let mail = format!("{}@example.com", ada.name);
+        let account_of = |zone: &'static str| {
+            [
+                ("name", ada.name.clone()),
+                ("mail", mail.clone()),
+                ("timezone", zone.to_string()),
+                ("current_password", String::new()),
+            ]
+        };
+        let mut before = site.stored(&ada).await;
+        for (zone, posted, changes) in [
+            ("Europe/Rome", None, json!({})),
+            (
+                "Europe/Paris",
+                Some(("field_phone", "555-0100")),
+                json!({ "field_phone": "555-0100" }),
+            ),
+            (
+                "Europe/Oslo",
+                Some(("field_langs[0]", "Frisian")),
+                json!({ "field_langs": ["Frisian"] }),
+            ),
+        ] {
+            let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+            let fields = account_of(zone);
+            let mut sent: Vec<(&str, &str)> =
+                fields.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            sent.extend(posted);
+            let html = post_only(&site, &ada, &html, &sent).await;
+            assert!(html.contains(SAVED), "{zone}: {html}");
+            assert_eq!(account(&site, &ada).await.2.as_deref(), Some(zone));
+            for (name, value) in changes.as_object().unwrap() {
+                before[name] = value.clone();
+            }
+            assert_eq!(site.stored(&ada).await, before, "{zone}");
+        }
+
+        // The whole form without the element of one field: that one stays, and a box
+        // that is unticked is still unticked.
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        let form = common::form_in(&html, FORM).unwrap();
+        let whole = values_of(form);
+        let sent: Vec<(&str, &str)> = whole
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .filter(|(n, _)| {
+                ![
+                    "_token",
+                    "_form_build_id",
+                    "field_town",
+                    "notify_email",
+                    "field_phone",
+                ]
+                .contains(n)
+            })
+            .chain([("field_phone", "")])
+            .collect();
+        let html = post_only(&site, &ada, &html, &sent).await;
+        assert!(html.contains(SAVED), "{html}");
+        let stored = site.stored(&ada).await;
+        assert_eq!(stored["field_town"], TOWN);
+        assert_eq!(stored["notify_email"], false);
+        assert_eq!(stored["field_langs"], json!(["Frisian"]));
+        assert!(stored["field_phone"].as_str().is_none_or(str::is_empty));
+    });
+}
+
+/// A form the release before drew held the account alone: whatever is posted with it,
+/// the profile stays as it is.
+#[test]
+fn a_form_from_before_the_profile_was_on_it_leaves_it() {
+    run_test(async {
+        let site = ProfileSite::new("pfold").await;
+        let ada = site.person("pfold").await;
+        let before = site.stored(&ada).await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        let form = common::form_in(&html, FORM).unwrap();
+        let changed = sqlx::query(
+            "UPDATE form_state_cache SET state = (state - 'item_id' - 'item_type') || \
+             '{\"rendered_fields\": [\"name\", \"mail\", \"display_name\", \"timezone\", \
+               \"data_retention_days\", \"current_password\"]}' WHERE form_build_id = $1",
+        )
+        .bind(common::input_value_in(form, "_form_build_id").unwrap())
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let (_, _, html) = site
+            .submit_shown(
+                &ada.cookies,
+                &html,
+                FORM,
+                PAGE,
+                &[("timezone", "Europe/Rome"), ("field_town", "Gieten")],
+            )
+            .await;
+        assert!(html.contains(SAVED), "{html}");
+        let zone = account(&site, &ada).await.2;
+        assert_eq!(zone.as_deref(), Some("Europe/Rome"));
+        assert_eq!(site.stored(&ada).await, before);
+    });
+}
+
+/// A field somebody made required asks for a value from who gives it one, and does not
+/// keep a person who never had one from the rest of their account.
+#[test]
+fn a_required_field_never_filled_in_stops_no_other_change() {
+    run_test(async {
+        let site = ProfileSite::new("pfreq").await;
+        site.add_field("field_langs", "private").await;
+        redefine(
+            &site,
+            "field_langs",
+            json!({ "cardinality": -1, "required": true }),
+        )
+        .await;
+        redefine(&site, "field_town", json!({ "required": true })).await;
+        let ada = site.newcomer("pfreq").await;
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        let form = common::form_in(&html, FORM).unwrap();
+        // The browser does not refuse it either.
+        let at = form.find(r#" name="field_town""#).unwrap();
+        let tag = &form[form[..at].rfind('<').unwrap()..];
+        let tag = &tag[..tag.find('>').unwrap()];
+        assert!(!tag.contains(" required"), "{tag}");
+        for (name, value) in [
+            ("timezone", "Europe/Rome"),
+            ("digest_frequency", "weekly"),
+            ("field_town", "Assen"),
+        ] {
+            let html = save(&site, &ada, &[(name, value)]).await;
+            assert!(html.contains(SAVED), "{name}: {html}");
+        }
+        let zone = account(&site, &ada).await.2;
+        assert_eq!(zone.as_deref(), Some("Europe/Rome"));
+        let stored = site.stored(&ada).await;
+        assert_eq!(stored["digest_frequency"], "weekly");
+        assert_eq!(stored["field_town"], "Assen");
+
+        // One that has a value keeps one.
+        let html = save(
+            &site,
+            &ada,
+            &[("timezone", "Europe/Paris"), ("field_town", "")],
+        )
+        .await;
+        assert!(!html.contains(SAVED), "{html}");
+        let error = error_beside(&html, "field_town").expect("an error beside the field");
+        assert!(error.contains("is required"), "{error}");
+        let zone = account(&site, &ada).await.2;
+        assert_eq!(zone.as_deref(), Some("Europe/Rome"));
+        assert_eq!(site.stored(&ada).await, stored);
+    });
+}
+
+/// The form of the password beside it asks nothing of the profile.
+#[test]
+fn a_required_field_never_filled_in_does_not_stop_a_new_password() {
+    run_test(async {
+        let site = ProfileSite::new("pfpass").await;
+        redefine(&site, "field_town", json!({ "required": true })).await;
+        let bert = site.newcomer("pfpass").await;
+        let hash = async || -> String {
+            sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
+                .bind(bert.id)
+                .fetch_one(&site.app.db)
+                .await
+                .unwrap()
+        };
+        let before = hash().await;
+        let new = "another-long-Password-456";
+        let (_, _, html) = site
+            .submit(
+                &bert.cookies,
+                PAGE,
+                "user_password_change",
+                "/user/password",
+                &[
+                    ("current_password", profile_site::PASSWORD),
+                    ("new_password", new),
+                    ("confirm_password", new),
+                ],
+            )
+            .await;
+        assert!(!html.contains("is required"), "{html}");
+        assert_ne!(hash().await, before);
+    });
 }
 
 /// What describes the input `name` of the form on `html`, in its order: what a screen
