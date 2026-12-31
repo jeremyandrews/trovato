@@ -736,13 +736,18 @@ fn plan_field(
     let type_name = field_type.map(super::lens::field_type_name).or(pseudo);
     let lens = input.lens.lens.as_str();
     let every_value = input.context.every_value && pseudo.is_none();
-    if every_value && entry.hide_empty && looks::is_blank(value) {
+    // Nothing is in it, and the lens keeps its label.
+    let kept_empty = every_value && looks::is_blank(value);
+    if kept_empty && entry.hide_empty {
         return None;
     }
     let look_name = match &entry.look {
         Some(look) => look.clone(),
         None => match (field_type, pseudo) {
             (_, Some(pseudo)) => super::lens::pseudo_default_look(pseudo)?.to_string(),
+            (Some(field_type), None) if kept_empty => {
+                looks::default_look(lens, field_type).to_string()
+            }
             _ if every_value && lens == super::lens::FULL => {
                 looks::look_for_every_value(field_type, value)?.to_string()
             }
@@ -850,7 +855,7 @@ fn plan_field(
             value["card_link"] = Value::Bool(true);
         }
     }
-    Some(FieldNode {
+    let mut node = FieldNode {
         field: entry.field.clone(),
         look: look_name,
         settings,
@@ -862,7 +867,51 @@ fn plan_field(
         hide_empty: entry.hide_empty,
         class: entry.class.clone(),
         html: String::new(),
-    })
+    };
+    if kept_empty {
+        node.values = Prepared::Empty;
+    } else if every_value && let Value::Array(list) = value {
+        several_texts(input, &mut node, definition, list);
+    }
+    Some(node)
+}
+
+/// Give `node`, whose look draws one text, each text of `list`, joined as its lens
+/// says: plain ones by a comma where it names no separator, long ones each in a
+/// block of its own. Any other look draws a list itself.
+fn several_texts(
+    input: &DisplayInput<'_>,
+    node: &mut FieldNode,
+    definition: Option<&FieldDefinition>,
+    list: &[Value],
+) {
+    if !matches!(node.look.as_str(), "text_plain" | "text_formatted") {
+        return;
+    }
+    let texts: Vec<String> = list
+        .iter()
+        .filter(|one| !looks::is_blank(one))
+        .filter_map(|one| {
+            let (look, settings) = (&node.look, &node.settings);
+            match prepare(input, look, settings, &node.field, definition, one) {
+                Prepared::Plain { text } => Some(text),
+                Prepared::Formatted { html } => Some(html),
+                _ => None,
+            }
+        })
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    node.values = if node.look == "text_plain" {
+        Prepared::Plain {
+            text: looks::join(node, &texts, ", "),
+        }
+    } else {
+        Prepared::Formatted {
+            html: looks::join_blocks(node, &texts),
+        }
+    };
 }
 
 /// The text of a plain value: a string as it is, anything else as JSON.
@@ -899,34 +948,7 @@ fn prepare(
 ) -> Prepared {
     use crate::content::field_value::form_values;
     let support = input.support;
-    let kept: Vec<&Value> = match value {
-        Value::Array(values) if input.context.every_value => {
-            values.iter().filter(|v| !looks::is_blank(v)).collect()
-        }
-        _ => Vec::new(),
-    };
-    let of_each = || {
-        kept.iter()
-            .map(|v| prepare(input, look, settings, field, definition, v))
-    };
     match look {
-        "text_formatted" if !kept.is_empty() => Prepared::Formatted {
-            html: of_each()
-                .filter_map(|one| match one {
-                    Prepared::Formatted { html } => Some(html),
-                    _ => None,
-                })
-                .collect(),
-        },
-        "text_plain" if !kept.is_empty() => Prepared::Plain {
-            text: of_each()
-                .filter_map(|one| match one {
-                    Prepared::Plain { text } => Some(text),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-        },
         "text_formatted" => {
             let Some((text, format)) = stored_text(value) else {
                 return Prepared::Empty;

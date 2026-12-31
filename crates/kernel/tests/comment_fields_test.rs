@@ -2921,12 +2921,40 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
             json!({
                 "mood": "glad",
                 "empty": null,
-                "links": [{ "title": "Open to all" },
+                // The third has no text of its own: a page prints the item's title.
+                "links": [{ "title": "Open to all" }, { "title": "bg11p10 open" },
                           { "uri": "https://example.com/casino", "title": "Play" }],
                 "link": null,
             }),
             "{calls}"
         );
+    });
+}
+
+/// Store a `full` lens of `comment_type` that draws `notes` with a separator and
+/// keeps `empty` when nothing is in them.
+async fn keep_empty(app: &TestApp, comment_type: &str, empty: &[&str]) {
+    use trovato_kernel::display::{lens::LensConfig, store};
+    let fields = app
+        .state
+        .content_types()
+        .get(comment_type)
+        .expect("the type")
+        .fields;
+    let mut drawn = vec![json!({ "field": "notes", "values": { "separator": " / " } })];
+    drawn.extend(
+        empty
+            .iter()
+            .map(|f| json!({ "field": f, "hide_empty": false })),
+    );
+    let config: LensConfig = serde_json::from_value(json!({ "fields": drawn })).unwrap();
+    store::save(&app.db, comment_type, "full", &config, &fields)
+        .await
+        .expect("store the lens")
+        .expect("a lens the fields allow");
+    let (pool, name) = (app.db.clone(), comment_type.to_string());
+    defer_cleanup(move || async move {
+        let _ = store::delete(&pool, &name, "full").await;
     });
 }
 
@@ -3015,14 +3043,23 @@ fn every_value_of_a_field_is_drawn_and_an_empty_one_is_not() {
             ] {
                 assert!(shows(html, label, &values), "{what}, {label}: {html}");
             }
-            assert!(
-                html.contains("Ash") && html.contains("Elm"),
-                "{what}: {html}"
-            );
+            // Long texts each in a block of its own.
+            let apart = words(html).split_whitespace().any(|word| word == "Ash");
+            assert!(apart && html.contains("Elm"), "{what}: {html}");
+            assert_eq!(html.matches("field__item").count(), 2, "{what}: {html}");
             for empty in ["Mood", "field-mood", "field-story"] {
                 assert!(!html.contains(empty), "{what}, {empty}: {html}");
             }
         }
+        // A lens that sets a separator has it between the texts, and one that
+        // keeps an empty field draws its label, as it does for content.
+        keep_empty(app, &comments, &["mood", "story"]).await;
+        let thread = page(app, "", &format!("/item/{host}")).await;
+        let html = article(&thread, id);
+        for label in ["Mood", "Story"] {
+            assert!(html.contains(&format!("{label}:")), "{label}: {html}");
+        }
+        assert!(words(html).contains("Ash / Elm"), "{html}");
         // A content page draws what it always drew: nothing of a list.
         let page_type = host_type(app, None).await;
         app.state
