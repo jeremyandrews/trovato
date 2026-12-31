@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -131,12 +132,13 @@ impl CommentService {
         input: UpdateComment,
         user: &UserContext,
     ) -> Result<Option<Comment>> {
-        let saved = self.update_with(id, input, None, None, user).await?;
+        let saved = self.update_with(id, input, None, None, None, user).await?;
         Ok(saved.map(|c| c.comment))
     }
 
-    /// [`Self::update`], with `fields` for those its type adds, queueing
-    /// `notice` in the update's transaction.
+    /// [`Self::update`], with `fields` for those its type adds, `shown` the links the
+    /// form showed that gives them (`None` when it is no form's), queueing `notice` in
+    /// the update's transaction.
     ///
     /// # Errors
     ///
@@ -146,11 +148,12 @@ impl CommentService {
         id: Uuid,
         input: UpdateComment,
         fields: CommentFields,
+        shown: Option<&Map<String, Value>>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
         self.items()?
-            .change_comment(id, input, fields, false, notice, user)
+            .change_comment(id, input, fields, shown, false, notice, user)
             .await
     }
 

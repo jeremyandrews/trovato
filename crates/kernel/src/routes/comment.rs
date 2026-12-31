@@ -101,7 +101,7 @@ pub(crate) async fn form_problems(
         Err(errors) => (None, errors),
     };
     let judged = match comment {
-        Some(id) => JudgedAs::Edit(id),
+        Some(id) => JudgedAs::Edit(id, fields.links()),
         None => JudgedAs::New(fields.item_type()),
     };
     let refused = state
@@ -1102,7 +1102,7 @@ async fn update_comment(
 
     let comment = state
         .comments()
-        .update_with(id, input, request.fields, None, &user_ctx)
+        .update_with(id, input, request.fields, None, None, &user_ctx)
         .await
         .map_err(|e| write_error(e, "update a comment"))?
         .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "Comment not found"))?;
@@ -2178,7 +2178,14 @@ async fn edit_submit(
     };
     match state
         .comments()
-        .update_with(id, input, values, None, &viewer)
+        .update_with(
+            id,
+            input,
+            values.clone(),
+            Some(fields.links()),
+            None,
+            &viewer,
+        )
         .await
     {
         Ok(Some(updated)) => {
@@ -2191,6 +2198,7 @@ async fn edit_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
+            fields.saved(&state, form_state, values).await;
             axum::response::Redirect::to(&format!(
                 "{}#comment-{id}",
                 with_query(

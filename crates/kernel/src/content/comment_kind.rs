@@ -153,8 +153,8 @@ pub struct CommentNotice<'a> {
 pub enum JudgedAs<'a> {
     /// A new comment of this type.
     New(&'a str),
-    /// An edit of this comment.
-    Edit(Uuid),
+    /// An edit of this comment, by a form that showed these links.
+    Edit(Uuid, &'a Map<String, Value>),
 }
 
 /// An edit of a comment: what is `None` stays as it is.
@@ -1778,12 +1778,13 @@ impl ItemService {
         judged: JudgedAs<'_>,
         user: &UserContext,
     ) -> Result<Option<super::InvalidFieldValues>> {
-        let (stored, of_type) = match judged {
-            JudgedAs::Edit(id) => (
+        let (stored, of_type, shown) = match judged {
+            JudgedAs::Edit(id, shown) => (
                 self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
                 COMMENT_TYPE,
+                Some(shown),
             ),
-            JudgedAs::New(item_type) => (None, item_type),
+            JudgedAs::New(item_type) => (None, item_type, None),
         };
         let item_type = stored.as_ref().map_or(of_type, |i| i.item_type.as_str());
         let title = normalize_subject(subject).unwrap_or_default();
@@ -1812,7 +1813,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Comment(user, extra.as_ref()),
+                LinkTargets::Comment(user, extra.as_ref(), shown),
             )
             .await;
         match checked {
@@ -2185,21 +2186,24 @@ impl ItemService {
         change: CommentChange,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
-        self.change_comment(id, change, None, true, None, user)
+        self.change_comment(id, change, None, None, true, None, user)
             .await
     }
 
     /// [`Self::update_comment`], queueing `notice` with it. With `ask` false it
-    /// decides no access: the caller has, or it is the site's own write.
+    /// decides no access: the caller has, or it is the site's own write. `shown` are the
+    /// links the form showed that gives `extra`, `None` when it is no form's.
     ///
     /// # Errors
     ///
     /// As [`Self::update_comment`].
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn change_comment(
         &self,
         id: Uuid,
         change: CommentChange,
         extra: CommentFields,
+        shown: Option<&Map<String, Value>>,
         ask: bool,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -2253,7 +2257,8 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        self.save_comment(&item, input, edited, sent.as_ref(), None, notice, user)
+        let sent = sent.as_ref();
+        self.save_comment(&item, input, edited, sent, shown, None, notice, user)
             .await
     }
 
@@ -2336,7 +2341,7 @@ impl ItemService {
             Some(fields)
         };
         if self
-            .save_comment(&item, input, edited, sent, expected, None, user)
+            .save_comment(&item, input, edited, sent, None, expected, None, user)
             .await?
             .is_none()
         {
@@ -2384,7 +2389,8 @@ impl ItemService {
     /// status changes. `edited` makes the new fields of the stored ones, or
     /// `None` when they stay: asked for the check, and again of the locked row,
     /// so an edit builds on what another has just stored. `sent` is what `user` sent
-    /// for the fields, before the links they are not shown were put back.
+    /// for the fields, before the links they are not shown were put back, and `shown` the
+    /// links the form showed them.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn save_comment(
         &self,
@@ -2392,6 +2398,7 @@ impl ItemService {
         mut input: UpdateItem,
         edited: impl Fn(&Value) -> Option<Value>,
         sent: Option<&Map<String, Value>>,
+        shown: Option<&Map<String, Value>>,
         expected: Option<Uuid>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -2420,7 +2427,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Comment(user, sent),
+                LinkTargets::Comment(user, sent, shown),
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);

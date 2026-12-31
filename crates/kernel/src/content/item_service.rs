@@ -5420,7 +5420,8 @@ impl ItemService {
         let (definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
         let mut seen = previous.map(std::borrow::Cow::Borrowed);
-        if let (LinkTargets::Comment(writer, sent), Some(stored)) = (links, previous) {
+        if let (LinkTargets::Comment(writer, sent, shown), Some(stored)) = (links, previous) {
+            type_rules.shown = shown.cloned().unwrap_or_default();
             // Not held while the decision takes one of its own.
             drop(conn);
             let hidden =
@@ -5440,7 +5441,7 @@ impl ItemService {
         // Decided before the check, which then answers for them as for ids that
         // name nothing, with whatever else it refuses.
         let (conn, unseen) = match links {
-            LinkTargets::Now(Some(writer)) | LinkTargets::Comment(writer, _)
+            LinkTargets::Now(Some(writer)) | LinkTargets::Comment(writer, ..)
                 if crate::content::media_field::ids_in(fields, &definitions)
                     .next()
                     .is_some() =>

@@ -4198,6 +4198,282 @@ fn a_link_shown_only_after_the_form_was_drawn_is_not_cleared_by_it() {
     });
 }
 
+/// What the form `form_id` drawn as `drawn` posts by itself, with the token of the same
+/// form in `html`: a token is good for one submission, and a session keeps few.
+fn renewed(drawn: &str, html: &str, form_id: &str) -> String {
+    let fresh = common::form_fields(html, form_id);
+    let kept = drawn.split('&').filter(|pair| !pair.starts_with("_token="));
+    let token = fresh.split('&').filter(|pair| pair.starts_with("_token="));
+    kept.chain(token).collect::<Vec<_>>().join("&")
+}
+
+/// What a save by either edit form does to a Link, by every case there is. The form was
+/// drawn showing the link A to an item, or none (none was stored, or its item was
+/// hidden); since then the comment came to hold none, A or another link B; and the items
+/// of both are open to the writer, hidden from them or gone. Every save succeeds and
+/// stores the rest of the form. What the comment then holds in the field:
+///
+/// | drawn | posted                             | stored after the save               |
+/// |-------|------------------------------------|-------------------------------------|
+/// | none  | untouched                          | what it held                        |
+/// | none  | no address, a text, the box ticked | what it held                        |
+/// | none  | no address, the box ticked         | what it held                        |
+/// | A     | untouched                          | what it held                        |
+/// | A     | another text                       | A with that text, always            |
+/// | A     | emptied                            | none if it held A and A is open,    |
+/// |       |                                    | else what it held                   |
+/// | any   | a new address                      | the new address                     |
+/// | any   | a new address, then the field is   | what it held                        |
+/// |       | hidden by its condition            |                                     |
+///
+/// While the items are hidden or gone, nothing the writer is answered, by the save or by
+/// the form drawn again with an error, differs by which of the two it is or by what the
+/// comment holds.
+#[test]
+fn a_link_is_saved_right_whatever_the_edit_form_showed_and_the_comment_holds() {
+    run_test(async {
+        let app = shared_app().await;
+        let more = ["administer comments", "access administration"];
+        let s = Linked::new(app, json!([]), &more).await;
+        // The link is asked for while there is no reason.
+        let mut see = json!({ "field_name": "see", "field_type": "Link", "label": "See",
+                              "required": false, "cardinality": 1, "settings": {} });
+        see["settings"]["visible_when"] = json!({ "field": "why", "equals": "" });
+        let fields = [see, text("note", "Note"), text("why", "Why")];
+        let types = app.state.content_types();
+        types
+            .replace(&s.comments, &s.comments, None, comment_settings(&fields))
+            .await
+            .expect("the condition");
+        let other = host_of(app, &host_type(app, None).await, "bg11p10 other").await;
+        let items = app.state.items();
+        let open = async |status: i16| {
+            s.publish(app, status).await;
+            let status = serde_json::from_value(json!({ "status": status })).unwrap();
+            items.update(other, status, &admin()).await.unwrap();
+        };
+        let a = s.link.clone();
+        let b = json!({ "target_item": other, "title": "Newer" });
+        let address = format!("/item/{}", s.shut);
+        let fresh = "https://example.com/mine";
+        let holding = |link: &Value| match link {
+            Value::Null => json!({}),
+            link => json!({ "see": link }),
+        };
+        let post = async |uri: &str, sent: String, pairs: &[(&str, &str)]| {
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+                .body(Body::from(encoded(sent, pairs)))
+                .unwrap();
+            send(app, &s.cookies, request).await
+        };
+
+        let token = regex::Regex::new("<meta name=\"csrf-token\"[^>]*>").unwrap();
+
+        // Every form is drawn first, one for each case.
+        let mut cases = Vec::new();
+        for (path, form) in [
+            (format!("/comment/{}/edit", s.comment), "comment_edit"),
+            (
+                format!("/admin/content/comments/{}/edit", s.comment),
+                "comment_edit_form",
+            ),
+        ] {
+            for shown in [false, true] {
+                for held in [&Value::Null, &a, &b] {
+                    // Shown none: there was none, or the one there is was hidden.
+                    open(i16::from(shown)).await;
+                    s.hold(app, holding(if shown { &a } else { held })).await;
+                    for seen in ["open", "hidden", "gone"] {
+                        for posted in ["untouched", "text", "emptied", "new", "condition"] {
+                            let html = page(app, &s.cookies, &path).await;
+                            assert_eq!(html.contains(&s.shut.to_string()), shown, "{html}");
+                            assert!(!html.contains(&other.to_string()), "{html}");
+                            let drawn = common::form_fields(&html, form);
+                            cases.push((path.clone(), form, shown, held, seen, posted, drawn));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut wrong = Vec::new();
+        // What a writer who may open neither item was answered, by what they did.
+        let mut told: Vec<(String, String, [String; 2])> = Vec::new();
+        let long = "x".repeat(400);
+        for now in ["open", "hidden", "gone"] {
+            match now {
+                "open" => open(1).await,
+                "hidden" => open(0).await,
+                _ => {
+                    for id in [s.shut, other] {
+                        assert!(items.delete(id, &admin()).await.unwrap());
+                    }
+                }
+            }
+            for (path, form, shown, held, seen, posted, fields) in &cases {
+                if *seen != now {
+                    continue;
+                }
+                let drawn = if *shown {
+                    (address.as_str(), "Merger with Acme")
+                } else {
+                    ("", "")
+                };
+                let (see, title, tab) = match (*posted, *shown) {
+                    ("untouched", _) => (drawn.0, drawn.1, false),
+                    ("text", _) => (drawn.0, "Another text", !shown),
+                    ("emptied", _) => ("", "", !shown),
+                    _ => (fresh, "Mine", false),
+                };
+                let why = if *posted == "condition" { "hide" } else { "" };
+                let mut pairs = vec![
+                    ("body", "said"),
+                    ("note", "n"),
+                    ("why", why),
+                    ("see", see),
+                    ("see_title", title),
+                    ("status", "1"),
+                ];
+                if tab {
+                    pairs.push(("see_new_tab", "1"));
+                }
+                let expected = match (*posted, *shown) {
+                    ("text", true) => &json!({ "target_item": s.shut, "title": "Another text" }),
+                    ("emptied", true) if now == "open" && **held == a => &Value::Null,
+                    ("new", _) => &json!({ "uri": fresh, "title": "Mine" }),
+                    _ => *held,
+                };
+
+                let case = format!("{form}, shown {shown}, {posted}");
+                s.hold(app, holding(held)).await;
+                let mut html = page(app, &s.cookies, path).await;
+                let mut told_again = String::new();
+                if now != "open" {
+                    let mut refused = pairs.clone();
+                    refused.push(("subject", &long));
+                    html = post(path, renewed(fields, &html, form), &refused)
+                        .await
+                        .html;
+                    assert!(common::form_in(&html, form).is_some(), "{html}");
+                    told_again = token.replace(&settled(&html, &[]), "").into_owned();
+                }
+                let answer = post(path, renewed(fields, &html, form), &pairs).await;
+                let after = s.fields(app).await;
+                if answer.status != StatusCode::SEE_OTHER
+                    || after["note"] != json!("n")
+                    || after["see"] != *expected
+                {
+                    wrong.push(format!(
+                        "{case}, holds {held}, {now}: {} {after}",
+                        answer.status
+                    ));
+                }
+                if now != "open" {
+                    let saved = format!("{} {} {}", answer.status, answer.location, answer.html);
+                    let answers = [told_again, saved];
+                    match told.iter().find(|(like, ..)| *like == case) {
+                        None => told.push((case, format!("{held}, {now}"), answers)),
+                        Some((_, first, like)) if *like != answers => {
+                            let lines = answers.iter().flat_map(|a| a.lines());
+                            let mut like = like.iter().flat_map(|a| a.lines());
+                            let line = lines.zip(&mut like).find(|(line, like)| line != like);
+                            wrong.push(format!(
+                                "{case}: {held}, {now} is not answered as {first}: {line:?}"
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// An edit form posted again after its save is compared with what it was saved with: the
+/// link it first showed can be set again, and the same page sent twice changes nothing
+/// more, also when the item was hidden in between or somebody else has stored a link.
+#[test]
+fn an_edit_form_posted_twice_is_compared_with_its_last_save() {
+    run_test(async {
+        let app = shared_app().await;
+        let more = ["administer comments", "access administration"];
+        let s = Linked::new(app, json!([]), &more).await;
+        let address = format!("/item/{}", s.shut);
+        let newer = json!({ "uri": "https://example.com/", "title": "Newer" });
+        let mut wrong = Vec::new();
+        for (path, form) in [
+            (format!("/comment/{}/edit", s.comment), "comment_edit"),
+            (
+                format!("/admin/content/comments/{}/edit", s.comment),
+                "comment_edit_form",
+            ),
+        ] {
+            let draw = async || {
+                s.publish(app, 1).await;
+                s.hold(app, json!({ "see": s.link })).await;
+                common::form_fields(&page(app, &s.cookies, &path).await, form)
+            };
+            let save = async |drawn: &str, see: &str, title: &str| {
+                let pairs = [
+                    ("body", "said"),
+                    ("see", see),
+                    ("see_title", title),
+                    ("status", "1"),
+                ];
+                let html = page(app, &s.cookies, &path).await;
+                let request = Request::post(&path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+                    .body(Body::from(encoded(renewed(drawn, &html, form), &pairs)))
+                    .unwrap();
+                let answer = send(app, &s.cookies, request).await;
+                assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+                s.fields(app).await["see"].clone()
+            };
+            let mine = ("https://example.com/mine", "Mine");
+
+            // Another link, and back to the first.
+            let drawn = draw().await;
+            save(&drawn, mine.0, mine.1).await;
+            let back = save(&drawn, &address, "Merger with Acme").await;
+            if back["title"] != s.link["title"] {
+                wrong.push(format!("{form}, set again: {back}"));
+            }
+            assert_eq!(save(&drawn, "", "").await, Value::Null);
+            // Emptied, and back to the first.
+            let drawn = draw().await;
+            assert_eq!(save(&drawn, "", "").await, Value::Null);
+            let back = save(&drawn, &address, "Merger with Acme").await;
+            if back["title"] != s.link["title"] {
+                wrong.push(format!("{form}, set again after none: {back}"));
+            }
+            // The same page twice, with a save by somebody else between.
+            for (see, title) in [mine, ("", ""), (address.as_str(), "Another text")] {
+                let drawn = draw().await;
+                save(&drawn, see, title).await;
+                s.hold(app, json!({ "see": newer })).await;
+                let twice = save(&drawn, see, title).await;
+                if twice != newer {
+                    wrong.push(format!("{form}, {see} {title} twice: {twice}"));
+                }
+            }
+            // The item was hidden before the first of two.
+            let drawn = draw().await;
+            s.publish(app, 0).await;
+            for time in ["once", "twice"] {
+                let now = save(&drawn, &address, "Another text").await;
+                if now != json!({ "target_item": s.shut, "title": "Another text" }) {
+                    wrong.push(format!("{form}, hidden, {time}: {now}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
 /// No answer to a save says that a comment holds a link its writer may not open: the
 /// rules across fields judge what the writer sees, and the link sent as it is stored is
 /// a guess like any other. A comment such a rule would refuse as it is stays editable.
@@ -4804,8 +5080,8 @@ fn a_form_whose_state_was_not_read_clears_no_link() {
                     assert!(common::form_in(&html, form).is_some(), "{html}");
                     let see = html.split("name=\"see\"").nth(1);
                     let see = see.and_then(|rest| rest.split('>').next());
-                    if see.is_some_and(|input| !input.contains("disabled")) {
-                        lost.push(format!("{form} offers the field"));
+                    if !see.is_some_and(|input| input.contains("disabled")) {
+                        lost.push(format!("{form} does not show the field alone: {see:?}"));
                     }
                 }
                 let answer = post(uri, form, &html, &pairs).await;

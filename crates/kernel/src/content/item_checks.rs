@@ -174,9 +174,11 @@ pub(crate) enum LinkTargets<'a> {
     /// for a comment written from a subject and a body, which name no media.
     Now(Option<&'a crate::tap::UserContext>),
     /// As `Now`, for a comment, with the fields this writer sent: a stored link they
-    /// are not shown is judged as missing, and one they sent as new.
+    /// are not shown is judged as missing, and one they sent as new; and with the links
+    /// their form showed ([`TypeRules::shown`]).
     Comment(
         &'a crate::tap::UserContext,
+        Option<&'a serde_json::Map<String, Value>>,
         Option<&'a serde_json::Map<String, Value>>,
     ),
     /// By the caller, once everything it writes is stored: an import, whose
@@ -210,7 +212,11 @@ async fn check_values_in(
         kinds,
     );
     if let Some(unseen) = unseen {
-        let targets = field_values::link_targets(fields, definitions, previous);
+        let mut targets = field_values::link_targets(fields, definitions, previous);
+        targets.retain(|t| {
+            let shown = type_rules.shown.get(&t.field);
+            shown.and_then(super::field_value::link_target) != Some(t.item)
+        });
         errors.extend(
             field_values::check_link_targets(conn, &targets, &Default::default(), unseen).await?,
         );

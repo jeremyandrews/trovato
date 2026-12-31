@@ -193,12 +193,15 @@ A site may give comments fields of its own
   link. So does a link to an item that is gone. An empty value for a link field in
   which its writer is shown nothing is taken as not sent, whether a link is there or
   not, so the answer is the same and the stored comment keeps what it has by the time
-  it is written. A form remembers the links it showed, and one that comes back as it
-  was shown, or empty where none was, is no change, whoever may open the item by then:
-  a link to an item never becomes the item's address. A link somebody else stores while
-  a save waits stays, unless the save has a new one of its own. No answer tells of the link: the rules across fields judge
-  the comment as its writer sees it, and the link sent as it is stored is a value like
-  any other.
+  it is written. A form remembers the links it showed, or was last saved with, and one
+  that comes back as it was, or empty where none was, is no change, whoever may open the
+  item by then: a link to an item never becomes the item's address. A field emptied in
+  the form takes away the link it showed and no other, a new text for that link is saved
+  alike whether its item is hidden by then or gone, and a field its condition hides is
+  not written. A link somebody else stores while a save waits stays, unless the save has
+  a new one of its own. No answer tells of the link: the rules across fields judge the
+  comment as its writer sees it, and the link sent as it is stored is a value like any
+  other.
 - A name a comment type has ever used for a `Link` is never another kind of field on
   that type, whatever its comments hold. The table `comment_link_name` remembers the
   names, and a trigger on the types writes and reads it, so the field screens, a

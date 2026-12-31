@@ -47,7 +47,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::warn;
 use trovato_sdk::types::{CompareOp, CompareRule, FieldDefinition, FieldType, Rule, RuleCondition};
 
@@ -248,6 +248,9 @@ pub struct TypeRules {
     pub unseen: Vec<String>,
     /// Those of `unseen` the write keeps, not having been sent a value for them.
     pub kept: Vec<String>,
+    /// The links the form of the write showed, by field: one to the same item is not
+    /// looked up again, so the answer does not tell a hidden item from one that is gone.
+    pub shown: Map<String, Value>,
 }
 
 impl TypeRules {
@@ -289,6 +292,7 @@ impl TypeRules {
                 .to_string(),
             unseen: Vec::new(),
             kept: Vec::new(),
+            shown: Map::new(),
         }
     }
 

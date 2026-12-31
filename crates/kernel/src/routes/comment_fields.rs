@@ -20,7 +20,7 @@ use crate::content::comment_fields;
 use crate::content::comment_kind::{CommentFields, CommentItem};
 use crate::content::field_value::{form_link_new_tab, form_link_title, form_text, is_truthy};
 use crate::content::submission::{
-    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+    PostedForm, build_item_fields_with_kinds, is_visible, permitted_text_formats,
 };
 use crate::display::{lens, link_targets, listing};
 use crate::form::{Form, FormElement, FormState, ValidationError};
@@ -265,12 +265,19 @@ impl FieldForm {
     /// compared with what the form showed, not with what is stored now, so a typed
     /// guess is answered alike whatever is there.
     fn as_drawn(&self, field: &FieldDefinition, posted: &PostedForm) -> bool {
+        let (Some(stored), FieldType::Link) = (&self.stored, &field.field_type) else {
+            return false;
+        };
         let name = &field.field_name;
         let shown = self.links.get(name);
         let text = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
-        self.stored.is_some()
-            && matches!(field.field_type, FieldType::Link)
-            && text(name) == form_text(&field.field_type, shown).trim()
+        let (address, drawn) = (text(name), form_text(&field.field_type, shown));
+        // No address is no link, whatever else is said of it, and takes away only the
+        // one that was shown.
+        if address.is_empty() {
+            return drawn.trim().is_empty() || stored.get(name) != shown;
+        }
+        address == drawn.trim()
             && text(&format!("{name}_title")) == form_link_title(shown).trim()
             && posted
                 .get(&format!("{name}_new_tab"))
@@ -278,9 +285,40 @@ impl FieldForm {
                 == form_link_new_tab(shown)
     }
 
+    /// The links the edit form shows, or showed when it was drawn: a save that changes
+    /// the text alone of one leaves it a link to its item, whatever became of that.
+    pub(crate) fn links(&self) -> &Map<String, Value> {
+        &self.links
+    }
+
+    /// Remember that the form in `drawn` was saved with `values` ([`Self::read`]): posted
+    /// again, it is compared with the links it was saved with.
+    pub(crate) async fn saved(self, state: &AppState, mut drawn: FormState, values: CommentFields) {
+        let (Some(definition), Some(values)) = (&self.definition, values) else {
+            return;
+        };
+        let mut links = self.links.clone();
+        for name in link_targets::link_fields(&definition.fields) {
+            match values.get(name) {
+                Some(Value::Null) => links.remove(name),
+                Some(value) => links.insert(name.to_string(), value.clone()),
+                None => None,
+            };
+        }
+        if links == self.links {
+            return;
+        }
+        drawn.extra.insert(LINKS.to_string(), Value::Object(links));
+        let kept = state.forms().save_state(&drawn.form_build_id, &drawn).await;
+        if let Err(e) = kept {
+            tracing::error!(error = %e, "failed to keep the links a comment form was saved with");
+        }
+    }
+
     /// The value `posted` gives each field the form offered to be filled in, a
     /// null for one left empty. A value for any other field is not read, as on
-    /// an item's form, nor a link left as it was drawn ([`Self::as_drawn`]).
+    /// an item's form, nor one its condition hides, nor a link left as it was drawn
+    /// ([`Self::as_drawn`]).
     ///
     /// # Errors
     ///
@@ -291,7 +329,7 @@ impl FieldForm {
         viewer: &UserContext,
         posted: &PostedForm,
     ) -> Result<CommentFields, Vec<ValidationError>> {
-        let Some(definition) = &self.definition else {
+        let Some(mut definition) = self.definition.clone() else {
             return Ok(None);
         };
         // The fields as the form was built: one that is on the type since then
@@ -300,7 +338,6 @@ impl FieldForm {
         let offered: Vec<String> = definition
             .fields
             .iter()
-            .filter(|field| !self.as_drawn(field, posted))
             .map(|f| f.field_name.clone())
             .filter(|name| offered(self.drawn.as_ref(), name))
             .filter(|name| self.modes.get(name) == Some(&FieldMode::Editable))
@@ -311,17 +348,29 @@ impl FieldForm {
         if let Some(stored) = &mut stored {
             stored.extend(self.links.clone());
         }
+        definition
+            .fields
+            .retain(|field| !self.as_drawn(field, posted));
+        let shown = |f: &&FieldDefinition| {
+            offered.contains(&f.field_name)
+                && is_visible(f, &definition, stored.as_ref(), &offered, Some(posted))
+        };
+        let sent: Vec<String> = definition
+            .fields
+            .iter()
+            .filter(shown)
+            .map(|f| f.field_name.clone())
+            .collect();
         let mut built = build_item_fields_with_kinds(
             stored.as_ref(),
-            definition,
+            &definition,
             &offered,
             posted,
             &permitted_text_formats(viewer),
             state.field_kinds(),
         )?;
         Ok(Some(
-            offered
-                .into_iter()
+            sent.into_iter()
                 .map(|name| {
                     let value = built.remove(&name).unwrap_or(Value::Null);
                     (name, value)

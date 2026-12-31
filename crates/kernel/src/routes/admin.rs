@@ -1273,9 +1273,11 @@ async fn edit_comment_submit(
 
     // Approving out of the queue notifies the content author; re-saving an
     // already published comment does not.
-    match update_comment_notifying(&state, id, input, extra, &user_ctx).await {
+    let shown = Some(fields.links());
+    match update_comment_notifying(&state, id, input, extra.clone(), shown, &user_ctx).await {
         Ok(Some(_)) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
+            fields.saved(&state, form_state, extra).await;
             Redirect::to("/admin/content/comments").into_response()
         }
         Ok(None) => render_not_found(),
@@ -1312,6 +1314,7 @@ async fn update_comment_notifying(
     id: uuid::Uuid,
     input: UpdateComment,
     fields: crate::content::comment_kind::CommentFields,
+    shown: Option<&serde_json::Map<String, serde_json::Value>>,
     user_ctx: &crate::tap::UserContext,
 ) -> anyhow::Result<Option<Comment>> {
     use crate::routes::comment::{
@@ -1348,7 +1351,7 @@ async fn update_comment_notifying(
     };
     let saved = state
         .comments()
-        .update_with(id, input, fields, notice, user_ctx)
+        .update_with(id, input, fields, shown, notice, user_ctx)
         .await?;
     Ok(saved.map(|c| c.comment))
 }
@@ -1391,7 +1394,7 @@ async fn set_comment_status(
         subject: None,
     };
 
-    match update_comment_notifying(state, id, input, None, &user_ctx).await {
+    match update_comment_notifying(state, id, input, None, None, &user_ctx).await {
         Ok(Some(_)) => {
             admin_form::submitted(state, &user, &form_state, posted).await;
             Redirect::to("/admin/content/comments").into_response()
