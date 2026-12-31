@@ -1311,11 +1311,20 @@ impl ItemService {
 
     /// What an item's audit row says about it.
     fn audit_details(item: &Item) -> serde_json::Value {
-        serde_json::json!({
-            "title": item.title,
+        let mut details = serde_json::json!({
             "type": item.item_type,
             "status": item.status,
-        })
+        });
+        Self::audit_title(&mut details, item.kind, &item.title);
+        details
+    }
+
+    /// Say the title of an item of `kind` in its audit row. A profile's is the
+    /// person's own words, which not everyone who reads the row may see.
+    fn audit_title(details: &mut serde_json::Value, kind: i16, title: &str) {
+        if kind != PROFILE_CODE {
+            details["title"] = title.into();
+        }
     }
 
     /// The registry saved pages are validated against.
@@ -3989,13 +3998,11 @@ impl ItemService {
             .translation
             .clone()
             .context("the saved translation was not stored")?;
-        self.audit(
-            "translate",
-            row.item_id,
-            Some(user),
-            serde_json::json!({ "language": row.language, "title": row.title }),
-        )
-        .await;
+        let mut details = serde_json::json!({ "language": row.language });
+        let kind = original.map_or(PROFILE_CODE, |original| original.kind);
+        Self::audit_title(&mut details, kind, &row.title);
+        self.audit("translate", row.item_id, Some(user), details)
+            .await;
         Ok((row, written))
     }
 
@@ -9325,13 +9332,10 @@ impl ItemService {
         // write that touches this item.
         self.invalidate(item_id);
         info!(item_id = %item_id, revision_id = %revision_id, "revision deleted");
-        self.audit(
-            "delete_revision",
-            item_id,
-            Some(user),
-            serde_json::json!({ "revision_id": revision_id, "title": item.title }),
-        )
-        .await;
+        let mut details = serde_json::json!({ "revision_id": revision_id });
+        Self::audit_title(&mut details, item.kind, &item.title);
+        self.audit("delete_revision", item_id, Some(user), details)
+            .await;
         Ok(())
     }
 

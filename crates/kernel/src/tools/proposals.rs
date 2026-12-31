@@ -24,6 +24,7 @@ use super::definition::Effect;
 use super::error::ToolError;
 use super::invoke::{Origin, declared_descriptor_of, invoke_origin, resolve_user};
 use super::principal::{Channel, Credential, Mode, Principal};
+use crate::access::profile::ADMINISTER_USERS;
 use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -117,6 +118,20 @@ pub struct Proposal {
     pub conversation_id: Option<Uuid>,
     pub scope: Option<String>,
     pub scope_id: Option<String>,
+    /// Whether it would change a person's profile, whose values others may not see.
+    #[serde(skip)]
+    pub of_profile: bool,
+}
+
+/// Whether the proposal `p` is about a profile, or a translation of one, by the
+/// `id` it names.
+macro_rules! of_profile {
+    () => {
+        "EXISTS (SELECT 1 FROM item i WHERE i.id = CASE WHEN p.input ->> 'id' \
+             ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' THEN (p.input ->> 'id')::uuid END \
+         AND (i.kind = 4 OR (i.kind = 8 AND EXISTS (SELECT 1 FROM item o \
+              WHERE o.id = i.host_id AND o.kind = 4))))"
+    };
 }
 
 /// `SELECT <columns> FROM tool_proposal p JOIN users u ON u.id = p.user_id` and
@@ -127,7 +142,9 @@ macro_rules! select_proposal {
             "SELECT p.id, p.tool, p.input, p.user_id, u.name AS requester, p.credential_id, \
              p.credential_kind, p.channel, p.summary, p.details, p.effect, p.state, p.outcome, \
              p.created, p.decided_by, p.decided_at, p.expires, p.claimed_at, p.conversation_id, \
-             p.scope, p.scope_id FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
+             p.scope, p.scope_id, ",
+            of_profile!(),
+            " AS of_profile FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
             $tail
         )
     };
@@ -174,6 +191,8 @@ impl Proposal {
     /// Whether `viewer` may see, apply and reject this proposal: the person
     /// who asked, or anyone holding [`REVIEW_PERMISSION`]. An Assistant
     /// proposal belongs to its conversation's owner alone.
+    /// One about a profile is reviewed by who administers accounts, whom alone the
+    /// profile's values are for besides the person.
     pub fn reviewable_by(&self, viewer: &UserContext) -> bool {
         if !viewer.authenticated {
             return false;
@@ -181,7 +200,9 @@ impl Proposal {
         if self.user_id == viewer.id {
             return true;
         }
-        self.conversation_id.is_none() && viewer.can(REVIEW_PERMISSION)
+        self.conversation_id.is_none()
+            && viewer.can(REVIEW_PERMISSION)
+            && (!self.of_profile || viewer.can(ADMINISTER_USERS))
     }
 }
 
@@ -312,11 +333,15 @@ pub struct Filter {
 /// The listing's `WHERE`, as one static string.
 macro_rules! proposal_filter {
     () => {
-        "WHERE ($1::text IS NULL OR p.state = $1) \
+        concat!(
+            "WHERE ($1::text IS NULL OR p.state = $1) \
          AND ($2::text IS NULL OR p.tool = $2) \
          AND ($3::text IS NULL OR p.channel = $3) \
          AND ($4::text IS NULL OR u.name ILIKE '%' || $4 || '%') \
-         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL))/*TENANT*/"
+         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL AND ($7 OR NOT ",
+            of_profile!(),
+            ")))/*TENANT*/"
+        )
     };
 }
 
@@ -341,13 +366,14 @@ pub async fn list(
     .bind(&filter.requester)
     .bind(viewer.id)
     .bind(all)
+    .bind(viewer.can(ADMINISTER_USERS))
     .fetch_one(pool)
     .await
     .context("failed to count proposals")?;
     let rows = sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(concat!(
         select_proposal!(""),
         proposal_filter!(),
-        " ORDER BY p.created DESC, p.id DESC LIMIT $7 OFFSET $8"
+        " ORDER BY p.created DESC, p.id DESC LIMIT $8 OFFSET $9"
     ))))
     .bind(&filter.state)
     .bind(&filter.tool)
@@ -355,6 +381,7 @@ pub async fn list(
     .bind(&filter.requester)
     .bind(viewer.id)
     .bind(all)
+    .bind(viewer.can(ADMINISTER_USERS))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -370,13 +397,15 @@ pub async fn list(
 ///
 /// A database failure.
 pub async fn tool_names(pool: &PgPool, viewer: &UserContext) -> Result<Vec<String>> {
-    sqlx::query_scalar(AssertSqlSafe(scoped(
+    sqlx::query_scalar(AssertSqlSafe(scoped(concat!(
         "SELECT DISTINCT p.tool FROM tool_proposal p \
-         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL))/*TENANT*/ \
-         ORDER BY p.tool LIMIT 500",
-    )))
+         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL AND ($3 OR NOT ",
+        of_profile!(),
+        ")))/*TENANT*/ ORDER BY p.tool LIMIT 500",
+    ))))
     .bind(viewer.id)
     .bind(viewer.can(REVIEW_PERMISSION))
+    .bind(viewer.can(ADMINISTER_USERS))
     .fetch_all(pool)
     .await
     .context("failed to list the proposals' tools")

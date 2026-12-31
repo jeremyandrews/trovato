@@ -820,3 +820,70 @@ fn the_tool_filter_offers_and_finds_a_plugin_tool() {
         );
     });
 }
+
+fn page_of(path: &str) -> Request<Body> {
+    Request::builder().uri(path).body(Body::empty()).unwrap()
+}
+
+/// What a person asked to write in their own profile is shown to them and to who
+/// administers accounts, not to everyone who may apply proposals: not in the
+/// list, its count or its filter, nor by address.
+#[test]
+fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
+    run_test(async {
+        let app = shared_app().await;
+        let (person, _) = common::user_holding(app, "prop_profile", &["access content"]).await;
+        let (_, reviewer) = common::user_holding(
+            app,
+            "prop_reviewer",
+            &[
+                "access content",
+                "access administration pages",
+                "apply proposals",
+            ],
+        )
+        .await;
+        let a = actors(app).await;
+        cleanup_for(app, person);
+        let mut conn = app.db.acquire().await.unwrap();
+        trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
+            .await
+            .unwrap();
+        drop(conn);
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(person)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let secret = format!("words{}", Uuid::now_v7().simple());
+        // The id as a caller may write it.
+        for id in [profile.to_string(), profile.to_string().to_uppercase()] {
+            let asked = json!({"id": id, "language": "it", "title": secret, "fields": {}});
+            mcp_proposal(app, person, "item_translation_save", asked).await;
+        }
+        let made: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE user_id = $1 ORDER BY id")
+                .bind(person)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(made.len(), 2);
+        let requester: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(person)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let list = format!("/admin/proposals?requester={requester}");
+        for (cookies, sees) in [(&reviewer, false), (&a.admin_cookies, true)] {
+            let page = body_text(app.request_with_cookies(page_of(&list), cookies).await).await;
+            assert_eq!(page.contains(&secret), sees, "the list: {sees}");
+            for id in &made {
+                let request = page_of(&format!("/admin/proposals/{id}"));
+                let one = app.request_with_cookies(request, cookies).await;
+                assert_eq!(one.status() == StatusCode::OK, sees, "{id}");
+                assert_eq!(body_text(one).await.contains(&secret), sees, "{id}");
+            }
+        }
+    });
+}

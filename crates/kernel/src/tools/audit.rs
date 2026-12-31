@@ -14,6 +14,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::content::kind::PROFILE_TYPE;
 use crate::models::SiteConfig;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::services::audit::{acting, bind_actor, sweep_network_actors};
@@ -168,6 +169,46 @@ fn bare(input: &Value, names: &HashSet<&str>, user: Option<Uuid>) -> Value {
     }
 }
 
+/// Every id `value` holds, at any depth.
+fn ids_in(value: &Value, ids: &mut Vec<Uuid>) {
+    match value {
+        Value::String(text) => ids.extend(Uuid::parse_str(text)),
+        Value::Array(values) => values.iter().for_each(|v| ids_in(v, ids)),
+        Value::Object(map) => map.values().for_each(|v| ids_in(v, ids)),
+        _ => {}
+    }
+}
+
+/// `input` as the row of a call about a person's profile keeps it: which item and
+/// language, and nothing that was written. A profile's values are for the person
+/// and who administers accounts, and a row is read by others.
+fn of_profile(input: &Value) -> Value {
+    let Value::Object(map) = input else {
+        return input.clone();
+    };
+    let kept = |key: &str, value: &Value| match value {
+        Value::String(text) => key == "language" || Uuid::parse_str(text).is_ok(),
+        _ => false,
+    };
+    map.iter()
+        .map(|(key, value)| {
+            let value = if kept(key, value) {
+                value.clone()
+            } else {
+                Value::String(REDACTED.to_string())
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// Whether `input` asks for an item of the type of profiles, whatever its id.
+fn names_profile_type(input: &Value) -> bool {
+    ["content_type", "item_type", "type"]
+        .iter()
+        .any(|key| input.get(key).and_then(Value::as_str) == Some(PROFILE_TYPE))
+}
+
 /// One row to write.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -190,6 +231,9 @@ pub struct Record {
 /// credential or proposal, and of a tool nobody has not the name it was called
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
+/// A call that names a profile, or a translation of one, keeps no value it was
+/// given, for any reader (`of_profile`).
+///
 /// # Errors
 ///
 /// A database failure.
@@ -203,13 +247,24 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     } else {
         record.input
     };
+    let mut named = Vec::new();
+    ids_in(&full, &mut named);
+    let (full, bare) = if names_profile_type(&full) {
+        (of_profile(&full), of_profile(&bare))
+    } else {
+        (full, bare)
+    };
+    let (full_of_profile, bare_of_profile) = (of_profile(&full), of_profile(&bare));
     bind_actor(
         concat!(
             acting!(),
-            ", actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
+            ", about AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM item i WHERE i.id = ANY($17) \
+                 AND (i.kind = 4 OR (i.kind = 8 AND EXISTS (SELECT 1 FROM item o \
+                      WHERE o.id = i.host_id AND o.kind = 4)))) AS profile) \
+             , actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
                  details, credential_id, oauth_client_id, proposal_id) \
-               SELECT $1, $2, $3, $6::text, $12, $9::uuid, $11::text, $14::uuid \
-               FROM person WHERE network) \
+               SELECT $1, $2, $3, $6::text, CASE WHEN about.profile THEN $18::jsonb ELSE $12::jsonb END, $9::uuid, $11::text, $14::uuid \
+               FROM person, about WHERE network) \
              INSERT INTO tool_invocation (id, tenant_id, by_network, created, tool, effect, \
                  channel, user_id, credential_id, credential_kind, oauth_client_id, input, \
                  outcome, proposal_id, duration_ms) \
@@ -219,9 +274,10 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
                     CASE WHEN NOT network AND NOT stranger THEN $3 END, \
                     CASE WHEN NOT network THEN $9::uuid END, $10, \
                     CASE WHEN NOT network THEN $11::text END, \
-                    CASE WHEN network THEN $16 ELSE $12 END, $13, \
+                    CASE WHEN network AND about.profile THEN $19::jsonb WHEN network THEN $16::jsonb \
+                         WHEN about.profile THEN $18::jsonb ELSE $12::jsonb END, $13, \
                     CASE WHEN NOT network THEN $14::uuid END, $15 \
-             FROM person"
+             FROM person, about"
         ),
         Uuid::now_v7(),
         crate::tenant_scope::write_tenant(),
@@ -239,6 +295,9 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     .bind(record.proposal_id)
     .bind(record.duration_ms)
     .bind(bare)
+    .bind(named)
+    .bind(full_of_profile)
+    .bind(bare_of_profile)
     .execute(pool)
     .await
     .context("failed to write the tool invocation")?;
