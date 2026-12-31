@@ -4291,6 +4291,85 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
     });
 }
 
+/// A comment type is put back with the permissions of the fields it loses, or not at
+/// all: when they cannot be taken away, the type and the grants stay as they were, and
+/// the next try does both.
+#[test]
+fn a_type_is_put_back_together_with_its_field_permissions() {
+    use trovato_kernel::content::field_limits::permission;
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[text("mood", "Mood")]).await;
+        let types = app.state.content_types();
+        types
+            .add_field(&comments, "note", "Note", "text")
+            .await
+            .unwrap();
+        let grant = permission("view", &comments, "note");
+        let (who, _) = account(app, "bg11p10-both", &[&grant]).await;
+        let (boss, _) = account(app, "bg11p10-boss", &["administer site"]).await;
+        let raw = common::tool_token(app, boss).await;
+        let stop = format!("p10_{}", Uuid::now_v7().simple());
+        let (pool, name) = (app.db.clone(), stop.clone());
+        common::defer_cleanup(move || async move {
+            let sql = format!("DROP FUNCTION IF EXISTS {name}() CASCADE");
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+        });
+        for sql in [
+            format!(
+                "CREATE FUNCTION {stop}() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'no revoke now'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER {stop} BEFORE DELETE ON role_permissions FOR EACH ROW \
+                 WHEN (OLD.permission = '{grant}') EXECUTE FUNCTION {stop}()"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let restore = async || {
+            let input = json!({ "content_type": comments });
+            common::call_tool(app, &raw, "content_type_restore", input).await
+        };
+        // The type's own copy, the grant, and what the account may do.
+        let state = async || {
+            let (own, granted): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM site_item_type WHERE type = $1), \
+                 EXISTS (SELECT 1 FROM role_permissions WHERE permission = $2)",
+            )
+            .bind(&comments)
+            .bind(&grant)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            let user = app.state.users().find_by_id(who).await.unwrap().unwrap();
+            let may = app
+                .state
+                .permissions()
+                .user_permissions(&user)
+                .await
+                .unwrap();
+            (own, granted, may.contains(&grant))
+        };
+        assert_eq!(state().await, (true, true, true));
+        let (status, told) = restore().await;
+        assert!(status.is_server_error(), "{status} {told}");
+        assert_eq!(state().await, (true, true, true));
+
+        let sql = format!("DROP FUNCTION {stop}() CASCADE");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let (status, told) = restore().await;
+        assert_eq!(status, StatusCode::OK, "{told}");
+        assert_eq!(state().await, (false, false, false));
+    });
+}
+
 /// Putting a comment type back that is refused takes no permission away.
 #[test]
 fn a_type_that_is_not_put_back_keeps_its_field_permissions() {

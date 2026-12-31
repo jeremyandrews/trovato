@@ -1162,31 +1162,51 @@ impl ItemType {
 
     /// Put the catalogue type `type_name` back as shipped on the request's site:
     /// its own copy goes, and its items are of the catalogue's type again, with
-    /// every value they hold kept. `false`, changing nothing, when the site has
+    /// every value they hold kept. `None`, changing nothing, when the site has
     /// no copy, or no shipped type covers it (`Self::changed_by` lists those it
-    /// may). The site's grants for the type stay: it still has the type.
+    /// may). The site's grants for the type stay: it still has the type. Those for
+    /// the fields it loses, which are returned, go with them, so that a field of the
+    /// name made later never inherits one (B531).
     ///
     /// # Errors
     ///
     /// When a rule of the shipped type cannot hold for the values stored (a
     /// field the copy made not unique), or a statement fails.
-    pub async fn restore(pool: &PgPool, type_name: &str) -> Result<bool> {
+    pub async fn restore(pool: &PgPool, type_name: &str) -> Result<Option<Vec<String>>> {
+        let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
+        // The locks of `Self::delete`, in its order and for its reasons.
+        if site.is_none() {
+            sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+                .execute(&mut *tx)
+                .await
+                .context("failed to wait for the sites being made")?;
+        }
         Self::wait_for_site_deletions(&mut tx).await?;
-        Self::hold_shared(&mut tx, type_name).await?;
-        let result = sqlx::query(
+        let tenant = crate::tenant_scope::write_tenant();
+        Self::hold_for_site(&mut tx, tenant, type_name).await?;
+        let settings: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
             "DELETE FROM site_item_type s USING item_type c \
              WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
-               AND (NOT c.template OR s.tenant_id = $3)",
+               AND (NOT c.template OR s.tenant_id = $3) \
+             RETURNING s.settings, c.settings",
         )
-        .bind(crate::tenant_scope::write_tenant())
+        .bind(tenant)
         .bind(type_name)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .context("failed to put the item type back as shipped")?;
+        let Some((own, shipped)) = settings else {
+            return Ok(None);
+        };
+        let lost = crate::content::type_import::removed_fields(&own, &shipped);
+        for field in &lost {
+            crate::models::Role::revoke_field_permissions(&mut *tx, type_name, Some(field), site)
+                .await?;
+        }
         tx.commit().await.context("failed to commit")?;
-        Ok(result.rows_affected() > 0)
+        Ok(Some(lost))
     }
 
     /// Delete a content type: the request's site's own, which puts a catalogue

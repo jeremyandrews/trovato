@@ -1276,19 +1276,20 @@ impl ContentTypeRegistry {
     }
 
     /// Put the shipped type `machine_name` back on the request's site
-    /// ([`ItemType::restore`]): `false` when the site had not changed it. Its
-    /// items keep every value they hold.
-    pub async fn restore(&self, machine_name: &str) -> Result<bool> {
+    /// ([`ItemType::restore`]): the fields it lost, `None` when the site had not
+    /// changed it. Its items keep every value they hold. The permissions of those
+    /// fields are gone, so the caller drops the permission cache.
+    pub async fn restore(&self, machine_name: &str) -> Result<Option<Vec<String>>> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        if !ItemType::restore(&self.inner.pool, machine_name).await? {
-            return Ok(false);
-        }
+        let Some(lost) = ItemType::restore(&self.inner.pool, machine_name).await? else {
+            return Ok(None);
+        };
         let owner = Some(crate::tenant_scope::write_tenant());
         self.forget(owner, machine_name);
         Self::announce(owner);
         info!(type_name = %machine_name, "content type put back as shipped");
-        Ok(true)
+        Ok(Some(lost))
     }
 
     /// The row input `create` and `replace` both write.

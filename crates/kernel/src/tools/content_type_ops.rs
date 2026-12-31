@@ -783,8 +783,7 @@ fn content_type_restore() -> Tool {
         ADMINISTER_SITE,
         |ctx: ToolContext, input: ContentTypeRestoreInput| async move {
             let type_name = input.content_type.clone();
-            let changes = to_restore(&ctx, &input).await?;
-            if !ctx
+            let Some(fields_removed) = ctx
                 .state
                 .content_types()
                 .restore(&type_name)
@@ -796,19 +795,13 @@ fn content_type_restore() -> Tool {
                     },
                     None => internal(e),
                 })?
-            {
+            else {
                 return Err(ToolError::not_found(format!(
                     "this site has not changed a shipped content type named {type_name}"
                 )));
-            }
-            // Once the type is back, which may be refused: a field of the name made
-            // later never inherits a grant (B531).
-            for field in &changes.fields_lost {
-                ctx.state
-                    .roles()
-                    .revoke_field_permissions(&type_name, Some(field))
-                    .await
-                    .map_err(internal)?;
+            };
+            if !fields_removed.is_empty() {
+                ctx.state.permissions().invalidate_all();
             }
             // A decision cached under the site's limits goes now, everywhere.
             ctx.state.items().flush_field_access_cache();
@@ -824,7 +817,7 @@ fn content_type_restore() -> Tool {
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %type_name, "content type put back as shipped");
             Ok(ContentTypeRestoreOutput {
                 content_type: type_name,
-                fields_removed: changes.fields_lost,
+                fields_removed,
                 reindexed,
             })
         },
