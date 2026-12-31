@@ -431,6 +431,7 @@ pub(crate) async fn shown(
     );
     options.templates = false;
     options.heading_level = 3;
+    options.every_value = true;
     let drawn = listing::render(state, viewer, rows, options).await;
     page.stylesheets = drawn.stylesheets();
     page.scripts = drawn.scripts();

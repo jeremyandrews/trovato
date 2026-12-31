@@ -255,6 +255,11 @@ pub struct Context {
     /// Whether the lens is one link to its item ([`DisplayInput::card_link`]).
     /// In a fragment cache key.
     pub card_link: bool,
+    /// Whether every value of a list of plain values or texts is drawn, and
+    /// nothing, its label included, of a field that holds only spaces: a
+    /// comment's fields are drawn so. Content draws nothing of such a list, and
+    /// the label of such a text, as it always has. In a fragment cache key.
+    pub every_value: bool,
 }
 
 impl Context {
@@ -730,10 +735,17 @@ fn plan_field(
     let field_type = definition.map(|d| &d.field_type);
     let type_name = field_type.map(super::lens::field_type_name).or(pseudo);
     let lens = input.lens.lens.as_str();
+    let every_value = input.context.every_value && pseudo.is_none();
+    if every_value && entry.hide_empty && looks::is_blank(value) {
+        return None;
+    }
     let look_name = match &entry.look {
         Some(look) => look.clone(),
         None => match (field_type, pseudo) {
             (_, Some(pseudo)) => super::lens::pseudo_default_look(pseudo)?.to_string(),
+            _ if every_value && lens == super::lens::FULL => {
+                looks::look_for_every_value(field_type, value)?.to_string()
+            }
             // `full` draws what the item page drew, by value shape.
             _ if lens == super::lens::FULL => looks::look_for_value(field_type, value)?.to_string(),
             (Some(field_type), None) => looks::default_look(lens, field_type).to_string(),
@@ -887,7 +899,34 @@ fn prepare(
 ) -> Prepared {
     use crate::content::field_value::form_values;
     let support = input.support;
+    let kept: Vec<&Value> = match value {
+        Value::Array(values) if input.context.every_value => {
+            values.iter().filter(|v| !looks::is_blank(v)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let of_each = || {
+        kept.iter()
+            .map(|v| prepare(input, look, settings, field, definition, v))
+    };
     match look {
+        "text_formatted" if !kept.is_empty() => Prepared::Formatted {
+            html: of_each()
+                .filter_map(|one| match one {
+                    Prepared::Formatted { html } => Some(html),
+                    _ => None,
+                })
+                .collect(),
+        },
+        "text_plain" if !kept.is_empty() => Prepared::Plain {
+            text: of_each()
+                .filter_map(|one| match one {
+                    Prepared::Plain { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        },
         "text_formatted" => {
             let Some((text, format)) = stored_text(value) else {
                 return Prepared::Empty;

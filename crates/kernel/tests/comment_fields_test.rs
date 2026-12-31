@@ -1035,7 +1035,7 @@ fn the_comment_taps_carry_the_fields() {
                 let expected = rated.then(|| json!({ "rating": value }));
                 assert_eq!(payload.get("fields"), expected.as_ref(), "{call}");
                 // Those everybody is shown: not the one limited to some roles.
-                let public = rated.then(|| json!(["rating"]));
+                let public = rated.then(|| json!({ "rating": value }));
                 assert_eq!(payload.get("public_fields"), public.as_ref(), "{call}");
                 let mut keys: Vec<&str> = payload
                     .keys()
@@ -2316,6 +2316,18 @@ fn a_comments_own_fields_take_no_limit() {
         let said = format!("{refused:#}");
         assert!(said.contains("body") && said.contains("access"), "{said}");
         assert!(!limits().await[0].1);
+        // What limits nothing is no limit.
+        for open in ["{ access: {} }", "{ access: { view: false } }"] {
+            wrong["settings"]["fields"][0]["settings"] = serde_yml::from_str(open).unwrap();
+            std::fs::write(
+                one.path().join(&file),
+                serde_yml::to_string(&wrong).unwrap(),
+            )
+            .unwrap();
+            import_config(&storage, &app.db, one.path(), false)
+                .await
+                .unwrap_or_else(|e| panic!("{open}: {e:#}"));
+        }
     });
 }
 
@@ -2571,6 +2583,467 @@ fn deleting_a_limited_field_says_its_limit_goes() {
             let ask = format!("/admin/structure/types/{comments}/fields/{field}/delete");
             let html = page(app, &boss, &ask).await;
             assert_eq!(html.contains("limit goes with it"), said, "{field}: {html}");
+            assert_eq!(
+                html.contains("nobody is shown them"),
+                said,
+                "{field}: {html}"
+            );
+            assert!(!html.contains("everybody who may see the item"), "{html}");
         }
+        // Content goes on showing what is stored in it, and the page says so.
+        let page_type = host_type(app, None).await;
+        let mut shut = text("shut", "Shut");
+        shut["settings"] = json!({ "access": { "view": true } });
+        app.state
+            .content_types()
+            .replace(&page_type, &page_type, None, json!({ "fields": [shut] }))
+            .await
+            .expect("a limited field of content");
+        let ask = format!("/admin/structure/types/{page_type}/fields/shut/delete");
+        let html = page(app, &boss, &ask).await;
+        assert!(html.contains("limit goes with it"), "{html}");
+        assert!(html.contains("everybody who may see the item"), "{html}");
+        assert!(!html.contains("nobody is shown them"), "{html}");
+    });
+}
+
+/// Deleting a limited field takes its limit away and keeps its values, so nobody
+/// is told what the comments hold there, by any route that answers with a whole
+/// comment, a column of one, or a choice or an order made by one: a field the
+/// type does not have is a field no comment has. The administrator too, whose
+/// save of the whole comment keeps the value all the same. A new field of the
+/// name shows it.
+#[test]
+fn a_deleted_fields_values_are_told_to_nobody() {
+    run_test(async {
+        let app = shared_app().await;
+        let mood = format!("mood_{}", suffix());
+        let s = secret_in(app, &mood).await;
+        app.state
+            .content_types()
+            .delete_field(&s.comments, &mood)
+            .await
+            .expect("delete the field");
+        app.state
+            .content_types()
+            .add_field(&s.comments, "place", "Place", "text")
+            .await
+            .expect("another field");
+        let path = format!("fields.{mood}");
+        let on_host = json!({ "field": "host_id", "operator": "equals", "value": s.host });
+        let base = |more: Value| {
+            let mut made = json!({ "base_table": "item", "kinds": ["comment"],
+                                   "filters": [on_host] });
+            for (key, value) in more.as_object().unwrap() {
+                made[key] = value.clone();
+            }
+            made
+        };
+        let filter = |operator: &str, value: Value| json!({ "filters": [on_host, { "field": path, "operator": operator, "value": value }] });
+        let joined = |fields: Value| {
+            json!({ "base_table": "item", "item_type": s.host_name, "fields": fields,
+                    "relationships": [{ "name": "said", "target_table": "item",
+                        "join_type": "inner", "local_field": "id", "foreign_field": "host_id" }] })
+        };
+        let column = json!([{ "field_name": "id" },
+            { "field_name": path, "table_alias": "said", "label": "mood" }]);
+        let whole = json!([{ "field_name": "id" },
+            { "field_name": "fields", "table_alias": "said", "label": "everything" }]);
+        let typed = json!({ "item_type": s.comments });
+        // Each gather, and how many comments of the two it lists.
+        let gathers = [
+            ("whole rows", base(json!({})), 2),
+            ("whole rows of the type", base(typed), 2),
+            (
+                "the column",
+                base(json!({ "fields": [{ "field_name": "id" },
+                                        { "field_name": path, "label": "mood" }] })),
+                2,
+            ),
+            (
+                "the fields",
+                base(json!({ "fields": [{ "field_name": "id" }, { "field_name": "fields" }] })),
+                2,
+            ),
+            (
+                "chosen by the value",
+                base(filter("equals", json!(s.word))),
+                0,
+            ),
+            (
+                "chosen by another",
+                base(filter("not_equals", json!(s.word))),
+                0,
+            ),
+            ("chosen by any", base(filter("is_not_null", Value::Null)), 0),
+            ("chosen by none", base(filter("is_null", Value::Null)), 2),
+            ("a joined column", joined(column), 2),
+            ("a joined comment", joined(whole), 2),
+        ];
+        let boss = administrator(app).await;
+        let everyone = [boss.as_str(), &s.reader.1, &s.outsider.1, ""];
+        let mut told = Vec::new();
+        for (what, definition, rows) in gathers {
+            let id = gather(app, definition).await;
+            for (who, cookies) in ["boss", "reader", "outsider", "visitor"]
+                .iter()
+                .zip(everyone)
+            {
+                let html = page(app, cookies, &format!("/api/v1/query/{id}/execute")).await;
+                let listed: Value = serde_json::from_str(&html).unwrap();
+                if html.contains(&s.word) || listed["total"] != json!(rows) {
+                    told.push(format!("{what}, {who}: {}", listed["total"]));
+                }
+            }
+        }
+        // The order: the two comments change values, and the rows stay put.
+        let id = gather(
+            app,
+            base(json!({ "sorts": [{ "field": path, "direction": "asc" }],
+                         "fields": [{ "field_name": "id" }] })),
+        )
+        .await;
+        let order = async || {
+            let html = page(app, &boss, &format!("/api/v1/query/{id}/execute")).await;
+            serde_json::from_str::<Value>(&html).unwrap()["data"].clone()
+        };
+        let before = order().await;
+        assert_eq!(before.as_array().map(Vec::len), Some(2), "{before}");
+        let hold = async |id: Uuid, value: &str| {
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(id)
+                .bind(json!({ mood.as_str(): value }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(id);
+        };
+        hold(s.comment, "zzzz").await;
+        hold(s.other, "aaaa").await;
+        if order().await != before {
+            told.push("the order".to_string());
+        }
+        hold(s.comment, &s.word).await;
+
+        // One comment, by every door.
+        for (who, cookies) in ["boss", "reader", "outsider", "visitor"]
+            .iter()
+            .zip(everyone)
+        {
+            for uri in [
+                format!("/api/v1/item/{}", s.comment),
+                format!("/api/v1/comment/{}", s.comment),
+                format!("/api/v1/item/{}/comments", s.host),
+                format!("/item/{}", s.host),
+            ] {
+                let mut answer = get(app, cookies, &uri).await;
+                if answer.status.is_redirection() {
+                    let to = answer.location.clone();
+                    answer = get(app, cookies, &to).await;
+                }
+                assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.html);
+                if answer.html.contains(&s.word) {
+                    told.push(format!("{uri}, {who}"));
+                }
+            }
+        }
+        let mut comment = app
+            .state
+            .items()
+            .load(s.comment)
+            .await
+            .unwrap()
+            .expect("the comment");
+        app.state
+            .items()
+            .filter_item_fields(&mut comment, &admin(), "view")
+            .await;
+        if comment.fields.get(&mood).is_some() {
+            told.push("a comment read for a tool or a plugin".to_string());
+        }
+        assert!(told.is_empty(), "told: {told:#?}");
+
+        // Whoever saves the whole comment as they read it keeps what is there.
+        comment.fields["place"] = json!("Oslo");
+        app.state
+            .items()
+            .update(
+                s.comment,
+                serde_json::from_value(json!({ "fields": comment.fields })).unwrap(),
+                &admin(),
+            )
+            .await
+            .expect("save the comment")
+            .expect("the comment");
+        let kept = stored(app, s.host).await.remove(0).2;
+        assert_eq!(kept["place"], json!("Oslo"), "{kept}");
+        assert_eq!(kept[&mood], json!(s.word), "{kept}");
+
+        app.state
+            .content_types()
+            .add_field(&s.comments, &mood, "Mood", "text")
+            .await
+            .expect("the field again");
+        let html = page(app, "", &format!("/api/v1/comment/{}", s.comment)).await;
+        assert!(html.contains(&s.word), "a new field of the name: {html}");
+    });
+}
+
+/// A content item keeps showing what is stored under a name its type no longer
+/// has, as it always has: only a comment's is withheld.
+#[test]
+fn a_content_items_value_without_a_field_is_shown_as_before() {
+    run_test(async {
+        let app = shared_app().await;
+        let host_name = host_type(app, None).await;
+        let host = host_of(app, &host_name, "bg11p10 leftover").await;
+        let word = format!("left{}", suffix());
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(host)
+            .bind(json!({ "gone": word }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(host);
+        let html = page(app, "", &format!("/api/v1/item/{host}")).await;
+        assert!(html.contains(&word), "{html}");
+        // A gather of content and comments chooses content by a field the
+        // comments do not have, and lists the comments where it only orders.
+        let (_, cookies) = account(app, "bg11p10-left", COMMENTER).await;
+        let answer = say(app, &cookies, host, &[("body", "Here")]).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        // An administrator, whom such a gather lists both kinds to.
+        let boss = administrator(app).await;
+        let of = json!({ "field": "author_id", "operator": "is_not_null", "value": null });
+        for (more, rows) in [
+            (
+                json!({ "sorts": [{ "field": "fields.gone", "direction": "asc" }] }),
+                2,
+            ),
+            (
+                json!({ "filters": [of, { "field": "fields.gone", "operator": "equals",
+                                          "value": word }] }),
+                1,
+            ),
+        ] {
+            let mut made = json!({ "base_table": "item", "kinds": ["content", "comment"] });
+            for (key, value) in more.as_object().unwrap() {
+                made[key] = value.clone();
+            }
+            // Of this item and its comment alone.
+            let ids: Vec<Uuid> = stored(app, host)
+                .await
+                .into_iter()
+                .map(|c| c.0)
+                .chain([host])
+                .collect();
+            let only = json!({ "field": "id", "operator": "in", "value": ids });
+            match made["filters"].as_array_mut() {
+                Some(filters) => filters.push(only),
+                None => made["filters"] = json!([only]),
+            }
+            let id = gather(app, made).await;
+            let html = page(app, &boss, &format!("/api/v1/query/{id}/execute")).await;
+            let listed: Value = serde_json::from_str(&html).unwrap();
+            assert_eq!(listed["total"], json!(rows), "{html}");
+            assert!(html.contains(&word), "{html}");
+        }
+    });
+}
+
+/// What everybody is shown of a comment is told to a plugin value by value: a
+/// link to an item a visitor may not open is left out, its text included, and
+/// neither a link nor a reference says which item or tag it names.
+#[test]
+fn a_plugin_is_told_the_values_everybody_is_shown() {
+    run_test(async {
+        let app = recording_app();
+        let host_name = host_type(app, None).await;
+        let field = |name: &str, kind: Value, many: bool| {
+            json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+                    "cardinality": if many { -1 } else { 1 }, "settings": {} })
+        };
+        let comments = comment_type(
+            app,
+            &[
+                text("mood", "Mood"),
+                text("empty", "Empty"),
+                field("links", json!("Link"), true),
+                field("link", json!("Link"), false),
+                field("near", json!({ "RecordReference": host_name }), false),
+            ],
+        )
+        .await;
+        let talked = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &talked, "bg11p10 public").await;
+        let open = host_of(app, &host_name, "bg11p10 open").await;
+        let shut = host_of(app, &host_name, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        app.state
+            .items()
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let payload = json!({ "body": "said", "fields": {
+            "mood": "glad",
+            "links": [
+                { "target_item": open, "title": "Open to all" },
+                { "target_item": shut, "title": "Merger with Acme" },
+                { "target_item": open },
+                { "uri": "https://example.com/casino", "title": "Play" },
+            ],
+            "link": { "target_item": shut, "title": "Merger with Acme" },
+            "near": open,
+        } });
+        let uri = format!("/api/v1/item/{host}/comments");
+        let boss = administrator(app).await;
+        let answer = send_json(app, &boss, "POST", &uri, &payload).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        let id: Uuid = answer.json()["id"].as_str().unwrap().parse().unwrap();
+        let key = format!("plugin.{PLUGIN}.c.{}", id.simple());
+        let (pool, owned) = (app.db.clone(), key.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                .bind(owned)
+                .execute(&pool)
+                .await;
+        });
+        let calls = match trovato_kernel::models::SiteConfig::get(&app.db, &key)
+            .await
+            .unwrap()
+        {
+            Some(Value::String(raw)) => serde_json::from_str(&raw).unwrap(),
+            Some(calls) => calls,
+            None => panic!("nothing recorded"),
+        };
+        assert_eq!(
+            calls[0]["payload"]["public_fields"],
+            json!({
+                "mood": "glad",
+                "empty": null,
+                "links": [{ "title": "Open to all" },
+                          { "uri": "https://example.com/casino", "title": "Play" }],
+                "link": null,
+            }),
+            "{calls}"
+        );
+    });
+}
+
+/// Several values of a field are drawn, each of them, wherever a comment is: in
+/// the preview, in the thread and in the moderation list. A field left empty
+/// is not drawn at all.
+#[test]
+fn every_value_of_a_field_is_drawn_and_an_empty_one_is_not() {
+    run_test(async {
+        let app = shared_app().await;
+        let many = |name: &str, kind: Value| {
+            json!({ "field_name": name, "field_type": kind, "label": name.to_uppercase(),
+                    "required": false, "cardinality": -1, "settings": {} })
+        };
+        let comments = comment_type(
+            app,
+            &[
+                many("marks", json!("Integer")),
+                many("lines", json!({ "Text": { "max_length": null } })),
+                many("days", json!("Date")),
+                many("notes", json!("TextLong")),
+                many("mails", json!("Email")),
+                text("mood", "Mood"),
+                json!({ "field_name": "story", "field_type": "TextLong", "label": "Story",
+                        "required": false, "cardinality": 1, "settings": {} }),
+            ],
+        )
+        .await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &host_name, "bg11p10 drawn").await;
+        let mark = suffix();
+        let (_, cookies) = account(app, "bg11p10-drawn", COMMENTER).await;
+        let body = format!("Marked {mark}");
+        let (first, second) = (format!("one <b>{mark}"), format!("two {mark}"));
+        let pairs = [
+            ("body", body.as_str()),
+            ("marks[0]", "4"),
+            ("marks[1]", "2"),
+            ("marks[2]", "3"),
+            ("lines[0]", &first),
+            ("lines[1]", &second),
+            ("days[0]", "2026-12-30"),
+            ("days[1]", "2026-12-31"),
+            ("notes[0]", "Ash"),
+            ("notes[1]", "Elm"),
+            ("mails[0]", "a@example.com"),
+            ("mails[1]", "b@example.com"),
+            ("mood", ""),
+            ("story", ""),
+        ];
+        let mut preview = pairs.to_vec();
+        preview.push(("preview", "1"));
+        let answer = say(app, &cookies, host, &preview).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        let end = answer.html.find("<form").expect("the form after it");
+        let previewed = answer.html[..end].to_string();
+        let answer = say(app, &cookies, host, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        // One stored before an empty text was kept as none.
+        let id = stored(app, host).await[0].0;
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(id)
+            .bind(json!({ "mood": "", "story": { "value": " ", "format": "filtered_html" } }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(id);
+        let thread = page(app, "", &format!("/item/{host}")).await;
+        let boss = administrator(app).await;
+        // Its own row: the list holds the comments of other tests too.
+        let list = page(app, &boss, "/admin/content/comments").await;
+        let row = list
+            .split("<tr")
+            .find(|row| row.contains(&mark))
+            .unwrap_or_else(|| panic!("the comment must be in the list: {list}"));
+        for (what, html) in [
+            ("the preview", previewed.as_str()),
+            ("the thread", article(&thread, id)),
+            ("the moderation list", row),
+        ] {
+            for (label, values) in [
+                ("MARKS", "4, 2, 3".to_string()),
+                ("LINES", format!("one &lt;b&gt;{mark}, two {mark}")),
+                ("DAYS", "2026-12-30, 2026-12-31".to_string()),
+                ("MAILS", "a@example.com, b@example.com".to_string()),
+            ] {
+                assert!(shows(html, label, &values), "{what}, {label}: {html}");
+            }
+            assert!(
+                html.contains("Ash") && html.contains("Elm"),
+                "{what}: {html}"
+            );
+            for empty in ["Mood", "field-mood", "field-story"] {
+                assert!(!html.contains(empty), "{what}, {empty}: {html}");
+            }
+        }
+        // A content page draws what it always drew: nothing of a list.
+        let page_type = host_type(app, None).await;
+        app.state
+            .content_types()
+            .replace(
+                &page_type,
+                &page_type,
+                None,
+                json!({ "fields": [many("marks", json!("Integer"))] }),
+            )
+            .await
+            .unwrap();
+        let item = host_of(app, &page_type, "bg11p10 content").await;
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(item)
+            .bind(json!({ "marks": [4, 2, 3] }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(item);
+        let html = page(app, "", &format!("/item/{item}")).await;
+        assert!(!html.contains("MARKS"), "{html}");
     });
 }

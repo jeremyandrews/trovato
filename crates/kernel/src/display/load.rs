@@ -70,11 +70,12 @@ pub struct Request<'a> {
 
 /// The field names of `fields` drawn by `resolved`, in the order the plan
 /// walks them, with the look each is drawn with (`None`: no look draws
-/// it).
+/// it). `every_value` as [`Context::every_value`].
 pub(crate) fn walked<'a>(
     resolved: &'a ResolvedLens,
     fields: &'a Value,
     definitions: &'a [FieldDefinition],
+    every_value: bool,
 ) -> Vec<(String, Option<String>)> {
     let mut names: Vec<(String, Option<String>)> = resolved
         .config
@@ -103,6 +104,9 @@ pub(crate) fn walked<'a>(
             let look = look.or_else(|| match field_type {
                 Some(t) if resolved.lens != super::lens::FULL => {
                     Some(looks::default_look(&resolved.lens, t).to_string())
+                }
+                _ if every_value => {
+                    looks::look_for_every_value(field_type, value).map(String::from)
                 }
                 _ => looks::look_for_value(field_type, value).map(String::from),
             });
@@ -134,7 +138,7 @@ pub(crate) async fn render(
         ..request
     };
     let resolved = store::resolve(request.item_type, request.lens, request.definitions);
-    let walk = walked(&resolved, request.fields, request.definitions);
+    let walk = walked(&resolved, request.fields, request.definitions, false);
     let visibility = FieldVisibility::of_filtered(request.fields);
 
     let mut support = Support {
@@ -281,6 +285,7 @@ pub(crate) async fn render(
         image_sizes: None,
         card_link: false,
         eager_first_image: false,
+        every_value: false,
     };
     let input = DisplayInput {
         item: &item,
@@ -323,7 +328,7 @@ pub(crate) fn targets_of(
     definitions: &[FieldDefinition],
 ) -> Vec<Wanted> {
     let mut wanted = Vec::new();
-    for (name, look) in walked(resolved, fields, definitions) {
+    for (name, look) in walked(resolved, fields, definitions, false) {
         let through_lens = match look.as_deref() {
             Some("reference_lens") => true,
             Some("reference_label" | "reference_id" | "reference_chips") => false,
