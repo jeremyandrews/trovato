@@ -1,11 +1,4 @@
-      .then(function () {
-        show(window.trovatoText("Passkey registered."), true);
-        window.location.reload();
-      })
-      .catch(function (err) {
-        button.disabled = false;
-        refuse(err);
-      });/**
+/**
  * The passkeys page (/user/passkeys): rename, revoke, remove the password,
  * and register a passkey. Moved out of the template (BL-08): the site's
  * Content-Security-Policy runs no inline script, so the page did nothing.

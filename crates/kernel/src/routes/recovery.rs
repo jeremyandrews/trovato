@@ -965,7 +965,7 @@ async fn generate_recovery_codes(
     }
     let given = match account_proof::given_in_json(&body) {
         Ok(given) => given,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let asking = account_proof::Asking {
         session: &session,

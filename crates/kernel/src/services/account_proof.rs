@@ -798,22 +798,30 @@ struct ProofBody {
     passkey: Option<PublicKeyCredential>,
 }
 
-/// Read the proof of a JSON body. An empty body gives none.
-///
-/// # Errors
-///
-/// A 400 answer when the body is not such JSON.
-pub fn given_in_json(bytes: &[u8]) -> Result<Given, Response> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Given::default());
-    }
-    let body: ProofBody = serde_json::from_slice(bytes).map_err(|_| {
+/// A JSON body that holds no proof this site reads: answered 400.
+#[derive(Debug)]
+pub struct UnreadableBody;
+
+impl IntoResponse for UnreadableBody {
+    fn into_response(self) -> Response {
         crate::error::AppError::bad_request(crate::i18n::text(
             "The request is not one this site understands.",
             &[],
         ))
         .into_response()
-    })?;
+    }
+}
+
+/// Read the proof of a JSON body. An empty body gives none.
+///
+/// # Errors
+///
+/// [`UnreadableBody`] when the body is not such JSON.
+pub fn given_in_json(bytes: &[u8]) -> Result<Given, UnreadableBody> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Given::default());
+    }
+    let body: ProofBody = serde_json::from_slice(bytes).map_err(|_| UnreadableBody)?;
     Ok(Given {
         password: body.current_password.unwrap_or_default(),
         code: body.code.unwrap_or_default(),

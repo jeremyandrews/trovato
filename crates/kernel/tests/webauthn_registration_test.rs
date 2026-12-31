@@ -389,8 +389,7 @@ fn a_ceremony_is_single_use() {
                     .header("x-csrf-token", &csrf)
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::json!({"current_password": "test-password-123"})
-                            .to_string(),
+                        serde_json::json!({"current_password": "test-password-123"}).to_string(),
                     ))
                     .unwrap(),
                 &cookies,

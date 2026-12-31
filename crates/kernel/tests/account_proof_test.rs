@@ -169,7 +169,9 @@ async fn sign_in_was(browser: &Browser, ago: Option<i64>) {
 }
 
 async fn no_password(account: &Account) {
-    account.sql("UPDATE users SET pass = '' WHERE id = $1").await;
+    account
+        .sql("UPDATE users SET pass = '' WHERE id = $1")
+        .await;
 }
 
 async fn has_app_setup(account: &Account) -> bool {
@@ -254,7 +256,9 @@ fn an_open_session_alone_sets_no_app_up_on_an_account_without_a_password() {
     run_test(async {
         let account = Account::new("b674_open_app").await;
         let mut browser = signed_in(&account).await;
-        account.sql("UPDATE users SET pass = '' WHERE id = $1").await;
+        account
+            .sql("UPDATE users SET pass = '' WHERE id = $1")
+            .await;
         sign_in_was(&browser, Some(3600)).await;
         let page = browser.get(TWO_FACTOR).await;
         let form = common::form_fields(&page.html, SETUP_FORM);
@@ -300,7 +304,10 @@ fn an_account_with_an_app_adds_a_passkey_with_a_code() {
         assert!(page.contains(r#"autocomplete="one-time-code""#), "{page}");
         assert!(!page.contains(r#"id="passkey-proof-password""#), "{page}");
         let events = account.events(REFUSED).await;
-        let reasons: Vec<&str> = events.iter().map(|e| e["reason"].as_str().unwrap()).collect();
+        let reasons: Vec<&str> = events
+            .iter()
+            .map(|e| e["reason"].as_str().unwrap())
+            .collect();
         assert_eq!(reasons, ["proof_required", "proof_required", "wrong_code"]);
         assert!(events.iter().all(|e| e["purpose"] == "add_passkey"));
         assert_eq!(events[1]["proof"], "password");
@@ -332,7 +339,10 @@ fn an_account_whose_role_requires_its_passkey_adds_one_with_a_passkey() {
             .await
             .json()["options"]
             .clone();
-        let forged = stranger.do_authentication(relying_party(account.app), serde_json::from_value(options).unwrap());
+        let forged = stranger.do_authentication(
+            relying_party(account.app),
+            serde_json::from_value(options).unwrap(),
+        );
         if let Ok(forged) = forged {
             refused(
                 &start_with(&mut browser, json!({"passkey": forged})).await,
@@ -357,7 +367,10 @@ fn an_account_with_a_password_adds_a_passkey_with_it_or_with_a_passkey() {
         let mut browser = signed_in(&account).await;
         let page = browser.get("/user/passkeys").await.html;
         assert!(page.contains(r#"id="passkey-proof-password""#), "{page}");
-        assert!(page.contains(r#"autocomplete="current-password""#), "{page}");
+        assert!(
+            page.contains(r#"autocomplete="current-password""#),
+            "{page}"
+        );
         refused(
             &start_with(&mut browser, json!({})).await,
             "proof_required",
@@ -450,7 +463,12 @@ fn an_account_with_nothing_else_adds_a_passkey_after_a_recent_sign_in() {
             );
             let page = browser.get("/user/passkeys").await.html;
             assert!(page.contains("sign out, sign in again"), "{page}");
-            assert!(page.contains(r#"id="register-passkey" class="account-button account-button--large" disabled"#), "{page}");
+            assert!(
+                page.contains(
+                    r#"id="register-passkey" class="account-button account-button--large" disabled"#
+                ),
+                "{page}"
+            );
         }
         sign_in_was(&browser, Some(60)).await;
         let page = browser.get("/user/passkeys").await.html;
@@ -503,9 +521,7 @@ fn a_code_proves_one_start() {
             .count();
         assert_eq!(ok, 1, "{} / {}", ra.html, rb.html);
         assert!(
-            [&ra, &rb]
-                .iter()
-                .any(|r| r.json()["code"] == "proof_wrong"),
+            [&ra, &rb].iter().any(|r| r.json()["code"] == "proof_wrong"),
             "{} / {}",
             ra.html,
             rb.html
@@ -574,8 +590,8 @@ fn a_ceremony_of_another_kind_is_no_proof_and_a_proof_is_no_other_ceremony() {
         );
 
         // A deletion one.
-        let delete = post_json_with_token(&mut browser, "/user/delete/passkey/start", json!({}))
-            .await;
+        let delete =
+            post_json_with_token(&mut browser, "/user/delete/passkey/start", json!({})).await;
         assert_eq!(delete.status, StatusCode::OK, "{}", delete.html);
         let assertion = passkey
             .do_authentication(
@@ -728,7 +744,12 @@ fn a_counter_that_cannot_be_read_refuses() {
             }
         });
         let answer = start_with(&mut browser, json!({"current_password": PASSWORD})).await;
-        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "{}", answer.html);
+        assert_eq!(
+            answer.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            answer.html
+        );
         assert!(!answer.html.contains("options"), "{}", answer.html);
         let setup = setup_with(&mut browser, &format!("&current_password={PASSWORD}")).await;
         assert_eq!(setup.status, StatusCode::TOO_MANY_REQUESTS);
@@ -758,7 +779,12 @@ fn wrong_proofs_count_in_the_limit_and_the_lockout() {
         }
         browser.ip = "198.51.100.6".into();
         let answer = start_with(&mut browser, json!({"current_password": PASSWORD})).await;
-        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "{}", answer.html);
+        assert_eq!(
+            answer.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            answer.html
+        );
 
         // The lockout: five wrong passwords from one address lock it out, and
         // the right one is refused then.
@@ -821,8 +847,8 @@ fn a_passkey_of_an_old_domain_is_no_proof() {
             .await
             .unwrap();
         // Only the one that works is offered.
-        let started = post_json_with_token(&mut browser, PROOF, json!({"purpose": "add_passkey"}))
-            .await;
+        let started =
+            post_json_with_token(&mut browser, PROOF, json!({"purpose": "add_passkey"})).await;
         assert_eq!(started.status, StatusCode::OK, "{}", started.html);
         let offered = started.json()["options"]["publicKey"]["allowCredentials"].clone();
         let offered: Vec<&str> = offered
@@ -831,16 +857,23 @@ fn a_passkey_of_an_old_domain_is_no_proof() {
             .iter()
             .map(|c| c["id"].as_str().unwrap())
             .collect();
-        assert_eq!(offered, [ids[1].1.as_str()], "{started:?}", started = started.html);
+        assert_eq!(
+            offered,
+            [ids[1].1.as_str()],
+            "{started:?}",
+            started = started.html
+        );
         let proof = passkey_proof(&mut browser, &mut working, "add_passkey").await;
         register_with(&mut browser, json!({"passkey": proof})).await;
 
         // With every passkey of the old domain and no password: a recent sign in.
-        sqlx::query("UPDATE webauthn_credentials SET rp_id = 'old.example.invalid' WHERE user_id = $1")
-            .bind(account.id)
-            .execute(&account.app.db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE webauthn_credentials SET rp_id = 'old.example.invalid' WHERE user_id = $1",
+        )
+        .bind(account.id)
+        .execute(&account.app.db)
+        .await
+        .unwrap();
         no_password(&account).await;
         refused(
             &post_json_with_token(&mut browser, PROOF, json!({"purpose": "add_passkey"})).await,
@@ -949,12 +982,19 @@ fn an_app_is_set_up_with_the_proof_the_account_gives() {
         not_set_up(&setup_with(&mut browser, "").await);
         let wrong = setup_with(&mut browser, "&current_password=wrong").await;
         not_set_up(&wrong);
-        assert!(wrong.html.contains("Current password is incorrect."), "{}", wrong.html);
+        assert!(
+            wrong.html.contains("Current password is incorrect."),
+            "{}",
+            wrong.html
+        );
         account.forget_attempts().await;
         let mut passkey = register_with(&mut browser, json!({"current_password": PASSWORD})).await;
         let page = browser.get(TWO_FACTOR).await.html;
         let form = common::form_in(&page, SETUP_FORM).unwrap();
-        assert!(form.contains(r#"data-passkey-proof="set_up_app""#), "{form}");
+        assert!(
+            form.contains(r#"data-passkey-proof="set_up_app""#),
+            "{form}"
+        );
         assert!(form.contains(r#"name="current_password""#), "{form}");
         // A proof for a passkey is not one for an app.
         let other = passkey_proof(&mut browser, &mut passkey, "add_passkey").await;
@@ -1017,8 +1057,8 @@ fn recovery_codes_are_made_with_the_proof_the_account_gives() {
             "proof_required",
             &["password"],
         );
-        let made = post_json_with_token(&mut browser, path, json!({"current_password": PASSWORD}))
-            .await;
+        let made =
+            post_json_with_token(&mut browser, path, json!({"current_password": PASSWORD})).await;
         assert_eq!(made.status, StatusCode::OK, "{}", made.html);
         assert!(made.json()["codes"].is_array());
         let events = account.events(REFUSED).await;
@@ -1045,7 +1085,12 @@ fn linking_a_provider_asks_for_the_proof() {
                 format!("{fields}&action=link&choice={}", provider.key),
             )
             .await;
-        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.html);
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            answer.html
+        );
         let page = browser.get("/user/linked-accounts").await;
         let fields = common::form_fields(&page.html, "external_link");
         let answer = browser
@@ -1109,7 +1154,9 @@ fn the_password_and_the_mail_address_stay_out_of_an_open_sessions_reach() {
             )
             .await;
         assert!(
-            answer.html.contains("Current password is required to change your username or email."),
+            answer
+                .html
+                .contains("Current password is required to change your username or email."),
             "{}",
             answer.html
         );
@@ -1158,11 +1205,7 @@ fn a_typed_password_or_code_is_kept_nowhere() {
         let mut browser = signed_in(&account).await;
         let wrong_password = format!("Wrong-{}", Uuid::new_v4().simple());
         start_with(&mut browser, json!({"current_password": wrong_password})).await;
-        setup_with(
-            &mut browser,
-            &format!("&current_password={wrong_password}"),
-        )
-        .await;
+        setup_with(&mut browser, &format!("&current_password={wrong_password}")).await;
         account.forget_attempts().await;
         register_with(&mut browser, json!({"current_password": PASSWORD})).await;
         let factor = account.enrol().await;
@@ -1173,23 +1216,26 @@ fn a_typed_password_or_code_is_kept_nowhere() {
         let recovery = factor.recovery[1].clone();
         register_with(&mut browser, json!({"code": recovery})).await;
 
-        let events: Vec<String> = sqlx::query_scalar(
-            "SELECT details::text FROM security_audit_log WHERE user_id = $1",
-        )
-        .bind(account.id)
-        .fetch_all(&account.app.db)
-        .await
-        .unwrap();
-        assert!(events.iter().any(|e| e.contains("wrong_password")));
-        let states: Vec<String> =
-            sqlx::query_scalar("SELECT state::text FROM form_state_cache WHERE state::text LIKE $1")
-                .bind(format!("%{}%", wrong_password))
+        let events: Vec<String> =
+            sqlx::query_scalar("SELECT details::text FROM security_audit_log WHERE user_id = $1")
+                .bind(account.id)
                 .fetch_all(&account.app.db)
                 .await
                 .unwrap();
+        assert!(events.iter().any(|e| e.contains("wrong_password")));
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT state::text FROM form_state_cache WHERE state::text LIKE $1",
+        )
+        .bind(format!("%{wrong_password}%"))
+        .fetch_all(&account.app.db)
+        .await
+        .unwrap();
         assert!(states.is_empty(), "{states:?}");
         let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
-        assert!(logged.contains(&account.id.to_string()), "the capture saw the account's lines");
+        assert!(
+            logged.contains(&account.id.to_string()),
+            "the capture saw the account's lines"
+        );
         for secret in [
             wrong_password.as_str(),
             PASSWORD,
