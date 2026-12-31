@@ -565,6 +565,117 @@ fn a_comment_type_that_is_named_is_not_deleted() {
     });
 }
 
+/// A site's comment type does not become another's, or the shipped one again, while
+/// the site's comments hold links under a name that is another kind of field there.
+/// What other sites' comments hold is no matter.
+#[test]
+fn links_a_site_holds_stop_a_type_that_would_show_them() {
+    const SAYS: &str = "Comments still hold links under the name";
+    run_test(async {
+        let site = seed_site("p10held").await;
+        let (hosts, comments) = templates().await;
+        site_templates::adopt(&app().db, &site.machine, "item_type", &hosts, false)
+            .await
+            .expect("adopt the content type");
+        let types = app().state.content_types();
+        types.reload_from_db().await.unwrap();
+        // The site's mood is a link, and one comment of its own holds one.
+        let link = json!({ "target_item": Uuid::nil(), "title": "Merger with Acme" });
+        let linked = async |name: &str| {
+            site.on(async {
+                types.delete_field(name, "mood").await.expect("delete");
+                types
+                    .add_field(name, "mood", "Mood", "link")
+                    .await
+                    .expect("a link");
+            })
+            .await;
+        };
+        linked(&comments).await;
+        site.comment(&hosts, json!({})).await.expect("a comment");
+        let hold = async |name: &str| {
+            sqlx::query("UPDATE item SET fields = fields || $3 WHERE tenant_id = $1 AND type = $2")
+                .bind(site.tenant)
+                .bind(name)
+                .bind(json!({ "mood": link }))
+                .execute(&app().db)
+                .await
+                .unwrap();
+        };
+        hold(&comments).await;
+        let mut taken = Vec::new();
+        let adopted =
+            site_templates::adopt(&app().db, &site.machine, "item_type", &comments, true).await;
+        if !adopted.is_err_and(|e| format!("{e:#}").contains(SAYS)) {
+            taken.push("the template");
+        }
+
+        // A type every site reads, whose mood is a text: the site's own copy put
+        // back as it is shipped.
+        let shipped = type_name("shipped");
+        let mut settings = trovato_kernel::content::comment_fields::base_settings();
+        let mood = json!({ "field_name": "mood", "field_type": { "Text": { "max_length": null } },
+                           "label": "Mood", "required": false, "cardinality": 1, "settings": {} });
+        settings["fields"].as_array_mut().unwrap().push(mood);
+        ItemType::upsert(
+            &app().db,
+            trovato_kernel::models::item_type::CreateItemType {
+                type_name: shipped.clone(),
+                label: "Shipped".to_string(),
+                description: None,
+                has_title: Some(true),
+                title_label: Some("Subject".to_string()),
+                plugin: "core".to_string(),
+                settings: Some(settings),
+                kind: "comment".to_string(),
+            },
+        )
+        .await
+        .expect("a type every site reads");
+        types.reload_from_db().await.unwrap();
+        linked(&shipped).await;
+        let (_, theirs) = (
+            site.comment(&hosts, json!({})).await.expect("a comment"),
+            sqlx::query("UPDATE item SET type = $3 WHERE tenant_id = $1 AND type = $2")
+                .bind(site.tenant)
+                .bind(&comments)
+                .bind(&shipped)
+                .execute(&app().db)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(theirs.rows_affected(), 2);
+        hold(&shipped).await;
+        let restored = site.on(types.restore(&shipped)).await;
+        if !restored.is_err_and(|e| format!("{e:#}").contains(SAYS)) {
+            taken.push("the shipped type");
+        }
+        // The main site's comments hold none.
+        types.delete_field(&comments, "mood").await.expect("delete");
+        types
+            .add_field(&comments, "mood", "Mood", "integer")
+            .await
+            .expect("no comment of the main site's is in the way");
+        for sql in [
+            "DELETE FROM item WHERE tenant_id = $2 AND type = $1",
+            "DELETE FROM site_item_type WHERE type = $1 AND tenant_id = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(&shipped)
+                .bind(site.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&shipped)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        assert!(taken.is_empty(), "{taken:?}");
+    });
+}
+
 /// Limit `field` of the site's own copy of `comments`, to view and to edit.
 async fn limit(site: &Site, comments: &str, field: &str) {
     let both = FieldLimits {

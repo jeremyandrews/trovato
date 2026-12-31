@@ -35,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::content::comment_fields::refuse_links_left;
 use crate::models::ItemType;
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
 use crate::services::audit::AuditTrail;
@@ -517,6 +518,8 @@ async fn adopt_item_type(
             return Ok(Adopted::Unchanged);
         }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
+        let before = Some(&own.settings);
+        refuse_links_left(&mut tx, Some(tenant), before, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.
         if !own.indexed_as(&template) {

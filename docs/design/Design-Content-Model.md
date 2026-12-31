@@ -187,6 +187,10 @@ A site may give comments fields of its own
   choices of a filter), a `Link` field of a comment that names an item reads as
   empty for everybody, an administrator too, also when everybody may open the
   item. A link to an address is read there as any value is.
+- A comment type gets no field that is no `Link` under a name its comments, or
+  their past versions, hold links to items by: the field screens, a config import,
+  an adopted template and putting the type back as shipped are refused with a
+  message that says so. Choose another name.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

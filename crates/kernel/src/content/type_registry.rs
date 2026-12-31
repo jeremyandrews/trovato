@@ -1657,7 +1657,14 @@ impl ContentTypeRegistry {
         // This used to build `{"fields": ...}` and write it over the whole
         // column, so adding a field dropped `title_label`, `published_default`
         // and every other settings key the type carried.
-        self.persist_fields(type_name, &def).await?;
+        self.persist_fields(type_name, &def)
+            .await
+            .map_err(|e| match e.downcast::<comment_fields::LinksLeft>() {
+                Ok(left) => AddFieldError::NameNotForComments {
+                    problem: left.to_string(),
+                },
+                Err(e) => AddFieldError::Other(e),
+            })?;
 
         info!(type_name = %type_name, field = %field_name, "field added");
         Ok(())
@@ -1727,6 +1734,8 @@ impl ContentTypeRegistry {
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{type_name}' not found"))?;
         row.refuse_invalid_media()?;
+        let before = Some(&opened.row.settings);
+        comment_fields::refuse_links_left(&mut tx, target.site, before, &row).await?;
         if opened.unchanged_by(&row) {
             // It says what the shipped type says: the site needs no copy.
             return tx.rollback().await.context("failed to undo a type write");

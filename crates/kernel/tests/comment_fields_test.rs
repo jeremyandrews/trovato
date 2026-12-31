@@ -3596,3 +3596,129 @@ fn a_comment_drawn_inside_an_item_shows_its_tags() {
         }
     });
 }
+
+/// Every way a comment type can be given a field: from the screen, in one call, by
+/// a file, as a whole and back as it is shipped. None takes a field that is no link
+/// under a name comments still hold links by, now or in a past version, one alone
+/// or in a list, and each says so. A link may have the name again, and another
+/// field another name.
+#[test]
+fn a_comment_type_gets_no_other_field_where_its_comments_hold_links() {
+    use trovato_kernel::config_storage::DirectConfigStorage;
+    use trovato_kernel::config_storage::yaml::{export_config, import_config};
+    const SAYS: &str = "Comments still hold links under the name";
+    run_test(async {
+        let app = shared_app().await;
+        let mark = suffix();
+        // Of this test alone: a held value is looked for by the type.
+        let [one, many, past, free] =
+            ["one", "many", "past", "free"].map(|name| format!("{name}_{mark}"));
+        let comments = comment_type(app, &[]).await;
+        let host = host_of(app, &host_type(app, Some(&comments)).await, "bg11p10 held").await;
+        let id = common::comments::Seed::new(host, Uuid::nil(), "said")
+            .store(&app.db)
+            .await;
+        let link = json!({ "target_item": host, "title": "Merger with Acme" });
+        let away = json!({ "uri": "https://example.com/", "title": "Away" });
+        sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+            .bind(id)
+            .bind(&comments)
+            .bind(json!({ &one: link, &many: [away, link], &free: away }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             tenant_id) SELECT $2, id, author_id, title, status, $3, 1, tenant_id FROM item \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .bind(json!({ &past: link }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let types = app.state.content_types();
+        let storage = DirectConfigStorage::new(app.db.clone());
+        let whole = tempfile::tempdir().unwrap();
+        export_config(&storage, &app.db, whole.path(), false)
+            .await
+            .expect("export");
+        let file = format!("item_type.{comments}.yml");
+        let yaml = std::fs::read_to_string(whole.path().join(&file)).unwrap();
+        // The type's file, with `name` as a field of `kind`.
+        let import = async |name: &str, kind: Value| {
+            let mut entity: Value = serde_yml::from_str(&yaml).unwrap();
+            let mut field = text(name, name);
+            field["field_type"] = kind;
+            let fields = entity.pointer_mut("/settings/fields").unwrap();
+            fields.as_array_mut().unwrap().push(field);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(&file),
+                serde_yml::to_string(&entity).unwrap(),
+            )
+            .unwrap();
+            let done = import_config(&storage, &app.db, dir.path(), false).await;
+            types.reload_from_db().await.unwrap();
+            done.map_or_else(|e| format!("{e:#}"), |_| String::new())
+        };
+        let boss = administrator(app).await;
+        let fields = format!("/admin/structure/types/{comments}/fields");
+        let has = async |name: &str| {
+            let row = ItemType::find_by_type(&app.db, &comments).await.unwrap();
+            row.unwrap().settings["fields"].to_string().contains(name)
+        };
+        let mut taken = Vec::new();
+        for name in [&one, &many, &past] {
+            let form = submit(
+                app,
+                &boss,
+                &fields,
+                &format!("manage_fields_{comments}"),
+                &format!("{fields}/add"),
+                &[("label", "Was"), ("name", name), ("field_type", "text")],
+            )
+            .await;
+            if !form.html.contains(SAYS) || has(name).await {
+                taken.push(format!("{name}, the screen: {}", form.status));
+                let _ = types.delete_field(&comments, name).await;
+            }
+            let added = types.add_field(&comments, name, "Was", "integer").await;
+            if !added.is_err_and(|e| e.to_string().contains(SAYS)) || has(name).await {
+                taken.push(format!("{name}, one call"));
+                let _ = types.delete_field(&comments, name).await;
+            }
+            let told = import(name, json!({ "Text": { "max_length": null } })).await;
+            if !told.contains(SAYS) || has(name).await {
+                taken.push(format!("{name}, a file: {told}"));
+                let _ = types.delete_field(&comments, name).await;
+            }
+            let settings = comment_settings(&[text(name, "Was")]);
+            let replaced = types.replace(&comments, &comments, None, settings).await;
+            if !replaced.is_err_and(|e| format!("{e:#}").contains(SAYS)) || has(name).await {
+                taken.push(format!("{name}, the whole type"));
+                let _ = types.delete_field(&comments, name).await;
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
+        // A link again, by either way, which another kind does not take over; and
+        // a name no link to an item is held by.
+        assert_eq!(import(&many, json!("Link")).await, "");
+        types.delete_field(&comments, &many).await.expect("delete");
+        types
+            .add_field(&comments, &one, "Was", "link")
+            .await
+            .expect("a link again");
+        let told = import(&one, json!({ "Text": { "max_length": null } })).await;
+        assert!(told.contains(SAYS), "a link made text by a file: {told}");
+        types
+            .add_field(&comments, &free, "Free", "text")
+            .await
+            .expect("a free name");
+        types
+            .update_field(&comments, &free, "Freed", false, 1)
+            .await
+            .expect("another label");
+    });
+}

@@ -27,6 +27,7 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
+use crate::content::comment_fields::LinksLeft;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::models::ItemType;
 use crate::services::people;
@@ -797,7 +798,13 @@ fn content_type_restore() -> Tool {
                 .content_types()
                 .restore(&type_name)
                 .await
-                .map_err(internal)?
+                .map_err(|e| match e.downcast::<LinksLeft>() {
+                    Ok(left) => ToolError::Conflict {
+                        message: left.to_string(),
+                        detail: None,
+                    },
+                    Err(e) => internal(e),
+                })?
             {
                 return Err(ToolError::not_found(format!(
                     "this site has not changed a shipped content type named {type_name}"
