@@ -77,7 +77,12 @@ fn item_object(
 ) -> Value {
     let id = row["id"].as_str().unwrap_or_default();
     let title = row["title"].as_str().unwrap_or_default();
-    let fields = &row["fields"];
+    // What only the kernel reads of a menu link is not the account's.
+    let fields = if row["type"] == crate::content::menu_link_kind::MENU_LINK_TYPE {
+        crate::models::menu_link_store::without_own_keys(&row["fields"])
+    } else {
+        std::borrow::Cow::Borrowed(&row["fields"])
+    };
     let mut referenced: Vec<Uuid> = row["file_ids"]
         .as_array()
         .into_iter()

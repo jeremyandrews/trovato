@@ -42,7 +42,7 @@ fn shown_fields(kind: i16, fields: &serde_json::Value) -> std::borrow::Cow<'_, s
 }
 
 /// The JSON of `item` a plugin is sent ([`shown_fields`]).
-fn told(item: &Item) -> serde_json::Result<String> {
+pub(crate) fn told(item: &Item) -> serde_json::Result<String> {
     match shown_fields(item.kind, &item.fields) {
         std::borrow::Cow::Borrowed(_) => serde_json::to_string(item),
         std::borrow::Cow::Owned(fields) => serde_json::to_string(&Item {
@@ -5207,7 +5207,7 @@ impl ItemService {
             staged.status = status;
             staged.stage_id = stage;
             info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
-            let item_json = serde_json::to_string(&staged).context("serialize item")?;
+            let item_json = told(&staged).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", staged.kind, &item_json, user)
                 .await;
             let mut details = Self::audit_details(&staged);

@@ -497,7 +497,7 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     };
 
                     let json = match result {
-                        Ok(Some(item)) => match serde_json::to_string(&item) {
+                        Ok(Some(item)) => match crate::content::item_service::told(&item) {
                             Ok(json) => json,
                             Err(_) => return host_errors::ERR_SERIALIZE_FAILED,
                         },
