@@ -47,6 +47,13 @@ BEGIN
     -- Then the network can have none of that name, and each other site with the type
     -- gets a copy for itself.
     own := EXISTS (SELECT 1 FROM group_type WHERE machine_name = new AND tenant_id IS NOT NULL);
+    IF own AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
+       AND EXISTS (SELECT 1 FROM item_type WHERE type = new
+                   UNION ALL
+                   SELECT 1 FROM site_item_type WHERE type = new AND tenant_id = '0193a5a0-0001-7000-8000-000000000001') THEN
+        RAISE EXCEPTION 'a site has a group type "%" of its own, and the main site has a type of that name, which only a group type of the network can govern', new
+            USING HINT = 'The main site''s groups of that type have no rules until the other site gives up its group type of the name: delete it there, with its groups in mind, and run this again. Nothing was changed.';
+    END IF;
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
             SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
             FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))

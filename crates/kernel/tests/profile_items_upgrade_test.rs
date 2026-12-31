@@ -1289,6 +1289,43 @@ fn a_copy_leaves_a_sites_own_group_type_of_the_name() {
     });
 }
 
+/// Only a group type of the network governs the main site, so its type gets no copy
+/// that the kernel would not read where another site has the name for itself.
+#[test]
+fn the_main_site_is_given_no_group_type_of_a_sites_own() {
+    run_test(async {
+        let (scratch, _, two) = two_sites(TRANSLATIONS).await;
+        let db = scratch.pool();
+        run(db, &a_group_type(None, "translation", "page")).await;
+        run(db, &a_group_type(Some(two), "people", "page")).await;
+        run(db, &a_type(None, "people")).await;
+        run(db, &a_group(DEFAULT_TENANT_ID, "people", "page")).await;
+        let was = all_of_it(db).await;
+        let (told, _) = refusal(db, &copy_for("people")).await;
+        assert!(told.contains("the main site has a type"), "{told}");
+        assert_eq!(all_of_it(db).await, was, "nothing is changed");
+        let open = texts(db, &check_query("translation")).await.join("\n");
+        assert!(open.contains("people"), "{open}");
+    });
+}
+
+/// A site's own group type `profile` beside no type of the name goes with a rename
+/// for every site, or the upgrade would stop at it.
+#[test]
+fn a_group_type_with_no_type_goes_with_a_rename_for_every_site() {
+    run_test(async {
+        let (scratch, one, two) = two_sites(PROFILES).await;
+        let db = scratch.pool();
+        run(db, &a_type(Some(one), "profile")).await;
+        run(db, &a_group_type(Some(two), "profile", "page")).await;
+        run(db, &rename("profile", "members", "")).await;
+        let group_types = "SELECT machine_name FROM group_type ORDER BY 1";
+        assert_eq!(texts(db, group_types).await, ["members"]);
+        assert!(texts(db, &check_query("profile")).await.is_empty());
+        migrate(db, None).await.expect("the upgrade");
+    });
+}
+
 /// The script that copies takes no name that would leave groups without rules
 /// unnoticed: one no type has, and the kernel's own. Nor does it do a thing twice,
 /// or where nothing has the old name.

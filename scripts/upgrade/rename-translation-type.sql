@@ -60,11 +60,12 @@ BEGIN
     IF of <> '' THEN
         SELECT id INTO STRICT site FROM tenant WHERE machine_name = of;
     END IF;
-    -- One that has the type under another new name keeps its group type for that.
-    SELECT COALESCE(array_agg(t.id), '{}') INTO theirs FROM tenant t WHERE t.id = site OR (site IS NULL AND EXISTS (
+    -- One that has the type under another new name keeps its group type for that. (No
+    -- earlier copy renamed a type `profile`.)
+    SELECT COALESCE(array_agg(t.id), '{}') INTO theirs FROM tenant t WHERE t.id = site OR (site IS NULL AND (old = 'profile' OR EXISTS (
         SELECT 1 FROM item_type WHERE type = new OR (type = old AND NOT kernels)
         UNION ALL
-        SELECT 1 FROM site_item_type s WHERE s.tenant_id = t.id AND (s.type = new OR (s.type = old AND NOT kernels))));
+        SELECT 1 FROM site_item_type s WHERE s.tenant_id = t.id AND (s.type = new OR (s.type = old AND NOT kernels)))));
     old_here := NOT kernels AND (
         EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND (site IS NULL OR tenant_id = site))
         OR (site IS NULL AND EXISTS (SELECT 1 FROM item_type WHERE type = old)));

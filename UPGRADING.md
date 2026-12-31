@@ -1000,15 +1000,17 @@ sites, do this before you run any script again, **also when a site still has its
 1. Write down the new name on each site where the script was run. The query above does
    not print a site whose groups are empty, so look at every one.
 2. One name is left for step 3: that of a site that still has a type `translation`, or
-   else any. For **every other name**, take
+   else any for which no site has a group type of its own. For **every other name**, take
    [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
    new release, put the name in its second `SET LOCAL` line, and run it:
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`. The type gets a copy
    of the group type `translation`, and its place on every list that has `translation`.
    It says on which sites. A site that always had a type of that name is one of them.
 3. Run the rename script for the name that is left, with its site, or with none where
-   several sites have that name or still have a type `translation`: those get one name. Where a group type of a site's own is still printed, run
-   it for that site too.
+   several sites have that name or still have a type `translation`: those get one name.
+   Where a group type of a site's own is still printed, run it for that site too. If no
+   name could be left, because a site has a group type of its own for each, leave this
+   step out: the group type `translation` stays, is printed, and governs nothing.
 4. Run `trovato cache clear`, when the site is running.
 
 If you find another name after that, run the copy script for it with the name of step 3
