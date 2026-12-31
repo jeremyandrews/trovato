@@ -1,7 +1,7 @@
 //! An account's profile, an item of the kind `profile` (BG11 part 14).
 //!
 //! Every person's account has one, on the account's site, of the one type
-//! [`PROFILE_TYPE`], and its author is the account. It holds what the person
+//! `PROFILE_TYPE`, and its author is the account. It holds what the person
 //! says about themselves and how they want to be told of things: never their
 //! name, address, password or state, which stay on `users`. A service account
 //! and the anonymous one have none.
@@ -10,21 +10,21 @@
 //!
 //! One function writes a profile, `create_profiles` in the database
 //! (`profile_items_type_and_rules`). Every statement that adds an account calls
-//! it, in its own `RETURNING` or through [`create_in`] in the same transaction,
+//! it, in its own `RETURNING` or through `create_in` in the same transaction,
 //! so there is no account without one; `profile_items_test` reads the source for
 //! a statement that does not. An account that a server of the release before
 //! profiles made during an upgrade gets its own when its owner opens the profile
-//! to edit it ([`for_editing`]), or when an operator runs
+//! to edit it (`for_editing`), or when an operator runs
 //! `CALL profiles_for_accounts(10000);`. Nobody else's read writes one.
 //!
-//! [`delete_of`] takes it away when the account is deleted, before anything
+//! `delete_of` takes it away when the account is deleted, before anything
 //! hands the account's posts to somebody else. A trigger does the same for any
 //! other statement that deletes the account.
 //!
 //! # Not content
 //!
 //! No form, tool, plugin or import makes, clones or deletes a profile
-//! ([`ProfileRefused`]), and no list, count, feed, search or export of content
+//! (`ProfileRefused`), and no list, count, feed, search or export of content
 //! has one: [`super::kind::standalone_predicate`]. Its page is `/user/{id}`. Who
 //! may do what with it is a rule of its own ([`crate::access::profile`]), and a
 //! save of one is told to plugins as a change of the account, by

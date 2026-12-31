@@ -7707,7 +7707,7 @@ impl ItemService {
     /// share a context: rows in the same groups with the same viewer roles
     /// share a dispatch, and each dispatch decides the union of their names.
     ///
-    /// `profiles` says which rows are of profiles ([`Self::profile_rows`]); a
+    /// `profiles` says which rows are of profiles (`Self::profile_rows`); a
     /// caller that shows none gives the default, and the fields of a profile are
     /// then nobody's but who administers accounts'.
     pub async fn field_access_decisions_page(

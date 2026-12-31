@@ -20,7 +20,7 @@
 //! no group and no plugin's `tap_item_access` answer reaches it.
 //!
 //! What of its fields a viewer is shown is not decided here: each has a
-//! visibility of its own ([`crate::content::profile_kind::shows_fields_to`]).
+//! visibility of its own (`crate::content::profile_kind::shows_fields_to`).
 //!
 //! The same rule is in SQL ([`super::sql::SiteRule::profile_sql`]) and in the
 //! Lean model (`verification/Trovato/Access.lean`), with the theorem

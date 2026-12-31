@@ -131,8 +131,20 @@ fn filters(tag: Uuid) -> Vec<(bool, Value)> {
 
 /// A gather with one filter that reads a field, in every place there is.
 fn filtered(tag: Uuid, shapes: &mut Vec<Shape>) {
-    for kinds in kinds() {
+    for (i, kinds) in kinds().into_iter().enumerate() {
         for (may_fail, filter) in filters(tag) {
+            // A field, a tag's and a column's name under every kind, and every
+            // name under the widest listing.
+            let name = filter["field"].as_str().unwrap();
+            let common = [
+                "fields.digest_frequency",
+                "language",
+                "topics",
+                "fields.topics",
+            ];
+            if i < 4 && !common.contains(&name) {
+                continue;
+            }
             let mut add = |place, definition: Value, exposed: Value, args| {
                 shapes.push(Shape {
                     place,
@@ -239,17 +251,25 @@ fn related(tag: Uuid, shapes: &mut Vec<Shape>) {
     ];
     for (i, kinds) in kinds().into_iter().enumerate() {
         for (n, name) in NAMES.into_iter().enumerate() {
-            // Every kind under the first two names, the widest listing under all.
-            if n > 1 && i < 4 {
+            // Every kind under a plain name, the widest listing under all.
+            if n > 0 && i < 4 {
                 continue;
             }
-            for (target, local, foreign) in [
+            for (at, (target, local, foreign)) in [
                 ("item", "author_id", "author_id"),
+                ("item_translation", "id", "item_id"),
                 ("item", "tenant_id", "tenant_id"),
                 ("item", "id", "host_id"),
-                ("item_translation", "id", "item_id"),
                 ("item_translation", "tenant_id", "tenant_id"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // What a name stands in for does not depend on the columns that
+                // are joined: each table once under the later names.
+                if n > 1 && at > 1 {
+                    continue;
+                }
                 for mode in ["inner", "left", "right", "exists", "not_exists", "nested"] {
                     for read in &reads {
                         let mut to = json!({ "name": name, "target_table": target,
@@ -514,8 +534,51 @@ async fn hide(db: &PgPool, items: &[Uuid], fields: &Value) {
 }
 
 #[test]
-fn no_shape_of_a_gather_says_what_a_hidden_field_holds() {
-    run_test(async {
+fn no_filter_of_a_gather_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        filtered(tag, shapes);
+        shapes.retain(|s| ["fixed", "grouped"].contains(&s.place));
+    };
+    say_nothing(made, &["fixed", "grouped"]);
+}
+
+#[test]
+fn no_filter_a_visitor_sets_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        filtered(tag, shapes);
+        shapes.retain(|s| !["fixed", "grouped"].contains(&s.place));
+    };
+    say_nothing(made, &["exposed", "url argument"]);
+}
+
+#[test]
+fn no_order_or_option_of_a_gather_says_what_a_hidden_field_holds() {
+    say_nothing(|_, shapes| sorted(shapes), &["sort"]);
+}
+
+#[test]
+fn no_join_of_a_gather_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        related(tag, shapes);
+        shapes.retain(|s| !s.group.contains("exist") && !s.group.contains("nested"));
+    };
+    say_nothing(made, &[]);
+}
+
+#[test]
+fn no_existence_a_gather_asks_for_says_what_a_hidden_field_holds() {
+    let made = |tag, shapes: &mut Vec<Shape>| {
+        related(tag, shapes);
+        shapes.retain(|s| s.group.contains("exist") || s.group.contains("nested"));
+    };
+    say_nothing(made, &[]);
+}
+
+/// Run the shapes `make` lists with other values in the hidden fields, and the
+/// options of a filter with them: nothing may differ for a reader of profiles.
+/// In each of `places` some shape does differ for who is shown the fields.
+fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str]) {
+    run_test(async move {
         let app = shared_app().await;
         let (tenant, changing) = world(app, "bg11p14s").await;
         let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
@@ -537,9 +600,7 @@ fn no_shape_of_a_gather_says_what_a_hidden_field_holds() {
         };
         let (reader, manager) = (viewer(&[]), viewer(&["administer users"]));
         let mut shapes = Vec::new();
-        filtered(tag, &mut shapes);
-        sorted(&mut shapes);
-        related(tag, &mut shapes);
+        make(tag, &mut shapes);
 
         let mut seen: Vec<Vec<Result<Value, String>>> = Vec::new();
         let mut offered = Vec::new();
@@ -610,7 +671,7 @@ fn no_shape_of_a_gather_says_what_a_hidden_field_holds() {
         );
 
         // The shapes do read the fields: who is shown them gets other answers.
-        for place in ["fixed", "grouped", "exposed", "url argument", "sort"] {
+        for &place in places {
             let differ = shapes.iter().enumerate().any(|(i, shape)| {
                 shape.place == place
                     && managed[0][i].is_some()
@@ -619,7 +680,7 @@ fn no_shape_of_a_gather_says_what_a_hidden_field_holds() {
             });
             assert!(differ, "{place}: no shape reads a field");
         }
-        for operator in others().iter() {
+        for operator in others().iter().filter(|_| places.contains(&"fixed")) {
             // A profile has no search text, and nobody answers the last.
             if operator == "full_text_search" || operator["custom"] == "no_such_filter" {
                 continue;

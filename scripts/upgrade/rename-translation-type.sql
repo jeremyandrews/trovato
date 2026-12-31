@@ -18,8 +18,7 @@
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql
 --
 -- It is one transaction: it does all of it or nothing. `translation_items_test`
--- and
--- `profile_items_test` run it.
+-- and `profile_items_upgrade_test` run it.
 BEGIN;
 -- The name the type has: `translation` or `profile`.
 SET LOCAL rename.old = 'translation';
