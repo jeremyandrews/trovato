@@ -1,0 +1,5 @@
+The `WritesSlow` alert of the hosted platform on AWS counts people again. The cluster calls `/cron/{key}` once a minute and the call answers when the whole run is over, but the collector labelled it a write like any save, so on a quiet network cron was most of the "writes" and a few slow runs an hour sent the email. The collector now labels those calls `slo="cron"`, `WritesSlow` also asks for twenty slow answers in its six hours, as `WritesFailing` asks for twenty failures, and a new morning alert, `CronFailing`, reports cron calls that fail or a cron that has not succeeded for half an hour.
+
+A cron run that takes over a second says why: its `cron completed` line ends with `slowest=`, the slowest steps of the run with their milliseconds, a plugin's part named by plugin and site. A faster run logs what it always did.
+
+On a hosted install the clean up of old image derivatives lists one site's directory in the file store a run, each site in its turn, instead of every site's every minute. That was a call to the bucket per site in every cron run, so each new site made cron slower.

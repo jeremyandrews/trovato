@@ -163,8 +163,74 @@ plugin. Fix it like any bug.
 
 ### WritesSlow
 
-Fewer than 95% of saves and admin pages answer within a second. Look for a slow
-query in RDS Performance Insights.
+Of the saves and admin pages of the last six hours, fewer than 95% answered
+within a second, and at least twenty did not. It counts what a person waits for:
+every POST, PUT, PATCH and DELETE, and every page under `/admin`. The call that
+runs cron is not in it (that is [CronFailing](#cronfailing)), so this email means
+that people waited.
+
+Which pages: in Grafana, Explore, the share of each that answered within a second,
+the worst first:
+
+```promql
+sort(
+  sum by (path) (increase(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h]))
+    / (sum by (path) (increase(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h])) > 0)
+)
+```
+
+Then the log says where the time of such a request went: the database, a plugin or
+the page itself. Look for a slow query in RDS Performance Insights too.
+
+```sh
+kubectl --context trovato -n network logs deployment/trovato --all-pods --since=6h | grep "slow request"
+```
+
+**A slow cron run** takes the database from the people who save meanwhile, so look
+at those as well:
+
+```sh
+kubectl --context trovato -n network logs deployment/trovato --all-pods --since=6h | grep "cron completed" \
+  | grep slowest | sed 's|tasks.*slowest|slowest|'
+```
+
+Nothing printed means that every run took less than a second. A run that took
+longer names its slowest steps, at most five, the slowest first, each with its
+milliseconds:
+
+```text
+cron completed duration_ms=1339 slowest=tap_cron (calls: 33): 483 ms, sweep_stale_derivatives: 353 ms, audit_rows_placed: 112 ms, backfill_accessibility_scan: 52 ms, tap_cron:trovato_scheduled_publishing@0193a5a0-0001-7000-8000-000000000001: 37 ms
+```
+
+- A name alone (`cleanup_expired_sessions`) is a step of the kernel. Search
+  `crates/kernel/src/cron/mod.rs` for it.
+- `tap_cron (calls: 33)` is all the plugins' work of the run together.
+- `tap_cron:<plugin>@<site id>` is one plugin's part of it for one site, by the site's
+  id. The same plugin with many ids is the plugin; many plugins with one id is
+  that site.
+- The steps do not add up to the run: only the slowest are named, and a plugin's
+  part is also in `tap_cron`.
+
+The same step in most of the lines is a bug to report, with one of the lines. A
+different one each time is a busy database.
+
+### CronFailing
+
+More than 3% of the calls that run cron in the last six hours ended in an error,
+and still do; or none has succeeded for half an hour. Pages and saves go on.
+Mail, scheduled publishing, imports and clean up wait until cron runs again, and
+then catch up by themselves.
+
+```sh
+kubectl --context trovato -n network get cronjob,jobs
+kubectl --context trovato -n network logs deployment/trovato --all-pods --since=1h | grep -i cron
+```
+
+- The newest job has no pod, or its pod does not start: `kubectl --context trovato
+  -n network describe job <name>` says why.
+- The call answers 403: the key in the job's secret is not the site's. Run
+  `deploy.sh` again.
+- It answers 500: the log has the error.
 
 ### OneServerCannotWrite
 

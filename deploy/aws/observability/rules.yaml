@@ -11,7 +11,8 @@
 # reaches the same people from modules/alerts, without Grafana.
 #
 # The label slo="write" is Alloy's (kubernetes/observability): a POST, PUT,
-# PATCH or DELETE, or any request to /admin.
+# PATCH or DELETE, or any request to /admin. The cluster's own call that runs
+# cron is slo="cron" instead: no one waits for that (CronFailing).
 groups:
   - name: page
     rules:
@@ -112,14 +113,41 @@ groups:
         labels: { severity: morning }
         annotations:
           summary: "{{ $labels.site }}: more writes fail than the month's budget allows"
+      # And twenty slow answers in those hours, as WritesFailing asks for twenty
+      # failures: one slow save among the few of a quiet network is no trend.
       - alert: WritesSlow
         expr: |
           sum by (site) (rate(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h]))
             / sum by (site) (rate(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h])) < 0.95
+          and
+          sum by (site) (increase(http_request_duration_seconds_bucket{slo="write",le="+Inf"}[6h]))
+            - sum by (site) (increase(http_request_duration_seconds_bucket{slo="write",le!="+Inf"}[6h])) >= 20
         for: 30m
         labels: { severity: morning }
         annotations:
           summary: "{{ $labels.site }}: fewer than 95% of writes and admin pages answer within a second"
+      # The cluster's call that runs cron, once a minute (site/85-cron.yaml).
+      # First the calls that answer with an error, by the numbers of
+      # WritesFailingSlowly. Then the job itself, which alone knows of a call
+      # that was refused, cut off or never made.
+      - alert: CronFailing
+        expr: |
+          (
+            sum by (site) (rate(http_requests_total{slo="cron",status=~"5.."}[6h]))
+              / sum by (site) (rate(http_requests_total{slo="cron"}[6h])) > 6 * 0.005
+            and
+            sum by (site) (rate(http_requests_total{slo="cron",status=~"5.."}[30m]))
+              / sum by (site) (rate(http_requests_total{slo="cron"}[30m])) > 6 * 0.005
+          )
+          or
+          max by (site) (label_replace(
+            time() - (kube_cronjob_status_last_successful_time{cronjob="trovato-cron"}
+              or kube_cronjob_created{cronjob="trovato-cron"}),
+            "site", "$1", "namespace", "(.*)")) > 1800
+        for: 15m
+        labels: { severity: morning }
+        annotations:
+          summary: "{{ $labels.site }}: cron calls fail, or none has succeeded for half an hour"
       - alert: OneServerCannotWrite
         expr: |
           min by (site, store) (trovato_write_probe_ok) == 0
