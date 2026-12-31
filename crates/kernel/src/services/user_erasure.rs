@@ -504,8 +504,8 @@ async fn remove_file_values(
     let mut last = None::<(bool, uuid::Uuid)>;
     loop {
         // A translation's fields are its original's.
-        let rows: Vec<(uuid::Uuid, String, serde_json::Value, bool)> = sqlx::query_as(
-            "SELECT i.id,COALESCE(o.type,i.type),i.fields,i.kind=8 FROM item i
+        let rows: Vec<(uuid::Uuid, String, serde_json::Value, bool, uuid::Uuid)> = sqlx::query_as(
+            "SELECT i.id,COALESCE(o.type,i.type),i.fields,i.kind=8,i.tenant_id FROM item i
              LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
              WHERE ($2::uuid IS NULL OR (i.kind=8,i.id)>($3::bool,$2))
              AND i.author_id<>$1 AND i.id IN
@@ -535,13 +535,15 @@ async fn remove_file_values(
             .bind(owner)
             .fetch_all(&mut **tx)
             .await?;
+        // By the site too: two sites may define a type of one name differently.
         let mut definitions = std::collections::HashMap::new();
         let mut updated = Vec::new();
-        for (id, kind, mut fields, _) in rows {
-            if !definitions.contains_key(&kind) {
+        for (id, kind, mut fields, _, site) in rows {
+            let of = (site, kind);
+            if !definitions.contains_key(&of) {
                 definitions.insert(
-                    kind.clone(),
-                    file_refs::load_field_definitions(tx, &kind).await?,
+                    of.clone(),
+                    file_refs::load_field_definitions_on(tx, &of.1, site).await?,
                 );
             }
             let (file_ids, uris) = refs
@@ -549,7 +551,7 @@ async fn remove_file_values(
                 .filter(|r| r.0 == id)
                 .map(|r| (r.1, r.2.clone()))
                 .unzip::<_, _, Vec<_>, _>();
-            file_refs::remove_erased_references(&mut fields, &definitions[&kind], &file_ids, &uris);
+            file_refs::remove_erased_references(&mut fields, &definitions[&of], &file_ids, &uris);
             updated.push(fields);
         }
         let changed: Vec<uuid::Uuid> = sqlx::query_scalar(

@@ -42,7 +42,7 @@ account; the content importer keeps each record's own author.
 | `trovato user reset-second-factor <user> [--passkeys] [--site <name>]` | Take the second factor off an account whose owner lost their phone and recovery codes, or whose server lost its `ENCRYPTION_KEY` (this command needs none): deletes the app's key and the recovery codes, ends the account's sessions, and records it. The password alone signs in again, to the pages that set up a new factor when one of the account's roles requires one. With `--passkeys`, removes the account's passkeys too. An account without a second factor is left alone, and the command says so. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
-| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, give it a copy of each ordinary network role, and create the owner as an account of the site (no password) holding `owner`. |
+| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, give it a copy of each ordinary network role and of each item type the main site wrote, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
@@ -50,7 +50,7 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
-| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the only kind is `role`. Run again it changes nothing; `--replace` gives the copy the template's permissions and prints what it added and removed. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role` and `item_type`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
 | `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
@@ -435,7 +435,12 @@ trovato site catalogue [--json]
 Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 
 - `adopt-template` gives an existing site its own copy of a network template.
-  The only kind is `role`, and `<id>` is the network role's machine name. A new
+  The kinds are `role`, whose `<id>` is the network role's machine name, and
+  `item_type`, whose `<id>` is the machine name of a type the main site wrote.
+  A type is copied with all its fields; a site that has one of the name keeps it,
+  and with `--replace` it is made as the template is now, `added: ` and
+  `removed: ` naming its fields, while the site's items keep what they hold. A type
+  the kernel or a plugin ships is refused: every site has it. For a role: a new
   site gets a copy of every ordinary network role when it is created; this is
   for a site made before the role existed. The copy holds the permissions a
   site role may hold of the network role's, is given to nobody, and records the
@@ -452,7 +457,8 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 - `catalogue` lists every item type, gather and text format the kernel and
   the enabled plugins ship, as `owner`, `kind`, `id` and `state`, tab
   separated: `shipped` when the stored definition is what the code shipped,
-  `edited` when it has changed since, `missing` when it is not stored.
+  `edited` when the main site has changed it since, `missing` when it is not
+  stored.
   `--json` adds the shipped and the stored hash. The hashes ship with the code
   (`crates/kernel/catalogue/`) and every start writes them to
   `catalogue_definition`.
@@ -964,8 +970,8 @@ request on the site's own host runs: an import writes every row to that
 site (its own item types, gathers, text formats, categories, tags, aliases,
 menu links, tiles, files, items, translations, its own settings, and the
 rows of a plugin config table that has `tenant_id`), and an export writes
-that site's own rows only, never another site's, nor a network item type,
-format or gather the site merely inherits. A name no site has, and the
+that site's own rows only, never another site's, nor a shipped item type the
+site has not changed, nor a format or gather it merely inherits. A name no site has, and the
 main site's (`default`, whose config the commands without the
 flag handle), are refused before anything is written. An import into a
 site runs no plugin migrations and resolves no `env:` value.
@@ -990,7 +996,7 @@ site runs no plugin migrations and resolves no `env:` value.
   format, say) is what every site inherits: skipped with a warning, so a
   whole single site export loads.
 - Any other file whose id another site or the network already holds (an
-  item, an alias, a gather's `query_id`, a network item type's name), a
+  item, an alias, a gather's `query_id`), a
   menu link under another site's link, and a tile whose machine name is
   taken elsewhere fail the import, naming the file, and nothing at all is
   written.

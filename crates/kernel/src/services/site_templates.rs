@@ -12,8 +12,13 @@
 //! network's template reaches no site, and a site's change to its copy
 //! reaches neither the network nor another site.
 //!
-//! The only kind so far is [`TemplateKind::Role`]: every ordinary network
-//! role, those a plugin seeded (`category_admin`, `comment_moderator`, ...)
+//! [`TemplateKind::ItemType`] is an item type the main site wrote, which
+//! `item_type.template` marks. The copy is the whole definition, and lets the
+//! site's `system` role create items of it. A name the site has already keeps
+//! the site's own type. The types the kernel and the plugins ship are no
+//! templates: every site has them.
+//!
+//! [`TemplateKind::Role`] is every ordinary network role, those a plugin seeded (`category_admin`, `comment_moderator`, ...)
 //! and those an operator wrote. The implicit roles and administrator roles
 //! are no templates. A copy holds what a site role may hold of the
 //! template's permissions ([`crate::models::role::site_role_may_hold`],
@@ -30,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::models::ItemType;
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
 use crate::services::audit::AuditTrail;
 use crate::services::role::{record_grants, record_role};
@@ -40,16 +46,19 @@ use crate::services::site_roles::{self, IMPLICIT_ROLES};
 pub enum TemplateKind {
     /// A network role.
     Role,
+    /// An item type the main site wrote.
+    ItemType,
 }
 
 impl TemplateKind {
     /// Every kind, as `trovato site adopt-template` lists them.
-    pub const ALL: [TemplateKind; 1] = [Self::Role];
+    pub const ALL: [TemplateKind; 2] = [Self::Role, Self::ItemType];
 
     /// The kind's name, on the command line and in `template_origin.kind`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Role => "role",
+            Self::ItemType => "item_type",
         }
     }
 
@@ -146,8 +155,8 @@ async fn role_templates_in(
         .collect())
 }
 
-/// Record that the site `tenant`'s role `role_id` is a copy of the template
-/// `template_id` holding `sha256`, on `conn`.
+/// Record that the site `tenant`'s definition `template_id` of `kind` (the role
+/// `role_id`, for a role) is a copy of the template holding `sha256`, on `conn`.
 async fn record_origin_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
@@ -262,12 +271,76 @@ async fn copy_role_in(
     Ok(Some(added))
 }
 
+/// `permissions` without those over a field the site `tenant` does not have: the
+/// main site's own change of a type is not the site's, and a field of the name
+/// the site makes later must not inherit a grant.
+async fn of_the_sites_fields<'a>(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    permissions: Vec<&'a str>,
+) -> Result<Vec<&'a str>> {
+    let unknown: Vec<String> = sqlx::query_scalar(
+        "SELECT p FROM UNNEST($2::text[]) p \
+         WHERE p ~ '^(view|edit) field [^ ]+ [^ ]+$' \
+           AND NOT EXISTS (SELECT 1 FROM item_type_of($1, split_part(p, ' ', 3)) t, \
+                                  jsonb_array_elements(COALESCE(t.settings -> 'fields', '[]')) f \
+                           WHERE f ->> 'field_name' = split_part(p, ' ', 4))",
+    )
+    .bind(tenant)
+    .bind(&permissions)
+    .fetch_all(conn)
+    .await
+    .context("failed to look for the site's fields")?;
+    Ok(permissions
+        .into_iter()
+        .filter(|p| !unknown.iter().any(|u| u == p))
+        .collect())
+}
+
+/// Give the site `tenant` its own copy of the item type `template`, record its
+/// origin and let the site's `system` role create items of it, on `conn`.
+/// `false`, writing nothing, when the site has a type of the name of its own.
+async fn copy_item_type_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    template: &ItemType,
+) -> Result<bool> {
+    let name = template.type_name.as_str();
+    if !ItemType::copy_to_site_in(conn, tenant, name).await? {
+        return Ok(false);
+    }
+    record_origin_in(
+        conn,
+        tenant,
+        TemplateKind::ItemType,
+        name,
+        &template.definition_sha256(),
+        None,
+    )
+    .await?;
+    if !crate::content::kind::is_kernels_own(&template.kind) {
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, 'create ' || $2 || ' content' FROM roles r \
+             WHERE r.tenant_id = $1 AND r.machine_name = 'system' \
+             FOR KEY SHARE OF r \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(name)
+        .execute(&mut *conn)
+        .await
+        .context("failed to let the site create items of its type")?;
+    }
+    Ok(true)
+}
+
 /// Copy every template into the new site `tenant`, on its creation's own
-/// transaction, after the roles every site has were seeded: each ordinary
-/// network role holding a permission a site role may hold, under a name the
-/// site does not have yet. Returns the machine names copied. Nobody is given
-/// a copy, and the creation's own event stands for each, as for the roles
-/// every site has.
+/// transaction, after the roles every site has were seeded: each item type the
+/// main site wrote, and each ordinary network role holding a permission a site
+/// role may hold, under a name the site does not have yet. Returns the names
+/// copied. Nobody is given a copied role, and the creation's own event stands
+/// for each, as for the roles every site has.
 ///
 /// # Errors
 ///
@@ -277,7 +350,8 @@ pub async fn copy_into_new_site_in(
     tenant: Uuid,
 ) -> Result<Vec<String>> {
     let mut copied = Vec::new();
-    for kind in TemplateKind::ALL {
+    // The types first: a role's grants are over the fields the site has.
+    for kind in [TemplateKind::ItemType, TemplateKind::Role] {
         match kind {
             TemplateKind::Role => {
                 let audit = AuditTrail::disabled();
@@ -287,6 +361,7 @@ pub async fn copy_into_new_site_in(
                         continue;
                     }
                     let permissions = template.copied_permissions(tenant);
+                    let permissions = of_the_sites_fields(conn, tenant, permissions).await?;
                     if permissions.is_empty() {
                         continue;
                     }
@@ -298,6 +373,13 @@ pub async fn copy_into_new_site_in(
                     }
                 }
             }
+            TemplateKind::ItemType => {
+                for template in ItemType::templates_in(conn).await? {
+                    if copy_item_type_in(conn, tenant, &template).await? {
+                        copied.push(template.type_name);
+                    }
+                }
+            }
         }
     }
     Ok(copied)
@@ -306,11 +388,12 @@ pub async fn copy_into_new_site_in(
 /// What [`adopt`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Adopted {
-    /// The site had no copy and has one now, holding these permissions.
-    Copied { permissions: Vec<String> },
+    /// The site had no copy and has one now, holding these permissions (a role)
+    /// or fields (an item type).
+    Copied { holds: Vec<String> },
     /// The site's own definition of the name is as it was.
     Unchanged,
-    /// The site's copy now holds the template's permissions: these were
+    /// The site's copy is now as the template: these permissions or fields were
     /// added and these taken away.
     Replaced {
         added: Vec<String>,
@@ -322,14 +405,16 @@ pub enum Adopted {
 /// template `id` of `kind`. A site that has a definition of that name keeps
 /// it as it is, unless `replace`: then it is given the template's
 /// permissions, those it lacks added and those the template lacks taken
-/// away. The copy records its origin. A role adopted or replaced writes the
+/// away, or the item type's whole definition (its items keep what they hold).
+/// The copy records its origin. A role adopted or replaced writes the
 /// events every change of a site's role writes, and every server drops what
 /// it cached of the site's permissions.
 ///
 /// # Errors
 ///
 /// An unknown kind, site or template, a template that is none (an implicit
-/// or administrator role, or a name every site has its own of), one holding
+/// or administrator role, a name every site has its own of, or an item type
+/// every site has), one holding
 /// no permission a site role may hold, or a failed statement. Nothing is
 /// changed then.
 pub async fn adopt(
@@ -343,7 +428,148 @@ pub async fn adopt(
     let tenant = site_roles::find_site(pool, site).await?.id;
     match kind {
         TemplateKind::Role => adopt_role(pool, tenant, id, replace).await,
+        TemplateKind::ItemType => adopt_item_type(pool, tenant, id, replace).await,
     }
+}
+
+/// [`adopt`] for an item type.
+async fn adopt_item_type(
+    pool: &PgPool,
+    tenant: Uuid,
+    name: &str,
+    replace: bool,
+) -> Result<Adopted> {
+    if tenant == crate::models::tenant::DEFAULT_TENANT_ID {
+        bail!("the templates are the main site's own, which has nothing to copy");
+    }
+    let mut tx = pool.begin().await?;
+    // The side of the lock a site being made holds, as for a role: the
+    // template's deletion waits for this copy, or this for it.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 2)")
+        .execute(&mut *tx)
+        .await
+        .context("failed to wait for the item types")?;
+    // Held, so that the copy is of the template as it is when this commits.
+    let template = match ItemType::hold_shared(&mut tx, name).await? {
+        Some(row) if row.template => row.item_type,
+        Some(_) => bail!("{name:?} is no template: every site has this item type already"),
+        None => bail!("the main site has no item type {name:?} to copy"),
+    };
+    let mut fields = crate::content::type_import::field_names(&template.settings);
+    let mut reindexed = false;
+    let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
+        Adopted::Copied { holds: fields }
+    } else {
+        let own = ItemType::find_own(&mut *tx, tenant, name)
+            .await?
+            .context("the site's item type went away meanwhile")?;
+        if !replace || own.same_definition(&template) {
+            return Ok(Adopted::Unchanged);
+        }
+        ItemType::replace_own_in(&mut tx, tenant, &template).await?;
+        // With the change, so that no search finds an item by the words of a
+        // field the template limits to see.
+        if !own.indexed_as(&template) {
+            crate::search::reindex_type_in(&mut tx, Some(tenant), name).await?;
+            reindexed = true;
+        }
+        record_origin_in(
+            &mut tx,
+            tenant,
+            TemplateKind::ItemType,
+            name,
+            &template.definition_sha256(),
+            None,
+        )
+        .await?;
+        let mut removed = crate::content::type_import::field_names(&own.settings);
+        let had = removed.clone();
+        removed.retain(|field| !fields.contains(field));
+        fields.retain(|field| !had.contains(field));
+        Adopted::Replaced {
+            added: fields,
+            removed,
+        }
+    };
+    tx.commit().await?;
+    crate::cache::generation::bump_tenant(
+        crate::cache::generation::CacheKind::ContentTypes,
+        tenant,
+    );
+    if reindexed {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+    }
+    site_roles::roles_changed(tenant);
+    Ok(done)
+}
+
+/// Whether a site wrote a type named `name` itself: one that is no copy of the
+/// main site's template.
+///
+/// # Errors
+///
+/// When the statement fails.
+pub async fn written_by_a_site(pool: &PgPool, name: &str) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM site_item_type s \
+                        WHERE s.type = $1 AND s.tenant_id <> $2 \
+                          AND NOT EXISTS (SELECT 1 FROM item_type c \
+                                          WHERE c.type = s.type AND NOT c.template) \
+                          AND NOT EXISTS (SELECT 1 FROM template_origin o \
+                                          WHERE o.tenant_id = s.tenant_id \
+                                            AND o.kind = 'item_type' AND o.template_id = s.type))",
+    )
+    .bind(name)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_one(pool)
+    .await
+    .context("failed to look for a site's own item type")
+}
+
+/// Give every site that has no type of the name its own copy of each template
+/// in `names`, as [`adopt`] gives one site one: what a network group type is
+/// made of, which every site sees until group types are each site's own (part
+/// S10). A name that is no template is passed over. How many copies were made.
+///
+/// # Errors
+///
+/// When a statement fails; no site is given anything then.
+pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    // As a site being made takes it, so that none is made meanwhile without them.
+    sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+        .execute(&mut *tx)
+        .await
+        .context("failed to wait for the item types")?;
+    let mut copies = 0;
+    for name in names {
+        let Some(template) = ItemType::hold_shared(&mut tx, name)
+            .await?
+            .filter(|row| row.template)
+        else {
+            continue;
+        };
+        let given =
+            crate::services::catalogue_split::copy_to_sites(&mut tx, &template.item_type, false)
+                .await?;
+        copies += given.len() as u64;
+        // Only where a copy was made now: another site's owner may have taken
+        // the grant for the site's own type back.
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, 'create ' || s.type || ' content' FROM site_item_type s \
+             JOIN roles r ON r.tenant_id = s.tenant_id AND r.machine_name = 'system' \
+             WHERE s.type = $1 AND s.tenant_id = ANY($2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(name)
+        .bind(&given)
+        .execute(&mut *tx)
+        .await
+        .context("failed to let the sites create items of their type")?;
+    }
+    tx.commit().await?;
+    Ok(copies)
 }
 
 /// [`adopt`] for a role.
@@ -367,6 +593,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
         bail!("{name:?} is an administrator role, which no site holds a copy of");
     }
     let permissions = template.copied_permissions(tenant);
+    let permissions = of_the_sites_fields(&mut tx, tenant, permissions).await?;
     if permissions.is_empty() {
         bail!("{name:?} holds no permission a site role may hold, so a site has nothing to copy");
     }
@@ -379,7 +606,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
         record_role(&audit, tenant, "create", added.role.id, &added.role.name).await;
         record_grants(&audit, tenant, added.role.id, &added.role.name, &added.diff).await;
         return Ok(Adopted::Copied {
-            permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
+            holds: permissions.iter().map(|p| (*p).to_string()).collect(),
         });
     }
     if !replace {
@@ -434,7 +661,7 @@ mod tests {
         let refused = TemplateKind::parse("gather").err().map(|e| e.to_string());
         assert_eq!(
             refused.as_deref(),
-            Some("unknown template kind \"gather\": the kinds are: role")
+            Some("unknown template kind \"gather\": the kinds are: role, item_type")
         );
     }
 

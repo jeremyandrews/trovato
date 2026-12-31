@@ -966,6 +966,28 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 }
 ```
 
+A type a plugin declares is every site's, and every site may change it for
+itself: the first change gives the site its own copy, and the other sites keep
+the type as declared. At each start the declaration is merged, setting by
+setting, into the type and into each copy, so a field a new version adds
+reaches every site, and a setting a site changed stays that site's. So a plugin
+must not take the fields or settings it declared for given: read the item, and
+leave out what a site took away.
+
+- A migration that seeds a type, and leaves one that is there, works as before.
+- **Never change a type with `UPDATE item_type` in a later migration.** It changes
+  the shipped type alone: a site that changed the type reads its own copy, which
+  the statement does not touch, so that site never gets the field or the setting,
+  and `site_item_type` is closed to plugins. Declare the change in
+  `tap_item_info`: the next start merges it into the shipped type and into every
+  copy, beside what each site changed.
+- Raw SQL that reads `item_type` gets the types of the site the request is for,
+  each name once, with the columns `type`, `label`, `description`, `has_title`,
+  `title_label`, `plugin`, `settings` and `kind`. `site_item_type` is closed to
+  plugins.
+- A kernel function joins an item to its type by the item's site:
+  `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`.
+
 ### Field Types
 
 | Type | Rust Definition | Description |

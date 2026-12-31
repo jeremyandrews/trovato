@@ -17,6 +17,8 @@
 #   6. shellcheck over deploy/aws/scripts, and every tofu call there names
 #      the state variables;
 #   7. no static AWS key in a workflow, every base image pinned by digest;
+#   5b. work-pod.sh against a fake kubectl, and the pod it makes from the
+#      committed network Deployment through kubeconform and trivy;
 #   8. deploy/hosted: shellcheck, the external plugin catalogue build against
 #      fixture plugins, and each site's setup against a stand in CLI.
 #
@@ -118,10 +120,19 @@ docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tf
     -v "$ROOT/scripts/ci-retry.sh":/retry.sh:ro -e RETRY_PAUSE="${RETRY_PAUSE:-2}" \
     -w /data --entrypoint /bin/sh "$TFLINT_IMAGE" /run.sh
 
+# Early, as trivy below reads the pod it makes. JSON, which is YAML too.
+step "work-pod.sh against a fake kubectl, and the pod it makes from the committed network Deployment through kubeconform"
+mkdir -p "$WORK/work-pod"
+WORK_POD_MANIFEST="$WORK/work-pod/work-pod.yaml" bash "$AWS/scripts/test-work-pod.sh"
+"$ROOT/scripts/kubeconform.sh" "$WORK/work-pod/work-pod.yaml"
+
 step "trivy config (zero findings)"
 retry "docker pull trivy" docker pull -q "$TRIVY_IMAGE" >/dev/null
 docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
     --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' --skip-dirs '**/testdata/golden' .
+# The work pod, against the same accepted findings.
+docker run --rm -v "$WORK/work-pod":/src:ro -v "$AWS/.trivyignore.yaml":/trivyignore.yaml:ro -w /src "$TRIVY_IMAGE" config \
+    --ignorefile /trivyignore.yaml --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 .
 
 step "kubeconform: one rendered site, its migrate Job, the database step and the platform"
 INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \

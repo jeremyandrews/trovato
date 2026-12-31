@@ -18,6 +18,7 @@ pub mod anonymous_release;
 pub mod api_token;
 pub mod audit;
 pub mod audit_placing;
+pub mod catalogue_split;
 pub mod comment;
 pub mod content_lock;
 pub mod crypto_keys;

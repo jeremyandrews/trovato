@@ -1153,6 +1153,12 @@ pub async fn one_count_and_one_page_query(app: &TestApp) {
         ),
     ] {
         let visitor = anonymous(&["access content"]);
+        // No cache holds the type, as after its time to live.
+        let of = definition
+            .item_type
+            .as_deref()
+            .expect("a listing of a type");
+        app.state.content_types().invalidate(of);
         let (inside, outside) = statements(app, &definition, page, stages, visitor).await;
         assert!(
             inside.len() == want.len() && inside.iter().zip(want).all(|(s, w)| s.starts_with(w)),

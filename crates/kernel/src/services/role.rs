@@ -144,7 +144,8 @@ pub struct RevokedGrants {
 }
 
 /// Take `permissions` from every role of the network and of every site, but
-/// not one in `kept` from a role of the site beside it, nor one in `systems`
+/// not one in `kept` from a role of the site beside it (the network's roles are
+/// the main site's), nor one in `systems`
 /// from a `system` role. Writes
 /// `role.permissions_changed` for each role that lost one, all on `conn`.
 /// Call [`RoleService::revoked`] with the result once it has committed.
@@ -165,7 +166,7 @@ pub(crate) async fn revoke_everywhere_in(
         "DELETE FROM role_permissions rp USING roles r \
          WHERE r.id = rp.role_id AND rp.permission = ANY($1) \
            AND NOT EXISTS (SELECT 1 FROM unnest($2::uuid[], $3::text[]) AS k(site, permission) \
-                           WHERE k.site = r.tenant_id AND k.permission = rp.permission) \
+                           WHERE k.site = COALESCE(r.tenant_id, $6) AND k.permission = rp.permission) \
            AND NOT (r.machine_name = $4 AND rp.permission = ANY($5)) \
          RETURNING r.id, r.name, rp.permission",
     )
@@ -174,6 +175,7 @@ pub(crate) async fn revoke_everywhere_in(
     .bind(&names)
     .bind(site_roles::SYSTEM)
     .bind(systems)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_all(&mut *conn)
     .await?;
     let mut by_role: std::collections::BTreeMap<Uuid, RevokedGrants> =

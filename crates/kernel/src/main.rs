@@ -441,22 +441,25 @@ enum SiteAction {
     },
     /// Give an existing site its own copy of one of the network's templates.
     /// A new site gets a copy of each when it is created; a site made before a
-    /// template existed gets it here. The only kind is `role`: an ordinary
-    /// network role, copied with the permissions a site role may hold and
-    /// given to nobody (the site's owner gives it). A site that already has a
-    /// role of the name keeps it as it is, unless `--replace`.
+    /// template existed gets it here. A `role` is an ordinary network role,
+    /// copied with the permissions a site role may hold and given to nobody
+    /// (the site's owner gives it). An `item_type` is an item type the main
+    /// site wrote, copied with all its fields. A site that already has one of
+    /// the name keeps it as it is, unless `--replace`.
     AdoptTemplate {
         /// The site's machine name.
         machine_name: String,
-        /// The template's kind: `role`.
+        /// The template's kind: `role` or `item_type`.
         kind: String,
-        /// The template's id: a network role's machine name.
+        /// The template's id: the role's or the item type's machine name.
         id: String,
         /// Give the site's copy the template's permissions as they are now,
         /// adding what it lacks and taking away what the template does not
         /// hold, and print both. The site's own AI permissions (`use ai`,
         /// `configure ai`, `view ai usage`) are never copied nor taken away:
-        /// only the site's owner gives them.
+        /// only the site's owner gives them. An item type is made as the
+        /// template is now, and the fields it gains and loses are printed; the
+        /// site's items keep what they hold.
         #[arg(long)]
         replace: bool,
     },
@@ -3366,40 +3369,42 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             content::text_format::reload(&pool)
                 .await
                 .context("failed to load the text formats")?;
-            use services::site_templates::Adopted;
+            use services::site_templates::{Adopted, TemplateKind};
+            let is_type = kind == TemplateKind::ItemType.as_str();
+            let (parts, caches): (&str, &[CacheKind]) = if is_type {
+                ("fields", &[CacheKind::ContentTypes, CacheKind::Permissions])
+            } else {
+                ("permissions", &[CacheKind::Permissions])
+            };
             match services::site_templates::adopt(&pool, &machine_name, &kind, &id, replace).await?
             {
-                Adopted::Copied { permissions } => {
+                Adopted::Copied { holds } => {
                     println!(
-                        "{machine_name} now has its own copy of the network's {kind} {id:?}, \
-                         given to nobody until its owner gives it."
+                        "{machine_name} now has its own copy of the network's {kind} {id:?}{}",
+                        if is_type {
+                            "."
+                        } else {
+                            ", given to nobody until its owner gives it."
+                        }
                     );
-                    println!("permissions: {}", listed(&permissions));
-                    println!(
-                        "{}",
-                        bump_from_cli(&config, &[CacheKind::Permissions]).await
-                    );
+                    println!("{parts}: {}", listed(&holds));
+                    println!("{}", bump_from_cli(&config, caches).await);
                 }
                 Adopted::Unchanged => {
                     println!(
                         "{machine_name} already has its own {kind} {id:?}; nothing changed.{}",
                         if replace {
-                            ""
+                            String::new()
                         } else {
-                            " With --replace it is given the template's permissions."
+                            format!(" With --replace it is given the template's {parts}.")
                         }
                     );
                 }
                 Adopted::Replaced { added, removed } => {
-                    println!(
-                        "{machine_name}'s {kind} {id:?} now holds the template's permissions."
-                    );
+                    println!("{machine_name}'s {kind} {id:?} now holds the template's {parts}.");
                     println!("added: {}", listed(&added));
                     println!("removed: {}", listed(&removed));
-                    println!(
-                        "{}",
-                        bump_from_cli(&config, &[CacheKind::Permissions]).await
-                    );
+                    println!("{}", bump_from_cli(&config, caches).await);
                     purge_edge_from_cli(&config).await?;
                 }
             }

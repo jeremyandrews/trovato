@@ -492,8 +492,9 @@ impl Adoption<'_> {
     }
 }
 
-/// The `settings.media` of `item_type` when it is a network type of kind
-/// media; `None` for any other type. One statement.
+/// The `settings.media` of `item_type` when the site of the stored item `item`
+/// (the request's site, when none is stored) reads it as a type of kind media;
+/// `None` for any other type. One statement.
 ///
 /// # Errors
 ///
@@ -501,13 +502,17 @@ impl Adoption<'_> {
 pub async fn type_settings(
     conn: &mut PgConnection,
     item_type: &str,
+    item: Uuid,
 ) -> Result<Option<MediaTypeSettings>> {
     let media: Option<Value> = sqlx::query_scalar(
-        "SELECT COALESCE(settings -> 'media', '{}'::jsonb) FROM item_type \
-         WHERE type = $1 AND kind = $2",
+        "SELECT COALESCE(settings -> 'media', '{}'::jsonb) \
+         FROM item_type_of(COALESCE((SELECT tenant_id FROM item WHERE id = $4), $1), $2) \
+         WHERE kind = $3",
     )
+    .bind(crate::tenant_scope::write_tenant())
     .bind(item_type)
     .bind(MEDIA_KIND)
+    .bind(item)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's media settings")?;
@@ -540,14 +545,18 @@ fn default_source(mime: &str) -> &'static MediaSource {
         .map_or(&SOURCES[0], |(_, s)| s)
 }
 
-/// The network's media types, by name. One statement.
-async fn stored_types(conn: &mut PgConnection) -> Result<Vec<MediaType>> {
-    let rows: Vec<(String, Value)> =
-        sqlx::query_as("SELECT type, settings FROM item_type WHERE kind = $1 ORDER BY type")
-            .bind(MEDIA_KIND)
-            .fetch_all(conn)
-            .await
-            .context("failed to read the media types")?;
+/// The media types of the site of the stored item `item`, by name. One
+/// statement.
+async fn stored_types(conn: &mut PgConnection, item: Uuid) -> Result<Vec<MediaType>> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT type, settings FROM item_types_of((SELECT tenant_id FROM item WHERE id = $1)) \
+         WHERE kind = $2 ORDER BY type",
+    )
+    .bind(item)
+    .bind(MEDIA_KIND)
+    .fetch_all(conn)
+    .await
+    .context("failed to read the media types")?;
     Ok(rows
         .into_iter()
         .filter_map(|(name, settings)| {
@@ -562,10 +571,14 @@ async fn stored_types(conn: &mut PgConnection) -> Result<Vec<MediaType>> {
         .collect())
 }
 
-/// The media types `files` may be adopted into: those the network has, with the
-/// default type made first for each family of file that has none.
-async fn types_for(conn: &mut PgConnection, files: &[&ManagedFile]) -> Result<Vec<MediaType>> {
-    let types = stored_types(conn).await?;
+/// The media types the `files` of `item` may be adopted into: those its site
+/// has, with the default type made first for each family of file that has none.
+async fn types_for(
+    conn: &mut PgConnection,
+    item: Uuid,
+    files: &[&ManagedFile],
+) -> Result<Vec<MediaType>> {
+    let types = stored_types(conn, item).await?;
     let missing: BTreeSet<&'static str> = files
         .iter()
         .map(|f| default_source(&f.filemime))
@@ -576,14 +589,17 @@ async fn types_for(conn: &mut PgConnection, files: &[&ManagedFile]) -> Result<Ve
         return Ok(types);
     }
     for family in missing {
-        let made: String = sqlx::query_scalar("SELECT media_type_ensure($1)")
-            .bind(family)
-            .fetch_one(&mut *conn)
-            .await
-            .context("failed to make a default media type")?;
+        let made: String = sqlx::query_scalar(
+            "SELECT media_type_ensure($1, (SELECT tenant_id FROM item WHERE id = $2))",
+        )
+        .bind(family)
+        .bind(item)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to make a default media type")?;
         info!(media_type = %made, "media: the default media type a file needs is there");
     }
-    stored_types(conn).await
+    stored_types(conn, item).await
 }
 
 /// The media type a file of `mime` is adopted into: the type whose source
@@ -709,7 +725,7 @@ pub(crate) async fn give_alt(conn: &mut PgConnection, file: Uuid, alt: &str) -> 
     let row: Option<(Uuid, Value, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.id, m.fields, COALESCE(t.settings -> 'fields', '[]'::jsonb) \
          FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
-         JOIN item_type t ON t.type = m.type WHERE f.id = $1 AND {} IS NULL FOR UPDATE OF m",
+         JOIN LATERAL item_type_of(m.tenant_id, m.type) t ON TRUE WHERE f.id = $1 AND {} IS NULL FOR UPDATE OF m",
         alt_sql("m")
     )))
     .bind(file)
@@ -1001,7 +1017,7 @@ pub async fn adopt_files(
         }
         return Ok(Vec::new());
     }
-    let types = types_for(conn, &others).await?;
+    let types = types_for(conn, item.id, &others).await?;
     let mut made = Vec::new();
     for file in others {
         let media_type = type_for(&types, &file.filemime).with_context(|| {

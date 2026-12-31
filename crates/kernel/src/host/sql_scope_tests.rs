@@ -371,3 +371,30 @@ fn a_statement_that_prints_as_another_is_refused() {
     rw("SELECT B'101', X'1F', E'a\\'b', 'it''s', $$q'q$$, \"ti\"\"tle\" FROM item");
     rw("SELECT 'a'::bpchar(1), 1::numeric(10, 2), 'b'::varchar(3) FROM item");
 }
+
+#[test]
+fn a_read_of_the_item_types_is_the_sites() {
+    let l = lit();
+    let read = |sql: &str| read_types_of(sql, SITE);
+    assert_eq!(
+        read("SELECT type, label, settings -> 'fields' AS fields FROM item_type ORDER BY label"),
+        Ok(Some(format!(
+            "SELECT type, label, settings -> 'fields' AS fields \
+             FROM item_types_of({l}) AS item_type ORDER BY label"
+        )))
+    );
+    assert_eq!(
+        read("SELECT t.label FROM item i JOIN item_type AS t ON t.type = i.type"),
+        Ok(Some(format!(
+            "SELECT t.label FROM item i JOIN item_types_of({l}) AS t ON t.type = i.type"
+        )))
+    );
+    assert_eq!(
+        types_table("item_type", SITE),
+        Some(format!("item_types_of('{SITE}'::uuid) AS item_type"))
+    );
+    assert_eq!(types_table("item", SITE), None);
+    // A column of the name is no read of the table.
+    assert_eq!(read("SELECT item_type FROM doc_ingest_mapping"), Ok(None));
+    assert!(read("WITH item_type AS (SELECT 1) SELECT * FROM item_type").is_err());
+}

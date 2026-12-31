@@ -184,7 +184,7 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
     assert_eq!(field("field_image")["field_type"], "File");
     assert!(fields.iter().all(|f| f["field_name"] != "field_period"));
     let article: serde_json::Value =
-        sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'article'")
+        sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, 'article')")
             .fetch_one(trovato.pool())
             .await
             .unwrap();
@@ -201,7 +201,7 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
     assert_eq!(a("body")["field_type"], "TextLong");
     assert_eq!(a("body")["settings"]["allowed_formats"][0], "basic_html");
     let page: serde_json::Value =
-        sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'page'")
+        sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, 'page')")
             .fetch_one(trovato.pool())
             .await
             .unwrap();

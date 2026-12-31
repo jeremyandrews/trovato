@@ -1049,10 +1049,10 @@ impl Role {
     }
 
     /// Take the permissions of the deleted content type `item_type` from the
-    /// roles that have no type of that name left, so a type made later under
-    /// the name starts with none (B656). For a type of `site`'s own, from that
-    /// site's roles; for a network type, from every role but those of a site
-    /// that has a type of its own by that name. Run it on the transaction that
+    /// roles of each site that reads no type of that name any more, so a type
+    /// made later under the name starts with none (B656): with `site`, from
+    /// that site's roles alone. A site that put a shipped type back, or has one
+    /// of its own, keeps its grants. Run it on the transaction that
     /// deletes the type, after the delete. Returns how many grants went.
     pub async fn revoke_type_permissions<'e, E: sqlx::PgExecutor<'e>>(
         conn: E,
@@ -1067,9 +1067,7 @@ impl Role {
                AND ($4::uuid IS NULL OR r.tenant_id = $4) \
                AND (rp.permission = ANY($1) \
                     OR starts_with(rp.permission, $2) OR starts_with(rp.permission, $3)) \
-               AND NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = $5) \
-               AND NOT EXISTS (SELECT 1 FROM site_item_type s \
-                               WHERE s.type = $5 AND s.tenant_id = r.tenant_id)",
+               AND NOT EXISTS (SELECT 1 FROM item_type_of(r.tenant_id, $5))",
         )
         .bind(names)
         .bind(crate::content::field_limits::permission(
@@ -1087,10 +1085,8 @@ impl Role {
     }
 
     /// Take the permissions of the field `field` of the content type
-    /// `item_type`, or of all its fields when `None` (B531), from the roles
-    /// that type concerns, as [`Self::revoke_type_permissions`] does: for a
-    /// type of `site`'s own, that site's roles; for a network type, every role
-    /// but those of a site that has a type of its own by that name. Another
+    /// `item_type`, or of all its fields when `None` (B531), from the roles of
+    /// the site whose type it is: `site`, or the main site for `None`. Another
     /// site's type of the same name keeps its grants (B660). Returns how many
     /// grants went.
     pub async fn revoke_field_permissions<'e, E: sqlx::PgExecutor<'e>>(
@@ -1107,18 +1103,15 @@ impl Role {
         let result = sqlx::query(
             "DELETE FROM role_permissions rp USING roles r \
              WHERE r.id = rp.role_id \
-               AND ($4::uuid IS NULL OR r.tenant_id = $4) \
+               AND r.tenant_id IS NOT DISTINCT FROM $4 \
                AND (rp.permission IN ($1::text, $2::text) \
                     OR ($3 AND (starts_with(rp.permission, $1::text) \
-                                OR starts_with(rp.permission, $2::text)))) \
-               AND ($4::uuid IS NOT NULL OR NOT EXISTS (SELECT 1 FROM site_item_type s \
-                               WHERE s.type = $5 AND s.tenant_id = r.tenant_id))",
+                                OR starts_with(rp.permission, $2::text))))",
         )
         .bind(view)
         .bind(edit)
         .bind(field.is_none())
         .bind(site)
-        .bind(item_type)
         .execute(conn)
         .await
         .context("failed to revoke field permissions")?;
