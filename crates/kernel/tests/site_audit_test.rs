@@ -1995,6 +1995,11 @@ fn a_profiles_words_are_in_nobodys_trail() {
             .await
             .expect("the translation");
         let private = json!({ "quiet_hours_start": secret, "notify_push": true });
+        let mut again = save(profile, json!({}));
+        again["title"] = json!(format!("Altro {secret}"));
+        call("item_translation_save", again)
+            .await
+            .expect("and does so again");
         // However these end, each leaves a row.
         let _ = call("item_translation_save", save(profile, private.clone())).await;
         let _ = call("item_translation_save", save(translation, private.clone())).await;
@@ -2026,6 +2031,43 @@ fn a_profiles_words_are_in_nobodys_trail() {
             )
             .await;
 
+        // Too much to keep: the row says so, as for any item.
+        let long = "x".repeat(70_000);
+        let _ = site
+            .tool(
+                site.owner,
+                Channel::Form,
+                "item_update",
+                json!({ "id": post, "title": long, "fields": {} }),
+            )
+            .await;
+        // A version of the translation deleted by an administrator.
+        let version: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM item_revision r JOIN item i ON i.id = r.item_id \
+             WHERE i.id = $1 AND r.id <> i.current_revision_id LIMIT 1",
+        )
+        .bind(translation)
+        .fetch_one(&app().db)
+        .await
+        .expect("an older version of the translation");
+        let boss = trovato_kernel::tap::UserContext::authenticated(
+            boss.id,
+            vec![
+                "administer site".into(),
+                "administer users".into(),
+                "delete revisions".into(),
+            ],
+        );
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .state
+                .items()
+                .delete_revision(translation, version, &boss),
+        )
+        .await
+        .expect("an administrator deletes the version");
+
         let kept: Vec<String> = sqlx::query_scalar(
             "SELECT r.input::text FROM tool_invocation r WHERE r.tenant_id = $1 \
              UNION ALL SELECT a.details::text FROM audit_log a WHERE a.tenant_id = $1 \
@@ -2040,6 +2082,8 @@ fn a_profiles_words_are_in_nobodys_trail() {
             .filter(|row| row.contains(&profile.to_string()) || row.contains("\"language\""))
             .collect();
         assert!(about.len() >= 5, "the calls are recorded: {kept:?}");
+        assert!(kept.iter().any(|row| row.contains("\"_truncated\": true")));
+        assert!(kept.iter().any(|row| row.contains(&version.to_string())));
         let told = |row: &String| row.contains(&post) && row.contains(&words);
         assert!(kept.iter().any(told), "the post's row: {kept:?}");
         for row in &kept {

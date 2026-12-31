@@ -228,8 +228,8 @@ pub struct Record {
 /// credential or proposal, and of a tool nobody has not the name it was called
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
-/// A call that gives values keeps them only where its `id` names an item that is
-/// neither a profile nor a translation of one. So a profile's are kept for no
+/// A call that gives values keeps them only where its `id` names an item of
+/// this site (of any, on the main site) that is neither a profile nor a translation of one. So a profile's are kept for no
 /// reader (`of_profile`), also where the caller named the account in its place, or
 /// the profile is gone.
 ///
@@ -237,7 +237,11 @@ pub struct Record {
 ///
 /// A database failure.
 pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
+    let item = named_item(&record.input.full);
+    let mut gives_values = WRITE_VALUES.contains(&record.tool.as_str());
     let Input { full, bare } = if record.input.full.to_string().len() > MAX_INPUT_BYTES {
+        // Nothing it was given is left.
+        gives_values = false;
         let marker = serde_json::json!({"_truncated": true});
         Input {
             full: marker.clone(),
@@ -246,8 +250,6 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     } else {
         record.input
     };
-    let item = named_item(&full);
-    let gives_values = WRITE_VALUES.contains(&record.tool.as_str());
     let makes_profile = record.tool == "item_create"
         && full.get("content_type").and_then(Value::as_str) == Some(PROFILE_TYPE);
     let (full, bare) = if makes_profile {
@@ -260,7 +262,9 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
         concat!(
             acting!(),
             ", about AS MATERIALIZED (SELECT $20::bool AND NOT EXISTS (SELECT 1 FROM item i \
-                 WHERE i.id = $17::uuid AND i.kind <> 4 AND NOT (i.kind = 8 AND EXISTS ( \
+                 WHERE i.id = $17::uuid \
+                   AND (i.tenant_id = $2::uuid OR $2::uuid = '0193a5a0-0001-7000-8000-000000000001') \
+                   AND i.kind <> 4 AND NOT (i.kind = 8 AND EXISTS ( \
                        SELECT 1 FROM item o WHERE o.id = i.host_id AND o.kind = 4))) AS profile) \
              , actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
                  details, credential_id, oauth_client_id, proposal_id) \

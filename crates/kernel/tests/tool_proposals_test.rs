@@ -862,6 +862,19 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
             let asked = json!({"id": id, "language": "it", "title": secret, "fields": {}});
             mcp_proposal(app, person, "item_translation_save", asked).await;
         }
+        // One cannot be made, so asking for one is no proposal.
+        let asked = json!({"content_type": "profile", "title": secret, "fields": {}});
+        let principal = token_principal(app, a.admin).await;
+        invoke(
+            &app.state,
+            &principal,
+            Channel::Mcp,
+            "item_create",
+            asked,
+            Mode::Execute,
+        )
+        .await
+        .expect_err("a profile is made with its account");
         // Another person's that both may see, and one of an administrator.
         let post = make_item(app, a.admin, "Reviewed").await;
         mcp_proposal(app, a.admin, "item_publish", json!({"id": post})).await;
@@ -928,5 +941,51 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
                 .unwrap();
         assert!(kept.len() >= 4, "{kept:?}");
         assert!(kept.iter().all(|row| !row.contains(&secret)), "{kept:?}");
+    });
+}
+
+/// Two people who each asked for a change of the other's profile, and decided the
+/// other's proposals, leave at once: each deletion takes the proposals in one order,
+/// so neither waits for the other for ever.
+#[test]
+fn accounts_with_proposals_about_each_other_are_deleted_at_once() {
+    run_test(async {
+        let app = shared_app().await;
+        for _ in 0..12 {
+            let mut people = Vec::new();
+            for _ in 0..2 {
+                let (person, _) = common::user_holding(app, "prop_leaves", &[]).await;
+                cleanup_for(app, person);
+                let mut conn = app.db.acquire().await.unwrap();
+                trovato_kernel::content::profile_kind::create_in(&mut conn, &[person])
+                    .await
+                    .unwrap();
+                people.push(person);
+            }
+            for n in 0..40 {
+                let (by, of) = (people[n % 2], people[(n / 2 + 1) % 2]);
+                sqlx::query(
+                    "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, \
+                         channel, summary, effect, created, expires, decided_by, profile_id) \
+                     SELECT gen_random_uuid(), 'item_update', '{}', $1, 'session', 'api', 'x', \
+                         'write', 1, 9999999999, $2, (SELECT id FROM item \
+                          WHERE author_id = $2 AND kind = 4)",
+                )
+                .bind(by)
+                .bind(of)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
+            let leave = |id: Uuid| async move {
+                let mut tx = app.db.begin().await.unwrap();
+                trovato_kernel::models::User::delete_in(&mut tx, id).await?;
+                tx.commit().await?;
+                anyhow::Ok(())
+            };
+            let (one, two) = tokio::join!(leave(people[0]), leave(people[1]));
+            one.expect("the first leaves");
+            two.expect("the second leaves");
+        }
     });
 }

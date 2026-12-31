@@ -618,6 +618,11 @@ fn item_create() -> Tool {
     })
     .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
         check_title(&input.title)?;
+        // Nobody may, so it is no proposal either.
+        if input.content_type == crate::content::kind::PROFILE_TYPE {
+            let refused = crate::content::profile_kind::ProfileRefused::MadeWithAccount;
+            return Err(ToolError::invalid("/content_type", refused.to_string()));
+        }
         if ctx.state.content_types().get(&input.content_type).is_none() {
             return Err(ToolError::invalid(
                 "/content_type",

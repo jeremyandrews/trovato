@@ -4,7 +4,7 @@ Every person's account has one profile item, made and deleted with the account; 
 
 The profile type starts with six notification preferences, and a site that adds fields to it changes only its own.
 
-Only the person and holders of `administer users` see a profile's fields for now. A listing cannot show, filter or sort by them for anyone else. The tool report and the audit log keep the id of a changed profile and no word of it, and a proposal to change one is shown to who asked for it and to account administrators, and goes with the profile.
+Only the person and holders of `administer users` see a profile's fields for now. A listing cannot show, filter or sort by them for anyone else. The tool report and the audit log keep the id of a changed profile and no word of it, and a proposal to change one is shown to who asked for it and to those who may both apply proposals and administer accounts, and goes with the profile.
 
 The data a person can download includes their profile.
 

@@ -303,6 +303,17 @@ pub(crate) async fn delete_of(conn: &mut PgConnection, account: Uuid) -> Result<
     if ids.is_empty() {
         return Ok(());
     }
+    // The proposals this deletion changes or takes with it, in one order: two accounts
+    // may each have asked for a change of the other's.
+    sqlx::query(
+        "SELECT 1 FROM tool_proposal \
+         WHERE user_id = $1 OR decided_by = $1 OR profile_id = ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(account)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await
+    .context("failed to hold the proposals of the account")?;
     let freed = crate::aggregate::release_everywhere(conn, &ids).await?;
     sqlx::query("DELETE FROM item WHERE id = ANY($1)")
         .bind(&ids)

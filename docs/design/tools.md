@@ -205,9 +205,10 @@ kind), proposal id, and duration.
 
 A person's profile is for them and holders of `administer users`, and a row has other
 readers. So `item_update` and `item_translation_save` keep the values they were
-given only where `id` names an item that is no profile: otherwise, also where the
+given only where `id` names an item of the site that is no profile: otherwise, also where the
 caller named the account in its place, the row has the ids and the language alone.
-`item_create` of a profile, which is refused, keeps no value either.
+`item_create` of a profile, which is refused and never a proposal, keeps no value
+either.
 
 Writes, proposals, applies and denials are recorded on every surface. Reads are
 recorded for every caller that is not an interactive browser session. A call to a
