@@ -1687,7 +1687,9 @@ async fn check_plugin_form(
     }
 }
 
-/// An "is required" error for each required input the submission left empty.
+/// An "is required" error for each required input the submission left empty,
+/// in the language of the request: one sentence, "{title} is required.", with
+/// the input's title (the plugin's interface text) translated into it.
 fn missing_required(form_state: &FormState, posted: &PostedForm) -> Vec<ValidationError> {
     let Some(required) = form_state
         .extra
@@ -1705,7 +1707,13 @@ fn missing_required(form_state: &FormState, posted: &PostedForm) -> Vec<Validati
                 .values_of(name)
                 .iter()
                 .all(|v| v.trim().is_empty())
-                .then(|| ValidationError::field(name, format!("{title} is required.")))
+                .then(|| {
+                    let title = crate::i18n::text(title, &[]);
+                    ValidationError::field(
+                        name,
+                        crate::i18n::text("{title} is required.", &[("title", &title)]),
+                    )
+                })
         })
         .collect()
 }
@@ -2410,6 +2418,21 @@ async fn themed_response(
     // `page_heading` is how a caller whose content carries no heading of its own
     // asks the template for one — an item or a gather page renders its own, so
     // they do not set it and do not get a second.
+    //
+    // The title is the plugin's interface text, in English: translated here,
+    // in the language the page renders in (the viewer's admin language on an
+    // admin path, the request's elsewhere), through the catalog the kernel's
+    // own titles use. A title the plugin marked as the site's data is shown
+    // as it is, as is every title of a plugin built before the kernel
+    // translated them, which had no way to mark one.
+    let compiled = state.plugin_runtime().get_plugin(plugin);
+    if translates_title(compiled.as_deref().map(|p| &p.info), parsed.title_is_data) {
+        let lang = match &shell {
+            Some(shell) => shell.lang.clone(),
+            None => crate::i18n::current_language().unwrap_or_else(|| state.default_language()),
+        };
+        parsed.title = plugin_text(state, &lang, &parsed.title);
+    }
     if !parsed.title.trim().is_empty() {
         context.insert("page_heading", &parsed.title);
     }
@@ -2455,6 +2478,32 @@ async fn themed_response(
     );
     apply_plugin_headers(plugin, &parsed.headers, true, &mut response);
     response
+}
+
+/// The plugin API from which the kernel translates a themed page's title.
+const TITLES_TRANSLATED_SINCE: (u32, u32) = (0, 108);
+
+/// Whether the kernel translates the title of a themed page the plugin
+/// `info` describes returned: not one the plugin marked as data, and not one
+/// of a plugin built for an API before [`TITLES_TRANSLATED_SINCE`], which
+/// could not mark its data titles and gets its title shown as written.
+fn translates_title(info: Option<&crate::plugin::PluginInfo>, title_is_data: bool) -> bool {
+    !title_is_data && info.is_some_and(|info| info.declares_api_at_least(TITLES_TRANSLATED_SINCE))
+}
+
+/// A plugin's interface string, `source` (English, the msgid), in `lang`
+/// from the site's catalog, or as written when the catalog has none. Not a
+/// template: no placeholder in it is filled.
+fn plugin_text(state: &AppState, lang: &str, source: &str) -> String {
+    if source.trim().is_empty() {
+        return source.to_string();
+    }
+    crate::i18n::translate(
+        state.locale().map(|l| l.as_ref()),
+        lang,
+        &crate::i18n::Message::new(source),
+        &[],
+    )
 }
 
 /// The status and `Location` of a redirect the kernel follows, or `None`.
@@ -2627,6 +2676,29 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A themed page's title is translated for a plugin built for the API
+    /// that translates titles, unless it marked the title as data; a plugin
+    /// built before, which had no way to mark one, gets every title shown as
+    /// it wrote it, so the site's data in one is never looked up.
+    #[test]
+    fn only_a_plugin_built_knowing_titles_are_translated_has_its_title_translated() {
+        let built_for = |api_version: &str| -> crate::plugin::PluginInfo {
+            toml::from_str(&format!(
+                "name = \"titled\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+                 api_version = \"{api_version}\"\n"
+            ))
+            .unwrap()
+        };
+        assert!(translates_title(Some(&built_for("0.108")), false));
+        assert!(translates_title(Some(&built_for("0.109")), false));
+        assert!(translates_title(Some(&built_for("1.0")), false));
+        assert!(!translates_title(Some(&built_for("0.108")), true));
+        assert!(!translates_title(Some(&built_for("0.107")), false));
+        assert!(!translates_title(Some(&built_for("0.2")), false));
+        assert!(!translates_title(Some(&built_for("nonsense")), false));
+        assert!(!translates_title(None, false));
+    }
 
     #[test]
     fn repeated_multipart_names_become_arrays_and_single_names_stay_strings() {

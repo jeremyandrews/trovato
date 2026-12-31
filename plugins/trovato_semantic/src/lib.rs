@@ -371,7 +371,7 @@ fn table_readable() -> bool {
 ///
 /// Each tick takes the next page after where the last one stopped, and starts
 /// over at the end, so every item is looked at in time. An item with a status
-/// row is left alone, whatever the row says: a failed or pending one is the
+/// row is left alone unless [`needs_sweep`] says otherwise: a failed one is the
 /// backfill's, so the sweep cannot queue the same failing item every tick.
 #[plugin_tap]
 pub fn tap_cron(_input: Value) -> Value {
@@ -391,7 +391,7 @@ pub fn tap_cron(_input: Value) -> Value {
     }
     let queued = items
         .iter()
-        .filter(|item| needs_sweep(&item.id.to_string()))
+        .filter(|item| needs_sweep(item))
         .filter(|item| queue_if_text(item))
         .count();
     json!({"queued": queued})
@@ -407,15 +407,16 @@ fn queue_if_text(item: &Item) -> bool {
 /// its job was lost, failed to queue, or was consumed with no provider to ask.
 const PENDING_RETRY_SECONDS: i64 = 3600;
 
-/// Whether the sweep should queue `item_id`: it has no row in the status table,
-/// or has been `pending` for longer than [`PENDING_RETRY_SECONDS`]. A `failed`
-/// or `indexed` row is left alone (failed is the backfill's), and a table that
-/// cannot be read counts as seen, so a site without pgvector queues nothing.
-fn needs_sweep(item_id: &str) -> bool {
+/// Whether the sweep should queue `item`: it has no row in the status table,
+/// has been `pending` for longer than [`PENDING_RETRY_SECONDS`], or was
+/// `indexed` from less than it says now ([`says_more`]). A `failed` row is left
+/// alone (it is the backfill's), and a table that cannot be read counts as seen,
+/// so a site without pgvector queues nothing.
+fn needs_sweep(item: &Item) -> bool {
     let Ok(rows) = db::select(&json!({
         "table": STATUS_TABLE,
-        "columns": ["state", "updated_at"],
-        "where": {"item_key": item_id},
+        "columns": ["state", "updated_at", "content_hash"],
+        "where": {"item_key": item.id.to_string()},
         "limit": 1,
     })) else {
         return false;
@@ -423,10 +424,27 @@ fn needs_sweep(item_id: &str) -> bool {
     let Some(row) = rows.first() else {
         return true;
     };
-    row["state"].as_str() == Some("pending")
-        && row["updated_at"]
+    match row["state"].as_str() {
+        Some("pending") => row["updated_at"]
             .as_i64()
-            .is_some_and(|at| now_seconds() - at > PENDING_RETRY_SECONDS)
+            .is_some_and(|at| now_seconds() - at > PENDING_RETRY_SECONDS),
+        Some("indexed") => says_more(item, row["content_hash"].as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `item`, embedded from the text of the hash `embedded`, has text
+/// besides its title that is not in the embedding.
+///
+/// While a plugin that guards fields is missing the kernel hides every field, so
+/// an item embedded then is its title alone; its fields are seen here again once
+/// the plugin is back. An item that is only a title is never queued for it: that
+/// is what every item looks like while the fields are hidden, and an embedding
+/// made of more is kept.
+fn says_more(item: &Item, embedded: Option<&str>) -> bool {
+    let text = embed::embedding_text(&item.title, &item.fields);
+    text != embed::embedding_text(&item.title, &Default::default())
+        && embedded.is_some_and(|hash| hash != embed::content_hash(&text))
 }
 
 /// The model in use, learned by embedding a word: the answer names it.

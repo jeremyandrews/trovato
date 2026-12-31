@@ -7,13 +7,23 @@ field-level access control.
 
 ## What it demonstrates
 
-`tap_field_access` is **batched, deny-wins, fail-open** (design
+`tap_field_access` is **batched and deny-wins** (design
 `fr-8-field-access-and-retrieval-layer.md` §2). One dispatch carries a
 `FieldAccessBatchInput { user{user_id,authenticated,permissions}, item_type,
 operation, fields[], item? }` and returns a `FieldAccessBatchResult { decisions:
 map<field, "Allow"|"Deny"|"NoOpinion"> }`. The kernel aggregates `Deny`-wins
-across all implementing plugins; an absent/`NoOpinion` field is visible
-(fail-open).
+across all implementing plugins; a field that is absent or `NoOpinion` in a
+plugin's **answer** is visible.
+
+**It fails closed**, because only the plugin knows which fields it guards:
+
+- While it is enabled and did not load, the kernel hides every field of every type
+  from everyone but administrators, until the plugin is repaired or disabled and the
+  server restarted. The log, **Plugins** (`/admin/plugins`) and `trovato plugin list`
+  say so.
+- When it loaded and fails to answer once, the kernel hides every field for the rest
+  of that request alone, and asks again on the next. The log says so, and **Plugins**
+  names it until the server restarts.
 
 This plugin implements three patterns. A decision is a pure function of the
 viewer, the type, the field, the operation and the optional `item` block (the

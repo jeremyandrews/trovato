@@ -921,6 +921,7 @@ async fn render_content_preview(
         state,
         user_ctx,
         content_type,
+        item,
         &title,
         fields,
         "/admin/content",
@@ -940,7 +941,7 @@ async fn render_content_preview(
     .await
 }
 
-/// [`render_content_form`], under `preview_html` when the page answers a
+/// [`render_content_form`], under `preview` when the page answers a
 /// preview, and with `used_in` below the form of a media item's page.
 #[allow(clippy::too_many_arguments)]
 async fn render_content_form_page(
@@ -951,7 +952,7 @@ async fn render_content_form_page(
     item: Option<&crate::models::Item>,
     posted: Option<&PostedForm>,
     errors: &[crate::form::ValidationError],
-    preview_html: Option<String>,
+    preview: Option<super::item_form::Preview>,
     used_in: Option<super::media_admin::UsedInView>,
 ) -> Response {
     let type_name = &content_type.machine_name;
@@ -992,7 +993,7 @@ async fn render_content_form_page(
         &path,
         extra,
         posted,
-        preview_html.is_some(),
+        preview.as_ref(),
     )
     .await
     {
@@ -1019,8 +1020,8 @@ async fn render_content_form_page(
     context.insert("editing", &item.is_some());
     context.insert("content_type", content_type);
     context.insert("form_html", &form_html);
-    if let Some(preview_html) = &preview_html {
-        context.insert("preview_html", preview_html);
+    if let Some(preview) = &preview {
+        context.insert("preview_html", &preview.html);
     }
     if let Some(used_in) = &used_in {
         context.insert("used_in", used_in);

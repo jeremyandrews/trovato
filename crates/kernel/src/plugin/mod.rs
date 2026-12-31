@@ -15,6 +15,7 @@ pub mod db_policy;
 mod dependency;
 pub mod discovery;
 mod error;
+pub mod field_guards;
 pub mod gate;
 mod info_parser;
 pub mod kernel_tables;

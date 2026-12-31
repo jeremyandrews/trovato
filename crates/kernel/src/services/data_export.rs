@@ -258,10 +258,15 @@ async fn add_rows_on_sites(
 }
 
 /// Write the version two document, fetching authored content one row at a time.
+/// With `fields_withheld` an account that is no administrator's gets its items
+/// without their fields: a plugin that guards fields is missing, and only it
+/// knows which of them its author may not read ([`crate::plugin::field_guards`]).
+#[allow(clippy::too_many_arguments)] // One document's parts, each from another source.
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
     base_url: &str,
+    fields_withheld: bool,
     plugins: PluginData,
     unavailable: &std::collections::HashSet<Uuid>,
     user: &User,
@@ -271,6 +276,7 @@ pub(crate) async fn write_document(
     // The export format keeps `account.is_admin`: true when the account holds
     // a role with the every permission setting.
     let administrator = held.iter().any(|r| r.is_admin);
+    let fields_withheld = fields_withheld && !administrator;
     let roles: Vec<_> = held.into_iter().map(|r| r.name).collect();
     let sessions: Vec<_> = sessions
         .list(user.id)
@@ -298,6 +304,16 @@ pub(crate) async fn write_document(
     .into_iter()
     .map(|(id, name, mime)| (id, (name, mime)))
     .collect();
+    let mut not_included = vec![
+        "Content you only viewed: this site keeps no reading history.",
+        "Session tokens and credential material.",
+    ];
+    if fields_withheld {
+        not_included.push(
+            "The text and other fields of your content and your profile: they are unavailable at the moment. \
+             Ask for another export later.",
+        );
+    }
     let head = json!({
         "@context": ["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}],
         "export_format": "trovato-data-export-2",
@@ -320,10 +336,7 @@ pub(crate) async fn write_document(
         "sessions": sessions,
         "plugins": plugins,
         "plugin_errors": plugin_errors,
-        "not_included": [
-            "Content you only viewed: this site keeps no reading history.",
-            "Session tokens and credential material."
-        ]
+        "not_included": not_included
     });
     let mut prefix = serde_json::to_vec(&head)?;
     prefix.pop();
@@ -371,7 +384,13 @@ pub(crate) async fn write_document(
             if !first {
                 out.write_all(b",")?;
             }
-            let row = row?;
+            let mut row = row?;
+            if fields_withheld && matches!(field, "items" | "profile_fields") {
+                row["fields"] = json!({});
+                if field == "items" {
+                    row["file_ids"] = json!([]);
+                }
+            }
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
             } else if field == "comments" {
@@ -706,6 +725,7 @@ impl ArchiveWorker {
             &mut *conn,
             &self.sessions,
             &base,
+            self.dispatcher.runtime().guard_missing_here(),
             plugins,
             &unavailable,
             user,
