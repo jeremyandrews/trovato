@@ -1233,9 +1233,10 @@ fn a_site_over_its_limit_is_held_not_dropped() {
 // Retention
 // ---------------------------------------------------------------------------
 
-/// The purge is network wide, so the two retention tests take turns: one's
-/// purge would otherwise act on the other's rows mid-test.
-static PURGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The purge is network wide, so the retention tests take turns, across
+/// processes too: one's purge would otherwise act on, or wait behind, the
+/// other's rows mid-test.
+static PURGE: common::SiteLock = common::SiteLock::new("mail_outbox_purge");
 
 /// A row requeued (an administrator's Retry) while the purge waits on its
 /// lock is rechecked on the row itself: its body is not cleared and the row
@@ -1243,7 +1244,7 @@ static PURGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[test]
 fn retention_skips_a_row_requeued_while_it_waited() {
     run_test(async {
-        let _turn = PURGE_LOCK.lock().await;
+        PURGE.hold().await;
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
@@ -1339,7 +1340,7 @@ fn retention_skips_a_row_requeued_while_it_waited() {
 #[test]
 fn retention_clears_old_bodies_and_deletes_old_rows() {
     run_test(async {
-        let _turn = PURGE_LOCK.lock().await;
+        PURGE.hold().await;
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
