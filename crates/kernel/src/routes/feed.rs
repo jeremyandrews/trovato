@@ -1245,20 +1245,12 @@ async fn load_term_labels(
     if ids.is_empty() {
         return HashMap::new();
     }
-    let readable = async {
-        let tags = crate::models::Tag::find_by_ids(state.db(), ids).await?;
-        crate::content::owned_vocabulary::visible_terms(state, viewer, tags, |t| {
-            t.category_id.as_str()
-        })
+    crate::content::owned_vocabulary::visible_labels(state, viewer, ids)
         .await
-    };
-    match readable.await {
-        Ok(tags) => tags.into_iter().map(|t| (t.id, t.label)).collect(),
-        Err(e) => {
+        .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "failed to load terms for feed");
             HashMap::new()
-        }
-    }
+        })
 }
 
 /// The row's item id, whatever JSON shape the query's field config produced.

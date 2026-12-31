@@ -730,6 +730,27 @@ pub async fn visible_terms<T>(
         .collect())
 }
 
+/// The labels of the tags in `ids` whose vocabulary `user` may read, by id: the rule
+/// of [`visible_terms`] in one query, for a page that prints labels and nothing else.
+pub async fn visible_labels(
+    state: &crate::state::AppState,
+    user: &UserContext,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>> {
+    let tags = crate::models::Tag::labels_with_owners(state.db(), ids).await?;
+    let owners = tags
+        .iter()
+        .filter_map(|(_, _, owner_type, owner)| owner_type.clone().zip(owner.clone()));
+    let visible = visibility(state, user, owners).await;
+    Ok(tags
+        .into_iter()
+        .filter(|(_, _, owner_type, owner)| {
+            visible.sees(owner_type.as_deref().zip(owner.as_deref()))
+        })
+        .map(|(id, label, ..)| (id, label))
+        .collect())
+}
+
 /// An item reference field limited to vocabularies its item's owner owns,
 /// from the field's `settings.vocabulary_owner`:
 ///

@@ -128,7 +128,7 @@ const KINDS: &[Kind] = &[
         allowed: &[
             (
                 "crates/kernel/src/models/category.rs",
-                10,
+                11,
                 "the model: each names the site, and a tag's category is joined by both",
             ),
             (

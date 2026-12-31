@@ -411,6 +411,10 @@ impl Category {
 /// stages under the columns of `category_tag` (the view of BG11 part 13).
 const TAGS: &str = "category_tag_rows";
 
+/// A tag's id and label, and the owner type and owner id of its category: both `None`
+/// for one no plugin's owner has.
+pub type LabelWithOwner = (Uuid, String, Option<String>, Option<String>);
+
 /// The columns of a [`Tag`], unqualified.
 const TAG_COLUMNS: &str = "id, category_id, label, description, slug, weight, created, changed";
 
@@ -462,6 +466,24 @@ impl Tag {
         .fetch_all(pool)
         .await
         .context("failed to fetch tags")
+    }
+
+    /// The label of every tag in `ids`, as [`Self::find_by_ids`] finds them, with the
+    /// owner of its category (`owner_type`, `owner_id`), in one query.
+    pub async fn labels_with_owners(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<LabelWithOwner>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT t.id, t.label, c.owner_type, c.owner_id FROM {TAGS} t \
+             JOIN category c ON c.id = t.category_id AND c.tenant_id = t.tenant_id \
+             WHERE t.id = ANY($1){}",
+            Self::sql_filter("t.")
+        )))
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch the labels of tags")
     }
 
     /// The tags of `category_id` with one of these ids, slugs or labels, by
