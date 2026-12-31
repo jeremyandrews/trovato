@@ -2797,8 +2797,8 @@ impl ItemService {
     /// the type of `comment` adds, value by value: a field limited to some roles is
     /// not in it, one that holds nothing for a visitor to see is null, and a link
     /// to an item they may not open is left out, its text included. No id is told:
-    /// a link to an item has its text alone, and a reference to an item or a tag,
-    /// which has none, is not in it at all.
+    /// a link to an item has its text alone, or that item's title when it has none,
+    /// and a reference to an item or a tag is not in it at all.
     async fn public_values(
         &self,
         comment: &CommentItem,
@@ -2832,13 +2832,7 @@ impl ItemService {
             })
             .collect();
         let mut public = Value::Object(public);
-        let mut named = BTreeSet::new();
-        link_targets::named(&public, &added, &mut named);
-        if !named.is_empty() {
-            let shown = link_targets::viewable(self, &visitor, &named).await;
-            link_targets::drop_hidden(&mut public, &added, &shown);
-        }
-        link_targets::without_ids(&mut public, &added);
+        link_targets::as_texts(self, &visitor, &mut public, &added).await;
         let Value::Object(mut values) = public else {
             return Map::new();
         };

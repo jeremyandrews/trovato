@@ -2093,9 +2093,9 @@ it. The values are all there, those limited to a role too: do not show them to
 somebody without asking. When the comment's type adds fields, the payload also has
 `public_fields`: what a visitor who is not signed in is shown of them, value by value
 under the field's name, and `null` for one that has nothing to show. A link to an
-item that visitor may not open is not in it, its text included. A link they may
-open has its `title` and not the item's id, and a field that points at an item or a
-tag is left out. Send no other value to a service outside the site.
+item that visitor may not open is not in it, its text included. A link to one they
+may open has a `title`, its own or else the item's, and not the item's id. A field
+that points at an item or a tag is left out. Send no other value to a service outside the site.
 
 ### Implementing Access Control
 

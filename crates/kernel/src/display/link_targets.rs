@@ -128,23 +128,50 @@ pub(crate) fn drop_hidden(
     });
 }
 
-/// Take the item out of every link of `fields` to one, which leaves its text, and
-/// a link without a text of its own altogether: for a reader who is to know what
-/// is said and not what it leads to.
-pub(crate) fn without_ids(fields: &mut Value, definitions: &[FieldDefinition]) {
+/// `fields` for a reader who is to know what `viewer` is shown and not what it
+/// leads to: each link to an item has the text a page prints, its own or else the
+/// item's title in the item's own language, and no item. One to an item `viewer`
+/// may not view, or to none, is taken out.
+pub(crate) async fn as_texts(
+    items: &ItemService,
+    viewer: &UserContext,
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+) {
+    let mut ids = BTreeSet::new();
+    named(fields, definitions, &mut ids);
+    let titles: HashMap<Uuid, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        shown_items(items, viewer, &ids)
+            .await
+            .into_iter()
+            .map(|item| (item.id, item.title))
+            .collect()
+    };
     each_link(fields, definitions, |value| {
-        let Some(link) = value
-            .as_object_mut()
-            .filter(|l| l.contains_key("target_item"))
-        else {
+        let target = link_target(value);
+        let Some(link) = value.as_object_mut() else {
             return true;
         };
-        link.remove("target_item");
-        ["uri", "title"].iter().any(|part| {
-            let text = link.get(*part).and_then(Value::as_str);
-            text.is_some_and(|text| !text.trim().is_empty())
-        })
+        if let Some(id) = target {
+            let Some(title) = titles.get(&id) else {
+                return false;
+            };
+            if is_untitled(link) {
+                link.insert("title".to_string(), Value::String(title.clone()));
+            }
+        }
+        // One that names an item in a way a write refuses leads nowhere.
+        link.remove("target_item").is_none() || target.is_some() || link.contains_key("uri")
     });
+}
+
+/// Whether a link has no text of its own.
+fn is_untitled(link: &serde_json::Map<String, Value>) -> bool {
+    link.get("title")
+        .and_then(Value::as_str)
+        .is_none_or(|title| title.trim().is_empty())
 }
 
 /// The items `ids` that `viewer` may view.
@@ -294,11 +321,7 @@ impl LinkTargets {
         };
         link.remove("target_item");
         link.insert("uri".to_string(), Value::String(target.address.clone()));
-        let untitled = link
-            .get("title")
-            .and_then(Value::as_str)
-            .is_none_or(|title| title.trim().is_empty());
-        if untitled {
+        if is_untitled(link) {
             link.insert("title".to_string(), Value::String(target.title.clone()));
         }
         true

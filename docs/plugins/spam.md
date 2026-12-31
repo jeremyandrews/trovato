@@ -46,13 +46,16 @@ Of the fields a site adds to its comments, those every visitor is shown are
 judged with the rest. **A field limited to some roles is not judged**: its text is
 not sent to the provider, so an advertisement in it is for the people who may see
 the field to find. The same goes for a link to an item a visitor may not open:
-neither its text nor its address is sent. A field that points at another item or a
-tag has no text, and is not sent either.
+neither its text nor its address is sent. A link to an item they may open is sent as
+the page shows it: with its own text, or with the title of the item when it has none.
+A field that points at another item or a tag has no text, and is not sent.
 
-A long comment is cut before it is judged: the provider reads the first 1,000
-characters of the subject, the first 4,000 of the body, the first 1,000 of each
-field and at most 8,000 characters of all the fields together. What comes after is
-not judged.
+A long comment is cut before it is judged: the provider reads the first 1,000 bytes
+of the subject, the first 4,000 of the body, the first 1,000 of each field and at
+most 8,000 bytes of all the fields together, their names included. A plain Latin
+letter is one byte, a letter with an accent is mostly two, and a character of many
+other scripts is three, so of a text in Japanese about a third as many characters are
+read. No character is cut in half. What comes after is not judged.
 
 Every decision is written to the site log (**Reports, Recent log messages**),
 so a false positive can be found later.
