@@ -241,6 +241,9 @@ impl Language {
     /// - The language is the site default
     /// - Items or URL aliases still reference it
     ///
+    /// The language of a menu link and of a tile says nothing (each has its words in
+    /// every language), so theirs is the default from then on.
+    ///
     /// All checks and the delete run in a single transaction with
     /// `FOR UPDATE` to prevent TOCTOU races.
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
@@ -259,6 +262,15 @@ impl Language {
             Some(false) => {}
             None => return Ok(false),
         }
+
+        sqlx::query(
+            "UPDATE item SET language = COALESCE((SELECT id FROM language WHERE is_default), 'en') \
+             WHERE language = $1 AND kind IN (6, 7)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to give links and tiles the default language")?;
 
         // Check for referencing items
         let (item_count, translations): (i64, i64) = sqlx::query_as(
@@ -301,6 +313,7 @@ impl Language {
             .context("failed to delete language")?;
 
         tx.commit().await.context("failed to commit transaction")?;
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
 
         Ok(result.rows_affected() > 0)
     }
