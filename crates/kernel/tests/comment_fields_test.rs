@@ -797,8 +797,14 @@ fn the_other_forms_show_and_save_the_field() {
         .await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
         assert_eq!(stored(app, host).await[0].2["rating"], json!(3));
-        // The moderation list says what the comment holds.
-        let list = page(app, &boss, &format!("/admin/content/comments?item={host}")).await;
+        // The moderation list says what the comment holds. Asked for its author
+        // alone: the comments of other tests can fill the first page.
+        let author: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(writer)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let list = page(app, &boss, &format!("/admin/content/comments?q={author}")).await;
         assert!(list.contains("Rated"), "{list}");
 
         // A reply.
@@ -3110,11 +3116,12 @@ fn every_value_of_a_field_is_drawn_and_an_empty_one_is_not() {
         app.state.items().invalidate(id);
         let thread = page(app, "", &format!("/item/{host}")).await;
         let boss = administrator(app).await;
-        // Its own row: the list holds the comments of other tests too.
-        let list = page(app, &boss, "/admin/content/comments").await;
+        // Its own row, asked for by its text: the comments of other tests can
+        // fill the first page of the list.
+        let list = page(app, &boss, &format!("/admin/content/comments?q={mark}")).await;
         let row = list
             .split("<tr")
-            .find(|row| row.contains(&mark))
+            .find(|row| row.contains(&format!("id=\"row-{id}\"")))
             .unwrap_or_else(|| panic!("the comment must be in the list: {list}"));
         for (what, html) in [
             ("the preview", previewed.as_str()),
