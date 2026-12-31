@@ -83,9 +83,11 @@ pub async fn render_error_pages(
     next: Next,
 ) -> Response {
     let wants_html = accepts_html(request.headers());
-    // What negotiating the language of a request refused before
-    // `negotiate_language` saw it needs (`record_language_of_refused`).
-    let asked = wants_html.then(|| (request.uri().clone(), request.headers().clone()));
+    // What the language of a request refused before `negotiate_language`
+    // saw it is chosen from (`record_language_of_refused`).
+    let asked = wants_html
+        .then(|| crate::middleware::language::LanguageQuestion::of(&state, &request))
+        .flatten();
     let path = request.uri().path().to_string();
     // Where the login form on an access-denied page sends the visitor once
     // they are signed in: the page they asked for, query and all. Only a GET
@@ -139,12 +141,9 @@ pub async fn render_error_pages(
             (response, marker, page_text)
         };
         // A refusal from a layer outside language negotiation (the rate
-        // limit, maintenance) has no language recorded: choose it the same
-        // way, so the page is in the language of every other page there.
-        if let Some((uri, headers)) = &asked {
-            crate::middleware::language::record_language_of_refused(&state, &session, uri, headers)
-                .await;
-        }
+        // limit) has no language recorded: choose it the same way, so the
+        // page is in the language of every other page there.
+        crate::middleware::language::record_language_of_refused(&state, &session, asked).await;
         let html = themed_page(
             &state,
             &session,
@@ -155,11 +154,16 @@ pub async fn render_error_pages(
         )
         .await
         .unwrap_or_else(|| {
-            fallback_page(
+            let (home, home_label) = home_for(&path);
+            let lang = crate::i18n::current_language().unwrap_or_else(|| state.default_language());
+            let words = PageWords::new(
+                state.locale().map(|l| l.as_ref()),
+                &lang,
                 &marker,
-                home_for(&path),
-                &state.theme().asset_address(STYLESHEET),
-            )
+                page_text.as_ref(),
+                home_label,
+            );
+            fallback_page_in(&words, home, &state.theme().asset_address(STYLESHEET))
         });
         return replace_body(response, "text/html; charset=utf-8", html);
     }
@@ -271,7 +275,6 @@ async fn themed_page(
 ) -> Option<String> {
     let viewer = crate::routes::helpers::get_user_context(session, state).await;
     let (home, home_label) = home_for(path);
-    let title = title_for(marker.status);
 
     let mut context = tera::Context::new();
     context.insert("status", &marker.status.as_u16());
@@ -323,37 +326,17 @@ async fn themed_page(
         Some(shell) => shell.lang.clone(),
         None => crate::i18n::current_language().unwrap_or_else(|| state.default_language()),
     };
-    let text = |source: &str| {
-        crate::i18n::translate(
-            state.locale().map(|l| l.as_ref()),
-            &lang,
-            &crate::i18n::Message::new(source),
-            &[],
-        )
-    };
-    let title = text(title);
-    context.insert("error_title", &title);
-    context.insert(
-        "message",
-        &match page_text {
-            Some(page_text) => crate::i18n::translate(
-                state.locale().map(|l| l.as_ref()),
-                &lang,
-                &crate::i18n::Message::new(page_text.source),
-                &page_text.args,
-            ),
-            // A bare error's only text is HTTP's reason phrase ("Not
-            // Found"), which is no interface string a catalog holds: the
-            // page's heading says it, in the page's language.
-            None if marker.message == title_for(marker.status)
-                || marker.status.canonical_reason() == Some(marker.message.as_str()) =>
-            {
-                title.clone()
-            }
-            None => text(&marker.message),
-        },
+    let words = PageWords::new(
+        state.locale().map(|l| l.as_ref()),
+        &lang,
+        marker,
+        page_text,
+        home_label,
     );
-    context.insert("home_label", &text(home_label));
+    let title = words.title.clone();
+    context.insert("error_title", &title);
+    context.insert("message", &words.message);
+    context.insert("home_label", &words.home_label);
 
     let specific = format!("error--{}", marker.status.as_u16());
     let theme = state.theme();
@@ -387,18 +370,91 @@ async fn themed_page(
 /// The sheet [`fallback_page`] links.
 pub const STYLESHEET: &str = "/static/css/base.css";
 
-/// The one built-in error page, for when the theme itself cannot render,
-/// linking `stylesheet` ([`STYLESHEET`], with its version where the caller
-/// has the server's state).
+/// The words of an error page in one language: its heading, its message and
+/// the label of its link home.
+pub struct PageWords {
+    /// The language they are in, the page's `<html lang>`.
+    pub lang: String,
+    /// The heading, also the `<title>`.
+    pub title: String,
+    /// The message under the heading.
+    pub message: String,
+    /// The label of the link home.
+    pub home_label: String,
+}
+
+impl PageWords {
+    /// The words for `marker` in `lang`, from `locale`'s catalog, each shown
+    /// as written where the catalog has no translation. A message is its
+    /// English source, so one a handler assembled with `format!` has no
+    /// translation and shows as written; `page_text`, when there is one, is
+    /// the message as a sentence with placeholders, which translates.
+    pub fn new(
+        locale: Option<&crate::services::locale::LocaleService>,
+        lang: &str,
+        marker: &ErrorPage,
+        page_text: Option<&ErrorPageText>,
+        home_label: &str,
+    ) -> Self {
+        let text = |source: &str, args: &[(String, String)]| {
+            crate::i18n::translate(locale, lang, &crate::i18n::Message::new(source), args)
+        };
+        let heading = title_for(marker.status);
+        let title = text(heading, &[]);
+        let message = match page_text {
+            Some(page_text) => text(page_text.source, &page_text.args),
+            None if marker.message == heading => title.clone(),
+            None => shown_message(marker, &text(&marker.message, &[]), heading, &title),
+        };
+        Self {
+            lang: lang.to_string(),
+            title,
+            message,
+            home_label: text(home_label, &[]),
+        }
+    }
+}
+
+/// The message `marker`'s page shows, `translated` being its message looked up
+/// in the page's language, and `title` its `heading` looked up the same way.
+///
+/// HTTP's reason phrase ("Not Found"), all a bare error says, is left in
+/// English under a translated heading when the catalog has no translation of
+/// it: then the heading says it in the page's language. A page whose heading
+/// is not translated, an English one, shows the phrase.
+fn shown_message(marker: &ErrorPage, translated: &str, heading: &str, title: &str) -> String {
+    let reason_untranslated = marker.status.canonical_reason() == Some(marker.message.as_str())
+        && translated == marker.message;
+    if reason_untranslated && title != heading {
+        title.to_string()
+    } else {
+        translated.to_string()
+    }
+}
+
+/// The one built-in error page, in English, for when the theme itself cannot
+/// render, linking `stylesheet` ([`STYLESHEET`], with its version where the
+/// caller has the server's state).
 pub fn fallback_page(
     marker: &ErrorPage,
     (home, home_label): (&str, &str),
     stylesheet: &str,
 ) -> String {
-    let title = title_for(marker.status);
+    let words = PageWords {
+        lang: "en".to_string(),
+        title: title_for(marker.status).to_string(),
+        message: marker.message.clone(),
+        home_label: home_label.to_string(),
+    };
+    fallback_page_in(&words, home, stylesheet)
+}
+
+/// The built-in error page with `words`, in their language.
+pub fn fallback_page_in(words: &PageWords, home: &str, stylesheet: &str) -> String {
+    let esc = crate::routes::helpers::html_escape;
     format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>
 <link rel="stylesheet" href="{stylesheet}"></head>
 <body>
 <main class="error-fallback">
@@ -407,7 +463,10 @@ pub fn fallback_page(
 <p><a href="{home}">{home_label}</a></p>
 </main>
 </body></html>"#,
-        message = crate::routes::helpers::html_escape(&marker.message),
+        lang = esc(&words.lang),
+        title = esc(&words.title),
+        message = esc(&words.message),
+        home_label = esc(&words.home_label),
     )
 }
 
@@ -427,6 +486,98 @@ mod tests {
             HeaderValue::from_static("text/html,application/xhtml+xml,*/*;q=0.8"),
         );
         assert!(accepts_html(&headers));
+    }
+
+    /// An English page's words for a bare error are as they always were:
+    /// HTTP's reason phrase is its message.
+    #[test]
+    fn an_english_bare_error_keeps_its_reason_phrase() {
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let reason = status.canonical_reason().unwrap();
+            let marker = ErrorPage {
+                status,
+                message: reason.to_string(),
+            };
+            let words = PageWords::new(None, "en", &marker, None, "Go to the home page");
+            assert_eq!(words.message, reason, "{status}");
+            assert_eq!(words.title, title_for(status), "{status}");
+            assert_eq!(words.lang, "en");
+        }
+    }
+
+    /// Under a translated heading an untranslated reason phrase gives way to
+    /// the heading; a translated phrase, or any other message, is shown.
+    #[test]
+    fn a_translated_bare_error_shows_its_heading_or_its_translated_reason() {
+        let marker = ErrorPage {
+            status: StatusCode::NOT_FOUND,
+            message: "Not Found".to_string(),
+        };
+        let heading = "Page not found";
+        let italian = "Pagina non trovata";
+        assert_eq!(
+            shown_message(&marker, "Not Found", heading, italian),
+            italian
+        );
+        assert_eq!(
+            shown_message(&marker, "Non trovato", heading, italian),
+            "Non trovato"
+        );
+        assert_eq!(
+            shown_message(&marker, "Not Found", heading, heading),
+            "Not Found"
+        );
+        let other = ErrorPage {
+            status: StatusCode::NOT_FOUND,
+            message: "No such book.".to_string(),
+        };
+        assert_eq!(
+            shown_message(&other, "No such book.", heading, italian),
+            "No such book."
+        );
+    }
+
+    /// The built-in page is in the language of its words, every word
+    /// escaped, and in English it is the page it always was.
+    #[test]
+    fn the_fallback_is_in_the_language_of_its_words() {
+        let words = PageWords {
+            lang: "it".to_string(),
+            title: "Troppe richieste".to_string(),
+            message: "Riprova tra 60 secondi <subito>.".to_string(),
+            home_label: "Vai alla home page".to_string(),
+        };
+        let page = fallback_page_in(&words, "/", STYLESHEET);
+        assert!(page.contains(r#"<html lang="it">"#), "{page}");
+        assert!(page.contains("<title>Troppe richieste</title>"), "{page}");
+        assert!(page.contains("<h1>Troppe richieste</h1>"), "{page}");
+        assert!(
+            page.contains("Riprova tra 60 secondi &lt;subito&gt;."),
+            "{page}"
+        );
+        assert!(page.contains(">Vai alla home page</a>"), "{page}");
+
+        let marker = ErrorPage {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Rate limit exceeded for login. Retry after 60s.".to_string(),
+        };
+        assert_eq!(
+            fallback_page(&marker, home_for("/user/login"), STYLESHEET),
+            r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Too many requests</title>
+<link rel="stylesheet" href="/static/css/base.css"></head>
+<body>
+<main class="error-fallback">
+<h1>Too many requests</h1>
+<p>Rate limit exceeded for login. Retry after 60s.</p>
+<p><a href="/">Go to the home page</a></p>
+</main>
+</body></html>"#
+        );
     }
 
     #[test]
