@@ -52,11 +52,7 @@ async fn build_app() -> TestApp {
         .await
         .expect("connect for fixture setup");
     let mut lock = pool.begin().await.expect("begin fixture lock");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(DENY_FIXTURE_LOCK)
-        .execute(&mut *lock)
-        .await
-        .expect("take the fixture lock");
+    common::wait_for_key_in(&mut lock, DENY_FIXTURE_LOCK).await;
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));

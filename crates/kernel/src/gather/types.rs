@@ -1618,12 +1618,22 @@ pub const RECORD_GATHER_BASELINE_PERMISSION: &str = "access content";
 pub struct GatherEntityTable {
     /// The table a definition names in `base_table`.
     pub table: &'static str,
-    /// The permission a viewer needs to read it.
+    /// The permission a viewer needs to read it, off a site's own host
+    /// ([`Self::permission_here`]).
     pub permission: &'static str,
     /// Whether the table has a `stage_id` column. A table without one is read
     /// whole, whatever the definition's `stage_aware` says, as a plugin's own
     /// table is.
     pub staged: bool,
+}
+
+impl GatherEntityTable {
+    /// The permission a viewer needs to read it here: on a site's own host the
+    /// site's counterpart of the network's, as its admin screen takes there
+    /// ([`crate::models::role::permission_here`]).
+    pub fn permission_here(&self) -> &'static str {
+        crate::models::role::permission_here(self.permission)
+    }
 }
 
 /// Every [`GatherEntityTable`]. `GATHER_DENIED_TABLES` still wins over this list.
@@ -1683,7 +1693,7 @@ impl GatherQuery {
             .and_then(|access| access.permission.as_deref())
             .map(str::trim)
             .filter(|permission| !permission.is_empty());
-        let entity = gather_entity_table(&self.definition).map(|entity| entity.permission);
+        let entity = gather_entity_table(&self.definition).map(GatherEntityTable::permission_here);
         declared.or(entity).or_else(|| {
             let reads_items =
                 self.definition.record_type.is_none() && self.definition.base_table == "item";
