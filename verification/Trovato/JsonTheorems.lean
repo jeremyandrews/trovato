@@ -162,12 +162,13 @@ private def itemPairs (f : ItemFacts) : List (String × Lean.Json) := [
     ++ (match f.tile_permission with
       | some p => [("tile_permission", toJson p)]
       | none => [])
+    ++ (if f.account_active then [("account_active", toJson true)] else [])
 
 private theorem toJson_item (f : ItemFacts) : toJson f = Lean.Json.mkObj (itemPairs f) := rfl
 
 private def itemKeys : List String := ["id", "item_type", "author_id", "published", "kind",
   "used_by_viewable", "host_viewable", "tag_owned", "owner_permission", "menu_permission",
-  "target_viewable", "original", "tile_permission"]
+  "target_viewable", "original", "tile_permission", "account_active"]
 
 private theorem itemKeys_distinct : itemKeys.Pairwise (fun a b => ¬ compare a b = .eq) := by
   decide
@@ -205,12 +206,13 @@ private theorem itemPairs_keys (f : ItemFacts) :
     List.Sublist ((itemPairs f).map Prod.fst) itemKeys := by
   unfold itemPairs itemKeys
   simp only [List.map_append]
-  have h := ((((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
+  have h := (((((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
       List String))).append
     (ite_keys (f.used_by_viewable = true) "used_by_viewable" (toJson true))).append (ite_keys (f.host_viewable = true) "host_viewable" (toJson true))).append
     (ite_keys (f.tag_owned = true) "tag_owned" (toJson true))).append (ite_keys (f.owner_permission = true) "owner_permission" (toJson true))).append
     (menu_keys f.menu_permission)).append (ite_keys (f.target_viewable = true) "target_viewable" (toJson true))).append
-    (original_keys f.original)).append (tile_keys f.tile_permission)
+    (original_keys f.original)).append (tile_keys f.tile_permission)).append
+    (ite_keys (f.account_active = true) "account_active" (toJson true))
   simpa using h
 
 private theorem itemPairs_distinct (f : ItemFacts) :
@@ -288,6 +290,8 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
     item_lookup
   have l_tile : (itemPairs f).lookup "tile_permission" = f.tile_permission.map toJson := by
     item_lookup
+  have l_active : (itemPairs f).lookup "account_active"
+      = if f.account_active then some (toJson true) else none := by item_lookup
   have flag : ∀ (c : Bool), (Option.elim (if c then some (toJson true) else none)
       (pure false) fromJson? : Except String Bool) = .ok c := by
     intro c; cases c <;> rfl
@@ -311,8 +315,8 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
   unfold fromJson? instFromJsonItemFacts
   simp only [getUuid, Lean.Json.getObjValAs?, getObjValD_mkObj _ hd, getOptD_mkObj _ hd,
     l_id, l_type, l_author, l_pub, l_kind, l_used, l_host, l_owned, l_perm, l_menu, l_target,
-    l_original, l_tile, flag, menu, tile, original, Option.getD_some]
-  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv, w, tp⟩ := f
+    l_original, l_tile, l_active, flag, menu, tile, original, Option.getD_some]
+  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv, w, tp, aa⟩ := f
   simp only at h0 h1 ⊢
   simp only [Option.elim_some, string_roundtrip, bool_roundtrip, int_roundtrip, ok_bind, h0, h1]
   rfl
