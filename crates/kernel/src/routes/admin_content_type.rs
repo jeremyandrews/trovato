@@ -2036,6 +2036,8 @@ struct FieldEditValues {
     media: Option<MediaSettings>,
     /// How much of the field is translated.
     translated: Part,
+    /// Whether the choice above is there to make: no comment is translated.
+    translatable: bool,
     /// The translations a refused choice would hide a value of.
     held: Option<HeldValues>,
 }
@@ -2721,7 +2723,7 @@ fn field_edit_form(
         );
     }
     let parts = part_options(field);
-    if !parts.is_empty() {
+    if values.translatable && !parts.is_empty() {
         form = form.element(
             TRANSLATED,
             FormElement::radio(
@@ -2862,6 +2864,7 @@ async fn render_field_edit(
         constraints: ConstraintValues::of(field),
         media: MediaSettings::of(field),
         translated: Part::of(field),
+        translatable: !is_comment_type(state, type_name),
         held: None,
     });
     let media_options = match MediaSettings::of(field) {
@@ -3094,7 +3097,10 @@ async fn edit_field_submit(
     };
 
     // A form that did not offer the choice changes nothing.
-    let translated = match posted.get(TRANSLATED) {
+    let offered = posted
+        .get(TRANSLATED)
+        .filter(|_| !is_comment_type(&state, &type_name));
+    let translated = match offered {
         None => Part::of(field),
         Some(chosen) => {
             let offered = part_options(field);
@@ -3157,6 +3163,7 @@ async fn edit_field_submit(
                     constraints: constraint_values,
                     media,
                     translated,
+                    translatable: !is_comment_type(&state, &type_name),
                     held,
                 };
                 return render_field_edit(
@@ -4457,6 +4464,7 @@ mod page_layout_choice_tests {
                 vec![],
                 &Default::default(),
                 enabled,
+                false,
             );
             let crate::form::ElementType::Select { options, .. } =
                 &form.elements["field_type"].element_type

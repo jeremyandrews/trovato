@@ -580,6 +580,9 @@ fn a_rating_added_in_the_admin_is_asked_checked_and_shown() {
         .await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
         let edit = format!("{fields}/rating/edit");
+        // No comment is translated, so the choice is not there to make.
+        let html = page(app, &boss, &edit).await;
+        assert!(!html.contains("name=\"translated\""), "{html}");
         let answer = submit(
             app,
             &boss,

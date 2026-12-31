@@ -2844,6 +2844,7 @@ mod tests {
                 host_id: Uuid::nil(),
                 author_id: Uuid::nil(),
                 title: String::new(),
+                item_type: "comment".to_string(),
                 fields: json!({}),
                 status: 1,
                 created: 7,
