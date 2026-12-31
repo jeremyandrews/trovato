@@ -109,7 +109,7 @@ pub async fn heard_naming(db: &PgPool, marks: &[String]) -> Vec<(String, Value)>
 /// other test's.
 pub fn forget_heard(db: &PgPool, marks: &[String]) {
     let (db, marks) = (db.clone(), marks.to_vec());
-    crate::common::defer_cleanup(move || async move {
+    trovato_kernel_test_common::defer_cleanup(move || async move {
         let sql = format!("DELETE FROM tit_log WHERE {NAMING}");
         let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(marks)
