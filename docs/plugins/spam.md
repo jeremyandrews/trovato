@@ -47,8 +47,10 @@ judged with the rest. **A field limited to some roles is not judged**: its text 
 not sent to the provider, so an advertisement in it is for the people who may see
 the field to find. The same goes for a link to an item a visitor may not open:
 neither its text nor its address is sent. A link to an item they may open is sent as
-the page shows it: with its own text, or with the title of the item when it has none.
-A field that points at another item or a tag has no text, and is not sent.
+the page shows it: with its own text, or, when it has none, with the title of the item
+in the item's own language. This holds for a link to an item picked as one. An address
+that was typed, `/item/<id>` too, is sent as typed. A field that points at another item
+or a tag has no text, and is not sent.
 
 A long comment is cut before it is judged: the provider reads the first 1,000 bytes
 of the subject, the first 4,000 of the body, the first 1,000 of each field and at

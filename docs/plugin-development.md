@@ -2094,8 +2094,10 @@ somebody without asking. When the comment's type adds fields, the payload also h
 `public_fields`: what a visitor who is not signed in is shown of them, value by value
 under the field's name, and `null` for one that has nothing to show. A link to an
 item that visitor may not open is not in it, its text included. A link to one they
-may open has a `title`, its own or else the item's, and not the item's id. A field
-that points at an item or a tag is left out. Send no other value to a service outside the site.
+may open has a `title`, its own or else the item's in the item's own language, and
+not the item's id. This holds for a link to an item picked as one: an address that was
+typed, `/item/<id>` too, is there as typed. A field that points at an item or a tag is
+left out. Send no other value to a service outside the site.
 
 ### Implementing Access Control
 
