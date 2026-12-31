@@ -1,0 +1,636 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Whatever shape a gather has, who may read a person's profile but not its
+//! fields learns nothing of a field from it (BG11 part 14).
+//!
+//! Reviews kept finding one more shape that told: a sort, a join, an operator
+//! that reads a field under a column's name. So this asserts the property and not
+//! the holes. The same gathers are run three times, with another value in a
+//! person's hidden fields and in a translation of them each time, and give a
+//! holder of `access user profiles` the same rows, in the same order, with the
+//! same total and the same filter options.
+//!
+//! The shapes are made from lists: every kind a gather can list, by every way to
+//! read a field, in every place a definition can name one, beside every way to
+//! reach another row. A new operator, place or relationship mode goes into its
+//! list here. That the shapes do read the fields is shown by the same runs as
+//! somebody who administers accounts, for whom the answers differ.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::{TestApp, defer_cleanup, run_test, shared_app};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use trovato_kernel::gather::{QueryContext, QueryDefinition};
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::tap::UserContext;
+use uuid::Uuid;
+
+/// One gather, where it belongs in the lists, and what a visitor sends with it.
+struct Shape {
+    /// The place that reads the field: every place is seen to read one.
+    place: &'static str,
+    /// What the shapes that tell are counted by.
+    group: String,
+    label: String,
+    definition: Value,
+    exposed: Value,
+    args: Vec<(String, String)>,
+    /// Whether it may be refused: a column that a comparison cannot read.
+    may_fail: bool,
+}
+
+/// The kinds a gather can name.
+fn kinds() -> [Value; 5] {
+    [
+        json!([]),
+        json!(["profile"]),
+        json!(["translation"]),
+        json!(["content", "profile"]),
+        json!(["content", "profile", "translation"]),
+    ]
+}
+
+/// Every operator that compares, with a value one of the hidden ones meets.
+const COMPARISONS: [(&str, &str); 13] = [
+    ("equals", "aaa"),
+    ("not_equals", "aaa"),
+    ("contains", "aa"),
+    ("starts_with", "a"),
+    ("ends_with", "a"),
+    ("greater_than", "mmm"),
+    ("less_than", "mmm"),
+    ("greater_or_equal", "mmm"),
+    ("less_or_equal", "mmm"),
+    ("in", "aaa"),
+    ("not_in", "aaa"),
+    ("is_null", ""),
+    ("is_not_null", ""),
+];
+
+/// Every operator that does not, each reading a field whether or not the
+/// name starts with `fields.`.
+fn others() -> [Value; 7] {
+    [
+        json!("has_tag"),
+        json!("has_any_tag"),
+        json!("has_all_tags"),
+        json!("has_tag_or_descendants"),
+        json!("full_text_search"),
+        json!({ "custom": "jsonb_array_contains" }),
+        json!({ "custom": "no_such_filter" }),
+    ]
+}
+
+/// The filters to put in every place: a name, whether it may fail, the
+/// operator and the value.
+fn filters(tag: Uuid) -> Vec<(bool, Value)> {
+    let mut all = Vec::new();
+    for (operator, value) in COMPARISONS {
+        let value = match operator {
+            "in" | "not_in" => json!([value]),
+            "is_null" | "is_not_null" => Value::Null,
+            _ => json!(value),
+        };
+        for (field, may_fail) in [
+            ("fields.digest_frequency", false),
+            ("fields.deep.er", false),
+            // Columns that hold what the fields do.
+            ("fields", true),
+            ("search_vector", true),
+            ("filter_values", true),
+        ] {
+            all.push((
+                may_fail,
+                json!({ "field": field, "operator": operator, "value": value }),
+            ));
+        }
+    }
+    for operator in others() {
+        // `language`, `title` and `type` are columns too, which such an
+        // operator does not read.
+        for field in ["language", "title", "type", "topics"] {
+            for field in [field.to_string(), format!("fields.{field}")] {
+                let value = if operator == "full_text_search" {
+                    json!("aaa")
+                } else if operator == "has_any_tag" || operator == "has_all_tags" {
+                    json!([tag])
+                } else {
+                    json!(tag)
+                };
+                all.push((
+                    false,
+                    json!({ "field": field, "operator": operator, "value": value }),
+                ));
+            }
+        }
+    }
+    all
+}
+
+/// A gather with one filter that reads a field, in every place there is.
+fn filtered(tag: Uuid, shapes: &mut Vec<Shape>) {
+    for kinds in kinds() {
+        for (may_fail, filter) in filters(tag) {
+            let mut add = |place, definition: Value, exposed: Value, args| {
+                shapes.push(Shape {
+                    place,
+                    group: format!("{place}, {} {}", filter["field"], filter["operator"]),
+                    label: format!("{definition} {exposed}"),
+                    definition,
+                    exposed,
+                    args,
+                    may_fail,
+                });
+            };
+            let base = json!({ "base_table": "item", "kinds": kinds });
+            let mut fixed = base.clone();
+            fixed["filters"] = json!([filter]);
+            add("fixed", fixed, json!({}), vec![]);
+            if may_fail {
+                continue;
+            }
+            let mut grouped = base.clone();
+            grouped["filter_groups"] = json!([{ "conjunction": "or", "filters": [filter,
+                { "field": "title", "operator": "equals", "value": "nobody's" }] }]);
+            add("grouped", grouped, json!({}), vec![]);
+            let value = &filter["value"];
+            if value.is_null() {
+                continue;
+            }
+            let mut asked = base.clone();
+            let mut open = filter.clone();
+            open["exposed"] = json!(true);
+            open["value"] = Value::Null;
+            asked["filters"] = json!([open]);
+            let name = filter["field"].as_str().unwrap();
+            add("exposed", asked, json!({ name: value }), vec![]);
+            if let Some(text) = value.as_str() {
+                let mut argued = base.clone();
+                let mut from_url = filter.clone();
+                from_url["value"] = json!({ "url_arg": "d" });
+                argued["filters"] = json!([from_url]);
+                let args = vec![("d".to_string(), text.to_string())];
+                add("url argument", argued, json!({}), args);
+            }
+        }
+    }
+}
+
+/// A gather ordered by a field, under every name that reads one.
+fn sorted(shapes: &mut Vec<Shape>) {
+    for kinds in kinds() {
+        for field in [
+            "fields.digest_frequency",
+            "fields.language",
+            "fields.deep.er",
+            "fields",
+            "filter_values",
+            "search_vector",
+            "language",
+            "title",
+        ] {
+            for (direction, nulls) in [
+                ("asc", Value::Null),
+                ("desc", Value::Null),
+                ("asc", json!("first")),
+            ] {
+                let mut sort = json!({ "field": field, "direction": direction });
+                if !nulls.is_null() {
+                    sort["nulls"] = nulls;
+                }
+                let definition = json!({ "base_table": "item", "kinds": kinds, "sorts": [sort] });
+                shapes.push(Shape {
+                    place: "sort",
+                    group: format!("sort by {field}"),
+                    label: format!("{definition}"),
+                    definition,
+                    exposed: json!({}),
+                    args: vec![],
+                    may_fail: false,
+                });
+            }
+        }
+    }
+}
+
+/// The names a relationship is given: plain ones, and those the statements of a
+/// gather use or used for tables of their own.
+const NAMES: [&str; 10] = [
+    "p",
+    "original",
+    "the_original",
+    "_c",
+    "_a",
+    "_n",
+    "td",
+    "g",
+    "account",
+    "users",
+];
+
+/// A gather that reaches another item in every way there is, with the field
+/// read as a condition, a filter, a sort or a column.
+fn related(tag: Uuid, shapes: &mut Vec<Shape>) {
+    let reads = [
+        json!({ "field": "fields.digest_frequency", "operator": "equals", "value": "aaa" }),
+        json!({ "field": "language", "operator": "has_tag", "value": tag }),
+    ];
+    for (i, kinds) in kinds().into_iter().enumerate() {
+        for (n, name) in NAMES.into_iter().enumerate() {
+            // Every kind under the first two names, the widest listing under all.
+            if n > 1 && i < 4 {
+                continue;
+            }
+            for (target, local, foreign) in [
+                ("item", "author_id", "author_id"),
+                ("item", "tenant_id", "tenant_id"),
+                ("item", "id", "host_id"),
+                ("item_translation", "id", "item_id"),
+                ("item_translation", "tenant_id", "tenant_id"),
+            ] {
+                for mode in ["inner", "left", "right", "exists", "not_exists", "nested"] {
+                    for read in &reads {
+                        let mut to = json!({ "name": name, "target_table": target,
+                            "local_field": local, "foreign_field": foreign });
+                        let semi = matches!(mode, "exists" | "not_exists" | "nested");
+                        if semi {
+                            to["mode"] = json!("exists");
+                        } else {
+                            to["join_type"] = json!(mode);
+                        }
+                        let mut definition = json!({ "base_table": "item", "kinds": kinds });
+                        match mode {
+                            "not_exists" => {
+                                definition["filters"] = json!([{ "field": name, "operator": "not_exists", "value": null }]);
+                                definition["relationships"] = json!([to]);
+                            }
+                            "nested" => {
+                                to["local_table"] = json!("outer_one");
+                                definition["relationships"] = json!([
+                                    { "name": "outer_one", "target_table": "item", "mode": "exists",
+                                      "local_field": "tenant_id", "foreign_field": "tenant_id" },
+                                    to]);
+                            }
+                            _ => definition["relationships"] = json!([to]),
+                        }
+                        let mut add = |what: &str, definition: Value| {
+                            shapes.push(Shape {
+                                place: "relationship",
+                                group: format!("{mode} {target} as {name}"),
+                                label: format!("{what}: {definition}"),
+                                definition,
+                                exposed: json!({}),
+                                args: vec![],
+                                // A condition compares columns alone.
+                                may_fail: read["operator"] != "equals",
+                            });
+                        };
+                        let last = definition["relationships"].as_array().unwrap().len() - 1;
+                        let mut conditioned = definition.clone();
+                        conditioned["relationships"][last]["conditions"] = json!([read]);
+                        add("condition", conditioned);
+                        if semi || read["operator"] != "equals" {
+                            continue;
+                        }
+                        let mut through = definition.clone();
+                        let mut filter = read.clone();
+                        filter["table_alias"] = json!(name);
+                        through["filters"] = json!([filter]);
+                        add("filter", through);
+                        let mut by = definition.clone();
+                        by["sorts"] = json!([{ "field": "fields.digest_frequency",
+                            "table_alias": name, "direction": "asc" }]);
+                        add("sort", by);
+                        let mut shown = definition.clone();
+                        shown["fields"] = json!([{ "field_name": "id" },
+                            { "field_name": "id", "table_alias": name, "label": "beside" },
+                            { "field_name": "fields.digest_frequency", "table_alias": name,
+                              "label": "theirs" }]);
+                        // Rows of one item are in no order of their own.
+                        shown["sorts"] = json!([{ "field": "id", "direction": "asc" },
+                            { "field": "id", "table_alias": name, "direction": "asc" }]);
+                        if target == "item" {
+                            add("columns", shown);
+                        }
+                        // Read where the count and the last comment are worked out.
+                        for column in ["comment_count", "last_activity"] {
+                            let mut by = definition.clone();
+                            by["sorts"] = json!([{ "field": column, "table_alias": name,
+                                "direction": "asc" }]);
+                            if target == "item" {
+                                add(column, by);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What `viewer` gets of `shape`: the rows in order and the total, or that it
+/// was refused.
+async fn answer(app: &TestApp, shape: &Shape, viewer: &UserContext) -> Result<Value, String> {
+    let definition: QueryDefinition = serde_json::from_value(shape.definition.clone())
+        .unwrap_or_else(|e| panic!("{}: {e}", shape.label));
+    let context = QueryContext {
+        current_user_id: Some(viewer.id),
+        viewer: Some(viewer.clone()),
+        url_args: shape.args.iter().cloned().collect(),
+        ..Default::default()
+    };
+    let result = app
+        .state
+        .gather()
+        .execute_definition(
+            &definition,
+            &serde_json::from_value(json!({ "items_per_page": 50 })).unwrap(),
+            1,
+            serde_json::from_value(shape.exposed.clone()).unwrap(),
+            LIVE_STAGE_ID,
+            &context,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(json!({ "rows": result.items, "total": result.total }))
+}
+
+/// The [`answer`] of each of `shapes` to a reader of profiles, and to who
+/// administers accounts, where that one is shown the field.
+async fn answers(
+    app: &TestApp,
+    shapes: &[Shape],
+    reader: &UserContext,
+    manager: &UserContext,
+) -> Vec<(Result<Value, String>, Option<Value>)> {
+    let mut all = Vec::new();
+    for shape in shapes {
+        let read = answer(app, shape, reader).await;
+        // No relationship reaches a profile, for anybody.
+        let control = if shape.place == "relationship" {
+            None
+        } else {
+            answer(app, shape, manager).await.ok()
+        };
+        all.push((read, control));
+    }
+    all
+}
+
+/// The options `viewer` is offered of a filter on each field, drawn from the
+/// items of every kind.
+async fn options(app: &TestApp, viewer: &UserContext) -> Vec<(String, Value)> {
+    let gather = app.state.gather();
+    let mut all = Vec::new();
+    for kinds in kinds() {
+        for item_type in [None, Some("profile"), Some("translation"), Some("page")] {
+            let mut definition = json!({ "base_table": "item", "kinds": kinds });
+            if let Some(name) = item_type {
+                definition["item_type"] = json!(name);
+            }
+            let definition: QueryDefinition = serde_json::from_value(definition).unwrap();
+            let access = gather
+                .facet_access(&definition, viewer, &[LIVE_STAGE_ID])
+                .await
+                .unwrap();
+            let of = item_type.unwrap_or("");
+            for field in ["fields.digest_frequency", "digest_frequency"] {
+                let values = gather
+                    .fetch_distinct_values(field, of, &access)
+                    .await
+                    .unwrap();
+                all.push((format!("{kinds} {of} {field}"), json!(values.values)));
+            }
+            for field in ["fields.topics", "topics", "fields.language", "language"] {
+                let tags = gather
+                    .fetch_faceted_reachable_tag_ids(
+                        field,
+                        of,
+                        &[],
+                        field,
+                        &Default::default(),
+                        &access,
+                    )
+                    .await
+                    .unwrap();
+                let tags: BTreeSet<Uuid> = tags.into_iter().collect();
+                all.push((format!("{kinds} {of} tags of {field}"), json!(tags)));
+            }
+        }
+    }
+    all
+}
+
+/// `fut` on the host of site `tenant`.
+async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
+    let scope = trovato_kernel::tenant_scope::Scope {
+        tenant,
+        network_host: false,
+    };
+    trovato_kernel::tenant_scope::scope(scope, Box::pin(fut)).await
+}
+
+/// A site with an account of its own as the owner, gone when the test ends.
+async fn site(app: &TestApp, prefix: &str) -> (Uuid, Uuid) {
+    let machine = format!("{prefix}-{}", &Uuid::now_v7().simple().to_string()[16..]);
+    let made = trovato_kernel::services::tenant_service::create_site_with_new_owner(
+        &app.db,
+        prefix,
+        &machine,
+        "owner",
+        &format!("owner-{machine}@example.com"),
+        Some("profile-shapes.invalid"),
+        None,
+        None,
+    )
+    .await
+    .expect("make a site");
+    let (db, tenant) = (app.db.clone(), made.tenant.id);
+    defer_cleanup(move || async move {
+        for sql in common::own_site::SITE_ROWS {
+            let _ = sqlx::query(*sql).bind(tenant).execute(&db).await;
+        }
+    });
+    (made.tenant.id, made.owner_id)
+}
+
+/// A site with two people, a page by each, their profiles and a translation of
+/// each: the site, and the profile and translation whose fields change.
+async fn world(app: &TestApp, prefix: &str) -> (Uuid, Vec<Uuid>) {
+    let (tenant, one) = site(app, prefix).await;
+    let two = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+         VALUES ($1, $1::text, '', '', 1, $2)",
+    )
+    .bind(two)
+    .bind(tenant)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    sqlx::query("SELECT create_profiles(ARRAY[$1::uuid])")
+        .bind(two)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let mut changing = Vec::new();
+    for (account, title) in [(one, "First"), (two, "Second")] {
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id) \
+             VALUES ($1, 'page', $2, $3, 1, 1, 1, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(title)
+        .bind(account)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let profile: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+                .bind(account)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let fields = json!({ "digest_frequency": "mmm", "deep": { "er": "mmm" } });
+        let words = common::translate(&app.db, profile, "it", "Profilo", fields.clone()).await;
+        hide(&app.db, &[profile, words], &fields).await;
+        if account == one {
+            changing = vec![profile, words];
+        }
+    }
+    (tenant, changing)
+}
+
+async fn hide(db: &PgPool, items: &[Uuid], fields: &Value) {
+    sqlx::query("UPDATE item SET fields = $2 WHERE id = ANY($1)")
+        .bind(items)
+        .bind(fields)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn no_shape_of_a_gather_says_what_a_hidden_field_holds() {
+    run_test(async {
+        let app = shared_app().await;
+        let (tenant, changing) = world(app, "bg11p14s").await;
+        let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
+        // Before and after the other person's in every order, and none.
+        let states = [
+            json!({ "digest_frequency": "aaa", "deep": { "er": "aaa" }, "topics": [tag],
+                "language": [tag], "title": [tag], "type": [tag] }),
+            json!({ "digest_frequency": "zzz", "deep": { "er": "zzz" }, "topics": [other],
+                "language": [other], "title": [other], "type": [other] }),
+            json!({}),
+        ];
+        let viewer = |more: &[&str]| {
+            let mut held = vec!["access content", "access user profiles"];
+            held.extend(more);
+            UserContext::authenticated(
+                Uuid::now_v7(),
+                held.iter().map(|p| (*p).to_string()).collect(),
+            )
+        };
+        let (reader, manager) = (viewer(&[]), viewer(&["administer users"]));
+        let mut shapes = Vec::new();
+        filtered(tag, &mut shapes);
+        sorted(&mut shapes);
+        related(tag, &mut shapes);
+
+        let mut seen: Vec<Vec<Result<Value, String>>> = Vec::new();
+        let mut offered = Vec::new();
+        let mut managed: Vec<Vec<Option<Value>>> = Vec::new();
+        let mut managed_offers = Vec::new();
+        for state in &states {
+            hide(&app.db, &changing, state).await;
+            // The options are kept for a while, and a kept one tells nothing.
+            app.state.gather().refresh_local().await.unwrap();
+            on(tenant, async {
+                // Four at a time: there are thousands.
+                let part = |n: usize| {
+                    let size = shapes.len().div_ceil(4);
+                    let shapes = &shapes[(n * size).min(shapes.len())..];
+                    answers(app, &shapes[..size.min(shapes.len())], &reader, &manager)
+                };
+                let (a, b, c, d) = tokio::join!(part(0), part(1), part(2), part(3));
+                let (answers, controls) = [a, b, c, d].into_iter().flatten().unzip();
+                seen.push(answers);
+                managed.push(controls);
+                offered.push(options(app, &reader).await);
+                managed_offers.push(options(app, &manager).await);
+            })
+            .await;
+        }
+
+        // By place, so that one hole does not hide another.
+        let mut told: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (i, shape) in shapes.iter().enumerate() {
+            if let Err(e) = &seen[0][i]
+                && !shape.may_fail
+            {
+                let what = format!("{}: {e}", shape.label);
+                told.entry(format!("refused, {}", shape.group))
+                    .or_default()
+                    .push(what);
+            }
+            let same = |a: &Result<Value, String>, b: &Result<Value, String>| match (a, b) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            if !same(&seen[0][i], &seen[1][i]) || !same(&seen[0][i], &seen[2][i]) {
+                told.entry(shape.group.clone())
+                    .or_default()
+                    .push(shape.label.clone());
+            }
+        }
+        for now in &offered[1..] {
+            for ((what, before), (_, after)) in offered[0].iter().zip(now) {
+                if before != after {
+                    let what = format!("{what}: {before} then {after}");
+                    told.entry("options".to_string()).or_default().push(what);
+                }
+            }
+        }
+        assert!(
+            told.is_empty(),
+            "of {} shapes these tell:\n{}",
+            shapes.len(),
+            told.iter()
+                .map(|(group, which)| {
+                    let first: String = which[0].chars().take(700).collect();
+                    format!("{group}: {}, such as {first}", which.len())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        // The shapes do read the fields: who is shown them gets other answers.
+        for place in ["fixed", "grouped", "exposed", "url argument", "sort"] {
+            let differ = shapes.iter().enumerate().any(|(i, shape)| {
+                shape.place == place
+                    && managed[0][i].is_some()
+                    && managed[0][i] != managed[1][i]
+                    && managed[0][i] != managed[2][i]
+            });
+            assert!(differ, "{place}: no shape reads a field");
+        }
+        for operator in others().iter() {
+            // A profile has no search text, and nobody answers the last.
+            if operator == "full_text_search" || operator["custom"] == "no_such_filter" {
+                continue;
+            }
+            let differ = shapes.iter().enumerate().any(|(i, shape)| {
+                shape.definition["filters"][0]["operator"] == *operator
+                    && managed[0][i].is_some()
+                    && managed[0][i] != managed[2][i]
+            });
+            assert!(differ, "{operator}: no shape reads a field");
+        }
+        assert_ne!(managed_offers[0], managed_offers[1], "the options");
+    });
+}

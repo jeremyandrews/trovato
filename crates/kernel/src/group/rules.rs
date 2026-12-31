@@ -608,7 +608,7 @@ const OUTSIDE_SITE_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
      WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
 
 /// One expression as SQL text, its values inlined and escaped.
-fn render(expr: SimpleExpr) -> String {
+pub(crate) fn render(expr: SimpleExpr) -> String {
     let rendered = Query::select().expr(expr).to_string(PostgresQueryBuilder);
     rendered
         .strip_prefix("SELECT ")

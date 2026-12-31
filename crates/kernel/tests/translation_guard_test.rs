@@ -54,7 +54,7 @@ const WRITERS: &[(&str, &str, &str)] = &[
 const NAMED: &[(&str, &str, &str)] = &[
     (
         "crates/kernel/src/content/profile_kind.rs",
-        "no_joined_profile_sql",
+        "no_joined_profile",
         "which condition a gather that joins it is given",
     ),
     (

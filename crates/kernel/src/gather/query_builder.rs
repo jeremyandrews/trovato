@@ -706,15 +706,18 @@ impl GatherQueryBuilder {
         let lists = super::access::ListedKinds::of(&self.definition);
         if (lists.profiles || lists.translations)
             && self.steers_by_a_field()
-            && let Some(rule) = crate::content::profile_kind::shown_fields_sql(self.viewer.as_ref())
+            && let Some(rule) = crate::content::profile_kind::shown_fields(self.viewer.as_ref())
         {
-            query.and_where(Expr::cust(format!("({rule})")));
+            query.and_where(rule);
         }
     }
 
     /// Whether a filter, a sort or a relationship reads the base item for
     /// anything but the columns everybody who may open an item is shown
-    /// ([`PLAIN_ITEM_COLUMNS`]). A name that is not known counts.
+    /// ([`PLAIN_ITEM_COLUMNS`]). A name that is not known counts, and so does
+    /// every operator that is not a comparison of a column: the tag, search and
+    /// plugin operators read a field, or what was made of the fields, whatever
+    /// name the filter gives, and so does the list a ranked filter became.
     fn steers_by_a_field(&self) -> bool {
         let def = &self.definition;
         let on_base = |alias: Option<&str>| {
@@ -727,11 +730,12 @@ impl GatherQueryBuilder {
                     f.operator,
                     FilterOperator::Exists | FilterOperator::NotExists
                 )
-                && reads(&f.field)
+                && (!f.operator.is_column_comparison() || reads(&f.field))
                 // One that is not answered is not in the statement.
                 && self.build_scoped_condition(f, None).is_some()
         });
         filters
+            || def.relevance_order.is_some()
             || def
                 .sorts
                 .iter()
@@ -1196,10 +1200,8 @@ impl GatherQueryBuilder {
                 if matches!(rel.join_type, JoinType::Right)
                     && let Some(rule) = Self::no_joined_profile(rel)
                 {
-                    let name = &rel.name;
-                    query.and_where(Expr::cust(format!(
-                        "(\"{name}\".\"tenant_id\" IS NULL OR ({rule}))"
-                    )));
+                    let tenant = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+                    query.and_where(tenant.is_null().or(rule));
                 }
             }
         }
@@ -1233,16 +1235,16 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
-    /// That `rel` reaches no profile ([`profile_kind::no_joined_profile_sql`]).
+    /// That `rel` reaches no profile ([`profile_kind::no_joined_profile`]).
     /// Said here and not in the registry of joinable tables, whose entries a
     /// plugin may replace.
     ///
-    /// [`profile_kind::no_joined_profile_sql`]: crate::content::profile_kind::no_joined_profile_sql
-    fn no_joined_profile(rel: &QueryRelationship) -> Option<String> {
+    /// [`profile_kind::no_joined_profile`]: crate::content::profile_kind::no_joined_profile
+    fn no_joined_profile(rel: &QueryRelationship) -> Option<SimpleExpr> {
         if !is_safe_identifier(&rel.name) {
-            return Some("FALSE".to_string());
+            return Some(sql_false());
         }
-        crate::content::profile_kind::no_joined_profile_sql(&rel.target_table, &rel.name)
+        crate::content::profile_kind::no_joined_profile(&rel.target_table, &rel.name)
     }
 
     /// The registered row scope and the `conditions` of `rel`, as predicates
@@ -1250,7 +1252,7 @@ impl GatherQueryBuilder {
     fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
         let mut out = Vec::new();
         if let Some(rule) = Self::no_joined_profile(rel) {
-            out.push(Expr::cust(rule));
+            out.push(rule);
         }
         if let Some(table) = super::joinable::joinable_table(&rel.target_table)
             && let Some(scope) = &table.row_scope
@@ -2810,10 +2812,13 @@ impl CategoryHierarchyQuery {
 /// name the statement gives it, sees: `aggregate::comment_count_sql`, as an
 /// expression.
 fn comment_count_of(items: &str) -> SimpleExpr {
-    let row = |column: &str| Expr::col((Alias::new("_n"), Alias::new(column)));
+    // A relationship may be called `_n` too, and the count is then read under a
+    // name none can have.
+    let counts = if items == "_n" { "the counts" } else { "_n" };
+    let row = |column: &str| Expr::col((Alias::new(counts), Alias::new(column)));
     let count = Query::select()
-        .column((Alias::new("_n"), Alias::new("value")))
-        .from_as(Alias::new("item_aggregate"), Alias::new("_n"))
+        .column((Alias::new(counts), Alias::new("value")))
+        .from_as(Alias::new("item_aggregate"), Alias::new(counts))
         .and_where(row("name").eq(crate::aggregate::COMMENTS))
         .and_where(
             row("key")
@@ -2834,6 +2839,36 @@ fn comment_count_of(items: &str) -> SimpleExpr {
 mod tests {
     //! Tests marked `SECURITY REGRESSION TEST` verify fixes for specific security
     //! findings from Epic 27. Do not remove without security review.
+
+    /// SECURITY REGRESSION TEST (BG11 part 14): the rule that a joined row is no
+    /// profile reads the item a translation is of under a name of its own. No
+    /// relationship can have that name, so none can stand in for that item: a
+    /// definition that uses it is refused, and one that got past the check
+    /// joins nothing.
+    #[test]
+    fn no_relationship_has_the_name_the_profile_rule_reads_under() {
+        let own = crate::content::profile_kind::ORIGINAL;
+        for name in [own.to_string(), format!("\"{own}\"")] {
+            for table in ["item", "item_translation"] {
+                let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+                    "base_table": "item",
+                    "relationships": [{ "name": name, "target_table": table,
+                        "local_field": "id", "foreign_field": "host_id" }]
+                }))
+                .unwrap();
+                let errors = crate::gather::GatherService::validate_definition(&definition);
+                assert!(
+                    errors.iter().any(|e| e.contains("invalid characters")),
+                    "{name}: {errors:?}"
+                );
+                let sql = GatherQueryBuilder::new(definition, Uuid::nil()).build(1, 10);
+                assert!(
+                    sql.contains("AND FALSE") || sql.contains("AND (FALSE)"),
+                    "{sql}"
+                );
+            }
+        }
+    }
 
     use super::*;
     use crate::gather::types::{QueryField, QueryFilter, QuerySort};

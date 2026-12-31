@@ -1917,6 +1917,10 @@ impl GatherService {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
+        let lists = access::ListedKinds::of(definition);
+        if lists.profiles || lists.translations {
+            crate::edge_cache::tags::record_profiles();
+        }
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -2079,11 +2083,26 @@ impl GatherService {
                 let path = field.strip_prefix("fields.")?;
                 Some(access::governing_field(path).to_string())
             };
+            // A tag or a plugin's operator reads the field of the name, with
+            // `fields.` before it or not. (A search or a ranked filter reads
+            // none by its name.)
+            let filtered = |filter: &QueryFilter| match filter.operator {
+                FilterOperator::HasTag
+                | FilterOperator::HasAnyTag
+                | FilterOperator::HasAllTags
+                | FilterOperator::HasTagOrDescendants
+                | FilterOperator::Custom(_) => {
+                    let path = filter.field.strip_prefix("fields.");
+                    let path = path.unwrap_or(&filter.field);
+                    Some(access::governing_field(path).to_string())
+                }
+                _ => named(&filter.field),
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
                 .filter(|f| f.exposed)
-                .filter_map(|f| named(&f.field))
+                .filter_map(filtered)
                 .chain(
                     resolved_definition
                         .sorts
@@ -2096,11 +2115,13 @@ impl GatherService {
                     .field_access_decisions(&viewer, &item_type, &asked, "view")
                     .await;
                 let denied =
-                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                    |name: Option<String>| name.is_some_and(|n| decisions.get(&n) == Some(&false));
                 resolved_definition
                     .filters
-                    .retain(|f| !(f.exposed && denied(&f.field)));
-                resolved_definition.sorts.retain(|s| !denied(&s.field));
+                    .retain(|f| !(f.exposed && denied(filtered(f))));
+                resolved_definition
+                    .sorts
+                    .retain(|s| !denied(named(&s.field)));
             }
         }
         // An owned vocabulary's terms are not for a viewer who may not read it
