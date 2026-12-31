@@ -1232,14 +1232,11 @@ impl GatherQueryBuilder {
             .collect()
     }
 
-    /// That a row of `table` is no comment of `types`; `None` for no types.
+    /// That a row of `table` is no comment of `types`, whose names no item of
+    /// another kind has; `None` for no types.
     fn no_comment_of(table: &str, types: Vec<String>) -> Option<SimpleExpr> {
-        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
-        (!types.is_empty()).then(|| {
-            column("kind")
-                .ne(crate::content::kind::COMMENT_CODE)
-                .or(column("type").is_not_in(types))
-        })
+        let item_type = Expr::col((Alias::new(table), Alias::new("type")));
+        (!types.is_empty()).then(|| item_type.is_not_in(types))
     }
 
     /// Leave out the comments whose type hides from the viewer a field this
