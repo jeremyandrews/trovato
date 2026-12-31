@@ -726,6 +726,12 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
         let media = trovato_kernel::content::kind::media_predicate_qualified();
         let named = trovato_kernel::content::kind::kinds_predicate(&["media".to_string()]);
         for (index, rest) in [
+            ("idx_item_no_profile_created", "ORDER BY created"),
+            ("idx_item_no_profile_changed", "ORDER BY changed"),
+            (
+                "idx_item_no_profile_title",
+                "ORDER BY lower(title) COLLATE trovato_natural",
+            ),
             ("idx_item_listed_created", "ORDER BY created"),
             ("idx_item_listed_changed", "ORDER BY changed"),
             (
@@ -740,6 +746,13 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
         ] {
             sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
             leave_only(&mut conn, index).await;
+            // What the build before profiles says of a gather that names its
+            // kinds, and this one of a gather that names profiles.
+            let profiles = trovato_kernel::content::kind::kinds_predicate(&["profile".to_string()]);
+            if index.starts_with("idx_item_listed_") {
+                let plan = plan(&mut conn, &format!("{profiles} {rest}")).await;
+                assert!(plan.contains(index), "{profiles} {rest}:\n{plan}");
+            }
             for kind in [content, alone, media, &named] {
                 let plan = plan(&mut conn, &format!("{kind} {rest}")).await;
                 assert!(plan.contains(index), "{kind} {rest}:\n{plan}");
@@ -886,6 +899,39 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
                     .unwrap()
             };
             let before = row().await;
+            let granted = async || -> Vec<(String, String)> {
+                sqlx::query_as(
+                    "SELECT r.machine_name, p.permission FROM role_permissions p \
+                     JOIN roles r ON r.id = p.role_id \
+                     WHERE p.permission LIKE 'create %' AND (p.permission LIKE '%translation content' \
+                       OR p.permission LIKE '%article_translation content') \
+                     ORDER BY 1, 2",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap()
+            };
+            sqlx::query(
+                "INSERT INTO role_permissions (role_id, permission) \
+                 SELECT id, 'create translation content' FROM roles WHERE machine_name = 'authenticated' \
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            // A network type's; a site's is no `create` of the network's roles.
+            let network = label == "bg167_mig_net";
+            let held: Vec<_> = granted()
+                .await
+                .into_iter()
+                .map(|(role, _)| (role, "create article_translation content".to_string()))
+                .collect();
+            assert!(!held.is_empty(), "{label}");
+            assert_eq!(
+                held.iter().any(|(role, _)| role == "system"),
+                network,
+                "{label}: {held:?}"
+            );
             let mut cure = rename_of_the_upgrade_notes();
             if label == "bg167_mig_site" {
                 let site: String = sqlx::query_scalar("SELECT machine_name FROM tenant LIMIT 1")
@@ -917,6 +963,9 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
                 .await
                 .unwrap();
             assert_eq!(of, "article_translation");
+            if network {
+                assert_eq!(granted().await, held, "{label}: who may make them");
+            }
         }
     });
 }

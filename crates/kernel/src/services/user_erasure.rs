@@ -154,7 +154,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "item.author_id",
         action: Action::DeleteContent,
-        reason: "Remove authored items and their dependent content; a comment with replies keeps its place, empty and with no author.",
+        reason: "Remove authored items and their dependent content, the account's profile first and whatever becomes of its posts; a comment with replies keeps its place, empty and with no author.",
     },
     Entry {
         column: "item_revision.author_id",
@@ -599,8 +599,9 @@ async fn release_translations(
 
 /// Lock the menus of the links an erasure of `account` changes, before it locks an
 /// item (`menu_link_store::hold_menus_of_links_to`): those that lead to one of its
-/// pages, those it wrote, and those that name a file of its. At once for the whole
-/// erasure, which takes the pages in batches and holds each batch to its end.
+/// pages or to the person's own, those it wrote, and those that name a file of its. At
+/// once for the whole erasure, which takes the pages in batches and holds each batch to
+/// its end.
 pub(crate) async fn hold_menus(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account: uuid::Uuid,
@@ -612,7 +613,55 @@ pub(crate) async fn hold_menus(
     .bind(account)
     .fetch_all(&mut **tx)
     .await?;
-    crate::models::menu_link_store::hold_menus_of_links_to(tx, &items, &[], &[]).await?;
+    crate::models::menu_link_store::hold_menus_of_links_to(
+        tx,
+        &items,
+        &[&format!("/user/{account}")],
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// One end of `account` at a time: each way it is deleted or leaves its site takes this
+/// first. They hold the menus and the account in more than one order, as one of them
+/// tells the plugins between the two, and nothing else asks for this lock.
+///
+/// An import keeps what its earlier records locked until it ends, so one that has locked
+/// a menu may still be ended here, as a deadlock with another end of the same account. It
+/// has then written nothing and is run again.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn begin_end_of(
+    conn: &mut sqlx::PgConnection,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(9407, hashtext($1::text))")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Hold the menus of the links that go with `account`, and then all of the account. Not
+/// the account first, nor a part of it: a writer of a link holds its menu and then
+/// refers to the account, and whoever refers to it may still change it.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_whole(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    begin_end_of(tx, account).await?;
+    hold_menus(tx, account).await?;
+    sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

@@ -1,10 +1,11 @@
 //! The cache tag vocabulary, and the per-request collector that records what
 //! a response was built from.
 //!
-//! Five kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
+//! Six kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
 //! every response it marks public: menus, tiles, aliases, settings, theme
 //! and language all render on every page, so nothing else needs to ask for
-//! it), [`ITEMS`] (a response that ran a gather query), [`item_tag`] (one
+//! it), [`ITEMS`] (a response that ran a gather query), [`PROFILES`]
+//! (one whose gather lists accounts' profiles), [`item_tag`] (one
 //! per item loaded while serving a response), [`file_tag`] (a file and every
 //! derivative of it), and a display configuration's
 //! (`lens:<item_type>.<lens>`, [`record_tag`]). [`record_item`] and
@@ -25,6 +26,12 @@ pub const SITE: &str = "site";
 
 /// A response that ran a gather query carries this.
 pub const ITEMS: &str = "items";
+
+/// A response that ran a gather query which lists profiles, or translations,
+/// which may be of one, carries this beside [`ITEMS`]: whether a profile is
+/// listed follows its account's state, and a change of that leaves every other
+/// listing as it is.
+pub const PROFILES: &str = "profiles";
 
 /// The tag for one item.
 pub fn item_tag(id: Uuid) -> String {
@@ -65,6 +72,11 @@ pub fn record_item(id: Uuid) {
 /// Record that this response ran a gather query.
 pub fn record_items() {
     record(ITEMS);
+}
+
+/// Record that this response ran a gather query that lists profiles.
+pub fn record_profiles() {
+    record(PROFILES);
 }
 
 /// Record a display configuration tag this response was drawn with

@@ -492,7 +492,7 @@ async fn rows_of(
     let access = if grid {
         state
             .items()
-            .field_access_decisions_page(viewer, &asked, "view")
+            .field_access_decisions_page(viewer, &asked, "view", &Default::default())
             .await
     } else {
         vec![HashMap::new(); items.len()]

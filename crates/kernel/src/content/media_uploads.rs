@@ -79,6 +79,11 @@ impl NewMedia<'_> {
         self.items.iter().map(|media| media.id).collect()
     }
 
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     /// Write them in the transaction of the item that uses them, before it.
     ///
     /// # Errors

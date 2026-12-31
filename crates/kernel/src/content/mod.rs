@@ -51,6 +51,7 @@ pub mod page_builder;
 pub mod page_builder_components;
 pub mod page_meta;
 pub mod preview;
+pub mod profile_kind;
 mod readable;
 mod record_type;
 pub mod reentry;

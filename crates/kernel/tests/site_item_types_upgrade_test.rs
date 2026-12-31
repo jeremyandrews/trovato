@@ -299,7 +299,10 @@ async fn the_upgrade_changes_no_sites_types() {
         .unwrap();
     drop(install.start().await);
     for (tenant, types) in &before {
-        assert_eq!(&install.types_of(*tenant).await, types, "site {tenant}");
+        let mut now = install.types_of(*tenant).await;
+        // The one type a later migration ships, which no site read before.
+        assert!(now.remove("profile").is_some() && !types.contains_key("profile"));
+        assert_eq!(&now, types, "site {tenant}");
     }
     assert_eq!(install.rows(ITEMS).await, items);
 
@@ -310,7 +313,12 @@ async fn the_upgrade_changes_no_sites_types() {
     let has = |site: &str, name: &str| owned.contains(&json!({ "site": site, "type": name }));
     for site in ["default", "one", "two"] {
         assert!(has(site, "page"), "{site} has no copy of page: {owned:?}");
-        assert!(!has(site, "basic"), "an unedited type was copied");
+        for shipped in ["basic", "profile"] {
+            assert!(
+                !has(site, shipped),
+                "an unedited type was copied: {shipped}"
+            );
+        }
     }
     assert!(has("one", "event") && has("two", "event") && !has("default", "event"));
     let label: String = sqlx::query_scalar("SELECT label FROM item_type WHERE type = 'page'")

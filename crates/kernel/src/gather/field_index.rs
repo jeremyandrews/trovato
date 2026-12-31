@@ -15,7 +15,8 @@
 //! seconds each at a million items), creates the statistics, then the index
 //! with `CREATE INDEX CONCURRENTLY`, so writes to `item` never wait for it;
 //! a drop uses `DROP INDEX CONCURRENTLY`, [`DROP_GRACE`] after the field is
-//! unmarked, and the copy keeps the field until then. Both run in the
+//! unmarked, then its statistics while nothing reads `item` (it waits 200 ms
+//! at a time for that), and the copy keeps the field until then. Both run in the
 //! background ([`spawn_reconcile`]): at startup, after a field or a gather is
 //! saved, after a config import, and on every cron run.
 //!
@@ -246,6 +247,22 @@ pub struct Reconciled {
     pub trigger_changed: bool,
 }
 
+/// Wait until no other server reconciles, for as long as the returned transaction is open.
+///
+/// Two servers replacing the copy trigger at once is an error (`tuple concurrently
+/// updated`). And one that read the fields before another made one filterable would install
+/// a trigger that does not copy it, or queue the drop of its index: items saved until the
+/// next run would be missing from listings that filter on it. So a server has its turn
+/// before it reads the fields, and until it has written what it queues.
+async fn turn(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut turn = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(209, 1)")
+        .execute(&mut *turn)
+        .await
+        .context("waiting to reconcile the field indexes")?;
+    Ok(turn)
+}
+
 /// Rewrite the copy trigger if the marked fields changed, queue a build for
 /// every marked field without a ready, valid index, and a drop for every
 /// index whose field is no longer marked or no longer exists.
@@ -254,6 +271,7 @@ pub async fn reconcile(
     types: &ContentTypeRegistry,
     gather: &GatherService,
 ) -> Result<Reconciled> {
+    let turn = turn(pool).await?;
     // Both registries are caches whose entries expire, and their lists hold
     // only the entries still cached. Read from an expired cache, every field
     // would look unmarked: every index queued to drop, and the copy trigger
@@ -266,7 +284,9 @@ pub async fn reconcile(
         .reload_from_db()
         .await
         .context("reloading gathers to reconcile field indexes")?;
-    reconcile_with(pool, &types.list(), &fields_used_by_gathers(gather)).await
+    let done = reconcile_rows(pool, &types.list(), &fields_used_by_gathers(gather)).await?;
+    turn.commit().await?;
+    Ok(done)
 }
 
 /// What a row of `item_field_index` asks for: a field's index, or a type's
@@ -290,7 +310,21 @@ impl Want {
 
 /// [`reconcile`] over the given content types, with `used` the fields
 /// registered gathers filter or sort on.
+///
+/// For tests: the caller read them before its turn.
 pub async fn reconcile_with(
+    pool: &PgPool,
+    types: &[ContentTypeDefinition],
+    used: &HashSet<(String, String)>,
+) -> Result<Reconciled> {
+    let turn = turn(pool).await?;
+    let done = reconcile_rows(pool, types, used).await?;
+    turn.commit().await?;
+    Ok(done)
+}
+
+/// What [`reconcile`] does in its [`turn`], once the fields are read.
+async fn reconcile_rows(
     pool: &PgPool,
     types: &[ContentTypeDefinition],
     used: &HashSet<(String, String)>,
@@ -597,13 +631,58 @@ async fn drop_one(
     let result = async {
         sqlx::query(AssertSqlSafe(drop)).execute(&mut *conn).await?;
         if let Some(sql) = stats {
-            sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
+            drop_statistics(&mut conn, sql).await?;
         }
         anyhow::Ok(())
     }
     .await;
     let _ = sqlx::query(DDL_UNLOCK_SQL).execute(&mut *conn).await;
     result
+}
+
+/// How often [`drop_statistics`] tries, half a second apart, before the drop is left for a
+/// later run, an hour on.
+const DROP_STATISTICS_TRIES: u32 = 60;
+
+/// Run `sql`, a `DROP STATISTICS` of statistics on `item`, while nothing reads the table.
+///
+/// The planner lists a table's statistics and then reads each, under a lock that `DROP
+/// STATISTICS` does not wait for: a query between the two steps fails with `cache lookup
+/// failed for statistics object`. So this takes the lock every reader conflicts with. A
+/// reader that comes while it waits for one waits behind it, so it waits 200 ms at most and
+/// then lets them by before it asks again. The weaker lock first, which holds up no reader
+/// and no save, waits long enough for PostgreSQL to end an autovacuum in its way.
+async fn drop_statistics(conn: &mut sqlx::PgConnection, sql: String) -> Result<()> {
+    use sqlx::Connection as _;
+
+    for _ in 0..DROP_STATISTICS_TRIES {
+        let mut tx = conn.begin().await?;
+        let locked = async {
+            for sql in [
+                "SET LOCAL lock_timeout = '5s'",
+                "LOCK TABLE item IN SHARE UPDATE EXCLUSIVE MODE",
+                "SET LOCAL lock_timeout = '200ms'",
+                "LOCK TABLE item IN ACCESS EXCLUSIVE MODE",
+            ] {
+                sqlx::query(sql).execute(&mut *tx).await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        }
+        .await;
+        match locked {
+            Ok(()) => {
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+                return Ok(tx.commit().await?);
+            }
+            // lock_not_available
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
+                tx.rollback().await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    anyhow::bail!("the item table was never free to drop a field's statistics")
 }
 
 /// Seconds after a failed build before [`reconcile`] queues it again: a

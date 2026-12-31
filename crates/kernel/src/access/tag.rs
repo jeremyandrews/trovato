@@ -152,6 +152,7 @@ mod tests {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage: StageFacts::live(),
             groups: GroupAccessFacts::none(),
