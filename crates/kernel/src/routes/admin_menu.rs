@@ -26,20 +26,27 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
 use serde::Serialize;
+use serde_json::Value;
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::SUBMIT_WEIGHT;
+use crate::content::menu_link_kind::{MENU_LINK_TYPE, added_fields};
 use crate::content::menu_tree::DEPTH_LIMIT;
-use crate::content::submission::PostedForm;
-use crate::form::{FormElement, ValidationError};
+use crate::content::submission::{
+    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+};
+use crate::form::{FormElement, FormState, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{Menu, MenuLink, User};
+use crate::models::{Item, Menu, MenuLink, User};
 use crate::plugin::site_plugins::{self, SitePolicy};
-use crate::services::menu_edit::{self, CORE_PLUGIN, LinkFields, MenuError, MenuFields};
+use crate::services::menu_edit::{self, CORE_PLUGIN, FoundPage, LinkFields, MenuError, MenuFields};
 use crate::services::people::site;
 use crate::services::site_menu::permission_here;
 use crate::services::tile_edit::Problem;
+use crate::services::type_admin;
 use crate::state::AppState;
+use crate::tap::UserContext;
 use crate::tools::ToolError;
 use crate::tools::menu_ops::{
     MENU_CREATE, MENU_DELETE, MENU_LINK_CREATE, MENU_LINK_DELETE, MENU_LINK_UPDATE, MENU_UPDATE,
@@ -50,7 +57,7 @@ use super::admin_list::{ListQuery, page_of, sort_rows};
 use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
-use super::web_tool;
+use super::{item_form, web_tool};
 
 /// Where the menus are listed.
 const BASE: &str = "/admin/structure/menus";
@@ -96,6 +103,12 @@ struct LinkValues {
     /// The revision of the link the form was opened on, empty for a new link and
     /// for a form that does not say.
     revision: String,
+    /// Whether it leads to a page that was picked, and not to the path.
+    leads_to_page: bool,
+    /// The id of the page picked, or empty.
+    page: String,
+    /// What the search box holds: the title of the page picked, or what was typed.
+    search: String,
 }
 
 impl LinkValues {
@@ -108,25 +121,51 @@ impl LinkValues {
             weight: "0".to_string(),
             hidden: false,
             revision: String::new(),
+            leads_to_page: true,
+            page: String::new(),
+            search: String::new(),
         }
     }
 
-    /// The values of a saved link, at `revision`.
-    fn of(link: &MenuLink, revision: Option<Uuid>) -> Self {
+    /// The values of a saved link, `item` being the item it is. One that follows its
+    /// page opens on the page, whose title is `page_title` when the viewer may see it.
+    fn of(link: &MenuLink, item: &Item, page_title: Option<String>) -> Self {
+        let page = menu_edit::page_followed(item);
         Self {
             title: link.title.clone(),
-            path: link.path.clone(),
+            path: if page.is_some() {
+                String::new()
+            } else {
+                link.path.clone()
+            },
+            leads_to_page: page.is_some(),
+            page: page.map(|id| id.to_string()).unwrap_or_default(),
+            search: page_title.unwrap_or_default(),
             parent_id: link.parent_id.map(|p| p.to_string()).unwrap_or_default(),
             weight: link.weight.to_string(),
             hidden: link.hidden,
-            revision: revision.map(|id| id.to_string()).unwrap_or_default(),
+            revision: item
+                .current_revision_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
         }
     }
 
     /// What was posted. `hidden` is an HTML checkbox, which submits nothing
     /// at all when unchecked, so absence means false.
+    /// A form that does not say where the link leads means the path, which was all a
+    /// link had.
     fn posted(posted: &PostedForm) -> Self {
+        let value = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        // A page chosen among those a search found stands before the one of before.
+        let page = [value("found"), value("page")]
+            .into_iter()
+            .find(|id| !id.is_empty())
+            .unwrap_or_default();
         Self {
+            leads_to_page: posted.get("leads") == Some(TO_PAGE),
+            page,
+            search: value(SEARCH_BOX),
             title: posted.get("title").unwrap_or_default().to_string(),
             path: posted.get("path").unwrap_or_default().to_string(),
             parent_id: posted.get("parent_id").unwrap_or_default().to_string(),
@@ -135,6 +174,22 @@ impl LinkValues {
             revision: posted.get("revision").unwrap_or_default().to_string(),
         }
     }
+}
+
+/// What the choice of where a link leads posts.
+const TO_PAGE: &str = "page";
+const TO_PATH: &str = "path";
+
+/// The box a page is searched for in, and the button that searches without a script.
+const SEARCH_BOX: &str = "page_autocomplete";
+const FIND_PAGES: &str = "find_pages";
+
+/// What a search for pages found, as the form shows it.
+#[derive(Default)]
+struct Found {
+    pages: Vec<FoundPage>,
+    /// Whether there may be more than these.
+    more: bool,
 }
 
 /// The submitted weight: blank means `fallback`, anything else must be a
@@ -421,12 +476,15 @@ async fn as_errors(state: &AppState, user: &User, problems: Vec<Problem>) -> Vec
         .collect()
 }
 
-/// `errors` in the order the form shows its `fields`.
+/// `errors` in the order the form shows its `fields`, after those of the form as a
+/// whole and before those of any other field.
 fn in_order(mut errors: Vec<ValidationError>, fields: &[&str]) -> Vec<ValidationError> {
-    errors.sort_by_key(|error| {
-        fields
+    errors.sort_by_key(|error| match &error.field {
+        None => 0,
+        Some(at) => fields
             .iter()
-            .position(|field| error.field.as_deref() == Some(*field))
+            .position(|field| field == at)
+            .map_or(usize::MAX, |place| place + 1),
     });
     errors
 }
@@ -549,14 +607,14 @@ async fn list_menus(
     context.insert("menus", &menus);
     context.insert("plugin_entries", &plugin_entries(&state));
     context.insert("path", BASE);
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    context.insert(
+        "link_fields",
+        &(viewer.can(type_admin::permission_here())
+            && type_admin::administered_here(&state, MENU_LINK_TYPE).await),
+    );
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/menus.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/menus.html", context).await
 }
 
 /// What the form of a menu shows in its fields.
@@ -1018,8 +1076,17 @@ async fn cancel_link(state: &AppState, user: &User, href: &str) -> String {
     )
 }
 
-/// The links beside the controls of a link's form, as HTML.
+/// The words and links beside the controls of a link's form, as HTML or as text that is
+/// site data and so not translated where it is drawn.
 struct FormLinks {
+    /// "Save", for the button Enter presses.
+    save: String,
+    /// The label and the hint of the search box, and its button.
+    find: String,
+    find_help: String,
+    find_button: String,
+    /// What a search found, in words.
+    found: Option<String>,
     /// Back to the menu, beside the button.
     cancel: String,
     /// To the menu's own form, where its levels are set, beside the parent.
@@ -1042,20 +1109,100 @@ async fn settings_link(state: &AppState, user: &User, menu: &Menu) -> String {
     )
 }
 
-/// The add and edit form, filled with `values`. `parents` are the links the
+/// A group of the controls of one choice of where the link leads. A script shows only
+/// the group of the choice made; without one both are shown, and the choice decides.
+fn shown_for(choice: &str, weight: i32) -> FormElement {
+    FormElement::container()
+        .attribute("data-visible-when-field", "leads")
+        .attribute("data-visible-when-equals", choice.to_string())
+        .weight(weight)
+}
+
+/// The controls that choose a page: a box that suggests while its editor types, and
+/// for a page without scripts a button that searches and the pages it found.
+fn page_picker(
+    action: &str,
+    values: &LinkValues,
+    found: Option<&Found>,
+    search_url: String,
+    links: &FormLinks,
+) -> FormElement {
+    let mut group = shown_for(TO_PAGE, -95)
+        .child(
+            "page",
+            FormElement::widget("record_reference")
+                .title(links.find.clone())
+                .description(links.find_help.clone())
+                .attribute("data-autocomplete-url", search_url)
+                .attribute("data-search-name", SEARCH_BOX)
+                .attribute("data-listed", "found")
+                .attribute("data-display", values.search.clone())
+                .default_value(values.page.clone())
+                .weight(0),
+        )
+        .child(
+            FIND_PAGES,
+            // Back at the button, whose pages follow it.
+            FormElement::markup(format!(
+                r#"<button type="submit" id="{FIND_PAGES}" name="{FIND_PAGES}" value="1" class="button button--secondary" formaction="{}#{FIND_PAGES}">{}</button>"#,
+                tera::escape_html(action),
+                links.find_button
+            ))
+            .weight(1),
+        );
+    if let Some(words) = &links.found {
+        group = group.child(
+            "found_words",
+            FormElement::markup(format!(r#"<p class="form-item__description">{words}</p>"#))
+                .weight(2),
+        );
+    }
+    if let Some(found) = found.filter(|found| !found.pages.is_empty()) {
+        let options = found
+            .pages
+            .iter()
+            .map(|page| {
+                (
+                    page.id.to_string(),
+                    format!("{} ({})", page.title, page.detail),
+                )
+            })
+            .collect();
+        group = group.child(
+            "found",
+            FormElement::radio(options)
+                .data_options()
+                .title("Pages found")
+                .weight(3),
+        );
+    }
+    group
+}
+
+/// The controls every link's form has, filled with `values`; those of the fields the
+/// site added come between them and the button. `parents` are the links the
 /// parent select offers, already without the edited link's own subtree.
 fn link_form(
     action: &str,
     editing: bool,
     parents: Vec<(String, String)>,
     values: &LinkValues,
+    found: Option<&Found>,
+    search_url: String,
     links: FormLinks,
 ) -> crate::form::Form {
     // The empty choice is the top level. The select draws its own empty
     // choice too, since the field is optional; both post the same value.
     let mut options = vec![(String::new(), "<Top level>".to_string())];
     options.extend(parents);
-    let mut form = crate::form::Form::new(LINK_FORM_ID).action(action);
+    let mut form = crate::form::Form::new(LINK_FORM_ID).action(action).element(
+        "save",
+        FormElement::markup(format!(
+            r#"<span class="visually-hidden" aria-hidden="true"><button type="submit" name="op" tabindex="-1">{}</button></span>"#,
+            links.save
+        ))
+        .weight(-200),
+    );
     if !values.revision.is_empty() {
         form = form.element(
             "revision",
@@ -1069,22 +1216,42 @@ fn link_form(
             .description("The text the link shows.")
             .default_value(values.title.clone())
             .required()
-            .weight(0),
+            .weight(-100),
     )
     .element(
-        "path",
-        FormElement::textfield()
-            .title("Path")
-            .description(
-                "A path of this site beginning with /, such as /about, or a whole address \
+        "leads",
+        FormElement::radio(vec![
+            (TO_PAGE.to_string(), "A page of this site".to_string()),
+            (TO_PATH.to_string(), "A path or web address".to_string()),
+        ])
+        .title("Where this link leads")
+        .description("A link to a page follows the page when its address changes.")
+        .default_value(if values.leads_to_page {
+            TO_PAGE
+        } else {
+            TO_PATH
+        })
+        .weight(-96),
+    )
+    .element(
+        "leads_page",
+        page_picker(action, values, found, search_url, &links),
+    )
+    .element(
+        "leads_path",
+        shown_for(TO_PATH, -90).child(
+            "path",
+            FormElement::textfield()
+                .title("Path")
+                .description(
+                    "A path of this site beginning with /, such as /about, or a whole address \
                      beginning with https://, http://, mailto: or tel:. A path that does not \
                      resolve is saved and returns 404 when followed, so check it.",
-            )
-            .default_value(values.path.clone())
-            .attribute("spellcheck", "false")
-            .attribute("autocapitalize", "none")
-            .required()
-            .weight(1),
+                )
+                .default_value(values.path.clone())
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none"),
+        ),
     )
     .element(
         "parent_id",
@@ -1096,7 +1263,7 @@ fn link_form(
             )
             .default_value(values.parent_id.clone())
             .suffix(links.settings)
-            .weight(2),
+            .weight(-80),
     )
     .element(
         "weight",
@@ -1105,18 +1272,15 @@ fn link_form(
             .description("Lower sorts first among siblings. Ties break on title.")
             .default_value(values.weight.clone())
             .attribute("step", "1")
-            .weight(3),
+            .weight(-70),
     )
     .element(
         "hidden",
         FormElement::checkbox()
             .title("Hidden")
-            .description(
-                "A hidden link stays in the menu and is not rendered. Its children are \
-                     still rendered.",
-            )
+            .description("A hidden link is not shown, and neither are the links under it.")
             .default_value(values.hidden)
-            .weight(4),
+            .weight(-60),
     )
     .element(
         "op",
@@ -1126,20 +1290,25 @@ fn link_form(
             "Create link"
         })
         .suffix(links.cancel)
-        .weight(10),
+        .weight(SUBMIT_WEIGHT),
     )
 }
 
-/// Render the add/edit form.
+/// Render the form of `item`, a link, or of a new one, filled with `values`, and with
+/// what was `posted` when it is shown again.
+#[allow(clippy::too_many_arguments)] // One form, and what it is shown with.
 async fn render_form(
     state: &AppState,
     session: &Session,
     user: &User,
     menu: &Menu,
-    link_id: Option<Uuid>,
+    item: Option<&Item>,
     values: &LinkValues,
+    found: Option<&Found>,
+    posted: Option<&PostedForm>,
     errors: &[ValidationError],
 ) -> Response {
+    let link_id = item.map(|item| item.id);
     let menu_name = menu.name.as_str();
     let links = match menu_links(state, menu_name).await {
         Ok(links) => links,
@@ -1157,12 +1326,81 @@ async fn render_form(
         .into_iter()
         .map(|p| (p.id.to_string(), p.label))
         .collect();
-    let links = FormLinks {
-        cancel: cancel_link(state, user, &format!("/admin/structure/menus/{menu_name}")).await,
-        settings: settings_link(state, user, menu).await,
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let links = {
+        let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+        let hidden_page = item
+            .and_then(menu_edit::page_followed)
+            .filter(|page| values.page == page.to_string() && values.search.is_empty());
+        let find_help = match (hidden_page, item) {
+            (Some(_), Some(item)) => match drawn_path(state, item.id).await {
+                Ok(address) => text.plain(
+                    "The link leads to a page you may not see, at {address}. Type the \
+                     beginning of another page's title to change that.",
+                    &[("address", &address)],
+                ),
+                Err(e) => return unread(&e),
+            },
+            _ => text.plain("Type the beginning of the page's title.", &[]),
+        };
+        let typed = values.search.as_str();
+        let count = found.map_or(0, |found| found.pages.len()).to_string();
+        let found = found.map(|found| {
+            if found.pages.is_empty() {
+                text.html(
+                    "No page you may see has a title that begins with “{typed}”.",
+                    &[("typed", typed)],
+                )
+            } else if found.more {
+                text.html(
+                    "The first {count} pages that begin with “{typed}”. Type more of the title \
+                     and search again to narrow this.",
+                    &[("count", &count), ("typed", typed)],
+                )
+            } else {
+                text.html(
+                    "Pages that begin with “{typed}”: {count}. Choose one and save.",
+                    &[("count", &count), ("typed", typed)],
+                )
+            }
+        });
+        FormLinks {
+            save: text.html("Save", &[]),
+            find: text.plain("Page", &[]),
+            find_help,
+            find_button: text.html("Find pages", &[]),
+            found,
+            cancel: cancel_link(state, user, &format!("{BASE}/{menu_name}")).await,
+            settings: settings_link(state, user, menu).await,
+        }
     };
-    let form = link_form(&action, link_id.is_some(), parents, values, links);
-    let form_html = match admin_form::render(state, session, user, form, errors).await {
+    let search_url = format!("{BASE}/{menu_name}/pages?type=");
+    let editing = link_id.is_some();
+    let mut form = link_form(&action, editing, parents, values, found, search_url, links);
+    if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
+        match item_form::field_builder(state, session, &viewer, &added, item, posted).await {
+            Ok(builder) => {
+                let mut more =
+                    crate::form::Form::new(LINK_FORM_ID).elements(builder.field_inputs(item));
+                if let Some(posted) = posted {
+                    item_form::redisplay(&mut more, posted);
+                }
+                form = form.elements(more.elements);
+            }
+            Err(e) => return unread(&e),
+        }
+    }
+    let form_html = match admin_form::render_for_item(
+        state,
+        session,
+        &viewer,
+        form,
+        MENU_LINK_TYPE,
+        link_id,
+        errors,
+    )
+    .await
+    {
         Ok(html) => html,
         Err(response) => return response,
     };
@@ -1173,13 +1411,7 @@ async fn render_form(
     context.insert("form", &form_html);
     context.insert("path", &action);
 
-    render_admin_template(
-        state,
-        &super::helpers::user_context_for(state, user).await,
-        "admin/menu-link-form.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/menu-link-form.html", context).await
 }
 
 /// Add-link form.
@@ -1201,55 +1433,219 @@ async fn add_link_form(
         &menu,
         None,
         &LinkValues::blank(),
+        None,
+        None,
         &[],
     )
     .await
 }
 
-/// Save the form of a link in `menu_name`: `editing`, or a new one.
+/// The address the link `id` is drawn with.
+async fn drawn_path(state: &AppState, id: Uuid) -> anyhow::Result<String> {
+    Ok(MenuLink::find_by_id(state.db(), id)
+        .await?
+        .map(|link| link.path)
+        .unwrap_or_default())
+}
+
+/// The title of the page `id` when `viewer` may see it.
+async fn title_shown(
+    state: &AppState,
+    viewer: &UserContext,
+    id: Option<Uuid>,
+) -> anyhow::Result<Option<String>> {
+    let Some(id) = id else { return Ok(None) };
+    let shown = menu_edit::pages_shown(state, viewer, &[id]).await?;
+    Ok(shown.get(&id).map(|page| page.title.clone()))
+}
+
+/// The pages whose titles begin with `q`, for the box of a link's form.
+///
+/// GET /admin/structure/menus/{menu}/pages
+async fn suggest_pages(
+    State(state): State<AppState>,
+    session: Session,
+    Path(menu_name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let (user, _) = match require_menu(&state, &session, &menu_name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let typed = params.get("q").map(String::as_str).unwrap_or_default();
+    match menu_edit::find_pages(&state, &viewer, typed).await {
+        Ok((pages, _)) => axum::Json(pages).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to find pages");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `errors`, those about the page shown at the box a page is searched for in: the page
+/// itself is in a field nobody sees.
+fn at_the_box(mut errors: Vec<ValidationError>) -> Vec<ValidationError> {
+    for error in &mut errors {
+        if error.field.as_deref() == Some("page") {
+            error.field = Some(SEARCH_BOX.to_string());
+        }
+    }
+    errors
+}
+
+/// What `posted` changes of the fields the site added to its links, by name: null for
+/// a value taken away. Only the fields the form showed are read, so one its editor may
+/// not see or change is never among them.
+fn added_values(
+    state: &AppState,
+    viewer: &UserContext,
+    item: Option<&Item>,
+    form_state: &FormState,
+    posted: &PostedForm,
+) -> Result<serde_json::Map<String, Value>, Vec<ValidationError>> {
+    let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) else {
+        return Ok(serde_json::Map::new());
+    };
+    let stored = item.and_then(|item| item.fields.as_object());
+    let shown = &form_state.rendered_fields;
+    let built = build_item_fields_with_kinds(
+        stored,
+        &added,
+        shown,
+        posted,
+        &permitted_text_formats(viewer),
+        state.field_kinds(),
+    )?;
+    let errors = item_form::page_builder_errors(
+        state.page_builder_components(),
+        &added,
+        &built,
+        item.map(|item| &item.fields),
+    );
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let names = added.fields.into_iter().map(|field| field.field_name);
+    Ok(names
+        .filter(|name| built.get(name) != stored.and_then(|stored| stored.get(name)))
+        .map(|name| {
+            let value = built.get(&name).cloned().unwrap_or(Value::Null);
+            (name, value)
+        })
+        .collect())
+}
+
+/// Save the form of a link in `menu`: `editing`, with the item it is, or a new one.
 async fn save_link(
     state: &AppState,
     session: &Session,
     user: &User,
     menu: &Menu,
-    editing: Option<&MenuLink>,
+    editing: Option<(&MenuLink, &Item)>,
     posted: &PostedForm,
 ) -> Response {
-    const FIELDS: [&str; 5] = ["title", "path", "parent_id", "weight", "hidden"];
-    let values = LinkValues::posted(posted);
-    let link_id = editing.map(|link| link.id);
+    const FIELDS: [&str; 6] = ["title", SEARCH_BOX, "path", "parent_id", "weight", "hidden"];
+    let mut values = LinkValues::posted(posted);
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let chosen = values.page.parse::<Uuid>().ok();
+    let shown = match title_shown(state, &viewer, chosen).await {
+        Ok(shown) => shown.unwrap_or_default(),
+        Err(e) => return unread(&e),
+    };
+    // Only a script puts the title of a chosen page in the box, so without one other
+    // words there are a search, asked for by the button or not.
+    let picked = posted.get("found").is_some_and(|id| !id.trim().is_empty());
+    let asked = posted.contains(FIND_PAGES);
+    let typed_anew = values.leads_to_page && !picked && values.search != shown.trim();
+    let mut found = None;
+    if asked || (typed_anew && !values.search.is_empty()) {
+        values.leads_to_page = true;
+        values.page = String::new();
+        found = match menu_edit::find_pages(state, &viewer, &values.search).await {
+            Ok((pages, more)) => Some(Found { pages, more }),
+            Err(e) => return unread(&e),
+        };
+    } else if picked {
+        values.search = shown;
+    } else if typed_anew {
+        // An emptied box takes the page away.
+        values.page = String::new();
+    }
+    let (values, found) = (values, found);
+    let again = async |errors: &[ValidationError]| {
+        render_form(
+            state,
+            session,
+            user,
+            menu,
+            editing.map(|(_, item)| item),
+            &values,
+            found.as_ref(),
+            Some(posted),
+            errors,
+        )
+        .await
+    };
+    if asked {
+        // A search stores nothing, so what is typed elsewhere is not judged yet.
+        let checked = admin_form::check(state, session, user, posted, LINK_FORM_ID, Vec::new());
+        return match checked.await {
+            Err(Err(response)) => response,
+            Ok(_) | Err(Ok(_)) if values.search.is_empty() => {
+                let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+                let words = text.plain("Type the beginning of the page's title first.", &[]);
+                again(&[ValidationError::field(SEARCH_BOX, words)]).await
+            }
+            Ok(_) | Err(Ok(_)) => again(&[]).await,
+        };
+    }
+    let item = editing.map(|(_, item)| item);
     let mut errors = Vec::new();
-    let weight = match parse_weight(&values.weight, editing.map_or(0, |link| link.weight)) {
+    let stored_weight = editing.map_or(0, |(link, _)| link.weight);
+    let weight = match parse_weight(&values.weight, stored_weight) {
         Ok(weight) => Some(weight),
         Err(e) => {
             errors.push(ValidationError::field("weight", e));
             None
         }
     };
-    let fields = LinkFields {
+    let mut fields = LinkFields {
         title: Some(values.title.clone()),
-        path: Some(values.path.clone()),
+        path: (!values.leads_to_page).then(|| values.path.clone()),
+        page: values.leads_to_page.then(|| values.page.clone()),
         parent_id: Some(values.parent_id.clone()),
         weight,
         hidden: Some(values.hidden),
+        fields: None,
     };
-    match menu_edit::link_problems(state.db(), &menu.name, editing, &fields).await {
-        Ok(problems) => errors.extend(as_errors(state, user, problems).await),
+    match menu_edit::link_problems(state, &viewer, &menu.name, editing, &fields).await {
+        Ok(problems) => errors.extend(at_the_box(as_errors(state, user, problems).await)),
         Err(e) => return unread(&e),
     }
-    let errors = in_order(errors, &FIELDS);
-    let form_state =
-        match admin_form::check(state, session, user, posted, LINK_FORM_ID, errors).await {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                return render_form(state, session, user, menu, link_id, &values, &errors).await;
+    let judge = |form_state: &FormState| {
+        let added = added_values(state, &viewer, item, form_state, posted);
+        match added {
+            Ok(added) if errors.is_empty() => Ok(added),
+            Ok(_) => Err(in_order(errors, &FIELDS)),
+            Err(more) => {
+                errors.extend(more);
+                Err(in_order(errors, &FIELDS))
             }
-            Err(Err(response)) => return response,
-        };
+        }
+    };
+    let checked =
+        admin_form::check_with(state, session, &viewer, posted, LINK_FORM_ID, judge).await;
+    let (form_state, added) = match checked {
+        Ok(checked) => checked,
+        Err(Ok(errors)) => return again(&errors).await,
+        Err(Err(response)) => return response,
+    };
+    fields.fields = (!added.is_empty()).then_some(added);
     let mut input = serde_json::json!(fields);
-    let tool = match link_id {
-        Some(id) => {
-            input["id"] = serde_json::json!(id);
+    let tool = match editing {
+        Some((link, _)) => {
+            input["id"] = serde_json::json!(link.id);
             if let Ok(revision) = values.revision.parse::<Uuid>() {
                 input["revision"] = serde_json::json!(revision);
             }
@@ -1266,7 +1662,7 @@ async fn save_link(
             Redirect::to(&format!("{BASE}/{}", menu.name)).into_response()
         }
         Err(error) => match unsaved(&error, "Failed to save the menu link.") {
-            Ok(errors) => render_form(state, session, user, menu, link_id, &values, &errors).await,
+            Ok(errors) => again(&at_the_box(errors)).await,
             Err(response) => response,
         },
     }
@@ -1319,12 +1715,37 @@ async fn edit_link_form(
         Ok(link) => link,
         Err(response) => return response,
     };
-    let revision = match crate::models::Item::find_by_id(state.db(), link_id).await {
-        Ok(item) => item.and_then(|item| item.current_revision_id),
+    let item = match item_of(&state, link_id).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let page = menu_edit::page_followed(&item);
+    let values = match title_shown(&state, &viewer, page).await {
+        Ok(title) => LinkValues::of(&link, &item, title),
         Err(e) => return unread(&e),
     };
-    let values = LinkValues::of(&link, revision);
-    render_form(&state, &session, &user, &menu, Some(link_id), &values, &[]).await
+    render_form(
+        &state,
+        &session,
+        &user,
+        &menu,
+        Some(&item),
+        &values,
+        None,
+        None,
+        &[],
+    )
+    .await
+}
+
+/// The item the link `id` is.
+async fn item_of(state: &AppState, id: Uuid) -> Result<Item, Response> {
+    match Item::find_by_id(state.db(), id).await {
+        Ok(Some(item)) => Ok(item),
+        Ok(None) => Err(render_not_found()),
+        Err(e) => Err(unread(&e)),
+    }
 }
 
 /// Edit-link submit.
@@ -1344,8 +1765,13 @@ async fn edit_link_submit(
         Ok(link) => link,
         Err(response) => return response,
     };
+    let item = match item_of(&state, link_id).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     let posted = PostedForm(pairs);
-    save_link(&state, &session, &user, &menu, Some(&link), &posted).await
+    let editing = Some((&link, &item));
+    save_link(&state, &session, &user, &menu, editing, &posted).await
 }
 
 /// The form that confirms a link's deletion: one button.
@@ -1508,6 +1934,7 @@ pub fn router() -> Router<AppState> {
             "/admin/structure/menus/{menu}/add",
             get(add_link_form).post(add_link_submit.erased()),
         )
+        .route("/admin/structure/menus/{menu}/pages", get(suggest_pages))
         .route(
             "/admin/structure/menus/{menu}/{id}/edit",
             get(edit_link_form).post(edit_link_submit.erased()),

@@ -862,7 +862,7 @@ pub(crate) async fn store(
 }
 
 /// The item the `link` of `fields` names.
-fn target_in(fields: &Value) -> Option<Uuid> {
+pub(crate) fn target_in(fields: &Value) -> Option<Uuid> {
     crate::content::field_value::link_target(fields.get(LINK)?)
 }
 

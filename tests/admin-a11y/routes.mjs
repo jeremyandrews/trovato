@@ -13,7 +13,7 @@ const doc = fs.readFileSync(path.join(here, '../../docs/admin/inventory.md'), 'u
 const kernel = doc.split('<!-- kernel routes -->')[1].split('<!-- end kernel routes -->')[0];
 
 /** Not pages: images and JSON endpoints. */
-const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/config/image-styles/preview', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
+const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/config/image-styles/preview', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest', '/admin/structure/menus/{menu}/pages']);
 
 export const routes = kernel
   .split('\n')
@@ -40,7 +40,6 @@ export const routes = kernel
  */
 export const EXPECTED_UNSEEDED = new Map([
   ['/admin/content/files/{id}', 'no file is uploaded'],
-  ['/admin/structure/menus/{menu}/{id}/edit', 'no menu link is generated'],
   ['/admin/structure/records/{type}', 'no record type is defined'],
   ['/admin/structure/records/{type}/{id}', 'no record type is defined'],
   ['/admin/structure/tiles/{id}/edit', 'no tile is placed'],

@@ -37,7 +37,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item, UpdateItem};
 use crate::services::site_menu::permission_here;
 use crate::tap::UserContext;
-use trovato_sdk::types::FieldDefinition;
+use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition};
 
 /// The type of a menu link item: the one the kernel seeds.
 pub const MENU_LINK_TYPE: &str = "menu_link";
@@ -56,6 +56,42 @@ const DESCRIPTION: &str = "description";
 /// The fields every menu link has. Who may change the site's menus decides who
 /// changes them, whatever a limit on a field of an item says.
 pub(crate) const KERNEL_FIELDS: [&str; 5] = [LINK, PARENT, WEIGHT, EXPANDED, DESCRIPTION];
+
+/// The names of the controls a link's own form has, which no field of a link may
+/// have: they are posted beside the fields.
+const FORM_NAMES: [&str; 15] = [
+    "title",
+    "status",
+    "log",
+    "op",
+    "path",
+    "parent_id",
+    "hidden",
+    "leads",
+    "leads_page",
+    "leads_path",
+    "found",
+    "page",
+    "page_autocomplete",
+    "find_pages",
+    "revision",
+];
+
+/// Whether `name` is taken on the type `item_type`, by a control of the form of a
+/// menu link.
+pub(super) fn takes_name(item_type: &str, name: &str) -> bool {
+    item_type == MENU_LINK_TYPE && FORM_NAMES.contains(&name)
+}
+
+/// `content_type`, the type of a menu link, with only the fields the site gave its
+/// links: those a link's form shows after its own controls.
+pub(crate) fn added_fields(mut content_type: ContentTypeDefinition) -> ContentTypeDefinition {
+    content_type.fields.retain(|field| {
+        let name = field.field_name.as_str();
+        !KERNEL_FIELDS.contains(&name) && !FORM_NAMES.contains(&name)
+    });
+    content_type
+}
 
 /// The setting that lets a menu link's own field hold any address a menu may lead
 /// to ([`crate::menu::link_path`]), `mailto:` and `tel:` among them, where another

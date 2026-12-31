@@ -1119,6 +1119,15 @@ pub enum RevisionDeleted {
     Failed(anyhow::Error),
 }
 
+/// The pattern of a text that starts with `prefix`, its `%` and `_` taken literally.
+fn starts_with(prefix: &str) -> String {
+    let literal = prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("{literal}%")
+}
+
 impl ItemService {
     /// Create a new item service.
     ///
@@ -8928,6 +8937,50 @@ impl ItemService {
             .await
     }
 
+    /// Published content on Live whose title starts with `prefix`, whatever its
+    /// type, in title order, at most `limit`: the candidates a menu link's form
+    /// offers, before the caller's access decides which of them it may
+    /// ([`Self::filter_viewable`]). `prefix` and `group` are as in
+    /// [`Self::title_prefix_candidates`].
+    ///
+    /// The bounds on the title are what the title index answers; the pattern is what
+    /// decides. The upper one is the prefix with the character that sorts after
+    /// every other. A prefix that ends in a digit has none: titles are sorted by the
+    /// number, so "Item 10" is not next to "Item 1".
+    pub(crate) async fn pages_titled(
+        &self,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        const SORTED: &str = "lower(title) COLLATE trovato_natural";
+        let pattern = starts_with(prefix);
+        let group = group
+            .map(|g| format!(" AND {}", g.to_sql()))
+            .unwrap_or_default();
+        let below = if prefix.chars().next_back().is_some_and(char::is_numeric) {
+            ""
+        } else {
+            " AND lower(title) COLLATE trovato_natural < lower($1 || U&'\\FFFF') COLLATE trovato_natural"
+        };
+        sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
+             FROM item WHERE {SORTED} >= lower($1) COLLATE trovato_natural{below} \
+             AND title ILIKE $2 AND status = 1 AND stage_id = $3 AND {kind}{tenant}{group} \
+             ORDER BY {SORTED}, id LIMIT $4",
+            kind = crate::content::kind::listable_predicate(),
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(prefix)
+        .bind(&pattern)
+        .bind(crate::models::stage::LIVE_STAGE_ID)
+        .bind(limit)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to find pages by title")
+    }
+
     /// [`Self::title_prefix_candidates`] for a reference field that declares
     /// `item_type` its target, whatever that type's kind: the caller has
     /// checked the declaration, and cuts the rows of another kind to what the
@@ -8976,13 +9029,7 @@ impl ItemService {
         } else {
             format!(" AND {}", crate::content::kind::referable_predicate())
         };
-        let pattern = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let pattern = starts_with(prefix);
         let group = group
             .map(|g| format!(" AND {}", g.to_sql()))
             .unwrap_or_default();

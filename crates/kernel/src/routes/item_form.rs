@@ -58,41 +58,10 @@ pub(crate) async fn build(
     let moderation = moderation_context(state, session, user, type_name, item).await;
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
-    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
-    let titles = match item {
-        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
-        None => HashMap::new(),
-    };
-    let language = active_language(state, session).await;
-    let media_choices =
-        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
-    let mut builder = FormBuilder::new(content_type.clone())
-        .with_field_kinds(state.field_kinds().clone())
-        .with_permitted_formats(permitted_text_formats(user))
-        .with_reference_titles(titles)
-        .with_media_choices(media_choices)
-        .with_item_id(item.map(|i| i.id))
-        .with_placeholders(record_reference_placeholders(
-            state,
-            content_type,
-            &language,
-        ))
-        .with_default_placeholder(translate(state, "Search...", &language))
-        .with_owner_hint(translate(state, "Choose the owner first", &language))
-        .with_field_modes(modes)
-        .with_layout_access(user)
+    let builder = field_builder(state, session, user, content_type, item, posted)
+        .await?
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
         .with_title_optional(type_rules(state, type_name).await.title_optional());
-    // A failure to read the limits leaves the size off the widget; the server
-    // still enforces the limit on the upload.
-    // Only a form with a file field has anywhere to show it.
-    let has_file_field = content_type.fields.iter().any(|f| {
-        crate::content::file_refs::is_file_field(f)
-            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
-    });
-    if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
-        builder = builder.with_upload_limit(limit);
-    }
     let mut extra = extra;
     if let Some(moderation) = &moderation {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
@@ -147,6 +116,53 @@ pub(crate) async fn build(
         .forms()
         .build(form, session, &tap_state(state, user), form_state)
         .await
+}
+
+/// The controls for the fields of `content_type`, holding what `item` holds, as
+/// `user` may see and change them. `posted` is what [`build`] says of it.
+pub(crate) async fn field_builder(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    posted: Option<&PostedForm>,
+) -> anyhow::Result<FormBuilder> {
+    let type_name = &content_type.machine_name;
+    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
+    let titles = match item {
+        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
+        None => HashMap::new(),
+    };
+    let language = active_language(state, session).await;
+    let media_choices =
+        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
+    let mut builder = FormBuilder::new(content_type.clone())
+        .with_field_kinds(state.field_kinds().clone())
+        .with_permitted_formats(permitted_text_formats(user))
+        .with_reference_titles(titles)
+        .with_media_choices(media_choices)
+        .with_item_id(item.map(|i| i.id))
+        .with_placeholders(record_reference_placeholders(
+            state,
+            content_type,
+            &language,
+        ))
+        .with_default_placeholder(translate(state, "Search...", &language))
+        .with_owner_hint(translate(state, "Choose the owner first", &language))
+        .with_field_modes(modes)
+        .with_layout_access(user);
+    // A failure to read the limits leaves the size off the widget; the server
+    // still enforces the limit on the upload.
+    // Only a form with a file field has anywhere to show it.
+    let has_file_field = content_type.fields.iter().any(|f| {
+        crate::content::file_refs::is_file_field(f)
+            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
+    });
+    if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
+        builder = builder.with_upload_limit(limit);
+    }
+    Ok(builder)
 }
 
 /// The preview mode of `type_name`: its `preview_mode` setting, or the
@@ -724,7 +740,7 @@ pub(crate) async fn process(
 
 /// Every registry error in the page builder fields `fields` changes, each as
 /// a form error on its item field naming the component and component field.
-fn page_builder_errors(
+pub(crate) fn page_builder_errors(
     registry: &crate::content::page_builder_components::ComponentRegistry,
     content_type: &ContentTypeDefinition,
     fields: &Map<String, Value>,
@@ -861,6 +877,10 @@ pub(crate) async fn ajax(
 
 /// Whether `user` may still open the form `form_state` was built for.
 async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) -> bool {
+    if form_state.item_type.as_deref() == Some(crate::content::menu_link_kind::MENU_LINK_TYPE) {
+        // A link's form: who may change the menus may change every link.
+        return user.can(crate::services::site_menu::permission_here());
+    }
     if let Some(item_id) = form_state.item_id {
         let Ok(Some(item)) = state.items().load_shown(item_id).await else {
             return false;

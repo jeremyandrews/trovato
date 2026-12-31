@@ -11,7 +11,7 @@
 //! link's path equal to the stored one is never refused, so a link keeps an
 //! address this rule no longer takes until somebody writes another.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use schemars::JsonSchema;
@@ -21,7 +21,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::content::field_values::InvalidFieldValues;
-use crate::content::menu_link_kind::{LINK, NewMenuLink, PARENT, WEIGHT};
+use crate::content::menu_link_kind::{
+    LINK, MENU_LINK_TYPE, NewMenuLink, PARENT, WEIGHT, added_fields,
+};
 use crate::content::menu_tree::DEPTH_LIMIT;
 use crate::content::rules::TITLE;
 use crate::i18n::UiMessage;
@@ -29,9 +31,9 @@ use crate::menu::link_path;
 use crate::models::item::RevisionChanged;
 use crate::models::menu::{MenuUses, Relabelled, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
-use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken};
+use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken, WRITTEN, target_in};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{Item, Menu, MenuLink, UpdateItem};
+use crate::models::{Item, Menu, MenuLink, UpdateItem, UrlAlias};
 use crate::routes::helpers::{MACHINE_NAME_ERROR, is_valid_machine_name};
 use crate::services::tile_edit::Problem;
 use crate::state::AppState;
@@ -94,9 +96,13 @@ pub struct LinkFields {
     pub title: Option<String>,
     /// Where it leads: a path of this site beginning with one slash, such as
     /// /about, or a whole address beginning with https://, http://, mailto:
-    /// or tel:. Required for a new link.
+    /// or tel:. A new link needs this or a page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// In place of a path: the id of a page of this site the link leads to,
+    /// at whatever address the page has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
     /// The id of the link of the same menu it nests under. "" for the top
     /// level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +114,10 @@ pub struct LinkFields {
     /// Whether the link is kept in the menu and not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// The values of the fields this site added to its menu links, by field name.
+    /// null takes a value away. A field left out stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, Value>>,
 }
 
 /// Why a menu or a link was not changed.
@@ -431,7 +441,8 @@ pub async fn delete_menu(
 /// A checked link.
 struct Checked {
     title: String,
-    path: String,
+    /// Where the link is to lead; `None` when that stays as it is.
+    leads: Option<Leads>,
     parent_id: Option<Uuid>,
 }
 
@@ -478,14 +489,154 @@ fn path_taken() -> Problem {
     )
 }
 
+/// The page a link follows: the one it leads to when it is written with no address of
+/// its own.
+pub fn page_followed(link: &Item) -> Option<Uuid> {
+    link.fields
+        .get(WRITTEN)
+        .is_none()
+        .then(|| target_in(&link.fields))
+        .flatten()
+}
+
+/// The page `link` leads to, by its address or by itself.
+pub fn page_led_to(link: &Item) -> Option<Uuid> {
+    target_in(&link.fields)
+}
+
+/// Those of the pages `ids` that `user` may view, by id: the one answer to whose title
+/// a menu's screens may show. Two reads and those of the access batch, however many.
+///
+/// # Errors
+///
+/// When the pages cannot be read.
+pub async fn pages_shown(
+    state: &AppState,
+    user: &UserContext,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Item>> {
+    let pages = Item::find_by_ids(state.db(), ids).await?;
+    let allowed = state.items().access_batch(&pages, "view", user).await;
+    Ok(pages
+        .into_iter()
+        .zip(allowed)
+        .filter(|(_, allowed)| *allowed)
+        .map(|(page, _)| (page.id, page))
+        .collect())
+}
+
+/// The most pages one search offers, and how many titles it reads to find them.
+const FOUND_MAX: usize = 20;
+const FOUND_READ: i64 = 60;
+
+/// A page a search found.
+#[derive(Debug, Clone, Serialize)]
+pub struct FoundPage {
+    /// The page's id.
+    pub id: Uuid,
+    /// Its title.
+    pub title: String,
+    /// Its type and its address, which tell pages of one title apart.
+    pub detail: String,
+}
+
+/// The pages of here whose title starts with `typed` and that `user` may view, and
+/// whether there may be more than those.
+///
+/// # Errors
+///
+/// When the pages cannot be read.
+pub async fn find_pages(
+    state: &AppState,
+    user: &UserContext,
+    typed: &str,
+) -> Result<(Vec<FoundPage>, bool)> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.len() > crate::search::MAX_QUERY_LENGTH {
+        return Ok((Vec::new(), false));
+    }
+    let items = state.items();
+    let group = items.listing_group_predicate(user, None).await;
+    let read = items
+        .pages_titled(typed, group.as_ref(), FOUND_READ)
+        .await?;
+    let cut = read.len() >= usize::try_from(FOUND_READ).unwrap_or(usize::MAX);
+    let mut pages = items.filter_viewable(read, user, "view").await;
+    let more = cut || pages.len() > FOUND_MAX;
+    pages.truncate(FOUND_MAX);
+    let ids: Vec<String> = pages.iter().map(|page| page.id.to_string()).collect();
+    let addresses = {
+        let stages = [LIVE_STAGE_ID];
+        let language = state.default_language();
+        UrlAlias::canonical_urls_for_ids(state.db(), &ids, &stages, &language).await
+    };
+    let found = pages
+        .into_iter()
+        .map(|page| {
+            let kind = state
+                .content_types()
+                .get(&page.item_type)
+                .map_or_else(|| page.item_type.clone(), |t| t.label);
+            let address = addresses
+                .get(&page.id.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{}", page.id));
+            FoundPage {
+                id: page.id,
+                title: page.title,
+                detail: format!("{kind}, {address}"),
+            }
+        })
+        .collect();
+    Ok((found, more))
+}
+
+/// Whether `user` may lead a link to the page `id`: one of the site's own content,
+/// which they may view.
+async fn may_lead_to(state: &AppState, user: &UserContext, id: Uuid) -> Result<bool> {
+    let shown = pages_shown(state, user, &[id]).await?;
+    Ok(shown
+        .get(&id)
+        .is_some_and(|page| page.kind == crate::content::kind::CONTENT_CODE))
+}
+
+/// The refusal of a page that is none, or none the editor may view. One answer for
+/// both, so that it says nothing about a page they may not.
+pub fn choose_a_page() -> Problem {
+    problem("page", UiMessage::new("Choose a page from the list."))
+}
+
+/// Where the page `given` leads the link: nowhere new when it follows that page.
+async fn check_page(
+    state: &AppState,
+    user: &UserContext,
+    before: Option<&Item>,
+    given: &str,
+) -> Result<Result<Option<Leads>, Problem>> {
+    let Ok(page) = given.trim().parse::<Uuid>() else {
+        return Ok(Err(choose_a_page()));
+    };
+    if before.and_then(page_followed) == Some(page) {
+        return Ok(Ok(None));
+    }
+    let led_there = before.and_then(page_led_to) == Some(page);
+    if led_there || may_lead_to(state, user, page).await? {
+        return Ok(Ok(Some(Leads::Page(page))));
+    }
+    Ok(Err(choose_a_page()))
+}
+
 /// Check `fields` for a link of `menu_name`: a new one, or `before` as it is
 /// to become.
 async fn check_link(
-    pool: &PgPool,
+    state: &AppState,
+    user: &UserContext,
     menu_name: &str,
-    before: Option<&MenuLink>,
+    before: Option<(&MenuLink, &Item)>,
     fields: &LinkFields,
 ) -> Result<(Checked, Vec<Problem>)> {
+    let pool = state.db();
+    let (before, item) = before.unzip();
     let mut problems = Vec::new();
     let title = fields
         .title
@@ -502,8 +653,21 @@ async fn check_link(
     let stored = before.map(|link| link.path.as_str());
     let given = fields.path.as_deref().or(stored).unwrap_or_default();
     let stage = before.map_or(LIVE_STAGE_ID, |link| link.stage_id);
-    let path = if stored == Some(given) {
-        given.to_string()
+    let leads = if let Some(page) = &fields.page {
+        let checked = if fields.path.is_some() {
+            Err(problem(
+                "page",
+                UiMessage::new("A link leads to a page or to a path, not to both."),
+            ))
+        } else {
+            check_page(state, user, item, page).await?
+        };
+        checked.unwrap_or_else(|refused| {
+            problems.push(refused);
+            None
+        })
+    } else if stored == Some(given) {
+        None
     } else {
         match link_path::validate(given) {
             Ok(path) => {
@@ -514,11 +678,11 @@ async fn check_link(
                 {
                     problems.push(path_taken());
                 }
-                path
+                Some(Leads::Written(path))
             }
             Err(message) => {
                 problems.push(problem("path", UiMessage::new(message)));
-                String::new()
+                None
             }
         }
     };
@@ -563,26 +727,45 @@ async fn check_link(
     Ok((
         Checked {
             title,
-            path,
+            leads,
             parent_id,
         },
         problems,
     ))
 }
 
-/// Everything wrong with writing a link of `menu_name`, a new one or `before`
-/// as it is to become, each at its own field.
+/// Everything wrong with writing a link of `menu_name` for `user`, a new one or
+/// `before`, with the item it is, as it is to become, each at its own field.
 ///
 /// # Errors
 ///
-/// When the menu's links cannot be read.
+/// When the menu's links or the page cannot be read.
 pub async fn link_problems(
-    pool: &PgPool,
+    state: &AppState,
+    user: &UserContext,
     menu_name: &str,
-    before: Option<&MenuLink>,
+    before: Option<(&MenuLink, &Item)>,
     fields: &LinkFields,
 ) -> Result<Vec<Problem>> {
-    Ok(check_link(pool, menu_name, before, fields).await?.1)
+    Ok(check_link(state, user, menu_name, before, fields).await?.1)
+}
+
+/// What is wrong with a value for a field the site did not add to its links.
+fn unknown_field(state: &AppState, fields: &LinkFields) -> Option<Problem> {
+    let more = fields.fields.as_ref().filter(|more| !more.is_empty())?;
+    let added = state
+        .content_types()
+        .get(MENU_LINK_TYPE)
+        .map(|content_type| added_fields(content_type).fields)
+        .unwrap_or_default();
+    let name = more
+        .keys()
+        .find(|name| !added.iter().any(|field| field.field_name == **name))?;
+    Some(problem(
+        "fields",
+        UiMessage::new("This site's menu links have no field {name} of their own.")
+            .arg("name", name),
+    ))
 }
 
 /// The refusal of a save of a link that has been saved since its editor read it.
@@ -660,7 +843,8 @@ pub async fn create_link(
     if !takes_links(state.db(), menu_name).await? {
         return Err(MenuError::NotFound);
     }
-    let (checked, problems) = check_link(state.db(), menu_name, None, fields).await?;
+    let (checked, mut problems) = check_link(state, user, menu_name, None, fields).await?;
+    problems.extend(unknown_field(state, fields));
     if !problems.is_empty() {
         return Err(MenuError::Invalid(problems));
     }
@@ -668,8 +852,10 @@ pub async fn create_link(
     new.parent = checked.parent_id;
     new.weight = fields.weight.unwrap_or_default().into();
     new.enabled = !fields.hidden.unwrap_or_default();
+    new.more = fields.fields.clone().unwrap_or_default();
+    new.more.retain(|_, value| !value.is_null());
     let write = LinkWrite {
-        leads: Some(Leads::Written(checked.path)),
+        leads: checked.leads,
         placed: true,
         make_menu: true,
     };
@@ -677,8 +863,21 @@ pub async fn create_link(
         .items()
         .create_link(new, write, user)
         .await
-        .map_err(write_error)?;
+        .map_err(|e| told_at(fields, write_error(e)))?;
     as_drawn(state, made.id).await
+}
+
+/// `error`, a refusal of where the link leads told at the page when that is what the
+/// caller gave.
+fn told_at(fields: &LinkFields, mut error: MenuError) -> MenuError {
+    if fields.page.is_some()
+        && let MenuError::Invalid(problems) = &mut error
+    {
+        for problem in problems.iter_mut().filter(|p| p.field == "path") {
+            problem.field = "page";
+        }
+    }
+    error
 }
 
 /// The link `id` as it is drawn, just written.
@@ -727,14 +926,14 @@ pub async fn update_link(
     for _ in 1..SAVE_ATTEMPTS {
         match try_update(state, user, id, fields, revision).await {
             Err(MenuError::Failed(e)) if revision.is_none() && e.is::<RevisionChanged>() => {}
-            Err(MenuError::Failed(e)) => return Err(write_error(e)),
+            Err(MenuError::Failed(e)) => return Err(told_at(fields, write_error(e))),
             done => return done,
         }
     }
     try_update(state, user, id, fields, revision)
         .await
         .map_err(|e| match e {
-            MenuError::Failed(e) => write_error(e),
+            MenuError::Failed(e) => told_at(fields, write_error(e)),
             e => e,
         })
 }
@@ -753,7 +952,9 @@ async fn try_update(
         return Err(MenuError::NotFound);
     };
     let link = editable_link(state.db(), id).await?;
-    let (checked, problems) = check_link(state.db(), &link.menu_name, Some(&link), fields).await?;
+    let before = Some((&link, &item));
+    let (checked, mut problems) = check_link(state, user, &link.menu_name, before, fields).await?;
+    problems.extend(unknown_field(state, fields));
     if !problems.is_empty() {
         return Err(MenuError::Invalid(problems));
     }
@@ -767,6 +968,15 @@ async fn try_update(
             Some(parent) => stored.insert(PARENT.to_string(), json!(parent)),
             None => stored.remove(PARENT),
         };
+    }
+    if let (Some(more), Some(stored)) = (&fields.fields, stored.as_object_mut()) {
+        for (name, value) in more {
+            if value.is_null() {
+                stored.remove(name);
+            } else {
+                stored.insert(name.clone(), value.clone());
+            }
+        }
     }
     if let Some(weight) = fields.weight.filter(|weight| *weight != link.weight) {
         stored[WEIGHT] = json!(weight);
@@ -786,7 +996,7 @@ async fn try_update(
         created: None,
     };
     let write = LinkWrite {
-        leads: (checked.path != link.path).then_some(Leads::Written(checked.path)),
+        leads: checked.leads,
         placed,
         make_menu: false,
     };
