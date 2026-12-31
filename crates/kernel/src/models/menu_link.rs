@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use super::menu_link_store::{self, Checks, LeadsTo, links};
+use super::menu_link_store::{self, Checks, LeadsTo, follows_page, links};
 use super::stage::LIVE_STAGE_ID;
 
 /// [`scoped`] for a statement that lists links, which outside a scope leaves
@@ -285,7 +285,9 @@ impl MenuLink {
         let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
-                   target_id, follows_page
+                   target_id, "#,
+            follows_page!(),
+            r#"
             FROM "#,
             links!(),
             r#" menu_link
@@ -348,7 +350,9 @@ impl MenuLink {
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
                    COALESCE(written_path = '/item/' || $2, FALSE) AS written,
-                   COALESCE(target_id = $2, FALSE) AS leads, revision_id
+                   COALESCE(target_id = $2, FALSE) AS leads,
+                   CASE WHEN target_id = $2 THEN (SELECT i.current_revision_id FROM item i
+                        WHERE i.id = menu_link.id AND i.tenant_id = menu_link.tenant_id) END AS revision_id
             FROM "#,
             links!(),
             r#" menu_link

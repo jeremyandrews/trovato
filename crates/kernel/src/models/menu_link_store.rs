@@ -61,9 +61,7 @@ const PLUGIN_MAX: usize = 64;
 
 /// The menu links as rows of the columns the `menu_link` table had, to select
 /// from: `path` is the address a link is drawn with, `written_path` the one it
-/// was written with, `target_id` the item it leads to, `fields` the item's, and
-/// `revision_id` its current revision. `follows_page` says that it follows the item,
-/// written with no address.
+/// was written with, `target_id` the item it leads to, and `fields` the item's.
 macro_rules! links {
     () => {
         "(SELECT l.id, l.menu_name, \
@@ -81,10 +79,8 @@ macro_rules! links {
                               '/item/' || l.target_id) END AS path, \
            l.title, l.parent_id, l.weight, l.hidden, l.plugin, l.stage_id, l.created, l.changed, \
            l.tenant_id, COALESCE(l.own_path, l.uri, '/item/' || l.target_id, '') AS written_path, \
-           l.target_id, l.fields, l.revision_id, \
-           (l.target_id IS NOT NULL AND l.own_path IS NULL) AS follows_page \
+           l.target_id, l.fields \
          FROM (SELECT i.id, i.menu_name, i.title, i.stage_id, i.created, i.changed, i.tenant_id, \
-                 i.current_revision_id AS revision_id, \
                  i.fields, i.status <> 1 AS hidden, i.fields->>'_path' AS own_path, \
                  i.fields->'link'->>'uri' AS uri, \
                  COALESCE(i.fields->>'_plugin', 'core') AS plugin, \
@@ -98,6 +94,16 @@ macro_rules! links {
     };
 }
 pub(crate) use links;
+
+/// The column `follows_page` of a row of `links!`: whether the link follows the item
+/// it leads to, written with no address. Apart, for the statements that ask: those of a
+/// visitor's page do not.
+macro_rules! follows_page {
+    () => {
+        "(target_id IS NOT NULL AND fields->>'_path' IS NULL) AS follows_page"
+    };
+}
+pub(crate) use follows_page;
 
 /// `links!`, for a statement of a test or a tool of the workspace.
 pub const LINK_ROWS: &str = links!();
@@ -377,7 +383,9 @@ pub(crate) async fn lock(
         menus.push(&menu);
         hold_menus(&mut *conn, site, &menus).await?;
         let stored: Option<StoredLink> = sqlx::query_as(concat!(
-            "SELECT * FROM ",
+            "SELECT *, ",
+            follows_page!(),
+            " FROM ",
             links!(),
             " menu_link WHERE id = $1 AND tenant_id = $2 FOR UPDATE"
         ))

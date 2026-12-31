@@ -24,7 +24,7 @@ use crate::content::translation_drafts::Asked;
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
-use crate::models::menu_link_store::{self, Checks, links};
+use crate::models::menu_link_store::{self, Checks, follows_page, links};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::Tile;
 use crate::models::tile_store::{self, TileRow, tiles_sql};
@@ -2466,7 +2466,9 @@ impl DirectConfigStorage {
     async fn load_menu_link(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid menu_link UUID")?;
         let row = sqlx::query_as::<_, FiledLink>(concat!(
-            "SELECT * FROM ",
+            "SELECT *, ",
+            follows_page!(),
+            " FROM ",
             links!(),
             " menu_link WHERE id = $1"
         ))
@@ -2611,7 +2613,9 @@ impl DirectConfigStorage {
     async fn list_menu_links(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<FiledLink> = sqlx::query_as(sqlx::AssertSqlSafe(
             crate::services::site_menu::without_seeded_links(concat!(
-                "SELECT * FROM ",
+                "SELECT *, ",
+                follows_page!(),
+                " FROM ",
                 links!(),
                 " menu_link WHERE true /*SEEDED*/ ORDER BY menu_name, weight, title, id",
             )),
