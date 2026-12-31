@@ -2658,6 +2658,55 @@ fn a_tests_administrator_is_not_removed_while_an_account_is_deleted() {
     });
 }
 
+/// Making a group type gives every site its types, and each site's `system`
+/// role the right to make them. A role that goes at that moment, as each test
+/// that removes its site has it, is waited for and passed over.
+#[test]
+fn a_site_that_loses_its_role_meanwhile_stops_no_group_type() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p14_role").await;
+        let made = tenant_service::create_site_with_new_owner(
+            db.pool(),
+            "Second",
+            "second",
+            "owner",
+            "owner@example.com",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("make a site");
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, kind, template) \
+             VALUES ('club', 'Club', 'core', 'content', TRUE)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut removal = db.pool().begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *removal)
+            .await
+            .unwrap();
+        let gone =
+            sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = 'system'")
+                .bind(made.tenant.id)
+                .execute(&mut *removal)
+                .await
+                .unwrap();
+        assert_eq!(gone.rows_affected(), 1);
+        let pool = db.pool().clone();
+        let run = tokio::spawn(async move {
+            trovato_kernel::services::site_templates::give_item_types(&pool, &["club".to_string()])
+                .await
+        });
+        assert!(waits_for(db.pool(), &run, holder).await);
+        removal.commit().await.unwrap();
+        assert_eq!(run.await.unwrap().expect("the sites' types"), 1);
+    });
+}
+
 /// What writes a profile, or hangs a row on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Writes {
