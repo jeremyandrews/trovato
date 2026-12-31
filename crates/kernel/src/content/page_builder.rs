@@ -527,6 +527,15 @@ pub fn gather_argument_errors(
                         key.id
                     ));
                 }
+                // An empty fixed value would constrain nothing and list every
+                // row; the editor never stores one, so refuse it.
+                if let GatherArgument::Fixed(value) = argument
+                    && value.trim().is_empty()
+                {
+                    refuse(format!(
+                        "the argument '{name}' has no value: give it one or leave it out"
+                    ));
+                }
                 if let Some(field) = argument.from_field()
                     && !self.item_fields.contains(&field)
                 {

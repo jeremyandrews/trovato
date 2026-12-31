@@ -2360,11 +2360,16 @@ async fn resolve_item_references(
     }
     let ids: Vec<Uuid> = wanted.iter().map(|(_, id)| *id).collect();
     let loaded = match state.items().load_many(&ids).await {
-        // A menu link is no item a page shows, as `ItemService::load_shown`
-        // decides for a single item.
+        // A menu link or a translation is no item a page shows, as
+        // `ItemService::load_shown` decides for a single item.
         Ok(items) => items
             .into_iter()
-            .filter(|item| item.kind != crate::content::kind::MENU_LINK_CODE)
+            .filter(|item| {
+                !matches!(
+                    item.kind,
+                    crate::content::kind::MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
+                )
+            })
             .collect(),
         Err(e) => {
             tracing::warn!(error = %e, "failed to load a page's referenced items");

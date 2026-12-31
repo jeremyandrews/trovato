@@ -481,6 +481,55 @@ fn an_item_the_viewer_may_not_view_is_left_out() {
     });
 }
 
+/// A translation is shown with its original, never as an item of its own:
+/// a reference naming one is left out, as it was before the batch.
+#[test]
+fn a_reference_to_a_translation_item_is_left_out() {
+    run_test(async {
+        let site = Site::new().await;
+        let original = site.post("original", json!({})).await;
+        let pool = app().db.clone();
+        defer_cleanup(move || async move {
+            common::remove_translations(&pool, original).await;
+        });
+        app()
+            .state
+            .items()
+            .save_translation(
+                original,
+                "it",
+                &format!("{} tradotto", site.marker),
+                &json!({}),
+                &admin(),
+            )
+            .await
+            .expect("the translation saves");
+        let translation: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE host_id = $1 AND kind = $2 LIMIT 1")
+                .bind(original)
+                .bind(trovato_kernel::content::kind::TRANSLATION_CODE)
+                .fetch_one(&app().db)
+                .await
+                .expect("the translation is an item");
+        let page = site
+            .page(
+                layout(vec![card_grid(&[original, translation], json!({}))]),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        let html = view(page, "").await;
+        assert!(
+            html.contains(&format!("{} original", site.marker)),
+            "{html}"
+        );
+        assert!(
+            !html.contains(&format!("/item/{translation}")),
+            "a translation item is no card of its own: {html}"
+        );
+    });
+}
+
 #[test]
 fn a_page_with_thirty_item_references_draws_all_thirty() {
     run_test(async {
@@ -708,6 +757,22 @@ fn an_undeclared_argument_or_missing_from_field_is_refused_at_save() {
             .await,
         );
         assert!(message.contains("field_nope"), "{message}");
+
+        // An empty fixed value would constrain nothing and list every row.
+        let message = refusal(
+            site.page(
+                layout(vec![card_grid(
+                    &[],
+                    json!({ "listing": { "id": gather, "args": { "topic": "" } } }),
+                )]),
+                json!({}),
+            )
+            .await,
+        );
+        assert!(
+            message.contains("topic") && message.contains("no value"),
+            "{message}"
+        );
 
         // A gather the writer may not run is checked as one that does not
         // exist: the save tells nothing of it, not even its arguments.
