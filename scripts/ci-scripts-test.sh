@@ -309,7 +309,7 @@ if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TI
 # `test` (the targets outside the bundle) with one passing test each; every
 # call is logged. The bundle lists FAKE_LIST (or fails if FAKE_LIST_FAIL is
 # set) and runs the names it is given, failing FAKE_FAIL, dying at FAKE_ABORT
-# and leaving FAKE_SKIP out without a word.
+# and leaving FAKE_SKIP out without a word. FAKE_EXTRA is a test it was not given.
 mkdir -p "$WORK/bb" "$WORK/bk/tests"
 cat > "$WORK/bb/cargo" <<'EOF'
 #!/bin/sh
@@ -367,6 +367,7 @@ for a in "$@"; do
   if [ "$a" = "${FAKE_SKIP:-}" ]; then continue; fi
   if [ "$a" = "${FAKE_FAIL:-}" ]; then echo "test $a ... FAILED <0.010s>"; bad=1; else echo "test $a ... ok <0.010s>"; fi
 done
+if [ -n "${FAKE_EXTRA:-}" ]; then echo "test $FAKE_EXTRA ... ok <0.010s>"; fi
 if [ "$bad" = 1 ]; then printf '\nfailures:\n\n---- %s stdout ----\nthread %s panicked at x.rs:1:1:\nit broke\n\n\nfailures:\n    %s\n' "$FAKE_FAIL" "$FAKE_FAIL" "$FAKE_FAIL"; fi
 if [ "$bad" = 1 ]; then r=FAILED; else r=ok; fi
 printf '\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n' "$r" "$((n - bad))" "$bad"
@@ -530,6 +531,12 @@ says "group: and those it never reached" "b_test: solo did not finish"
 says "group: and what the process said last" "has overflowed its stack"
 says "group: a member that did not finish has no time" "target trovato-kernel::b_test ran but reported no time"
 logs "group: the targets after a dead one still run" "bundle --exact dir_test::inner -Z"
+expect "group: a process that dies after a failure fails the shard" 1 gshard FAKE_FAIL=a_test::one FAKE_ABORT=a_test::two
+cp "$WORK/out" "$WORK/group.out"
+says "group: the failure is named" "test one ... FAILED <0.010s>"
+says "group: and the test of the same target that never ended" "a_test: two did not finish"
+expect "group: a test it was not given fails the shard, though the process passed" 1 gshard FAKE_EXTRA=dir_test::inner
+if grep -qF "group small ran dir_test::inner, which it was not given" "$WORK/out"; then pass "group: and is named"; else fail "group: and is named"; cat "$WORK/out"; fi
 expect "group: a test that did not run fails the shard, though the process passed" 1 gshard FAKE_SKIP=b_test::solo
 cp "$WORK/out" "$WORK/group.out"
 says "group: the count says so" "group small ran 2 of its 3 listed tests"

@@ -1058,8 +1058,10 @@ does not name runs in a process of its own.
 - The time of the process is shared out by the targets' own test times, so the
   one app start is counted once and spread over the group. The weights are
   these shares, and the partition adds one `@per_target` for the group.
-- `ONLY` with one member runs that member alone, and so do the second run of a
-  target over a budget and the Flake gate. The flake hunt and the Coverage
+- `ONLY` with one member runs that member alone; with several it runs those in
+  one process. The second run of what is over a budget uses it, so one member
+  over runs alone and several run together. The Flake gate runs a changed test
+  outside the group. The flake hunt and the Coverage
   shards run the group as the Test job does. `scripts/test-all.sh` runs every
   target from its own binary, with no group.
 - `GROUP_TARGETS=0` runs each member in a process of its own again, on the same
@@ -1067,12 +1069,15 @@ does not name runs in a process of its own.
 
 A target may join when every test in it:
 
-- uses `common::shared_app()` and builds no app of its own;
+- builds no app of its own: it uses `common::shared_app()`, or needs none;
 - makes the rows it asserts on, under names of its own, and counts nothing
   else: no whole listing, no count of statements, events or log lines;
 - changes no setting, plugin, language or default role that another test reads,
   no environment variable, and installs no process wide logger;
-- clears no shared cache, and runs no cron and no queue.
+- runs no cron and no queue, and does not depend on what a shared cache holds:
+  a neighbour may fill it or empty it at any time. A test may drop a cache whose
+  next reader only fills it again, as `gather_permission_test` does with the
+  menu cache.
 
 A lock inside one file (a `static` `Mutex`) keeps the other targets of a group
 out of nothing. A `common::SiteLock` does.

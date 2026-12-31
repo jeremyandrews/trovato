@@ -51,7 +51,7 @@ function rest(name) { return substr(name, index(name, "::") + 2) }
 }
 /^failures:$/ { in_failures = 1; block = ""; next }
 in_failures && /^---- .* stdout ----$/ { block = $2 }
-in_failures && block != "" && (block in want) { output[block] = output[block] $0 "\n"; next }
+in_failures && block != "" && (block in want) { output[block, ++lines[block]] = $0; next }
 # The second `failures:` list, one name a line.
 in_failures && /^    [^ ]+$/ && (substr($0, 5) in want) { next }
 
@@ -74,6 +74,8 @@ match($0, /test [^ ]+( - should panic)? \.\.\. (ok|FAILED|ignored)/) {
     if (--left[t] == 0) { printf "group %s: %s is done, %d of %d tests so far\n", g, t, ran, listed; fflush() }
     next
   }
+  # At the start of a line it is libtest's own, for a test it was not given.
+  if (RSTART == 1 && name ~ /::/) { printf "::error::group %s ran %s, which it was not given\n", g, name; bad = 1 }
 }
 { print; fflush(); if ($0 ~ /[^ \t]/) last = $0 }
 
@@ -85,9 +87,9 @@ END {
     for (k = 1; k <= n; k++) if (test[k] != "" && target(test[k]) == t && (test[k] in result)) print result[test[k]]
     if (failed[t]) {
       printf "\nfailures:\n\n"
-      for (k = 1; k <= n; k++) if (target(test[k]) == t && (test[k] in output)) printf "%s", output[test[k]]
+      for (k = 1; k <= n; k++) if (target(test[k]) == t ) for (l = 1; l <= lines[test[k]]; l++) print output[test[k], l]
       printf "\nfailures:\n"
-      for (k = 1; k <= n; k++) if (target(test[k]) == t && result[test[k]] ~ /\.\.\. FAILED/) print "    " test[k]
+      for (k = 1; k <= n; k++) if (target(test[k]) == t && (test[k] in result) && result[test[k]] ~ /\.\.\. FAILED/) print "    " test[k]
     }
     if (left[t] > 0) {
       for (k = 1; k <= n; k++)

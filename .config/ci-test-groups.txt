@@ -11,7 +11,6 @@ trovato-kernel::gather_builder_shapes_test gather
 trovato-kernel::gather_builder_value_roundtrip_test gather
 trovato-kernel::gather_capability_audit_test gather
 trovato-kernel::gather_current_item_test gather
-trovato-kernel::gather_entity_table_test gather
 trovato-kernel::gather_list_filter_test gather
 trovato-kernel::gather_pager_test gather
 trovato-kernel::gather_permission_test gather

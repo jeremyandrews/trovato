@@ -199,7 +199,7 @@ GROUPED=$(ALL="$ALL" BUNDLEABLE="$BUNDLEABLE" awk '
   function no(why) { printf "::error::%s:%d: %s\n", FILENAME, FNR, why > "/dev/stderr"; bad = 1 }
   { sub(/#.*/, "") }
   !NF { next }
-  NF != 2 { no("an entry is `<package>::<target> <group>`: " $0); next }
+  NF != 2 || $2 !~ /^[A-Za-z0-9_]+$/ { no("an entry is `<package>::<target> <group>`: " $0); next }
   !($1 in real) { no($1 " is no integration target"); next }
   !($1 in fits) { no($1 " is not in the kernel'\''s bundle, so it cannot share a process"); next }
   $1 in seen { no($1 " is named twice"); next }
@@ -609,17 +609,16 @@ run_bundled() {
     | awk -v p="test $t::" '{ if (index($0, p) == 1) $0 = "test " substr($0, length(p) + 1); print; fflush() }'
 }
 
-# group_of <target>: the group it runs in here, none with the groups off.
-group_of() {
-  [ "$GROUP_TARGETS" = 1 ] || return 0
-  printf '%s\n' "$GROUPED" | awk -v t="$1" '$1 == t { print $2 }'
-}
-# members_of <group>: its targets among those this run is of.
-members_of() {
-  printf '%s\n' "$BUNDLED" | GROUPED="$GROUPED" awk -v g="$1" '
-    BEGIN { k = split(ENVIRON["GROUPED"], r, "\n"); for (i = 1; i <= k; i++) if (split(r[i], f, " ") == 2) group[f[1]] = f[2] }
-    ($1 in group) && group[$1] == g { print $1 }'
-}
+# RUNS: what the shard's bundled targets run as, one process a line: `<group>
+# <target>...`, or `- <target>` for a target on its own. A group runs where its
+# first target would have; one left with a single target (ONLY) is no group, and
+# with the groups off none is.
+RUNS=$(printf '%s\n' "$BUNDLED" | GROUPED="$GROUPED" awk -v on="$GROUP_TARGETS" '
+  BEGIN { k = split(ENVIRON["GROUPED"], r, "\n"); for (i = 1; i <= k; i++) if (split(r[i], f, " ") == 2) group[f[1]] = f[2] }
+  !NF { next }
+  { g = (on && ($1 in group)) ? group[$1] : "-"; if (g != "-" && (g in at)) { all[at[g]] = all[at[g]] " " $1; many[at[g]] = 1; next }
+    all[++n] = $1; name[n] = g; if (g != "-") at[g] = n }
+  END { for (i = 1; i <= n; i++) print (many[i] ? name[i] : "-"), all[i] }')
 
 # run_group <group> <target>...: the tests of all these targets in one process,
 # so they share one app, each target reported as run_bundled reports it
@@ -734,21 +733,14 @@ EOF
     # shellcheck disable=SC2086
     cargo test --no-fail-fast --workspace $REST_FLAGS -- -Z unstable-options --report-time 2>&1 || failed=1
   fi
-  # A group runs where its first target would have, and one left with a single
-  # target (ONLY) is no group.
-  ran=" "
-  for t in $BUNDLED; do
-    g=$(group_of "$t")
-    # shellcheck disable=SC2046 # one argument per target
-    [ -z "$g" ] || set -- $(members_of "$g")
-    if [ -z "$g" ] || [ "$#" -lt 2 ]; then
-      run_bundled "$t" || failed=1
-      continue
-    fi
-    case "$ran" in *" $g "*) continue ;; esac
-    ran="$ran$g "
-    run_group "$g" "$@" || failed=1
-  done
+  # On descriptor 3, so a test's own standard input is what it was.
+  while read -r g members <&3; do
+    [ -n "$members" ] || continue
+    # shellcheck disable=SC2086 # one argument per target
+    if [ "$g" = - ]; then run_bundled "$members"; else run_group "$g" $members; fi || failed=1
+  done 3<<EOF
+$RUNS
+EOF
   exit "$failed"
 } | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk" || RESULT=1
 echo "::endgroup::"
