@@ -26,6 +26,9 @@ done
 "$TROVATO" generate --items 40 --comments 60 --tags 24 --users 30 \
     --admin-password "$ADMIN_A11Y_PASSWORD"
 
+# gen_admin signs in with a password alone (see the script for why).
+TROVATO="$TROVATO" "$(dirname "$0")/admin-without-second-factor.sh"
+
 # A menu of the site's own: only such a menu has a page to delete it on.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg100/config
 
