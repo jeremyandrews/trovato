@@ -9,6 +9,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
+use crate::content::media_uploads::NewMedia;
 
 /// Item columns needed for a site listing, without the content document.
 #[derive(sqlx::FromRow)]
@@ -667,6 +668,7 @@ impl Item {
             None,
             None,
             None,
+            &NewMedia::default(),
         )
         .await
     }
@@ -680,6 +682,7 @@ impl Item {
     /// in it too, after `adoption` gives the files its `File` values attach a
     /// media item each ([`crate::content::media::adopt_files`]). `place` is where
     /// an item of a placed kind is; a menu is held until the item is stored.
+    /// `uploads` are the media items made with it, written before it.
     ///
     /// # Errors
     ///
@@ -697,12 +700,14 @@ impl Item {
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         place: Option<Place<'_>>,
+        uploads: &NewMedia<'_>,
     ) -> Result<Self> {
         let item_id = Uuid::now_v7();
         let mut tx = pool.begin().await.context("failed to start transaction")?;
         if let Some(Place::Menu(menu)) = place {
             crate::content::menu_link_kind::hold_menu(&mut tx, menu).await?;
         }
+        uploads.write(&mut tx).await?;
         let led = Self::create_in(
             &mut tx,
             item_id,
@@ -904,6 +909,7 @@ impl Item {
             None,
             None,
             false,
+            &NewMedia::default(),
         )
         .await
     }
@@ -944,6 +950,8 @@ impl Item {
     /// row ([`crate::content::menu_tree`]). Without, a menu link whose menu
     /// another write holds is written again from the start with it. So is an item
     /// whose address turns out to change once it is locked, the menus first.
+    ///
+    /// `uploads` are the media items made with the save, written before all of it.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -958,11 +966,13 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
         mut link: bool,
+        uploads: &NewMedia<'_>,
     ) -> Result<Option<Self>> {
         let mut input = input;
         let mut sure = false;
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
+            uploads.write(&mut tx).await?;
             let menu = if link {
                 crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
                     .await?
@@ -1595,6 +1605,7 @@ impl Item {
             None,
             None,
             &crate::content::item_alias::AliasWrite::Keep,
+            &NewMedia::default(),
         )
         .await
     }
@@ -1822,6 +1833,7 @@ impl Item {
     /// `alias` is written on the item's row in the same transaction, after
     /// those checks: the draft's address is the item's at once, as before
     /// addresses were revision values, and a refusal writes neither.
+    /// `uploads` are the media items made with the save, written before it.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -1836,6 +1848,7 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
+        uploads: &NewMedia<'_>,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut sure = false;
@@ -1844,6 +1857,7 @@ impl Item {
                 .begin()
                 .await
                 .context("failed to start a forward revision")?;
+            uploads.write(&mut tx).await?;
             let held = alias.hold_menus(&mut tx, id, true, sure).await?;
             // Only an item the request's site can see takes a revision.
             let Some(row) = Self::lock_row(&mut tx, id).await? else {
@@ -1976,6 +1990,7 @@ impl Item {
             None,
             None,
             &crate::content::item_alias::AliasWrite::Keep,
+            &NewMedia::default(),
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1989,8 +2004,9 @@ impl Item {
     /// The revision's unique values are claimed for the stage
     /// ([`crate::content::item_write::apply_row_effects`]) in the same
     /// transaction, after `adoption` gives the files its `File` values attach
-    /// a media item each ([`crate::content::media::adopt_files`]). Returns the
-    /// revision's id, title and fields.
+    /// a media item each ([`crate::content::media::adopt_files`]).
+    /// `uploads` are the media items made with the save, written before it.
+    /// Returns the revision's id, title and fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_stage_revision_checked(
         pool: &PgPool,
@@ -2010,10 +2026,12 @@ impl Item {
             &crate::content::file_refs::FileReferences,
         )>,
         alias: &crate::content::item_alias::AliasWrite,
+        uploads: &NewMedia<'_>,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
+        uploads.write(&mut tx).await?;
         // The revision takes its item's site; another site's item takes none.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");

@@ -16,6 +16,7 @@ use super::registry::{Registry, RegistryError};
 use crate::content::MAX_TITLE_LENGTH;
 use crate::content::PUBLISH_STAGES;
 use crate::content::WriteDenied;
+use crate::content::media_uploads::MediaUpload;
 use crate::content::owned_vocabulary;
 use crate::gather::types::{FilterValue, QueryContext};
 use crate::models::Item;
@@ -491,6 +492,11 @@ struct ItemCreateInput {
     /// value, for the type's automatic address, if it has one. An address
     /// another item holds is refused.
     url_alias: Option<String>,
+    /// Media items to make with the item, from files uploaded already. Each is
+    /// named by its id in the Media field of `fields` it is for. Needs the
+    /// permission to create media.
+    #[serde(default)]
+    uploads: Vec<MediaUpload>,
 }
 
 pub(super) fn check_title(title: &str) -> Result<(), ToolError> {
@@ -556,12 +562,13 @@ fn item_create() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .create_addressed(
+                .create_with_media(
                     create,
                     input.created,
                     input.moderation_state.as_deref(),
                     input.retention_days,
                     crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
+                    input.uploads,
                     &ctx.user,
                 )
                 .await
@@ -674,6 +681,11 @@ struct ItemUpdateInput {
     /// it. Omit it to leave it. In a stage it changes the stage's address only.
     /// An address another item holds is refused.
     url_alias: Option<String>,
+    /// Media items to make with the save, from files uploaded already. Each is
+    /// named by its id in the Media field of `fields` it is for. Needs the
+    /// permission to create media.
+    #[serde(default)]
+    uploads: Vec<MediaUpload>,
 }
 
 /// Whether a save was a revision pending in a stage rather than a change to
@@ -765,12 +777,13 @@ fn item_update() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .update_addressed(
+                .update_with_media(
                     id,
                     update,
                     input.moderation_state.as_deref(),
                     input.write_stage,
                     crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
+                    input.uploads,
                     &ctx.user,
                 )
                 .await
