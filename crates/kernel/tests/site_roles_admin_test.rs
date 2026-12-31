@@ -307,6 +307,11 @@ impl Browser {
     async fn submit(&self, page: &str, form_id: &str, action: &str, fields: &str) -> Answer {
         let html = self.page(page).await;
         let mut body = form_fields(&html, form_id);
+        // What a browser sends of the form as drawn: the second factor box
+        // when it is ticked, as it starts on a new role (B676).
+        if form_id == ROLE_FORM && factor_ticked(&html) {
+            body.push_str("&requires_second_factor=1");
+        }
         if !fields.is_empty() {
             body.push('&');
             body.push_str(fields);
@@ -1453,4 +1458,17 @@ fn the_network_host_keeps_its_own_roles_and_screens() {
         );
         assert!(!grid.contains(&theirs.to_string()));
     });
+}
+
+/// Whether the role form on `html` shows the second factor box ticked.
+fn factor_ticked(html: &str) -> bool {
+    let Some(form) = common::form_in(html, ROLE_FORM) else {
+        return false;
+    };
+    let Some(at) = form.find("name=\"requires_second_factor\"") else {
+        return false;
+    };
+    let from = form[..at].rfind('<').unwrap_or(0);
+    let to = at + form[at..].find('>').unwrap_or(0);
+    form[from..to].contains("checked")
 }
