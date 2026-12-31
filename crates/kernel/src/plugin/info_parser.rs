@@ -2495,8 +2495,8 @@ host_interfaces = ["http"]
                 "a kernel table that names its site",
             ),
             (
-                r#"["audit_log"]"#,
-                r#"["audit_log"]"#,
+                r#"["tool_invocation"]"#,
+                r#"["tool_invocation"]"#,
                 "a network only table",
             ),
             (r#"["users"]"#, r#"["users"]"#, "a protected table"),

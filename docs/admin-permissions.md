@@ -509,6 +509,8 @@ administrator property to open these screens.
 | `/admin/config/site/maintenance`, the maintenance mode toggle | POST | `administer site`; not found on a site's own host |
 | `/admin/reports/cron`, the cron report and its Run now button | GET, POST | `administer site` |
 | `/admin/reports/log`, the site log | GET | `administer site` |
+| `/admin/reports/audit`, the audit log | GET | `view audit log`; on a site's own host `view site audit trail`, that site's own rows only |
+| `/admin/reports/tools`, the tool invocations | GET | `administer site`; on a site's own host `view site audit trail`, that site's own rows only |
 | `/admin/reports/timers`, the timers report | GET | `view timers` or `administer timers` |
 | `/admin/reports/timers/settings`, `/admin/reports/timers/{id}/edit` and the row actions (pause, resume, run now, cancel) | GET, POST | `administer timers` |
 | `/admin/reports/mail`, the network mail log, a message, its Retry and Cancel | GET, POST | `administer site` |

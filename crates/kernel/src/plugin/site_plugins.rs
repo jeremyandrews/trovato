@@ -246,6 +246,20 @@ pub async fn reload(pool: &PgPool) -> Result<bool> {
     Ok(publish(read_stored(pool).await?))
 }
 
+/// [`reload`] in a process that has not read them yet, as a command has not. A
+/// running `host` mode server read them at start and hears of every change, so
+/// there this asks the database nothing.
+pub(crate) async fn load_once(pool: &PgPool) -> Result<()> {
+    let loaded = SNAPSHOT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    if !loaded {
+        reload(pool).await?;
+    }
+    Ok(())
+}
+
 /// What the stored policies and per site rows say now, read from the
 /// database.
 async fn read_stored(pool: &PgPool) -> Result<Snapshot> {

@@ -61,11 +61,8 @@ fn app() -> &'static TestApp {
                 // The catalogue row exists only while this build runs: another
                 // process of this binary must not read or delete it meanwhile.
                 let mut held = pool.acquire().await.expect("a connection for the lock");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(CATALOGUE_LOCK)
-                    .execute(&mut *held)
-                    .await
-                    .expect("take the catalogue");
+                let key = common::key_of(&mut held, CATALOGUE_LOCK).await;
+                common::wait_for_key(&mut held, key).await;
                 trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.99.0")
                     .await
                     .expect("enable the plugin");

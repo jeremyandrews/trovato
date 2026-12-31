@@ -45,8 +45,8 @@ use sqlparser::parser::Parser;
 use uuid::Uuid;
 
 use crate::tenant_scope::{
-    KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, SITE_TAGGED_TABLES, is_declared_site_table,
-    is_per_site_table,
+    KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, READ_ONLY_ON_A_SITE, SITE_TAGGED_TABLES,
+    is_declared_site_table, is_per_site_table,
 };
 
 /// The column every scoped table names its site in.
@@ -583,10 +583,11 @@ impl Rewriter {
         }
     }
 
-    /// Note a write to `table`: refused when only the kernel writes it,
+    /// Note a write to `table`: refused when only the kernel writes it (on a
+    /// site),
     /// remembered when a trigger stamps its rows.
     fn written(&mut self, table: &str) -> Result<(), ScopeRefusal> {
-        if KERNEL_WRITTEN_TABLES.contains(&table) {
+        if KERNEL_WRITTEN_TABLES.contains(&table) || READ_ONLY_ON_A_SITE.contains(&table) {
             return Err(ScopeRefusal::Unsupported("a table only the kernel writes"));
         }
         if let Some(stamped) = PLUGIN_SITE_TABLES.iter().find(|name| **name == table) {
