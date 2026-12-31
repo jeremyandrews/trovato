@@ -974,9 +974,16 @@ and field access for free, which fields on the account row do not.
   gather that lists profiles, or translations, and filters or orders by a field
   leaves out the profiles whose fields the viewer is not shown, and the options
   of an exposed filter never come from them: which rows match, their order and
-  their number would tell what the field holds.
-- No group holds a profile, and no import record changes one or takes the
-  kernel's own fields off its type.
+  their number would tell what the field holds. Every filter that is not a
+  comparison of a plain column counts as one by a field, the tag, search and
+  plugin operators under any name. `profile_gather_shapes_test` runs every shape
+  of a gather with other values in the hidden fields and compares the answers: a
+  new operator, place or relationship mode goes into its lists.
+- No group holds a profile, and no import record changes one, takes the
+  kernel's own fields off its type, names a field of it twice, or lets one of the
+  kernel's hold more than the kernel reads from it.
+- A cached page that lists profiles carries a cache tag of its own, `profiles`,
+  which a change of an account's state purges. Every other listing stays cached.
 - Made while the account moves to another site, it ends on that site:
   `create_profiles` holds the account as a reference does, and a change of
   `users.tenant_id` waits for that.

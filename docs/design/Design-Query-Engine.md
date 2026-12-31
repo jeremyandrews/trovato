@@ -828,7 +828,10 @@ tables keep working through the plugin table allowlist, outside the registry.
 One rule stands outside the registry, so no registration can take it away: a
 row of `item` or `item_translation` that a relationship reaches is never an
 account's profile nor a translation of one, for any viewer
-(`GatherQueryBuilder::relationship_predicates`).
+(`GatherQueryBuilder::relationship_predicates`). SQL that a gather writes beside
+a definition's relationships names its own tables with a space in the name
+(`"the original"`), which no relationship can have, so none can take the place of
+the row the rule reads.
 
 Validation (`validate_definition_with`) checks every new key and names the
 offending relationship: identifiers, known aliases, mode rules, the column

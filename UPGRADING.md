@@ -35,16 +35,22 @@ every account there is, 10,000 at a time, and the kernel makes and deletes it wi
 account from then on. No page shows its fields yet.
 
 **Check before you upgrade, on the release you run now.** The name `profile` is taken
-from this release on, and the upgrade stops at an item type of a site's own with that
-name. The migrations before it are already in the database then, and the new release
-does not start until the rest have run. This finds such a type:
+from this release on, and the upgrade stops at an item type or a group type of your
+own with that name. The migrations before it are already in the database then, and
+the new release does not start until the rest have run. This finds such a type:
 
 ```sql
-SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'profile'
+SELECT 'item type' AS what, 'network' AS owner, type, label FROM item_type WHERE type = 'profile'
 UNION ALL
-SELECT t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'profile';
+SELECT 'item type', t.machine_name, s.type, s.label FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'profile'
+UNION ALL
+SELECT 'group type', COALESCE(t.machine_name, 'network'), g.machine_name, g.label
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id WHERE g.machine_name = 'profile';
 ```
+
+A group type has the name of the item type of its groups, so the two are renamed
+together, by one run of the script.
 
 When this prints nothing, you have nothing to do. Otherwise rename the type with the
 script that renames a type `translation`, as [below](#renaming-the-type) in every step,
@@ -62,6 +68,26 @@ missing ones and may be run again at any time:
 ```sql
 CALL profiles_for_accounts(10000);
 ```
+
+**If the upgrade seems to stand still while it makes the profiles,** it waits for an
+account that another session holds: a program, or somebody's database prompt, that
+locked, moved or deleted the account and has not finished. The upgrade holds
+nothing meanwhile, and goes on by itself when that session ends. This names every
+session another one waits for, and what it did last:
+
+```sql
+SELECT DISTINCT held.pid, held.usename, held.application_name, held.state,
+       held.xact_start AS open_since, held.query
+FROM pg_stat_activity waits
+JOIN pg_stat_activity held ON held.pid = ANY (pg_blocking_pids(waits.pid))
+WHERE waits.datname = current_database();
+```
+
+A state of `idle in transaction` is a session that does nothing: end it in its own
+program, or with `SELECT pg_terminate_backend(<pid>);`, which undoes what it had not
+committed. Stopping the upgrade instead loses nothing: every 10,000 profiles are
+kept as they are made, and the next `trovato migrate` goes on with the accounts that
+still have none.
 
 **If the upgrade is stopped while it builds an index**, `idx_item_profile_author` or one
 of the four whose names start with `idx_item_no_profile_`, do as for any index of an upgrade: [Upgrades](docs/deployment/upgrades.md) says how.
@@ -823,11 +849,20 @@ is down until you have renamed the type.
 SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
 UNION ALL
 SELECT t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation'
+UNION ALL
+SELECT COALESCE(t.machine_name, 'network'), g.machine_name, 'group type: ' || g.label
+FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id WHERE g.machine_name = 'translation';
 ```
 
 When this prints nothing, you have nothing to do. Otherwise rename the type, as
-below, before you upgrade.
+below, before you upgrade. A group type and the item type of its groups have one
+name, and one run of the script renames both.
+
+**If you renamed such a type with a copy of the script from before it knew of group
+types**, and the query prints a group type, its groups follow no group's rules now,
+so a private one is open to everybody with `access content`. Run the script of this
+release with the same names: it renames the group type alone.
 
 **What changed:** the kernel adds the item kind and the item type `translation`,
 where the words of an item in another language will be kept. No translation has
@@ -852,7 +887,10 @@ their translations and their addresses are kept.
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
    one transaction, and also renames what else holds the type's name: its unique
    values, search weights, lenses, permissions, the fields that refer to it,
-   gathers, tiles, group types, address patterns and document ingest mappings.
+   gathers, tiles, the group type of the name, the group types that hold it,
+   address patterns and document ingest mappings. Where a group type of the
+   network governs groups of the name on another site too, or the new name is
+   taken by a group type, it stops, says so and changes nothing.
 3. Run `trovato cache clear`, when the site is running.
 4. Ask what still names the type, and correct it by hand: a listing that filters on
    it, a block on a page, a change waiting in a stage. A line may also be the same
@@ -863,7 +901,8 @@ SELECT 'gather ' || query_id AS what FROM gather_query
     WHERE definition::text || display::text LIKE '%"translation"%'
 UNION ALL SELECT 'tile ' || machine_name FROM tile
     WHERE config::text || visibility::text LIKE '%"translation"%'
-UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type
+    WHERE machine_name = 'translation' OR config::text LIKE '%"translation"%'
 UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
 UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
