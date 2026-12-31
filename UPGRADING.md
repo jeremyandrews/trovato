@@ -36,7 +36,9 @@ comment type that adds no field gives the pages it gave.
   limit: the thread, the comment's own page, the JSON API and the moderation screen
   showed the body to everybody who may read the comment, and saving there did not
   ask. The screen no longer offers it, and a limit set before stays in effect where
-  it was: in Gather listings, those over every site included, and in the item tools.
+  it was: in Gather listings and in the item tools. In a listing over every site it is
+  the main site's limit that holds, for the comments of that type on every site. A
+  limit that another site has in its own comment type is not asked there, as before.
 - **To remove such a limit, import the type without it.** No screen removes it, and
   a fresh export of your own is refused as it is, because it carries the limit. Run
   `trovato config export <directory>` and open `item_type.comment.yml`. If the field

@@ -57,6 +57,10 @@ objects. Anything Trovato specific sits under a `trovato:` key.
 | `trovato:id`, `trovato:status`, `trovato:type`, `trovato:revision_id`, `trovato:language`, `trovato:fields` | item id, status, content type, current revision id, language, the raw field values | |
 | `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status`, `trovato:fields` | | comment id, the item, the parent comment, the moderation state, the raw values of the fields the comment type adds, when it has any |
 
+`trovato:fields` holds every value stored with what the account wrote, for items and
+comments alike. A limit on who may see a field is not asked, and a value whose field
+was deleted from its type is there too: it is the person's own data.
+
 An attachment path is the one `manifest.json` gives. When a stored file could
 not be read, the manifest marks it missing and the item carries no attachment
 for it, so every attachment path resolves in the archive. Text that merely

@@ -543,6 +543,8 @@ A limited field is withheld from everyone without the grant on every path that r
 
 Of a comment type the screen lists the fields the type adds, and no others. The body of a comment, like its subject, is for everybody who may read the comment.
 
+A limit does not reach a person's own data export. The [export](user-data-export.md) holds every value of the content and the comments the person wrote: those of fields they may not see, and those kept from a field that was deleted, too. It holds nobody else's.
+
 Rules by role inside a group are not on this screen yet.
 
 ## Redirects
