@@ -138,13 +138,19 @@ done < <(find "$root/plugins" -name '*.info.toml' | sort)
 # What the upgrade rule and the rollback guard are compiled with
 # (crates/kernel/src/release.rs), and the image labels that say the same. The
 # releases come from the tags; the floors from UPGRADING.md, where an entry
-# above the first release heading belongs to this version.
+# above the first release heading belongs to this version, and from the notes
+# not yet folded into it (upgrading.d/), which all belong to this version.
 earlier="$({ git -C "$root" tag --list 'v*' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'; echo "$version"; } |
     sort -uV | awk -v v="$version" '$0 == v { stop = 1 } !stop')"
 [ -n "$earlier" ] || die "no release tag before $version: run git fetch --tags"
-floors="$(awk -v release="$version" '
+notes=()
+for note in "$root"/upgrading.d/*.md; do
+    case "$note" in */README.md) ;; *) [ ! -f "$note" ] || notes+=("$note") ;; esac
+done
+floors="$(awk -v version="$version" '
+    FNR == 1 { release = version }
     /^## v[0-9]/ { release = substr($2, 2) }
-    /^Rollback floor: yes$/ { print release }' "$root/UPGRADING.md" | sort -uV)"
+    /^Rollback floor: yes$/ { print release }' ${notes[@]+"${notes[@]}"} "$root/UPGRADING.md" | sort -uV)"
 
 # One release a line, as the items of a Rust list.
 rust_list() {

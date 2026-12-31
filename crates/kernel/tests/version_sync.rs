@@ -17,6 +17,8 @@
 //! Historically this was a fifteen row checklist in `docs/design/version-map.md`,
 //! executed by hand, and two of those rows were "every one of the manifests".
 
+mod upgrade_notes;
+
 use std::path::{Path, PathBuf};
 
 /// The repository root, from this crate's manifest directory.
@@ -239,13 +241,14 @@ fn the_previous_release_is_one_step_below_this_version() {
     );
 }
 
-/// `UPGRADING.md` says which releases are rollback floors. An entry above the
-/// first release heading belongs to the version being built.
+/// The upgrade notes say which releases are rollback floors. An entry above the
+/// first release heading of `UPGRADING.md`, or still in `upgrading.d/`, belongs
+/// to the version being built.
 #[test]
 fn the_binary_knows_every_rollback_floor_the_upgrade_notes_name() {
     let mut release = version().to_string();
     let mut floors = Vec::new();
-    for line in read("UPGRADING.md").lines() {
+    for line in upgrade_notes::all().lines() {
         if let Some(heading) = line.strip_prefix("## v") {
             release = heading.split_whitespace().next().unwrap().to_string();
         } else if line == "Rollback floor: yes" {

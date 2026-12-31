@@ -7,7 +7,7 @@
 //!
 //! * both of `ci.yml`'s filters (`push`, `pull_request`) start from every
 //!   file, exclude exactly Markdown and [`SITES`], and after that include
-//!   only Markdown files again. An exclusion that is dropped, widened or
+//!   only Markdown files again, by name or as [`NOTES`]. An exclusion that is dropped, widened or
 //!   added is a finding: whatever else `ci.yml` skips, nothing checks;
 //! * `site-manifests.yml` runs on [`SITES`] for both events, narrowed by
 //!   nothing, and calls the infrastructure checks and the provenance check
@@ -22,6 +22,10 @@ pub const SITES: &str = "deploy/aws/sites/**";
 
 /// The other exclusion of `ci.yml`: Markdown.
 const MARKDOWN: &str = "**/*.md";
+
+/// The one pattern `ci.yml` may include again after its exclusions: the
+/// upgrade notes, which tests read, one file each. `*` does not match a `/`.
+const NOTES: &str = "upgrading.d/*.md";
 
 /// The events both workflows run on.
 const EVENTS: [&str; 2] = ["push", "pull_request"];
@@ -126,7 +130,7 @@ fn ci_filter(name: &str, event: &Event) -> Vec<String> {
             out.push(format!(
                 "ci.yml, {name}: '{p}' must come after the exclusions, or they exclude it again"
             ));
-        } else if p.contains('*') || !p.ends_with(".md") {
+        } else if p != NOTES && (p.contains('*') || !p.ends_with(".md")) {
             out.push(format!(
                 "ci.yml, {name}: '{p}' after the exclusions is not a single Markdown file"
             ));
@@ -226,6 +230,19 @@ mod tests {
                     "{name}, {to:?}: {found:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_upgrade_notes_are_the_one_pattern_included_again() {
+        let line = "      - '!deploy/aws/sites/**'\n";
+        let with = |pattern: &str| {
+            let to = format!("{line}      - '{pattern}'\n");
+            findings(&swap(CI, 1, line, &to), SITE)
+        };
+        assert_eq!(with("upgrading.d/*.md"), Vec::<String>::new());
+        for wider in ["upgrading.d/**", "docs/*.md", "**/*.md"] {
+            assert!(!with(wider).is_empty(), "{wider}");
         }
     }
 

@@ -2426,6 +2426,14 @@ expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md
 " "      - 'NOTES.md'"
 printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
 expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+# A directory of notes, read whole (B575cj).
+printf 'fn t() { std::fs::read_dir(repo_root().join("notes.d")); }\n' > "$WORK/md/crates/k/tests/t.rs"
+expect "md inputs: a directory of notes in neither filter fails" 1 trig '' ''
+expect "md inputs: one named without its files fails" 1 trig "      - 'notes.d'
+" "      - 'notes.d'
+"
+expect "md inputs: one in both filters passes" 0 trig "      - 'notes.d/*.md'
+" "      - 'notes.d/*.md'"
 
 # ── ci-check-no-gha-cache-to.sh (B421) ──────────────────────────────────────
 # A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
