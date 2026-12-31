@@ -11,118 +11,6 @@ every one of them applies. A release moves them into this file.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## Every account has a profile item
-
-**Who this affects:** every site. This change needs no downtime of its own: servers of
-the build before it keep working while the new one migrates the database, but for the
-two things below.
-
-**Two things to leave until every server runs the new build.** To the build before it a
-profile is something its person wrote, so once the database is upgraded, and also after
-a rollback to that build:
-
-- **Do not create a site for an existing account.** Where the site would have taken the
-  account over, the old build gives it a copy of the account, with the same name and
-  address and no password, and the account itself stays on the network.
-- **Do not run a `trovato import` that deletes accounts.** The old build refuses the
-  file, since the account still has an item, and imports nothing of it. Import it again
-  when every server runs the new build.
-
-A site that was made in that time works, and its owner only has no password. Set one
-with `trovato user reset-password <user> --site <machine_name>`, or have the person ask
-for a new password on the site's own sign in page. The account on the network is a
-separate one: delete it if nobody needs it there.
-
-**What changed:** each person's account has one profile, an item that holds what they
-say about themselves and how they want to be told of things. The upgrade makes one for
-every account there is, 10,000 at a time, and the kernel makes and deletes it with the
-account from then on. No page shows its fields yet.
-
-**Check before you upgrade, on the release you run now.** The name `profile` is taken
-from this release on, and the upgrade stops at an item type or a group type of your
-own with that name. The migrations before it are already in the database then, and
-the new release does not start until the rest have run. This finds such a type:
-
-```sql
-SELECT 'item type' AS what, 'network' AS owner, i.type, i.label FROM item_type i
-WHERE i.type = 'profile' AND COALESCE(to_jsonb(i) ->> 'kind', 'content') = 'content'
-UNION ALL
-SELECT 'item type', t.machine_name, s.type, s.label FROM site_item_type s
-JOIN tenant t ON t.id = s.tenant_id
-WHERE s.type = 'profile' AND COALESCE(to_jsonb(s) ->> 'kind', 'content') = 'content'
-UNION ALL
-SELECT 'group type', COALESCE(t.machine_name, 'network'), g.machine_name, g.label
-FROM group_type g LEFT JOIN tenant t ON t.id = g.tenant_id
-WHERE g.machine_name = 'profile'
-   OR g.config -> 'content_types' @> '[{"item_type": "profile"}]'
-UNION ALL
-SELECT DISTINCT 'groups with no group type', t.machine_name, i.type, ''
-FROM item i JOIN tenant t ON t.id = i.tenant_id
-WHERE EXISTS (SELECT 1 FROM group_relationship r WHERE r.group_id = i.id)
-  AND NOT EXISTS (SELECT 1 FROM group_type g WHERE g.machine_name = i.type
-                  AND (g.tenant_id IS NULL OR g.tenant_id = i.tenant_id))
-UNION ALL
-SELECT DISTINCT 'items a group type does not list', t.machine_name, i.type, g.machine_name
-FROM group_relationship r JOIN item i ON i.id = r.target_id JOIN tenant t ON t.id = i.tenant_id
-JOIN item o ON o.id = r.group_id
-JOIN group_type g ON g.machine_name = o.type AND (g.tenant_id IS NULL OR g.tenant_id = o.tenant_id)
-WHERE r.kind = 'content' AND NOT COALESCE(g.config -> 'content_types', '[]')
-      @> jsonb_build_array(jsonb_build_object('item_type', i.type));
-```
-
-A group type has the name of the item type of its groups, so the two are renamed
-together, by one run of the script, and so is the name in the list of what other group
-types hold. Where the main site has a type of the name, one run for the main site
-renames the types of that name on the other sites with it, as they are copies of it.
-
-A group type printed with no item type was left behind by an earlier rename, and what
-is private in it is open: run the script with the names of that rename. The last two
-kinds of line name what follows no group's rules now: groups whose type has no group
-type, and items of a type that the group type of their group does not list. Where
-several sites renamed such a type, read
-[Types renamed to several names](#types-renamed-to-several-names) before you run the
-script again. The query says the same after the upgrade.
-
-When this prints nothing, you have nothing to do. Otherwise rename the type with the
-script that renames a type `translation`, as [below](#renaming-the-type) in every step,
-with `profile` for `translation`: put `profile` in the first `SET LOCAL` line of
-[`rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql), and look
-for `"profile"` in what still names the type. If the upgrade has already stopped, do it
-then, without the line about `tile` in the query of step 4, and run `trovato migrate`
-again.
-
-**Nothing is left for you to do after it.** An account that a server of the previous
-release made during the upgrade gets its profile when its person opens their profile
-page. To have them all at once, after the last such server has stopped, this makes the
-missing ones and may be run again at any time:
-
-```sql
-CALL profiles_for_accounts(10000);
-```
-
-**If the upgrade seems to stand still while it makes the profiles,** it waits for an
-account that another session holds: a program, or somebody's database prompt, that
-locked, moved or deleted the account and has not finished. The upgrade holds
-nothing meanwhile, and goes on by itself when that session ends. This names every
-session another one waits for, and what it did last:
-
-```sql
-SELECT DISTINCT held.pid, held.usename, held.application_name, held.state,
-       held.xact_start AS open_since, held.query
-FROM pg_stat_activity waits
-JOIN pg_stat_activity held ON held.pid = ANY (pg_blocking_pids(waits.pid))
-WHERE waits.datname = current_database();
-```
-
-A state of `idle in transaction` is a session that does nothing: end it in its own
-program, or with `SELECT pg_terminate_backend(<pid>);`, which undoes what it had not
-committed. Stopping the upgrade instead loses nothing: every 10,000 profiles are
-kept as they are made, and the next `trovato migrate` goes on with the accounts that
-still have none.
-
-**If the upgrade is stopped while it builds an index**, `idx_item_profile_author` or one
-of the four whose names start with `idx_item_no_profile_`, do as for any index of an upgrade: [Upgrades](docs/deployment/upgrades.md) says how.
-
 ## Every site has its own item types
 
 **Who this affects:** every install. This upgrade needs **planned downtime**, and
@@ -1107,27 +995,20 @@ An older copy of the script may have given the types of two sites two names, whi
 group type of the network was for both. **Before you run the script again, check every
 site where it was run**: write down the new name each site chose, and look for each in
 what the query above prints. A site whose groups are empty is not printed, and the
-script does not wait for it. So give its type a group type **first**: for the first
-case below put its new name on the list yourself, for the second make the copy. The
-script has nothing left to do for that site.
+script does not wait for it: see to those sites first, as each case below says.
 
 - **A group type that only lists the old name** gets each new name beside the others:
-  run the script once for each site, with that site's new name. The old name stays on
-  the list, and the query goes on printing the group type, until the last is done. If
-  an item it waits for never had the old name, take the old name off the list yourself.
+  run the script once for each site, with that site's new name: first for the
+  sites whose groups are empty, then for those that are printed. The old name stays on
+  the list, and the query goes on printing the group type, until the last is done.
 - **A group type that has the old name** can take one new name only. The script stops,
-  names every type whose groups have no group type, and changes nothing. Give each of
-  the other types a copy of the group type under its own name, as below, and then run
-  the script for the one that is left.
-
-This makes the copy. Put the type's new name for `OTHER_NAME`, and `translation` for
-`profile` where that is the old name:
-
-```sql
-INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id)
-SELECT 'OTHER_NAME', label, config, created, changed, tenant_id
-FROM group_type WHERE machine_name = 'profile';
-```
+  names every type whose groups have no group type, and changes nothing. Give
+  every type but one a copy of the group type under its own name, those of the sites
+  whose groups are empty too, and then run the script for the one that is left: its run
+  is what takes the old name away. To make a copy, take
+  [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
+  new release, put the two names in its `SET LOCAL` lines, and run it once for each:
+  `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`.
 
 ## The development database role is not a superuser
 
