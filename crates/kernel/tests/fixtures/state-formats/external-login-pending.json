@@ -1,0 +1,1 @@
+{"config_hash":[1,2,3,4],"identity":{"issuer":"https://id.example","subject":"248289761001","name":"Jane Doe","email":"jane@example.org","verified":true,"refresh_ciphertext":null},"provider":"oidc_example","tenant":"0193a5a0-0001-7000-8000-000000000001","expected":null,"deadline":1766621100,"destination":"/user"}
