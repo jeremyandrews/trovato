@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tower_sessions::Session;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 use uuid::Uuid;
@@ -68,9 +68,15 @@ pub(crate) struct FieldForm {
     /// comes back as it was shown, or empty where none was, is no change.
     links: Map<String, Value>,
     /// What the server kept of the form `posted` when it was drawn for the viewer:
-    /// `None` when nothing was posted, it is not theirs or it could not be read.
+    /// `None` when nothing was posted, it is not theirs, it is of another comment or it
+    /// could not be read.
     drawn: Option<FormState>,
+    /// The comment edited, `None` on a new one's form.
+    comment: Option<Uuid>,
 }
+
+/// The entry of a form's saved state that names its [`FieldForm::comment`].
+const COMMENT: &str = "comment";
 
 /// The entry of a form's saved state that holds its [`FieldForm::links`].
 const LINKS: &str = "comment_links";
@@ -95,24 +101,26 @@ impl FieldForm {
         comment: &CommentItem,
         posted: Option<&PostedForm>,
     ) -> Self {
-        let stored = Some(comment.fields.clone());
-        Self::open(state, viewer, &comment.item_type, stored, posted).await
+        Self::open(state, viewer, &comment.item_type, Some(comment), posted).await
     }
 
     async fn open(
         state: &AppState,
         viewer: &UserContext,
         item_type: &str,
-        mut stored: Option<Map<String, Value>>,
+        comment: Option<&CommentItem>,
         posted: Option<&PostedForm>,
     ) -> Self {
+        let mut stored = comment.map(|comment| comment.fields.clone());
+        let comment = comment.map(|comment| comment.id);
         let mut definition = definition_of(state, item_type).await;
         let mut modes = HashMap::new();
         let mut links = Map::new();
         let drawn = match posted {
             Some(posted) => {
                 let build_id = posted.get("_form_build_id").unwrap_or_default();
-                state.forms().recall(build_id, viewer.id).await
+                let drawn = state.forms().recall(build_id, viewer.id).await;
+                drawn.filter(|drawn| drawn.extra.get(COMMENT) == comment.map(|c| json!(c)).as_ref())
             }
             None => None,
         };
@@ -186,6 +194,7 @@ impl FieldForm {
             stored,
             links,
             drawn,
+            comment,
         }
     }
 
@@ -255,7 +264,8 @@ impl FieldForm {
             let of_type = comment_fields::COMMENT_TYPE_SETTING.to_string();
             state.insert(of_type, Value::String(self.item_type.clone()));
         }
-        if self.stored.is_some() {
+        if let Some(comment) = self.comment {
+            state.insert(COMMENT.to_string(), json!(comment));
             state.insert(LINKS.to_string(), Value::Object(self.links.clone()));
         }
         state
@@ -289,30 +299,6 @@ impl FieldForm {
     /// the text alone of one leaves it a link to its item, whatever became of that.
     pub(crate) fn links(&self) -> &Map<String, Value> {
         &self.links
-    }
-
-    /// Remember that the form in `drawn` was saved with `values` ([`Self::read`]): posted
-    /// again, it is compared with the links it was saved with.
-    pub(crate) async fn saved(self, state: &AppState, mut drawn: FormState, values: CommentFields) {
-        let (Some(definition), Some(values)) = (&self.definition, values) else {
-            return;
-        };
-        let mut links = self.links.clone();
-        for name in link_targets::link_fields(&definition.fields) {
-            match values.get(name) {
-                Some(Value::Null) => links.remove(name),
-                Some(value) => links.insert(name.to_string(), value.clone()),
-                None => None,
-            };
-        }
-        if links == self.links {
-            return;
-        }
-        drawn.extra.insert(LINKS.to_string(), Value::Object(links));
-        let kept = state.forms().save_state(&drawn.form_build_id, &drawn).await;
-        if let Err(e) = kept {
-            tracing::error!(error = %e, "failed to keep the links a comment form was saved with");
-        }
     }
 
     /// The value `posted` gives each field the form offered to be filled in, a

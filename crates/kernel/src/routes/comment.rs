@@ -2178,14 +2178,7 @@ async fn edit_submit(
     };
     match state
         .comments()
-        .update_with(
-            id,
-            input,
-            values.clone(),
-            Some(fields.links()),
-            None,
-            &viewer,
-        )
+        .update_with(id, input, values, Some(fields.links()), None, &viewer)
         .await
     {
         Ok(Some(updated)) => {
@@ -2198,7 +2191,6 @@ async fn edit_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
-            fields.saved(&state, form_state, values).await;
             axum::response::Redirect::to(&format!(
                 "{}#comment-{id}",
                 with_query(

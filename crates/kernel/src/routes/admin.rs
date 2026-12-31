@@ -1274,10 +1274,9 @@ async fn edit_comment_submit(
     // Approving out of the queue notifies the content author; re-saving an
     // already published comment does not.
     let shown = Some(fields.links());
-    match update_comment_notifying(&state, id, input, extra.clone(), shown, &user_ctx).await {
+    match update_comment_notifying(&state, id, input, extra, shown, &user_ctx).await {
         Ok(Some(_)) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            fields.saved(&state, form_state, extra).await;
             Redirect::to("/admin/content/comments").into_response()
         }
         Ok(None) => render_not_found(),

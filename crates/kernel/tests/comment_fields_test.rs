@@ -9,6 +9,8 @@
 
 mod common;
 
+use std::sync::LazyLock;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
@@ -347,7 +349,16 @@ fn settled(html: &str, names: &[(&str, &str)]) -> String {
     for (name, word) in names {
         out = out.replace(name, word);
     }
-    for (pattern, word) in [
+    for (pattern, word) in SETTLED.iter() {
+        out = pattern.replace_all(&out, *word).into_owned();
+    }
+    out
+}
+
+/// What [`settled`] writes as a word. Made once: reading a pattern takes longer than
+/// looking for it.
+static SETTLED: LazyLock<Vec<(regex::Regex, &str)>> = LazyLock::new(|| {
+    [
         (
             r#"name="_token" value="[^"]*""#,
             r#"name="_token" value="TOKEN""#,
@@ -365,14 +376,10 @@ fn settled(html: &str, names: &[(&str, &str)]) -> String {
             r#"(?s)<time([^>]*)datetime="[^"]*"([^>]*)>.*?</time>"#,
             "<time>WHEN</time>",
         ),
-    ] {
-        out = regex::Regex::new(pattern)
-            .unwrap()
-            .replace_all(&out, word)
-            .into_owned();
-    }
-    out
-}
+    ]
+    .map(|(pattern, word)| (regex::Regex::new(pattern).unwrap(), word))
+    .into()
+});
 
 /// Every page of a comment, for a type with no field of its own, is the HTML it
 /// was before comment types had any, byte for byte: the fixtures under
@@ -1518,14 +1525,14 @@ fn a_gather_answers_the_same_whatever_a_limited_field_holds() {
             }
             answers
         };
-        let viewers = [s.reader.1.as_str(), &s.outsider.1, ""];
-        let mut before = Vec::new();
-        for cookies in viewers {
-            before.push(read(cookies).await);
-        }
+        let all = async || {
+            let (reader, outsider) = (&s.reader.1, &s.outsider.1);
+            let (reader, outsider, visitor) = tokio::join!(read(reader), read(outsider), read(""));
+            [reader, outsider, visitor]
+        };
+        let before = all().await;
         hold(&two, &one).await;
-        for (viewer, cookies) in viewers.into_iter().enumerate() {
-            let after = read(cookies).await;
+        for (viewer, after) in all().await.into_iter().enumerate() {
             for (n, (what, _)) in told.iter().enumerate() {
                 let same = before[viewer][n] == after[n];
                 assert_eq!(
@@ -1815,8 +1822,10 @@ fn a_comment_type_survives_an_export_and_an_import() {
     run_test(async {
         use trovato_kernel::config_storage::DirectConfigStorage;
         use trovato_kernel::config_storage::yaml::{export_config, import_config};
-        let from = common::migrated_db::migrated_scratch_file_copy("bg11p10_from").await;
-        let to = common::migrated_db::migrated_scratch_file_copy("bg11p10_to").await;
+        let (from, to) = tokio::join!(
+            common::migrated_db::migrated_scratch_file_copy("bg11p10_from"),
+            common::migrated_db::migrated_scratch_file_copy("bg11p10_to"),
+        );
         let (first, second) = (from.pool().clone(), to.pool().clone());
         for (name, kind, settings) in [
             ("review", "comment", comment_settings(&[rating(true)])),
@@ -2011,10 +2020,17 @@ fn a_page_of_fifty_comments_reads_as_often_as_one_of_two() {
         let mut hosts = Vec::new();
         for many in [2, 50] {
             let host = site.within(host_of(app, &host_name, "bg11p10 many")).await;
-            for n in 0..many {
-                let about = site
-                    .within(host_of(app, &target_type, &format!("bg11p10 about {n}")))
-                    .await;
+            let abouts = async |first: i32| {
+                let mut made = Vec::new();
+                for n in (first..many).step_by(4) {
+                    let title = format!("bg11p10 about {n}");
+                    made.push((n, site.within(host_of(app, &target_type, &title)).await));
+                }
+                made
+            };
+            let (a, b, c, d) = tokio::join!(abouts(0), abouts(1), abouts(2), abouts(3));
+            // One by one: every comment writes its host.
+            for (n, about) in [a, b, c, d].concat() {
                 let id = common::comments::Seed::new(host, Uuid::nil(), "counted")
                     .store(&app.db)
                     .await;
@@ -4198,13 +4214,21 @@ fn a_link_shown_only_after_the_form_was_drawn_is_not_cleared_by_it() {
     });
 }
 
-/// What the form `form_id` drawn as `drawn` posts by itself, with the token of the same
-/// form in `html`: a token is good for one submission, and a session keeps few.
-fn renewed(drawn: &str, html: &str, form_id: &str) -> String {
-    let fresh = common::form_fields(html, form_id);
+/// What a form `drawn` posts by itself, with `token` in place of its own: one is good for
+/// one submission, and a session keeps few.
+fn renewed(drawn: &str, token: &str) -> String {
     let kept = drawn.split('&').filter(|pair| !pair.starts_with("_token="));
-    let token = fresh.split('&').filter(|pair| pair.starts_with("_token="));
-    kept.chain(token).collect::<Vec<_>>().join("&")
+    let token = format!("_token={token}");
+    kept.chain([token.as_str()]).collect::<Vec<_>>().join("&")
+}
+
+/// The tokens the page `html` was given, for its forms and its scripts.
+fn tokens_in(html: &str) -> Vec<String> {
+    [r#"name="_token" value=""#, r#"name="csrf-token" content=""#]
+        .iter()
+        .flat_map(|before| html.split(before).skip(1))
+        .filter_map(|rest| Some(rest.split_once('"')?.0.to_string()))
+        .collect()
 }
 
 /// What a save by either edit form does to a Link, by every case there is. The form was
@@ -4233,240 +4257,332 @@ fn renewed(drawn: &str, html: &str, form_id: &str) -> String {
 fn a_link_is_saved_right_whatever_the_edit_form_showed_and_the_comment_holds() {
     run_test(async {
         let app = shared_app().await;
-        let more = ["administer comments", "access administration"];
-        let s = Linked::new(app, json!([]), &more).await;
-        // The link is asked for while there is no reason.
-        let mut see = json!({ "field_name": "see", "field_type": "Link", "label": "See",
-                              "required": false, "cardinality": 1, "settings": {} });
-        see["settings"]["visible_when"] = json!({ "field": "why", "equals": "" });
-        let fields = [see, text("note", "Note"), text("why", "Why")];
-        let types = app.state.content_types();
-        types
-            .replace(&s.comments, &s.comments, None, comment_settings(&fields))
-            .await
-            .expect("the condition");
-        let other = host_of(app, &host_type(app, None).await, "bg11p10 other").await;
-        let items = app.state.items();
-        let open = async |status: i16| {
-            s.publish(app, status).await;
-            let status = serde_json::from_value(json!({ "status": status })).unwrap();
-            items.update(other, status, &admin()).await.unwrap();
-        };
-        let a = s.link.clone();
-        let b = json!({ "target_item": other, "title": "Newer" });
-        let address = format!("/item/{}", s.shut);
-        let fresh = "https://example.com/mine";
-        let holding = |link: &Value| match link {
-            Value::Null => json!({}),
-            link => json!({ "see": link }),
-        };
-        let post = async |uri: &str, sent: String, pairs: &[(&str, &str)]| {
-            let request = Request::post(uri)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-forwarded-for", common::test_ip_for(&s.cookies))
-                .body(Body::from(encoded(sent, pairs)))
-                .unwrap();
-            send(app, &s.cookies, request).await
-        };
-
-        let token = regex::Regex::new("<meta name=\"csrf-token\"[^>]*>").unwrap();
-
-        // Every form is drawn first, one for each case.
-        let mut cases = Vec::new();
-        for (path, form) in [
-            (format!("/comment/{}/edit", s.comment), "comment_edit"),
-            (
-                format!("/admin/content/comments/{}/edit", s.comment),
-                "comment_edit_form",
-            ),
-        ] {
-            for shown in [false, true] {
-                for held in [&Value::Null, &a, &b] {
-                    // Shown none: there was none, or the one there is was hidden.
-                    open(i16::from(shown)).await;
-                    s.hold(app, holding(if shown { &a } else { held })).await;
-                    for seen in ["open", "hidden", "gone"] {
-                        for posted in ["untouched", "text", "emptied", "new", "condition"] {
-                            let html = page(app, &s.cookies, &path).await;
-                            assert_eq!(html.contains(&s.shut.to_string()), shown, "{html}");
-                            assert!(!html.contains(&other.to_string()), "{html}");
-                            let drawn = common::form_fields(&html, form);
-                            cases.push((path.clone(), form, shown, held, seen, posted, drawn));
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut wrong = Vec::new();
-        // What a writer who may open neither item was answered, by what they did.
-        let mut told: Vec<(String, String, [String; 2])> = Vec::new();
-        let long = "x".repeat(400);
-        for now in ["open", "hidden", "gone"] {
-            match now {
-                "open" => open(1).await,
-                "hidden" => open(0).await,
-                _ => {
-                    for id in [s.shut, other] {
-                        assert!(items.delete(id, &admin()).await.unwrap());
-                    }
-                }
-            }
-            for (path, form, shown, held, seen, posted, fields) in &cases {
-                if *seen != now {
-                    continue;
-                }
-                let drawn = if *shown {
-                    (address.as_str(), "Merger with Acme")
-                } else {
-                    ("", "")
-                };
-                let (see, title, tab) = match (*posted, *shown) {
-                    ("untouched", _) => (drawn.0, drawn.1, false),
-                    ("text", _) => (drawn.0, "Another text", !shown),
-                    ("emptied", _) => ("", "", !shown),
-                    _ => (fresh, "Mine", false),
-                };
-                let why = if *posted == "condition" { "hide" } else { "" };
-                let mut pairs = vec![
-                    ("body", "said"),
-                    ("note", "n"),
-                    ("why", why),
-                    ("see", see),
-                    ("see_title", title),
-                    ("status", "1"),
-                ];
-                if tab {
-                    pairs.push(("see_new_tab", "1"));
-                }
-                let expected = match (*posted, *shown) {
-                    ("text", true) => &json!({ "target_item": s.shut, "title": "Another text" }),
-                    ("emptied", true) if now == "open" && **held == a => &Value::Null,
-                    ("new", _) => &json!({ "uri": fresh, "title": "Mine" }),
-                    _ => *held,
-                };
-
-                let case = format!("{form}, shown {shown}, {posted}");
-                s.hold(app, holding(held)).await;
-                let mut html = page(app, &s.cookies, path).await;
-                let mut told_again = String::new();
-                if now != "open" {
-                    let mut refused = pairs.clone();
-                    refused.push(("subject", &long));
-                    html = post(path, renewed(fields, &html, form), &refused)
-                        .await
-                        .html;
-                    assert!(common::form_in(&html, form).is_some(), "{html}");
-                    told_again = token.replace(&settled(&html, &[]), "").into_owned();
-                }
-                let answer = post(path, renewed(fields, &html, form), &pairs).await;
-                let after = s.fields(app).await;
-                if answer.status != StatusCode::SEE_OTHER
-                    || after["note"] != json!("n")
-                    || after["see"] != *expected
-                {
-                    wrong.push(format!(
-                        "{case}, holds {held}, {now}: {} {after}",
-                        answer.status
-                    ));
-                }
-                if now != "open" {
-                    let saved = format!("{} {} {}", answer.status, answer.location, answer.html);
-                    let answers = [told_again, saved];
-                    match told.iter().find(|(like, ..)| *like == case) {
-                        None => told.push((case, format!("{held}, {now}"), answers)),
-                        Some((_, first, like)) if *like != answers => {
-                            let lines = answers.iter().flat_map(|a| a.lines());
-                            let mut like = like.iter().flat_map(|a| a.lines());
-                            let line = lines.zip(&mut like).find(|(line, like)| line != like);
-                            wrong.push(format!(
-                                "{case}: {held}, {now} is not answered as {first}: {line:?}"
-                            ));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
+        // At once, each with an account, a comment and items of its own: half the time
+        // is spent waiting for the database.
+        let (own, own_shown, moderation, moderation_shown) = tokio::join!(
+            every_case(app, "comment_edit", false),
+            every_case(app, "comment_edit", true),
+            every_case(app, "comment_edit_form", false),
+            every_case(app, "comment_edit_form", true),
+        );
+        let wrong = [own, own_shown, moderation, moderation_shown].concat();
         assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }
 
-/// An edit form posted again after its save is compared with what it was saved with: the
-/// link it first showed can be set again, and the same page sent twice changes nothing
-/// more, also when the item was hidden in between or somebody else has stored a link.
+/// The cases of the edit form `form` drawn with the link A `shown` or with none: what
+/// went wrong in them.
+async fn every_case(app: &TestApp, form: &str, shown: bool) -> Vec<String> {
+    let more = ["administer comments", "access administration"];
+    let s = Linked::new(app, json!([]), &more).await;
+    // The link is asked for while there is no reason.
+    let mut see = json!({ "field_name": "see", "field_type": "Link", "label": "See",
+                              "required": false, "cardinality": 1, "settings": {} });
+    see["settings"]["visible_when"] = json!({ "field": "why", "equals": "" });
+    let fields = [see, text("note", "Note"), text("why", "Why")];
+    let types = app.state.content_types();
+    types
+        .replace(&s.comments, &s.comments, None, comment_settings(&fields))
+        .await
+        .expect("the condition");
+    let other = host_of(app, &host_type(app, None).await, "bg11p10 other").await;
+    let items = app.state.items();
+    let open = async |status: i16| {
+        s.publish(app, status).await;
+        let status = serde_json::from_value(json!({ "status": status })).unwrap();
+        items.update(other, status, &admin()).await.unwrap();
+    };
+    let a = s.link.clone();
+    let b = json!({ "target_item": other, "title": "Newer" });
+    let address = format!("/item/{}", s.shut);
+    let fresh = "https://example.com/mine";
+    let holding = |link: &Value| match link {
+        Value::Null => json!({}),
+        link => json!({ "see": link }),
+    };
+    let post = async |uri: &str, sent: String, pairs: &[(&str, &str)]| {
+        let request = Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+            .body(Body::from(encoded(sent, pairs)))
+            .unwrap();
+        send(app, &s.cookies, request).await
+    };
+
+    let token = regex::Regex::new("<meta name=\"csrf-token\"[^>]*>").unwrap();
+
+    // Every form is drawn first, and posted for each case: what the server keeps of
+    // it stays as it was.
+    let path = match form {
+        "comment_edit" => format!("/comment/{}/edit", s.comment),
+        _ => format!("/admin/content/comments/{}/edit", s.comment),
+    };
+    let mut cases = Vec::new();
+    open(i16::from(shown)).await;
+    for held in [&Value::Null, &a, &b] {
+        // Shown none: there was none, or the one there is was hidden.
+        s.hold(app, holding(if shown { &a } else { held })).await;
+        let html = page(app, &s.cookies, &path).await;
+        assert_eq!(html.contains(&s.shut.to_string()), shown, "{html}");
+        assert!(!html.contains(&other.to_string()), "{html}");
+        let drawn = common::form_fields(&html, form);
+        for posted in ["untouched", "text", "emptied", "new", "condition"] {
+            cases.push((held, posted, drawn.clone()));
+        }
+    }
+
+    let mut wrong = Vec::new();
+    // What a writer who may open neither item was answered, by what they did.
+    let mut told: Vec<(String, String, [String; 2])> = Vec::new();
+    let long = "x".repeat(400);
+    // Those of the last page: a session forgets the oldest.
+    let mut tokens: Vec<String> = Vec::new();
+    // An item the form did not show is named by no answer.
+    let names = [
+        (s.shut.to_string(), "Merger with Acme"),
+        (other.to_string(), "Newer"),
+    ];
+    let named = |html: &str, shown: bool| {
+        let mut unshown = names.iter().skip(usize::from(shown));
+        unshown.any(|(id, title)| html.contains(id) || html.contains(title))
+    };
+    for now in ["open", "hidden", "gone"] {
+        match now {
+            "open" => open(1).await,
+            "hidden" => open(0).await,
+            _ => {
+                for id in [s.shut, other] {
+                    assert!(items.delete(id, &admin()).await.unwrap());
+                }
+            }
+        }
+        for (held, posted, fields) in &cases {
+            let drawn = if shown {
+                (address.as_str(), "Merger with Acme")
+            } else {
+                ("", "")
+            };
+            let (see, title, tab) = match (*posted, shown) {
+                ("untouched", _) => (drawn.0, drawn.1, false),
+                ("text", _) => (drawn.0, "Another text", !shown),
+                ("emptied", _) => ("", "", !shown),
+                _ => (fresh, "Mine", false),
+            };
+            let why = if *posted == "condition" { "hide" } else { "" };
+            let mut pairs = vec![
+                ("body", "said"),
+                ("note", "n"),
+                ("why", why),
+                ("see", see),
+                ("see_title", title),
+                ("status", "1"),
+            ];
+            if tab {
+                pairs.push(("see_new_tab", "1"));
+            }
+            let expected = match (*posted, shown) {
+                ("text", true) => &json!({ "target_item": s.shut, "title": "Another text" }),
+                ("emptied", true) if now == "open" && **held == a => &Value::Null,
+                ("new", _) => &json!({ "uri": fresh, "title": "Mine" }),
+                _ => *held,
+            };
+
+            let case = format!("{form}, shown {shown}, {posted}");
+            s.hold(app, holding(held)).await;
+            if tokens.is_empty() {
+                tokens = tokens_in(&page(app, &s.cookies, &path).await);
+            }
+            let mut told_again = String::new();
+            if now != "open" {
+                let mut refused = pairs.clone();
+                refused.push(("subject", &long));
+                let sent = renewed(fields, &tokens.pop().expect("a token"));
+                let html = post(&path, sent, &refused).await.html;
+                assert!(common::form_in(&html, form).is_some(), "{html}");
+                if named(&html, shown) {
+                    wrong.push(format!("{case}, holds {held}, {now}: drawn again: {html}"));
+                }
+                tokens = tokens_in(&html);
+                told_again = token.replace(&settled(&html, &[]), "").into_owned();
+            }
+            let sent = renewed(fields, &tokens.pop().expect("a token"));
+            let answer = post(&path, sent, &pairs).await;
+            if named(&format!("{} {}", answer.location, answer.html), shown) {
+                wrong.push(format!("{case}, holds {held}, {now}: {}", answer.location));
+            }
+            let after = s.fields(app).await;
+            if answer.status != StatusCode::SEE_OTHER
+                || after["note"] != json!("n")
+                || after["see"] != *expected
+            {
+                wrong.push(format!(
+                    "{case}, holds {held}, {now}: {} {after}",
+                    answer.status
+                ));
+            }
+            if now != "open" {
+                let saved = format!("{} {} {}", answer.status, answer.location, answer.html);
+                let answers = [told_again, saved];
+                match told.iter().find(|(like, ..)| *like == case) {
+                    None => told.push((case, format!("{held}, {now}"), answers)),
+                    Some((_, first, like)) if *like != answers => {
+                        let lines = answers.iter().flat_map(|a| a.lines());
+                        let mut like = like.iter().flat_map(|a| a.lines());
+                        let line = lines.zip(&mut like).find(|(line, like)| line != like);
+                        wrong.push(format!(
+                            "{case}: {held}, {now} is not answered as {first}: {line:?}"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// An edit form posted again, with a token that is still good, is compared with what it
+/// showed when it was drawn: the link it showed is never stored as an address, whatever
+/// was saved in between and whether its item is still open to the writer. Posted as it
+/// is, with the token its first save spent, it is refused.
 #[test]
-fn an_edit_form_posted_twice_is_compared_with_its_last_save() {
+fn an_edit_form_posted_again_stores_no_address_for_the_link_it_showed() {
+    run_test(async {
+        let app = shared_app().await;
+        let (own, moderation) = tokio::join!(
+            posted_again(app, "comment_edit"),
+            posted_again(app, "comment_edit_form"),
+        );
+        let wrong = [own, moderation].concat();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// What the edit form `form` stores wrongly when it is posted again.
+async fn posted_again(app: &TestApp, form: &str) -> Vec<String> {
+    let more = ["administer comments", "access administration"];
+    let s = Linked::new(app, json!([]), &more).await;
+    let path = match form {
+        "comment_edit" => format!("/comment/{}/edit", s.comment),
+        _ => format!("/admin/content/comments/{}/edit", s.comment),
+    };
+    let address = format!("/item/{}", s.shut);
+    let shown = (address.as_str(), "Merger with Acme");
+    let text = (address.as_str(), "Another text");
+    let mine = ("https://example.com/mine", "Mine");
+    let none = ("", "");
+    let my_link = json!({ "uri": mine.0, "title": mine.1 });
+    let renamed = json!({ "target_item": s.shut, "title": text.1 });
+    let mut wrong = Vec::new();
+    let post = async |sent: &str, (see, title): (&str, &str)| {
+        let pairs = [
+            ("body", "said"),
+            ("see", see),
+            ("see_title", title),
+            ("status", "1"),
+        ];
+        let request = Request::post(&path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+            .body(Body::from(encoded(sent.to_string(), &pairs)))
+            .unwrap();
+        let status = send(app, &s.cookies, request).await.status;
+        (status, s.fields(app).await["see"].clone())
+    };
+    for later in [1, 0] {
+        for (first, then, expected) in [
+            (mine, shown, &my_link),
+            (none, shown, &Value::Null),
+            (text, shown, &renamed),
+            (mine, text, &renamed),
+            (none, text, &renamed),
+        ] {
+            s.publish(app, 1).await;
+            s.hold(app, json!({ "see": s.link })).await;
+            let html = page(app, &s.cookies, &path).await;
+            let drawn = common::form_fields(&html, form);
+            assert_eq!(post(&drawn, first).await.0, StatusCode::SEE_OTHER);
+            s.publish(app, later).await;
+            let spent = post(&drawn, then).await.0;
+            assert_eq!(spent, StatusCode::BAD_REQUEST, "{form}");
+            let html = page(app, &s.cookies, &path).await;
+            let again = renewed(&drawn, &tokens_in(&html)[0]);
+            let (status, now) = post(&again, then).await;
+            if status != StatusCode::SEE_OTHER || now != *expected {
+                wrong.push(format!(
+                    "{form}, {later}, {first:?} then {then:?}: {status} {now}"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// What an edit form showed counts for its own comment alone: posted to another one, it
+/// changes no field there, so no link to an item hidden or gone gets there.
+#[test]
+fn an_edit_form_posted_to_another_comment_gives_it_no_link() {
     run_test(async {
         let app = shared_app().await;
         let more = ["administer comments", "access administration"];
         let s = Linked::new(app, json!([]), &more).await;
+        let host: Uuid = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+            .bind(s.comment)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let other = Linked {
+            comments: s.comments.clone(),
+            cookies: s.cookies.clone(),
+            link: s.link.clone(),
+            comment: common::comments::Seed::new(host, s.who, "other")
+                .store(&app.db)
+                .await,
+            ..s
+        };
         let address = format!("/item/{}", s.shut);
-        let newer = json!({ "uri": "https://example.com/", "title": "Newer" });
-        let mut wrong = Vec::new();
-        for (path, form) in [
-            (format!("/comment/{}/edit", s.comment), "comment_edit"),
-            (
-                format!("/admin/content/comments/{}/edit", s.comment),
-                "comment_edit_form",
-            ),
+        s.hold(app, json!({ "see": s.link })).await;
+        s.publish(app, 1).await;
+        let mut forms = Vec::new();
+        for (before, after, form) in [
+            ("/comment", "edit", "comment_edit"),
+            ("/admin/content/comments", "edit", "comment_edit_form"),
         ] {
-            let draw = async || {
-                s.publish(app, 1).await;
-                s.hold(app, json!({ "see": s.link })).await;
-                common::form_fields(&page(app, &s.cookies, &path).await, form)
-            };
-            let save = async |drawn: &str, see: &str, title: &str| {
+            let html = page(app, &s.cookies, &format!("{before}/{}/{after}", s.comment)).await;
+            assert!(html.contains(&s.shut.to_string()), "{html}");
+            let to = format!("{before}/{}/{after}", other.comment);
+            forms.push((to, form, common::form_fields(&html, form)));
+        }
+        let mut wrong = Vec::new();
+        for now in ["hidden", "gone"] {
+            if now == "hidden" {
+                s.publish(app, 0).await;
+            } else {
+                let gone = app.state.items().delete(s.shut, &admin()).await.unwrap();
+                assert!(gone);
+            }
+            for (to, form, drawn) in &forms {
+                other.hold(app, json!({})).await;
+                let html = page(app, &s.cookies, to).await;
+                let sent = renewed(drawn, &tokens_in(&html)[0]);
                 let pairs = [
-                    ("body", "said"),
-                    ("see", see),
-                    ("see_title", title),
+                    ("body", "again"),
+                    ("see", address.as_str()),
+                    ("see_title", "Another text"),
                     ("status", "1"),
                 ];
-                let html = page(app, &s.cookies, &path).await;
-                let request = Request::post(&path)
+                let request = Request::post(to)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .header("x-forwarded-for", common::test_ip_for(&s.cookies))
-                    .body(Body::from(encoded(renewed(drawn, &html, form), &pairs)))
+                    .body(Body::from(encoded(sent, &pairs)))
                     .unwrap();
-                let answer = send(app, &s.cookies, request).await;
-                assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
-                s.fields(app).await["see"].clone()
-            };
-            let mine = ("https://example.com/mine", "Mine");
-
-            // Another link, and back to the first.
-            let drawn = draw().await;
-            save(&drawn, mine.0, mine.1).await;
-            let back = save(&drawn, &address, "Merger with Acme").await;
-            if back["title"] != s.link["title"] {
-                wrong.push(format!("{form}, set again: {back}"));
-            }
-            assert_eq!(save(&drawn, "", "").await, Value::Null);
-            // Emptied, and back to the first.
-            let drawn = draw().await;
-            assert_eq!(save(&drawn, "", "").await, Value::Null);
-            let back = save(&drawn, &address, "Merger with Acme").await;
-            if back["title"] != s.link["title"] {
-                wrong.push(format!("{form}, set again after none: {back}"));
-            }
-            // The same page twice, with a save by somebody else between.
-            for (see, title) in [mine, ("", ""), (address.as_str(), "Another text")] {
-                let drawn = draw().await;
-                save(&drawn, see, title).await;
-                s.hold(app, json!({ "see": newer })).await;
-                let twice = save(&drawn, see, title).await;
-                if twice != newer {
-                    wrong.push(format!("{form}, {see} {title} twice: {twice}"));
-                }
-            }
-            // The item was hidden before the first of two.
-            let drawn = draw().await;
-            s.publish(app, 0).await;
-            for time in ["once", "twice"] {
-                let now = save(&drawn, &address, "Another text").await;
-                if now != json!({ "target_item": s.shut, "title": "Another text" }) {
-                    wrong.push(format!("{form}, hidden, {time}: {now}"));
+                let status = send(app, &s.cookies, request).await.status;
+                let holds = other.fields(app).await;
+                if status != StatusCode::SEE_OTHER
+                    || holds["body"]["value"] != json!("again")
+                    || holds.get("see").is_some()
+                {
+                    wrong.push(format!("{form}, {now}: {status} {holds}"));
                 }
             }
         }
@@ -4613,91 +4729,96 @@ fn no_answer_to_a_save_tells_of_a_hidden_link() {
 fn an_empty_link_is_answered_alike_with_a_hidden_link_and_without() {
     run_test(async {
         let app = shared_app().await;
-        let more = ["administer comments", "access administration"];
-        let s = Linked::new(app, json!([]), &more).await;
-        let raw = common::tool_token(app, s.who).await;
-        let uri = format!("/api/v1/comment/{}", s.comment);
-        let own = format!("/comment/{}/edit", s.comment);
-        let moderate = format!("/admin/content/comments/{}/edit", s.comment);
-        let empties = [
-            json!(null),
-            json!(""),
-            json!({}),
-            json!([]),
-            json!({ "uri": " " }),
-        ];
-        let mut told = Vec::new();
-        for required in [false, true] {
-            let types = app.state.content_types();
-            let done = types.update_field(&s.comments, "see", "See", required, 1);
-            done.await.expect("required or not");
-            // The forms have one way to leave a field empty.
-            let sent = empties
-                .iter()
-                .flat_map(|see| [("the API", see), ("the tool", see)])
-                .chain([
-                    ("the form", &empties[1]),
-                    ("the moderation form", &empties[1]),
-                ]);
-            for (door, see) in sent {
-                let mut two = Vec::new();
-                for held in [json!({ "see": s.link }), json!({})] {
-                    s.hold(app, held.clone()).await;
-                    let status = match door {
-                        "the API" => {
-                            let change = json!({ "fields": { "see": see, "note": "n" } });
-                            let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
-                            answer.status
-                        }
-                        "the tool" => {
-                            let body = json!({ "value": "said", "format": "plain_text" });
-                            let fields = json!({ "body": body, "see": see, "note": "n" });
-                            let input = json!({ "id": s.comment, "fields": fields });
-                            common::call_tool(app, &raw, "item_update", input).await.0
-                        }
-                        _ => {
-                            let (at, form) = match door {
-                                "the form" => (&own, "comment_edit"),
-                                _ => (&moderate, "comment_edit_form"),
-                            };
-                            let pairs = [
-                                ("body", "said"),
-                                ("note", "n"),
-                                ("see", ""),
-                                ("see_title", ""),
-                                ("status", "1"),
-                            ];
-                            submit(app, &s.cookies, at, form, at, &pairs).await.status
-                        }
-                    };
-                    let now = s.fields(app).await;
-                    let saved = now["note"] == json!("n") && now.get("see") == held.get("see");
-                    two.push((status, saved));
-                }
-                if two[0] != two[1] || !two[0].1 {
-                    told.push(format!("{door}, required {required}, {see}: {two:?}"));
-                }
-            }
-            // A new comment is asked for a field that has to be filled in.
-            let host: Uuid = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
-                .bind(s.comment)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-            let new = format!("/api/v1/item/{host}/comments");
-            for see in &empties {
-                let sent = json!({ "body": "new", "fields": { "see": see } });
-                let answer = send_json(app, &s.cookies, "POST", &new, &sent).await;
-                if answer.status.is_success() == required {
-                    told.push(format!(
-                        "new, required {required}, {see}: {}",
-                        answer.status
-                    ));
-                }
-            }
-        }
+        let (free, required) = tokio::join!(empty_links(app, false), empty_links(app, true));
+        let told = [free, required].concat();
         assert!(told.is_empty(), "{told:#?}");
     });
+}
+
+/// Where an empty value for a link that is `required` or not is answered wrongly.
+async fn empty_links(app: &TestApp, required: bool) -> Vec<String> {
+    let more = ["administer comments", "access administration"];
+    let s = Linked::new(app, json!([]), &more).await;
+    let raw = common::tool_token(app, s.who).await;
+    let uri = format!("/api/v1/comment/{}", s.comment);
+    let own = format!("/comment/{}/edit", s.comment);
+    let moderate = format!("/admin/content/comments/{}/edit", s.comment);
+    let empties = [
+        json!(null),
+        json!(""),
+        json!({}),
+        json!([]),
+        json!({ "uri": " " }),
+    ];
+    let mut told = Vec::new();
+    let types = app.state.content_types();
+    let done = types.update_field(&s.comments, "see", "See", required, 1);
+    done.await.expect("required or not");
+    // The forms have one way to leave a field empty.
+    let sent = empties
+        .iter()
+        .flat_map(|see| [("the API", see), ("the tool", see)])
+        .chain([
+            ("the form", &empties[1]),
+            ("the moderation form", &empties[1]),
+        ]);
+    for (door, see) in sent {
+        let mut two = Vec::new();
+        for held in [json!({ "see": s.link }), json!({})] {
+            s.hold(app, held.clone()).await;
+            let status = match door {
+                "the API" => {
+                    let change = json!({ "fields": { "see": see, "note": "n" } });
+                    let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
+                    answer.status
+                }
+                "the tool" => {
+                    let body = json!({ "value": "said", "format": "plain_text" });
+                    let fields = json!({ "body": body, "see": see, "note": "n" });
+                    let input = json!({ "id": s.comment, "fields": fields });
+                    common::call_tool(app, &raw, "item_update", input).await.0
+                }
+                _ => {
+                    let (at, form) = match door {
+                        "the form" => (&own, "comment_edit"),
+                        _ => (&moderate, "comment_edit_form"),
+                    };
+                    let pairs = [
+                        ("body", "said"),
+                        ("note", "n"),
+                        ("see", ""),
+                        ("see_title", ""),
+                        ("status", "1"),
+                    ];
+                    submit(app, &s.cookies, at, form, at, &pairs).await.status
+                }
+            };
+            let now = s.fields(app).await;
+            let saved = now["note"] == json!("n") && now.get("see") == held.get("see");
+            two.push((status, saved));
+        }
+        if two[0] != two[1] || !two[0].1 {
+            told.push(format!("{door}, required {required}, {see}: {two:?}"));
+        }
+    }
+    // A new comment is asked for a field that has to be filled in.
+    let host: Uuid = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+        .bind(s.comment)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let new = format!("/api/v1/item/{host}/comments");
+    for see in &empties {
+        let sent = json!({ "body": "new", "fields": { "see": see } });
+        let answer = send_json(app, &s.cookies, "POST", &new, &sent).await;
+        if answer.status.is_success() == required {
+            told.push(format!(
+                "new, required {required}, {see}: {}",
+                answer.status
+            ));
+        }
+    }
+    told
 }
 
 /// A link somebody else stores while a save waits for the comment stays, unless the
@@ -4707,85 +4828,96 @@ fn an_empty_link_is_answered_alike_with_a_hidden_link_and_without() {
 fn a_save_keeps_the_link_another_stores_meanwhile() {
     run_test(async {
         let app = shared_app().await;
-        let more = ["administer comments", "access administration"];
-        let s = Linked::new(app, json!([]), &more).await;
-        let raw = common::tool_token(app, s.who).await;
-        let uri = format!("/api/v1/comment/{}", s.comment);
-        let own = format!("/comment/{}/edit", s.comment);
-        let moderate = format!("/admin/content/comments/{}/edit", s.comment);
-        let newer = json!({ "uri": "https://example.com/", "title": "Newer" });
-        let mine = json!({ "uri": "https://example.com/mine", "title": "Mine" });
-        let body = json!({ "value": "said", "format": "plain_text" });
-        let mut lost = Vec::new();
-        for (held, status) in [
-            (json!({ "see": s.link }), 0),
-            (json!({}), 0),
-            (json!({ "see": s.link }), 1),
-        ] {
-            s.publish(app, status).await;
-            let mut sends = vec![None, Some(json!(null)), Some(mine.clone())];
-            if status == 1 {
-                sends.push(Some(s.link.clone()));
-            }
-            for door in ["the API", "the tool", "own", "moderation"] {
-                for see in &sends {
-                    // A form always sends its field.
-                    if see.is_none() && ["own", "moderation"].contains(&door) {
-                        continue;
-                    }
-                    s.hold(app, held.clone()).await;
-                    let save = async {
-                        let mut fields = json!({ "note": "n" });
-                        if let Some(see) = see {
-                            fields["see"] = see.clone();
-                        }
-                        match door {
-                            "the API" => {
-                                let change = json!({ "fields": fields });
-                                let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
-                                answer.status
-                            }
-                            "the tool" => {
-                                fields["body"] = body.clone();
-                                let input = json!({ "id": s.comment, "fields": fields });
-                                common::call_tool(app, &raw, "item_update", input).await.0
-                            }
-                            _ => {
-                                let (at, form) = match door {
-                                    "own" => (&own, "comment_edit"),
-                                    _ => (&moderate, "comment_edit_form"),
-                                };
-                                let see = fields["see"].clone();
-                                let address = match see["target_item"].as_str() {
-                                    Some(id) => format!("/item/{id}"),
-                                    None => see["uri"].as_str().unwrap_or_default().to_string(),
-                                };
-                                let pairs = [
-                                    ("body", "said"),
-                                    ("note", "n"),
-                                    ("see", &address),
-                                    ("see_title", see["title"].as_str().unwrap_or_default()),
-                                    ("status", "1"),
-                                ];
-                                submit(app, &s.cookies, at, form, at, &pairs).await.status
-                            }
-                        }
-                    };
-                    let answer = s.meanwhile(app, json!({ "see": newer }), save).await;
-                    let now = s.fields(app).await;
-                    let expected = if see.as_ref() == Some(&mine) {
-                        &mine
-                    } else {
-                        &newer
-                    };
-                    if now["see"] != *expected || now["note"] != json!("n") {
-                        lost.push(format!("{door}, {status}, {held}, {see:?}: {answer} {now}"));
-                    }
-                }
-            }
-        }
+        let (hidden, none, open) = tokio::join!(
+            saved_meanwhile(app, true, 0),
+            saved_meanwhile(app, false, 0),
+            saved_meanwhile(app, true, 1),
+        );
+        let lost = [hidden, none, open].concat();
         assert!(lost.is_empty(), "{lost:#?}");
     });
+}
+
+/// Where a link stored while a save waited is lost, the comment holding one or not, to an
+/// item of `status`.
+async fn saved_meanwhile(app: &TestApp, holds: bool, status: i16) -> Vec<String> {
+    let more = ["administer comments", "access administration"];
+    let s = Linked::new(app, json!([]), &more).await;
+    let raw = common::tool_token(app, s.who).await;
+    let uri = format!("/api/v1/comment/{}", s.comment);
+    let own = format!("/comment/{}/edit", s.comment);
+    let moderate = format!("/admin/content/comments/{}/edit", s.comment);
+    let newer = json!({ "uri": "https://example.com/", "title": "Newer" });
+    let mine = json!({ "uri": "https://example.com/mine", "title": "Mine" });
+    let body = json!({ "value": "said", "format": "plain_text" });
+    let mut lost = Vec::new();
+    let held = if holds {
+        json!({ "see": s.link })
+    } else {
+        json!({})
+    };
+    s.publish(app, status).await;
+    let mut sends = vec![None, Some(json!(null)), Some(mine.clone())];
+    if status == 1 {
+        sends.push(Some(s.link.clone()));
+    }
+    for door in ["the API", "the tool", "own", "moderation"] {
+        for see in &sends {
+            // A form always sends its field.
+            if see.is_none() && ["own", "moderation"].contains(&door) {
+                continue;
+            }
+            s.hold(app, held.clone()).await;
+            let save = async {
+                let mut fields = json!({ "note": "n" });
+                if let Some(see) = see {
+                    fields["see"] = see.clone();
+                }
+                match door {
+                    "the API" => {
+                        let change = json!({ "fields": fields });
+                        let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
+                        answer.status
+                    }
+                    "the tool" => {
+                        fields["body"] = body.clone();
+                        let input = json!({ "id": s.comment, "fields": fields });
+                        common::call_tool(app, &raw, "item_update", input).await.0
+                    }
+                    _ => {
+                        let (at, form) = match door {
+                            "own" => (&own, "comment_edit"),
+                            _ => (&moderate, "comment_edit_form"),
+                        };
+                        let see = fields["see"].clone();
+                        let address = match see["target_item"].as_str() {
+                            Some(id) => format!("/item/{id}"),
+                            None => see["uri"].as_str().unwrap_or_default().to_string(),
+                        };
+                        let pairs = [
+                            ("body", "said"),
+                            ("note", "n"),
+                            ("see", &address),
+                            ("see_title", see["title"].as_str().unwrap_or_default()),
+                            ("status", "1"),
+                        ];
+                        submit(app, &s.cookies, at, form, at, &pairs).await.status
+                    }
+                }
+            };
+            let answer = s.meanwhile(app, json!({ "see": newer }), save).await;
+            let now = s.fields(app).await;
+            let expected = if see.as_ref() == Some(&mine) {
+                &mine
+            } else {
+                &newer
+            };
+            if now["see"] != *expected || now["note"] != json!("n") {
+                lost.push(format!("{door}, {status}, {held}, {see:?}: {answer} {now}"));
+            }
+        }
+    }
+    lost
 }
 
 /// The rules across fields say nothing of a link stored while the save waited, which
