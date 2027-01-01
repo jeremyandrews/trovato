@@ -513,6 +513,12 @@ async fn a_translation_is_no_item_to_a_plugin() {
             .await
             .ok();
     });
+    // The app's start adds it, and no app has started yet when this test runs
+    // first on a fresh database.
+    sqlx::query("INSERT INTO language (id, label) VALUES ('it', 'Italian') ON CONFLICT DO NOTHING")
+        .execute(&pool)
+        .await
+        .expect("the language of the translation");
     let words = common::translate(&pool, id, "it", "Pagina tradotta", json!({})).await;
     let items = items_for(&pool);
 

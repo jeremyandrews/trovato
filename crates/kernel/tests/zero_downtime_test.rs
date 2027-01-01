@@ -16,6 +16,8 @@
 //!
 //! Requires Postgres and Redis; runs in CI.
 
+mod common;
+
 use std::net::TcpListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -372,15 +374,15 @@ async fn applied_versions(pool: &PgPool) -> Option<i64> {
     )
 }
 
-/// The full kernel schema, migrated through the library, so a test about the
-/// server does not depend on `trovato migrate`.
-async fn migrated(db: &ScratchDb) {
+/// A scratch database with the full kernel schema and this release on record, for
+/// a test about the server, which then does not depend on `trovato migrate`.
+async fn migrated(label: &str) -> ScratchDb {
     use trovato_kernel::release::{ROLLBACK_FLOORS, VERSION, record};
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate the scratch database");
+    let db = common::migrated_db::migrated_scratch_db(label).await;
     let mut conn = db.pool().acquire().await.unwrap();
     record(&mut conn, VERSION, ROLLBACK_FLOORS).await.unwrap();
+    drop(conn);
+    db
 }
 
 /// Record a kernel migration this binary does not know, as a newer release's
@@ -898,9 +900,8 @@ async fn a_failed_migration_run_releases_the_lock() {
 /// table makes the run fail quickly and change nothing, while `0` waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_timeout_applies_to_the_migrations() {
-    let db = ScratchDb::create("bg10_lock_timeout").await;
+    let db = migrated("bg10_lock_timeout").await;
     let url = db.url();
-    migrated(&db).await;
     let before = applied_versions(db.pool()).await;
 
     // A long transaction holding the table every kernel run reads first.
@@ -1033,9 +1034,8 @@ async fn migrate_needs_no_redis() {
 /// those in `DISABLED_PLUGINS` or recorded as disabled. It records no status.
 #[tokio::test(flavor = "multi_thread")]
 async fn migrate_runs_only_the_plugins_serve_would_load() {
-    let db = ScratchDb::create("bg10_which_plugins").await;
+    let db = migrated("bg10_which_plugins").await;
     let url = db.url();
-    migrated(&db).await;
     let plugins = repo_root().join("plugins");
     let discovered = trovato_kernel::plugin::PluginRuntime::discover_plugins_in(&plugins).await;
     // Two auto-enabled plugins with migrations that nothing depends on, so
@@ -1148,9 +1148,8 @@ async fn a_dirty_or_edited_migration_is_refused_and_keeps_serve_not_ready() {
             "edited after it was applied",
         ),
     ] {
-        let db = ScratchDb::create(&format!("bg10_{label}")).await;
+        let db = migrated(&format!("bg10_{label}")).await;
         let url = db.url();
-        migrated(&db).await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE _sqlx_migrations {damage} \
              WHERE version = (SELECT max(version) FROM _sqlx_migrations)"
@@ -1282,8 +1281,7 @@ async fn a_newer_incompatible_plugin_migration_is_refused_everywhere() {
 /// incompatible, as `trovato migrate` does, and applies nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_plugin_migration_refuses_a_newer_incompatible_migration() {
-    let db = ScratchDb::create("bg10_plugin_incompat").await;
-    migrated(&db).await;
+    let db = migrated("bg10_plugin_incompat").await;
     let discovered =
         trovato_kernel::plugin::PluginRuntime::discover_plugins_in(&repo_root().join("plugins"))
             .await;
@@ -1401,9 +1399,8 @@ async fn serve_waits_for_pending_migrations_without_changing_the_schema() {
 /// ready, as kernel ones do, and it applies none of them itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_waits_for_pending_plugin_migrations() {
-    let db = ScratchDb::create("bg10_wait_plugins").await;
+    let db = migrated("bg10_wait_plugins").await;
     let url = db.url();
-    migrated(&db).await;
     let plugins = repo_root().join("plugins");
     let plugins_dir = plugins.to_str().unwrap();
 
@@ -1499,9 +1496,8 @@ async fn serve_waits_while_postgres_is_unreachable() {
 /// and off (the previous image redeployed on Kubernetes).
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_without_newest_migration_serves_on_newer_schema() {
-    let db = ScratchDb::create("bg10_newer").await;
+    let db = migrated("bg10_newer").await;
     let url = db.url();
-    migrated(&db).await;
     add_unknown_migration(db.pool(), "add item summary column").await;
     add_release(db.pool(), "999.0.0", false).await;
 
@@ -1528,9 +1524,8 @@ async fn binary_without_newest_migration_serves_on_newer_schema() {
 /// the old code cannot use.
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_refuses_a_newer_incompatible_migration() {
-    let db = ScratchDb::create("bg10_incompat").await;
+    let db = migrated("bg10_incompat").await;
     let url = db.url();
-    migrated(&db).await;
     add_unknown_migration(db.pool(), "incompatible drop item legacy").await;
 
     // With `MIGRATE_ON_START` on, as on a single server, it refuses to start,
@@ -1720,9 +1715,8 @@ async fn a_run_is_recorded_only_once_it_is_complete() {
 /// waits until `trovato migrate` has recorded it, and with it its floor.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_waits_for_its_release_with_nothing_pending() {
-    let db = ScratchDb::create("b552_wait").await;
+    let db = migrated("b552_wait").await;
     let url = db.url();
-    migrated(&db).await;
     sqlx::query("UPDATE trovato_release SET version = $1")
         .bind(trovato_kernel::release::PREVIOUS_RELEASE)
         .execute(db.pool())
@@ -1775,9 +1769,8 @@ async fn a_run_records_the_floors_it_skipped_over() {
 /// release itself does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binary_below_the_rollback_floor_is_not_ready() {
-    let db = ScratchDb::create("b552_floor").await;
+    let db = migrated("b552_floor").await;
     let url = db.url();
-    migrated(&db).await;
     add_release(db.pool(), trovato_kernel::release::VERSION, true).await;
     add_release(db.pool(), "999.0.0", true).await;
     // A later release that is no floor does not lift it.
@@ -1872,8 +1865,7 @@ fn through_proxy(url: &str, proxy_port: u16) -> (String, String) {
 /// rotation (readiness) without Kubernetes restarting it (liveness).
 #[tokio::test(flavor = "multi_thread")]
 async fn liveness_survives_postgres_going_away_and_readiness_does_not() {
-    let db = ScratchDb::create("bg10_pgdown").await;
-    migrated(&db).await;
+    let db = migrated("bg10_pgdown").await;
 
     let (upstream, _) = through_proxy(&db.url(), 0);
     let proxy = PgProxy::start(upstream).await;
@@ -1902,8 +1894,7 @@ async fn liveness_survives_postgres_going_away_and_readiness_does_not() {
 /// other storage settings leaves the site's files alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_records_the_file_store_it_uses() {
-    let db = ScratchDb::create("file_store").await;
-    migrated(&db).await;
+    let db = migrated("file_store").await;
     let mut server = Server::start(&this_bin(), &db.url(), &[]).await;
     server
         .wait_for("/health/ready", 200, Duration::from_secs(60))
@@ -1922,8 +1913,7 @@ async fn a_server_records_the_file_store_it_uses() {
 /// on the box) or to a caller with the configured token.
 #[tokio::test(flavor = "multi_thread")]
 async fn anonymous_health_reveals_no_pool_statistics() {
-    let db = ScratchDb::create("bg10_leak").await;
-    migrated(&db).await;
+    let db = migrated("bg10_leak").await;
     let token = "health-token-for-the-zero-downtime-test";
     let mut server = Server::start(&this_bin(), &db.url(), &[("HEALTH_TOKEN", token)]).await;
     server
@@ -2005,8 +1995,7 @@ async fn anonymous_health_reveals_no_pool_statistics() {
 /// `page` bucket allows in a minute all answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn probes_are_not_rate_limited() {
-    let db = ScratchDb::create("bg10_probe_rl").await;
-    migrated(&db).await;
+    let db = migrated("bg10_probe_rl").await;
     let mut server = Server::start(
         &this_bin(),
         &db.url(),
@@ -2071,8 +2060,7 @@ async fn probes_are_not_rate_limited() {
 /// period, and a request already in flight still gets its answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_turns_readiness_off_and_finishes_in_flight_requests() {
-    let db = ScratchDb::create("bg10_drain").await;
-    migrated(&db).await;
+    let db = migrated("bg10_drain").await;
     let mut server = Server::start(
         &this_bin(),
         &db.url(),
@@ -2160,8 +2148,7 @@ async fn sigterm_turns_readiness_off_and_finishes_in_flight_requests() {
 /// a developer's server stops at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_does_not_drain() {
-    let db = ScratchDb::create("bg10_sigint").await;
-    migrated(&db).await;
+    let db = migrated("bg10_sigint").await;
     let mut server = Server::start(&this_bin(), &db.url(), &[("SHUTDOWN_DRAIN_SECS", "10")]).await;
     server
         .wait_for("/health/ready", 200, Duration::from_secs(60))
@@ -2176,8 +2163,7 @@ async fn sigint_does_not_drain() {
 /// instead of waiting for SIGKILL.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_never_finishes_is_cut_off_after_the_drain() {
-    let db = ScratchDb::create("bg10_cutoff").await;
-    migrated(&db).await;
+    let db = migrated("bg10_cutoff").await;
     let mut server = Server::start(
         &this_bin(),
         &db.url(),
@@ -2227,8 +2213,7 @@ async fn a_request_that_never_finishes_is_cut_off_after_the_drain() {
 /// `SHUTDOWN_TIMEOUT_SECS` does not cut it off.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_drain_in_flight_requests_are_not_cut_off() {
-    let db = ScratchDb::create("bg10_nodrain").await;
-    migrated(&db).await;
+    let db = migrated("bg10_nodrain").await;
     let mut server = Server::start(
         &this_bin(),
         &db.url(),
@@ -2863,8 +2848,7 @@ async fn migrate_behind_a_reader(
     label: &str,
     migrate_args: &[&str],
 ) -> (ScratchDb, PgConnection, Child, TempDir, TempDir) {
-    let db = ScratchDb::create(label).await;
-    migrated(&db).await;
+    let db = migrated(label).await;
     sqlx::query("CREATE TABLE thing (x INT)")
         .execute(db.pool())
         .await
@@ -3302,8 +3286,7 @@ async fn a_kernel_migration_out_of_attempts_names_its_blocker_and_is_not_recorde
 /// plugins' migrations are counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_plugin_gets_its_own_attempts() {
-    let db = ScratchDb::create("b551_plugin_attempts").await;
-    migrated(&db).await;
+    let db = migrated("b551_plugin_attempts").await;
     sqlx::raw_sql(BLOCKED_ONCE_SETUP)
         .execute(db.pool())
         .await
