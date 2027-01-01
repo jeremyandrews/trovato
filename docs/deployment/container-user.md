@@ -119,11 +119,18 @@ pass their group on:
    ```
 
 2. When all of them have restarted, and while they serve, run this as root on the
-   shared volume, in the way of the section above (on Kubernetes the same Job with
-   this as its command, and no `kubectl scale`):
+   shared volume, in the way of the section above:
 
    ```sh
    find /shared -type d -exec chown 10001:10001 {} \; -exec chmod g+rwxs {} \;
+   ```
+
+   On Kubernetes that is the same Job, without the `kubectl scale`, and with this
+   command:
+
+   ```yaml
+   command: ["find", "/shared", "-type", "d", "-exec", "chown", "10001:10001", "{}", ";",
+             "-exec", "chmod", "g+rwxs", "{}", ";"]
    ```
 
 3. Roll out the new release, one server at a time. Old and new servers now read,
