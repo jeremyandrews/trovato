@@ -1237,11 +1237,13 @@ async fn added_fields(
 }
 
 /// The form elements of the `added` fields of a tag type, built by the item
-/// form's own `FormBuilder` ([`super::item_form::field_builder`]), so a
-/// reference shows its title and a Media field offers the media `user` may
-/// choose: what they may not see is left out, what they may not change is
-/// shown disabled. `item` is the tag item edited, `None` on the add form, and
-/// `posted` a submission shown again.
+/// form's own `FormBuilder` ([`super::item_form::field_builder`]), as the menu
+/// link form builds its own: a reference shows its title and a Media field
+/// lists the media `user` may choose and searches them, with no upload (the
+/// tag form is not sent in parts). What they may not see is left out, what
+/// they may not change is shown disabled. `item` is the tag item edited, `None`
+/// on the add form, `posted` a submission shown again and `action` where the
+/// form posts. With them, what the Media fields list, for the form's state.
 async fn added_elements(
     state: &AppState,
     session: &Session,
@@ -1249,23 +1251,14 @@ async fn added_elements(
     added: &trovato_sdk::types::ContentTypeDefinition,
     item: Option<&crate::models::Item>,
     posted: Option<&PostedForm>,
-) -> anyhow::Result<Vec<(String, FormElement)>> {
-    let builder =
-        super::item_form::field_builder(state, session, user, added, item, posted, None).await?;
-    let built = match item {
-        Some(item) => builder.build_edit_form(item, ""),
-        None => builder.build_add_form(""),
-    };
-    // The item form's own controls are the tag form's to give, or not.
-    Ok(built
-        .elements
+    action: &str,
+) -> anyhow::Result<(Vec<(String, FormElement)>, super::item_media::FormMedia)> {
+    let (builder, media) =
+        super::item_form::field_builder(state, session, user, added, item, posted, None, action)
+            .await?;
+    let inputs = builder.without_media_uploads().field_inputs(item);
+    let elements = inputs
         .into_iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "title" | "status" | "_status_rendered" | "log" | "op"
-            )
-        })
         .map(|(name, mut element)| {
             element.weight = element.weight.saturating_add(ADDED_FIELDS_WEIGHT);
             // "Add another" asks the item form's own route for the next
@@ -1280,7 +1273,8 @@ async fn added_elements(
             }
             (name, element)
         })
-        .collect())
+        .collect();
+    Ok((elements, media))
 }
 
 /// The values of the `added` fields a submission of the tag form holds,
@@ -1305,6 +1299,36 @@ fn added_values(
         state.field_kinds(),
     )?;
     Ok(tag_kind::extra_fields(&serde_json::Value::Object(fields)))
+}
+
+/// Whether `posted` asks to search a Media field of the tag's added fields
+/// ([`super::item_media::searches`]), so that the form is shown again with
+/// what was found and nothing is saved or judged yet. `tag_id` is the tag
+/// edited, `None` on the add form. `Err` holds the answer to a form whose
+/// token is refused or whose tag type cannot be read.
+async fn media_search(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    category: &Category,
+    tag_id: Option<uuid::Uuid>,
+    posted: &PostedForm,
+) -> Result<bool, Response> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
+        render_server_error("Failed to load the tag.")
+    };
+    let Some(added) = added_fields(state, category).await.map_err(&failed)? else {
+        return Ok(false);
+    };
+    let item = match tag_id {
+        Some(id) => state.items().load(id).await.map_err(&failed)?,
+        None => None,
+    };
+    let viewer = super::helpers::user_context_for(state, user).await;
+    super::item_media::searches(state, session, &viewer, &added, item.as_ref(), posted)
+        .await
+        .map_err(|_| render_error("Invalid or expired form token. Please try again."))
 }
 
 /// The form errors for a tag write refused for a reason the person at the
@@ -1401,26 +1425,50 @@ async fn render_term_form(
                 },
                 None => None,
             };
-            match added_elements(state, session, &viewer, &added, item.as_ref(), posted).await {
-                Ok(elements) => elements,
+            let built = added_elements(
+                state,
+                session,
+                &viewer,
+                &added,
+                item.as_ref(),
+                posted,
+                &action,
+            );
+            match built.await {
+                Ok((elements, media)) => Some((added.machine_name.clone(), elements, media)),
                 Err(e) => {
                     tracing::error!(error = %e, "failed to build the tag's fields");
                     return render_server_error("Failed to load the tag.");
                 }
             }
         }
-        Ok(None) => Vec::new(),
+        Ok(None) => None,
         Err(e) => {
             tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
             return render_server_error("Failed to load the tag.");
         }
     };
     let cancel = cancel_link(state, user, &action, &urls.list).await;
+    let (added, media) = match added {
+        Some((tag_type, elements, media)) => (elements, Some((tag_type, media))),
+        None => (Vec::new(), None),
+    };
     let mut form = term_form(&action, values, parents, added, tag_id.is_some(), cancel);
     if let Some(posted) = posted {
         super::item_form::redisplay(&mut form, posted);
     }
-    let form_html = match admin_form::render(state, session, user, form, errors).await {
+    // A form of a tag's added fields keeps whose fields they are, and what its
+    // Media fields list, for their search.
+    let rendered = match &media {
+        Some((tag_type, media)) => {
+            admin_form::render_for_item(
+                state, session, &viewer, form, tag_type, tag_id, media, errors,
+            )
+            .await
+        }
+        None => admin_form::render(state, session, user, form, errors).await,
+    };
+    let form_html = match rendered {
         Ok(html) => html,
         Err(response) => return response,
     };
@@ -1500,6 +1548,11 @@ pub(crate) async fn term_add_submit(
             .await
         }
     };
+    match media_search(state, session, &user, category, None, &posted).await {
+        Ok(false) => {}
+        Ok(true) => return again(Vec::new()).await,
+        Err(response) => return response,
+    }
 
     // Normalize slug: empty string → None, otherwise validate.
     let slug = Some(values.slug.clone()).filter(|s| !s.is_empty());
@@ -1708,6 +1761,11 @@ pub(crate) async fn term_edit_submit(
             .await
         }
     };
+    match media_search(state, session, &user, category, Some(tag_id), &posted).await {
+        Ok(false) => {}
+        Ok(true) => return again(Vec::new()).await,
+        Err(response) => return response,
+    }
 
     // An empty slug clears it; a value is checked.
     let slug_value = values.slug.as_str();

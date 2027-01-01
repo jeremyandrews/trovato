@@ -1870,24 +1870,51 @@ fn a_tag_form_offers_the_media_of_a_media_field_and_saves_the_choice() {
         let (_, cookies) = common::owned_login(app, "bg15kt", true).await;
         let url = format!("/admin/structure/categories/{category}/tags/add");
         let html = page(app, &url, &cookies).await;
-        let id = picture.id.to_string();
+        let form = common::form_in(&html, "category_tag_form").expect("the tag form");
         assert!(
-            choices(&html, "field_cover").iter().any(|c| c.value == id),
-            "the picture is offered: {html}"
+            !form.contains(r#"type="file""#),
+            "the tag form is not sent in parts, so it offers no upload: {form}"
+        );
+        let label = own("Covered");
+        let id = picture.id.to_string();
+        // "Find media" shows the form again with what it found, saving nothing.
+        let (status, _, found) = submit(
+            app,
+            &url,
+            &cookies,
+            &html,
+            &[
+                ("label", label.as_str()),
+                ("weight", "0"),
+                ("field_cover--words", &picture.name),
+                ("field_cover--find", ""),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert!(!exists(app, &label).await, "a search saves nothing");
+        assert!(
+            choices(&found, "field_cover").iter().any(|c| c.value == id),
+            "the picture is offered: {found}"
         );
         let (status, _, body) = submit(
             app,
             &url,
             &cookies,
-            &html,
-            &[("label", "Covered"), ("weight", "0"), ("field_cover", &id)],
+            &found,
+            &[
+                ("label", label.as_str()),
+                ("weight", "0"),
+                ("field_cover", &id),
+            ],
         )
         .await;
         assert!(status.is_redirection(), "{status} {body}");
         let tag: Uuid = sqlx::query_scalar(
-            "SELECT id FROM item WHERE category_id = $1 AND title = 'Covered' AND kind = 2",
+            "SELECT id FROM item WHERE category_id = $1 AND title = $2 AND kind = 2",
         )
         .bind(&category)
+        .bind(&label)
         .fetch_one(&app.db)
         .await
         .expect("the tag item");

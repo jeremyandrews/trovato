@@ -282,6 +282,15 @@ impl FormBuilder {
         self
     }
 
+    /// Offer no upload on the `Media` fields, for a form that is not sent in
+    /// parts: each still lists its media and searches them.
+    pub fn without_media_uploads(mut self) -> Self {
+        for widget in self.media.values_mut() {
+            widget.upload = None;
+        }
+        self
+    }
+
     /// Show at least this many slots of each multi value field, by field name,
     /// up to its cardinality: a form shown again keeps the values a script made
     /// room for.
