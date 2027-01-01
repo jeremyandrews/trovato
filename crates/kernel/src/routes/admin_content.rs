@@ -1390,10 +1390,6 @@ async fn edit_content_form(
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };
-    // A media item is edited on its own page, with its uses below the form.
-    if item.kind == crate::content::kind::MEDIA_CODE {
-        return Redirect::to(&Place::Media.edit(item_id)).into_response();
-    }
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
