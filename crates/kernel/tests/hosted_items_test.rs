@@ -153,6 +153,31 @@ impl Site {
         id
     }
 
+    /// A link of the main menu to `path`, on Live, removed when the test ends.
+    async fn link(&self, path: &str, title: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        let db = self.db().clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await
+                .expect("remove the link");
+        });
+        let tenant = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        common::menu_links::put(
+            self.db(),
+            &[common::menu_links::Link {
+                id,
+                created: 100,
+                changed: 100,
+                ..common::menu_links::Link::new(tenant, "main", path, title)
+            }],
+        )
+        .await;
+        id
+    }
+
     /// A translation of `original` with two versions, the second current.
     async fn words(&self, original: Uuid, language: &str, refers_to: Option<Uuid>) -> Uuid {
         let id = Uuid::now_v7();
@@ -708,6 +733,56 @@ fn a_published_deletion_that_is_undone_loses_no_version() {
         assert_eq!(words_of(db, page).await, json!([]));
         site.undo_clean(again).await;
         assert_eq!(words_of(db, page).await, before);
+    });
+}
+
+/// A link that a publish deletes, by itself or with the page it leads to, comes back with
+/// its translations when the publish is undone, every version of them.
+#[test]
+fn a_link_comes_back_with_its_translations() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let page = site.item(LIVE_STAGE_ID, "Page").await;
+        let with_page = site.link(&format!("/item/{page}"), "Page").await;
+        let apart = site.link("/user/login", "Sign in").await;
+        for item in [page, with_page, apart] {
+            site.words(item, "it", None).await;
+            site.words(item, "he", None).await;
+        }
+        let words = async || {
+            let (page, link) = (words_of(db, page).await, words_of(db, with_page).await);
+            (page, link, words_of(db, apart).await)
+        };
+        let before = words().await;
+        assert_eq!(before.1.as_array().unwrap().len(), 2);
+
+        let stage = site.stage().await;
+        site.delete_on(stage, page, now() + 60).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, 'menu_link', $2, $3)",
+        )
+        .bind(stage)
+        .bind(apart.to_string())
+        .bind(now() + 60)
+        .execute(db)
+        .await
+        .expect("record the link's deletion");
+        let published = site.publish(stage).await;
+        let none = || json!([]);
+        assert_eq!(words().await, (none(), none(), none()));
+
+        let undone = site.undo_clean(published).await;
+        assert_eq!(words().await, before);
+        for link in [with_page, apart] {
+            assert_eq!(stages_of_words(db, link).await, [LIVE_STAGE_ID]);
+        }
+        // And round again.
+        let again = site.undo_clean(undone).await;
+        assert_eq!(words().await, (none(), none(), none()));
+        site.undo_clean(again).await;
+        assert_eq!(words().await, before);
     });
 }
 

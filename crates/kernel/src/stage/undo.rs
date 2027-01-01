@@ -523,7 +523,6 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's published revisions")?;
-            let translation_items = super::hosted::keep(conn, id).await?;
             // An alias or menu link this publish also deletes by its own
             // record is kept by that record, not twice.
             let explicit = |entity: &str| -> Vec<Uuid> {
@@ -568,6 +567,16 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's menu links")?;
+            // Its translations, and those of these links, which go with them.
+            let mut originals = link_ids;
+            originals.push(id);
+            let (translation_items, menu_link_translations): (Vec<Value>, Vec<Value>) =
+                super::hosted::keep(conn, &originals)
+                    .await?
+                    .into_iter()
+                    .partition(|kept| {
+                        kept.get("row").and_then(|row| uuid_at(row, "host_id")) == Some(id)
+                    });
             // The items whose references to it go with it: their rows are
             // written again when it comes back.
             let referenced_by: Vec<Uuid> = sqlx::query_scalar(
@@ -588,6 +597,7 @@ pub(crate) async fn deletion_before(
                 "translation_items": translation_items,
                 "aliases": aliases,
                 "menu_links": menu_links,
+                "menu_link_translations": menu_link_translations,
                 "referenced_by": referenced_by,
             }))
         }
@@ -597,7 +607,14 @@ pub(crate) async fn deletion_before(
         }
         (MENU_LINK, Some(id)) => {
             let row = row_json(conn, Table::MenuLink, id).await?;
-            Some(json!({ "change": "deleted", "entity": MENU_LINK, "title": d.label, "row": row }))
+            let translation_items = super::hosted::keep(conn, &[id]).await?;
+            Some(json!({
+                "change": "deleted",
+                "entity": MENU_LINK,
+                "title": d.label,
+                "row": row,
+                "translation_items": translation_items,
+            }))
         }
         // A record of a kind the publish only discards changed nothing on
         // Live: there is nothing to put back.
@@ -937,9 +954,26 @@ async fn insert_links(
     Ok(())
 }
 
+/// The title `before` says the deleted thing had.
+fn title_of(before: &Value) -> &str {
+    before
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The list `field` of `before`, empty in a record made before there was one.
+fn kept_list<'a>(before: &'a Value, field: &str) -> &'a [Value] {
+    before
+        .get(field)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
 /// Put back what a deletion took from Live, with original ids, on the undo
 /// stage: an item with its revisions and its translations with theirs, and the
-/// aliases and menu links its delete removed; or the alias or menu link row.
+/// aliases and menu links its delete removed; or the alias or menu link row, with the
+/// translations of each link.
 pub(crate) async fn restore_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -954,7 +988,11 @@ pub(crate) async fn restore_deletion(
         (Some(ITEM), Some(row)) => restore_item_row(conn, target, before, row).await,
         (Some(URL_ALIAS), Some(row)) => insert_row(conn, target, Table::UrlAlias, row).await,
         (Some(MENU_LINK), Some(row)) => {
-            insert_links(conn, target, std::slice::from_ref(row), None).await
+            let translations = kept_list(before, "translation_items");
+            super::hosted::refuse_unless_restorable(conn, title_of(before), translations, &[])
+                .await?;
+            insert_links(conn, target, std::slice::from_ref(row), None).await?;
+            super::hosted::restore(conn, target, MENU_LINK, translations).await
         }
         _ => Ok(()),
     }
@@ -1005,24 +1043,16 @@ async fn restore_item_row(
         return Err(refused(format!(
             "The deleted item \u{201c}{}\u{201d} exists again, so this publish cannot be undone. \
              Nothing was changed.",
-            before
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
+            title_of(before)
         )));
     }
-    let translations = before
-        .get("translation_items")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+    let translations = kept_list(before, "translation_items");
+    let of_links = kept_list(before, "menu_link_translations");
     let rows = super::hosted::rows_of_an_older_record(before, translations);
     super::hosted::refuse_unless_restorable(
         conn,
-        before
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        translations,
+        title_of(before),
+        &[translations, of_links].concat(),
         &rows,
     )
     .await?;
@@ -1128,7 +1158,8 @@ async fn restore_item_row(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    insert_links(conn, target, &links, Some(id)).await
+    insert_links(conn, target, &links, Some(id)).await?;
+    super::hosted::restore(conn, target, MENU_LINK, of_links).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1708,8 +1739,10 @@ fn scrub_user(undo: &mut Value, user: Uuid, replacement: Uuid) {
                 object.insert("author_id".to_string(), json!(replacement));
             }
         }
-        if let Some(kept) = before.get_mut("translation_items") {
-            super::hosted::scrub_user(kept, &user_text, replacement);
+        for translations in ["translation_items", "menu_link_translations"] {
+            if let Some(kept) = before.get_mut(translations) {
+                super::hosted::scrub_user(kept, &user_text, replacement);
+            }
         }
     }
 }
@@ -1775,15 +1808,17 @@ mod tests {
     fn an_erased_translator_leaves_the_words_and_not_the_name() {
         let (user, other) = (Uuid::from_u128(7), Uuid::from_u128(8));
         let kept = |row: Uuid, first: Uuid| {
+            let words = json!([{
+                    "row": { "title": "Il casale", "author_id": row },
+                    "revisions": [{ "title": "Casale", "author_id": first },
+                                  { "title": "Il casale", "author_id": other }],
+                    "published": [] }]);
             json!([{ "kind": "deletions", "key": "a", "before": {
                 "change": "deleted", "entity": "item",
                 "row": { "id": Uuid::from_u128(1), "author_id": other },
                 "revisions": [{ "author_id": other }],
-                "translation_items": [{
-                    "row": { "title": "Il casale", "author_id": row },
-                    "revisions": [{ "title": "Casale", "author_id": first },
-                                  { "title": "Il casale", "author_id": other }],
-                    "published": [] }] } }])
+                "translation_items": words.clone(),
+                "menu_link_translations": words } }])
         };
         let mut undo = kept(user, user);
         scrub_user(&mut undo, user, Uuid::nil());
