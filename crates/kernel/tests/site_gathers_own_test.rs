@@ -45,6 +45,11 @@ const PASSWORD: &str = "test-password-123";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// Which plugins a site runs is one record per process, which every server in it
+/// reads from its own database (`plugin::site_plugins`). The test that starts servers
+/// on another database and the one that switches a plugin take turns.
+static SITE_PLUGINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -822,6 +827,7 @@ fn putting_back_refuses_an_address_taken_since() {
 fn a_copy_of_a_plugins_gather_goes_and_comes_with_the_plugin() {
     run_test(async {
         const PLUGIN: &str = "s7_probe_plugin";
+        let _turn = SITE_PLUGINS.lock().await;
         let site = seed_site("s7plug").await;
         trovato_kernel::plugin::status::install_plugin(&app().db, PLUGIN, "1.0.0")
             .await
@@ -1123,6 +1129,7 @@ fn a_fields_screens_tell_nothing_of_another_sites_gather() {
 #[test]
 fn a_change_reaches_the_other_servers_and_one_sites_caches_alone() {
     run_test(async {
+        let _turn = SITE_PLUGINS.lock().await;
         let db = common::migrated_db::migrated_scratch_file_copy("bg57s7_two").await;
         let (first, second) = (site_app_on(db.url()).await, site_app_on(db.url()).await);
         let mut sites = Vec::new();
@@ -1255,7 +1262,15 @@ fn a_change_reaches_the_other_servers_and_one_sites_caches_alone() {
             save_on(one, &label).await;
             heard(one, &label).await;
             drain().await;
-            let now = second.state.live_route_builds().snapshot();
+            // It builds just after it has read the change.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let now = loop {
+                let now = second.state.live_route_builds().snapshot();
+                if now.site(one) > builds.site(one) || std::time::Instant::now() > deadline {
+                    break now;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
             assert_eq!(now.full, builds.full, "every router was built again");
             assert!(now.site(one) > builds.site(one));
             assert_eq!(now.site(two), builds.site(two), "the other site's router");
