@@ -1235,13 +1235,11 @@ fn plan_target(
     }
 }
 
-/// Compound sections in weight order, each drawn as text and its data
-/// escaped for a section template.
+/// Compound sections in the order their editor shows them, each drawn as text and its
+/// data escaped for a section template.
 fn prepare_sections(sections: &[Value]) -> Vec<Section> {
-    let mut sorted = sections.to_vec();
-    sorted.sort_by_key(|s| s.get("weight").and_then(Value::as_i64).unwrap_or(0));
-    sorted
-        .iter()
+    crate::content::compound::in_order(sections)
+        .into_iter()
         .map(|section| {
             let section_type = section
                 .get("type")
@@ -1361,4 +1359,34 @@ pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
                 .map(|s| (s.name.clone(), s.cache_version())),
         )),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// As a form orders them: `compound`'s `sections_are_kept_in_the_order_of_their_weights`.
+    #[test]
+    fn sections_are_drawn_in_the_order_the_editor_shows_them() {
+        for (weights, order) in [
+            ([json!(5), json!(2), json!(9)], "BAC"),
+            ([json!(1), json!(1), json!(0)], "CAB"),
+            ([json!(3), Value::Null, json!(-1)], "CBA"),
+            ([json!(2.5), json!("2"), json!(1e12)], "BAC"),
+            ([json!("10"), json!("9"), json!(9.5)], "BCA"),
+        ] {
+            let all: Vec<Value> = ["A", "B", "C"]
+                .into_iter()
+                .zip(&weights)
+                .map(|(name, weight)| json!({ "type": name, "weight": weight }))
+                .collect();
+            let drawn: String = prepare_sections(&all)
+                .into_iter()
+                .map(|section| section.section_type)
+                .collect();
+            assert_eq!(drawn, order, "{weights:?}");
+        }
+    }
 }

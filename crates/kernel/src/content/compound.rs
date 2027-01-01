@@ -333,20 +333,57 @@ pub fn validate_required_fields(
     errors
 }
 
+/// The weight of `section` as the editor of sections reads it to sort them: 0 when it says
+/// none, and a number in text is one. What sorts sections sorts them by it.
+fn weight_of(section: &serde_json::Value) -> f64 {
+    let weight = section.get("weight");
+    let said = weight.and_then(|w| w.as_f64().or_else(|| w.as_str()?.trim().parse().ok()));
+    said.filter(|w| w.is_finite()).unwrap_or(0.0)
+}
+
+/// `sections` in the order the editor shows them, by weight, those of one weight as they
+/// came. A form that nobody changed posts them as they are stored, and a page draws them
+/// so.
+pub(crate) fn in_order(sections: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    let mut sorted: Vec<_> = sections.iter().collect();
+    sorted.sort_by(|a, b| weight_of(a).total_cmp(&weight_of(b)));
+    sorted
+}
+
+/// The sections of the posted value `parsed`, in their order, for the check. One without
+/// its data has none. `None` when something in it is no section, or it is no value of
+/// sections at all.
+fn read_sections(parsed: &serde_json::Value) -> Option<Vec<CompoundSection>> {
+    let Some(sections) = parsed.get("sections") else {
+        return (parsed.is_object() || parsed.is_null()).then(Vec::new);
+    };
+    let read = |(at, section): (usize, &serde_json::Value)| {
+        Some(CompoundSection {
+            section_type: section.get("type")?.as_str()?.to_string(),
+            weight: i32::try_from(at).ok()?,
+            data: match section.get("data") {
+                None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                Some(data) => data.clone(),
+            },
+        })
+    };
+    let sections = in_order(sections.as_array()?).into_iter();
+    sections.enumerate().map(read).collect()
+}
+
 /// Strip unexpected keys from compound section data, keeping only fields
-/// defined in the schema for each section type.
+/// defined in the schema for each section type. The sections are put in the order
+/// of their weights, which are then their places.
 fn sanitize_compound_sections(
     parsed: &serde_json::Value,
     field_def: &FieldDefinition,
 ) -> serde_json::Value {
     let section_schemas = parse_section_schemas(&field_def.settings);
 
-    let Some(sections) = parsed.get("sections").and_then(|s| s.as_array()) else {
-        return parsed.clone();
-    };
+    let sections = parsed.get("sections").and_then(|s| s.as_array());
 
-    let sanitized_sections: Vec<serde_json::Value> = sections
-        .iter()
+    let sanitized_sections: Vec<serde_json::Value> = in_order(sections.map_or(&[], Vec::as_slice))
+        .into_iter()
         .enumerate()
         .map(|(idx, section)| {
             let section_type = section.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -466,10 +503,10 @@ pub fn process_compound_fields(
 
         match serde_json::from_str::<serde_json::Value>(&s) {
             Ok(parsed) => {
-                let sections: Vec<CompoundSection> = parsed
-                    .get("sections")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
+                let Some(sections) = read_sections(&parsed) else {
+                    errors.push(format!("{}: invalid compound field data", field_def.label));
+                    continue;
+                };
 
                 if sections.len() > MAX_COMPOUND_SECTIONS {
                     errors.push(format!(
@@ -1054,6 +1091,85 @@ mod tests {
         assert_eq!(sections[0].get("weight").unwrap().as_i64().unwrap(), 0);
         assert_eq!(sections[1].get("weight").unwrap().as_i64().unwrap(), 1);
         assert_eq!(sections[2].get("weight").unwrap().as_i64().unwrap(), 2);
+    }
+
+    /// What `process_compound_fields` makes of `posted`, a value of a field of `text`
+    /// sections: the bodies with their weights, or what is wrong.
+    fn processed(posted: &serde_json::Value) -> Result<Vec<(String, i64)>, Vec<String>> {
+        let field = make_field_def(vec!["text"], None, None, vec![text_schema()]);
+        let name = field.field_name.clone();
+        let mut fields = serde_json::Map::new();
+        fields.insert(name.clone(), serde_json::json!(posted.to_string()));
+        let errors = process_compound_fields(&mut fields, &[field]);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let of = |section: &serde_json::Value| {
+            let body = section["data"]["body"].as_str().unwrap_or_default();
+            (body.to_string(), section["weight"].as_i64().unwrap())
+        };
+        let sections = fields[&name]["sections"].as_array().expect("sections");
+        Ok(sections.iter().map(of).collect())
+    }
+
+    /// A form posts sections nobody changed as they are stored, and they were shown in
+    /// the order of their weights.
+    #[test]
+    fn sections_are_kept_in_the_order_of_their_weights() {
+        let section = |body: &str, weight: serde_json::Value| serde_json::json!({ "type": "text", "weight": weight, "data": { "body": body } });
+        let none = serde_json::Value::Null;
+        for (weights, order) in [
+            ([5.into(), 2.into(), 9.into()], ["B", "A", "C"]),
+            ([1.into(), 1.into(), 0.into()], ["C", "A", "B"]),
+            ([3.into(), none, (-1).into()], ["C", "B", "A"]),
+            ([2.5.into(), "2".into(), 1e12.into()], ["B", "A", "C"]),
+        ] {
+            let all: Vec<_> = ["A", "B", "C"]
+                .into_iter()
+                .zip(weights.clone())
+                .map(|(body, weight)| section(body, weight))
+                .collect();
+            let kept = processed(&serde_json::json!({ "sections": all })).unwrap();
+            let expected: Vec<_> = order.into_iter().map(str::to_string).zip(0..).collect();
+            assert_eq!(kept, expected, "{weights:?}");
+        }
+    }
+
+    /// One that is stored without a weight or its data is read as one of weight 0 that
+    /// holds nothing, and the others are checked with it.
+    #[test]
+    fn a_section_without_a_weight_or_data_is_checked_with_the_others() {
+        let whole = serde_json::json!({ "type": "text", "data": { "body": "A" } });
+        let kept = processed(&serde_json::json!({ "sections": [whole.clone()] })).unwrap();
+        assert_eq!(kept, [("A".to_string(), 0)]);
+        for (broken, wrong) in [
+            (serde_json::json!({ "type": "text" }), "is required"),
+            (
+                serde_json::json!({ "type": "text", "weight": 3, "data": null }),
+                "is required",
+            ),
+            (
+                serde_json::json!({ "type": "none of them" }),
+                "unknown type",
+            ),
+            (serde_json::json!({ "data": {} }), "invalid"),
+            (serde_json::json!("text"), "invalid"),
+        ] {
+            let posted = serde_json::json!({ "sections": [whole.clone(), broken.clone()] });
+            let errors = processed(&posted).expect_err("nothing passes unchecked");
+            assert!(errors[0].contains(wrong), "{broken}: {errors:?}");
+        }
+        for unreadable in [
+            serde_json::json!({ "sections": "text" }),
+            serde_json::json!([{ "type": "text" }]),
+            serde_json::json!("text"),
+        ] {
+            let errors = processed(&unreadable).expect_err("nothing passes unchecked");
+            assert!(errors[0].contains("invalid"), "{unreadable}: {errors:?}");
+        }
+        for nothing in [serde_json::json!({}), serde_json::json!({ "sections": [] })] {
+            assert_eq!(processed(&nothing).unwrap(), [], "{nothing}");
+        }
     }
 
     #[test]

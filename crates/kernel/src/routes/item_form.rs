@@ -77,7 +77,7 @@ pub(crate) async fn build(
         item,
         posted,
         modes,
-        action,
+        Some(action),
     )
     .await?;
     let previewed = previewed || media.previewed;
@@ -166,7 +166,7 @@ pub(crate) async fn field_elements(
     let titles = reference_titles(state, user, definition, stored, posted, &modes).await;
     let language = active_language(state, session).await;
     let shown = posted
-        .map(|posted| shown(definition, stored, &modes, posted))
+        .map(|posted| shown(definition, stored, &editable(definition, &modes), posted))
         .unwrap_or_default();
     FormBuilder::new(definition.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -185,7 +185,8 @@ pub(crate) async fn field_elements(
 /// The controls for the fields of `content_type`, holding what `item` holds, as
 /// `user` may see and change them. `posted` is what [`build`] says of it. `modes` are
 /// the fields' modes when they were decided before. With them comes what the `Media`
-/// fields list, for the state of the form at `action` to keep ([`FormMedia::remember`]).
+/// fields list, for the state of the form at `action` to keep
+/// ([`FormMedia::remember`]), which is `None` on one that reads no search and no upload.
 #[allow(clippy::too_many_arguments)] // One form, and who it is for.
 pub(crate) async fn field_builder(
     state: &AppState,
@@ -195,7 +196,7 @@ pub(crate) async fn field_builder(
     item: Option<&Item>,
     posted: Option<&PostedForm>,
     modes: Option<HashMap<String, FieldMode>>,
-    action: &str,
+    action: Option<&str>,
 ) -> anyhow::Result<(FormBuilder, FormMedia)> {
     let type_name = &content_type.machine_name;
     let modes = match modes {
@@ -209,7 +210,14 @@ pub(crate) async fn field_builder(
         super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
             .await?;
     let shown = posted
-        .map(|posted| shown(content_type, stored, &modes, posted))
+        .map(|posted| {
+            shown(
+                content_type,
+                stored,
+                &editable(content_type, &modes),
+                posted,
+            )
+        })
         .unwrap_or_default();
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -249,29 +257,37 @@ pub(crate) async fn field_builder(
     Ok((builder, media))
 }
 
-/// Whether each field of `content_type` with a `visible_when` condition shows
-/// for what `posted` says, as a save of it decides: with no script this is how
-/// an editor reaches a field that another one opens.
-fn shown(
+/// The fields of `content_type` a form of these `modes` has an input for.
+fn editable(
     content_type: &ContentTypeDefinition,
-    stored: Option<&Value>,
     modes: &HashMap<String, FieldMode>,
-    posted: &PostedForm,
-) -> HashMap<String, bool> {
-    let stored = stored.and_then(Value::as_object);
-    let rendered: Vec<String> = content_type
+) -> Vec<String> {
+    content_type
         .fields
         .iter()
         .map(|f| &f.field_name)
         .filter(|name| modes.get(*name).copied().unwrap_or_default() == FieldMode::Editable)
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// Whether each field of `content_type` with a `visible_when` condition shows
+/// for what `posted` says of the fields that were `rendered`, and what is `stored`
+/// says of the others, as a save of it decides: with no script this is how an editor
+/// reaches a field that another one opens.
+pub(super) fn shown(
+    content_type: &ContentTypeDefinition,
+    stored: Option<&Value>,
+    rendered: &[String],
+    posted: &PostedForm,
+) -> HashMap<String, bool> {
+    let stored = stored.and_then(Value::as_object);
     content_type
         .fields
         .iter()
         .filter(|f| f.visible_when_condition().is_some())
         .map(|f| {
-            let shown = is_visible(f, content_type, stored, &rendered, Some(posted));
+            let shown = is_visible(f, content_type, stored, rendered, Some(posted));
             (f.field_name.clone(), shown)
         })
         .collect()
@@ -1106,7 +1122,7 @@ async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) 
         return user.can(crate::services::site_menu::permission_here());
     }
     if let Some(item_id) = form_state.item_id {
-        let Ok(Some(item)) = state.items().load_shown(item_id).await else {
+        let Ok(Some(item)) = state.items().load_on_a_form(item_id, user).await else {
             return false;
         };
         return state
@@ -1193,6 +1209,9 @@ fn add_another(
         .widget(&definition, None, FieldMode::Editable);
     widget.title = None;
     widget.required = false;
+    if form_state.item_type.as_deref() == Some(crate::content::kind::PROFILE_TYPE) {
+        super::user_profile_form::describe(&mut widget, field);
+    }
     // Named by the field's label, as those the form was drawn with.
     let widget = widget.attribute("aria-labelledby", format!("label-{field}"));
     let name = format!("{field}[{count}]");
@@ -1234,13 +1253,16 @@ fn add_another_plugin_value(
     };
     let builder = FormBuilder::new(content_type.clone());
     let mut html = String::new();
-    for (name, element) in builder.plugin_parts(
+    for (name, mut element) in builder.plugin_parts(
         definition,
         &registered.kind,
         count,
         None,
         FieldMode::Editable,
     ) {
+        if form_state.item_type.as_deref() == Some(crate::content::kind::PROFILE_TYPE) {
+            super::user_profile_form::describe(&mut element, field);
+        }
         match state.theme().render_form_element_html(
             &name,
             &element,

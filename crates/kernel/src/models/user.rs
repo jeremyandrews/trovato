@@ -126,7 +126,7 @@ pub struct CreateUser {
 }
 
 /// Input for updating a user.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct UpdateUser {
     pub name: Option<String>,
     pub mail: Option<String>,
@@ -373,7 +373,8 @@ impl User {
     /// `UPDATE` joins, which reads the row as it was before the statement
     /// changed it, so recording what changed costs no read of its own.
     ///
-    /// The subquery locks the row (`FOR UPDATE`). Without the lock it would
+    /// The subquery locks the row (`FOR NO KEY UPDATE`, as the update itself does,
+    /// so a row that refers to the account does not wait). Without the lock it would
     /// read the statement's snapshot, and an update that waited on a
     /// concurrent one would report the values from before that one committed:
     /// an address the other request had just set, then replaced here, would
@@ -469,7 +470,7 @@ impl User {
         query.push_str(&params.join(", "));
         query.push_str(&format!(
             " FROM (SELECT id, name, mail, status FROM users WHERE id = ${param_idx} \
-             FOR UPDATE) \
+             FOR NO KEY UPDATE) \
              AS before WHERE users.id = before.id \
              RETURNING users.*, before.name AS before_name, before.mail AS before_mail, \
              before.status AS before_status"

@@ -10,10 +10,14 @@
 
 pub mod ajax;
 mod alter_guard;
+pub(crate) mod as_posted;
 pub mod assets;
 pub mod csrf;
 mod service;
 mod types;
+
+#[cfg(test)]
+pub(crate) use alter_guard::clean_markup;
 
 pub use ajax::{AjaxCommand, AjaxRequest, AjaxResponse};
 pub use csrf::{generate_csrf_token, verify_csrf_token};
@@ -21,4 +25,4 @@ pub use service::{
     ADMIN_FORM, FORM_EXPIRED, FormResult, FormService, FormState, ProcessError, ValidationError,
 };
 pub(crate) use service::{posted_values, values_of_rendered};
-pub use types::{ADD_ANOTHER, ElementType, Form, FormElement, SLOT_COUNT};
+pub use types::{ADD_ANOTHER, ElementType, Form, FormElement, FormNote, SLOT_COUNT};

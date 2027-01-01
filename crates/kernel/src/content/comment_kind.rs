@@ -2377,7 +2377,7 @@ impl ItemService {
             // Nobody may see what is held under the name of no field, which says
             // nothing of who may write it.
             let names: Vec<String> = added.keys().cloned().collect();
-            for name in self.undeclared_on_a_comment(&item.item_type, &names).await {
+            for name in self.undeclared_on(&item.item_type, &names).await {
                 added.remove(&name);
             }
             self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])

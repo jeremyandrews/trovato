@@ -153,6 +153,37 @@ impl Site {
         id
     }
 
+    /// A link of the main menu to `path`, on Live, removed when the test ends.
+    async fn link(&self, path: &str, title: &str) -> Uuid {
+        self.link_on(LIVE_STAGE_ID, path, title).await
+    }
+
+    /// The same on `stage`.
+    async fn link_on(&self, stage: Uuid, path: &str, title: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        let db = self.db().clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await
+                .expect("remove the link");
+        });
+        let tenant = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        common::menu_links::put(
+            self.db(),
+            &[common::menu_links::Link {
+                id,
+                created: 100,
+                changed: 100,
+                stage_id: stage,
+                ..common::menu_links::Link::new(tenant, "main", path, title)
+            }],
+        )
+        .await;
+        id
+    }
+
     /// A translation of `original` with two versions, the second current.
     async fn words(&self, original: Uuid, language: &str, refers_to: Option<Uuid>) -> Uuid {
         let id = Uuid::now_v7();
@@ -711,6 +742,58 @@ fn a_published_deletion_that_is_undone_loses_no_version() {
     });
 }
 
+/// A link that a publish deletes, by itself or with the page it leads to, comes back with
+/// its translations when the publish is undone, every version of them.
+#[test]
+fn a_link_comes_back_with_its_translations() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let page = site.item(LIVE_STAGE_ID, "Page").await;
+        let with_page = site.link(&format!("/item/{page}"), "Page").await;
+        // An address no other run has in the main menu: a publish refuses one that is taken.
+        let apart = format!("https://example.org/{}", Uuid::now_v7());
+        let apart = site.link(&apart, "Our partner").await;
+        for item in [page, with_page, apart] {
+            site.words(item, "it", None).await;
+            site.words(item, "he", None).await;
+        }
+        let words = async || {
+            let (page, link) = (words_of(db, page).await, words_of(db, with_page).await);
+            (page, link, words_of(db, apart).await)
+        };
+        let before = words().await;
+        assert_eq!(before.1.as_array().unwrap().len(), 2);
+
+        let stage = site.stage().await;
+        site.delete_on(stage, page, now() + 60).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, 'menu_link', $2, $3)",
+        )
+        .bind(stage)
+        .bind(apart.to_string())
+        .bind(now() + 60)
+        .execute(db)
+        .await
+        .expect("record the link's deletion");
+        let published = site.publish(stage).await;
+        let none = || json!([]);
+        assert_eq!(words().await, (none(), none(), none()));
+
+        let undone = site.undo_clean(published).await;
+        assert_eq!(words().await, before);
+        for link in [with_page, apart] {
+            assert_eq!(stages_of_words(db, link).await, [LIVE_STAGE_ID]);
+        }
+        // And round again.
+        let again = site.undo_clean(undone).await;
+        assert_eq!(words().await, (none(), none(), none()));
+        site.undo_clean(again).await;
+        assert_eq!(words().await, before);
+    });
+}
+
 /// A draft that waits is not an old version, however long it has waited: the undo
 /// of a deletion brings it back past its kept time, for the item and for its
 /// translation, as the retention sweep leaves it. A past version that old stays
@@ -931,6 +1014,72 @@ fn a_translation_changed_since_is_a_conflict_of_the_deletion() {
             assert_eq!(words_of(db, page).await, json!([]), "overwritten");
             site.undo_clean(undone).await;
             assert_eq!(words_of(db, page).await, after, "{change}: every version");
+        }
+    });
+}
+
+/// The same for a link of a menu that a publish made: the undo that would delete it asks
+/// when words were written or saved on Live since. So it does for a record made before it
+/// kept the words, which cannot tell: Overwrite gets past that.
+#[test]
+fn words_of_a_link_changed_since_are_a_conflict_of_its_deletion() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        for change in ["nothing", "removed", "added", "saved", "an older record"] {
+            let stage = site.stage().await;
+            let path = format!("https://example.org/{}", Uuid::now_v7());
+            let link = site.link_on(stage, &path, "Barn").await;
+            let italian = match change {
+                "added" => None,
+                _ => Some(site.words(link, "it", None).await),
+            };
+            let published = site.publish(stage).await;
+            match change {
+                "nothing" => {}
+                "removed" => {
+                    sqlx::query("DELETE FROM item WHERE id = $1")
+                        .bind(italian)
+                        .execute(db)
+                        .await
+                        .unwrap();
+                }
+                "added" => drop(site.words(link, "he", None).await),
+                "saved" => save(db, italian.unwrap(), "it, third", None).await,
+                _ => {
+                    sqlx::query(
+                        "UPDATE stage_publish SET undo = (SELECT jsonb_agg(jsonb_set(e, \
+                         '{before,version}', to_jsonb(split_part(e #>> '{before,version}', ' ', 1)))) \
+                         FROM jsonb_array_elements(undo) e) WHERE id = $1",
+                    )
+                    .bind(published)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                }
+            }
+            let after = words_of(db, link).await;
+            if matches!(change, "nothing" | "removed") {
+                site.undo_clean(published).await;
+                assert_eq!(stage_of(db, link).await, None, "{change}");
+                continue;
+            }
+
+            let review = site.undo_review(published, &[]).await;
+            let key = format!("menu_link:{link}");
+            let conflict = ("live_modified".to_string(), key.clone());
+            assert_eq!(conflicts(&review), [conflict], "{change}");
+            assert_eq!(
+                review["conflicts"][0]["overwrite_loses"],
+                "Overwrite deletes the Live \u{201c}Menu link: Barn\u{201d} with its translations as they are now.",
+                "{change}"
+            );
+            // Skipped, the link and its words stay.
+            assert_eq!(review["counts"]["held_back"], 1, "{change}");
+            let undone = site.undo(published, &[key]).await;
+            assert_eq!(words_of(db, link).await, json!([]), "overwritten");
+            site.undo_clean(undone).await;
+            assert_eq!(words_of(db, link).await, after, "{change}: every version");
         }
     });
 }
@@ -1362,6 +1511,42 @@ fn an_undo_that_deletes_sees_a_translation_saved_meanwhile() {
         let stage = site.stage().await;
         let page = site.item(stage, "Page").await;
         let words = site.words(page, "it", None).await;
+        let published = site.publish(stage).await;
+        let review = site.undo_review(published, &[]).await;
+        assert_eq!(review["conflicts"], json!([]));
+        let saving = Saving::start(db, words).await;
+        let service = Arc::clone(site.stages());
+        let undoing = tokio::spawn(async move {
+            service
+                .undo(
+                    published,
+                    &editor(),
+                    &resolution_from(&[], false),
+                    review["fingerprint"].as_str().unwrap(),
+                )
+                .await
+        });
+        until_blocked(db, saving.pid).await;
+        saving.finish("it, third").await;
+        let error = undoing.await.unwrap().expect_err("it is stale");
+        assert!(error.is::<StaleReview>(), "{error:#}");
+        assert_eq!(
+            versions(db, words).await,
+            ["it, first", "it, second", "it, third"]
+        );
+    });
+}
+
+/// And for the words of a link that it would delete.
+#[test]
+fn an_undo_that_deletes_a_link_sees_its_words_saved_meanwhile() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let stage = site.stage().await;
+        let path = format!("https://example.org/{}", Uuid::now_v7());
+        let link = site.link_on(stage, &path, "Barn").await;
+        let words = site.words(link, "it", None).await;
         let published = site.publish(stage).await;
         let review = site.undo_review(published, &[]).await;
         assert_eq!(review["conflicts"], json!([]));

@@ -2,6 +2,9 @@
 // a menu link's form and on an ordinary item form: a combobox worked with the keys
 // alone, whose list is said to a screen reader, and which without script is a box
 // with a button. The link it saves is removed again.
+//
+// And the way from a menu link to its words, whose pages the sweep of axe.spec does not open
+// for a link.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { useProjectLanguage } from './helpers.mjs';
@@ -118,4 +121,30 @@ test('without script a page is found with the button and chosen', async ({ page 
   expect(await plain.locator('input[name=found]').count()).toBeGreaterThan(0);
   await expect(plain.locator('#title')).toHaveValue('Never saved');
   await context.close();
+});
+
+test('a menu link leads to its words from its row and from its form', async ({ page }) => {
+  const clean = async () => {
+    const axe = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+    expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(' ')}`)).toEqual([]);
+  };
+  // fixtures/bg15v: Plants, and Search the plants under it.
+  const link = '01a2b15f-0000-7000-8000-00000000015a';
+  await page.goto(MENU);
+  const action = page.locator(`#act-translate-${link}`);
+  await expect(action).toHaveAccessibleName(/Plants/);
+  await clean();
+  await page.goto(`${MENU}/${link}/edit`);
+  await clean();
+  const tab = page.locator(`.local-tasks a[href$="/${link}/translate"]`);
+  await expect(tab).toHaveAccessibleName(/: Plants$/);
+  // Its name begins with the word that is seen (WCAG 2.5.3).
+  expect(await tab.getAttribute('aria-label')).toContain((await tab.innerText()).trim());
+  await Promise.all([page.waitForURL((u) => u.pathname.endsWith(`/${link}/translate`)), tab.press('Enter')]);
+  await clean();
+  await page.goto(`/admin/content/${link}/translate/it`);
+  await expect(page.locator('#title')).toBeVisible();
+  await expect(page.locator('#weight, #parent_id, #path')).toHaveCount(0);
+  await clean();
+  await expect(page.locator(`main a[href="${MENU}/${link}/edit"]`).first()).toBeVisible();
 });
