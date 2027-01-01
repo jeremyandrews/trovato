@@ -242,9 +242,10 @@ if grep -nE 'tofu -chdir' "$AWS"/scripts/*.sh | grep -v -- '-var-file="$STATE_VA
     exit 1
 fi
 
-step "no static AWS key, pinned base images"
+step "no static AWS key, pinned base images and actions"
 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
 "$ROOT/scripts/ci-check-pinned-images.sh" "$ROOT/Dockerfile" "$AWS/ops/Dockerfile"
+"$ROOT/scripts/ci-check-pinned-actions.sh"
 
 step "deploy/hosted: shellcheck, the catalogue build and the site setups"
 shellcheck "$ROOT"/deploy/hosted/*.sh "$ROOT"/deploy/hosted/sites/*/*.sh

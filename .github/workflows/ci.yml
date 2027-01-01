@@ -126,17 +126,19 @@ jobs:
   # costliest groups of jobs (111 and 143 of a full run's 552 job minutes, run
   # 52307350749), of the Test shards' second pass (another 55), whether the
   # Cluster job needs the release image built, and whether the Admin
-  # accessibility checks run (B575cd) and in which modes (B575ce). The one place that decides: the rule, its
+  # accessibility checks run (B575cd) and in which modes (B575ce), and whether
+  # the Pagefind Harness runs (B575cf). The one place that decides: the rule, its
   # reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
   # docs/testing-ci.md, "What a pull request may skip", has the evidence. A list
-  # of files that cannot be read or is cut short runs everything. Coverage and
-  # the release image are skipped only on `false`, and the theme checks leave a
-  # theme out only on `none` or a list of themes, and the admin checks a mode on
-  # `none` or a list of modes, from a job that succeeded, so if this one fails,
+  # of files that cannot be read or is cut short runs everything. Coverage,
+  # the release image and the harness are skipped only on `false`, and the theme
+  # checks leave a theme out only on `none` or a list of themes, and the admin
+  # checks a mode on `none` or a list of modes, from a job that succeeded, so if this one fails,
   # or is skipped, as on every event but a pull request, nothing is skipped for
   # it. `second_pass` is here for the job summary: a Test shard works
   # the same answer out for itself, so that no shard waits for this job to find
-  # a runner (scripts/ci-test-passes.sh).
+  # a runner (scripts/ci-test-passes.sh). The summary also says that the job
+  # Build, which reads no answer, is left to `main`.
   changes:
     name: Which checks this change needs
     if: github.event_name == 'pull_request'
@@ -151,6 +153,7 @@ jobs:
       release_image: ${{ steps.decide.outputs.release_image }}
       second_pass: ${{ steps.decide.outputs.second_pass }}
       admin_modes: ${{ steps.decide.outputs.admin_modes }}
+      harness: ${{ steps.decide.outputs.harness }}
     steps:
       # A pull request's checkout is its merge commit; the base is its first
       # parent, one commit deeper.
@@ -2056,8 +2059,16 @@ jobs:
       - name: Test and Coverage build the same plugins
         run: ./scripts/ci-check-plugin-build-parity.sh
 
+  # The kernel compiled for release, and the plugins: on every push to main and
+  # every dispatched run, never on a pull request (B575cf), where it took 13
+  # minutes to compile what the run compiles anyway. Build tests builds the same
+  # plugins by the same script there, and nothing reads what this job makes (a
+  # unit test of crates/ci-tools holds both). A pull request still compiles the
+  # kernel for release, in Cluster image, when it changes what that build reads
+  # specially or a Rust file that names `debug_assertions`. Any other error only
+  # a release build brings out can show first on main.
   build:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.event_name != 'pull_request'
     name: Build
     runs-on: ubuntu-latest
     steps:
@@ -2103,8 +2114,18 @@ jobs:
   # too rather than skipping. The CLI release, the crate pin and the runtime
   # files vendored in crates/search-index/assets move together; see
   # docs/design/incremental-search-index.md.
+  #
+  # On every push to main and every dispatched run, and on a pull request that
+  # changes search code or what this job runs on, or for which the Flake gate
+  # selects one of its tests, whose binary the gate takes from here (B575cf). The
+  # `changes` job decides (crates/ci-tools/src/changed_jobs.rs). The harness
+  # builds the kernel too, so another kernel change that breaks it can show first
+  # on main.
   pagefind-harness:
-    if: github.event_name != 'schedule'
+    needs: changes
+    # Skipped only on the answer `false` of a `changes` job that succeeded, as
+    # Coverage is.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.harness != 'false') }}
     name: Pagefind Harness
     runs-on: ubuntu-latest
     env:
@@ -2831,8 +2852,9 @@ jobs:
   #
   #   release   the release Dockerfile's, built by Cluster image below: on every
   #             push to main, every dispatched run, and a pull request that
-  #             changes something the image build reads specially, or whose
-  #             changed files could not be read.
+  #             changes something the image build reads specially or a Rust file
+  #             that names `debug_assertions`, or whose changed files could not
+  #             be read.
   #   prebuilt  on any other pull request, the Dockerfile's runtime stage around
   #             the kernel of Accessibility kernel (dev profile) and the plugins
   #             of Build tests (scripts/ci-cluster-image.sh).
@@ -3001,7 +3023,8 @@ jobs:
   # place CI compiles the kernel as it ships. A job of its own so that one
   # Cluster job tests either image without waiting on a runner it does not use.
   # Skipped only on a pull request whose changed files were read and hold
-  # nothing the image build reads specially: only on the answer `false` of a
+  # nothing the image build reads specially, and no Rust file that names
+  # `debug_assertions`: only on the answer `false` of a
   # `changes` job that succeeded.
   #
   # The kernel crate in release is most of it: 11 to 16 minutes, with the
