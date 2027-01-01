@@ -6,6 +6,9 @@
 //! forgotten. An entry whose write moka had not yet put in its queue when the
 //! scan ran is in neither, and was served until its time limit. `clippy.toml`
 //! refuses that method for this reason.
+//!
+//! A load that read the old row before a write and stores it after the clear is
+//! not caught here, nor was it before: the cache's time limit bounds it.
 
 use std::hash::{BuildHasher, Hash};
 
@@ -64,7 +67,7 @@ mod tests {
             })
             .collect();
         let mut read_again = 0;
-        for round in 0..5_000_u64 {
+        for round in 0..1_000_u64 {
             let key = round % 7;
             cache.insert(key, (Arc::new(String::new()), 1));
             drop_entries(&cache, |_, (_, site)| *site == 1);

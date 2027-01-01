@@ -10,5 +10,6 @@ type-complexity-threshold = 300
 # being written: the entry is then served until its time limit.
 disallowed-methods = [
     { path = "moka::sync::Cache::invalidate_entries_if", reason = "it can leave an entry in place; use cache::drop_entries" },
+    { path = "moka::sync::SegmentedCache::invalidate_entries_if", reason = "it can leave an entry in place; remove the entries by key" },
     { path = "moka::future::Cache::invalidate_entries_if", reason = "it can leave an entry in place; remove the entries by key" },
 ]

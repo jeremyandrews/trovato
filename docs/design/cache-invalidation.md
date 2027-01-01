@@ -302,9 +302,12 @@ reset. An unread stream key and a trimmed prefix both show this way.
 Limits that keep the work bounded:
 
 - **Many sites in one poll.** A site's clear reads the whole cache once: about
-  8 ms for a full item cache (50,000 entries, of which it dropped 500), and
-  under 1 ms for 10,000. A poll that names more than 32 sites of one kind clears
-  the whole kind instead (`SCOPED_COLLAPSE`), which reads nothing.
+  8 ms for a full item cache of 50,000 entries when it drops 500 of them, 32 ms
+  when it drops all of them (an install with one site), and under 1 ms for 10,000
+  entries. A poll that names more than 32 sites of one kind clears
+  the whole kind instead (`SCOPED_COLLAPSE`), which reads nothing. So
+  a full item cache and 32 sites written in one poll take up to a quarter of a
+  second more, in steps that let other work run.
 - **Owed bumps.** After an outage a poll sends at most 500 owed per site
   bumps; more are sent as whole kind bumps, so the recovery transaction stays
   small.
