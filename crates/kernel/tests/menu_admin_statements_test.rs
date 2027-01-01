@@ -159,3 +159,78 @@ fn the_form_of_a_page_names_the_links_written_with_its_address() {
         let _ = other;
     });
 }
+
+/// What a site says of the entries of plugins is read with its links: a page costs the same
+/// with 50 overrides as with none, whether its menus are cached or read again, and whether
+/// the site has no link or a thousand. So does the page of the menu that lists them.
+#[test]
+fn overrides_of_plugin_entries_cost_no_statement() {
+    run_alone(async {
+        let set = async |tenant: Uuid, overrides: i32| {
+            sqlx::query(
+                "INSERT INTO menu (tenant_id, name, label, settings) \
+                 SELECT $1, name, name, CASE WHEN $2 = 0 THEN '{}'::jsonb ELSE \
+                        jsonb_build_object('overrides', (SELECT jsonb_object_agg('/entry-' || n, \
+                            jsonb_build_object('title', 'Entry ' || n, 'weight', n)) \
+                          FROM generate_series(1, $2) n)) END \
+                 FROM unnest(ARRAY['main', 'account']) name \
+                 ON CONFLICT (tenant_id, name) DO UPDATE SET settings = EXCLUDED.settings",
+            )
+            .bind(tenant)
+            .bind(overrides)
+            .execute(&app().db)
+            .await
+            .expect("store the overrides");
+            trovato_kernel::menu::invalidate_config_menus();
+        };
+        for links in [0, 1000] {
+            let site = seed_site("bg15vover").await;
+            sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND kind = 7")
+                .bind(site.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
+            if links > 0 {
+                site.many_links("main", links).await;
+            }
+            let (visitor, owner) = (Browser::anonymous(&site.host), site.owner().await);
+            let menu = format!("{MENUS}/main");
+            // The fewest of some reads: warm, after the menus are cleared, and of the menu page.
+            let cost = async |fewest: &mut [usize; 3]| {
+                for (at, (who, path, cold)) in [
+                    (&visitor, "/", false),
+                    (&visitor, "/", true),
+                    (&owner, menu.as_str(), false),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    for _ in 0..4 {
+                        if cold {
+                            trovato_kernel::menu::clear_local_config_menus();
+                        }
+                        let (answer, statements) = statements_of(who.get(path)).await;
+                        assert_eq!(answer.status, axum::http::StatusCode::OK);
+                        fewest[at] = fewest[at].min(statements);
+                    }
+                }
+            };
+            // Another process may clear the menus before each read of a round. A further round
+            // only brings a figure down to what the page costs, so one statement more for an
+            // override is there after the last round too.
+            let (mut none, mut fifty) = ([usize::MAX; 3], [usize::MAX; 3]);
+            for _ in 0..12 {
+                set(site.tenant, 0).await;
+                cost(&mut none).await;
+                set(site.tenant, 50).await;
+                cost(&mut fifty).await;
+                if none == fifty && none[0] < none[1] {
+                    break;
+                }
+            }
+            println!("{links} links: [warm, cold, menu page] {none:?}, with overrides {fifty:?}");
+            assert!(none[0] > 0 && none[0] < none[1], "statements are counted");
+            assert_eq!(none, fifty, "{links} links");
+        }
+    });
+}
