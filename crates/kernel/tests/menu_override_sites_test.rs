@@ -27,6 +27,8 @@ const ACCOUNT: &str = "test_menu_entries";
 const ASSIGNED: &str = "test_main_entries";
 const MINE: &str = "/user/{uid}/test-menu-entries";
 const EXTRA: &str = "/test-menu-entries/extra";
+/// The one under an entry of the other plugin.
+const UNDER: &str = "/test-menu-entries/under";
 const SET: &str = "menu_override_set";
 const FORM: &str = "menu_override_form";
 
@@ -202,6 +204,113 @@ fn the_entries_of_a_plugin_the_site_does_not_choose_are_not_named() {
                 );
             }
         }
+    });
+}
+
+/// The row of the entry at `path` on its menu's page.
+fn row<'a>(html: &'a str, path: &str) -> &'a str {
+    let at = html
+        .find(&format!("<code>{path}</code>"))
+        .unwrap_or_else(|| panic!("no {path}: {html}"));
+    let start = html[..at].rfind("<tr>").expect("its row");
+    &html[start..at + html[at..].find("</tr>").expect("its end")]
+}
+
+/// An entry under one of a plugin the operator gave the site is drawn there, and the page and
+/// the tool say so, without a word of the entry above it. On a site that does not run that
+/// plugin it is not drawn, which they say too.
+#[test]
+fn an_entry_under_one_of_the_operators_says_whether_it_is_drawn() {
+    on_the_network(async {
+        let (with, without) = (seed_site("bg15vupw").await, seed_site("bg15vupo").await);
+        site_plugins::set_for_site(&app().db, &with.machine, ASSIGNED, true)
+            .await
+            .expect("give the plugin to the site");
+        let form = format!(
+            "{MENUS}/account/override?path={}",
+            urlencoding::encode(UNDER)
+        );
+        for site in [&with, &without] {
+            let here = site.tenant == with.tenant;
+            let (_, member) = site.member("reader", &["see test menu under"]).await;
+            let drawn = member.page("/").await.contains(">Test menu under<");
+            assert_eq!(drawn, here, "it is drawn where the entry above it is");
+
+            let owner = site.owner().await;
+            let html = owner.page(&format!("{MENUS}/account")).await;
+            let listed = row(&html, UNDER);
+            assert_eq!(listed.contains("Shown"), here, "{listed}");
+            assert_eq!(listed.contains("Hidden"), !here, "{listed}");
+            assert!(!listed.contains("Top level"), "{listed}");
+            assert!(listed.contains("Another entry"), "{listed}");
+            let form = owner.page(&form).await;
+            assert!(
+                form.contains("As the plugin says (Another entry)"),
+                "{form}"
+            );
+            let read = site.tool("menu_get", json!({ "name": "account" })).await;
+            let read = read.expect("read the menu");
+            let entries = read["entries"].as_array().unwrap();
+            let entry = entries.iter().find(|e| e["path"] == UNDER).unwrap();
+            assert_eq!(entry["shown"], here, "{entry}");
+            assert!(entry.get("parent").is_none(), "{entry}");
+            for said in [html, form, read.to_string()] {
+                assert!(!said.contains("test-main-entries"), "{said}");
+                assert!(!said.contains("Test main account"), "{said}");
+            }
+        }
+
+        // Put at the top it is drawn on both.
+        let input = json!({ "menu_name": "account", "path": UNDER, "parent": "" });
+        without.tool(SET, input).await.expect("move it");
+        let (_, member) = without.member("second", &["see test menu under"]).await;
+        assert!(member.page("/").await.contains(">Test menu under<"));
+        let html = without
+            .owner()
+            .await
+            .page(&format!("{MENUS}/account"))
+            .await;
+        let listed = row(&html, UNDER);
+        assert!(
+            listed.contains("Shown") && listed.contains("The plugin says: Another entry"),
+            "{listed}"
+        );
+    });
+}
+
+/// What a site said of an entry whose plugin the operator has taken over since counts for
+/// nothing, and the words about it are true: the plugin is neither off nor gone.
+#[test]
+fn an_override_of_an_entry_the_operator_took_over_is_listed_in_true_words() {
+    on_the_network(async {
+        let a = seed_site("bg15vtook").await;
+        site_plugins::set_for_site(&app().db, &a.machine, ASSIGNED, true)
+            .await
+            .expect("give the plugin to the site");
+        let path = "/test-main-entries/account";
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label, settings) VALUES ($1, 'account', 'Account', $2) \
+             ON CONFLICT (tenant_id, name) DO UPDATE SET settings = EXCLUDED.settings",
+        )
+        .bind(a.tenant)
+        .bind(json!({ "overrides": { path: { "title": "Ours" } } }))
+        .execute(&app().db)
+        .await
+        .expect("store an override");
+        trovato_kernel::menu::invalidate_config_menus();
+        let owner = a.owner().await;
+        assert!(owner.page("/").await.contains(">Test main account<"));
+        let form = format!("{MENUS}/account/override?path={path}");
+        for page in [format!("{MENUS}/account"), form.clone()] {
+            let html = owner.page(&page).await;
+            assert!(html.contains("Ours"), "{html}");
+            assert!(html.contains("This site cannot change th"), "{html}");
+            assert!(!html.contains("is off, gone"), "{html}");
+        }
+        let mut remove = hidden(&owner.page(&form).await, FORM);
+        remove.push(("reset".to_string(), "1".to_string()));
+        saved(&owner.post(&form, &remove).await);
+        assert_eq!(settings(a.tenant, "account").await, json!({}));
     });
 }
 

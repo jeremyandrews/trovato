@@ -3,7 +3,7 @@
 //! Plugins register menus via the `tap_menu` tap, which returns JSON arrays
 //! of MenuDefinition objects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -267,31 +267,21 @@ impl MenuRegistry {
         self.order.iter().filter_map(|path| self.menus.get(path))
     }
 
-    /// Every place navigation has an entry at: its number in the order of registration, the
-    /// path it is under, and the entry.
+    /// Every place navigation has an entry at: when that was registered, the path it is under,
+    /// and the entry. A path registered under several parents is at each of them, in the place
+    /// it was first put under that one; at the top only as its [`get`](Self::get) says.
     pub(super) fn places(&self) -> impl Iterator<Item = (usize, Option<&str>, &MenuDefinition)> {
-        let order: HashMap<&str, usize> = self
-            .order
+        let mut seen: HashSet<(Option<&str>, &str)> = HashSet::new();
+        self.registrations
             .iter()
             .enumerate()
-            .map(|(at, path)| (path.as_str(), at))
-            .collect();
-        let under = self.children.iter().flat_map(|(parent, paths)| {
-            paths
-                .iter()
-                .filter_map(|path| self.menus.get(path))
-                .map(|entry| (Some(parent.as_str()), entry))
-        });
-        self.by_path()
-            .filter(|entry| entry.parent.is_none())
-            .map(|entry| (None, entry))
-            .chain(under)
-            .map(move |(parent, entry)| {
-                let at = order
-                    .get(entry.path.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                (at, parent, entry)
+            .filter_map(move |(at, registered)| {
+                let entry = self.menus.get(&registered.path)?;
+                let parent = registered.parent.as_deref();
+                (parent.is_some() || entry.parent.is_none())
+                    .then(|| seen.insert((parent, &entry.path)))
+                    .filter(|first| *first)
+                    .map(|_| (at, parent, entry))
             })
     }
 

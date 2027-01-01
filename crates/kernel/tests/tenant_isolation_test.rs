@@ -13467,6 +13467,11 @@ fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
 /// with no service call, as a write from another server would, so only the
 /// bump decides what is dropped. Before, the bump was for the whole kind and
 /// site B's entry went with site A's.
+///
+/// Another copy of this program on the same Redis clears the whole kind now and
+/// then, which takes site B's entry too. The kind's generation, read before the
+/// entries are cached and after they are read again, says whether that
+/// happened: then the round measured nothing and is taken again.
 #[test]
 fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
     run_test(async {
@@ -13523,48 +13528,76 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .expect("move the item onto its site");
         }
-        // Both sites' items cached, as their own sites' requests do.
+        use trovato_kernel::cache::generation::{self, CacheKind};
+        const ROUNDS: usize = 20;
         let items = app.state.items();
-        items.clear_local();
-        common::settle_cache_generations().await;
-        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
-            tenant_scope::scope(scope_of(tenant), async {
-                assert!(items.load(item).await.unwrap().is_some());
-            })
-            .await;
-        }
-
-        // Both rows change under the cache.
-        for item in [item_a, item_b] {
-            sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
-                .bind(item)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
-
-        // A write on site A: its bump drops site A's entries on this server's
-        // poller and every other server's, and no one else's.
-        // Only the bump, as another server's write sends it: the entry on this
-        // server goes only if the poller applies the site's clear, and site B's
-        // only if it does not clear the whole kind.
-        trovato_kernel::cache::generation::bump_tenant(
-            trovato_kernel::cache::generation::CacheKind::Items,
-            site_a,
-        );
-        common::settle_cache_generations().await;
-
+        // Every clear this server had been told of has been made.
+        let settled = || async {
+            assert!(
+                generation::settled(std::time::Duration::from_secs(10)).await,
+                "this server clears what it is told to"
+            );
+        };
         let title = |item, tenant| async move {
             tenant_scope::scope(scope_of(tenant), async {
                 items.load(item).await.unwrap().unwrap().title
             })
             .await
         };
-        assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
-        assert_eq!(
-            title(item_b, site_b).await,
-            "bg62 site b item",
-            "B is still served from its cache"
+        let mut undisturbed = false;
+        for _ in 0..ROUNDS {
+            for (item, was) in [(item_a, "bg62 site a item"), (item_b, "bg62 site b item")] {
+                sqlx::query("UPDATE item SET title = $2 WHERE id = $1")
+                    .bind(item)
+                    .bind(was)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+            items.clear_local();
+            let before = generation::current(app.state.redis(), CacheKind::Items).await;
+            // A bump for a site nobody has, sent after that read: once this server
+            // has acted on it, it has on every clear of the kind counted there.
+            generation::bump_tenant(CacheKind::Items, Uuid::now_v7());
+            settled().await;
+            // Both sites' items cached, as their own sites' requests do.
+            for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
+                tenant_scope::scope(scope_of(tenant), async {
+                    assert!(items.load(item).await.unwrap().is_some());
+                })
+                .await;
+            }
+
+            // Both rows change under the cache.
+            for item in [item_a, item_b] {
+                sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
+                    .bind(item)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+
+            // A write on site A: its bump drops site A's entries on this server's
+            // poller and every other server's, and no one else's.
+            // Only the bump, as another server's write sends it: the entry on this
+            // server goes only if the poller applies the site's clear, and site B's
+            // only if it does not clear the whole kind.
+            generation::bump_tenant(CacheKind::Items, site_a);
+            settled().await;
+
+            let (a, b) = (title(item_a, site_a).await, title(item_b, site_b).await);
+            assert_eq!(a, "bg62 changed", "A is fresh");
+            if generation::current(app.state.redis(), CacheKind::Items).await != before {
+                continue;
+            }
+            assert_eq!(b, "bg62 site b item", "B is still served from its cache");
+            undisturbed = true;
+            break;
+        }
+        assert!(
+            undisturbed,
+            "the whole kind was cleared in each of {ROUNDS} rounds: by the write on site A \
+             itself, unless the programs beside this one never rest"
         );
     });
 }

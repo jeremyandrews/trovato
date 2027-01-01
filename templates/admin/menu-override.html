@@ -5,7 +5,7 @@
     is stored of it. -#}
 
 {% block page_title %}{{ t(s="Override “{entry}” in menu “{menu}”", entry=title | default(value=entry), menu=menu.label) }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{% if title %}{{ t(s="The plugin {plugin} put this entry in the menu, leading to {path}. What is left blank is as the plugin says.", plugin=plugin, path=entry) }}{% else %}{{ t(s="The plugin that had this entry is off, gone, or no longer has it. The override counts again when the entry comes back.") }}{% endif %}</p>{% endblock page_intro %}
+{% block page_intro %}<p class="page-intro">{% if title %}{{ t(s="The plugin {plugin} put this entry in the menu, leading to {path}. What is left blank is as the plugin says.", plugin=plugin, path=entry) }}{% else %}{{ t(s="This site cannot change this entry now, for example because its plugin is off or gone. The override counts again as soon as it can.") }}{% endif %}</p>{% endblock page_intro %}
 
 {% block content %}
 <div class="admin-card">

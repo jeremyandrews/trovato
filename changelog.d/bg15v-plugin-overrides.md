@@ -2,6 +2,6 @@ An entry a plugin puts in the main or account menu can be renamed, moved and hid
 
 Hiding an entry does not close its page.
 
-What a site says of an entry is exported and imported with the menu, and kept while the plugin is off.
+What a site says of an entry is exported and imported with the menu, and kept while the plugin is off. An import of a menu's file that leaves some of it out says how many it removed.
 
 Menu entries of plugins with the same weight keep one order.

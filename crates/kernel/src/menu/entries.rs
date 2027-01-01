@@ -139,35 +139,83 @@ pub fn put_in(
 ///
 /// What is wrong, naming the entry.
 pub fn check(settings: &Value) -> Result<(), String> {
+    let Some(settings) = settings.as_object() else {
+        return Err("settings must hold keys and their values".to_string());
+    };
     let Some(overrides) = settings.get(SETTING) else {
         return Ok(());
     };
     let Some(overrides) = overrides.as_object() else {
         return Err("overrides must hold paths of entries".to_string());
     };
+    let mut parents: HashMap<&str, String> = HashMap::new();
     for (path, value) in overrides {
-        if !path.starts_with('/') {
-            return Err(format!("overrides: '{path}' is no path of an entry"));
+        if !path.starts_with('/') || !storable(path) {
+            return Err(format!("overrides: {path:?} is no path of an entry"));
         }
         let over =
             EntryOverride::deserialize(value).map_err(|why| format!("overrides: {path}: {why}"))?;
         if let Some(title) = &over.title
-            && (title.trim().is_empty() || title.chars().count() > TITLE_MAX)
+            && (title.trim().is_empty() || title.chars().count() > TITLE_MAX || !storable(title))
         {
             return Err(format!(
-                "overrides: {path}: a title has from 1 to {TITLE_MAX} characters"
+                "overrides: {path}: a title has from 1 to {TITLE_MAX} characters, none of them \
+                 NUL"
             ));
         }
         if let Some(parent) = &over.parent
-            && (parent == path || !(parent.is_empty() || parent.starts_with('/')))
+            && (parent == path
+                || !(parent.is_empty() || parent.starts_with('/') && storable(parent)))
         {
             return Err(format!(
                 "overrides: {path}: parent must be the path of another entry, or \"\" for the \
                  top level"
             ));
         }
+        if let Some(parent) = over.parent {
+            parents.insert(path, parent);
+        }
+    }
+    // Which of the parents of a loop counts would depend on the rest of the menu.
+    let mut judged: HashSet<&str> = HashSet::new();
+    for start in overrides.keys() {
+        let mut passed: HashSet<&str> = HashSet::new();
+        let mut at = Some(start.as_str());
+        while let Some(here) = at.filter(|here| !judged.contains(here)) {
+            if !passed.insert(here) {
+                return Err(format!(
+                    "overrides: {here}: the parents lead back to it, so it would be under itself"
+                ));
+            }
+            at = parents.get(here).map(String::as_str);
+        }
+        judged.extend(passed);
     }
     Ok(())
+}
+
+/// Whether the database can hold `text`: it takes every character but NUL.
+pub fn storable(text: &str) -> bool {
+    !text.contains('\0')
+}
+
+/// How many entries `before`, the stored settings of a menu, says something of and `after`
+/// nothing.
+pub fn lost(before: &Value, after: &Value) -> usize {
+    let said = |settings: &Value, path: &str| {
+        let overrides = settings.get(SETTING).and_then(Value::as_object);
+        overrides.is_some_and(|overrides| overrides.contains_key(path))
+    };
+    let overrides = before.get(SETTING).and_then(Value::as_object);
+    let paths = overrides.into_iter().flat_map(serde_json::Map::keys);
+    paths.filter(|path| !said(after, path)).count()
+}
+
+/// Whether a menu's stored `settings` hold anything for the entry at `path`, readable by this
+/// release or not.
+pub fn holds(settings: &Value, path: &str) -> bool {
+    let overrides = settings.get(SETTING).and_then(Value::as_object);
+    overrides.is_some_and(|overrides| overrides.contains_key(path))
 }
 
 /// The menu the plugin of `entry` puts it in: [`MAIN`], [`ACCOUNT`], or none when it is
@@ -210,10 +258,14 @@ fn offered(
     entry.visible
         && of_menu(registry, menu, main, entry)
         && !entry.local_task
-        && !entry
-            .path
-            .split('/')
-            .any(|segment| segment != "{uid}" && is_route_parameter(segment))
+        && followable(&entry.path)
+}
+
+/// Whether `path` is an address somebody can be sent to, as [`nav_entry_for`] judges it.
+fn followable(path: &str) -> bool {
+    !path
+        .split('/')
+        .any(|segment| segment != "{uid}" && is_route_parameter(segment))
 }
 
 /// [`offered`], whether or not the plugin keeps the entry out of menus.
@@ -257,19 +309,58 @@ pub fn offered_at<'a>(
 // Where the entries are
 // ---------------------------------------------------------------------------
 
-/// One entry at one place.
+/// One entry at one place. An entry registered more than once under more than one parent, as
+/// the page and the post of a form may be, has a node for each.
 #[derive(Debug)]
 struct Node<'a> {
     /// The path of the entry it is under, `None` at the top of `main`.
     parent: Option<String>,
-    /// Its own place in the order the plugins registered their entries.
+    /// When the plugins put it there, in the order they registered their entries.
     order: usize,
     entry: Cow<'a, MenuDefinition>,
+}
+
+impl Node<'_> {
+    /// Whether this is the one place that counts where an entry can have only one, as on its
+    /// menu's page: that of the registration the registry answers with, the page's.
+    fn is_own(&self) -> bool {
+        self.parent == self.entry.parent
+    }
+
+    /// The path of the entry above it in its own menu, `None` at the top. `/user` is the top
+    /// of the account menu and may be an entry of `main` besides.
+    fn above(&self, registry: &MenuRegistry) -> Option<&str> {
+        if self.is_own() {
+            above_in_menu(registry, &self.entry.path, self.parent.as_deref())
+        } else {
+            self.parent
+                .as_deref()
+                .filter(|parent| *parent != ACCOUNT_TOP)
+        }
+    }
+}
+
+/// The path of the entry above the one at `path` in its own menu, where that one is under
+/// `parent`; `None` at the top of the menu.
+fn above_in_menu<'p>(
+    registry: &MenuRegistry,
+    path: &str,
+    parent: Option<&'p str>,
+) -> Option<&'p str> {
+    parent.filter(|parent| {
+        let menu = || {
+            registry
+                .get(path)
+                .and_then(|entry| menu_of(registry, entry))
+        };
+        *parent != ACCOUNT_TOP || menu() != Some(ACCOUNT)
+    })
 }
 
 /// Every entry of the registry where it is drawn, the overrides counted in.
 #[derive(Debug)]
 pub struct Placed<'a> {
+    registry: &'a MenuRegistry,
     /// Lightest first, and among those of one weight as the plugins registered them.
     nodes: Vec<Node<'a>>,
 }
@@ -286,7 +377,7 @@ impl<'a> Placed<'a> {
             })
             .collect();
         nodes.sort_by_key(|node| (node.entry.weight, node.order));
-        Self { nodes }
+        Self { registry, nodes }
     }
 
     /// The entries with the overrides of each menu counted in. A parent that is no entry of
@@ -348,12 +439,16 @@ impl<'a> Placed<'a> {
             return None;
         }
         let mut above = self.above();
-        above.extend(moves.iter().map(|(path, parent)| (*path, *parent)));
+        above.extend(
+            moves
+                .iter()
+                .map(|(path, parent)| (*path, above_in_menu(self.registry, path, *parent))),
+        );
         // The entries above `path`, the nearest first, as far as the first that comes twice.
         let up = |path: &str| {
             let mut seen: Vec<&str> = Vec::new();
             let mut at = above.get(path).copied().flatten();
-            while let Some(here) = at.filter(|here| *here != ACCOUNT_TOP && !seen.contains(here)) {
+            while let Some(here) = at.filter(|here| !seen.contains(here)) {
                 seen.push(here);
                 at = above.get(here).copied().flatten();
             }
@@ -375,24 +470,26 @@ impl<'a> Placed<'a> {
 
     /// Put the entry at `path` under `parent`, and nowhere else.
     fn put(&mut self, path: &str, parent: Option<&str>) {
-        let mut first = true;
         self.nodes
-            .retain(|node| node.entry.path != path || std::mem::take(&mut first));
+            .retain(|node| node.entry.path != path || node.is_own());
         for node in self.nodes.iter_mut().filter(|n| n.entry.path == path) {
             node.parent = parent.map(str::to_string);
             node.entry.to_mut().parent = parent.map(str::to_string);
         }
     }
 
-    /// Hide the entries at `hidden`, and everything under them.
+    /// Hide the entries at `hidden`, and everything of their menu under them.
     fn hide(&mut self, mut hidden: HashSet<String>) {
         if hidden.is_empty() {
             return;
         }
         loop {
             let before = hidden.len();
-            for node in &self.nodes {
-                if node.parent.as_ref().is_some_and(|p| hidden.contains(p)) {
+            for node in self.nodes.iter().filter(|node| node.is_own()) {
+                if node
+                    .above(self.registry)
+                    .is_some_and(|above| hidden.contains(above))
+                {
                     hidden.insert(node.entry.path.clone());
                 }
             }
@@ -401,28 +498,58 @@ impl<'a> Placed<'a> {
             }
         }
         for node in &mut self.nodes {
-            if node.entry.visible && hidden.contains(&node.entry.path) {
+            let above = node.above(self.registry);
+            if node.entry.visible
+                && (hidden.contains(&node.entry.path) || above.is_some_and(|p| hidden.contains(p)))
+            {
                 node.entry.to_mut().visible = false;
             }
         }
     }
 
-    /// The path of the entry above each entry, `None` at the top of `main`.
+    /// The path of the entry above each entry in its menu, `None` at the top of that.
     fn above(&self) -> HashMap<&str, Option<&str>> {
         self.nodes
             .iter()
-            .map(|node| (node.entry.path.as_str(), node.parent.as_deref()))
+            .filter(|node| node.is_own())
+            .map(|node| (node.entry.path.as_str(), node.above(self.registry)))
             .collect()
+    }
+
+    /// The paths of the entries that are drawn for who may open their pages and those above
+    /// them: what [`Self::roots_for`] and [`Self::children_for`] give them.
+    fn drawn(&self) -> HashSet<&str> {
+        let nodes: HashMap<&str, &Node<'a>> = self
+            .nodes
+            .iter()
+            .filter(|node| node.is_own())
+            .map(|node| (node.entry.path.as_str(), node))
+            .collect();
+        let drawn = |path: &str| {
+            let mut at = path;
+            for _ in 0..DEPTH_LIMIT {
+                let Some(node) = nodes.get(at).filter(|node| can_be_drawn(node)) else {
+                    return false;
+                };
+                match node.above(self.registry) {
+                    Some(above) => at = above,
+                    None => return true,
+                }
+            }
+            false
+        };
+        nodes.keys().copied().filter(|path| drawn(path)).collect()
     }
 
     /// How many levels down the entry at `path` and those under it would reach below
     /// `parent`.
     fn place_for(&self, path: &str, parent: Option<&str>) -> Result<i32, ParentRefused> {
         let above = self.above();
+        let parent = above_in_menu(self.registry, path, parent);
         // The levels from the top of the menu down to `from`, and whether they pass `path`.
         let up = |from: Option<&str>| {
             let (mut at, mut levels, mut passes) = (from, 0, false);
-            while let Some(here) = at.filter(|here| *here != ACCOUNT_TOP) {
+            while let Some(here) = at {
                 passes |= here == path;
                 levels += 1;
                 if levels > DEPTH_LIMIT {
@@ -464,16 +591,16 @@ impl<'a> Placed<'a> {
         parent: &str,
         viewer: &UserContext,
     ) -> Vec<(String, MenuDefinition)> {
-        self.seen_by(viewer, |node| {
-            node.parent.as_deref() == Some(parent) && !node.entry.local_task
-        })
+        self.seen_by(viewer, |node| node.parent.as_deref() == Some(parent))
     }
 
-    /// Every path some entry is under.
+    /// Every path some entry is under or was registered under: a theme that reads what is
+    /// under one finds it when an override moved the last entry away.
     pub fn parents(&self) -> std::collections::BTreeSet<&str> {
         self.nodes
             .iter()
             .filter_map(|node| node.parent.as_deref())
+            .chain(self.registry.parent_paths())
             .collect()
     }
 
@@ -484,13 +611,21 @@ impl<'a> Placed<'a> {
     ) -> Vec<(String, MenuDefinition)> {
         self.nodes
             .iter()
-            .filter(|node| here(node))
-            .filter(|node| crate::plugin::site_plugins::active_here(&node.entry.plugin))
+            .filter(|node| here(node) && can_be_drawn(node))
             .filter_map(|node| {
                 nav_entry_for(&node.entry, viewer).map(|entry| (node.entry.path.clone(), entry))
             })
             .collect()
     }
+}
+
+/// Whether `node` is drawn for anybody where it is: not one its plugin or the site keeps out
+/// of menus, nor of a plugin that is off here, nor a tab, which is one under an entry.
+fn can_be_drawn(node: &Node<'_>) -> bool {
+    node.entry.visible
+        && crate::plugin::site_plugins::active_here(&node.entry.plugin)
+        && !(node.entry.local_task && node.parent.is_some())
+        && followable(&node.entry.path)
 }
 
 /// Whether an entry of `menu` under `parent` is at the top of that menu.
@@ -561,9 +696,10 @@ pub struct Entry<'a> {
     pub title: String,
     /// Its place among the entries beside it.
     pub weight: i32,
-    /// The path of the entry it is under, `None` at the top of the menu.
+    /// The path of the entry it is under, `None` at the top of the menu. That one may not be
+    /// listed, as one of a plugin the operator gave the site: then it is not to be named.
     pub parent: Option<String>,
-    /// How deep it is, 0 at the top.
+    /// How deep it is among those listed, 0 at the top.
     pub depth: usize,
     /// Whether it is drawn, for who may open its page.
     pub shown: Shown,
@@ -591,15 +727,13 @@ pub fn entries_of<'a>(
     overrides: &Overrides,
 ) -> Vec<Entry<'a>> {
     let placed = Placed::new(registry, main, [(menu, overrides)]);
-    let mut listed: HashSet<&str> = HashSet::new();
+    let drawn = placed.drawn();
     let entries: Vec<Entry<'a>> = placed
         .nodes
         .iter()
+        .filter(|node| node.is_own())
         .filter_map(|node| {
             let plugin_says = offered_at(registry, menu, main, &node.entry.path)?;
-            if !listed.insert(&plugin_says.path) {
-                return None;
-            }
             let says = overrides
                 .get(&plugin_says.path)
                 .cloned()
@@ -611,7 +745,7 @@ pub fn entries_of<'a>(
                 depth: 0,
                 shown: if says.hides() {
                     Shown::No
-                } else if node.entry.visible {
+                } else if drawn.contains(plugin_says.path.as_str()) {
                     Shown::Yes
                 } else {
                     Shown::HiddenAbove
@@ -622,27 +756,26 @@ pub fn entries_of<'a>(
         })
         .collect();
 
-    // As a tree: an entry under one that is not listed stands at the top, and is not drawn.
+    // As a tree: an entry under one that is not listed stands at the top.
     let mut under: HashMap<Option<&str>, Vec<&Entry<'a>>> = HashMap::new();
     for entry in &entries {
-        let parent = entry.parent.as_deref().filter(|p| listed.contains(p));
+        let parent = entry
+            .parent
+            .as_deref()
+            .filter(|parent| listed(&entries, parent).is_some());
         under.entry(parent).or_default().push(entry);
     }
-    let mut waiting: Vec<(&Entry<'a>, usize, bool)> = under
+    let mut waiting: Vec<(&Entry<'a>, usize)> = under
         .get(&None)
         .into_iter()
         .flatten()
         .rev()
-        .map(|entry| (*entry, 0, entry.parent.is_none()))
+        .map(|entry| (*entry, 0))
         .collect();
     let mut rows = Vec::with_capacity(entries.len());
-    while let Some((entry, depth, drawn)) = waiting.pop() {
+    while let Some((entry, depth)) = waiting.pop() {
         let mut row = entry.clone();
         row.depth = depth;
-        if row.shown == Shown::Yes && !drawn {
-            row.shown = Shown::HiddenAbove;
-        }
-        let drawn = row.shown == Shown::Yes;
         rows.push(row);
         waiting.extend(
             under
@@ -650,10 +783,15 @@ pub fn entries_of<'a>(
                 .into_iter()
                 .flatten()
                 .rev()
-                .map(|entry| (*entry, depth + 1, drawn)),
+                .map(|entry| (*entry, depth + 1)),
         );
     }
     rows
+}
+
+/// The entry at `path` among `entries`, when it is listed.
+pub fn listed<'e, 'a>(entries: &'e [Entry<'a>], path: &str) -> Option<&'e Entry<'a>> {
+    entries.iter().find(|entry| entry.plugin_says.path == path)
 }
 
 /// The `overrides` of `menu` that count for nothing here, since their entry is no longer
@@ -837,6 +975,147 @@ mod tests {
         let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
         assert_eq!(placed.roots_for(&admin()).len(), 1);
         assert!(placed.children_for("/a", &admin()).is_empty());
+    }
+
+    /// A theme looks up the entries under a path by that path, and its template fails on one
+    /// that is not there.
+    #[test]
+    fn a_parent_stays_one_when_its_entries_are_moved_away() {
+        let registry = tree();
+        let before = Placed::as_registered(&registry).parents().len();
+        let said = overrides(json!({ "/a/b/c": { "parent": "/d" } }));
+        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+        assert!(placed.parents().contains("/a/b"));
+        assert!(placed.parents().contains("/d"));
+        assert_eq!(placed.parents().len(), before + 1);
+    }
+
+    /// The top of the account menu is an entry of `main` too. Hidden there, the account menu
+    /// keeps its entries, as its own page says.
+    #[test]
+    fn hiding_an_entry_leaves_the_menu_under_it_alone() {
+        let registry = registry(json!([
+            { "path": "/user", "title": "People" },
+            { "path": "/mine", "title": "Mine", "parent": "/user" },
+            { "path": "/mine/more", "title": "More", "parent": "/mine" },
+            { "path": "/moved", "title": "Moved" }
+        ]));
+        let said = overrides(json!({
+            "/user": { "shown": false }, "/moved": { "parent": "/user" }
+        }));
+        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+        assert!(placed.roots_for(&admin()).is_empty());
+        let paths = |parent: &str| -> Vec<String> {
+            let under = placed.children_for(parent, &admin()).into_iter();
+            under.map(|(path, _)| path).collect()
+        };
+        assert_eq!(paths("/user"), ["/mine"]);
+        assert_eq!(paths("/mine"), ["/mine/more"]);
+        let shown = |menu: &str, said: &Overrides| -> Vec<Shown> {
+            let listed = entries_of(&registry, menu, HERE, said);
+            listed.iter().map(|entry| entry.shown).collect()
+        };
+        assert_eq!(shown(ACCOUNT, &Overrides::new()), [Shown::Yes, Shown::Yes]);
+        assert_eq!(shown(MAIN, &said), [Shown::No, Shown::HiddenAbove]);
+        // The top of the account menu can be under no entry that is under it.
+        let round = overrides(json!({
+            "/user": { "parent": "/moved" }, "/moved": { "parent": "/user" }
+        }));
+        assert_eq!(entries_of(&registry, MAIN, HERE, &round).len(), 2);
+    }
+
+    /// Entries registered more than once, as the page and the post of a form are, each time
+    /// under another: `/x` under `/b` first and then, as its page, under `/a`.
+    fn twice() -> MenuRegistry {
+        registry(json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/b", "title": "B" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/y", "title": "Y", "parent": "/a" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/z", "title": "Z", "parent": "/a" }
+        ]))
+    }
+
+    fn under(placed: &Placed<'_>, parent: &str) -> Vec<String> {
+        let under = placed.children_for(parent, &admin()).into_iter();
+        under.map(|(path, _)| path).collect()
+    }
+
+    /// Without an override such an entry is at both places, and among those of its weight it
+    /// is where it was first put under that parent.
+    #[test]
+    fn an_entry_registered_twice_keeps_its_places() {
+        let registry = twice();
+        let placed = Placed::as_registered(&registry);
+        assert_eq!(under(&placed, "/a"), ["/y", "/x", "/z"]);
+        assert_eq!(under(&placed, "/b"), ["/x"]);
+        let said = overrides(json!({ "/y": { "title": "Why" } }));
+        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+        assert_eq!(under(&placed, "/a"), ["/y", "/x", "/z"]);
+        assert_eq!(under(&placed, "/b"), ["/x"]);
+    }
+
+    /// Its own place is that of its page, whatever the order the places are kept in: what is
+    /// listed, what is refused and what is hidden all go by it.
+    #[test]
+    fn an_entry_registered_twice_has_one_place_of_its_own() {
+        // A registry of its own each time: the order of a map is another in each.
+        for _ in 0..32 {
+            let registry = twice();
+            let listed = places(&registry, MAIN, json!({}));
+            let x = listed.iter().find(|(path, _)| path == "/x");
+            assert_eq!(x.map(|(_, parent)| parent.as_str()), Some("/a"));
+
+            let none = Overrides::new();
+            let refused = |path: &str, wanted: &str| {
+                parent_refused(&registry, MAIN, HERE, &none, path, Some(wanted), 9)
+            };
+            assert_eq!(refused("/a", "/x"), Some(ParentRefused::UnderItself));
+            assert_eq!(refused("/b", "/x"), None);
+            let round = json!({ "/a": { "parent": "/x" } });
+            assert_eq!(places(&registry, MAIN, round), listed);
+
+            let hides = |path: &str| {
+                let said = overrides(json!({ path: { "shown": false } }));
+                let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+                (under(&placed, "/a"), under(&placed, "/b"))
+            };
+            let paths = |paths: &[&str]| -> Vec<String> {
+                paths.iter().map(|path| (*path).to_string()).collect()
+            };
+            assert_eq!(hides("/b"), (paths(&["/y", "/x", "/z"]), paths(&[])));
+            assert_eq!(hides("/a"), (paths(&[]), paths(&[])));
+        }
+    }
+
+    /// Parents a file gives that lead round among themselves are refused whole, since which
+    /// of them would count depends on the rest.
+    #[test]
+    fn a_file_whose_parents_lead_round_is_refused() {
+        let check = |said: Value| check(&json!({ "overrides": said }));
+        check(json!({ "/a": { "parent": "/b" }, "/b": { "parent": "" } })).expect("no loop");
+        check(json!({ "/a": { "parent": "/b" }, "/b": { "title": "B" } })).expect("none either");
+        let why = check(json!({
+            "/0": { "parent": "/a" },
+            "/a": { "parent": "/b" }, "/b": { "parent": "/c" }, "/c": { "parent": "/a" }
+        }))
+        .expect_err("a loop");
+        assert!(why.contains("/a") && why.contains("under itself"), "{why}");
+    }
+
+    #[test]
+    fn settings_that_hold_no_overrides_say_nothing() {
+        for settings in [
+            json!(["overrides"]),
+            json!("overrides"),
+            json!(null),
+            json!(3),
+        ] {
+            assert!(overrides_in(&settings).is_empty(), "{settings}");
+            assert!(check(&settings).is_err(), "{settings}");
+        }
+        assert!(check(&json!({})).is_ok());
     }
 
     #[test]

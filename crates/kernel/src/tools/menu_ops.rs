@@ -196,8 +196,8 @@ struct GetOutput {
     /// The entries plugins put in it, each after the one it is under. On a site without
     /// links in `main`, visitors see these there.
     entries: Vec<EntryOutput>,
-    /// What this site says of entries it does not have, since their plugin is off, gone or
-    /// no longer has them. It counts again when the entry is back.
+    /// What this site says of entries it cannot change now, for example because their plugin
+    /// is off or gone. It counts again as soon as the site can.
     unused_overrides: Vec<OverrideOutput>,
 }
 
@@ -210,12 +210,14 @@ struct EntryOutput {
     plugin: String,
     /// The text it shows.
     title: String,
-    /// The path of the entry it is under, "" at the top level.
-    parent: String,
+    /// The path of the entry it is under, "" at the top level; absent when that is an entry
+    /// this site cannot change, which is not in this list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
     /// Its place among the entries beside it: a lower weight comes first.
     weight: i32,
-    /// Whether it is drawn, for who may open its page: false for one that is hidden, and for
-    /// one under it.
+    /// Whether it is drawn, for who may open its page and those above it: false for one that
+    /// is hidden, and for one under an entry that is not drawn.
     shown: bool,
     /// What this site says of it; absent when all is as the plugin says.
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
@@ -252,16 +254,21 @@ fn menu_get() -> Tool {
                 .map_err(internal)?;
             let (registry, main) = (ctx.state.menu_registry(), MainHasEntries::on(&ctx.state));
             let overrides = entries::overrides_in(&menu.settings);
-            let entries = entries::entries_of(registry, &menu.name, main, &overrides)
-                .into_iter()
+            let listed = entries::entries_of(registry, &menu.name, main, &overrides);
+            let entries = listed
+                .iter()
                 .map(|entry| EntryOutput {
                     path: entry.plugin_says.path.clone(),
                     plugin: entry.plugin_says.plugin.clone(),
-                    title: entry.title,
-                    parent: entry.parent.unwrap_or_default(),
+                    title: entry.title.clone(),
+                    parent: match entry.parent.as_deref() {
+                        None => Some(String::new()),
+                        Some(parent) => entries::listed(&listed, parent)
+                            .map(|above| above.plugin_says.path.clone()),
+                    },
                     weight: entry.weight,
                     shown: entry.shown == Shown::Yes,
-                    says: Some(entry.says).filter(|says| !says.is_empty()),
+                    says: Some(entry.says.clone()).filter(|says| !says.is_empty()),
                 })
                 .collect();
             let unused_overrides = entries::unused(registry, &menu.name, main, &overrides)

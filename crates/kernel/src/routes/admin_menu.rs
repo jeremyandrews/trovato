@@ -1089,7 +1089,9 @@ async fn show_menu(
     let overrides = entries::overrides_in(&menu.settings);
     let (registry, main) = (state.menu_registry(), MainHasEntries::on(&state));
     let listed = entries::entries_of(registry, &menu.name, main, &overrides);
-    context.insert("entries", &entry_rows(&menu.name, &listed));
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, BASE).await;
+    let unlisted = unlisted(&text);
+    context.insert("entries", &entry_rows(&menu.name, &listed, &unlisted));
     let unused: Vec<UnusedRow<'_>> = entries::unused(registry, &menu.name, main, &overrides)
         .into_iter()
         .map(|(path, says)| UnusedRow {
@@ -1150,47 +1152,42 @@ fn override_address(menu: &str, path: &str) -> String {
     format!("{BASE}/{menu}/override?path={}", urlencoding::encode(path))
 }
 
-/// The title the entry at `path` has on the screens: its own, or its path when it is not
-/// listed.
-fn entry_title<'a>(entries: &'a [Entry<'_>], path: &'a str) -> &'a str {
-    entries
-        .iter()
-        .find(|entry| entry.plugin_says.path == path)
-        .map_or(path, |entry| entry.title.as_str())
+/// What the screens call an entry above another that is none of theirs, as one of a plugin
+/// the operator gave the site is.
+fn unlisted(text: &super::admin_nav::AdminText) -> String {
+    text.plain("Another entry", &[])
 }
 
-/// Where the plugin of `entry` has it, as the title of the entry above or `None` at the top of
-/// the menu.
-fn plugins_place<'a>(
-    entries: &'a [Entry<'_>],
-    menu: &str,
-    entry: &'a Entry<'_>,
-) -> Option<&'a str> {
+/// The title the entry at `path` has on the screens, or `unlisted` for one they do not list:
+/// its path is not to be named.
+fn entry_title<'a>(entries: &'a [Entry<'_>], path: &str, unlisted: &'a str) -> &'a str {
+    entries::listed(entries, path).map_or(unlisted, |entry| entry.title.as_str())
+}
+
+/// The path of the entry the plugin of `entry` has it under, or `None` at the top of the menu.
+fn plugins_place<'a>(menu: &str, entry: &'a Entry<'_>) -> Option<&'a str> {
     entry
         .plugin_says
         .parent
         .as_deref()
         .filter(|parent| !entries::is_top(menu, parent))
-        .map(|parent| entry_title(entries, parent))
 }
 
-fn entry_rows<'a>(menu: &str, entries: &'a [Entry<'_>]) -> Vec<EntryRow<'a>> {
+fn entry_rows<'a>(menu: &str, entries: &'a [Entry<'_>], unlisted: &'a str) -> Vec<EntryRow<'a>> {
+    let title = |path: &str| entry_title(entries, path, unlisted);
     entries
         .iter()
         .map(|entry| {
             let plugin_says = entry.plugin_says;
-            let place = plugins_place(entries, menu, entry);
-            let parent = entry
-                .parent
-                .as_deref()
-                .map(|parent| entry_title(entries, parent));
+            let place = plugins_place(menu, entry);
+            let parent = entry.parent.as_deref();
             EntryRow {
                 path: &plugin_says.path,
                 title: &entry.title,
                 plugin_title: Some(plugin_says.title.as_str())
                     .filter(|title| *title != entry.title),
-                parent,
-                plugin_parent: (parent != place).then(|| place.unwrap_or_default()),
+                parent: parent.map(title),
+                plugin_parent: (parent != place).then(|| place.map(title).unwrap_or_default()),
                 weight: entry.weight,
                 plugin_weight: Some(plugin_says.weight).filter(|weight| *weight != entry.weight),
                 shown: match entry.shown {
@@ -1285,7 +1282,9 @@ fn override_fields(
 ) -> [(&'static str, FormElement); 4] {
     let says = |what: &str| text.plain("As the plugin says ({value})", &[("value", what)]);
     let top = text.plain("Top level", &[]);
-    let place = plugins_place(entries, &menu.name, editing).unwrap_or(&top);
+    let unlisted = unlisted(text);
+    let place = plugins_place(&menu.name, editing)
+        .map_or(top.as_str(), |path| entry_title(entries, path, &unlisted));
     let mut parents = vec![
         (String::new(), says(place)),
         (AT_THE_TOP.to_string(), top.clone()),
@@ -1312,6 +1311,14 @@ fn override_fields(
         parents.push((
             stored.to_string(),
             text.plain("{path} (not used now)", &[("path", stored)]),
+        ));
+    }
+    // What was posted stays chosen, so that a save of the form as it stands is refused again
+    // and does not store the plugin's place.
+    if !parents.iter().any(|(path, _)| *path == values.parent) {
+        parents.push((
+            values.parent.clone(),
+            text.plain("{path} (not possible)", &[("path", &values.parent)]),
         ));
     }
     let weight = editing.plugin_says.weight.to_string();

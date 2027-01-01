@@ -183,21 +183,24 @@ impl Menu {
     /// before a menu had a depth, or before the move of the links into items
     /// raised it, may be deeper than the file says. The menu keeps the levels its
     /// links need then, at most [`crate::content::menu_tree::DEPTH_LIMIT`], and
-    /// the answer says so.
+    /// the answer says so. It also says how many overrides of plugin entries the record had
+    /// that the file has not, since the file is the whole record.
     ///
     /// # Errors
     ///
     /// When it cannot be written.
-    pub(crate) async fn save_imported(&self, pool: &PgPool) -> Result<Option<String>> {
+    pub(crate) async fn save_imported(&self, pool: &PgPool) -> Result<Vec<String>> {
         self.store(pool, true).await
     }
 
     /// Store the record. With `keep`, links deeper than it allows raise its
-    /// `max_depth`, and the answer says so; without, they are an error.
-    async fn store(&self, pool: &PgPool, keep: bool) -> Result<Option<String>> {
+    /// `max_depth`, and the answer says so, as it says what overrides are lost; without,
+    /// links that deep are an error.
+    async fn store(&self, pool: &PgPool, keep: bool) -> Result<Vec<String>> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
-        let stored: Option<i32> = sqlx::query_scalar(
-            "SELECT max_depth FROM menu WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
+        let stored: Option<(i32, serde_json::Value)> = sqlx::query_as(
+            "SELECT max_depth, settings FROM menu WHERE tenant_id = $1 AND name = $2 \
+             FOR NO KEY UPDATE",
         )
         .bind(write_tenant())
         .bind(&self.name)
@@ -207,8 +210,17 @@ impl Menu {
         let most = crate::content::menu_tree::DEPTH_LIMIT;
         let limit = self.max_depth.clamp(1, most);
         let mut max_depth = self.max_depth;
-        let mut said = None;
-        if stored.is_some_and(|was| self.max_depth < was) {
+        let mut said = Vec::new();
+        let (was, settings) = stored.unwrap_or_default();
+        let lost = entries::lost(&settings, &self.settings);
+        if keep && lost > 0 {
+            said.push(format!(
+                "menu '{}': the file leaves out {lost} of its overrides of plugin entries, so \
+                 they are removed",
+                self.name
+            ));
+        }
+        if self.max_depth < was {
             let past = if keep { most } else { limit };
             let levels = crate::content::menu_tree::levels(&mut tx, &self.name, past).await?;
             if levels > limit && !keep {
@@ -220,7 +232,7 @@ impl Menu {
             }
             if levels.min(most) > limit {
                 max_depth = levels.min(most);
-                said = Some(format!(
+                said.push(format!(
                     "menu '{}': its links go deeper than a max_depth of {}, so it keeps {max_depth}",
                     self.name, self.max_depth
                 ));
@@ -337,7 +349,7 @@ impl Menu {
         let Some(mut menu) = stored else {
             // Nothing is said of the entries of a menu without a record.
             return Ok(if over.is_empty() && is_standard(name) {
-                Overridden::Done
+                Overridden::Unchanged
             } else {
                 Overridden::NoMenu
             });
@@ -346,7 +358,11 @@ impl Menu {
         if !problems.is_empty() {
             return Ok(Overridden::Refused(problems));
         }
+        let before = menu.settings.clone();
         entries::put_in(&mut menu.settings, path, over).context("failed to write an override")?;
+        if menu.settings == before {
+            return Ok(Overridden::Unchanged);
+        }
         sqlx::query("UPDATE menu SET settings = $3 WHERE tenant_id = $1 AND name = $2")
             .bind(write_tenant())
             .bind(name)
@@ -421,6 +437,8 @@ pub enum Relabelled {
 pub enum Overridden<P> {
     /// It is stored.
     Done,
+    /// It was so already, and nothing is written.
+    Unchanged,
     /// Nothing is changed, for these reasons.
     Refused(Vec<P>),
     /// There is no such menu.

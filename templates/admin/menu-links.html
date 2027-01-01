@@ -133,7 +133,7 @@
     {% endif %}
     {% if unused %}
     <h3 id="unused-overrides-heading">{{ t(s="Overrides that are not used") }}</h3>
-    <p>{{ t(s="The plugin that had this entry is off, gone, or no longer has it. The override counts again when the entry comes back.") }}</p>
+    <p>{{ t(s="This site cannot change these entries now, for example because their plugin is off or gone. Each override counts again as soon as it can.") }}</p>
     <div class="table-scroll" role="region" aria-labelledby="unused-overrides-heading" tabindex="0">
         <table class="table table--stack">
             <caption class="visually-hidden">{{ t(s="Overrides in the {name} menu that are not used", name=menu.label) }}</caption>

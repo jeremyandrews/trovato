@@ -322,17 +322,18 @@ impl MenuLink {
     ///
     /// Each half is ordered by itself, so that the links are read as they would be alone.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<StageMenus> {
-        /// A link, or with `overrides` a menu whose name is the link's.
+        /// A link, or with `of_menu` the overrides of the menu whose name is the link's.
         #[derive(sqlx::FromRow)]
         struct Row {
             #[sqlx(flatten)]
             link: MenuLink,
+            of_menu: bool,
             overrides: Option<serde_json::Value>,
         }
         let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
             (SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
-                    NULL::jsonb AS overrides
+                    FALSE AS of_menu, NULL::jsonb AS overrides
             FROM "#,
             links!(),
             r#" menu_link
@@ -340,9 +341,10 @@ impl MenuLink {
             ORDER BY menu_name ASC, weight ASC, title ASC, id ASC)
             UNION ALL
             (SELECT '00000000-0000-0000-0000-000000000000'::uuid, name, '', '', NULL, 0, FALSE, '', $1, 0, 0,
-                    settings->'overrides'
+                    TRUE, settings->'overrides'
             FROM menu
-            WHERE tenant_id = $2 AND name IN ('main', 'account') AND settings ? 'overrides')
+            WHERE tenant_id = $2 AND name IN ('main', 'account')
+              AND jsonb_typeof(settings->'overrides') = 'object')
             ORDER BY menu_name ASC, weight ASC, title ASC, id ASC
             "#,
         ))))
@@ -353,13 +355,14 @@ impl MenuLink {
         .context("failed to fetch menu links by stage")?;
 
         let mut menus = StageMenus::default();
-        for Row { link, overrides } in rows {
-            match overrides {
-                None => menus.links.push(link),
-                Some(overrides) => {
-                    let overrides = crate::menu::entries::stored(&overrides);
-                    menus.overrides.insert(link.menu_name, overrides);
-                }
+        for row in rows {
+            if row.of_menu {
+                let overrides = row.overrides.as_ref().map(crate::menu::entries::stored);
+                menus
+                    .overrides
+                    .insert(row.link.menu_name, overrides.unwrap_or_default());
+            } else {
+                menus.links.push(row.link);
             }
         }
         Ok(menus)

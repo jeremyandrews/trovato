@@ -261,32 +261,46 @@ settings:
 ```
 
 - **What is left out is as the plugin says.** An override that says nothing is removed.
+  Where there was none, nothing is written. A path that is no entry of the menu and has no
+  override is refused, since it was mistyped.
 - **It changes the menu and nothing else.** Hiding an entry does not close its page, and who
   may open the page, its breadcrumbs, its tabs and its address stay the plugin's. A hidden
-  entry takes the entries under it along. An entry is drawn only for who may open its
-  page, and not under one the person may not see.
+  entry takes the entries of its menu under it along. An entry is drawn only for who may
+  open its page, and not under one the person may not see. An entry `/user` of `main` is
+  the top of `account` too: hidden in `main`, it leaves the account links as they are.
 - **The title is the same in every language**, and it is text: markup in it is shown as it
   was typed.
 - **An entry its plugin keeps out of menus stays out.** To show such a page, add a link to it.
 - **Moving is within the menu.** An entry is not put under itself or under one of its own, nor
   deeper than the menu's **Most levels**. Both are checked under the lock on the menu, so
   two moves at once make no loop.
-- **An override outlives its entry.** When the plugin is off or gone, or no longer has the
-  entry, the override is kept, listed under **Overrides that are not used**, and can be
-  removed there. It counts again when the entry is back.
+- **An override outlives its entry.** When the site cannot change the entry, for example
+  because the plugin is off, gone, or given to the site by the operator, the override is
+  kept, listed under **Overrides that are not used**, and can be removed there. It counts
+  again as soon as the site can change the entry.
+- **An entry may be registered twice**, as the page and the post of a form are, with another
+  parent each time. Without an override it is drawn under both. What counts on the menu's
+  page, and for what may go under what, is the place of its page. Moved, it is at the new
+  place only.
 
 An override is exported and imported with its menu. An import refuses a file by name when
 an override in it is not of the shape above, an unknown key among them, and writes nothing
-of the set. It keeps an override of an entry this server does not have. Since a menu's file holds all
-of the menu, importing one without overrides removes those of the site.
+of the set. It refuses the same way `settings` that are no map, and parents that lead round
+among the overrides of the file. It keeps an override of an entry this server does not have.
+Since a menu's file holds all of the menu, importing one without overrides removes those of
+the site, and the import warns with how many it removed.
 
-An override that leads round to itself, or deeper than 16 levels, can come from a file or a
-statement only. It loses no entry: the last such parent by path is passed over until the rest
-is a tree, and what else that override says counts.
+A parent that leads round to the entry itself, or deeper than 16 levels, can still come from
+a statement, or from a file whose overrides only make a loop together with what the plugins
+register. It loses no entry: the last such parent by path is passed over until the rest is a
+tree, and what else that override says counts. Until it is taken away, which parent is passed
+over can change with the next move.
 
 Each site says this for itself. On a hosted site the entries of `main` are not drawn at all
 ([Who draws a menu](#who-draws-a-menu)), so there only `account` has entries. The screens of
-a hosted site do not name the entries of a plugin the operator gave it.
+a hosted site do not name the entries of a plugin the operator gave it. An entry of another
+plugin under one of those is listed with "Another entry" as its place, and `menu_get` leaves
+its `parent` out.
 
 The overrides are read in the statement that reads the links of a page, and cached with
 them, so they cost a page no statement. Entries of one weight are drawn in the order the

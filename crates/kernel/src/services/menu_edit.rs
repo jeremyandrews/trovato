@@ -358,13 +358,14 @@ fn said(says: &EntryOverride) -> EntryOverride {
 }
 
 /// Everything wrong with saying `says` of the entry at `path` of `menu`, each at its own
-/// field. To say nothing of it takes away what was said, whether or not there is such an
-/// entry.
+/// field. To say nothing of it takes away what was said, also of an entry the menu has no
+/// more.
 ///
 /// # Errors
 ///
-/// [`MenuError::NotFound`] when the menu has no such entry here, [`MenuError::Invalid`] when
-/// its plugin keeps it out of menus.
+/// [`MenuError::NotFound`] when the menu has no such entry here, and to take away what was
+/// said when it has nothing of it either; [`MenuError::Invalid`] when its plugin keeps it out
+/// of menus.
 pub fn override_problems(
     state: &AppState,
     menu: &Menu,
@@ -374,7 +375,11 @@ pub fn override_problems(
     let (registry, main) = (state.menu_registry(), MainHasEntries::on(state));
     if entries::offered_at(registry, &menu.name, main, path).is_none() {
         if says.is_empty() {
-            return Ok(Vec::new());
+            return if entries::holds(&menu.settings, path) {
+                Ok(Vec::new())
+            } else {
+                Err(MenuError::NotFound)
+            };
         }
         if entries::kept_out(registry, &menu.name, main, path) {
             return Err(MenuError::Invalid(vec![problem(
@@ -394,6 +399,12 @@ pub fn override_problems(
             .as_deref()
             .and_then(|title| too_long("title", title, entries::TITLE_MAX)),
     );
+    if !says.title.as_deref().is_none_or(entries::storable) {
+        problems.push(problem(
+            "title",
+            UiMessage::new("This holds a character that cannot be stored. Type it again."),
+        ));
+    }
     let refused = entries::parent_refused(
         registry,
         &menu.name,
@@ -446,6 +457,7 @@ pub async fn set_override(
     let refused = |menu: &Menu| override_problems(state, menu, path, says).unwrap_or_default();
     match Menu::override_entry(state.db(), name, path, &stored, refused).await? {
         Overridden::Done => {}
+        Overridden::Unchanged => return Ok(stored),
         Overridden::Refused(problems) => return Err(MenuError::Invalid(problems)),
         Overridden::NoMenu => return Err(MenuError::NotFound),
     }

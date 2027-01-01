@@ -5,11 +5,11 @@
 //! What a site says of an entry is `settings.overrides` of the entry's menu, by the path
 //! the plugin registered. Its page is the plugin's: no override opens or closes it.
 //!
-//! One app on a scratch database of this process, with three plugins: `trovato_blog`
-//! (`/blog`), `test_main_entries` (entries of `main`, one gated and one under it) and
-//! `test_menu_entries` (entries under `/user`). Its menus are everybody's, so one test
-//! runs at a time. Requires Postgres (a user allowed to create a database), Redis, and
-//! the plugins built (`./scripts/ci-build-plugins.sh`).
+//! One app on a scratch database of this process, with four plugins: `trovato_blog`
+//! (`/blog`), `test_main_entries` (entries of `main`, one gated and one under it),
+//! `test_menu_entries` (entries under `/user`) and `trovato_audit_log`. Its menus are
+//! everybody's, so one test runs at a time. Requires Postgres (a user allowed to create a
+//! database), Redis, and the plugins built (`./scripts/ci-build-plugins.sh`).
 
 mod common;
 #[path = "common/menu_sites.rs"]
@@ -28,7 +28,12 @@ use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
 use uuid::Uuid;
 
-const PLUGINS: [&str; 3] = ["trovato_blog", "test_main_entries", "test_menu_entries"];
+const PLUGINS: [&str; 4] = [
+    "trovato_blog",
+    "test_main_entries",
+    "test_menu_entries",
+    "trovato_audit_log",
+];
 const PAGE: &str = "/test-main-entries/page";
 const UNDER: &str = "/test-main-entries/page/under";
 const LAST: &str = "/test-main-entries/last";
@@ -36,6 +41,8 @@ const LAST: &str = "/test-main-entries/last";
 const APART: &str = "/test-main-entries/apart";
 const EXTRA: &str = "/test-menu-entries/extra";
 const MINE: &str = "/user/{uid}/test-menu-entries";
+/// The one the other plugin put an entry under.
+const ACCOUNT_ENTRY: &str = "/test-main-entries/account";
 const PERM_PAGE: &str = "see test main page";
 const PERM_EXTRA: &str = "see test menu extra";
 
@@ -136,11 +143,13 @@ fn on_site<F: std::future::Future<Output = ()>>(test: F) {
     });
 }
 
-/// Store `overrides` of a menu as they are, past every check, and every cache cleared.
+/// Store `overrides` of a menu as they are, past every check, with the levels every menu has
+/// at first, and every cache cleared.
 async fn store(menu: &str, overrides: Option<Value>) {
     sqlx::query(
         "INSERT INTO menu (tenant_id, name, label, settings) VALUES ($1, $2, $2, $3) \
-         ON CONFLICT (tenant_id, name) DO UPDATE SET settings = EXCLUDED.settings",
+         ON CONFLICT (tenant_id, name) DO UPDATE SET settings = EXCLUDED.settings, \
+                                                     max_depth = EXCLUDED.max_depth",
     )
     .bind(DEFAULT_TENANT_ID)
     .bind(menu)
@@ -175,6 +184,28 @@ async fn member(permissions: &[&str]) -> (Uuid, Browser) {
 /// Somebody who may edit the menus.
 async fn editor() -> (Uuid, Browser) {
     member(&["administer menus", "access administration pages"]).await
+}
+
+async fn administrator() -> Browser {
+    let name = format!("admin-{}", suffix());
+    app()
+        .create_test_admin(&name, PASSWORD, &format!("{name}@example.com"))
+        .await;
+    Browser::sign_in("localhost", &name).await
+}
+
+/// The navigation an administrator's page context carries, as a theme reads it.
+async fn menus_of_a_theme() -> trovato_kernel::menu::SiteMenus {
+    let viewer = trovato_kernel::tap::UserContext::administrator(Uuid::now_v7(), Vec::new());
+    trovato_kernel::menu::navigation::site_menus(&app().state, &viewer, "en", "/").await
+}
+
+/// What the select `name` of a form has chosen.
+fn chosen(form: &str, name: &str) -> Option<String> {
+    let at = form.find(&format!("name=\"{name}\""))?;
+    let select = &form[at..at + form[at..].find("</select>")?];
+    let before = &select[..select.find("\" selected")?];
+    Some(before[before.rfind('"')? + 1..].to_string())
 }
 
 /// The links of the list of class `list`, in order, with how deep each is.
@@ -290,6 +321,94 @@ fn without_an_override_the_entries_are_as_the_plugins_say() {
             plain(&account(&holder).await),
             [(0, EXTRA, "Test menu extra"), (0, &mine, "Test menu mine")]
         );
+
+        let administrator = administrator().await;
+        assert_eq!(
+            plain(&header(&administrator).await),
+            plain(&header(&holder).await)
+        );
+        let theirs = account(&administrator).await;
+        let theirs: Vec<&str> = theirs.iter().map(|link| link.2.as_str()).collect();
+        assert_eq!(
+            theirs,
+            ["Test menu extra", "Test menu mine", "Test menu under"]
+        );
+
+        // What a theme reads by the path of the parent.
+        let menus = menus_of_a_theme().await;
+        let parents: Vec<&str> = menus
+            .menus_by_parent
+            .keys()
+            .map(String::as_str)
+            .filter(|parent| !parent.starts_with("/admin"))
+            .collect();
+        assert_eq!(parents, [ACCOUNT_ENTRY, PAGE, "/user"]);
+        let under = |parent: &str| -> Vec<&str> {
+            let under = menus.menus_by_parent[parent].iter();
+            under.map(|link| link.title.as_str()).collect()
+        };
+        assert_eq!(under(PAGE), ["Test main under"]);
+        assert_eq!(under(ACCOUNT_ENTRY), ["Test menu under"]);
+        assert_eq!(
+            under("/user"),
+            ["Test menu extra", "Test menu mine", "Test main account"]
+        );
+    });
+}
+
+/// A theme that looks up the entries under a path finds the path, whatever was moved away.
+#[test]
+fn a_theme_finds_every_parent_the_plugins_name() {
+    on_site(async {
+        let parents = async || -> Vec<String> {
+            let menus = menus_of_a_theme().await;
+            menus.menus_by_parent.into_keys().collect()
+        };
+        let before = parents().await;
+        call_here(
+            SET,
+            json!({ "menu_name": "main", "path": UNDER, "parent": "" }),
+        )
+        .await
+        .expect("move the only entry under the page");
+        assert_eq!(parents().await, before);
+        assert!(menus_of_a_theme().await.menus_by_parent[PAGE].is_empty());
+    });
+}
+
+/// Settings that are no map of overrides say nothing, and above all they are no link: a
+/// `main` menu with a link would be drawn instead of the entries.
+#[test]
+fn settings_that_are_no_overrides_take_no_entry_away() {
+    on_site(async {
+        let expected = header(&visitor()).await;
+        assert_eq!(expected.len(), 3);
+        for settings in [
+            json!(["overrides"]),
+            json!("overrides"),
+            json!({ "overrides": null }),
+            json!({ "overrides": ["/blog"] }),
+            json!({ "overrides": "/blog" }),
+        ] {
+            sqlx::query("UPDATE menu SET settings = $2 WHERE tenant_id = $1 AND name = 'main'")
+                .bind(DEFAULT_TENANT_ID)
+                .bind(&settings)
+                .execute(&app().db)
+                .await
+                .expect("store the settings");
+            trovato_kernel::menu::invalidate_config_menus();
+            assert_eq!(header(&visitor()).await, expected, "{settings}");
+            let menus = menus_of_a_theme().await;
+            assert!(!menus.main_menu_owned, "{settings}");
+            // An override can be set all the same.
+            call_here(
+                SET,
+                json!({ "menu_name": "main", "path": "/blog", "title": "News" }),
+            )
+            .await
+            .expect("set an override");
+            assert_eq!(header(&visitor()).await[1].2, "News", "{settings}");
+        }
     });
 }
 
@@ -706,6 +825,29 @@ fn the_menus_page_lists_the_entries_of_plugins() {
     });
 }
 
+/// A move between two entries of one title is a move, and the page says so.
+#[test]
+fn a_move_between_entries_of_one_title_is_listed() {
+    on_site(async {
+        let (_, editor) = editor().await;
+        for (path, says) in [
+            (LAST, json!({ "title": "Test main page" })),
+            (UNDER, json!({ "parent": LAST })),
+        ] {
+            let mut input = says;
+            input["menu_name"] = json!("main");
+            input["path"] = json!(path);
+            call_here(SET, input).await.expect("set an override");
+        }
+        let html = editor.page(&format!("{MENUS}/main")).await;
+        let under = row(&html, UNDER).expect("the entry's row");
+        let both = "Test main page The plugin says: Test main page";
+        assert!(under.contains(both), "{under}");
+        let last = row(&html, PAGE).expect("the page's row");
+        assert!(!last.contains("The plugin says"), "{last}");
+    });
+}
+
 /// The form and the tool store the same, and each takes an override away.
 #[test]
 fn the_form_and_the_tool_store_the_same() {
@@ -793,10 +935,108 @@ fn what_is_no_entry_of_the_menu_is_refused() {
         .expect_err("the plugin keeps it out of menus")
         .to_string();
         assert!(why.contains("keeps this entry out of menus"), "{why}");
-        // To take away what is not there is no error.
-        call_here(SET, json!({ "menu_name": "main", "path": "/nowhere" }))
+        assert_eq!(settings("main").await, json!({}));
+    });
+}
+
+/// To take away the override of an entry the menu does not have, and has none of, is refused:
+/// the path was mistyped. Where the entry is there and nothing was said of it, all is as
+/// asked, and nothing is written for it.
+#[test]
+fn taking_away_what_is_not_there() {
+    use trovato_kernel::cache::generation::{self, CacheKind};
+    on_site(async {
+        call_here(
+            SET,
+            json!({ "menu_name": "main", "path": "/blog", "title": "News" }),
+        )
+        .await
+        .expect("an override");
+        for (menu, path) in [
+            ("main", "/blogs"),
+            ("main", "/blog/"),
+            ("main", EXTRA),
+            ("main", APART),
+            ("account", "/blog"),
+            ("footer", "/blog"),
+        ] {
+            let why = call_here(SET, json!({ "menu_name": menu, "path": path }))
+                .await
+                .expect_err(path)
+                .to_string();
+            assert!(!why.contains("keeps this entry"), "{menu} {path}: {why}");
+        }
+
+        let records = async || -> i64 {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE entity_type = 'menu' AND entity_id = 'main'",
+            )
+            .fetch_one(&app().db)
             .await
-            .expect("nothing to take away");
+            .expect("count the records")
+        };
+        let clears = async || {
+            assert!(generation::settled(std::time::Duration::from_secs(10)).await);
+            generation::current(app().state.redis(), CacheKind::Menus).await
+        };
+        // Another program's write may clear the same Redis's menus in one of these.
+        let mut quiet = false;
+        for _ in 0..20 {
+            let before = (records().await, clears().await);
+            let answer = call_here(SET, json!({ "menu_name": "main", "path": LAST }))
+                .await
+                .expect("all is as the plugin says");
+            assert_eq!(answer, json!({ "path": LAST }));
+            assert_eq!(records().await, before.0, "no record of no change");
+            if clears().await == before.1 {
+                quiet = true;
+                break;
+            }
+        }
+        assert!(quiet, "every call cleared the menus");
+
+        // Taking away what is there is recorded.
+        let before = records().await;
+        call_here(SET, json!({ "menu_name": "main", "path": "/blog" }))
+            .await
+            .expect("take it away");
+        assert_eq!(records().await, before + 1);
+        assert_eq!(settings("main").await, json!({}));
+    });
+}
+
+/// No database text holds a NUL, so a title with one is refused at its field, and a file with
+/// one before anything of it is stored.
+#[test]
+fn a_title_with_a_nul_is_refused() {
+    on_site(async {
+        let (_, editor) = editor().await;
+        let answer = say(&editor, "main", "/blog", &[("title", "a\0b")]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert!(error_at(&answer.body, "title").is_some(), "{}", answer.body);
+        for input in [json!({ "title": "a\0b" }), json!({ "parent": "/a\0b" })] {
+            let mut input = input;
+            input["menu_name"] = json!("main");
+            input["path"] = json!("/blog");
+            let why = call_here(SET, input).await.expect_err("a NUL");
+            assert!(
+                !matches!(why, trovato_kernel::tools::ToolError::Internal),
+                "{why:?}"
+            );
+        }
+        for overrides in [
+            r#"{"/blog": {"title": "a\0b"}}"#,
+            r#"{"/blog": {"parent": "/a\0b"}}"#,
+            r#"{"/a\0b": {"title": "a"}}"#,
+        ] {
+            let file = format!("name: main\nlabel: Changed\nsettings:\n  overrides: {overrides}\n");
+            let why = match import(&file).await {
+                Err(why) => format!("{why:#}"),
+                Ok(done) => format!("{done:?}"),
+            };
+            assert!(why.contains("menu.main"), "{overrides}: {why}");
+            assert!(why.contains("overrides: "), "{overrides}: {why}");
+        }
         assert_eq!(settings("main").await, json!({}));
     });
 }
@@ -836,6 +1076,18 @@ fn a_place_that_cannot_be_is_refused_at_the_field() {
             for (name, value) in [("title", "Kept title"), ("weight", "4")] {
                 assert_eq!(common::input_value_in(form, name).as_deref(), Some(value));
             }
+            // So is the place, though the form does not offer it: saved again as it stands,
+            // it is refused again, and not stored as something else.
+            assert_eq!(chosen(form, "parent").as_deref(), Some(parent));
+            let mut again = hidden(&answer.body, FORM);
+            for name in ["title", "weight"] {
+                let value = common::input_value_in(form, name).unwrap();
+                again.push((name.to_string(), value));
+            }
+            again.push(("parent".to_string(), chosen(form, "parent").unwrap()));
+            let answer = editor.post(&screen("main", PAGE), &again).await;
+            assert!(error_at(&answer.body, "parent").is_some(), "{parent}");
+            assert_eq!(settings("main").await, json!({}), "{parent}");
         }
         let answer = say(&editor, "main", PAGE, &[("weight", "heavy")]).await;
         assert!(
@@ -861,11 +1113,6 @@ fn a_place_that_cannot_be_is_refused_at_the_field() {
         );
         // Alone it fits.
         saved(&say(&editor, "main", "/blog", &[("parent", LAST)]).await);
-        sqlx::query("UPDATE menu SET max_depth = 9 WHERE tenant_id = $1 AND name = 'main'")
-            .bind(DEFAULT_TENANT_ID)
-            .execute(&app().db)
-            .await
-            .unwrap();
     });
 }
 
@@ -1124,6 +1371,38 @@ fn an_override_travels_in_the_menus_file() {
     });
 }
 
+/// A file is the whole of the menu's record, so one from before the overrides takes them
+/// away. The import says how many.
+#[test]
+fn an_import_says_what_overrides_it_takes_away() {
+    on_site(async {
+        let said = json!({
+            "/blog": { "title": "News" }, LAST: { "weight": 9 }, "/elsewhere": { "shown": false }
+        });
+        store("main", Some(said)).await;
+        let told = async |overrides: &str| -> Vec<String> {
+            let file = format!("name: main\nlabel: Main\nsettings: {{{overrides}}}\n");
+            let done = import(&file).await.expect("import the file");
+            let warnings = done.warnings.into_iter();
+            warnings.filter(|said| said.contains("overrides")).collect()
+        };
+        // What it changes or brings is what the file is for.
+        let same = "overrides: {/blog: {title: Posts}, /new: {weight: 1}, \
+                    /elsewhere: {shown: false}, /test-main-entries/last: {weight: 9}}";
+        assert_eq!(told(same).await, Vec::<String>::new());
+        let fewer = told("overrides: {/blog: {title: News}}").await;
+        assert_eq!(fewer.len(), 1, "{fewer:?}");
+        assert!(
+            fewer[0].contains("main") && fewer[0].contains('3'),
+            "{fewer:?}"
+        );
+        let none = told("").await;
+        assert!(none.len() == 1 && none[0].contains('1'), "{none:?}");
+        assert_eq!(settings("main").await, json!({}));
+        assert!(told("").await.is_empty());
+    });
+}
+
 /// A file whose overrides are not what this release reads is refused by its name, and
 /// nothing of it is written.
 #[test]
@@ -1140,6 +1419,7 @@ fn a_file_with_a_wrong_override_is_refused() {
             ("{/blog: {parent: news}}", "parent"),
             ("{/blog: {parent: /blog}}", "parent"),
             ("{/blog: {shown: maybe}}", "/blog"),
+            ("{/blog: {parent: /a}, /a: {parent: /blog}}", "under itself"),
         ] {
             let file = format!("name: main\nlabel: Changed\nsettings:\n  overrides: {overrides}\n");
             let why = match import(&file).await {
@@ -1149,6 +1429,16 @@ fn a_file_with_a_wrong_override_is_refused() {
             assert!(why.contains("menu.main"), "{overrides}: {why}");
             assert!(why.contains(names), "{overrides}: {why}");
             assert_eq!(settings("main").await, json!({}), "{overrides}");
+        }
+        for whole in ["[overrides]", "overrides", "3", "~"] {
+            let file = format!("name: main\nlabel: Changed\nsettings: {whole}\n");
+            let why = match import(&file).await {
+                Err(why) => format!("{why:#}"),
+                Ok(done) => format!("{done:?}"),
+            };
+            assert!(why.contains("menu.main"), "{whole}: {why}");
+            assert!(why.contains("settings"), "{whole}: {why}");
+            assert_eq!(settings("main").await, json!({}), "{whole}");
         }
     });
 }
