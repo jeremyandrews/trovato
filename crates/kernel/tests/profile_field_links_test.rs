@@ -471,7 +471,12 @@ fn a_translation_of_a_profile_tells_nothing_of_its_links() {
             .unwrap();
         let mut told = Vec::new();
         for (who, viewer) in world.viewers() {
-            for field in ["_words.field_site.title", "field_site", "field_site.title"] {
+            for field in [
+                "_words.field_site.title",
+                "field_site",
+                "field_site.title",
+                "field_sites",
+            ] {
                 let chosen = json!({ "filters": [by(field, "contains", SECRET)] });
                 let definition = world.definition(&["translation"], chosen);
                 let rows = world.rows(&viewer, &definition, json!({})).await;
