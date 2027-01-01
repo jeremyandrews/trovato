@@ -1001,6 +1001,10 @@ fn a_fields_screens_tell_nothing_of_another_sites_gather() {
     run_test(async {
         let (a, b) = (seed_site("s7fa").await, seed_site("s7fb").await);
         let kind = format!("s7_kind_{}", suffix());
+        let settings = json!({ "fields": [{
+            "field_name": "field_cost", "field_type": "Integer", "label": "Cost",
+            "required": false, "cardinality": 1, "settings": {}
+        }] });
         for site in [&a, &b] {
             sqlx::query(
                 "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings) \
@@ -1008,14 +1012,21 @@ fn a_fields_screens_tell_nothing_of_another_sites_gather() {
             )
             .bind(site.tenant)
             .bind(&kind)
-            .bind(json!({ "fields": [{
-                "field_name": "field_cost", "field_type": "Integer", "label": "Cost",
-                "required": false, "cardinality": 1, "settings": {}
-            }] }))
+            .bind(&settings)
             .execute(&app().db)
             .await
             .expect("the site's own type");
         }
+        // The main site's too: an index is made of a field its type has.
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings, template) \
+             VALUES ($1, $1, 'admin', $2, TRUE)",
+        )
+        .bind(&kind)
+        .bind(&settings)
+        .execute(&app().db)
+        .await
+        .expect("the main site's type");
         app().state.content_types().reload_from_db().await.unwrap();
         let sorted = |id: String| {
             let mut gather = listing(&id, "By cost", "x", None);
