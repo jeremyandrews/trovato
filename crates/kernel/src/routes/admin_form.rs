@@ -81,7 +81,9 @@ async fn render_boxed(
 }
 
 /// [`render`] of a form that has the fields of an item of `item_type`, `item` or a
-/// new one, so that "Add another" knows whose field it adds a value to.
+/// new one, so that "Add another" knows whose field it adds a value to, and a search of
+/// a `Media` field what `media` listed.
+#[allow(clippy::too_many_arguments)] // One form, whose item it is and what it shows.
 pub(crate) async fn render_for_item(
     state: &AppState,
     session: &Session,
@@ -89,12 +91,14 @@ pub(crate) async fn render_for_item(
     form: Form,
     item_type: &str,
     item: Option<uuid::Uuid>,
+    media: &super::item_media::FormMedia,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
     let mut form_state = FormState::new(form.form_id.clone(), "");
     form_state.user_id = Some(viewer.id);
     form_state.item_type = Some(item_type.to_string());
     form_state.item_id = item;
+    media.remember(&mut form_state);
     let text = super::admin_nav::AdminText::for_page(state, viewer, "/admin/").await;
     let form = state
         .forms()
