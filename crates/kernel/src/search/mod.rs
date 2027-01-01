@@ -1321,7 +1321,14 @@ impl SearchService {
         if low.is_empty() {
             return Ok(found);
         }
-        let said = self.said_in_comments(&asked, visibility, &low).await?;
+        // Without an answer those of the rank asked for are still right.
+        let said = match self.said_in_comments(&asked, visibility, &low).await {
+            Ok(said) => said,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "failed to read what comments say of a question");
+                Vec::new()
+            }
+        };
         found
             .results
             .retain(|r| r.rank >= min_rank || said.contains(&r.id));
