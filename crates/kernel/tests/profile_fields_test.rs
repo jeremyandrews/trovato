@@ -158,8 +158,8 @@ fn a_field_is_shown_to_whom_its_visibility_names() {
 }
 
 /// A feed draws each entry from its whole item, whatever the gather lists: of a profile
-/// it has those of the fields a lens of the site's names that its reader is shown, and
-/// nothing of how the person is told of things.
+/// it has those of the fields a lens of the site's names that its reader is shown, those
+/// that say how the person is told of things among them.
 #[test]
 fn a_feed_of_profiles_has_the_fields_its_reader_is_shown() {
     use trovato_kernel::display::store;
@@ -235,7 +235,8 @@ fn a_feed_of_profiles_has_the_fields_its_reader_is_shown() {
                     );
                     // The lens as shipped draws the text of an item, which a profile has not.
                     assert_eq!(said(&feed), if own_lens { sees } else { &[] }, "{what}");
-                    assert!(!feed.contains("weekly"), "{what}");
+                    let all = own_lens && sees.len() == ALL.len();
+                    assert_eq!(feed.contains("Weekly"), all, "{what}");
                 }
             }
         }
