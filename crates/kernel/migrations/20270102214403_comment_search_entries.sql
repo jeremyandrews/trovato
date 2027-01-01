@@ -1,0 +1,364 @@
+-- Each comment has its own search entry, 3 of 8: who writes it.
+--
+-- Until now a write of a comment built its host's search vector again over the
+-- whole thread. From here on a comment item has a vector of its own, written by
+-- the database whoever writes the row, and empty unless a visitor of the host sees
+-- the comment: published, with every comment above it there and published.
+--
+-- The eight files are applied while the release before serves and posts comments,
+-- in the order that leaves no comment without a way to be found:
+--
+--   3. This file: every comment written from now on has its entry. The host's
+--      vector goes on holding the words of its thread, for the release before.
+--   4. The entries of the comments that are there, in batches.
+--   5. Their index.
+--   6. The host's vector stops holding its thread, and a comment's write stops
+--      touching it. This release searches the entries; the one before finds a host
+--      by its comments until file 7 reaches it.
+--   7. The vectors of the hosts without the words of their threads, in batches.
+--   8. What only the move needed goes.
+
+-- ---------------------------------------------------------------------------
+-- What an entry holds
+-- ---------------------------------------------------------------------------
+
+-- The words of one comment that everybody who may read the comment is shown, all at
+-- weight D: its subject, its text, and the text its type's own fields hold.
+--
+-- Left out: a field limited to some roles; a link to an item, which is shown only to
+-- those who may open the item; a value under a name its type has no field for; and
+-- everything of an erased comment. `p_hidden` leaves out more fields, those a plugin
+-- hides from one viewer (`crates/kernel/src/search/entries.rs`).
+--
+-- A comment too long for a vector keeps the words up to there: its write never fails
+-- for them.
+CREATE FUNCTION comment_entry_words(p_tenant UUID, p_type TEXT, p_title TEXT, p_fields JSONB,
+                                    p_hidden TEXT[] DEFAULT '{}')
+RETURNS tsvector
+LANGUAGE plpgsql STABLE SET enable_seqscan TO 'off' AS $$
+DECLARE
+    vector tsvector := ''::tsvector;
+    part TEXT;
+BEGIN
+    IF p_fields->'tombstone' = 'true'::jsonb THEN
+        RETURN vector;
+    END IF;
+    FOR part IN
+        WITH defined AS (
+            SELECT def->>'field_name' AS name,
+                   CASE
+                       WHEN def->'field_type' = '"TextLong"'::jsonb THEN 'text'
+                       WHEN jsonb_typeof(def->'field_type') = 'object'
+                            AND def->'field_type' ? 'Text' THEN 'text'
+                       WHEN def->'field_type' = '"Link"'::jsonb
+                            OR (jsonb_typeof(def->'field_type') = 'object'
+                                AND def->'field_type' ? 'Link') THEN 'link'
+                       WHEN def->'field_type' = '"List"'::jsonb THEN 'list'
+                   END AS reads,
+                   def->'settings'->'allowed_values' AS allowed_values,
+                   -- The limit the kernel reads (field_limits.rs), and a field only
+                   -- the kernel writes.
+                   COALESCE(def->'settings'->'access'->'view' = 'true'::jsonb
+                            OR def->'settings'->'system' = 'true'::jsonb, FALSE) AS kept_back,
+                   n
+            FROM item_type_of(p_tenant, p_type) t,
+                 jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(t.settings->'fields') = 'array'
+                          THEN t.settings->'fields' ELSE '[]'::jsonb END
+                 ) WITH ORDINALITY AS d(def, n)
+        ),
+        searched AS (
+            -- The text is every comment's, whatever its type says of it.
+            SELECT 'body' AS name, 'text' AS reads, NULL::jsonb AS allowed_values, 0::bigint AS n
+            UNION ALL
+            SELECT name, reads, allowed_values, n FROM defined
+            WHERE name <> 'body' AND reads IS NOT NULL
+        )
+        SELECT words FROM (
+            SELECT p_title AS words, -1::bigint AS n
+            UNION ALL
+            SELECT (SELECT string_agg(
+                        CASE s.reads
+                            WHEN 'text' THEN concat_ws(' ',
+                                COALESCE(e.v->>'value',
+                                         CASE WHEN jsonb_typeof(e.v) = 'string' THEN e.v #>> '{}' END),
+                                e.v->>'summary')
+                            WHEN 'link' THEN e.v->>'title'
+                            ELSE (SELECT av->>'label'
+                                  FROM jsonb_array_elements(
+                                      CASE WHEN jsonb_typeof(s.allowed_values) = 'array'
+                                           THEN s.allowed_values ELSE '[]'::jsonb END) AS av
+                                  WHERE av->>'key' = (e.v #>> '{}') LIMIT 1)
+                        END, ' ' ORDER BY e.at)
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(p_fields->s.name) = 'array' THEN p_fields->s.name
+                             ELSE jsonb_build_array(p_fields->s.name) END) WITH ORDINALITY AS e(v, at)
+                    -- In a field of any kind: a link kept from before stays one.
+                    WHERE jsonb_typeof(e.v) <> 'object' OR NOT e.v ? 'target_item'),
+                   s.n
+            FROM searched s
+            WHERE p_fields ? s.name
+              AND NOT s.name = ANY(p_hidden)
+              AND NOT EXISTS (SELECT 1 FROM defined d WHERE d.name = s.name AND d.kept_back)
+        ) said
+        WHERE words <> ''
+        ORDER BY said.n
+    LOOP
+        vector := vector || to_tsvector('english', regexp_replace(part, '<[^>]*>', ' ', 'g'));
+    END LOOP;
+    RETURN vector;
+EXCEPTION WHEN program_limit_exceeded THEN
+    RETURN vector;
+END;
+$$;
+
+-- Whether a visitor of `p_host` sees the comment at `p_thread`: it is published, and
+-- so is every comment above it, whose keys its own key begins with. VOLATILE, so that
+-- a trigger sees what its own statement and the ones before it wrote.
+--
+-- This and what follows read a thread by its key, which only a comment has, and do not
+-- say `kind = 1` beside it: of a long thread the planner may then take an index that
+-- holds the whole of it in another order.
+CREATE FUNCTION comment_is_seen(p_host UUID, p_thread TEXT, p_status SMALLINT) RETURNS BOOLEAN
+LANGUAGE plpgsql VOLATILE SET enable_seqscan TO 'off' AS $$
+DECLARE
+    key TEXT COLLATE "C" := p_thread;
+BEGIN
+    IF p_host IS NULL OR p_thread IS NULL OR p_status IS DISTINCT FROM 1 THEN
+        RETURN FALSE;
+    END IF;
+    WHILE strpos(key, '.') > 0 LOOP
+        key := left(key, length(key) - strpos(reverse(key), '.'));
+        PERFORM 1 FROM item WHERE host_id = p_host AND thread = key AND status = 1;
+        IF NOT FOUND THEN
+            RETURN FALSE;
+        END IF;
+    END LOOP;
+    RETURN TRUE;
+END;
+$$;
+
+-- The entry is the database's alone: whatever a statement writes into it, this
+-- writes what it is. To have one made again, write anything.
+CREATE FUNCTION comment_entry_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.search_vector := CASE
+        WHEN comment_is_seen(NEW.host_id, NEW.thread, NEW.status)
+        THEN comment_entry_words(NEW.tenant_id, NEW.type, NEW.title, NEW.fields)
+        ELSE ''::tsvector END;
+    RETURN NEW;
+END;
+$$;
+-- After `item_set_kind` and `trg_item_search`, by its name.
+CREATE TRIGGER trg_item_search_comment
+    BEFORE INSERT OR UPDATE OF title, fields, type, tenant_id, status, host_id, thread, search_vector
+    ON item FOR EACH ROW WHEN (NEW.kind = 1) EXECUTE FUNCTION comment_entry_write();
+
+-- ---------------------------------------------------------------------------
+-- The replies to a comment that is hidden, shown or gone
+-- ---------------------------------------------------------------------------
+
+-- The replies whose entries wait to be made again, because there are too many for the
+-- write that hid or showed the comment above them: every comment of `host_id` under
+-- `thread`. No search finds one of them while the row is here, so hiding a comment
+-- hides them at once. `after`: made again up to this key.
+CREATE TABLE comment_search_pending (
+    host_id UUID NOT NULL REFERENCES item (id) ON DELETE CASCADE,
+    thread TEXT COLLATE "C" NOT NULL,
+    after TEXT COLLATE "C" NOT NULL,
+    queued TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (host_id, thread)
+);
+
+-- Make the entries of `p_comments` again, those that are published, taken in the order
+-- of their threads.
+CREATE FUNCTION comment_entries_again(p_comments UUID[]) RETURNS VOID
+LANGUAGE plpgsql SET enable_seqscan TO 'off' SET enable_nestloop TO 'on' AS $$
+BEGIN
+    UPDATE item SET search_vector = ''::tsvector WHERE id IN (
+        SELECT id FROM item WHERE id = ANY(p_comments) AND kind = 1 AND status = 1
+        ORDER BY host_id, thread FOR NO KEY UPDATE);
+END;
+$$;
+
+-- Make the entries under `p_thread` again: up to 10,000 now, more by cron
+-- (`comment_entries_catch_up`). Every published one is written, whatever this
+-- transaction sees in it: another may be writing it at the same time, and waits.
+CREATE FUNCTION comment_entries_below(p_host UUID, p_thread TEXT) RETURNS VOID
+LANGUAGE plpgsql SET enable_seqscan TO 'off' SET enable_nestloop TO 'on' AS $$
+DECLARE
+    below BIGINT;
+BEGIN
+    SELECT count(*) INTO below FROM (
+        SELECT 1 FROM item WHERE host_id = p_host
+        AND thread > p_thread AND thread < p_thread || '/' ORDER BY thread LIMIT 10001) b;
+    IF below > 10000 THEN
+        INSERT INTO comment_search_pending (host_id, thread, after)
+        VALUES (p_host, p_thread, p_thread)
+        ON CONFLICT (host_id, thread) DO UPDATE SET after = EXCLUDED.after, queued = EXCLUDED.queued;
+    ELSIF below > 0 THEN
+        UPDATE item SET search_vector = ''::tsvector WHERE id IN (
+            SELECT id FROM item WHERE host_id = p_host AND status = 1
+            AND thread > p_thread AND thread < p_thread || '/'
+            ORDER BY thread FOR NO KEY UPDATE);
+    END IF;
+END;
+$$;
+
+-- Make the next `batch` entries that wait. How many comments it went through, or NULL
+-- when none wait, or another server is at it.
+--
+-- What waits is read and not locked: a write may hold a reply this waits for, and go on
+-- to hide a comment above it. If it did, `queued` is another and all of them wait again,
+-- for the next run.
+CREATE FUNCTION comment_entries_catch_up(batch INT) RETURNS BIGINT
+LANGUAGE plpgsql SET enable_seqscan TO 'off' AS $$
+DECLARE
+    job comment_search_pending;
+    past TEXT COLLATE "C";
+    done BIGINT;
+BEGIN
+    IF NOT pg_try_advisory_xact_lock(hashtextextended('comment_search_pending', 0)) THEN
+        RETURN NULL;
+    END IF;
+    SELECT * INTO job FROM comment_search_pending ORDER BY queued, host_id, thread LIMIT 1;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    SELECT max(b.thread), count(*) INTO past, done FROM (
+        SELECT thread FROM item
+        WHERE host_id = job.host_id AND thread > job.after AND thread < job.thread || '/'
+        ORDER BY thread LIMIT batch) b;
+    UPDATE item SET search_vector = ''::tsvector WHERE id IN (
+        SELECT id FROM item WHERE host_id = job.host_id AND status = 1
+        AND thread > job.after AND thread <= past
+        ORDER BY thread FOR NO KEY UPDATE);
+    PERFORM 1 FROM comment_search_pending
+    WHERE host_id = job.host_id AND thread = job.thread AND queued = job.queued
+    FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF done < batch THEN
+        DELETE FROM comment_search_pending WHERE host_id = job.host_id AND thread = job.thread;
+    ELSE
+        UPDATE comment_search_pending SET after = past
+        WHERE host_id = job.host_id AND thread = job.thread;
+    END IF;
+    RETURN done;
+END;
+$$;
+
+-- Make the entries under each of the comments at `p_threads` of `p_hosts` again,
+-- which a statement hid, showed or deleted. One under another of them is done with it.
+CREATE FUNCTION comment_entries_follow(p_hosts UUID[], p_threads TEXT[]) RETURNS VOID
+LANGUAGE plpgsql SET enable_seqscan TO 'off' SET enable_nestloop TO 'on' AS $$
+DECLARE
+    c RECORD;
+    host UUID;
+    top TEXT;
+BEGIN
+    FOR c IN SELECT DISTINCT u.host_id, u.thread COLLATE "C" AS thread
+             FROM unnest(p_hosts, p_threads) AS u(host_id, thread)
+             -- A host deleted with its comments leaves none behind, and most comments have
+             -- no reply: what follows one in the thread says so.
+             WHERE EXISTS (SELECT 1 FROM item WHERE id = u.host_id)
+               AND (SELECT r.thread FROM item r WHERE r.host_id = u.host_id
+                    AND r.thread > u.thread COLLATE "C" ORDER BY r.thread LIMIT 1)
+                   < u.thread || '/'
+             ORDER BY 1, 2
+    LOOP
+        IF host IS NOT DISTINCT FROM c.host_id AND starts_with(c.thread, top || '.') THEN
+            CONTINUE;
+        END IF;
+        host := c.host_id;
+        top := c.thread;
+        PERFORM comment_entries_below(host, top);
+    END LOOP;
+END;
+$$;
+
+-- As 20261231185516_incompatible_comments_into_items.sql has them, and the entries of
+-- the replies: in the order every write takes the rows, the comments before what is
+-- written for their host.
+CREATE OR REPLACE FUNCTION comment_items_written() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    hosts UUID[];
+    threads TEXT[];
+BEGIN
+    SELECT array_agg(host_id), array_agg(thread) INTO hosts, threads
+    FROM written WHERE kind = 1 AND status = 1;
+    IF hosts IS NOT NULL THEN
+        PERFORM comment_entries_follow(hosts, threads);
+        PERFORM comment_hosts_written(ARRAY(SELECT DISTINCT unnest(hosts)));
+    END IF;
+    RETURN NULL;
+END;
+$$;
+-- The two sets of rows are joined by a hash whatever the plan was made for: the plan
+-- of a statement that changed one row is kept, and the next may change ten thousand.
+CREATE OR REPLACE FUNCTION comment_items_changed() RETURNS trigger
+LANGUAGE plpgsql SET enable_nestloop TO 'off' AS $$
+DECLARE
+    moved UUID[];
+    hosts UUID[];
+    threads TEXT[];
+    queued UUID[];
+BEGIN
+    SELECT array_agg(n.id) FILTER (WHERE n.status = 1
+               AND (n.host_id, n.thread) IS DISTINCT FROM (o.host_id, o.thread)),
+           array_agg(n.host_id) FILTER (WHERE (n.status = 1) IS DISTINCT FROM (o.status = 1)),
+           array_agg(n.thread) FILTER (WHERE (n.status = 1) IS DISTINCT FROM (o.status = 1)),
+           array_agg(DISTINCT n.host_id) FILTER (WHERE (n.status = 1 OR o.status = 1)
+               AND (n.status, n.title, n.fields, n.thread)
+                   IS DISTINCT FROM (o.status, o.title, o.fields, o.thread))
+    INTO moved, hosts, threads, queued
+    FROM after_write n JOIN before_write o ON o.id = n.id
+    WHERE n.kind = 1;
+    -- Moved in the thread: what is above each is known once all of them are moved.
+    IF moved IS NOT NULL THEN
+        PERFORM comment_entries_again(moved);
+    END IF;
+    IF hosts IS NOT NULL THEN
+        PERFORM comment_entries_follow(hosts, threads);
+    END IF;
+    PERFORM comment_hosts_written(queued);
+    RETURN NULL;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- The comments that are there
+-- ---------------------------------------------------------------------------
+
+-- Write the entry of every comment of every site, `batch` comments at a time in the
+-- order of the threads, each batch committed on its own. A run that was stopped is run
+-- again: it passes over the entries that are there.
+CREATE PROCEDURE comment_search_entries(batch INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    from_host UUID := '00000000-0000-0000-0000-000000000000';
+    from_thread TEXT COLLATE "C" := '';
+    to_host UUID;
+    to_thread TEXT COLLATE "C";
+BEGIN
+    LOOP
+        SELECT b.host_id, b.thread INTO to_host, to_thread FROM (
+            SELECT host_id, thread FROM item
+            WHERE host_id IS NOT NULL AND kind = 1 AND (host_id, thread) > (from_host, from_thread)
+            ORDER BY host_id, thread LIMIT batch
+        ) b ORDER BY b.host_id DESC, b.thread DESC LIMIT 1;
+        EXIT WHEN to_host IS NULL;
+        UPDATE item SET search_vector = ''::tsvector WHERE id IN (
+            SELECT id FROM item
+            WHERE host_id IS NOT NULL AND kind = 1 AND status = 1
+              AND (host_id, thread) > (from_host, from_thread)
+              AND (host_id, thread) <= (to_host, to_thread)
+              AND COALESCE(search_vector, ''::tsvector) = ''::tsvector
+            ORDER BY host_id, thread FOR NO KEY UPDATE);
+        COMMIT;
+        from_host := to_host;
+        from_thread := to_thread;
+    END LOOP;
+END;
+$$;
