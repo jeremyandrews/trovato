@@ -276,15 +276,29 @@ pub async fn key_of(conn: &mut sqlx::PgConnection, name: &str) -> i64 {
 /// while it holds a lock must be waited for like this, or two copies of one
 /// target on a fresh database (the flake gate) wait for each other for ever.
 ///
-/// Nor inside an open transaction, with `pg_try_advisory_xact_lock`: an index
-/// build that meets the snapshot of one ask waits for the end of the
-/// transaction the ask was in, long after the snapshot is gone (B575cs).
-///
 /// # Panics
 ///
 /// When the database cannot be asked.
 pub async fn wait_for_key(conn: &mut sqlx::PgConnection, key: i64) {
-    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+    ask_until_held(conn, "SELECT pg_try_advisory_lock($1)", key).await;
+}
+
+/// [`wait_for_key`], for the transaction open on `conn`: its end gives the
+/// lock back.
+///
+/// Not for a lock held while an index is built with `CREATE INDEX
+/// CONCURRENTLY`: a build that meets the snapshot of one ask waits for the end
+/// of the transaction the ask was in, long after the snapshot is gone (B575cs).
+///
+/// # Panics
+///
+/// When the database cannot be asked.
+pub async fn wait_for_key_in(conn: &mut sqlx::PgConnection, key: i64) {
+    ask_until_held(conn, "SELECT pg_try_advisory_xact_lock($1)", key).await;
+}
+
+async fn ask_until_held(conn: &mut sqlx::PgConnection, ask: &'static str, key: i64) {
+    while !sqlx::query_scalar::<_, bool>(ask)
         .bind(key)
         .fetch_one(&mut *conn)
         .await
