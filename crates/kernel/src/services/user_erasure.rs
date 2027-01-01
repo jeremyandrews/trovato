@@ -467,8 +467,14 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 }
 
 /// Count across the network because accounts are shared across sites.
+///
+/// Which owned files another item shows is decided as a save decides it:
+/// by the file's id in the item's values, or by an address in its text read
+/// by the one rule for addresses ([`crate::file::address`]). SQL narrows to
+/// the pairs of file and item that may match; the module decides the pairs
+/// that match only by address, with one lookup per site.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let mut impact: Impact = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {alone}) AS items,
            {comments},
            (SELECT count(*) FROM item t JOIN item o ON o.id=t.host_id
@@ -476,20 +482,86 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
             WHERE r.author_id=$1 AND i.author_id<>$1 AND {words}) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
-           (SELECT count(*) FROM file_managed f WHERE f.owner_id=$1 AND EXISTS
-             (SELECT 1 FROM (SELECT f.media_id AS id UNION
-                SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
-              JOIN item i ON i.id=u.id
-              LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
-              WHERE COALESCE(o.author_id,i.author_id)<>$1 AND {names})) AS shared_files",
+           0::bigint AS shared_files",
         alone = crate::content::kind::standalone_predicate(),
         words = crate::content::kind::not_comment_predicate_on("i"),
         comments = crate::models::comment::erasure_impact_sql(),
-        names = crate::content::references::names_file("i", "f"),
     )))
     .bind(id)
-    .fetch_one(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    impact.shared_files = shared_files(conn, id).await?;
+    Ok(impact)
+}
+
+/// How many files of the account `owner` an item of someone else shows
+/// ([`impact`]).
+async fn shared_files(conn: &mut sqlx::PgConnection, owner: uuid::Uuid) -> anyhow::Result<i64> {
+    // Each pair of an owned file and another's item that may show it: by the
+    // file's id (decided here), or by an address (decided below).
+    let pairs: Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT f.id, i.id, i.tenant_id, {by_id} AS by_id
+             FROM file_managed f
+             JOIN (SELECT f2.id AS file_id, f2.media_id AS id FROM file_managed f2
+                   WHERE f2.owner_id=$1
+                   UNION SELECT f2.id, r.source_id FROM file_managed f2
+                   JOIN item_reference r ON r.target_id=f2.media_id
+                   WHERE f2.owner_id=$1) u ON u.file_id=f.id
+             JOIN item i ON i.id=u.id
+             LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
+             WHERE f.owner_id=$1 AND COALESCE(o.author_id,i.author_id)<>$1 AND {names}",
+            by_id = crate::access::files::names_uuid("i.fields", "f.id"),
+            names = crate::content::references::names_file("i", "f"),
+        )))
+        .bind(owner)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut shared: std::collections::BTreeSet<uuid::Uuid> = pairs
+        .iter()
+        .filter(|p| p.3)
+        .map(|p| p.0)
+        .collect();
+    let undecided: Vec<&(uuid::Uuid, uuid::Uuid, uuid::Uuid, bool)> = pairs
+        .iter()
+        .filter(|p| !p.3 && !shared.contains(&p.0))
+        .collect();
+    if undecided.is_empty() {
+        return Ok(i64::try_from(shared.len()).unwrap_or(i64::MAX));
+    }
+    let mut items: Vec<uuid::Uuid> = undecided.iter().map(|p| p.1).collect();
+    items.sort_unstable();
+    items.dedup();
+    let rows: Vec<(uuid::Uuid, uuid::Uuid, serde_json::Value)> =
+        sqlx::query_as("SELECT id, tenant_id, fields FROM item WHERE id = ANY($1)")
+            .bind(&items)
+            .fetch_all(&mut *conn)
+            .await?;
+    // What each item's text holds, and per site every such address at once.
+    let mut named_of = std::collections::HashMap::new();
+    let mut by_site: std::collections::BTreeMap<uuid::Uuid, crate::file::address::Named> =
+        std::collections::BTreeMap::new();
+    for (item, site, fields) in rows {
+        let named = crate::file::address::Named::in_value(&fields);
+        by_site.entry(site).or_default().extend(named.clone());
+        named_of.insert(item, named);
+    }
+    let mut resolved = std::collections::HashMap::new();
+    for (site, named) in &by_site {
+        resolved.insert(*site, crate::file::address::resolve(conn, *site, named).await?);
+    }
+    for (file, item, site, _) in undecided {
+        let (Some(named), Some(found)) = (named_of.get(item), resolved.get(site)) else {
+            continue;
+        };
+        if named
+            .places()
+            .any(|place| found.get(place).is_some_and(|(id, _)| id == file))
+        {
+            shared.insert(*file);
+        }
+    }
+    Ok(i64::try_from(shared.len()).unwrap_or(i64::MAX))
 }
 
 /// Take the files of `owner`, about to be deleted with their bytes, out of the
