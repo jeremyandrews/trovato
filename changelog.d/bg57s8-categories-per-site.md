@@ -10,14 +10,16 @@ site a copy of any other. The workflow stages stay the main site's, and a site
 cannot change its category `stages`.
 
 **Breaking:** this upgrade needs planned downtime and a backup first: see
-`UPGRADING.md`. Every site shows after it what it showed before. SQL of your own
+`UPGRADING.md`. Every site shows after it what it showed before, with one rare
+exception that the upgrade note names. SQL of your own
 that finds a category by its machine name alone has to name the site.
 
 **`trovato config export` without `--site` writes the main site's content only**, of
 every kind: it wrote every site's items, aliases, menu links, tiles and files, and no
 install could load the set. It names each other site with the command that exports it.
 An install of one site exports what it did. `trovato config import` without `--site`
-leaves a tag stored on another site as it is, with a warning for each site.
+leaves a tag stored on another site as it is, with a warning for each site, and
+refuses a tag whose parent is another site's before it writes anything.
 
 A feed no longer prints the label of another site's tag, or of a tag in a category of a
 group its reader may not see, when an entry holds the tag's id in some field. The API

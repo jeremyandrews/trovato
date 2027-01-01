@@ -76,8 +76,8 @@ copy of:
   `config import` without `--site` could make such a tag, and the site did not list the
   category. When a group of the other site owns the category, it owns the copy too:
   only who administers every category, or those of every group, sees the copy, and a
-  category administrator can delete it. Pages and feeds do not print the name of the
-  tag to anybody else; the edit form of an item that has the tag does.
+  category administrator can delete it. Pages and feeds no longer print the name of
+  the tag to anybody else; the edit form of an item that has the tag still does.
 
 **A plugin or script of your own.** A plugin cannot read or write the table `category`
 through the host, before or now, so a plugin's code needs no change. Its migrations and
