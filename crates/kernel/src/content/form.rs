@@ -141,7 +141,9 @@ pub struct MediaWidget {
     /// The upload; `None` for a person who may not create media.
     pub upload: Option<MediaUploadInput>,
     /// The address the form posts to, for its buttons to come back to the field.
-    pub action: String,
+    /// `None` on a form that reads neither a search nor an upload: the field is then
+    /// the select alone.
+    pub action: Option<String>,
 }
 
 /// The upload of a [`MediaWidget`].
@@ -691,6 +693,12 @@ impl FormBuilder {
         let Some(media) = self.media.get(name).filter(|_| mode == FieldMode::Editable) else {
             return (name.clone(), select.weight(weight));
         };
+        let Some(action) = &media.action else {
+            if let Some(help) = media.help {
+                select = select.description(help);
+            }
+            return (name.clone(), select.weight(weight));
+        };
         // An upload answers a required field as well as a choice does, so the
         // browser may not ask for the choice; the server asks for either.
         select.required = false;
@@ -700,7 +708,7 @@ impl FormBuilder {
         if let Some(help) = media.help {
             select = select.description(help);
         }
-        let back = format!("{}#{}", media.action, media_parts::group(name));
+        let back = format!("{action}#{}", media_parts::group(name));
         // A search changes nothing, so it asks for no valid form.
         let button = |label: &str, part: &str| {
             FormElement::submit(label)

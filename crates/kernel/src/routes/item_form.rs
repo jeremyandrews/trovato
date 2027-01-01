@@ -77,7 +77,7 @@ pub(crate) async fn build(
         item,
         posted,
         modes,
-        action,
+        Some(action),
     )
     .await?;
     let previewed = previewed || media.previewed;
@@ -185,7 +185,8 @@ pub(crate) async fn field_elements(
 /// The controls for the fields of `content_type`, holding what `item` holds, as
 /// `user` may see and change them. `posted` is what [`build`] says of it. `modes` are
 /// the fields' modes when they were decided before. With them comes what the `Media`
-/// fields list, for the state of the form at `action` to keep ([`FormMedia::remember`]).
+/// fields list, for the state of the form at `action` to keep
+/// ([`FormMedia::remember`]), which is `None` on one that reads no search and no upload.
 #[allow(clippy::too_many_arguments)] // One form, and who it is for.
 pub(crate) async fn field_builder(
     state: &AppState,
@@ -195,7 +196,7 @@ pub(crate) async fn field_builder(
     item: Option<&Item>,
     posted: Option<&PostedForm>,
     modes: Option<HashMap<String, FieldMode>>,
-    action: &str,
+    action: Option<&str>,
 ) -> anyhow::Result<(FormBuilder, FormMedia)> {
     let type_name = &content_type.machine_name;
     let modes = match modes {

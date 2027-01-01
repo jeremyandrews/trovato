@@ -488,7 +488,7 @@ pub(super) async fn build(
             Some(&item),
             typed.as_ref(),
             Some(modes),
-            "/user/profile",
+            None,
         )
         .await?;
         let mut elements = builder.build_fields_from(Some(&item.fields), FIRST);
