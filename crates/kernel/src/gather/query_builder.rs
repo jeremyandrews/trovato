@@ -1489,10 +1489,11 @@ impl GatherQueryBuilder {
         path: &str,
     ) -> bool {
         use super::access::Reads;
-        if item.kind != crate::content::kind::COMMENT_CODE {
-            return false;
-        }
-        let Some(links) = self.comment_link_fields.get(&item.item_type) else {
+        let links = match item.kind {
+            crate::content::kind::COMMENT_CODE => self.comment_link_fields.get(&item.item_type),
+            _ => None,
+        };
+        let Some(links) = links else {
             return false;
         };
         let links_an_item = |name: &str, value: Option<&serde_json::Value>| {
