@@ -394,7 +394,12 @@ pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<Strin
                 }
                 (None, Some(_)) => {}
                 (uri, None) => {
-                    if !uri.and_then(Value::as_str).is_some_and(is_valid_link_uri) {
+                    let may_lead = |uri: &str| {
+                        is_valid_link_uri(uri)
+                            || (crate::content::menu_link_kind::takes_menu_address(field)
+                                && crate::menu::link_path::validate(uri).is_ok())
+                    };
+                    if !uri.and_then(Value::as_str).is_some_and(may_lead) {
                         return Some("is not a valid link.".to_string());
                     }
                 }

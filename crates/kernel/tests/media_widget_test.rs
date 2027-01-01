@@ -168,6 +168,16 @@ async fn build_site() -> TestApp {
         .await
         .unwrap_or_else(|e| panic!("create {name}: {e:#}"));
     }
+    // The site's own field on its menu links.
+    sqlx::query(
+        "UPDATE item_type SET settings = jsonb_set(settings, '{fields}', \
+                                                   settings->'fields' || $1) \
+         WHERE type = 'menu_link'",
+    )
+    .bind(media("field_icon", "Icon", 1, json!(["image"])))
+    .execute(&app.db)
+    .await
+    .expect("add a field to menu links");
     app.state.content_types().reload_from_db().await.unwrap();
     // Images are held to less than the other files.
     sqlx::query(
@@ -1443,6 +1453,79 @@ async fn hold_item_ddl(app: &TestApp) -> sqlx::PgConnection {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     conn
+}
+
+/// A Media field the site adds to its menu links is searched on a link's form as on
+/// an item's. A search makes no link, and the form offers no upload.
+#[test]
+fn a_media_field_of_menu_links_is_searched_on_their_form() {
+    run_test(async {
+        let app = site();
+        let cookies = admin(app).await;
+        let word = own("harbour");
+        let found = media(app, "image", &word, Uuid::nil(), 8000)
+            .await
+            .to_string();
+        let url = "/admin/structure/menus/main/add";
+        let html = page(app, url, &cookies).await;
+        assert!(choices(&html, "field_icon").is_empty(), "nothing is chosen");
+        assert!(control(&html, "field_icon--upload").is_none());
+        let post = async |html: &str, more: &[(&str, &str)]| {
+            let hidden = ["_token", "_form_build_id"].map(|name| {
+                (
+                    name,
+                    common::input_value_in(html, name).expect("a hidden input"),
+                )
+            });
+            let mut pairs: Vec<(&str, &str)> =
+                hidden.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            pairs.extend([
+                ("title", word.as_str()),
+                ("leads", "path"),
+                ("path", "/harbour"),
+                ("parent_id", ""),
+                ("weight", "3"),
+            ]);
+            pairs.extend(more);
+            let request = Request::post(url)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| {
+                            format!("{}={}", urlencoding::encode(k), urlencoding::encode(v))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&"),
+                ))
+                .unwrap();
+            answer(app, request, &cookies).await
+        };
+        let links = async || {
+            let all = items_named(app, &word).await;
+            all.into_iter()
+                .filter(|(_, of, _, _)| of == "menu_link")
+                .collect::<Vec<_>>()
+        };
+        let find = [
+            ("field_icon--words", word.as_str()),
+            ("field_icon--find", ""),
+        ];
+        let (status, html) = post(&html, &find).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(ids(&choices(&html, "field_icon")), [found.as_str()]);
+        assert_eq!(
+            attribute(&control(&html, "path").unwrap(), "value").as_deref(),
+            Some("/harbour")
+        );
+        assert!(links().await.is_empty(), "a search makes no link");
+
+        let (status, body) = post(&html, &[("field_icon", &found)]).await;
+        assert!(status.is_redirection(), "{status} {body}");
+        let made = links().await;
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].3["field_icon"], json!(found));
+    });
 }
 
 /// Every node of `plan`, depth first.

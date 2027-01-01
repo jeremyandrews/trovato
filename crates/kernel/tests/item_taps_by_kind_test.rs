@@ -730,3 +730,98 @@ fn a_command_loads_no_plugin_that_names_an_unknown_kind() {
         }
     });
 }
+
+/// A plugin that asked for menu links is told of one as it is, but for the keys
+/// only the kernel reads (`_path`, `_plugin`, `_under`): how a link was written and
+/// whose it is are in no payload, of any tap, and a plugin that writes the link
+/// back as it was told of it loses none of them.
+#[test]
+fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_log(&app.db).await;
+        let items = service_from(app, &copy_naming(&["menu_link"]));
+        // Every site's links are of one type, so what is heard is asked for by this link:
+        // its id, and its title for the presave, which is given no id.
+        let title = format!("Told {}", suffix());
+        let again = format!("Told again {}", suffix());
+        let path = format!("/told-{}", suffix());
+        let link = items
+            .create_menu_link(
+                trovato_kernel::content::menu_link_kind::NewMenuLink::new(
+                    "main",
+                    &title,
+                    json!({ "uri": path }),
+                ),
+                &admin(),
+            )
+            .await
+            .expect("a menu link");
+        let id = link.id;
+        let marks = [id.to_string(), title.clone(), again.clone()];
+        forget_heard(&app.db, &marks);
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('_path', $2::text, \
+             '_plugin', 'trovato_blog', '_under', $1::text) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&path)
+        .execute(&app.db)
+        .await
+        .expect("give it the kernel's keys");
+        items.invalidate(id);
+
+        let change = |title: &str| UpdateItem {
+            title: Some(title.to_string()),
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        items
+            .update(id, change(&again), &admin())
+            .await
+            .expect("change it")
+            .expect("the link");
+        // What a listing, a tool and a plugin's `get-item` read.
+        let stored = Item::find_by_id(&app.db, id)
+            .await
+            .unwrap()
+            .expect("the link");
+        let shown = items
+            .filter_page_for_view(vec![stored], &admin(), "view", 1)
+            .await;
+        assert_eq!(shown.len(), 1);
+        let seen = serde_json::to_string(&shown).unwrap();
+        let stored: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        for key in ["_path", "_plugin", "_under"] {
+            assert!(stored.get(key).is_some(), "{key} is still stored: {stored}");
+            assert!(
+                !seen.contains(&format!("\"{key}\"")),
+                "{key} is shown: {seen}"
+            );
+        }
+        assert!(items.delete(id, &admin()).await.expect("delete it"));
+
+        let heard = heard_naming(&app.db, &marks).await;
+        let taps: Vec<&str> = heard.iter().map(|(tap, _)| tap.as_str()).collect();
+        assert_eq!(taps, ["presave", "insert", "presave", "update", "delete"]);
+        for (tap, payload) in &heard {
+            let payload = payload.to_string();
+            for key in ["_path", "_plugin", "_under"] {
+                assert!(
+                    !payload.contains(&format!("\"{key}\"")),
+                    "{tap} was sent {key}: {payload}"
+                );
+            }
+        }
+    });
+}

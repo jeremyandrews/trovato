@@ -373,6 +373,40 @@ fn menu_link_writes_are_audited() {
     });
 }
 
+/// A link saved as the item it is, as the menu screens save one, is in the log as
+/// a menu link still, by who saved it.
+#[test]
+fn a_link_saved_as_an_item_is_audited_as_a_link() {
+    run_test(async {
+        let app = app().await;
+        let (actor, _) = new_user(app, "bg15v-link").await;
+        let keeper = trovato_kernel::tap::UserContext::authenticated(
+            actor,
+            vec!["administer menus".to_string()],
+        );
+        let items = app.state.items();
+        let path = format!("/{}", unique("bg15v"));
+        let link = items
+            .create_menu_link(
+                trovato_kernel::content::menu_link_kind::NewMenuLink::new(
+                    "main",
+                    "Audited",
+                    serde_json::json!({ "uri": path }),
+                ),
+                &keeper,
+            )
+            .await
+            .expect("create a link");
+        let update = serde_json::from_value(serde_json::json!({ "title": "Renamed" })).unwrap();
+        items.update(link.id, update, &keeper).await.unwrap();
+        items.delete(link.id, &keeper).await.unwrap();
+
+        let rows = audit_rows(app, "menu_link", &link.id.to_string()).await;
+        assert_eq!(actions(&rows), ["create", "update", "delete"], "{rows:?}");
+        assert!(rows.iter().all(|r| r.1 == Some(actor)), "{rows:?}");
+    });
+}
+
 #[test]
 fn tile_writes_are_audited_with_the_request_actor() {
     run_test(async {

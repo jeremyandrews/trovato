@@ -31,6 +31,7 @@ use crate::access::media::may_create_media;
 use crate::content::media::{ALT_FIELDS, DECORATIVE_FIELD, closest};
 use crate::content::media_choices::{Found, Place};
 use crate::content::media_uploads::MediaUpload;
+use crate::content::menu_link_kind::MENU_LINK_TYPE;
 use crate::content::submission::PostedForm;
 use crate::content::{
     FieldMode, MediaUploadInput, MediaWidget, file_refs, media_field, media_parts,
@@ -443,7 +444,7 @@ pub(crate) async fn form_media(
     let editable = fields
         .iter()
         .filter(|field| mode(field) == FieldMode::Editable);
-    let offers = Uploads::offered(state, user, item, editable.copied()).await;
+    let offers = Uploads::offered(state, user, content_type, item, editable.copied()).await;
     for field in fields {
         let name = &field.field_name;
         let selected = chosen.remove(name.as_str()).unwrap_or_default();
@@ -557,16 +558,18 @@ struct Uploads {
 impl Uploads {
     /// The uploads offered to `user` on the form of `item`, for the `Media`
     /// fields they can change: none to who may not create media, nor on a
-    /// comment or a tag, which are saved by their own rules. The limit is read
-    /// only when one of the `fields` takes a file.
+    /// comment, a tag or a menu link, which are saved by their own rules. The
+    /// limit is read only when one of the `fields` takes a file.
     async fn offered<'f>(
         state: &AppState,
         user: &UserContext,
+        content_type: &ContentTypeDefinition,
         item: Option<&Item>,
         mut fields: impl Iterator<Item = &'f FieldDefinition>,
     ) -> Self {
         use crate::content::kind::{COMMENT_CODE, TAG_CODE};
-        let apart = item.is_some_and(|i| matches!(i.kind, COMMENT_CODE | TAG_CODE));
+        let apart = content_type.machine_name == MENU_LINK_TYPE
+            || item.is_some_and(|i| matches!(i.kind, COMMENT_CODE | TAG_CODE));
         if apart || !may_create_media(&ViewerFacts::of(user)) {
             return Self::default();
         }

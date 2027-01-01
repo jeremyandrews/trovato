@@ -24,7 +24,7 @@ use crate::content::translation_drafts::Asked;
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
-use crate::models::menu_link_store::{self, Checks, links};
+use crate::models::menu_link_store::{self, Checks, follows_page, links};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::Tile;
 use crate::models::tile_store::{self, TileRow, tiles_sql};
@@ -33,6 +33,28 @@ use crate::models::{
     UpdateTag, UrlAlias,
 };
 use crate::shallow::{Shallow, shallow};
+
+/// A menu link as its file has it.
+#[derive(sqlx::FromRow)]
+struct FiledLink {
+    #[sqlx(flatten)]
+    link: crate::models::MenuLink,
+    target_id: Option<Uuid>,
+}
+
+impl FiledLink {
+    /// A link that follows its page says the page, and not the address the page has
+    /// today: a file read back later, or on another site, leads to the page.
+    fn entity(self) -> ConfigEntity {
+        let mut link = self.link;
+        if link.follows_page
+            && let Some(page) = self.target_id
+        {
+            link.path = format!("/item/{page}");
+        }
+        ConfigEntity::MenuLink(link)
+    }
+}
 
 /// What [`DirectConfigStorage`] knows of the items an import is saving.
 #[derive(Default)]
@@ -2443,8 +2465,10 @@ impl DirectConfigStorage {
 
     async fn load_menu_link(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid menu_link UUID")?;
-        let row = sqlx::query_as::<_, crate::models::MenuLink>(concat!(
-            "SELECT * FROM ",
+        let row = sqlx::query_as::<_, FiledLink>(concat!(
+            "SELECT *, ",
+            follows_page!(),
+            " FROM ",
             links!(),
             " menu_link WHERE id = $1"
         ))
@@ -2452,13 +2476,14 @@ impl DirectConfigStorage {
         .fetch_optional(&self.pool)
         .await
         .context("failed to load menu link")?;
-        Ok(row.map(ConfigEntity::MenuLink))
+        Ok(row.map(FiledLink::entity))
     }
 
     /// Store one link of a set, whose menus are held. Everything its file
     /// declares is written, but for `created` of a link that is there and a
     /// parent on another site, which is no parent; `said` gets what a person is
-    /// told of it.
+    /// told of it. A link whose file says that it follows its page does so when the
+    /// page is there, and is written with the page's id when it is not.
     async fn save_menu_link(
         conn: &mut sqlx::PgConnection,
         link: &crate::models::MenuLink,
@@ -2511,12 +2536,35 @@ impl DirectConfigStorage {
             set,
             parent_menu: parent_menu.as_deref(),
         };
+        let mut leads = None;
+        if link.follows_page
+            && let Some(page) = menu_link_store::targets_of(&mut *conn, tenant, &[&link.path])
+                .await?
+                .remove(&link.path)
+        {
+            match &before {
+                // It does so already: the address it has now is no change.
+                Some(before) if before.link.follows_page && before.target() == Some(page) => {
+                    link.path.clone_from(&before.link.path);
+                }
+                _ => {
+                    leads = Some(menu_link_store::LeadsTo {
+                        target: Some(page),
+                        written: None,
+                    });
+                }
+            }
+        }
+        let led = leads.is_some();
         match before {
             Some(before) => {
                 link.created = before.link.created;
-                menu_link_store::store(conn, &before, &link, checks).await?;
+                menu_link_store::store(&mut *conn, &before, &link, leads, checks).await?;
             }
-            None => menu_link_store::insert(conn, tenant, &link, None, checks).await?,
+            None => menu_link_store::insert(&mut *conn, tenant, &link, leads, checks).await?,
+        }
+        if led {
+            menu_link_store::refuse_drawn_path(conn, link.id, checks).await?;
         }
         Ok(())
     }
@@ -2563,9 +2611,11 @@ impl DirectConfigStorage {
     }
 
     async fn list_menu_links(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::MenuLink> = sqlx::query_as(sqlx::AssertSqlSafe(
+        let rows: Vec<FiledLink> = sqlx::query_as(sqlx::AssertSqlSafe(
             crate::services::site_menu::without_seeded_links(concat!(
-                "SELECT * FROM ",
+                "SELECT *, ",
+                follows_page!(),
+                " FROM ",
                 links!(),
                 " menu_link WHERE true /*SEEDED*/ ORDER BY menu_name, weight, title, id",
             )),
@@ -2573,7 +2623,7 @@ impl DirectConfigStorage {
         .fetch_all(&self.pool)
         .await
         .context("failed to list menu links")?;
-        Ok(rows.into_iter().map(ConfigEntity::MenuLink).collect())
+        Ok(rows.into_iter().map(FiledLink::entity).collect())
     }
 
     /// What [`ConfigStorage::load`] does.
