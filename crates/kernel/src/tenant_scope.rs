@@ -232,6 +232,7 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "group_stats",
     "group_membership_role",
     "site_item_type",
+    "comment_link_name",
     "site_text_format",
     "site_theme_revision",
     "site_theme_live",

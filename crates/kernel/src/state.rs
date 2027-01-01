@@ -2078,6 +2078,7 @@ impl AppState {
             domains: tenant_domains.clone(),
             part_max: config.runtime.data_export_part_max_bytes,
             retention_hours: config.runtime.data_export_retention_hours,
+            permissions: permissions.clone(),
         });
         // The per-plugin `mail` bucket has to apply from `tap_cron` and
         // `tap_queue_worker`, not only from a request.

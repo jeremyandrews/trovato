@@ -321,6 +321,7 @@ async fn an_import_is_refused_a_translation_of_a_comment() {
         &trovato_kernel::content::comment_kind::ImportedComment {
             id: comment,
             host_id: item,
+            item_type: "comment",
             parent_id: None,
             author_id: author,
             title: "Said",

@@ -666,6 +666,7 @@ async fn search_page(
                     author: None,
                     type_label: Some(type_label),
                     excerpt: r.snippet.clone(),
+                    comment: false,
                 },
                 files: HashMap::new(),
                 media_read: false,

@@ -744,6 +744,13 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
         // so a count read either side of the model's can still miss it. A
         // SHARE lock held for the comparison lets reads through and holds
         // every write back until it ends, so all three reads see one state.
+        // On connections of its own: the writes held back may have every one of the
+        // shared pool, and the count would wait for them and they for the lock.
+        let own = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
         for (what, sql) in [
             ("count_all", "SELECT COUNT(*) FROM item WHERE kind = 0"),
             (
@@ -752,16 +759,16 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
                  AND stage_id = '0193a5a0-0000-7000-8000-000000000001'",
             ),
         ] {
-            let mut lock = pool.begin().await.unwrap();
+            let mut lock = own.begin().await.unwrap();
             sqlx::query("LOCK TABLE item IN SHARE MODE")
                 .execute(&mut *lock)
                 .await
                 .unwrap();
             let expected: i64 = sqlx::query_scalar(sql).fetch_one(&mut *lock).await.unwrap();
             let counted = if what == "count_all" {
-                Item::count_all(pool).await.unwrap()
+                Item::count_all(&own).await.unwrap()
             } else {
-                Item::count_published(pool).await.unwrap()
+                Item::count_published(&own).await.unwrap()
             };
             lock.rollback().await.unwrap();
             assert_eq!(counted, expected, "{what}: not the content count");
@@ -1281,7 +1288,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
 }
 
 #[test]
-fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
+fn the_search_vector_is_empty_for_form_tag_profile_and_comment_items() {
     run_test(async {
         KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
@@ -1304,7 +1311,10 @@ fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
                     .await
                     .unwrap();
             match kind {
-                "content" | "comment" => assert!(len > 0, "{kind} must be searchable"),
+                "content" => assert!(len > 0, "{kind} must be searchable"),
+                // Every comment type is stored with `has_page` off, whatever its
+                // writer says (this one says nothing).
+                "comment" => assert_eq!(len, 0, "no comment type has pages to find"),
                 // For the media library's words filter. Search still returns none:
                 // media_library_test asks it.
                 "media" => assert!(len > 0, "a media item has its words"),

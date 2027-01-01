@@ -832,7 +832,9 @@ async fn a_start_and_a_site_that_drops_its_copy_take_turns() {
             let db = pool.clone();
             let dropping = tokio::spawn(tenant_scope::scope(scope_of(second), async move {
                 match what {
-                    "restore" => ItemType::restore(&db, "s5_recipe").await,
+                    "restore" => ItemType::restore(&db, "s5_recipe")
+                        .await
+                        .map(|lost| lost.is_some()),
                     "delete" => ItemType::delete(&db, "s5_recipe").await,
                     _ => Ok(sqlx::query("DELETE FROM tenant WHERE id = $1")
                         .bind(second)

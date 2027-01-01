@@ -2147,6 +2147,125 @@ async fn save_item_holds_a_comment_to_its_types_rules() {
     assert_eq!(stored, "Something else");
 }
 
+/// A plugin that writes a comment for somebody who may not open an item loses none
+/// of the comment's links to it, whether it leaves the field out or clears it, and one
+/// that may not change the field gets the same answer as where nothing is stored.
+#[test]
+fn save_item_keeps_the_links_its_user_is_not_shown() {
+    use trovato_kernel::models::item_type::{CreateItemType, ItemType};
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let pool = &app.db;
+        ensure_type(pool, "page").await;
+        let comments = format!("b11kept_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mut settings = trovato_kernel::content::comment_fields::base_settings();
+        settings["fields"].as_array_mut().unwrap().push(json!({
+            "field_name": "see", "field_type": "Link", "label": "See", "required": false,
+            "cardinality": 1, "settings": {} }));
+        let input = CreateItemType {
+            type_name: comments.clone(),
+            label: comments.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: Some("Subject".to_string()),
+            plugin: "core".to_string(),
+            settings: Some(settings),
+            kind: "comment".to_string(),
+        };
+        ItemType::upsert(pool, input).await.expect("a comment type");
+        app.state.content_types().reload_from_db().await.unwrap();
+        let host = seed_item(pool, "page", Uuid::nil(), 1, json!({})).await;
+        let shut = seed_item(pool, "page", Uuid::nil(), 0, json!({})).await;
+        let (db, held, named) = (pool.clone(), [host, shut], comments.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query(common::comments::REMOVE_ON)
+                .bind(host)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(held.to_vec())
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(named)
+                .execute(&db)
+                .await;
+        });
+        let who = rightless_user(pool).await;
+        let comment = common::comments::Seed::new(host, who, "said")
+            .store(pool)
+            .await;
+        let secret = json!({ "target_item": shut, "title": "Merger with Acme" });
+        let away = json!({ "uri": "https://example.com/", "title": "Away" });
+        let body = json!({ "value": "said", "format": "plain_text" });
+        let writer = UserContext::authenticated(
+            who,
+            vec![
+                "access content".to_string(),
+                "edit own comments".to_string(),
+            ],
+        );
+        // Save `sent` over a comment that holds `stored`: the answer, and what it
+        // holds then.
+        let save = async |stored: Option<&serde_json::Value>, sent: serde_json::Value| {
+            sqlx::query("UPDATE item SET type = $2, fields = (fields - 'see') || $3 WHERE id = $1")
+                .bind(comment)
+                .bind(&comments)
+                .bind(stored.map_or(json!({}), |see| json!({ "see": see })))
+                .execute(pool)
+                .await
+                .unwrap();
+            app.state.items().invalidate(comment);
+            let payload = json!({ "id": comment, "fields": sent }).to_string();
+            let items = app.state.items();
+            let who = writer.clone();
+            let answer = run(pool, who, items, "save-item", &payload, true, false).await;
+            let held: serde_json::Value = sqlx::query_scalar(
+                "SELECT COALESCE(fields -> 'see', 'null') FROM item WHERE id = $1",
+            )
+            .bind(comment)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            (answer.code, held)
+        };
+        for (sent, expected) in [
+            (json!({ "body": body }), &secret),
+            (json!({ "body": body, "see": null }), &secret),
+            (json!({ "body": body, "see": away }), &away),
+            // Sent back as it was read before the item was hidden.
+            (json!({ "body": body, "see": secret }), &secret),
+        ] {
+            let (code, held) = save(Some(&secret), sent.clone()).await;
+            assert!(code > 0, "{sent}: {code}");
+            assert_eq!(&held, expected, "{sent}");
+        }
+        for empty in [json!(null), json!(""), json!({}), json!([])] {
+            let sent = json!({ "body": body, "see": empty });
+            let (with, held) = save(Some(&secret), sent.clone()).await;
+            let (without, none) = save(None, sent).await;
+            assert!(with > 0 && without > 0, "{empty}: {with} {without}");
+            assert_eq!((held, none), (secret.clone(), json!(null)), "{empty}");
+        }
+        let limit = trovato_kernel::content::field_limits::FieldLimits {
+            view: false,
+            edit: true,
+        };
+        app.state
+            .content_types()
+            .set_field_limits(&comments, &[("see".to_string(), limit)])
+            .await
+            .expect("limit the field");
+        for empty in [json!(null), json!([])] {
+            let sent = json!({ "body": body, "see": empty });
+            let (with, held) = save(Some(&secret), sent.clone()).await;
+            let (without, _) = save(None, sent).await;
+            assert_eq!(with.min(0), without.min(0), "{empty}");
+            assert_eq!(held, secret);
+        }
+    });
+}
+
 /// What a plugin is told of a menu link has none of the keys only the kernel reads,
 /// whichever function it asks, the answer to its own save among them.
 #[test]

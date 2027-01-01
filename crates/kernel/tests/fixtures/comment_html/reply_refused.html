@@ -1,0 +1,132 @@
+<div class="comment-page comment-page--reply">
+    <h1>Reply to comment</h1>
+    <p class="comment-page__item"><a href="&#x2F;item&#x2F;ID">On HOST</a></p>
+
+    
+    
+
+<article class="comment" id="comment-ID">
+    <h2 class="comment__heading">
+        <span class="comment__author">WRITER</span>
+        <time>WHEN</time>
+        <span class="comment__subject">Said</span>
+    </h2>
+    
+    <div class="comment__body">
+        First remark 
+    </div>
+    
+</article>
+
+    
+
+    
+    
+
+    
+    <form id="comment_form" action="/api/v1/item/ID/comments" method="post" class="form comment-form" data-form-pipeline>
+    
+    <input type="hidden" name="_token" value="TOKEN">
+    <input type="hidden" name="_form_build_id" value="BUILD">
+    
+
+    
+
+    
+
+    
+    <div class="form__errors" role="alert">
+        <ul>
+            
+            <li>Enter at least one of Subject or Comment.</li>
+            
+        </ul>
+    </div>
+    
+
+    <input type="hidden" id="parent_id" name="parent_id" value="ID">
+<div class="form-item form-item--textfield">
+    
+    <label for="subject" class="form-item__label">
+        Subject (optional)
+    </label>
+    
+
+     
+
+    <input
+        type="text"
+        id="subject"
+        name="subject"
+        class="form-text"
+        
+        
+        
+        
+        maxlength="255"
+        
+        
+        
+    >
+
+     
+
+    
+
+    
+</div>
+<div class="form-item form-item--textarea">
+    
+    <label for="body" class="form-item__label">
+        Comment
+    </label>
+    
+
+     
+
+    <textarea
+        id="body"
+        name="body"
+        class="form-textarea"
+        rows="8"
+        
+        
+        
+        
+        
+    ></textarea>
+
+     
+
+    
+
+    
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="preview"
+        name="preview"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Preview
+    </button>
+     
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="op"
+        name="op"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Save
+    </button>
+    <a href="/item/ID#comments" class="button">Cancel</a> 
+</div>
+ 
+</form>
