@@ -1,0 +1,20 @@
+name = "test_page_cache"
+description = "B644 fixture: a public page built from the plugin's own table and variable, and a tool that writes them"
+version = "0.108.0"
+api_version = "0.108"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_menu", "tap_page", "tap_tools", "tap_tool"]
+weight = 0
+
+# `db` and `raw_sql` so the tool can write its own table through every write
+# host function; `variables` for the greeting the page shows.
+[capabilities]
+host_interfaces = ["logging", "db", "variables"]
+db_tables = ["tpc_row"]
+raw_sql = true
+
+[migrations]
+files = ["migrations/001_tpc_row.sql"]

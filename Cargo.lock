@@ -6650,6 +6650,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_page_cache"
+version = "0.108.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_plugin_api"
 version = "0.108.0"
 dependencies = [

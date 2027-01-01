@@ -672,6 +672,13 @@ impl TestApp {
 
         // Create config from environment
         let mut config = Config::from_env().expect("Failed to load config");
+        // The page cache is on by default (B644); a test app keeps it off unless
+        // the test turns it on (`c.runtime.page_cache.ttl_secs`) or the
+        // environment asks for it, so a page another test reads twice is
+        // rendered twice, as every test was written for.
+        if std::env::var_os("PAGE_CACHE_TTL").is_none() {
+            config.runtime.page_cache.ttl_secs = 0;
+        }
         // Before `customize`: this is the database the suite shares, where a
         // test with a Redis database of its own names that one in `customize`.
         refuse_a_reserved_redis_database(&config.redis_url);

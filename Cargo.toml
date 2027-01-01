@@ -165,6 +165,9 @@ members = [
     # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.
     "plugins/test_site_tables",
+    # B644 fixture: a public page built from the plugin's own table and
+    # variable; built with --target wasm32-wasip1.
+    "plugins/test_page_cache",
     "plugins/test_text_translate",
     # B317a fixture: a form.human_check provider; built with --target
     # wasm32-wasip1.
