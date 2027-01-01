@@ -573,15 +573,30 @@ fn forget_all(tenant: Option<Uuid>, types: &[&str]) {
         for sql in [
             "DELETE FROM item WHERE type = ANY($1) AND host_id IS NOT NULL",
             "DELETE FROM item WHERE type = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql).bind(&types).execute(&app().db).await;
+        }
+        for sql in [
             "DELETE FROM site_item_type WHERE type = ANY($1)",
             "DELETE FROM item_type WHERE type = ANY($1)",
         ] {
-            let _ = sqlx::query(sql).bind(&types).execute(&app().db).await;
+            let _ = take_from_types(sql, &types).await;
         }
         if let Some(tenant) = tenant {
             delete_site(tenant).await;
         }
     });
+}
+
+/// Run `sql`, which takes the types `names` away, after the sites being made: as the
+/// production deletion waits for them, since each is given a copy of what it read.
+async fn take_from_types(sql: &'static str, names: &[String]) -> sqlx::Result<()> {
+    let mut tx = app().db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(sql).bind(names).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 async fn delete_site(tenant: Uuid) {
@@ -823,14 +838,16 @@ fn the_names_of_links_are_those_of_whoever_reads_the_type() {
         assert_eq!(names().await, of(&all));
 
         let go = async |sql: &'static str| {
-            sqlx::query(sql).bind(&name).execute(db).await.unwrap();
+            take_from_types(sql, std::slice::from_ref(&name))
+                .await
+                .unwrap();
         };
-        go("DELETE FROM site_item_type WHERE type = $1").await;
+        go("DELETE FROM site_item_type WHERE type = ANY($1)").await;
         assert_eq!(names().await, of(&[(main, "a"), (None, "c"), (main, "d")]));
         copy(link("b")).await.expect("a copy again");
-        go("DELETE FROM item_type WHERE type = $1").await;
+        go("DELETE FROM item_type WHERE type = ANY($1)").await;
         assert_eq!(names().await, of(&[(Some(one.tenant), "b"), (None, "c")]));
-        go("DELETE FROM site_item_type WHERE type = $1").await;
+        go("DELETE FROM site_item_type WHERE type = ANY($1)").await;
         assert!(names().await.is_empty());
         let path: Option<Vec<String>> = sqlx::query_scalar(
             "SELECT proconfig FROM pg_proc WHERE proname = 'comment_link_names'",
