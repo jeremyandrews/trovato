@@ -16,6 +16,9 @@ pub mod csrf;
 mod service;
 mod types;
 
+#[cfg(test)]
+pub(crate) use alter_guard::clean_markup;
+
 pub use ajax::{AjaxCommand, AjaxRequest, AjaxResponse};
 pub use csrf::{generate_csrf_token, verify_csrf_token};
 pub use service::{
