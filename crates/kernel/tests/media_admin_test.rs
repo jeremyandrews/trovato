@@ -72,7 +72,7 @@ async fn build_site() -> TestApp {
     db.keep_until_exit().await;
     let app = TestApp::with_config(|config| {
         config.database_url = database_url;
-        config.plugins_dirs = Vec::new();
+        config.plugins_dirs = vec![common::project_root().join("plugins")];
         common::without_jit(config);
     })
     .await;
