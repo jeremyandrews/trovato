@@ -10931,6 +10931,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/menus/main/add"),
     ("GET", "/admin/structure/menus/main/delete"),
     ("GET", "/admin/structure/menus/main/edit"),
+    (
+        "GET",
+        "/admin/structure/menus/account/override?path=%2Fuser",
+    ),
     ("GET", "/admin/structure/menus/main/{none}/delete"),
     ("GET", "/admin/structure/menus/main/{none}/edit"),
     ("GET", "/admin/structure/overview"),
@@ -11189,6 +11193,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/menus/add"),
     ("POST", "/admin/structure/menus/main/delete"),
     ("POST", "/admin/structure/menus/main/edit"),
+    (
+        "POST",
+        "/admin/structure/menus/account/override?path=%2Fuser",
+    ),
     ("POST", "/admin/structure/menus/main/add"),
     ("POST", "/admin/structure/menus/main/{none}/delete"),
     ("POST", "/admin/structure/menus/main/{none}/edit"),
