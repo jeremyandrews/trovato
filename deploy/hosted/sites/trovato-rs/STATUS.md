@@ -27,7 +27,8 @@ posts and `/it/blog/twenty-fields-one-row` were loaded onto https://trovato.rs
 on their own, with `trovato config import --site trovato-rs`. `/why`,
 `/get-started`, `/it/why` and `/it/get-started` were left out: both English
 pages had been edited on the live site. Those four live pages differ from the
-pin, and a full load with `setup.sh` replaces them, the live edits included.
+pin. So do `/community` and `/performance`, also edited live and not part of this
+load. A full load with `setup.sh` replaces all six, the live edits included.
 
 The next run diffs this table: a row that no longer holds is a fix to name, a
 new row is a regression. Rank is how much a visitor notices.
