@@ -172,6 +172,8 @@
 
         function addSectionDOM(typeName, data, weight) {
             var schema = sectionSchemas[typeName];
+            // One that is stored without its data holds nothing.
+            data = data || {};
             var section = document.createElement('div');
             section.className = 'compound-section-editor';
             section.dataset.type = typeName;

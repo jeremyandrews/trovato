@@ -1226,13 +1226,11 @@ fn plan_target(
     }
 }
 
-/// Compound sections in weight order, each drawn as text and its data
-/// escaped for a section template.
+/// Compound sections in the order their editor shows them, each drawn as text and its
+/// data escaped for a section template.
 fn prepare_sections(sections: &[Value]) -> Vec<Section> {
-    let mut sorted = sections.to_vec();
-    sorted.sort_by_key(|s| s.get("weight").and_then(Value::as_i64).unwrap_or(0));
-    sorted
-        .iter()
+    crate::content::compound::in_order(sections)
+        .into_iter()
         .map(|section| {
             let section_type = section
                 .get("type")

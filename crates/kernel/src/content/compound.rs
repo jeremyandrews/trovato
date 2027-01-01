@@ -334,7 +334,7 @@ pub fn validate_required_fields(
 }
 
 /// The weight of `section` as the editor of sections reads it to sort them: 0 when it says
-/// none, and a number in text is one.
+/// none, and a number in text is one. What sorts sections sorts them by it.
 fn weight_of(section: &serde_json::Value) -> f64 {
     let weight = section.get("weight");
     let said = weight.and_then(|w| w.as_f64().or_else(|| w.as_str()?.trim().parse().ok()));
@@ -342,8 +342,9 @@ fn weight_of(section: &serde_json::Value) -> f64 {
 }
 
 /// `sections` in the order the editor shows them, by weight, those of one weight as they
-/// came. A form that nobody changed posts them as they are stored.
-fn in_order(sections: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+/// came. A form that nobody changed posts them as they are stored, and a page draws them
+/// so.
+pub(crate) fn in_order(sections: &[serde_json::Value]) -> Vec<&serde_json::Value> {
     let mut sorted: Vec<_> = sections.iter().collect();
     sorted.sort_by(|a, b| weight_of(a).total_cmp(&weight_of(b)));
     sorted
