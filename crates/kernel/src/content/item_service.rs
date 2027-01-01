@@ -4705,9 +4705,10 @@ impl ItemService {
     }
 
     /// Save the profile `id` and what `account` writes of the account it is of, as one:
-    /// both or neither. The fields of `input` are those that change, null for one that is
-    /// taken away; the others stay as they are when the save is written, whoever saved
-    /// them meanwhile. Plugins hear of it as of any change of an account, once.
+    /// both or neither. The fields of `input` are those the person changed, null for one
+    /// that is taken away; the others stay as they are when the save is written, whoever
+    /// saved them meanwhile, so two saves of different fields keep both. Plugins hear of it
+    /// as of any change of an account, once.
     /// `None` when there is no such profile.
     ///
     /// # Errors
@@ -5011,7 +5012,12 @@ impl ItemService {
         }
         // A form of a person's own page says what they changed: it is laid over the fields
         // this attempt read, and all of that is checked and written.
+        let mut emptied: Vec<String> = Vec::new();
         if account.is_some() && input.fields.is_some() {
+            let changes = input.fields.iter().filter_map(|f| f.as_object()).flatten();
+            let taken = changes
+                .filter(|(name, to)| to.is_null() && existing.fields.get(name.as_str()).is_some());
+            emptied.extend(taken.map(|(name, _)| name.clone()));
             input.fields = Some(super::profile_kind::lay_over(
                 &existing.fields,
                 input.fields.take(),
@@ -5141,6 +5147,12 @@ impl ItemService {
             )
             .await?;
         input.fields = gated_fields;
+        // One that was emptied is no longer there, so the gate put back what the person may
+        // not change: refused as any other change of it is.
+        emptied.retain(|name| input.fields.as_ref().is_some_and(|f| f.get(name).is_some()));
+        if !emptied.is_empty() {
+            return Err(WriteDenied::Fields(emptied).into());
+        }
 
         // Invoke tap_item_presave — plugins can modify fields before save.
         let presave_json = serde_json::json!({

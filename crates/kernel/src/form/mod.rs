@@ -10,6 +10,7 @@
 
 pub mod ajax;
 mod alter_guard;
+pub(crate) mod as_posted;
 pub mod assets;
 pub mod csrf;
 mod service;

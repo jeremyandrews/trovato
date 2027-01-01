@@ -2046,8 +2046,8 @@ pub(crate) struct ProfilePage<'a> {
     pub values: Option<serde_json::Value>,
     /// The submission the profile's fields are shown again from, with it.
     pub posted: Option<&'a crate::content::submission::PostedForm>,
-    /// The fields of the profile that submission has a value of.
-    pub typed_in: &'a [String],
+    /// The fields of the profile that submission has a value of, and what they showed.
+    pub typed_in: super::user_profile_form::TypedIn,
 }
 
 /// Render the profile page for `user`.
@@ -2081,7 +2081,7 @@ pub(crate) async fn render_profile(
         &user_ctx,
         form,
         page.posted,
-        page.typed_in,
+        &page.typed_in,
     )
     .await
     .and_then(|form| {
@@ -2197,7 +2197,7 @@ async fn profile_update(
         profile,
         errors: field_errors,
         typed_in,
-        withheld,
+        mut withheld,
     } = match super::user_profile_form::check(
         &state,
         &session,
@@ -2323,7 +2323,7 @@ async fn profile_update(
                 profile_errors,
                 values: Some(form_values),
                 posted: Some(&posted),
-                typed_in: &typed_in,
+                typed_in,
                 ..Default::default()
             },
         )
@@ -2390,11 +2390,22 @@ async fn profile_update(
             let account = crate::content::profile_kind::AccountWrite::new(
                 state.users(),
                 user.id,
-                update,
+                update.clone(),
                 &user_ctx,
             );
             // Boxed: an item's save is a large future.
-            Box::pin(state.items().update_with_account(id, input, &account)).await
+            let done = Box::pin(state.items().update_with_account(id, input, &account)).await;
+            // A plugin that guards fields stopped answering since the form was checked: the
+            // account is saved as it is when that is known before.
+            withheld = done.as_ref().is_err_and(|e| {
+                use crate::content::WriteDenied;
+                matches!(e.downcast_ref(), Some(WriteDenied::Fields(_)))
+                    && state.items().hides_every_field(&user_ctx)
+            });
+            match withheld {
+                true => state.users().update(user.id, update, &user_ctx).await,
+                false => done,
+            }
         }
         None => state.users().update(user.id, update, &user_ctx).await,
     };
@@ -2479,7 +2490,7 @@ async fn profile_update(
                 page.profile_errors = vec![crate::form::ValidationError::form(said)];
                 page.success = email_changing.then_some(success_msg);
                 page.posted = Some(&posted);
-                page.typed_in = &typed_in;
+                page.typed_in = typed_in;
             }
             render_profile(&state, &session, &updated_user, page).await
         }
@@ -2511,7 +2522,7 @@ async fn profile_update(
                     profile_errors: refused,
                     values: Some(form_values),
                     posted: Some(&posted),
-                    typed_in: &typed_in,
+                    typed_in,
                     ..Default::default()
                 },
             )

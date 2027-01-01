@@ -19,17 +19,26 @@ use crate::content::field_kinds::{FieldKinds, part_text, posted_deltas};
 use crate::content::field_limits::FieldLimits;
 use crate::content::field_value;
 use crate::content::kind::PROFILE_TYPE;
+use crate::content::page_builder_components::root_values;
 use crate::content::profile_kind::{self, Visibility};
 use crate::content::submission::{
-    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+    PostedForm, build_item_fields_with_kinds, is_visible, permitted_text_formats,
 };
-use crate::form::{Form, FormElement, FormNote, FormState, ValidationError};
+use crate::form::{Form, FormElement, FormNote, FormState, ValidationError, as_posted};
 use crate::models::Item;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
 /// The weight of a profile's first field: after everything of the account's.
 const FIRST: i32 = 10;
+
+/// The [`FormState::extra`] key of what the form showed of each field of the profile: its
+/// digest ([`digest_of`]) by the field's name.
+const FIRST_SHOWN: &str = "profile_shown";
+
+/// The fields of the profile a submission has a value of, each with the digest of what the
+/// form first showed of it; `None` for a form that did not say.
+pub(crate) type TypedIn = HashMap<String, Option<String>>;
 
 /// A person's own profile, as the form holds it.
 struct Own {
@@ -62,16 +71,18 @@ impl Own {
 }
 
 /// Whether `value` holds nothing that a person gave: what the form posts of a field of
-/// sections, or of a laid out page, that has nothing in it as well.
+/// sections, or of a laid out page, that has nothing in it as well. A page's title and
+/// every other setting of its own are something.
 fn holds_nothing(value: Option<&Value>) -> bool {
     let without = |list: &str| {
         let held = value.and_then(|v| v.get(list)).and_then(Value::as_array);
         held.is_some_and(Vec::is_empty)
     };
-    let title = || value.and_then(|v| v.get("root")?.get("title"));
-    constraints::is_empty(value)
-        || without("sections")
-        || (without("content") && constraints::is_empty(title()))
+    let says_nothing = || {
+        let root = value.and_then(|v| v.get("root")).map(root_values);
+        root.is_none_or(|all| all.values().all(|v| constraints::is_empty(Some(v))))
+    };
+    constraints::is_empty(value) || without("sections") || (without("content") && says_nothing())
 }
 
 /// `user`'s own profile, made now for an account that a server of the release before
@@ -241,9 +252,20 @@ fn is_said(
     posted: &PostedForm,
     kinds: &FieldKinds,
 ) -> bool {
+    said_of(field, all, &posted.0, kinds).next().is_some()
+        || (may_post_nothing(field) && posted.contains(&shown(&field.field_name)))
+}
+
+/// The elements `posted` has of `field`, one of `all`.
+fn said_of<'a>(
+    field: &'a FieldDefinition,
+    all: &'a [FieldDefinition],
+    posted: &'a [(String, String)],
+    kinds: &FieldKinds,
+) -> impl Iterator<Item = &'a (String, String)> {
     let name = field.field_name.as_str();
     let parts = parts(field, None, kinds);
-    posted.0.iter().any(|(key, _)| {
+    posted.iter().filter(move |(key, _)| {
         key.strip_prefix(name).is_some_and(|rest| {
             rest.is_empty()
                 || rest.starts_with('[')
@@ -251,7 +273,23 @@ fn is_said(
                 || (parts.iter().any(|p| p.after == rest)
                     && !all.iter().any(|other| other.field_name == *key))
         })
-    }) || (may_post_nothing(field) && posted.contains(&shown(name)))
+    })
+}
+
+/// The digest of what `posted` says of `field`: that of the form as it was drawn when
+/// nobody changed the field.
+fn digest_of(
+    field: &FieldDefinition,
+    all: &[FieldDefinition],
+    posted: &[(String, String)],
+    kinds: &FieldKinds,
+) -> String {
+    let json = matches!(
+        field.field_type,
+        FieldType::Blocks | FieldType::PageBuilder | FieldType::Compound { .. }
+    );
+    let said = said_of(field, all, posted, kinds);
+    as_posted::digest(said, json, |held| holds_nothing(Some(held)))
 }
 
 /// `posted` with the parts it leaves out of each value it has of the fields `said`, as the
@@ -407,12 +445,12 @@ fn keep_what_was_typed(
     user: &UserContext,
     item: &mut Item,
     modes: &mut HashMap<String, FieldMode>,
-    typed_in: &[String],
+    typed_in: &TypedIn,
 ) {
     if !state.items().hides_every_field(user) {
         return;
     }
-    for name in typed_in {
+    for name in typed_in.keys() {
         if modes.get(name) == Some(&FieldMode::Hidden) {
             modes.insert(name.clone(), FieldMode::Editable);
             if let Some(fields) = item.fields.as_object_mut() {
@@ -424,7 +462,8 @@ fn keep_what_was_typed(
 
 /// `form`, the account's, with the fields of `user`'s profile after its own elements, and
 /// built: it holds what is stored, or `posted` when it is shown again, with the fields
-/// that were `typed_in` ([`Checked::typed_in`]).
+/// that were `typed_in` ([`Checked::typed_in`]). Its state says what it shows of each
+/// field, and of one that was typed in what the form before it showed.
 ///
 /// # Errors
 ///
@@ -435,7 +474,7 @@ pub(super) async fn build(
     user: &UserContext,
     form: Form,
     posted: Option<&PostedForm>,
-    typed_in: &[String],
+    typed_in: &TypedIn,
 ) -> anyhow::Result<Form> {
     let mut form_state = FormState::new(form.form_id.clone(), "");
     form_state.user_id = Some(user.id);
@@ -464,6 +503,20 @@ pub(super) async fn build(
         )
         .await?;
         let mut elements = builder.elements(Some(&item), FIRST);
+        let as_shown = as_posted::untouched(&elements);
+        let all = &content_type.fields;
+        let first_shown: Map<String, Value> = all
+            .iter()
+            .filter_map(|field| {
+                let digest = match typed_in.get(&field.field_name) {
+                    Some(before) => before.clone()?,
+                    None => digest_of(field, all, &as_shown, state.field_kinds()),
+                };
+                Some((field.field_name.clone(), digest.into()))
+            })
+            .collect();
+        let first_shown = Value::Object(first_shown);
+        form_state.extra.insert(FIRST_SHOWN.into(), first_shown);
         // One that did not load may keep a field from more too, once it is back.
         let items = state.items();
         let narrowed = items.field_access_is_decided() || items.field_guard_missing();
@@ -510,7 +563,7 @@ pub(super) struct Checked {
     pub errors: Vec<ValidationError>,
     /// The fields of the profile that the submission has a value of, for the form when it
     /// is shown again.
-    pub typed_in: Vec<String>,
+    pub typed_in: TypedIn,
     /// Whether some of them were changed and stay as they are, while a plugin that guards
     /// fields is missing or does not answer. The account is saved without them: a broken
     /// plugin keeps nobody from their own address and name.
@@ -523,7 +576,8 @@ pub(super) const WITHHELD: &str = "Your account was saved. The fields of your pr
      save it again later.";
 
 /// Check `posted`, a submission of the form `form_id` by `user`: its token, that the form
-/// was built for them, and each value of a profile field it showed.
+/// was built for them, and each value of a profile field it showed. One that came back as
+/// it was shown is no change, whoever changed it meanwhile.
 ///
 /// # Errors
 ///
@@ -540,7 +594,7 @@ pub(super) async fn check(
         own.ask_of_what_is_filled_in(posted);
     }
     let formats = permitted_text_formats(user);
-    let mut typed_in = Vec::new();
+    let mut typed_in = TypedIn::new();
     let result = state
         .forms()
         .process(
@@ -568,20 +622,49 @@ pub(super) async fn check(
                     .filter(|f| is_said(f, all, posted, kinds))
                     .map(|f| f.field_name.clone())
                     .collect();
-                typed_in.clone_from(&said);
+                let first_shown = form_state.extra.get(FIRST_SHOWN);
+                typed_in.extend(said.iter().map(|name| {
+                    let digest = first_shown.and_then(|all| all.get(name)?.as_str());
+                    (name.clone(), digest.map(str::to_string))
+                }));
                 let held = &own.item.fields;
                 let whole = with_the_other_parts(posted, &own.content_type, &said, held, kinds);
+                // A condition is of the form as it was posted, the fields nobody changed
+                // included, and no more to ask of those that are left.
+                let mut content_type = own.content_type.clone();
+                content_type.fields.retain(|field| {
+                    let was = typed_in.get(&field.field_name).cloned().flatten();
+                    said.contains(&field.field_name)
+                        && was.is_none_or(|was| was != digest_of(field, all, &posted.0, kinds))
+                        && is_visible(
+                            field,
+                            &own.content_type,
+                            held.as_object(),
+                            &said,
+                            Some(&whole),
+                        )
+                });
+                for field in &mut content_type.fields {
+                    if let Some(settings) = field.settings.as_object_mut() {
+                        settings.remove("visible_when");
+                    }
+                }
+                let changed: Vec<String> = content_type
+                    .fields
+                    .iter()
+                    .map(|f| f.field_name.clone())
+                    .collect();
                 let fields = build_item_fields_with_kinds(
                     held.as_object(),
-                    &own.content_type,
-                    &said,
+                    &content_type,
+                    &changed,
                     &whole,
                     &formats,
                     kinds,
                 )?;
                 let errors = super::item_form::page_builder_errors(
                     state.page_builder_components(),
-                    &own.content_type,
+                    &content_type,
                     &fields,
                     Some(&own.stored),
                 );
@@ -589,7 +672,7 @@ pub(super) async fn check(
                     return Err(errors);
                 }
                 // What was empty and is, stays in the shape it had.
-                let changes: Map<String, Value> = said
+                let changes: Map<String, Value> = changed
                     .into_iter()
                     .filter_map(|name| {
                         let (held, now) = (own.stored.get(&name), fields.get(&name));
@@ -614,7 +697,12 @@ pub(super) async fn check(
     };
     checked.typed_in = typed_in;
     if let Some((id, changes)) = &checked.profile {
-        let names: Vec<String> = changes.keys().cloned().collect();
+        // What the save asks about: a plugin that does not answer about any of the
+        // profile's fields closes them all.
+        let stored = own.as_ref().and_then(|own| own.stored.as_object());
+        let stored = stored.into_iter().flat_map(|all| all.keys());
+        let others = stored.filter(|name| !changes.contains_key(*name));
+        let names: Vec<String> = changes.keys().chain(others).cloned().collect();
         let items = state.items();
         if items
             .withholds_profile_fields(user, &names, "edit", Some(*id))
@@ -628,15 +716,50 @@ pub(super) async fn check(
 }
 
 /// `posted` without the profile's fields `names`, for whoever hears what was saved.
-pub(super) fn without(state: &AppState, posted: &PostedForm, names: &[String]) -> PostedForm {
+pub(super) fn without(state: &AppState, posted: &PostedForm, names: &TypedIn) -> PostedForm {
     let content_type = state.content_types().get(PROFILE_TYPE);
     let all = content_type.map(|t| t.fields).unwrap_or_default();
     let mut left = posted.clone();
     left.0.retain(|pair| {
         let one = PostedForm(vec![pair.clone()]);
         !all.iter()
-            .filter(|f| names.contains(&f.field_name))
+            .filter(|f| names.contains_key(&f.field_name))
             .any(|f| is_said(f, &all, &one, state.field_kinds()))
     });
     left
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_page_with_a_setting_of_its_own_holds_something() {
+        let page = |root: Value| json!({ "root": root, "content": [] });
+        for nothing in [
+            json!({}),
+            json!({ "title": "" }),
+            json!({ "title": " ", "props": {} }),
+            json!({ "props": { "title": "", "theme": null } }),
+        ] {
+            assert!(holds_nothing(Some(&page(nothing.clone()))), "{nothing}");
+        }
+        for something in [
+            json!({ "title": "Mine" }),
+            json!({ "title": "", "theme": "dark" }),
+            json!({ "props": { "title": "Mine" } }),
+            json!({ "title": "", "props": { "wide": false } }),
+        ] {
+            assert!(
+                !holds_nothing(Some(&page(something.clone()))),
+                "{something}"
+            );
+        }
+        let laid_out = json!({ "root": {}, "content": [{ "type": "Text" }] });
+        assert!(!holds_nothing(Some(&laid_out)));
+        assert!(holds_nothing(Some(&json!({ "sections": [] }))));
+        assert!(holds_nothing(None));
+    }
 }

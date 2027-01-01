@@ -68,6 +68,19 @@ async fn hold(site: &ProfileSite, person: &Person, fields: Value) {
         .await;
 }
 
+/// Let every member lay out a page, on each site of this process.
+async fn may_lay_out_pages(site: &ProfileSite) {
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id, permission) \
+         SELECT id, 'use page builder' FROM roles \
+         WHERE machine_name = 'authenticated' ON CONFLICT DO NOTHING",
+    )
+    .execute(&site.app.db)
+    .await
+    .unwrap();
+    site.app.state.permissions().invalidate_all();
+}
+
 async fn display_name(site: &ProfileSite, person: &Person) -> String {
     sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
         .bind(person.id)
@@ -275,6 +288,7 @@ fn no_kind_of_field_is_put_back() {
             site.redefine(name, kind.clone()).await;
         }
         let ada = site.person("pfkinds").await;
+        may_lay_out_pages(&site).await;
         let of = |which: fn(&(Value, Value)) -> &Value| -> Value {
             let all = kinds.iter().map(|(name, _, first, then)| {
                 let pair = (first.clone(), then.clone());
@@ -351,6 +365,7 @@ fn the_settings_of_a_page_without_content_are_saved() {
         site.redefine("field_layout", json!({ "field_type": "PageBuilder" }))
             .await;
         let ada = site.person("pfroot").await;
+        may_lay_out_pages(&site).await;
         let titled =
             |title: &str| json!({ "root": { "props": { "title": title } }, "content": [] });
         hold(&site, &ada, json!({ "field_layout": titled("Mine") })).await;
