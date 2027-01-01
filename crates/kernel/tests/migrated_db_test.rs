@@ -442,7 +442,8 @@ async fn named(admin: &mut PgConnection, prefix: &str) -> Vec<String> {
 }
 
 /// A standing template is built once for all who ask, is there under its name
-/// only once it is complete, and goes when it is old and nobody holds it.
+/// only once it is complete, and goes when it is old and nobody holds it. A
+/// database that only has such a name stays.
 #[test]
 fn a_standing_template_is_built_once_and_whole() {
     use std::sync::atomic::AtomicUsize;
@@ -455,12 +456,34 @@ fn a_standing_template_is_built_once_and_whole() {
         let mut admin = PgConnection::connect(&trovato_test_utils::env::database_url())
             .await
             .unwrap();
-        // One that no process holds and that says nothing of when it was made.
-        let forgotten = format!("{prefix}old");
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {forgotten}")))
-            .execute(&mut admin)
-            .await
-            .unwrap();
+        // Databases that no process holds: a template made in 1970, one made
+        // now, and two that are somebody else's, whatever they are called.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (name, comment) in [
+            ("old", Some("trovato standing template, made 7".to_string())),
+            (
+                "young",
+                Some(format!("trovato standing template, made {now}")),
+            ),
+            ("bare", None),
+            ("noted", Some("7".to_string())),
+        ] {
+            let name = format!("{prefix}{name}");
+            sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            if let Some(comment) = comment {
+                let sql = format!("COMMENT ON DATABASE {name} IS '{comment}'");
+                sqlx::query(AssertSqlSafe(sql))
+                    .execute(&mut admin)
+                    .await
+                    .unwrap();
+            }
+        }
         let run = ScratchRun::begin_scratch_run().await;
         let key = format!("probe{id}new");
 
@@ -495,7 +518,13 @@ fn a_standing_template_is_built_once_and_whole() {
         );
         assert_eq!(one, two);
         assert_eq!(builds.load(Ordering::SeqCst), 1, "one of them built it");
-        assert_eq!(named(&mut admin, &prefix).await, std::slice::from_ref(&one));
+        let mut left = named(&mut admin, &prefix).await;
+        left.sort();
+        assert_eq!(
+            left,
+            ["bare", "new", "noted", "young"].map(|name| format!("{prefix}{name}")),
+            "the old template alone goes"
+        );
 
         let copy = ScratchDb::create_from_template(&run.scratch_label("probe"), &one).await;
         let n: i32 = sqlx::query_scalar("SELECT n FROM probe")

@@ -236,6 +236,11 @@ impl ScratchRun {
 /// What the name of a standing template starts with; its key follows.
 const STANDING_PREFIX: &str = "trovato_standing_";
 
+/// What the comment on a standing template starts with; the time it was made, in
+/// seconds since 1970, follows. Only a database that says so is ever dropped, so
+/// one that somebody else named alike stays.
+const STANDING_MARK: &str = "trovato standing template, made ";
+
 /// How long a standing template that no process uses is kept.
 const STANDING_KEPT_SECS: i64 = 24 * 60 * 60;
 
@@ -251,7 +256,8 @@ const STANDING_KEPT_SECS: i64 = 24 * 60 * 60;
 /// template's name: the database gets it only once it is complete.
 ///
 /// A process holds a shared lock on each template it uses. Whoever builds one
-/// drops those made more than a day ago that nobody holds.
+/// drops those made more than a day ago that nobody holds, and no database that
+/// was not made here, whatever its name.
 ///
 /// # Panics
 ///
@@ -296,9 +302,9 @@ where
         pool.close().await;
     }
     for sql in [
-        // When it was made, for `drop_old_standing`.
+        // That it is one, and when it was made, for `drop_old_standing`.
         format!(
-            "COMMENT ON DATABASE {} IS '{}'",
+            "COMMENT ON DATABASE {} IS '{STANDING_MARK}{}'",
             quote_ident(&db.name),
             unix_now()
         ),
@@ -333,15 +339,17 @@ async fn database_exists(admin: &mut PgConnection, name: &str) -> bool {
 }
 
 /// Drop the standing templates older than [`STANDING_KEPT_SECS`] that no
-/// process holds.
+/// process holds. A database without [`STANDING_MARK`] is not ours to drop.
 async fn drop_old_standing(admin: &mut PgConnection, maintenance_url: &str) {
     let old: Vec<String> = sqlx::query_scalar(
         "SELECT d.datname::text FROM pg_database d \
          WHERE starts_with(d.datname, $1) \
-         AND COALESCE(substring(shobj_description(d.oid, 'pg_database') FROM '^[0-9]+$')::bigint, 0) < $2",
+         AND substring(shobj_description(d.oid, 'pg_database') \
+                       FROM '^' || $3 || '([0-9]{1,18})$')::bigint < $2",
     )
     .bind(STANDING_PREFIX)
     .bind(unix_now() - STANDING_KEPT_SECS)
+    .bind(STANDING_MARK)
     .fetch_all(&mut *admin)
     .await
     .expect("list the standing templates");
