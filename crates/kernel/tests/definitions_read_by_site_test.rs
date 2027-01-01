@@ -19,6 +19,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -164,10 +165,10 @@ const KINDS: &[Kind] = &[
     },
 ];
 
-/// The statements of `text` that name one of `tables` after a word that takes a
-/// table. A Rust string continued on the next line is read as one line, and a
-/// comment is not read.
-fn statements(text: &str, tables: &[&str]) -> Vec<String> {
+/// `text` as the scan reads it: a Rust string continued on the next line is one
+/// line, and there are no comments.
+fn code_of(text: &str) -> String {
+    static CONTINUED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\n\s*").unwrap());
     let code: String = text
         .lines()
         .filter(|line| {
@@ -176,32 +177,58 @@ fn statements(text: &str, tables: &[&str]) -> Vec<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let code = Regex::new(r"\\\n\s*").unwrap().replace_all(&code, "");
-    let names = tables.join("|");
-    let direct = Regex::new(&format!(
-        r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
-    ))
-    .unwrap();
-    // A comma before the name is a second table only where a FROM is before it.
-    let listed = Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap();
-    direct
-        .find_iter(&code)
-        // A word of a message is no statement: an UPDATE is followed by SET.
-        .filter(|found| {
-            let word = found.as_str().trim_start().to_ascii_lowercase();
-            !word.starts_with("update") || {
-                let rest = code[found.start()..].split_whitespace().take(5);
-                rest.map(str::to_ascii_lowercase).any(|w| w == "set")
-            }
-        })
-        .filter(|found| {
-            !found.as_str().starts_with(',') || {
-                let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
-                listed.is_match(&code[line..found.start()])
-            }
-        })
-        .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect()
+    CONTINUED.replace_all(&code, "").into_owned()
+}
+
+/// What finds the statements over some tables, made once for all the files.
+struct Scan {
+    /// The tables' names: code that holds none of them has no such statement, and
+    /// that is soon seen.
+    names: Vec<String>,
+    /// A table's name after a word that takes a table.
+    direct: Regex,
+    /// A comma before the name is a second table only where a FROM is before it.
+    listed: Regex,
+}
+
+impl Scan {
+    fn over(tables: &[&str]) -> Self {
+        let names = tables.join("|");
+        Self {
+            names: tables.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            direct: Regex::new(&format!(
+                r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
+            ))
+            .unwrap(),
+            listed: Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap(),
+        }
+    }
+
+    /// The statements of `code` ([`code_of`]) that name one of the tables.
+    fn statements(&self, code: &str) -> Vec<String> {
+        let lower = code.to_ascii_lowercase();
+        if !self.names.iter().any(|name| lower.contains(name)) {
+            return Vec::new();
+        }
+        self.direct
+            .find_iter(code)
+            // A word of a message is no statement: an UPDATE is followed by SET.
+            .filter(|found| {
+                let word = found.as_str().trim_start().to_ascii_lowercase();
+                !word.starts_with("update") || {
+                    let rest = code[found.start()..].split_whitespace().take(5);
+                    rest.map(str::to_ascii_lowercase).any(|w| w == "set")
+                }
+            })
+            .filter(|found| {
+                !found.as_str().starts_with(',') || {
+                    let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
+                    self.listed.is_match(&code[line..found.start()])
+                }
+            })
+            .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
 }
 
 /// Every file under `dir` with the extension `ext`.
@@ -233,14 +260,21 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
         &mut migrations,
     );
 
+    let code: Vec<(&PathBuf, String)> = sources
+        .iter()
+        .chain(&migrations)
+        .map(|path| (path, code_of(&std::fs::read_to_string(path).unwrap())))
+        .collect();
+
     for kind in KINDS {
+        let scan = Scan::over(kind.tables);
         let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in sources.iter().chain(&migrations) {
+        for (path, code) in &code {
             let name = path.file_name().unwrap().to_string_lossy();
             if name.ends_with(".sql") && *name < *format!("{}_~", kind.since) {
                 continue;
             }
-            let hits = statements(&std::fs::read_to_string(path).unwrap(), kind.tables);
+            let hits = scan.statements(code);
             if !hits.is_empty() {
                 let relative = path.strip_prefix(&root).unwrap().display().to_string();
                 found.insert(relative, hits);
@@ -277,7 +311,8 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
 /// The scan sees what it is there to see.
 #[test]
 fn the_scan_finds_a_read_however_it_is_written() {
-    let tables = &["item_type", "site_item_type"];
+    let scan = Scan::over(&["item_type", "site_item_type"]);
+    let statements = |sql: &str| scan.statements(&code_of(sql));
     for sql in [
         r#"query("SELECT label FROM item_type WHERE type = $1")"#,
         "query(\"SELECT 1 FROM item i \\\n     JOIN item_type t ON t.type = i.type\")",
@@ -286,7 +321,7 @@ fn the_scan_finds_a_read_however_it_is_written() {
         r#"query("SELECT 1 FROM public.\"item_type\"")"#,
         "query(\"SELECT 1\n    FROM\n    item_type\n\")",
     ] {
-        assert_eq!(statements(sql, tables).len(), 1, "{sql}");
+        assert_eq!(statements(sql).len(), 1, "{sql}");
     }
     for sql in [
         r#"query("SELECT t.label FROM item i JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE")"#,
@@ -295,6 +330,6 @@ fn the_scan_finds_a_read_however_it_is_written() {
         "// SELECT 1 FROM item_type",
         "fn f(id: Uuid, item_type: &str)",
     ] {
-        assert!(statements(sql, tables).is_empty(), "{sql}");
+        assert!(statements(sql).is_empty(), "{sql}");
     }
 }

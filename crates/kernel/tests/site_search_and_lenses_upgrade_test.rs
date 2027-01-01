@@ -146,6 +146,22 @@ async fn migrate_to_before(pool: &PgPool) {
     migrator.run(pool).await.expect("migrate to before it");
 }
 
+/// A scratch database as the release before left it, which each test upgrades itself.
+/// It is migrated once in a process and copied for every test.
+async fn the_release_before(label: &str) -> trovato_test_utils::ScratchDb {
+    static BEFORE: tokio::sync::OnceCell<(trovato_test_utils::ScratchRun, String)> =
+        tokio::sync::OnceCell::const_new();
+    let (run, template) = BEFORE
+        .get_or_init(|| async {
+            let run = trovato_test_utils::ScratchRun::begin_scratch_run().await;
+            let db = trovato_test_utils::ScratchDb::create(&run.scratch_label("before")).await;
+            migrate_to_before(db.pool()).await;
+            (run, db.keep_until_exit().await)
+        })
+        .await;
+    trovato_test_utils::ScratchDb::create_from_template(&run.scratch_label(label), template).await
+}
+
 /// A tenant row, a site without the service's roles and domain.
 async fn bare_site(pool: &PgPool, name: &str) -> Uuid {
     let id = Uuid::now_v7();
@@ -225,9 +241,8 @@ async fn served(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_changes_no_sites_search_or_pages() {
     let _turn = LENSES.lock().await;
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_upgrade").await);
+    let install = Install::on(the_release_before("upgrade").await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     // An install in use, not a new one.
     let (one, two) = (bare_site(&pool, "one").await, bare_site(&pool, "two").await);
     let sites = [DEFAULT_TENANT_ID, one, two];
@@ -348,9 +363,8 @@ async fn the_upgrade_copies_no_shipped_lens() {
 }
 
 async fn copies_no_shipped_lens(rewritten: bool) {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_shipped").await);
+    let install = Install::on(the_release_before("shipped").await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     let plugins = common::project_root().join("plugins");
     for (kind, plugin, file) in [
@@ -416,9 +430,8 @@ async fn copies_no_shipped_lens(rewritten: bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operators_lens_of_a_type_no_site_had_reaches_no_later_type() {
     let _turn = LENSES.lock().await;
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_later").await);
+    let install = Install::on(the_release_before("later").await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     // An operator's weight has no such gap: it goes with its type.
     ship_lens(&pool, "later", "full", only("second")).await;
     ship_lens(&pool, "later", "old_listing", only("second")).await;
@@ -462,9 +475,8 @@ async fn an_operators_lens_of_a_type_no_site_had_reaches_no_later_type() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outside_plugins_lens_stays_shared_whatever_its_time() {
     let _turn = LENSES.lock().await;
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s11_outside").await);
+    let install = Install::on(the_release_before("outside").await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let one = bare_site(&pool, "one").await;
     sqlx::raw_sql(
         "INSERT INTO plugin_status (name, status, version, installed_at, updated_at) \
@@ -594,8 +606,7 @@ async fn new_or_upgraded(upgraded: bool) -> trovato_test_utils::ScratchDb {
     if !upgraded {
         return common::migrated_db::migrated_scratch_db("bg57s11_command").await;
     }
-    let db = trovato_test_utils::ScratchDb::create("bg57s11_command").await;
-    migrate_to_before(db.pool()).await;
+    let db = the_release_before("command").await;
     shipped(db.pool(), "ops", "core").await;
     ship_lens(db.pool(), "ops", "full", only("second")).await;
     trovato_kernel::db::run_migrations(db.pool())
@@ -646,7 +657,8 @@ async fn the_command_imports_a_lens_that_names_another_of_the_set() {
     .unwrap();
     let plugins = tempfile::tempdir().unwrap();
 
-    for (upgraded, skip) in [(false, false), (false, true), (true, false), (true, true)] {
+    // Each on a database of its own, so all four at once.
+    let imports = async |upgraded: bool, skip: bool| {
         let db = new_or_upgraded(upgraded).await;
         let run = async |dir: &Path, dry: bool| {
             let mut args = Vec::new();
@@ -682,7 +694,13 @@ async fn the_command_imports_a_lens_that_names_another_of_the_set() {
             before,
             "{which}: half of a refused set was written"
         );
-    }
+    };
+    tokio::join!(
+        imports(false, false),
+        imports(false, true),
+        imports(true, false),
+        imports(true, true),
+    );
 }
 
 /// The command knows the looks and layouts the enabled plugins declare, those the

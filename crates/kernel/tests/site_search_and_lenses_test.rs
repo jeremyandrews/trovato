@@ -129,14 +129,16 @@ async fn seed_site(label: &str) -> Site {
     .await
     .expect("create site");
     let host = created.primary_domain.expect("a primary domain");
+    // This server hears of it now and not at its next poll.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
         assert!(std::time::Instant::now() < deadline, "{host} never routed");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        app.state
+            .tenant_domains()
+            .reload_from_db(&app.db)
+            .await
+            .expect("load the sites' addresses");
     }
-    User::update_password(&app.db, created.owner_id, PASSWORD)
-        .await
-        .expect("set the owner's password");
     Site {
         host,
         tenant: created.tenant.id,
@@ -442,8 +444,12 @@ struct Browser {
 }
 
 impl Browser {
-    /// The owner of `site` signed in.
+    /// The owner of `site` signed in, with a password set now: making one takes time, and
+    /// most sites here have nobody sign in.
     async fn owner_of(site: &Site) -> Self {
+        User::update_password(&app().db, site.owner, PASSWORD)
+            .await
+            .expect("set the owner's password");
         let mut browser = Self {
             host: site.host.clone(),
             ip: common::test_ip_for(&Uuid::now_v7().to_string()),
