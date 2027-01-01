@@ -10372,6 +10372,8 @@ impl ItemService {
     /// indexers refresh its entry.
     pub(crate) async fn grouping_changed(&self, item_id: Uuid, event_json: &str) {
         self.invalidate(item_id);
+        // The menus hold which groups a page is in, for who may read its title.
+        crate::menu::invalidate_config_menus();
         self.group_event(event_json).await;
         let background =
             crate::services::system_account::context_or_unloaded(&self.inner.pool).await;

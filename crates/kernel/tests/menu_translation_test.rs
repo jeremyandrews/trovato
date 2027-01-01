@@ -17,6 +17,10 @@ use menu_sites::*;
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
+use trovato_kernel::group::{GroupContentType, GroupRole, GroupType, GroupVisibility, RoleScope};
+use trovato_kernel::menu::{MenuTreeLink, SiteMenus};
+use trovato_kernel::models::UpdateItem;
+use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope;
 use trovato_kernel::tools::ToolError;
 use uuid::Uuid;
@@ -49,9 +53,48 @@ fn translated<F: std::future::Future<Output = ()>>(test: F) {
     });
 }
 
+/// Somebody who reads the site without an account.
+fn visitor() -> UserContext {
+    let mut user = UserContext::anonymous();
+    user.permissions.push("access content".to_string());
+    user
+}
+
+fn reader(id: Uuid) -> UserContext {
+    UserContext::authenticated(id, vec!["access content".to_string()])
+}
+
+/// The links of a tree, depth first, each as `depth title path`.
+fn flat(tree: &[MenuTreeLink], depth: usize, into: &mut Vec<String>) {
+    for link in tree {
+        into.push(format!("{depth} {} {}", link.title, link.path));
+        flat(&link.children, depth + 1, into);
+    }
+}
+
 impl Site {
     async fn within<T>(&self, run: impl Future<Output = T>) -> T {
         tenant_scope::scope(scope_of(self.tenant), run).await
+    }
+
+    async fn menus(&self, viewer: &UserContext, language: &str) -> SiteMenus {
+        self.within(trovato_kernel::menu::navigation::site_menus(
+            &app().state,
+            viewer,
+            language,
+            "/",
+        ))
+        .await
+    }
+
+    /// What `viewer` is drawn of `menu` in `language`.
+    async fn drawn_for(&self, viewer: &UserContext, menu: &str, language: &str) -> Vec<String> {
+        let menus = self.menus(viewer, language).await;
+        let mut links = Vec::new();
+        if let Some(tree) = menus.menus_by_name.get(menu) {
+            flat(tree, 0, &mut links);
+        }
+        links
     }
 
     /// Publish these words of `item`.
@@ -80,11 +123,150 @@ impl Site {
         .await
         .unwrap()
     }
+
+    async fn change(&self, item: Uuid, changes: Value) {
+        let changes: UpdateItem = serde_json::from_value(changes).unwrap();
+        let admin = UserContext::administrator(self.owner, Vec::new());
+        self.within(app().state.items().update(item, changes, &admin))
+            .await
+            .expect("change the item")
+            .expect("the item is there");
+    }
 }
 
 fn languages_of(item: Uuid) -> String {
     format!("/admin/content/{item}/translate")
 }
+
+// ---------------------------------------------------------------------------
+// What is drawn
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Titles nobody may see
+// ---------------------------------------------------------------------------
+
+fn role(name: &str, scope: RoleScope, of: &[&str]) -> GroupRole {
+    GroupRole {
+        name: name.to_string(),
+        label: name.to_string(),
+        scope,
+        site_roles: of.iter().map(|role| (*role).to_string()).collect(),
+        admin: false,
+        permissions: vec!["view group".to_string(), "view content".to_string()],
+    }
+}
+
+/// A group of a type of its own, whose groups hold pages.
+async fn group(a: &Site, visibility: GroupVisibility) -> (GroupType, Uuid) {
+    let name = format!("bg15w_{}", suffix());
+    let everybody = ["anonymous user", "authenticated user"];
+    let mut kind = GroupType::new(&name, "Farmers", visibility);
+    kind.content_types = vec![GroupContentType {
+        item_type: "page".to_string(),
+        cardinality: 1,
+    }];
+    kind.creator_membership = false;
+    kind.roles = vec![
+        role("visitor", RoleScope::Outsider, &everybody),
+        role("member", RoleScope::Insider, &everybody[1..]),
+    ];
+    a.within(async {
+        app()
+            .state
+            .content_types()
+            .create(&name, "Farmers", None, json!({ "fields": [] }))
+            .await
+            .expect("a type of item");
+        let groups = app().state.groups();
+        groups.save_type(&kind).await.expect("a type of group");
+        let admin = UserContext::administrator(a.owner, Vec::new());
+        let made = groups.create_group(&name, "Farmers", 1, &admin).await;
+        (kind, made.expect("a group").id)
+    })
+    .await
+}
+
+/// A menu gives nobody the title of a page they may not see: not of one that is not
+/// published, nor of one in a private group, from the moment it is closed. They see the
+/// text of the link. Who may see it goes on reading its title, without a statement.
+#[test]
+fn a_closed_page_gives_its_title_to_nobody() {
+    translated(async {
+        let a = seed_site("bg15wclosed").await;
+        a.menu("farm").await;
+        let mut pages = Vec::new();
+        for (title, words) in [("Barn", "Fienile"), ("Silo", "Granaio"), ("Well", "Pozzo")] {
+            let path = format!("/{}", title.to_lowercase());
+            let page = a.page(title, &path, 1).await;
+            a.link("farm", title, &path, None).await;
+            a.say(page, "it", words).await;
+            pages.push(page);
+        }
+        let (barn, silo, well) = (pages[0], pages[1], pages[2]);
+        let (member, _) = a.member("hand", &[]).await;
+        let admin = UserContext::administrator(a.owner, Vec::new());
+        let titles = async |viewer: &UserContext| -> Vec<String> {
+            let drawn = a.drawn_for(viewer, "farm", "it").await;
+            let title = |link: String| link.split(' ').nth(1).unwrap().to_string();
+            drawn.into_iter().map(title).collect()
+        };
+        let open = ["Fienile", "Granaio", "Pozzo"];
+        for viewer in [&visitor(), &reader(member), &admin] {
+            assert_eq!(titles(viewer).await, open);
+        }
+
+        a.change(barn, json!({ "status": 0 })).await;
+        let (_, private) = group(&a, GroupVisibility::Private).await;
+        let (mut kind, public) = group(&a, GroupVisibility::Public).await;
+        // Of a type a group may hold, and in none.
+        assert_eq!(titles(&visitor()).await, ["Barn", "Granaio", "Pozzo"]);
+        let groups = app().state.groups();
+        a.within(groups.add_content(private, silo)).await.unwrap();
+        for viewer in [&visitor(), &reader(member)] {
+            assert_eq!(titles(viewer).await, ["Barn", "Silo", "Pozzo"]);
+        }
+        // A group that is open to everybody closes nothing.
+        a.within(groups.add_content(public, well)).await.unwrap();
+        for viewer in [&visitor(), &reader(member)] {
+            assert_eq!(titles(viewer).await, ["Barn", "Silo", "Pozzo"]);
+        }
+        assert_eq!(titles(&admin).await, open);
+        // Neither the menus' other shapes nor a page of the site hold it.
+        let menus = a.menus(&visitor(), "it").await;
+        let all = serde_json::to_string(&menus).unwrap();
+        assert!(
+            !all.contains("Granaio") && !all.contains("Fienile"),
+            "{all}"
+        );
+
+        // Warm, nobody costs a statement.
+        for viewer in [&visitor(), &reader(member), &admin] {
+            let mut fewest = usize::MAX;
+            for _ in 0..12 {
+                let (_, statements) = statements_of(a.menus(viewer, "it")).await;
+                fewest = fewest.min(statements);
+            }
+            assert_eq!(fewest, 0);
+        }
+
+        // The type of the other group says another thing, and the page leaves its group.
+        kind.visibility = GroupVisibility::Private;
+        a.within(groups.save_type(&kind)).await.unwrap();
+        assert_eq!(titles(&visitor()).await, ["Barn", "Silo", "Well"]);
+        kind.visibility = GroupVisibility::Public;
+        a.within(groups.save_type(&kind)).await.unwrap();
+        a.within(groups.remove_content(private, silo))
+            .await
+            .unwrap();
+        a.change(barn, json!({ "status": 1 })).await;
+        assert_eq!(titles(&visitor()).await, open);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The ways in
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // The original

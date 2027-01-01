@@ -12,9 +12,9 @@ renders = 1
 count = 1
 sql = "commit"
 
-["front_italian.anonymous.cold".statements."select:item:03fd4e02"]
+["front_italian.anonymous.cold".statements."select:group_relationship:e867e54e"]
 count = 1
-sql = "select i.id, t.title, i.title from item t join item i on i.id = t.host_id where t.host_id = any($?) and t.language = $? and t.kind = ? and t.status = ?"
+sql = "select i.id, t.title as translated, i.title, i.kind, i.type as item_type, i.status, i.stage_id, i.author_id, array(select g.type::text from group_relationship gc join item g on g.id = gc.group_id where gc.target_type = ? and gc.target_id = i.id and gc.kind = ?) as groups from item t join item i on i.id = t.host_id where t.host_id = any($?) and t.language = $? and t.kind = ? and t.status = ?"
 
 ["front_italian.anonymous.cold".statements."select:item:c0efed0c"]
 count = 1
