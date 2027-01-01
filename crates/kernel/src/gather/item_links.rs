@@ -267,3 +267,38 @@ fn holds_one(table: &str, name: &str) -> SimpleExpr {
         ],
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use trovato_sdk::types::FieldType;
+
+    /// A gather of one type lists no row of another, whatever kinds it names: its fields
+    /// are read as their index does.
+    #[test]
+    fn a_gather_of_one_type_asks_only_about_that_type() {
+        let profiles = {
+            let mut links = ItemLinkFields::default();
+            links.of_profiles(None, &[FieldDefinition::new("field_site", FieldType::Link)]);
+            links
+        };
+        for (item_type, kinds, asks) in [
+            (None, json!(["content", "translation"]), true),
+            (None, json!(["profile"]), true),
+            (Some("translation"), json!(["translation"]), true),
+            (Some("profile"), json!(["profile"]), true),
+            (Some("page"), json!(["content", "translation"]), false),
+            (Some("page"), json!(["content", "profile"]), false),
+        ] {
+            let definition = serde_json::from_value(
+                json!({ "base_table": "item", "item_type": item_type, "kinds": kinds }),
+            )
+            .unwrap();
+            let may = MayHold::base_of(&definition);
+            let guard = profiles.hold("item", "field_other", may);
+            assert_eq!(guard.is_some(), asks, "{item_type:?} {kinds}");
+        }
+    }
+}
