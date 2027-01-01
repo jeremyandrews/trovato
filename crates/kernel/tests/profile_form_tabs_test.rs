@@ -444,7 +444,7 @@ fn a_value_its_input_cannot_hold_is_no_change() {
                 json!("ada@example.com"),
             ),
         ];
-        for (name, kind, ..) in &kinds {
+        for (name, ..) in &kinds {
             site.add_field(name, "private").await;
         }
         let ada = site.person("pfinput").await;
