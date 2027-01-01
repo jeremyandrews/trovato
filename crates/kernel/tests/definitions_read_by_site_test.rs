@@ -19,6 +19,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -123,10 +124,24 @@ const KINDS: &[Kind] = &[Kind {
     ],
 }];
 
-/// The statements of `text` that name one of `tables` after a word that takes a
-/// table. A Rust string continued on the next line is read as one line, and a
-/// comment is not read.
-fn statements(text: &str, tables: &[&str]) -> Vec<String> {
+/// What finds a word that takes a table with one of `tables` after it: the names,
+/// and the expression, made once for all the files, since making it takes far longer
+/// than reading one.
+fn naming(tables: &[&'static str]) -> (Vec<&'static str>, Regex) {
+    let names = tables.join("|");
+    let direct = Regex::new(&format!(
+        r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
+    ))
+    .unwrap();
+    (tables.to_vec(), direct)
+}
+
+/// The statements of `text` that name a table as [`naming`] finds it. A Rust string
+/// continued on the next line is read as one line, and a comment is not read.
+fn statements(text: &str, (tables, direct): &(Vec<&str>, Regex)) -> Vec<String> {
+    static CONTINUED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\n\s*").unwrap());
+    // A comma before the name is a second table only where a FROM is before it.
+    static LISTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap());
     let code: String = text
         .lines()
         .filter(|line| {
@@ -135,14 +150,16 @@ fn statements(text: &str, tables: &[&str]) -> Vec<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let code = Regex::new(r"\\\n\s*").unwrap().replace_all(&code, "");
-    let names = tables.join("|");
-    let direct = Regex::new(&format!(
-        r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
-    ))
-    .unwrap();
-    // A comma before the name is a second table only where a FROM is before it.
-    let listed = Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap();
+    let code = if code.contains("\\\n") {
+        CONTINUED.replace_all(&code, "")
+    } else {
+        code.into()
+    };
+    // Most files name none of them, however it is written.
+    let lower = code.to_ascii_lowercase();
+    if !tables.iter().any(|table| lower.contains(table)) {
+        return Vec::new();
+    }
     direct
         .find_iter(&code)
         // A word of a message is no statement: an UPDATE is followed by SET.
@@ -156,7 +173,7 @@ fn statements(text: &str, tables: &[&str]) -> Vec<String> {
         .filter(|found| {
             !found.as_str().starts_with(',') || {
                 let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
-                listed.is_match(&code[line..found.start()])
+                LISTED.is_match(&code[line..found.start()])
             }
         })
         .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
@@ -193,13 +210,14 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
     );
 
     for kind in KINDS {
+        let direct = naming(kind.tables);
         let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in sources.iter().chain(&migrations) {
             let name = path.file_name().unwrap().to_string_lossy();
             if name.ends_with(".sql") && *name < *format!("{}_~", kind.since) {
                 continue;
             }
-            let hits = statements(&std::fs::read_to_string(path).unwrap(), kind.tables);
+            let hits = statements(&std::fs::read_to_string(path).unwrap(), &direct);
             if !hits.is_empty() {
                 let relative = path.strip_prefix(&root).unwrap().display().to_string();
                 found.insert(relative, hits);
@@ -236,7 +254,7 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
 /// The scan sees what it is there to see.
 #[test]
 fn the_scan_finds_a_read_however_it_is_written() {
-    let tables = &["item_type", "site_item_type"];
+    let tables = naming(&["item_type", "site_item_type"]);
     for sql in [
         r#"query("SELECT label FROM item_type WHERE type = $1")"#,
         "query(\"SELECT 1 FROM item i \\\n     JOIN item_type t ON t.type = i.type\")",
@@ -245,7 +263,7 @@ fn the_scan_finds_a_read_however_it_is_written() {
         r#"query("SELECT 1 FROM public.\"item_type\"")"#,
         "query(\"SELECT 1\n    FROM\n    item_type\n\")",
     ] {
-        assert_eq!(statements(sql, tables).len(), 1, "{sql}");
+        assert_eq!(statements(sql, &tables).len(), 1, "{sql}");
     }
     for sql in [
         r#"query("SELECT t.label FROM item i JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE")"#,
@@ -254,6 +272,6 @@ fn the_scan_finds_a_read_however_it_is_written() {
         "// SELECT 1 FROM item_type",
         "fn f(id: Uuid, item_type: &str)",
     ] {
-        assert!(statements(sql, tables).is_empty(), "{sql}");
+        assert!(statements(sql, &tables).is_empty(), "{sql}");
     }
 }

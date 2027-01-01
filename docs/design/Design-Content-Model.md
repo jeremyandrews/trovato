@@ -200,10 +200,13 @@ A site may give comments fields of its own
   the thread, in the API, in the edit form, in a gather's row and in an export. In
   the edit form such a field is empty and not asked for, as one the comment never had.
   Where a gather reads the field without a reader to ask about (a filter, a sort, a
-  part of the value such as `fields.see.title`, a join of `item`, the choices of a
-  filter), a `Link` field of a comment that names an item reads as empty for
+  part of the value such as `fields.see.title`, a join of `item`, an include matched
+  by it, the choices of a filter), a `Link` field of a comment that names an item
+  reads as empty for
   everybody, an administrator too, also when everybody may open the item. A link to
-  an address is read there as any value is. A `Link` field of a profile is read by the
+  an address is read there as any value is. A filter or a sort on the whole of
+  `fields` finds no fields in a comment that holds a link to an item, or a value left
+  under a name its type has no field for. A `Link` field of a profile is read by the
   same rule (`gather/item_links.rs`); the links of content are found as they are stored.
 - A comment saved by somebody who may not open an item it links to keeps the link:
   a field left out or cleared stays as it is, and a new value takes the place of the

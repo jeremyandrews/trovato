@@ -14,11 +14,17 @@ use uuid::Uuid;
 
 const NEW: &str = "https://new.example.test";
 
-async fn moved_app(aliases: &[&str]) -> TestApp {
-    TestApp::with_config(|c| {
-        c.site_url = NEW.to_string();
-        c.runtime.site_url = NEW.to_string();
-        c.runtime.site_url_aliases = aliases.iter().map(|a| (*a).to_string()).collect();
+/// The server that answers for `old.example.test` too, started once for the tests
+/// that ask it.
+async fn moved() -> &'static TestApp {
+    static APP: tokio::sync::OnceCell<TestApp> = tokio::sync::OnceCell::const_new();
+    APP.get_or_init(|| {
+        TestApp::with_config(|c| {
+            c.site_url = NEW.to_string();
+            c.runtime.site_url = NEW.to_string();
+            c.runtime.site_url_aliases = vec!["old.example.test".to_string()];
+            c.webauthn_related_origins = vec![NEW.to_string()];
+        })
     })
     .await
 }
@@ -36,14 +42,14 @@ async fn get(app: &TestApp, host: &str, uri: &str) -> axum::response::Response {
 #[test]
 fn alias_host_gets_a_301_keeping_path_and_query() {
     common::run_test(async {
-        let app = moved_app(&["old.example.test"]).await;
-        let response = get(&app, "Old.Example.Test:8443", "/blog/post?page=2&x=a%20b").await;
+        let app = moved().await;
+        let response = get(app, "Old.Example.Test:8443", "/blog/post?page=2&x=a%20b").await;
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(
             response.headers()[header::LOCATION],
             "https://new.example.test/blog/post?page=2&x=a%20b"
         );
-        let root = get(&app, "old.example.test", "/").await;
+        let root = get(app, "old.example.test", "/").await;
         assert_eq!(root.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(
             root.headers()[header::LOCATION],
@@ -55,29 +61,23 @@ fn alias_host_gets_a_301_keeping_path_and_query() {
 #[test]
 fn exempt_paths_are_answered_on_the_alias() {
     common::run_test(async {
-        let app = TestApp::with_config(|c| {
-            c.site_url = NEW.to_string();
-            c.runtime.site_url = NEW.to_string();
-            c.runtime.site_url_aliases = vec!["old.example.test".to_string()];
-            c.webauthn_related_origins = vec![NEW.to_string()];
-        })
-        .await;
+        let app = moved().await;
         for path in [
             "/health",
             "/health/live",
             "/.well-known/webauthn",
             "/.well-known/acme-challenge/token123",
         ] {
-            let response = get(&app, "old.example.test", path).await;
+            let response = get(app, "old.example.test", path).await;
             assert_ne!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
             assert!(!response.headers().contains_key(header::LOCATION), "{path}");
         }
         assert_eq!(
-            get(&app, "old.example.test", "/health/live").await.status(),
+            get(app, "old.example.test", "/health/live").await.status(),
             StatusCode::OK
         );
         assert_eq!(
-            get(&app, "old.example.test", "/.well-known/webauthn")
+            get(app, "old.example.test", "/.well-known/webauthn")
                 .await
                 .status(),
             StatusCode::OK
@@ -88,17 +88,21 @@ fn exempt_paths_are_answered_on_the_alias() {
 #[test]
 fn no_aliases_means_no_redirect_and_other_hosts_are_untouched() {
     common::run_test(async {
-        let none = moved_app(&[]).await;
+        let none = TestApp::with_config(|c| {
+            c.site_url = NEW.to_string();
+            c.runtime.site_url = NEW.to_string();
+        })
+        .await;
         let response = get(&none, "old.example.test", "/health").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_ne!(
             get(&none, "old.example.test", "/some/page").await.status(),
             StatusCode::MOVED_PERMANENTLY
         );
-        let some = moved_app(&["old.example.test"]).await;
+        let some = moved().await;
         for host in ["new.example.test", "192.168.1.9:3000", "elsewhere.test"] {
             assert_ne!(
-                get(&some, host, "/some/page").await.status(),
+                get(some, host, "/some/page").await.status(),
                 StatusCode::MOVED_PERMANENTLY,
                 "{host}"
             );

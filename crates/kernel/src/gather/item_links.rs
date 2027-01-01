@@ -69,6 +69,14 @@ impl ItemLinkFields {
         self.profiles.extend(names_of(definitions));
     }
 
+    /// Those of `item`, a row's, whose kind has the rule.
+    pub(crate) fn of_row(&self, item: &super::access::RowItem) -> Option<&Vec<String>> {
+        match item.kind {
+            COMMENT_CODE => self.comments.get(&item.item_type),
+            _ => None,
+        }
+    }
+
     /// Those each comment type adds, by its name.
     pub(crate) fn comments(&self) -> &BTreeMap<String, Vec<String>> {
         &self.comments
@@ -110,6 +118,13 @@ impl ItemLinkFields {
         }
         found.into_iter().reduce(SimpleExpr::or)
     }
+}
+
+/// Whether a `Link` field's `value` holds a link to an item, alone or in a list: what
+/// [`ItemLinkFields::hold`] asks in a statement, of a row that is read already.
+pub(super) fn names_an_item(value: &serde_json::Value) -> bool {
+    let names = |value: &serde_json::Value| value.get("target_item").is_some();
+    names(value) || value.as_array().is_some_and(|all| all.iter().any(names))
 }
 
 /// The names of the `Link` fields among `definitions`.

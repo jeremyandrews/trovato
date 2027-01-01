@@ -922,7 +922,7 @@ impl GatherQueryBuilder {
         let name = |read: Reads<'_>| match read {
             Reads::Plain => None,
             Reads::Field(name) => Some(Some(name.to_string())),
-            Reads::Anything => Some(None),
+            Reads::Whole | Reads::Anything => Some(None),
         };
         let column = |field: &str| name(Reads::of(field));
         // The field of each read, `None` in it for one that may be of any.
@@ -1539,12 +1539,76 @@ impl GatherQueryBuilder {
         self.item_link_fields.hold(table, name, may)
     }
 
+    /// That a row of `table` is a comment holding, in any field, what reads as
+    /// nothing in that field: a link to an item, or a value its type has no field
+    /// for. `None` where no row is a comment.
+    fn holds_what_is_unread(&self, table: &str) -> Option<SimpleExpr> {
+        if !self.may_hold_comments(table) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Some(comment.and(Expr::cust_with_exprs(
+            "$1 IS DISTINCT FROM $2",
+            [
+                self.declared_fields_of(table, "fields"),
+                column("fields").into(),
+            ],
+        )))
+    }
+
+    /// Whether what `path` reads of `row`, a row of `item` this gather gave, reads as
+    /// nothing wherever rows are matched by it: [`Self::unread`] for a row that is
+    /// read already, whose hidden fields and values under no field are taken out of
+    /// it. So an include is matched on no value a filter would not find.
+    pub(crate) fn row_reads_empty(
+        &self,
+        row: &serde_json::Value,
+        item: &super::access::RowItem,
+        path: &str,
+    ) -> bool {
+        use super::access::Reads;
+        let Some(links) = self.item_link_fields.of_row(item) else {
+            return false;
+        };
+        let links_an_item = |name: &str, value: Option<&serde_json::Value>| {
+            links.iter().any(|f| f == name)
+                && value.is_some_and(|v| super::item_links::names_an_item(&json_of(v)))
+        };
+        let whole = row.get("fields").map(json_of);
+        let reads = |read: Reads<'_>| match read {
+            Reads::Plain | Reads::Anything => false,
+            Reads::Field(name) => {
+                links_an_item(name, whole.as_ref().and_then(|fields| fields.get(name)))
+            }
+            Reads::Whole => whole
+                .as_ref()
+                .and_then(|fields| fields.as_object())
+                .is_none_or(|fields| fields.iter().any(|(n, v)| links_an_item(n, Some(v)))),
+        };
+        // A field the gather lists on its own is in the row under a name of its own,
+        // which may be that of a column. One of a joined row is read by its statement.
+        let key = path.split_once('.').map_or(path, |(key, _)| key);
+        let own = |alias: Option<&str>| alias.is_none_or(|a| a == self.definition.base_table);
+        let listed = |field: &super::types::QueryField| {
+            own(field.table_alias.as_deref())
+                && field.field_name.starts_with("fields.")
+                && [key, path].contains(&field.result_key())
+                && matches!(Reads::of(&field.field_name), Reads::Field(name)
+                    if links_an_item(name, row.get(field.result_key())))
+        };
+        self.definition.fields.iter().any(listed) || reads(Reads::of(path))
+    }
+
     /// That a row of `table` is a comment or a profile that reads as one holding nothing
-    /// in what `read` reads: [`Self::undeclared`], or [`Self::links_an_item`].
+    /// in what `read` reads: [`Self::undeclared`], or [`Self::links_an_item`], and for a
+    /// column of every field at once either in any of them
+    /// ([`Self::holds_what_is_unread`]).
     fn unread(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
         let links = match read {
             super::access::Reads::Field(name) => self.links_an_item(table, name),
-            _ => None,
+            super::access::Reads::Whole => self.holds_what_is_unread(table),
+            super::access::Reads::Plain | super::access::Reads::Anything => None,
         };
         match (self.undeclared(table, read), links) {
             (Some(gone), Some(links)) => Some(gone.or(links)),
@@ -3149,10 +3213,14 @@ impl GatherQueryBuilder {
                 } else {
                     query.order_by_expr(expr, order);
                 }
-            } else if let Some(nulls) = null_order {
-                query.order_by_expr_with_nulls(self.column_expr(table, &sort.field), order, nulls);
             } else {
-                query.order_by_expr(self.column_expr(table, &sort.field), order);
+                let gone = self.unread(table, super::access::Reads::of(&sort.field));
+                let expr = Self::unless(gone, self.column_expr(table, &sort.field));
+                if let Some(nulls) = null_order {
+                    query.order_by_expr_with_nulls(expr, order, nulls);
+                } else {
+                    query.order_by_expr(expr, order);
+                }
             }
         }
 
@@ -3291,6 +3359,13 @@ fn number_value(value: &FilterValue) -> Option<SimpleExpr> {
         }
         _ => None,
     }
+}
+
+/// A value of a row as JSON: a column of its own gives the text of it.
+fn json_of(value: &serde_json::Value) -> serde_json::Value {
+    let text = value.as_str();
+    let read = text.and_then(|text| serde_json::from_str(text).ok());
+    read.unwrap_or_else(|| value.clone())
 }
 
 /// Escape SQL LIKE wildcard characters (`%`, `_`, `\`) in a value.

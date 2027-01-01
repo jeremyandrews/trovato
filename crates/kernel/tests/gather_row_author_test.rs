@@ -443,6 +443,67 @@ fn a_gathers_own_author_include_is_not_replaced() {
     });
 }
 
+/// Includes nest as deep as a gather allows, three, and the fourth is left out: each
+/// level is read while the one above it waits.
+#[test]
+fn includes_nest_three_deep() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = format!("rownested{}", Uuid::now_v7().simple());
+        let author_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE id <> $1 LIMIT 1")
+            .bind(Uuid::nil())
+            .fetch_one(&app.db)
+            .await
+            .expect("an author");
+        let item_id = create_item(app, &marker, "nested", author_id).await;
+        // Each level includes the item itself.
+        let mut definition = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some(ITEM_TYPE.to_string()),
+            stage_aware: true,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let child = IncludeDefinition {
+                definition: definition.clone(),
+                parent_field: "id".to_string(),
+                child_field: "id".to_string(),
+                singular: true,
+                display: None,
+            };
+            definition.includes = HashMap::from([("below".to_string(), child)]);
+        }
+        definition.filters = vec![QueryFilter {
+            table_alias: None,
+            field: "title".to_string(),
+            operator: FilterOperator::Contains,
+            value: FilterValue::String(marker.clone()),
+            exposed: false,
+            exposed_label: None,
+            widget: Default::default(),
+        }];
+        let ctx = QueryContext {
+            viewer: Some(profile_viewer()),
+            ..Default::default()
+        };
+        let gather = app.state.gather();
+        let (shown, first) = (display(), HashMap::new());
+        let rows = gather
+            .execute_definition(&definition, &shown, 1, first, LIVE_STAGE_ID, &ctx)
+            .await
+            .expect("gather executes")
+            .items;
+        assert_eq!(rows.len(), 1);
+        let mut row = &rows[0];
+        for level in 1..=3 {
+            row = &row["below"];
+            let found = row["id"].as_str().map(str::to_string);
+            assert_eq!(found, Some(item_id.to_string()), "level {level}: {rows:?}");
+        }
+        assert!(row["below"].is_null(), "a fourth level: {row:?}");
+    });
+}
+
 // -------------------------------------------------------------------------
 // Query count: one query for the whole page, never one per row
 // -------------------------------------------------------------------------
