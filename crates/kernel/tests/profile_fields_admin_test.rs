@@ -214,6 +214,21 @@ fn the_kernels_own_fields_offer_no_choice() {
             );
             assert_eq!(stored(&site).await[stays], "private", "{changes:?}");
         }
+        // Nor can one go: no list offers it, and the screen that would ask is not there.
+        // What a role is given about it stays.
+        let (_, _, list) = site.get(&owner.cookies, FIELDS).await;
+        assert!(list.contains("/fields/notify_email/edit"), "{list}");
+        assert!(!list.contains("/fields/notify_email/delete"), "{list}");
+        assert!(!list.contains("/fields/quiet_hours_end/delete"), "{list}");
+        let types = site.app.state.content_types();
+        site.within(types.add_field("profile", "field_town", "Town", "text"))
+            .await
+            .unwrap();
+        let (_, _, list) = site.get(&owner.cookies, FIELDS).await;
+        assert!(list.contains("/fields/field_town/delete"), "{list}");
+        let gone = format!("{FIELDS}/notify_email/delete");
+        let (status, _, html) = site.get(&owner.cookies, &gone).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
         // Content has no such choice.
         let (status, _, html) = site
             .get(
