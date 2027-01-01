@@ -823,7 +823,7 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
         ROUTES_ALLOWED.len(),
         pending.len()
     );
-    for (domain, n) in pending_by_domain(&entries) {
+    for (domain, n) in pending_by_domain(entries) {
         println!("  pending in {domain}: {n}");
     }
 
