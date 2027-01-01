@@ -65,6 +65,10 @@
         </table>
     </div>
 
+    {% if own_weights %}
+    <p>{{ t(s="This site has its own weights for this content type.") }} <a href="/admin/structure/types/{{ content_type.machine_name }}/search/restore">{{ t(s="Go back to the shipped weights") }}</a></p>
+    {% endif %}
+
     {% if not fields %}
     <p>{{ t(s="No custom fields defined.") }} <a href="/admin/structure/types/{{ content_type.machine_name }}/fields">{{ t(s="Add fields first") }}</a></p>
     {% endif %}
@@ -79,7 +83,7 @@
 
 <section class="admin-card" aria-labelledby="reindex-heading">
     <h2 id="reindex-heading">{{ t(s="Reindex content") }}</h2>
-    <p>{{ t(s="After changing search configuration, reindex all content of this type to apply the changes.") }}</p>
+    <p>{{ t(s="A change of the weights reaches the content already there at the next cron run. Reindex all content of this type to apply it now.") }}</p>
     {{ reindex_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </section>
 {% endblock content %}

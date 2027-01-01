@@ -585,6 +585,16 @@ pub struct ItemTypes<'a> {
 /// returned as well. Called once per server start, from `AppState::new`,
 /// before the theme engine loads templates.
 pub fn load(plugins: &[PluginDir], types: &ItemTypes<'_>) -> Vec<String> {
+    install(plugins, Some(types))
+}
+
+/// [`load`] for a command, which draws nothing: what a stored setting may name,
+/// without the presets.
+pub fn load_for_command(plugins: &[PluginDir]) -> Vec<String> {
+    install(plugins, None)
+}
+
+fn install(plugins: &[PluginDir], types: Option<&ItemTypes<'_>>) -> Vec<String> {
     let mut refusals = Vec::new();
     let origin = |p: &PluginDir| format!("plugin {}", p.name);
 
@@ -678,7 +688,10 @@ pub fn load(plugins: &[PluginDir], types: &ItemTypes<'_>) -> Vec<String> {
     // Lens presets: only for the plugin's own item types, checked strictly
     // against the type's fields.
     let mut presets = HashMap::new();
-    for plugin in plugins {
+    for (plugin, types) in types
+        .into_iter()
+        .flat_map(|types| plugins.iter().map(move |plugin| (plugin, types)))
+    {
         let dir = plugin.dir.join(PLUGIN_LENSES_DIR);
         for (file, text) in read_dir(&dir, ".toml", &mut refusals, &origin(plugin)) {
             match parse_preset(plugin, types, &file, &text) {

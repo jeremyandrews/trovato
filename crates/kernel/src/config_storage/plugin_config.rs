@@ -114,6 +114,24 @@ impl PluginConfigSet {
         }
     }
 
+    /// The directory of each plugin `enabled` says is enabled, in name order.
+    pub fn dirs_of(
+        &self,
+        enabled: &BTreeMap<String, bool>,
+    ) -> Vec<crate::display::plugin_defs::PluginDir> {
+        enabled
+            .iter()
+            .filter(|(_, on)| **on)
+            .filter_map(|(name, _)| {
+                let (_, dir) = self.plugins.get(name)?;
+                Some(crate::display::plugin_defs::PluginDir {
+                    name: name.clone(),
+                    dir: dir.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Why `plugin` is not in the set, as a sentence about this install.
     pub fn why_absent(&self, plugin: &str) -> String {
         self.refused
