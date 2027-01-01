@@ -333,8 +333,11 @@ impl FormBuilder {
         self
     }
 
-    /// The slots of a multi value field on a form: its stored values, then one
-    /// empty while there is room, and as many more as the form is to show.
+    /// The slots of a multi value field on a form, and whether another value fits: its
+    /// stored values, then one empty while there is room. A form shown again has those
+    /// that were posted, each typed value though it is past the limit, and one empty
+    /// after the last with something in it: with no script there is no other way to
+    /// another value.
     fn slots_of<'v>(
         &self,
         field: &FieldDefinition,
@@ -344,6 +347,17 @@ impl FormBuilder {
         let stored = field_value::form_values(value);
         let most = usize::try_from(field.cardinality).unwrap_or(usize::MAX);
         let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
+        let posted = self.posted.as_ref();
+        if mode == FieldMode::Editable
+            && let Some(filled) = posted.and_then(|p| p.slots_of(&field.field_name))
+            && let Some(places) = self.slots.get(&field.field_name).copied()
+        {
+            // No more than [`Self::with_slots`] allows all the fields together.
+            let filled = filled.min(places);
+            let room = filled < most;
+            slots.resize(places.max(filled + usize::from(room)), None);
+            return (slots, room);
+        }
         if mode == FieldMode::Editable {
             let least = self.slots.get(&field.field_name).copied().unwrap_or(0);
             let wanted = (slots.len() + 1).max(least).min(most);
@@ -1577,6 +1591,42 @@ mod tests {
     /// by the route and handed to the builder — never the raw target type
     /// machine name — and falls back to a plain "Search..." when the target's
     /// label was not supplied (B190).
+    /// With no script the empty place a form shows is the one way to another value, so
+    /// one follows the last value typed. An empty one that was posted is not added to,
+    /// and a value past a limit lowered meanwhile is there for its author to see.
+    #[test]
+    fn a_form_shown_again_leaves_one_place_after_the_values_typed() {
+        use crate::content::submission::PostedForm;
+        for (most, posted, places, room) in [
+            (-1, &["one"][..], 2, true),
+            (-1, &["one", ""], 2, true),
+            (-1, &["one", "", ""], 3, true),
+            (-1, &[""], 1, true),
+            (2, &["one"], 2, true),
+            (2, &["one", "two"], 2, false),
+            (2, &["one", "two", "three"], 3, false),
+        ] {
+            let field = FieldDefinition::new("lines", FieldType::Text { max_length: None })
+                .cardinality(most);
+            let sent = posted.iter().enumerate();
+            let sent = sent.map(|(n, value)| (format!("lines[{n}]"), (*value).to_string()));
+            let sent = PostedForm(sent.collect());
+            let slots = std::collections::HashMap::from([("lines".to_string(), posted.len())]);
+            let builder = FormBuilder::new(ContentTypeDefinition {
+                machine_name: "t".to_string(),
+                label: "T".to_string(),
+                description: String::new(),
+                title_label: None,
+                fields: vec![field.clone()],
+            })
+            .with_slots(slots)
+            .with_posted(Some(&sent));
+            let stored = serde_json::json!(["old"]);
+            let (shown, fits) = builder.slots_of(&field, Some(&stored), FieldMode::Editable);
+            assert_eq!((shown.len(), fits), (places, room), "{most}: {posted:?}");
+        }
+    }
+
     #[test]
     fn a_record_reference_placeholder_shows_a_human_label() {
         let ct = ContentTypeDefinition {
