@@ -3,8 +3,10 @@
 //! On a site's own host, `query-raw` and `execute-raw` statements are parsed
 //! (with the parser [`super::sql_guard`] already uses), and every instance of
 //! a table that holds site rows gains its site predicate; the rewritten
-//! statement is printed and run. Off a site host nothing here is called and
-//! the statement runs byte for byte as the plugin wrote it.
+//! statement is printed and run. Off a site host the statement runs byte for
+//! byte as the plugin wrote it, but for two tables: the item types
+//! ([`read_types_of`]) and the categories ([`scope_categories`]), which every
+//! site has of one name.
 //!
 //! Where the predicate goes, for each relation instance named by its alias
 //! (or its name when unaliased):
@@ -44,6 +46,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use uuid::Uuid;
 
+use super::with_names::WithNames;
 use crate::tenant_scope::{
     KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, READ_ONLY_ON_A_SITE, SITE_TAGGED_TABLES,
     is_declared_site_table, is_per_site_table,
@@ -161,7 +164,7 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
     if statements.len() != 1 {
         return Err(ScopeRefusal::Unsupported("not exactly one statement"));
     }
-    let mut statement = statements.remove(0);
+    let statement = statements.remove(0);
 
     // What hides a table from the relation walk is refused whatever else the
     // statement names.
@@ -174,17 +177,12 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
 
     let mut named = 0usize;
     let mut unscopable = false;
-    let _ = sqlparser::ast::visit_relations(&statement, |relation| {
-        if let Some(name) = bare(relation) {
-            if NO_SITE_COLUMN.contains(&name.as_str())
-                || crate::tenant_scope::is_network_only_table(&name)
-            {
-                unscopable = true;
-            } else if class_of(&name).is_some() {
-                named += 1;
-            }
+    each_table(&statement, |name| {
+        if NO_SITE_COLUMN.contains(&name) || crate::tenant_scope::is_network_only_table(name) {
+            unscopable = true;
+        } else if class_of(name).is_some() {
+            named += 1;
         }
-        ControlFlow::<()>::Continue(())
     });
     if unscopable {
         return Err(ScopeRefusal::Unsupported(
@@ -196,8 +194,134 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
         return Ok(Scoped::Unchanged);
     }
 
+    rewrite(statement, site, None, named)
+}
+
+/// The table of categories, whose machine name alone names one on every site.
+const CATEGORY: &str = "category";
+
+/// Scope the categories `sql` names, and nothing else, to `site`: what a
+/// statement off a site's own host reads and writes of them is the main site's,
+/// which a category's machine name means there. `ON CONFLICT (id)` gains the
+/// site, as the key has it.
+///
+/// # Errors
+///
+/// A [`ScopeRefusal`] when the statement names the table in a shape that cannot
+/// be scoped.
+pub fn scope_categories(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
+    if !sql.to_ascii_lowercase().contains(CATEGORY) {
+        return Ok(Scoped::Unchanged);
+    }
+    let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|e| ScopeRefusal::Unparseable(e.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or(ScopeRefusal::Unsupported("no statement"))?;
+    if statement.visit(&mut HiddenCategory).is_break() {
+        return Err(ScopeRefusal::Unsupported(
+            "a TABLE command or a function that runs SQL text",
+        ));
+    }
+    let mut named = 0usize;
+    each_table(&statement, |name| named += usize::from(name == CATEGORY));
+    if named == 0 {
+        return Ok(Scoped::Unchanged);
+    }
+    rewrite(statement, site, Some(CATEGORY), named)
+}
+
+/// Call `found` with the bare lowercased name of every table `statement` names, each
+/// time it names one: not with a name that a visible `WITH` query defines, which is
+/// that query ([`WithNames`]).
+fn each_table(statement: &Statement, found: impl FnMut(&str)) {
+    struct Tables<F> {
+        with: WithNames,
+        found: F,
+    }
+    impl<F: FnMut(&str)> sqlparser::ast::Visitor for Tables<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.with.enter(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.with.leave(query);
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+            if !self.with.defines(relation)
+                && let Some(name) = bare(relation)
+            {
+                (self.found)(&name);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = statement.visit(&mut Tables {
+        with: WithNames::default(),
+        found,
+    });
+}
+
+/// Finds what hides the categories from the relation walk: `TABLE category`, and
+/// `ts_stat`, which runs the SQL text it is given.
+struct HiddenCategory;
+
+impl sqlparser::ast::Visitor for HiddenCategory {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        fn table_names_it(body: &SetExpr) -> bool {
+            match body {
+                SetExpr::Table(table) => table
+                    .table_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim_matches('"').eq_ignore_ascii_case(CATEGORY)),
+                SetExpr::SetOperation { left, right, .. } => {
+                    table_names_it(left) || table_names_it(right)
+                }
+                _ => false,
+            }
+        }
+        if table_names_it(&query.body) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+        if bare(relation).as_deref() == Some("ts_stat") {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Function(function) if bare(&function.name).as_deref() == Some("ts_stat") => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// `statement` with its `named` instances of the scoped tables (of `only`, when
+/// given) scoped to `site`, printed.
+fn rewrite(
+    mut statement: Statement,
+    site: Uuid,
+    only: Option<&'static str>,
+    named: usize,
+) -> Result<Scoped, ScopeRefusal> {
     let mut rewriter = Rewriter {
         site_literal: site_literal(site)?,
+        only,
+        with: WithNames::default(),
         scoped: 0,
         stamped: Vec::new(),
     };
@@ -247,6 +371,7 @@ pub fn read_types_of(sql: &str, site: Uuid) -> Result<Option<String>, ScopeRefus
         .ok_or(ScopeRefusal::Unsupported("no statement"))?;
     let mut types = TypesOfSite {
         site,
+        with: WithNames::default(),
         replaced: false,
     };
     if let ControlFlow::Break(refusal) = VisitMut::visit(&mut statement, &mut types) {
@@ -279,6 +404,7 @@ pub fn types_table(table: &str, site: Uuid) -> Option<String> {
 /// The visitor of [`read_types_of`].
 struct TypesOfSite {
     site: Uuid,
+    with: WithNames,
     replaced: bool,
 }
 
@@ -292,7 +418,7 @@ impl VisitorMut for TypesOfSite {
         else {
             return ControlFlow::Continue(());
         };
-        if args.is_some() || bare(name).as_deref() != Some(ITEM_TYPE) {
+        if args.is_some() || bare(name).as_deref() != Some(ITEM_TYPE) || self.with.defines(name) {
             return ControlFlow::Continue(());
         }
         let alias = alias.take();
@@ -312,16 +438,12 @@ impl VisitorMut for TypesOfSite {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let hidden = query.with.as_ref().is_some_and(|with| {
-            with.cte_tables
-                .iter()
-                .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(ITEM_TYPE))
-        });
-        if hidden {
-            return ControlFlow::Break(ScopeRefusal::Unsupported(
-                "a WITH query named as the item type table",
-            ));
-        }
+        self.with.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.with.leave(query);
         ControlFlow::Continue(())
     }
 }
@@ -385,6 +507,11 @@ fn site_literal(site: Uuid) -> Result<Expr, ScopeRefusal> {
 /// `DELETE` statements themselves.
 struct Rewriter {
     site_literal: Expr,
+    /// The one table to scope ([`scope_categories`]); every one that holds site
+    /// rows when `None`.
+    only: Option<&'static str>,
+    /// The `WITH` queries that can be named where the walk is.
+    with: WithNames,
     /// Scoped relation instances that received a predicate.
     scoped: usize,
     /// Trigger stamped tables written.
@@ -408,6 +535,12 @@ impl VisitorMut for Rewriter {
         if table_command(query).is_some() {
             return ControlFlow::Break(ScopeRefusal::Unsupported("a TABLE command"));
         }
+        self.with.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.with.leave(query);
         ControlFlow::Continue(())
     }
 
@@ -451,6 +584,14 @@ enum Use {
 }
 
 impl Rewriter {
+    /// Whether, and how, this rewrite scopes `table`.
+    fn class(&self, table: &str) -> Option<Class> {
+        match self.only {
+            Some(only) if only != table => None,
+            _ => class_of(table),
+        }
+    }
+
     /// The scoping predicate for one relation instance.
     fn predicate(
         &self,
@@ -546,7 +687,10 @@ impl Rewriter {
                 if args.is_some() && table == "ts_stat" {
                     return Err(ScopeRefusal::Unsupported("a function that runs SQL text"));
                 }
-                let Some(class) = class_of(&table) else {
+                if usage == Use::Read && self.with.defines(name) {
+                    return Ok(());
+                }
+                let Some(class) = self.class(&table) else {
                     return Ok(());
                 };
                 if args.is_some() {
@@ -600,7 +744,7 @@ impl Rewriter {
         let mut predicates = Vec::new();
         let target_scoped = matches!(
             &update.table.relation,
-            TableFactor::Table { name, .. } if bare(name).is_some_and(|n| class_of(&n).is_some())
+            TableFactor::Table { name, .. } if bare(name).is_some_and(|n| self.class(&n).is_some())
         );
         self.table_with_joins(&mut update.table, Use::Write, &mut predicates)?;
         if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) =
@@ -640,7 +784,7 @@ impl Rewriter {
         let Some(table) = bare(name) else {
             return Ok(());
         };
-        if class_of(&table).is_none() {
+        if self.class(&table).is_none() {
             return Ok(());
         }
         self.written(&table)?;
@@ -661,7 +805,7 @@ impl Rewriter {
         if at.is_some() {
             tracing::warn!(
                 table = table.as_str(),
-                "plugin raw INSERT named tenant_id on a site host: overridden with the site"
+                "plugin raw INSERT named tenant_id of a table that is the site's: overridden"
             );
         }
         match source.body.as_mut() {

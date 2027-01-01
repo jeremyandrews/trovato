@@ -1615,11 +1615,12 @@ fn a_page_reads_the_tags_of_an_item_only_to_draw_them() {
         let mark = suffix();
         let (words, theirs) = (format!("bg11p10_v{mark}"), format!("bg11p10_u{mark}"));
         sqlx::query(
-            "INSERT INTO category (id, label, owner_type, owner_id) \
-             VALUES ($1, 'Words', NULL, NULL), ($2, 'Theirs', 'nobodys_club', '1')",
+            "INSERT INTO category (id, label, owner_type, owner_id, tenant_id) \
+             VALUES ($1, 'Words', NULL, NULL, $3), ($2, 'Theirs', 'nobodys_club', '1', $3)",
         )
         .bind(&words)
         .bind(&theirs)
+        .bind(site.tenant)
         .execute(&app.db)
         .await
         .unwrap();

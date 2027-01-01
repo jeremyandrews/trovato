@@ -33,7 +33,7 @@ account; the content importer keeps each record's own author.
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
 | `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. Its permissions are taken from every role, on hosted sites too, and their names are free for another plugin. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
-| `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
+| `trovato config export [<dir>] [--clean] [--site <name>]` | Export the main site's configuration and content to YAML; with `--site`, one other site's own only. |
 | `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. `--dry-run` writes nothing and lists what the import would change in each item type ([below](#trovato-config-import---dry-run)); an import never removes a field that items hold values in. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
@@ -50,7 +50,7 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
-| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role` and `item_type`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type` and `category`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
 | `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
@@ -435,8 +435,14 @@ trovato site catalogue [--json]
 Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 
 - `adopt-template` gives an existing site its own copy of a network template.
-  The kinds are `role`, whose `<id>` is the network role's machine name, and
-  `item_type`, whose `<id>` is the machine name of a type the main site wrote.
+  The kinds are `role`, whose `<id>` is the network role's machine name,
+  `item_type`, whose `<id>` is the machine name of a type the main site wrote, and
+  `category`, whose `<id>` is the machine name of a category of the main site. A
+  category is copied without its tags; `--replace` gives the site's own the main
+  site's name, description, hierarchy, weight and tag type, prints which changed and
+  keeps its tags. It is refused, and changes nothing, when the tag type would change
+  and the category has tags: a tag keeps its type. `stages` is not replaced, and one
+  that belongs to a group is not copied.
   A type is copied with all its fields, and with the comment type its comments
   are of when the site has none of that name; a site that has one of the name keeps it,
   and with `--replace` it is made as the template is now, `added: ` and
@@ -992,6 +998,24 @@ site runs no plugin migrations and resolves no `env:` value.
   plugin's secret (a token or key) stays the network's either way. Every
   other variable (`user_registration`, `cron_interval_secs` and the rest) is the network's and skipped. An export writes the same
   settings, so it imports back unchanged.
+- A category is the site's own, whatever other sites have of its name. The
+  category `stages` holds the main site's workflow stages: a file that changes it is
+  skipped with a warning, and an export leaves it out.
+- A category's file has a line `tag_type` when the type of its tags is not `tag`, and
+  only then. The import gives the category that type, and fails before anything is
+  written, in a dry run too, when the site has no such tag type, or when the site's
+  category has tags of another type. An export holds no tag type itself: give the site
+  the type first, with `trovato site adopt-template <machine_name> item_type <type>`
+  when it is the main site's. A file without the line leaves the type of a category
+  that exists as it is, and means `tag` for a new one. So it is without `--site` too,
+  where the main site also takes a tag type that the set itself brings.
+- A tag whose slug another tag of the category has when its turn comes (a stored
+  one, or one of an earlier file) fails the import before anything is written, naming
+  the file and the slug. `--dry-run` finds it too, and so does an import without
+  `--site`.
+- A tag of a category the site does not have, and the main site has, fails the import
+  with the command that gives the site the category:
+  `trovato site adopt-template <machine_name> category <id>`.
 - A file the network holds exactly as the file says (a built in text
   format, say) is what every site inherits: skipped with a warning, so a
   whole single site export loads.
@@ -1003,7 +1027,28 @@ site runs no plugin migrations and resolves no `env:` value.
 - An entity stored exactly as its file says is left alone and counted as
   `unchanged`, so importing a site's own export, or the same directory a
   second time, reports no change.
-- Without `--site` both commands are as they always were.
+
+Without `--site`:
+
+- **An export is the main site's**, for every kind of content a site stores: item
+  types, their search weights and lenses, text formats, categories, tags, gathers, aliases, files, items and their
+  translations, menus, menu links, tiles, settings and the rows of a plugin table that
+  names a site. What the network has for every site (roles, languages, stages, plugins,
+  a gather of no site) is in it too. A fresh install that has the same plugins
+  enabled takes the set. The command then
+  prints one line for each other site, with the command that exports it. **To copy a
+  whole install, use a database backup**; to have every site as files, export each one
+  with `--site` into a folder of its own. With one site the export is everything.
+- `--clean` also removes the files an earlier export wrote to the folder for other
+  sites.
+- An import writes to the main site what is new. A tag stored on another site stays as
+  it is, and so does that site's category; only a set from before each site had its
+  own categories holds such a tag. One warning for each site says how many there are.
+  To change them from files, import a folder that holds only that site's own files
+  into the site. Do not give `--site` the whole set: it refuses the main site's tags,
+  and copies those of a third site into the one you name. A tag whose parent is
+  another site's stops the import before it writes anything, and the dry run too. Any
+  other row stored on another site is changed there, as it always was.
 
 With or without `--site`, an import keeps what it replaces: every item it
 creates or changes gets a version in its history, by the `system` account with

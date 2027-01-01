@@ -997,6 +997,18 @@ leave out what a site took away.
   and `site_item_type` is closed to plugins. Declare the change in
   `tap_item_info`: the next start merges it into the shipped type and into every
   copy, beside what each site changed.
+- **Every site has its own categories.** `category` is keyed by site and machine name
+  (`tenant_id`, `id`). The table is closed to plugins, to raw SQL and structured
+  calls alike: a plugin reads and makes categories through the host functions, which
+  answer for the request's site. Only a migration may name the table, and it is run
+  as it is written. To seed a category there, write `ON CONFLICT DO NOTHING`, which
+  works on this release and on the ones before it; `ON CONFLICT (tenant_id, id)`
+  works from this release on, and `ON CONFLICT (id)` up to the one before. A row that
+  names no site is the main site's. A join of tags to their category names both,
+  `c.id = i.category_id AND c.tenant_id = i.tenant_id`.
+- A name that a `WITH` query of a plugin's raw SQL defines is that query, also when a
+  kernel table has it: `WITH category AS (...) SELECT ... FROM category` runs as it is
+  written.
 - Raw SQL that reads `item_type` gets the types of the site the request is for,
   each name once, with the columns `type`, `label`, `description`, `has_title`,
   `title_label`, `plugin`, `settings` and `kind`. `site_item_type` is closed to
@@ -3544,7 +3556,8 @@ the tool's result, so one broken tool does not end a conversation.
 
 ## Owned vocabularies
 
-A vocabulary (a category) normally belongs to the site: one list of terms,
+A vocabulary (a category) normally belongs to the site: one list of terms, whose
+machine name is unique on that site,
 administered under `/admin/structure/categories` by whoever holds `administer
 categories`. A site plugin that models groups, clubs or projects can give each
 of them **their own vocabularies**, administered by that owner's managers with
