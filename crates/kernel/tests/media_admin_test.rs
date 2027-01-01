@@ -886,13 +886,53 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
         .execute(pool)
         .await
         .expect("seed the uses");
+        // The uses written again as frozen rows, in the transaction that
+        // empties the table, so every page is all visible from the commit on.
+        // `VACUUM` marks none while any other session's snapshot is older
+        // than the rows (another test's, on the same server), and the planner
+        // then prices a scan of the table below an index only scan.
+        let mut tx = pool.begin().await.expect("a transaction");
+        let mut rows = Vec::new();
+        {
+            let mut out = (&mut *tx)
+                .copy_out_raw("COPY item_reference TO STDOUT")
+                .await
+                .expect("copy the uses out");
+            while let Some(chunk) = std::future::poll_fn(|cx| out.as_mut().poll_next(cx)).await {
+                rows.push(chunk.expect("a chunk of the uses"));
+            }
+        }
+        sqlx::query("TRUNCATE item_reference")
+            .execute(&mut *tx)
+            .await
+            .expect("empty the uses");
+        let mut copy = (&mut *tx)
+            .copy_in_raw("COPY item_reference FROM STDIN WITH (FREEZE)")
+            .await
+            .expect("copy the uses in");
+        for chunk in rows {
+            copy.send(chunk).await.expect("send the uses");
+        }
+        copy.finish().await.expect("finish the copy");
+        tx.commit().await.expect("commit the frozen uses");
         for sql in [
             "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
-            "VACUUM ANALYZE item_reference",
-            "VACUUM ANALYZE item",
+            "ANALYZE item_reference",
+            "ANALYZE item",
         ] {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }
+        let (filled, visible): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(DISTINCT (ctid::text::point)[0]) FROM item_reference)::bigint, \
+             relallvisible::bigint FROM pg_class WHERE oid = 'item_reference'::regclass",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("the visibility of the uses");
+        assert!(
+            visible >= filled,
+            "{visible} of {filled} pages of item_reference are all visible"
+        );
         let id_of = async |n: i32| -> Uuid {
             sqlx::query_scalar("SELECT md5('bg15j:' || $1)::uuid")
                 .bind(n)
