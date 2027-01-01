@@ -2272,7 +2272,8 @@ then empty. A comment that gives a field a new value is refused meanwhile where 
 plugin hears of it by a comment tap, because `public_fields` could not say what
 everybody is shown of it. That holds for administrators too. So is every new comment of
 a type with a required field that is hidden, from everyone but administrators, and from
-them as well where a plugin hears of it. Both say that comments cannot be taken at the
+them as well where a plugin hears of it, unless the field names items or tags, which a
+comment tap leaves out. Both say that comments cannot be taken at the
 moment. A comment form that was open when the plugin failed is refused too when
 something was typed into such a field, and keeps what was typed.
 
@@ -2283,7 +2284,8 @@ screens and the host functions that give a plugin an item. JSON sent to
 `/item/{id}/edit` with another `body` is refused. On a page, a gather whose own filter
 reads the `body`, `parent` or `tombstone` of comments goes on listing while a plugin
 fails, also where a plugin that hides one of them emptied it before; a filter its reader
-fills in, and an order, by one of them is left out. A background export of such a gather
+fills in, and an order, by one of them is left out. One with a filter that takes its
+value from the address lists nothing. A background export of such a gather
 may then hold no comments. No cache
 keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.

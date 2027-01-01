@@ -92,6 +92,13 @@ const LINKS: &str = "comment_links";
 /// The entry of a form's saved state that holds its [`FieldForm::shown`].
 const SHOWN: &str = "comment_values";
 
+/// Take away the condition on which `field` is shown.
+fn unconditional(field: &mut FieldDefinition) {
+    if let Some(settings) = field.settings.as_object_mut() {
+        settings.remove("visible_when");
+    }
+}
+
 impl FieldForm {
     /// The fields a new comment of `item_type` asks `viewer` for, or asked them for
     /// when the form was drawn as `posted`.
@@ -281,9 +288,7 @@ impl FieldForm {
         alone.fields = vec![field.clone()];
         for field in &mut alone.fields {
             field.required = false;
-            if let Some(settings) = field.settings.as_object_mut() {
-                settings.remove("visible_when");
-            }
+            unconditional(field);
         }
         let formats = permitted_text_formats(viewer);
         let said = |posted: &PostedForm| {
@@ -319,16 +324,23 @@ impl FieldForm {
         form: Form,
         posted: Option<&PostedForm>,
     ) -> Form {
-        let Some(definition) = &self.definition else {
+        let Some(mut definition) = self.definition.clone() else {
             return form;
         };
+        // One that cannot be saved is always shown with what was typed: the field that
+        // would show it may not be on the form, whose script then hides it.
+        for field in &mut definition.fields {
+            if self.unsaved.contains(&field.field_name) {
+                unconditional(field);
+            }
+        }
         let stored = self.stored.clone().map(Value::Object);
         let mut fields = Form::new("comment_fields").elements(
             super::item_form::field_elements(
                 state,
                 session,
                 viewer,
-                definition,
+                &definition,
                 self.modes.clone(),
                 stored.as_ref(),
                 posted,

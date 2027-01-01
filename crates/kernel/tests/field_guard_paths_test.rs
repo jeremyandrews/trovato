@@ -2034,6 +2034,8 @@ fn a_typed_value_is_not_lost_where_another_field_shows_it() {
             assert!(!answer.html.contains(SECRET), "{}", answer.html);
             if status == 422 {
                 assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+                // Nor does the page hide it, or name what decides whether it is shown.
+                assert!(!answer.html.contains("data-visible-when"));
                 assert!(answer.html.contains(typed), "{}", answer.html);
                 assert_eq!(held(&app, id).await, before, "nothing is saved");
             }
