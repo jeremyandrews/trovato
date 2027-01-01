@@ -3,13 +3,13 @@
 //! keyed by site and id, the main site included).
 //!
 //! **The one rule, for a page, a feed, a tile, a tool, an import: a site's own
-//! gather of an id, else the catalogue's.** In memory [`super::registry`] holds
+//! gather of an id, else the catalogue's.** In memory `gather::registry` holds
 //! both and answers by it; the statements that read or write the two tables are
 //! here, in the first start's division
 //! ([`crate::services::catalogue_split`]) and in the catalogue's report.
 //!
 //! The locks, in their order: (96, 2) and (96, 1)
-//! ([`ItemType::wait_for_site_deletions`]), the catalogue's row, the sites'.
+//! (`ItemType::wait_for_site_deletions`), the catalogue's row, the sites'.
 
 use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, PgConnection, PgExecutor};

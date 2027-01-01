@@ -7710,6 +7710,15 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
                 .fetch_one(&app.db)
                 .await
                 .expect("A's author role");
+        let types = async || -> std::collections::HashSet<String> {
+            sqlx::query_scalar("SELECT type FROM item_type UNION SELECT type FROM site_item_type")
+                .fetch_all(&app.db)
+                .await
+                .expect("the content types")
+                .into_iter()
+                .collect()
+        };
+        let types_before = types().await;
         let mut author_before = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
@@ -7731,6 +7740,18 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
         let mut author_after = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
+        // Every author role gains and loses the grants of a type that another test, or
+        // the other copy of this target, makes or removes meanwhile: those are not
+        // this import's doing.
+        let types_after = types().await;
+        let of_a_type_that_stayed = |grant: &String| {
+            grant
+                .strip_prefix("create ")
+                .and_then(|rest| rest.strip_suffix(" content"))
+                .is_none_or(|t| types_before.contains(t) && types_after.contains(t))
+        };
+        author_before.retain(of_a_type_that_stayed);
+        author_after.retain(of_a_type_that_stayed);
         // The grants table has no order; the check is that the set is unchanged.
         author_before.sort();
         author_after.sort();

@@ -55,7 +55,7 @@ fn app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let root = common::project_root();
-                TestApp::with_config(|config| {
+                let app = TestApp::with_config(|config| {
                     config.database_max_connections = 8;
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
@@ -66,7 +66,11 @@ fn app() -> &'static TestApp {
                     config.themes_dirs =
                         vec![root.join("crates/kernel/tests/fixtures/bg46b_themes")];
                 })
-                .await
+                .await;
+                // One test reads the audit log. Switched on there, it added a link
+                // to the menu of the pages another test was comparing.
+                app.ensure_plugin_enabled("trovato_audit_log").await;
+                app
             })
         })
         .join()
