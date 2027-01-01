@@ -515,6 +515,51 @@ fn a_gather_of_comments_is_not_steered_by_a_hidden_field() {
     });
 }
 
+/// A word of a field the plugin hides finds no comment, which says nothing of it with
+/// an excluded word either; the words of the other field and of the body do. While the
+/// guard fails, no field of a comment does.
+#[test]
+fn a_search_finds_no_comment_by_a_hidden_field() {
+    run_test(async {
+        let site = Site::guarded("p11_said_search").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        talk(&app).await;
+        let searched = async |app: &TestApp, query: &str| {
+            let found = page(app, &format!("/api/v1/search?q={query}"), "").await;
+            let found: Value = serde_json::from_str(&found).unwrap();
+            found["total"].as_i64().unwrap()
+        };
+        for (query, total) in [
+            (OPEN.to_string(), 1),
+            (SECRET.to_string(), 0),
+            ("aloud".to_string(), 1),
+            (format!("Talked+-{OPEN}"), 0),
+            (format!("Talked+-{SECRET}"), 1),
+            (format!("{OPEN}+{SECRET}"), 0),
+            ("Talked".to_string(), 1),
+        ] {
+            assert_eq!(searched(&app, &query).await, total, "{query}");
+        }
+
+        let nothing_told = async |app: &TestApp, how: &str| {
+            for word in [OPEN, SECRET] {
+                assert_eq!(searched(app, word).await, 0, "{how}, {word}");
+                let without = format!("Talked+-{word}");
+                assert_eq!(searched(app, &without).await, 1, "{how}, -{word}");
+            }
+            assert_eq!(searched(app, "Talked").await, 1, "{how}");
+        };
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        nothing_told(&app, "the guard traps").await;
+        drop(app);
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        nothing_told(&app, "the guard is missing").await;
+    });
+}
+
 /// What the comment `id` stores.
 async fn held(app: &TestApp, id: Uuid) -> Value {
     sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")

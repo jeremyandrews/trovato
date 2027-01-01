@@ -4,7 +4,8 @@
     never `role="tablist"`: each link loads a page, and the tab pattern
     promises a panel switch in place, with arrow keys, that a page load is
     not. Expects `local_tasks` as a list of {title, path, active}; each title
-    is a source string and is translated here.
+    is a source string and is translated here. `of`, where there is one, names what the
+    tab is about, for who hears the link alone.
 
     No explicit `escape` filter: autoescape already escapes every `{{ }}` here,
     and escaping twice turned `/item/<id>/revisions` into the literal href
@@ -14,7 +15,7 @@
 <nav class="local-tasks" aria-label="{{ t(s='Page tasks') }}">
     <ul class="local-tasks__list">
         {% for tab in local_tasks %}
-        <li class="local-tasks__item"><a href="{{ tab.path }}" class="local-tasks__link"{% if tab.active %} aria-current="page"{% endif %}>{{ t(s=tab.title) }}</a></li>
+        <li class="local-tasks__item"><a href="{{ tab.path }}" class="local-tasks__link"{% if tab.active %} aria-current="page"{% endif %}{% if tab.of is defined %} aria-label="{{ t(s=tab.title) }}: {{ tab.of }}"{% endif %}>{{ t(s=tab.title) }}</a></li>
         {% endfor %}
     </ul>
 </nav>

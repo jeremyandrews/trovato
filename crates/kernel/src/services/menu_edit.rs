@@ -186,6 +186,14 @@ fn too_long(field: &'static str, value: &str, max: usize) -> Option<Problem> {
     })
 }
 
+/// `field` holds a character the database cannot.
+fn unstorable(field: &'static str) -> Problem {
+    problem(
+        field,
+        UiMessage::new("This holds a character that cannot be stored. Type it again."),
+    )
+}
+
 /// Everything wrong with adding a menu `name` here, each at its own field.
 ///
 /// # Errors
@@ -400,10 +408,7 @@ pub fn override_problems(
             .and_then(|title| too_long("title", title, entries::TITLE_MAX)),
     );
     if !says.title.as_deref().is_none_or(entries::storable) {
-        problems.push(problem(
-            "title",
-            UiMessage::new("This holds a character that cannot be stored. Type it again."),
-        ));
+        problems.push(unstorable("title"));
     }
     let refused = entries::parent_refused(
         registry,
@@ -798,6 +803,9 @@ async fn check_link(
         problems.push(problem("title", UiMessage::new("Title is required.")));
     }
     problems.extend(too_long("title", &title, LABEL_MAX));
+    if !entries::storable(&title) {
+        problems.push(unstorable("title"));
+    }
 
     let stored = before.map(|link| link.path.as_str());
     // How a link to a page was written, which it is not drawn with once the page has
