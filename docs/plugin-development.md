@@ -2272,8 +2272,8 @@ then empty. A comment that gives a field a new value is refused meanwhile where 
 plugin hears of it by a comment tap, because `public_fields` could not say what
 everybody is shown of it. That holds for administrators too. So is every new comment of
 a type with a required field that is hidden, from everyone but administrators, and from
-them as well where a plugin hears of it, unless the field names items or tags, which a
-comment tap leaves out. Both say that comments cannot be taken at the
+them as well where a plugin hears of it; a field that names items or tags is not in a
+comment tap, and keeps no administrator from commenting. Both say that comments cannot be taken at the
 moment. A comment form that was open when the plugin failed is refused too when
 something was typed into such a field, and keeps what was typed.
 

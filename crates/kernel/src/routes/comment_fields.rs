@@ -327,10 +327,13 @@ impl FieldForm {
         let Some(mut definition) = self.definition.clone() else {
             return form;
         };
-        // One that cannot be saved is always shown with what was typed: the field that
-        // would show it may not be on the form, whose script then hides it.
+        // One that cannot be saved is shown with what was typed: where the field that
+        // shows it is not there to be changed, the form's script would hide it.
         for field in &mut definition.fields {
-            if self.unsaved.contains(&field.field_name) {
+            let by = field.visible_when_condition().map(|when| when.field);
+            if self.unsaved.contains(&field.field_name)
+                && by.is_some_and(|by| self.modes.get(&by) != Some(&FieldMode::Editable))
+            {
                 unconditional(field);
             }
         }

@@ -2012,41 +2012,72 @@ fn a_hidden_required_field_says_that_comments_cannot_be_taken() {
 fn a_typed_value_is_not_lost_where_another_field_shows_it() {
     run_test(async {
         let site = Site::guarded("b663_said_shown_by").await;
-        let mut public = comment_fields::text(PUBLIC, "Public note");
-        public["settings"]["visible_when"] = json!({ "field": PRIVATE, "equals": SECRET });
+        let shown_by = |mut field: Value, by: &str, equals: &str| {
+            field["settings"]["visible_when"] = json!({ "field": by, "equals": equals });
+            field
+        };
         with_comments_of(
             &site,
-            &[comment_fields::text(PRIVATE, "Private note"), public],
+            &[
+                comment_fields::text(PRIVATE, "Private note"),
+                shown_by(comment_fields::text(PUBLIC, "Public note"), PRIVATE, SECRET),
+                comment_fields::text("reason", "Reason"),
+                shown_by(
+                    comment_fields::text("other", "Other reason"),
+                    "reason",
+                    "else",
+                ),
+            ],
         )
         .await;
         let app = Box::pin(site.start()).await;
         let talk = talk(&app).await;
         let (id, author) = (talk.comment, &talk.author.1);
         let own = format!("/comment/{id}/edit");
-        let before = held(&app, id).await;
-        for (typed, status) in [("Typed here", 422), (OPEN, 303)] {
+        // `pairs` posted into a form drawn before the guard failed, and the answer.
+        let post_late = async |pairs: &[(&str, &str)]| {
             guard_now(&site, &app, "ok").await;
             let form = drawn(&app, author, &own, "comment_edit").await;
             guard_now(&site, &app, "trap").await;
-            let pairs = [("body", "Edited words"), (PUBLIC, typed)];
-            let answer = posted(&app, author, &own, &form, &pairs).await;
-            assert_eq!(answer.status, status, "{typed}: {}", answer.html);
-            assert!(!answer.html.contains(SECRET), "{}", answer.html);
-            if status == 422 {
-                assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
-                // Nor does the page hide it, or name what decides whether it is shown.
-                assert!(!answer.html.contains("data-visible-when"));
-                assert!(answer.html.contains(typed), "{}", answer.html);
-                assert_eq!(held(&app, id).await, before, "nothing is saved");
-            }
-        }
+            posted(&app, author, &own, &form, pairs).await
+        };
         // Sent back as it was shown, it is no change, and the words are saved.
-        let after = held(&app, id).await;
-        assert_eq!(after["body"]["value"], "Edited words");
-        assert_eq!(
-            (&after[PUBLIC], &after[PRIVATE]),
-            (&json!(OPEN), &json!(SECRET))
-        );
+        let answer = post_late(&[("body", "Edited words"), (PUBLIC, OPEN)]).await;
+        assert_eq!(answer.status, 303, "{}", answer.html);
+        let before = held(&app, id).await;
+        assert_eq!(before["body"]["value"], "Edited words");
+        let kept = (&before[PUBLIC], &before[PRIVATE]);
+        assert_eq!(kept, (&json!(OPEN), &json!(SECRET)));
+
+        // A choice made on the form stays there with what it shows.
+        let both = [(PUBLIC, OPEN), ("reason", "else"), ("other", "Said why")];
+        let answer = post_late(&both).await;
+        assert_eq!(answer.status, 422, "{}", answer.html);
+        for name in ["reason", "other"] {
+            assert!(comment_fields::refused_beside(&answer.html, name), "{name}");
+        }
+        assert!(answer.html.contains("Said why"), "{}", answer.html);
+        let by = "data-visible-when-field=\"reason\"";
+        assert!(answer.html.contains(by), "{}", answer.html);
+
+        let pairs = [("body", "Edited again"), (PUBLIC, "Typed here")];
+        let mut answer = post_late(&pairs).await;
+        assert_eq!(answer.status, 422, "{}", answer.html);
+        assert!(comment_fields::refused_beside(&answer.html, PUBLIC));
+        assert!(answer.html.contains("Typed here"), "{}", answer.html);
+        // Nor does the page hide it, or name what decides whether it is shown.
+        for hidden in [SECRET, "data-visible-when"] {
+            assert!(!answer.html.contains(hidden), "{}", answer.html);
+        }
+        assert_eq!(held(&app, id).await, before, "nothing is saved");
+        // Sent again it is refused again, and saved once the guard is back.
+        for (how, status) in [("trap", 422), ("ok", 303)] {
+            guard_now(&site, &app, how).await;
+            let again = common::form_fields(&answer.html, "comment_edit");
+            answer = posted(&app, author, &own, &again, &pairs).await;
+            assert_eq!(answer.status, status, "{how}: {}", answer.html);
+        }
+        assert_eq!(held(&app, id).await[PUBLIC], "Typed here");
     });
 }
 
