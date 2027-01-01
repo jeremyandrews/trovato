@@ -1149,61 +1149,39 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .execute(&app().db)
         .await
         .unwrap();
+        let mut running = Vec::new();
+        for args in [
+            vec!["site", "domain", "add", &machine, &hostname],
+            vec!["site", "domain", "primary", &machine, &hostname],
+            vec![
+                "site", "member", "add", &machine, &member, "--role", "author",
+            ],
+            vec!["site", "disable", &machine],
+            vec!["site", "enable", &machine],
+            // It is already.
+            vec!["site", "enable", &machine],
+            vec!["site", "plugin", "enable", &machine, &plugin],
+            // It is already.
+            vec!["site", "plugin", "enable", &machine, &plugin],
+            vec!["site", "plugin", "disable", &machine, &plugin],
+            vec!["site", "limits", &machine, "--requests", "500"],
+            // Only shows them.
+            vec!["site", "limits", &machine],
+            vec!["site", "limits", &machine, "--clear"],
+        ] {
+            recorded_or_done(&mut running, tenant, &args).await;
+        }
+        succeeded(running).await;
         let first = sqlx::query_scalar::<_, String>(
-            "SELECT hostname FROM tenant_domain WHERE tenant_id = $1",
+            "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND hostname <> $2",
         )
         .bind(tenant)
+        .bind(&hostname)
         .fetch_one(&app().db)
         .await
         .expect("its first address");
-        // A command that changes a site waits a second for the running servers,
-        // so what does not depend on each other runs at once. Each list's own
-        // commands run in order.
-        let lists: [Vec<Vec<&str>>; 4] = [
-            vec![
-                vec!["site", "domain", "add", &machine, &hostname],
-                vec!["site", "domain", "primary", &machine, &hostname],
-                vec!["site", "domain", "remove", &machine, &first],
-            ],
-            vec![
-                vec!["site", "disable", &machine],
-                vec!["site", "enable", &machine],
-                // It is already.
-                vec!["site", "enable", &machine],
-            ],
-            vec![
-                vec!["site", "plugin", "enable", &machine, &plugin],
-                // It is already.
-                vec!["site", "plugin", "enable", &machine, &plugin],
-                vec!["site", "plugin", "disable", &machine, &plugin],
-            ],
-            vec![
-                vec![
-                    "site", "member", "add", &machine, &member, "--role", "author",
-                ],
-                vec!["site", "limits", &machine, "--requests", "500"],
-                // Only shows them.
-                vec!["site", "limits", &machine],
-                vec!["site", "limits", &machine, "--clear"],
-            ],
-        ];
-        let in_order = |list: Vec<Vec<String>>| async move {
-            for args in list {
-                trovato(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
-            }
-        };
-        let lists = lists.map(|list| {
-            tokio::spawn(in_order(
-                list.into_iter()
-                    .map(|args| args.into_iter().map(String::from).collect())
-                    .collect(),
-            ))
-        });
-        for list in lists {
-            list.await.expect("the commands of one list");
-        }
-        type Row = (String, String, String, bool, Option<Uuid>);
-        let rows: Vec<Row> = sqlx::query_as(
+        trovato(&["site", "domain", "remove", &machine, &first]).await;
+        let rows: Vec<(String, String, String, bool, Option<Uuid>)> = sqlx::query_as(
             "SELECT action, entity_type, entity_id, by_network, user_id FROM audit_log \
              WHERE tenant_id = $1 ORDER BY id",
         )
@@ -1211,57 +1189,33 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .fetch_all(&app().db)
         .await
         .unwrap();
-        let expected = |rows: &[(&str, &str, &str)]| -> Vec<Row> {
-            rows.iter()
-                .map(|(action, kind, id)| {
-                    ((*action).into(), (*kind).into(), (*id).into(), true, None)
-                })
-                .collect()
-        };
-        // Each kind's rows in the order of its commands, and no row of another.
-        let of = |kind: &str| -> Vec<Row> {
-            let of_kind = rows.iter().filter(|row| row.1 == kind);
-            of_kind.cloned().collect()
-        };
-        assert_eq!(
-            of("domain"),
-            expected(&[
-                ("create", "domain", &hostname),
-                ("update", "domain", &hostname),
-                ("delete", "domain", &first),
-            ])
-        );
-        assert_eq!(
-            of("plugin"),
-            expected(&[
-                ("enable", "plugin", &plugin),
-                ("disable", "plugin", &plugin),
-            ])
-        );
-        let mut of_site = of("site");
-        assert_eq!(
-            of_site[..1],
-            expected(&[("create", "site", &machine)]),
-            "{rows:?}"
-        );
-        of_site.sort();
-        assert_eq!(
-            of_site,
-            expected(&[
-                ("add_member", "site", &machine),
-                ("create", "site", &machine),
-                ("update", "site", &machine),
-                ("update", "site", &machine),
-                ("update", "site", &machine),
-                ("update", "site", &machine),
-            ])
-        );
-        assert_eq!(rows.len(), 11, "{rows:?}");
+        let expected: Vec<(String, String, String, bool, Option<Uuid>)> = [
+            ("create", "site", &machine),
+            ("create", "domain", &hostname),
+            ("update", "domain", &hostname),
+            ("add_member", "site", &machine),
+            ("update", "site", &machine),
+            ("update", "site", &machine),
+            ("enable", "plugin", &plugin),
+            ("disable", "plugin", &plugin),
+            ("update", "site", &machine),
+            ("update", "site", &machine),
+            ("delete", "domain", &first),
+        ]
+        .into_iter()
+        .map(|(action, kind, id)| (action.into(), kind.into(), id.clone(), true, None))
+        .collect();
+        assert_eq!(rows, expected);
     });
 }
 
 /// Run the command line on this database, with the audit log's plugin.
 async fn trovato(args: &[&str]) {
+    run_trovato(args).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// [`trovato`], with what it printed as the error when it fails.
+async fn run_trovato(args: &[&str]) -> Result<(), String> {
     let root = common::project_root();
     let work = tempfile::tempdir().unwrap();
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
@@ -1285,13 +1239,59 @@ async fn trovato(args: &[&str]) {
         .kill_on_drop(true)
         .output()
         .await
-        .expect("run trovato");
-    assert!(
-        out.status.success(),
+        .map_err(|e| format!("{args:?}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
         "{args:?}: {}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+}
+
+/// A command that is still running.
+type Running = tokio::task::JoinHandle<Result<(), String>>;
+
+/// Start `trovato` with `args`, and return once the site's log has one more row
+/// or the command has ended.
+///
+/// A command writes its row after its change, and then waits a second for the
+/// running servers. The next command may start in that second: what it does and
+/// records still comes after. One that records nothing is waited for to its end.
+/// Nothing fails here, so that no command is left running: see [`succeeded`].
+async fn recorded_or_done(running: &mut Vec<Running>, tenant: Uuid, args: &[&str]) {
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_log WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&app().db)
+            .await
+            .ok()
+    };
+    // Where the log cannot be read, the command is waited for to its end.
+    let before = rows().await.unwrap_or(i64::MAX);
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let command = tokio::spawn(async move {
+        run_trovato(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
+    });
+    while !command.is_finished() && rows().await.is_none_or(|now| now <= before) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    running.push(command);
+}
+
+/// Wait for every command, and only then fail if one did: the test's rows go
+/// when it fails, and a command may not still be using them.
+async fn succeeded(running: Vec<Running>) {
+    let mut failed = Vec::new();
+    for command in running {
+        match command.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => failed.push(e),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// An item type given to a site from the command line is a change to that site,
