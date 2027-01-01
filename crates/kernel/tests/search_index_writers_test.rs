@@ -43,6 +43,7 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::url_alias::{CreateUrlAlias, UpdateUrlAlias};
 use trovato_kernel::models::{CreateComment, CreateItem, SiteConfig, UpdateComment, UpdateItem};
 use trovato_kernel::tap::UserContext;
+use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 fn admin() -> UserContext {
@@ -103,6 +104,43 @@ async fn create_typed(
             .ok();
     });
     id
+}
+
+/// A type of the test's own with a body, removed with its items when the test ends.
+/// A cron run does every job that waits, and one to build the search vectors of
+/// `page` again queues each page for the index under its own reason: a test that
+/// runs cron and then asserts a reason writes an item of a type nobody else knows.
+async fn own_type(app: &TestApp) -> String {
+    let item_type = format!("b218fc_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let fields = vec![FieldDefinition::new("field_body", FieldType::TextLong).label("Body")];
+    app.state
+        .content_types()
+        .create(
+            &item_type,
+            "Search index writers probe",
+            Some("search index writers fixture"),
+            json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+        )
+        .await
+        .expect("create the fixture type");
+    let pool = app.db.clone();
+    let machine_name = item_type.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM search_index_queue WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM site_search_field_config WHERE item_type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&machine_name)
+                .execute(&pool)
+                .await
+                .ok();
+        }
+    });
+    common::forget_vector_jobs_on_exit(&app.db, &item_type);
+    item_type
 }
 
 /// A private index holding one published anchor page, so no write in a test
@@ -304,40 +342,11 @@ fn a_search_field_config_change_queues_every_item_of_the_type() {
         // The index queue and the cron run that drains it are network-wide: a run in
         // the other copy would take the rows this test asserts on.
         QUEUE_TURN.hold().await;
-        use trovato_sdk::types::{FieldDefinition, FieldType};
-
         let app = shared_app().await;
         let index = anchored(app).await;
 
         // A type of this test's own, so the change queues only its items.
-        let item_type = format!("b218fc_{}", &Uuid::now_v7().simple().to_string()[20..]);
-        let fields = vec![FieldDefinition::new("field_body", FieldType::TextLong).label("Body")];
-        app.state
-            .content_types()
-            .create(
-                &item_type,
-                "Field config probe",
-                Some("search index writers fixture"),
-                json!({ "fields": serde_json::to_value(&fields).unwrap() }),
-            )
-            .await
-            .expect("create the fixture type");
-        let pool = app.db.clone();
-        let machine_name = item_type.clone();
-        common::defer_cleanup(move || async move {
-            for sql in [
-                "DELETE FROM search_index_queue WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
-                "DELETE FROM item WHERE type = $1",
-                "DELETE FROM search_field_config WHERE bundle = $1",
-                "DELETE FROM item_type WHERE type = $1",
-            ] {
-                sqlx::query(sql)
-                    .bind(&machine_name)
-                    .execute(&pool)
-                    .await
-                    .ok();
-            }
-        });
+        let item_type = own_type(app).await;
 
         let word = unique_word("typed");
         let ids = [
@@ -867,7 +876,9 @@ fn scheduled_publishing_goes_through_the_item_api_and_reaches_the_index() {
         let app = plugin_app().await;
         let index = anchored(app).await;
         let word = unique_word("scheduled");
-        let id = create_page(app, &format!("Scheduled {word}"), "Body", 0, LIVE_STAGE_ID).await;
+        let kind = own_type(app).await;
+        let title = format!("Scheduled {word}");
+        let id = create_typed(app, &kind, &title, "Body", 0, LIVE_STAGE_ID).await;
         index.track(id);
         index.take(&[id]).await;
         index.update().await;
@@ -1027,7 +1038,9 @@ fn a_plugin_raw_write_is_queued_by_the_database_and_search_index_enqueue_names_i
         let before = unique_word("before");
         let raw = unique_word("raw");
         let queued = unique_word("queued");
-        let id = create_page(app, &format!("Plugin {before}"), "Body", 1, LIVE_STAGE_ID).await;
+        let kind = own_type(app).await;
+        let title = format!("Plugin {before}");
+        let id = create_typed(app, &kind, &title, "Body", 1, LIVE_STAGE_ID).await;
         index.track(id);
         index.take(&[id]).await;
         index.update().await;

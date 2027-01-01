@@ -50,6 +50,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// place each other's rows.
 static PLACING: common::SiteLock = common::SiteLock::new("audit_placing");
 
+/// A replay of the erasures deletes every account that is back, also one another
+/// test just put back and is about to have replayed itself. `retention_test` takes
+/// the same name.
+static REPLAY: common::SiteLock = common::SiteLock::new("erasure_replay");
+
 /// A `host` mode app.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -1330,6 +1335,143 @@ fn a_type_given_to_a_site_is_in_its_trail() {
     });
 }
 
+/// A site's search weights and lenses are that site's, so who changes them, puts
+/// them back or brings them from the main site is in its trail (BG57 part S11), and
+/// in no other site's.
+#[test]
+fn a_sites_search_weights_and_lenses_are_in_its_trail() {
+    run_test(async {
+        use trovato_kernel::config_storage::{
+            ConfigEntity, ConfigLens, ConfigStorage, DirectConfigStorage,
+        };
+        let app = ready().await;
+        let (site, other) = (seed_site("weighted").await, seed_site("unweighted").await);
+        let name = format!("s11_{}", suffix());
+        let removed = name.clone();
+        defer_cleanup(move || async move {
+            common::remove_type(&app.db, &removed)
+                .await
+                .expect("remove the test's type");
+        });
+        common::forget_vector_jobs_on_exit(&app.db, &name);
+        let text = json!({ "fields": [{
+            "field_name": "words", "field_type": { "Text": { "max_length": null } },
+            "label": "Words", "required": false, "cardinality": 1, "settings": {},
+            "personal_data": false,
+        }] });
+        app.state
+            .content_types()
+            .create(&name, "Notice", None, text)
+            .await
+            .expect("the main site writes a type");
+        app.state
+            .search()
+            .configure_field(&name, "words", 'B')
+            .await
+            .expect("the main site weights it");
+        let details = async |tenant: Uuid| -> Vec<(String, String, Value)> {
+            sqlx::query_as(
+                "SELECT action, entity_type, details FROM audit_log \
+                 WHERE tenant_id = $1 AND split_part(entity_id, '.', 1) = $2 ORDER BY created, id",
+            )
+            .bind(tenant)
+            .bind(&name)
+            .fetch_all(&app.db)
+            .await
+            .expect("read the trail")
+        };
+        let row = |action: &str, entity: &str, details: Value| {
+            (action.to_string(), entity.to_string(), details)
+        };
+
+        // From the command line.
+        site_templates::adopt(&app.db, &site.machine, "item_type", &name, false)
+            .await
+            .expect("give the site the type");
+        // This server hears of it now and not at its next poll.
+        app.state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("load the types");
+        // On the site's own screens.
+        let owner = site.sign_in().await;
+        let page = format!("/admin/structure/types/{name}/search");
+        let remove = format!("{page}/words/delete");
+        let restore = format!("{page}/restore");
+        for (form, path, action, fields) in [
+            ("search_weight_delete_form", &remove, &remove, ""),
+            (
+                "search_weight_form",
+                &page,
+                &format!("{page}/add"),
+                "&field_name=words&weight=C",
+            ),
+            ("search_weights_restore_form", &restore, &restore, ""),
+        ] {
+            let body = form_fields(&owner.page(path).await, form) + fields;
+            let request = Request::post(action.as_str())
+                .header("content-type", "application/x-www-form-urlencoded");
+            let (status, answer) = owner.send(request, body).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{action}: {answer}");
+        }
+        // A config import into the site. The second changes nothing.
+        let lens = ConfigEntity::Lens(ConfigLens {
+            item_type: name.clone(),
+            lens: "full".to_string(),
+            layout: Default::default(),
+            fields: vec![serde_json::from_value(json!({ "field": "words" })).unwrap()],
+            groups: Vec::new(),
+        });
+        for _ in 0..2 {
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                DirectConfigStorage::new(app.db.clone()).save(&lens),
+            )
+            .await
+            .expect("import a lens");
+        }
+        // Back to the template: the site has the main site's weight again, and
+        // no lens.
+        site_templates::adopt(&app.db, &site.machine, "item_type", &name, true)
+            .await
+            .expect("give the site the template again");
+
+        assert_eq!(
+            details(site.tenant).await,
+            [
+                row(
+                    "create",
+                    "item_type",
+                    json!({ "name": name, "search_weights": true })
+                ),
+                row(
+                    "update",
+                    "search_weights",
+                    json!({ "field": "words", "weight": "none" })
+                ),
+                row(
+                    "update",
+                    "search_weights",
+                    json!({ "field": "words", "weight": "C" })
+                ),
+                row("restore", "search_weights", json!({})),
+                row("update", "lens", json!({})),
+                row(
+                    "update",
+                    "item_type",
+                    json!({ "name": name, "added": [], "removed": [],
+                            "search_weights": true, "lenses": ["full"] })
+                ),
+            ]
+        );
+        assert_eq!(details(other.tenant).await, []);
+        let rows = owner.rows(&format!("{AUDIT}?q={name}")).await;
+        assert_eq!(rows.matches("<tr>").count(), 6, "{rows}");
+        assert_eq!(rows.matches(NETWORK_ADMIN).count(), 3, "{rows}");
+    });
+}
+
 /// A row that names no site, as the previous release writes one, is the
 /// operator's to read and nobody else's.
 #[test]
@@ -1477,6 +1619,7 @@ fn the_operators_reports_name_the_site() {
 #[test]
 fn an_erasure_names_the_site_and_is_replayed_with_and_without_one() {
     run_test(async {
+        REPLAY.hold().await;
         let site = seed_site("bg57s26erase").await;
         let (_, gone) = site.person("leaver", site_roles::AUTHOR).await;
         let (_, older) = site.person("older", site_roles::AUTHOR).await;

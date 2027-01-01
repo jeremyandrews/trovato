@@ -2727,6 +2727,26 @@ pub async fn remove_type(pool: &sqlx::PgPool, name: &str) -> anyhow::Result<bool
     Ok(gone > 0)
 }
 
+/// Take back, when the current test ends, the search vector jobs that wait for the
+/// type `name`. Each change of a search weight queues one and no request does it:
+/// left behind, the next cron run of any later test queues every item of the type
+/// for the static index again, under a reason of its own.
+pub fn forget_vector_jobs_on_exit(pool: &sqlx::PgPool, name: &str) {
+    use trovato_kernel::services::catalogue_split::{VECTORS_PLUGIN, VECTORS_QUEUE};
+    let (pool, name) = (pool.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query(
+            "DELETE FROM plugin_queue WHERE plugin_name = $1 AND queue_name = $2 \
+             AND status = 'ready' AND payload->>'type' = $3",
+        )
+        .bind(VECTORS_PLUGIN)
+        .bind(VECTORS_QUEUE)
+        .bind(&name)
+        .execute(&pool)
+        .await;
+    });
+}
+
 /// Delete the main site's type `machine_name`: its own, and the shared row a test
 /// made for it.
 async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {
