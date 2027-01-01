@@ -197,9 +197,6 @@ async fn seed_site(label: &str) -> Site {
         assert!(std::time::Instant::now() < deadline, "{host} never routed");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    User::update_password(&app.db, created.owner_id, PASSWORD)
-        .await
-        .expect("set the owner's password");
     Site {
         host,
         tenant: created.tenant.id,
@@ -477,6 +474,9 @@ impl Browser {
                 .await;
             name
         } else {
+            User::update_password(&app().db, site.owner, PASSWORD)
+                .await
+                .expect("set the owner's password");
             "owner".to_string()
         };
         Self::signed_in(site, &name).await
