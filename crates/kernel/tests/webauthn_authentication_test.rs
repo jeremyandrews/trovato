@@ -152,6 +152,18 @@ async fn passkey_login(
     (finish, post_cookies)
 }
 
+/// A logged-in user of this test and this run alone, removed when the test ends:
+/// its name and its cookies.
+async fn fresh_user(app: &TestApp, prefix: &str) -> (String, String) {
+    let username = common::username(prefix);
+    common::remove_account_on_exit(app, &username);
+    let mail = format!("{username}@example.com");
+    let cookies = app
+        .create_and_login_user(&username, "test-password-123", &mail)
+        .await;
+    (username, cookies)
+}
+
 async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
     sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
         .bind(username)
@@ -168,15 +180,8 @@ fn authenticates_with_a_registered_passkey() {
         );
         TURN.hold().await;
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_ok");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_ok").await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         let (finish, login_cookies) = passkey_login(app, username, &mut authenticator).await;
         assert_eq!(
@@ -242,15 +247,8 @@ fn passkey_login_cycles_the_session_id() {
         // AC-2, the fixation invariant. The session that carried the ceremony
         // must not be the session that comes out authenticated.
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_fixation");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_fixation").await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         let fake_ip = "10.91.0.7";
         app.state.rate_limiter().reset("login", fake_ip).await.ok();
@@ -312,15 +310,8 @@ fn passkey_login_writes_the_same_principal_as_password_login() {
         // FINDING-A4: a passkey login writes the same SESSION_USER_ID as a
         // password login. One principal, not a second auth-principal type.
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_principal");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_principal").await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         let (finish, cookies) = passkey_login(app, username, &mut authenticator).await;
         assert_eq!(finish.status(), StatusCode::OK);
@@ -373,6 +364,7 @@ fn login_start_is_generic_for_an_unknown_account() {
             .await;
 
         let username = &common::username("wa_auth_nopasskey");
+        common::remove_account_on_exit(app, username);
         app.create_test_user(
             username,
             "test-password-123",
@@ -420,15 +412,8 @@ fn login_finish_without_a_ceremony_is_rejected_and_audited() {
         );
         TURN.hold().await;
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_noceremony");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_noceremony").await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         // Produce a genuinely signed assertion, then submit it against a session
         // that has no in-flight ceremony.
@@ -496,15 +481,8 @@ fn a_replayed_assertion_is_rejected() {
         // The ceremony is consumed at /finish, so the same signed assertion
         // cannot be submitted twice.
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_replay");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_replay").await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         let fake_ip = "10.94.0.1";
         app.state.rate_limiter().reset("login", fake_ip).await.ok();
@@ -573,16 +551,9 @@ fn a_counter_regression_is_rejected_and_flags_without_revoking() {
         // present — which is exactly the cloned-authenticator signature the rule
         // exists to catch — and drive a real ceremony into it.
         let app = common::shared_app().await;
-        let username = &common::username("wa_auth_counter");
-        let setup_cookies = app
-            .create_and_login_user(
-                username,
-                "test-password-123",
-                &format!("{username}@example.com"),
-            )
-            .await;
+        let (username, setup_cookies) = &fresh_user(app, "wa_auth_counter").await;
         let user_id = user_id_of(app, username).await;
-        let mut authenticator = register_passkey(app, &setup_cookies).await;
+        let mut authenticator = register_passkey(app, setup_cookies).await;
 
         let credential_row_id: uuid::Uuid =
             sqlx::query_scalar("SELECT id FROM webauthn_credentials WHERE user_id = $1")
@@ -712,25 +683,11 @@ fn another_accounts_credential_cannot_complete_this_flow() {
         // must not authenticate.
         let app = common::shared_app().await;
 
-        let victim = &common::username("wa_auth_victim");
-        let victim_cookies = app
-            .create_and_login_user(
-                victim,
-                "test-password-123",
-                &format!("{victim}@example.com"),
-            )
-            .await;
-        let _victim_auth = register_passkey(app, &victim_cookies).await;
+        let (victim, victim_cookies) = &fresh_user(app, "wa_auth_victim").await;
+        let _victim_auth = register_passkey(app, victim_cookies).await;
 
-        let attacker = &common::username("wa_auth_attacker");
-        let attacker_cookies = app
-            .create_and_login_user(
-                attacker,
-                "test-password-123",
-                &format!("{attacker}@example.com"),
-            )
-            .await;
-        let mut attacker_auth = register_passkey(app, &attacker_cookies).await;
+        let (_, attacker_cookies) = &fresh_user(app, "wa_auth_attacker").await;
+        let mut attacker_auth = register_passkey(app, attacker_cookies).await;
 
         // Start a ceremony for the VICTIM, sign it with the ATTACKER's device.
         let fake_ip = "10.96.0.1";

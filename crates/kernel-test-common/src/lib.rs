@@ -2000,11 +2000,17 @@ pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, S
     } else {
         app.create_and_login_user(&name, password, &mail).await
     };
-    let (db, owned) = (app.db.clone(), name.clone());
-    defer_cleanup(move || async move {
-        let _ = remove_account(&db, &owned).await;
-    });
+    remove_account_on_exit(app, &name);
     (name, cookies)
+}
+
+/// Remove the account `name`, and with it its credentials, when the current test
+/// ends. For a name made with [`username`], which no later run uses again.
+pub fn remove_account_on_exit(app: &TestApp, name: &str) {
+    let (db, name) = (app.db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = remove_account(&db, &name).await;
+    });
 }
 
 /// Remove the account `name`, which may be an administrator's: under the lock

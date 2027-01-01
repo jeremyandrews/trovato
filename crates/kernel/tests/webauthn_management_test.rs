@@ -107,9 +107,10 @@ async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
 
 /// A logged-in user of this test and this run alone: with no credential yet, and
 /// with the whole of the account's password limit, which the proof asked for
-/// before a passkey is added counts in.
+/// before a passkey is added counts in. It is removed when the test ends.
 async fn fresh_user(app: &TestApp, prefix: &str) -> (uuid::Uuid, String) {
     let username = common::username(prefix);
+    common::remove_account_on_exit(app, &username);
     let cookies = app
         .create_and_login_user(
             &username,
@@ -551,8 +552,7 @@ fn a_self_service_password_change_is_audited() {
         // The password-lifecycle emitter this story owns.
         let app = common::shared_app().await;
         // An account of its own: one may change its password five times a minute.
-        let username = common::username("wa_mgmt_pwchange");
-        let (user_id, cookies) = fresh_user(app, &username).await;
+        let (user_id, cookies) = fresh_user(app, "wa_mgmt_pwchange").await;
 
         // The profile page carries its own CSRF token for the password form.
         let profile = app
