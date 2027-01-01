@@ -316,18 +316,23 @@ async fn count_tags(pool: &PgPool, tenant: Uuid, id: &str) -> i64 {
     .unwrap()
 }
 
-/// The content type of the tests' items: a title and a term field.
+/// The content type of the tests' items: a title, a term as a reference and as a
+/// category field, and a note.
 async fn story_type() -> &'static str {
     static MADE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     MADE.get_or_init(|| async {
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
              VALUES ('s8_story', 'Story', 'A story', true, 'Title', 'trovato_probe', $1, 'content') \
-             ON CONFLICT (type) DO NOTHING",
+             ON CONFLICT (type) DO UPDATE SET settings = EXCLUDED.settings",
         )
         .bind(json!({ "fields": [{
             "field_name": "field_topic", "field_type": { "RecordReference": "category_term" },
             "label": "Topic", "required": false, "cardinality": 1, "settings": {},
+            "personal_data": false,
+        }, {
+            "field_name": "field_kinds", "field_type": { "CategoryReference": "tags" },
+            "label": "Kinds", "required": false, "cardinality": 1, "settings": {},
             "personal_data": false,
         }, {
             "field_name": "field_note", "field_type": { "Text": { "max_length": null } },
@@ -1388,10 +1393,12 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
                 .await
                 .unwrap();
         }
-        // The same two in the tag field, which the site's `feed` lens draws in the full
-        // text; an entry with the site's own tag shows that it does.
+        // The same two in the two tag fields, which the site's `feed` lens draws in the full
+        // text: a reference is read as an item, a category field as a term, each with its
+        // own query and read rule. An entry with the site's own tag shows both drawn.
         let lens = serde_json::from_value(
-            json!({ "fields": [{ "field": "field_note" }, { "field": "field_topic" }] }),
+            json!({ "fields": [{ "field": "field_note" }, { "field": "field_topic" },
+                                { "field": "field_kinds" }] }),
         )
         .unwrap();
         let kind = story_type().await;
@@ -1412,7 +1419,8 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
             let story = make_story(&a, &format!("Entry {n} {m}"), ours).await;
             sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
                 .bind(story)
-                .bind(json!({ "field_note": format!("Summary {n}"), "field_topic": tag }))
+                .bind(json!({ "field_note": format!("Summary {n}"),
+                               "field_topic": tag, "field_kinds": tag }))
                 .execute(&app().db)
                 .await
                 .unwrap();
@@ -1447,8 +1455,10 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
                 .map(|t| t.split("</content").next().unwrap())
                 .collect();
             assert!(
-                full_text.iter().any(|t| t.contains(&format!("Ours {m}"))),
-                "{path}: the full text draws the tag field: {body}"
+                full_text
+                    .iter()
+                    .any(|t| t.matches(&format!("Ours {m}")).count() == 2),
+                "{path}: the full text draws both tag fields: {body}"
             );
             for not_ours in ["Theirs", "Hidden", "Private", "Of B"] {
                 let name = match not_ours {
