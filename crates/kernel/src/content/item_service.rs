@@ -7819,12 +7819,49 @@ impl ItemService {
         Some(shown.map(|(name, _)| name).collect())
     }
 
-    /// The names of the fields of the site's profiles. In memory.
-    pub(crate) fn profile_field_names(&self) -> Vec<String> {
+    /// [`Self::withholds_profile_fields`] of every field a profile has, for what may read
+    /// any of them. The type is read when it is not in memory; one that cannot be read
+    /// keeps them all, for nobody can be asked about them.
+    pub(crate) async fn withholds_any_profile_field(&self, user: &UserContext) -> bool {
+        if !self.fields_may_be_hidden(user) {
+            return false;
+        }
         let of = crate::content::kind::PROFILE_TYPE;
-        let profile = self.inner.content_types.get().and_then(|t| t.get(of));
-        let fields = profile.map(|p| p.fields).unwrap_or_default();
-        fields.into_iter().map(|f| f.field_name).collect()
+        let read = match self.inner.content_types.get() {
+            Some(types) => types.get_or_load(of).await,
+            None => Ok(None),
+        };
+        let fields = match read {
+            Ok(Some(profile)) => profile.fields,
+            Ok(None) => return true,
+            Err(e) => {
+                warn!(error = %e, "the type of the site's profiles could not be read");
+                return true;
+            }
+        };
+        let names: Vec<String> = fields.into_iter().map(|f| f.field_name).collect();
+        self.withholds_profile_fields(user, &names, "view", None)
+            .await
+    }
+
+    /// Whether a list of translations, on this site or (`everywhere`) on any, may have one
+    /// of a profile, so that who sees a profile's fields matters to it. Read only when a
+    /// plugin may hide a field from `user`; without one nobody is asked anything.
+    pub(crate) async fn lists_translated_profiles(
+        &self,
+        user: &UserContext,
+        everywhere: bool,
+    ) -> bool {
+        if !self.fields_may_be_hidden(user) {
+            return true;
+        }
+        let site = (!everywhere).then(crate::tenant_scope::write_tenant);
+        super::profile_kind::any_translated(&self.inner.pool, site)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "the translations of profiles could not be read");
+                true
+            })
     }
 
     /// Whether `user` is shown, or may change (`operation`), nothing of their own profile

@@ -233,6 +233,20 @@ pub(crate) fn shown_open_fields(viewer: Option<&UserContext>) -> Option<SimpleEx
     shown_fields(viewer).map(|rule| rule.or(here))
 }
 
+/// Whether a profile of `site`, or with `None` of any site, has a translation.
+pub(crate) async fn any_translated(db: &sqlx::PgPool, site: Option<Uuid>) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM item words JOIN item profile ON profile.id = words.host_id \
+         WHERE words.kind = $1 AND profile.kind = $2 AND ($3::uuid IS NULL OR words.tenant_id = $3))",
+    )
+    .bind(TRANSLATION_CODE)
+    .bind(PROFILE_CODE)
+    .bind(site)
+    .fetch_one(db)
+    .await
+    .context("failed to look for translations of profiles")
+}
+
 /// The fields the kernel made the profile type with: how an account is told of
 /// things.
 const NOTIFICATION_FIELDS: [&str; 6] = [

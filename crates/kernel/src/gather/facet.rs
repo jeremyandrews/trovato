@@ -259,19 +259,19 @@ impl GatherService {
         // who is shown that field, and so do the translations of it.
         let profiles = if lists.profiles || lists.translations {
             use crate::content::profile_kind::{shown_fields, shown_open_fields};
+            // Translations of other content alone are nobody's profile to ask about.
+            let everywhere = definition.network_wide;
             let (shown, withheld) = match self.item_service() {
-                Some(items) => (
-                    items.shown_profile_fields(viewer).await,
-                    items
-                        .withholds_profile_fields(
-                            viewer,
-                            &items.profile_field_names(),
-                            "view",
-                            None,
-                        )
-                        .await,
-                ),
-                None => (None, false),
+                Some(items)
+                    if lists.profiles
+                        || items.lists_translated_profiles(viewer, everywhere).await =>
+                {
+                    (
+                        items.shown_profile_fields(viewer).await,
+                        items.withholds_any_profile_field(viewer).await,
+                    )
+                }
+                _ => (None, false),
             };
             let rule = |sql| format!(" AND ({})", crate::group::rules::render(sql));
             if withheld {

@@ -3171,19 +3171,28 @@ impl GatherService {
                     .map(|items| items.access_field_declarations())
                     .unwrap_or_default(),
             );
-        let builder = match (self.item_access.get(), builder.reads_a_profiles_fields()) {
+        let mut steered = builder.reads_a_profiles_fields();
+        let everywhere = tenant_filter.is_none();
+        // One that lists no profile asks nobody about them, unless it may list a
+        // translation of one: a plugin that fails about profiles would hide the fields of
+        // everything else on the page.
+        if let (Some(items), Some(_)) = (self.item_access.get(), &steered)
+            && !super::access::ListedKinds::of(builder.definition()).profiles
+            && !items.lists_translated_profiles(viewer, everywhere).await
+        {
+            steered = None;
+        }
+        let builder = match (self.item_access.get(), steered) {
             (Some(items), Some(by)) => {
-                let shown = match &by {
-                    SteeredBy::Fields(_) => items.shown_profile_fields(viewer).await,
-                    SteeredBy::Anything => None,
+                let (shown, withheld) = match by {
+                    SteeredBy::Fields(names) => {
+                        let shown = items.shown_profile_fields(viewer).await;
+                        let names: Vec<String> = names.into_iter().collect();
+                        let withheld = items.withholds_profile_fields(viewer, &names, "view", None);
+                        (shown, withheld.await)
+                    }
+                    SteeredBy::Anything => (None, items.withholds_any_profile_field(viewer).await),
                 };
-                let names = match by {
-                    SteeredBy::Fields(names) => names.into_iter().collect(),
-                    SteeredBy::Anything => items.profile_field_names(),
-                };
-                let withheld = items
-                    .withholds_profile_fields(viewer, &names, "view", None)
-                    .await;
                 builder
                     .with_shown_profile_fields(shown.unwrap_or_default())
                     .with_profiles_withheld(withheld)
