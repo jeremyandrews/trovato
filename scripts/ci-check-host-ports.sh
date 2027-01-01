@@ -20,6 +20,8 @@ if [ "$#" -eq 0 ]; then
   set -- "$ROOT"/docker-compose*.yml
 fi
 
+# The address in front of it is one, or a `${VAR:-address}` default.
+ADDRESS='([0-9.]+|\$\{[A-Za-z_][A-Za-z0-9_]*:?-[0-9.]+\})'
 # A host port is a number or a `${VAR:-number}` (or `${VAR-number}`) default.
 HOST='([0-9]+|\$\{[A-Za-z_][A-Za-z0-9_]*:?-([0-9]+)\})'
 Q="[\"']?"
@@ -39,7 +41,7 @@ for file in "$@"; do
       bad=1
     fi
   done < <(sed -nE \
-    -e "s/^[[:space:]]*-[[:space:]]*$Q([0-9.]+:)?$HOST:[0-9]+(\/[a-z]+)?$Q[[:space:]]*(#.*)?\$/\2/p" \
+    -e "s/^[[:space:]]*-[[:space:]]*$Q($ADDRESS:)?$HOST:[0-9]+(\/[a-z]+)?$Q[[:space:]]*(#.*)?\$/\3/p" \
     -e "s/^[[:space:]]*(-[[:space:]]*)?published:[[:space:]]*$Q$HOST$Q[[:space:]]*(#.*)?\$/\2/p" \
     "$file" | sed -E 's/^\$\{[^}]*-([0-9]+)\}$/\1/')
 done

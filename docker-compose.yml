@@ -30,7 +30,9 @@ services:
       APP_ROLE: ${POSTGRES_USER:-trovato}
       APP_PASSWORD: ${POSTGRES_PASSWORD:-trovato}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # This machine only: the default password is no secret. POSTGRES_BIND in
+      # .env opens it on purpose (docs/docker-development.md).
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       # Run once, when the volume is new; UPGRADING.md has the commands for one
@@ -47,7 +49,8 @@ services:
     image: public.ecr.aws/docker/library/redis:7-alpine
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      # This machine only: it has no password. REDIS_BIND opens it.
+      - "${REDIS_BIND:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -57,17 +60,20 @@ services:
       retries: 5
 
   # Trovato runtime — only starts with: docker compose --profile full up
-  # Pulls the nightly image by default; use --build for local compilation.
+  # Runs the newest release; TROVATO_TAG=nightly in .env runs the newest build of
+  # main, and --build compiles this checkout.
   # Mapped to port 3001 so it doesn't conflict with native dev server on 3000.
   trovato:
     profiles: ["full"]
-    image: ghcr.io/jeremyandrews/trovato:nightly
+    image: ghcr.io/jeremyandrews/trovato:${TROVATO_TAG:-latest}
     build: .
     restart: unless-stopped
     ports:
       - "3001:3000"
     environment:
-      DATABASE_URL: postgres://trovato:trovato@postgres:5432/trovato
+      # The variables the postgres service reads. They go into an address, so a
+      # password of letters and digits needs no escaping (openssl rand -hex 24).
+      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}:${POSTGRES_PASSWORD:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
       REDIS_URL: redis://redis:6379
       DATABASE_MAX_CONNECTIONS: "10"
       # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
@@ -99,7 +105,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      DATABASE_URL: postgres://trovato:trovato@postgres:5432/trovato
+      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}:${POSTGRES_PASSWORD:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
       REDIS_URL: redis://redis:6379
       # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
       RUST_LOG: info,sqlx=warn

@@ -2687,6 +2687,8 @@ expect "ports: the repository's compose files pass" 0 "$ROOT/scripts/ci-check-ho
 expect "ports: a default in the ephemeral range fails" 1 ports '      - "${CLUSTER_PG_PORT:-56432}:5432"'
 expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - "40000:80"'
 expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
+expect "ports: one bound to a default address fails too" 1 ports '      - "${PG_BIND:-127.0.0.1}:${CLUSTER_PG_PORT:-56432}:5432"'
+expect "ports: a low port on a default address passes" 0 ports '      - "${PG_BIND:-127.0.0.1}:${CLUSTER_PG_PORT:-5432}:5432"'
 expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
 expect "ports: a plain low port passes" 0 ports '      - 8095:80'
 expect "ports: a single-quoted mapping in the range fails" 1 ports "      - '56432:5432'"
