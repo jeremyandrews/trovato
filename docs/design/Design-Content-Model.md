@@ -1018,7 +1018,9 @@ row until a publish.
 - **A deletion** is a `stage_deletion` row (`stage_id`, `entity_type`,
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
-  deletions the same way.
+  deletions the same way. The undo of a publish that made a menu link records the
+  link with its translations as they were: one added or saved on Live since is a
+  conflict, as it is for an item.
 - **An address** changed in a stage is the stage's pending revision's value
   (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
   deletion record of the item's Live row. The stage's lookup reads its own

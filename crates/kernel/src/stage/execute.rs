@@ -502,6 +502,13 @@ async fn load_live(
         if ids.is_empty() {
             continue;
         }
+        if lock && entity == "menu_link" {
+            sqlx::query(crate::stage::undo::LOCK_LINKS_AND_WORDS)
+                .bind(&ids)
+                .execute(&mut **tx)
+                .await
+                .context("failed to lock the links of based deletions and their words")?;
+        }
         let rows = sqlx::query(AssertSqlSafe(format!(
             "{sql} ORDER BY t.id{}",
             for_update(lock)

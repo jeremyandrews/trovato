@@ -102,6 +102,35 @@ macro_rules! row_version {
     };
 }
 
+/// The version of a menu link row `t`: [`row_version!`], then, when it has translations,
+/// each of them with its current version. Deleting the link deletes them, so the undo of
+/// the publish that made it asks when one was added or saved since. The version of a link
+/// without any is what it was before they were added to it.
+macro_rules! link_version {
+    () => {
+        concat!(
+            row_version!(),
+            " || COALESCE((SELECT string_agg(' ' || h.id || ':' || \
+                 COALESCE(h.current_revision_id::text, ''), '' ORDER BY h.id) \
+               FROM item h WHERE h.kind = 8 AND h.host_id = t.id), '')"
+        )
+    };
+}
+
+/// Whether Live holds something the version `base` of a row does not: another row, or a
+/// translation that was added or saved since. One taken away since is no change, as
+/// nothing is lost.
+pub(crate) fn version_changed(live: &str, base: &str) -> bool {
+    live.split(' ')
+        .any(|part| !base.split(' ').any(|b| b == part))
+}
+
+/// Locks the links `$1` and their translations, for the delete of a stage that a link's
+/// version decides on: read in a statement after this one, which sees what was saved while
+/// it waited. The originals first, as everywhere.
+pub(crate) const LOCK_LINKS_AND_WORDS: &str = "SELECT 1 FROM item WHERE id = ANY($1) OR (kind = 8 AND host_id = ANY($1)) \
+     ORDER BY kind = 8, id FOR UPDATE";
+
 /// [`row_version!`] of a URL alias row: also without the item it names and the
 /// revision it indexes (BG15x), which follow from its `source` and from the
 /// item's saves. A row's version is what it was before they were added, so a
@@ -123,8 +152,9 @@ pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
 /// The Live menu link rows `$2` of site stage `$1`, with their versions.
 pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
     "SELECT t.id, ",
-    row_version!(),
-    " AS version, t.title AS label, t.changed, t.tenant_id, NULL::uuid AS item FROM ",
+    link_version!(),
+    " AS version, t.title AS label, GREATEST(t.changed, (SELECT max(h.changed) FROM item h \
+     WHERE h.kind = 8 AND h.host_id = t.id)) AS changed, t.tenant_id, NULL::uuid AS item FROM ",
     link_rows!(),
     " t WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
@@ -370,7 +400,7 @@ pub(crate) fn items_before(review: &StageReview, entry: &ReviewEntry) -> Option<
     }
 }
 
-/// The version of the row `id` (see [`row_version!`]) of `url_alias` or
+/// The version of the row `id` (see [`alias_row_version!`] and [`link_version!`]) of `url_alias` or
 /// `menu_link`, wherever it is.
 async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<Option<String>> {
     let sql = if entity == URL_ALIAS {
@@ -382,7 +412,7 @@ async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<O
     } else {
         concat!(
             "SELECT ",
-            row_version!(),
+            link_version!(),
             " FROM ",
             link_rows!(),
             " t WHERE t.id = $1"
