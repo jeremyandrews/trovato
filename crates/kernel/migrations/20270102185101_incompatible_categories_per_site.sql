@@ -63,22 +63,18 @@ ON CONFLICT (tenant_id, id) DO NOTHING;
 -- A `config import` without `--site` could put a tag of one site in a category that
 -- another site alone has. No page of the tag's site showed it. Its site gets a copy
 -- of that category: the main site's where it has one, else the oldest site's (one site
--- had the name until now, so there is one). The owner comes along only when it is an
--- item of the tag's site: another site's group answers for nothing there.
+-- had the name until now, so there is one). The owner comes along, another site's
+-- group too: it answers for nothing on this site, so only who administers every
+-- category or every group's sees the copy. Without an owner it would be everybody's to read.
 INSERT INTO category (tenant_id, id, label, description, hierarchy, weight, owner_type, owner_id, tag_type)
 SELECT DISTINCT ON (lost.tenant_id, c.id)
        lost.tenant_id, c.id, c.label, c.description, c.hierarchy, c.weight,
-       CASE WHEN o.id IS NOT NULL THEN c.owner_type END,
-       CASE WHEN o.id IS NOT NULL THEN c.owner_id END,
-       c.tag_type
+       c.owner_type, c.owner_id, c.tag_type
 FROM (SELECT tenant_id, category_id FROM item WHERE category_id IS NOT NULL
       UNION
       SELECT tenant_id, category_id FROM category_tag) lost
 JOIN category c ON c.id = lost.category_id
 JOIN tenant t ON t.id = c.tenant_id
-LEFT JOIN item o ON o.tenant_id = lost.tenant_id
-     AND o.id = CASE WHEN c.owner_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                     THEN c.owner_id::uuid END
 WHERE NOT EXISTS (SELECT 1 FROM category own
                    WHERE own.tenant_id = lost.tenant_id AND own.id = lost.category_id)
 ORDER BY lost.tenant_id, c.id, t.id <> '0193a5a0-0001-7000-8000-000000000001', t.created, t.id;

@@ -35,7 +35,8 @@ use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{
-    Category, CreateCategory, CreateItem, CreateTag, Tag, UpdateCategory, UpdateTag, User,
+    Category, CreateCategory, CreateItem, CreateTag, Tag, UpdateCategory, UpdateItem, UpdateTag,
+    User,
 };
 use trovato_kernel::services::{site_templates, tenant_service};
 use trovato_kernel::tap::UserContext;
@@ -61,8 +62,9 @@ fn app() -> &'static TestApp {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(async {
-                let db = common::migrated_db::migrated_scratch_db("bg57s8_app").await;
+                let db = trovato_test_utils::ScratchDb::create("bg57s8_app").await;
                 let url = db.url();
+                upgrade_with_a_lost_tag(db.pool()).await;
                 trovato_kernel::plugin::status::install_plugin(
                     db.pool(),
                     "trovato_categories",
@@ -70,6 +72,13 @@ fn app() -> &'static TestApp {
                 )
                 .await
                 .expect("enable the categories plugin, whose routes the API is");
+                trovato_kernel::plugin::status::install_plugin(
+                    db.pool(),
+                    "test_owned_vocabulary",
+                    "1.0.0",
+                )
+                .await
+                .expect("enable the plugin whose clubs own categories");
                 db.drop_at_exit();
                 TestApp::with_rate_limits(move |config| {
                     config.database_url = url;
@@ -86,6 +95,45 @@ fn app() -> &'static TestApp {
         .join()
         .expect("host mode test app init thread panicked")
     })
+}
+
+/// The category `HARBOUR_BOATS` of a club of the site `harbour`, and a tag of the
+/// main site in it, which an import without `--site` could make before this part.
+const HARBOUR_BOATS: &str = "harbour_boats";
+
+/// Bring `pool` to this release as an upgrade does, with a tag of the main site in
+/// a category that a club of another site owns.
+async fn upgrade_with_a_lost_tag(pool: &PgPool) {
+    migrate_to_before(pool).await;
+    let harbour = bare_site(pool, "harbour").await;
+    let club = bare_item(pool, harbour, LIVE_STAGE_ID, "Harbour club", json!({})).await;
+    bare_category(
+        pool,
+        harbour,
+        HARBOUR_BOATS,
+        "Harbour boats",
+        Some(&club.to_string()),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE category SET owner_type = 'club', description = 'Where the boats lie' \
+         WHERE id = $1",
+    )
+    .bind(HARBOUR_BOATS)
+    .execute(pool)
+    .await
+    .unwrap();
+    bare_tag(
+        pool,
+        DEFAULT_TENANT_ID,
+        HARBOUR_BOATS,
+        "Lost oar",
+        "lost-oar",
+    )
+    .await;
+    trovato_kernel::db::run_migrations(pool)
+        .await
+        .expect("the upgrade");
 }
 
 fn suffix() -> String {
@@ -431,11 +479,21 @@ impl Browser {
         } else {
             "owner".to_string()
         };
-        let mut browser = Self {
+        Self::signed_in(site, &name).await
+    }
+
+    /// A visitor of `site`.
+    fn anonymous(site: &Site) -> Self {
+        Self {
             host: site.host.clone(),
             ip: common::test_ip_for(&Uuid::now_v7().to_string()),
             cookies: String::new(),
-        };
+        }
+    }
+
+    /// The account `name` signed in on `site`.
+    async fn signed_in(site: &Site, name: &str) -> Self {
+        let mut browser = Self::anonymous(site);
         let response = app()
             .request(
                 Request::post("/user/login/json")
@@ -1392,8 +1450,9 @@ fn about_tags_of(answer: &str, site: &Site) -> String {
 
 /// A set exported for the whole network, when every tag was in it, imported
 /// without `--site`: the main site's tags are written, another site's stay as they
-/// are, with one warning for the site, and its items still name them. `--site`
-/// imports them there.
+/// are, with one warning for the site, and its items still name them. The warning
+/// names no command: the whole set is not for `--site`. What it says, a folder with
+/// the site's own files alone, changes them.
 #[test]
 fn an_old_set_imported_without_a_site_leaves_other_sites_tags_alone() {
     run_test(async {
@@ -1487,17 +1546,33 @@ fn an_old_set_imported_without_a_site_leaves_other_sites_tags_alone() {
             .unwrap();
         app().state.clear_local_caches().await;
 
+        let stored = async || {
+            rows(
+                &app().db,
+                &format!(
+                    "SELECT * FROM item WHERE kind = 2 AND tenant_id IN ('{}', '{}') ORDER BY id",
+                    a.tenant, b.tenant
+                ),
+            )
+            .await
+        };
+        let before = stored().await;
+        assert_eq!(before.len(), 3);
         for dry_run in [true, false] {
             let answer = import_without_a_site(set.path(), dry_run)
                 .await
                 .unwrap_or_else(|e| panic!("dry run {dry_run}: {e:#}"));
-            assert!(about_tags_of(&answer, &a).contains("1 tag"), "{answer}");
+            assert_eq!(stored().await, before, "dry run {dry_run}");
+            let of_a = about_tags_of(&answer, &a);
+            assert!(of_a.contains("1 tag"), "{of_a}");
             let of_b = about_tags_of(&answer, &b);
             assert!(of_b.contains("2 tags"), "{of_b}");
-            assert!(
-                of_b.contains(&format!("--site {}", b.machine)),
-                "it says what imports them: {of_b}"
-            );
+            for said in [&of_a, &of_b] {
+                assert!(said.contains("only that site's own files"), "{said}");
+                for command in ["config import", "--site", &set.path().display().to_string()] {
+                    assert!(!said.contains(command), "it names a command: {said}");
+                }
+            }
             assert_eq!(tags_on(&a, &shared).await, ["A then"]);
             let mut now = tags_on(&b, &shared).await;
             now.sort();
@@ -1515,15 +1590,83 @@ fn an_old_set_imported_without_a_site_leaves_other_sites_tags_alone() {
                 .unwrap();
         assert_eq!(topic, theirs.to_string(), "B's item names B's tag");
 
-        // Into B itself, it gives B its tags.
-        std::fs::remove_file(set.path().join(format!("tag.{on_main}.yml"))).unwrap();
-        for file in of_a.1.keys().filter(|f| f.starts_with("tag.")) {
-            std::fs::remove_file(set.path().join(file)).unwrap();
+        // A folder with B's own files alone, into B, changes them.
+        let own = tempfile::tempdir().unwrap();
+        for tag in [parent, theirs] {
+            let name = format!("tag.{tag}.yml");
+            std::fs::copy(set.path().join(&name), own.path().join(&name)).unwrap();
         }
-        import(&b, set.path(), false).await.expect("into B");
+        import(&b, own.path(), false).await.expect("into B");
         let mut now = tags_on(&b, &shared).await;
         now.sort();
         assert_eq!(now, ["B then", "Parent then"]);
+    });
+}
+
+/// An old set holds a tag that is gone since, under a parent another site has: the
+/// main site cannot hang it there. The dry run refuses it too, naming both, and
+/// nothing of the set is written.
+#[test]
+fn an_old_sets_tag_under_another_sites_parent_is_refused_before_anything_is_written() {
+    run_test(async {
+        let (network, b) = (main_site(), seed_site("s8od").await);
+        let m = suffix();
+        let shared = format!("under_{m}");
+        for site in [&network, &b] {
+            make_category(site, &shared, "Shared").await;
+        }
+        let parent = make_tag(&b, &shared, "B parent", "parent").await;
+        let child = make_tag(&b, &shared, "B child", "child").await;
+        b.on(Tag::set_parents(&app().db, child, &[parent]))
+            .await
+            .unwrap();
+        let (set, _) = taxonomy_of(&b).await;
+        b.on(app().state.categories().delete_tag(child))
+            .await
+            .unwrap();
+        for id in ["tags", "topics", "stages", &shared] {
+            let _ = std::fs::remove_file(set.path().join(format!("category.{id}.yml")));
+        }
+        let fresh = Uuid::now_v7();
+        std::fs::write(
+            set.path().join(format!("tag.{fresh}.yml")),
+            json!({ "id": fresh, "category_id": shared, "label": "A new one",
+                    "description": null, "slug": "new", "weight": 0, "created": 1, "changed": 1 })
+            .to_string(),
+        )
+        .unwrap();
+
+        // With the parent in the set, and without it.
+        let parent_file = set.path().join(format!("tag.{parent}.yml"));
+        for in_the_set in [true, false] {
+            if !in_the_set {
+                std::fs::remove_file(&parent_file).unwrap();
+            }
+            for dry_run in [true, false] {
+                let refused = import_without_a_site(set.path(), dry_run)
+                    .await
+                    .expect_err(&format!("in the set {in_the_set}, dry run {dry_run}"))
+                    .to_string();
+                for named in [
+                    "B child",
+                    &child.to_string(),
+                    "B parent",
+                    &parent.to_string(),
+                ] {
+                    assert!(refused.contains(named), "{named}: {refused}");
+                }
+                assert!(refused.contains(&b.machine), "the parent's site: {refused}");
+                assert!(refused.contains("nothing was written"), "{refused}");
+                assert!(tags_on(&network, &shared).await.is_empty(), "{refused}");
+                assert_eq!(tags_on(&b, &shared).await, ["B parent"]);
+            }
+        }
+        // Without that file the rest loads.
+        std::fs::remove_file(set.path().join(format!("tag.{child}.yml"))).unwrap();
+        import_without_a_site(set.path(), false)
+            .await
+            .expect("the rest");
+        assert_eq!(tags_on(&network, &shared).await, ["A new one"]);
     });
 }
 
@@ -1657,6 +1800,190 @@ fn an_owned_category_answers_on_its_own_site_alone() {
         }
         let on_main = main_site().on(Category::find_by_id(pool, &id)).await;
         assert!(on_main.unwrap().is_none());
+    });
+}
+
+/// The upgrade gave the main site a copy of a category that a club of another site
+/// owns, for a tag of the main site in it. It is as closed there as it was: a
+/// visitor, an account and an editor see neither its name nor its description, and
+/// every page that meets the tag answers. The club can go, and a category
+/// administrator can delete the copy, its tag included.
+#[test]
+fn a_clubs_category_the_upgrade_copied_is_shown_to_nobody_new() {
+    run_test(async {
+        let network = main_site();
+        let pool = &app().db;
+        let (harbour, club): (Uuid, String) = sqlx::query_as(
+            "SELECT t.id, c.owner_id FROM category c JOIN tenant t ON t.id = c.tenant_id \
+             WHERE c.id = $1 AND t.machine_name = 'harbour'",
+        )
+        .bind(HARBOUR_BOATS)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let club: Uuid = club.parse().unwrap();
+        let lost = network
+            .on(Tag::find_by_slug(pool, HARBOUR_BOATS, "lost-oar"))
+            .await
+            .unwrap()
+            .expect("the tag is the main site's still");
+        let story = make_story(&network, "Found at sea", lost.id).await;
+
+        let prefix = format!("s8-boats-{}", suffix());
+        let listing = tag_page_gather(&prefix, HARBOUR_BOATS).await;
+        let feed: GatherQuery = serde_json::from_value(json!({
+            "query_id": format!("s8_feed_{prefix}"),
+            "label": "A feed",
+            "definition": { "base_table": "item", "item_type": story_type().await,
+                            "sorts": [{ "field": "title", "direction": "asc", "nulls": null }] },
+            "display": { "format": "list", "items_per_page": 50,
+                         "feed": { "path": format!("/{prefix}-feed/feed.xml") } },
+            "plugin": "core"
+        }))
+        .expect("the gather");
+        network
+            .on(app().state.gather().register_query(feed.clone()))
+            .await
+            .expect("register the feed");
+
+        // An account, and one that edits every item.
+        let account = async |permissions: &[&str]| {
+            let name = format!("s8club{}", suffix());
+            app()
+                .create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+                .await;
+            let role = common::create_test_role(app(), &name).await;
+            for permission in permissions {
+                sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+                    .bind(role)
+                    .bind(permission)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) SELECT id, $2 FROM users WHERE name = $1",
+            )
+            .bind(&name)
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+            let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+                .bind(&name)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            (id, Browser::signed_in(&network, &name).await)
+        };
+        let (editor_id, editor) = account(&["edit any content", "access content"]).await;
+        let edit = format!("/item/{story}/edit");
+        for (who, browser) in [
+            ("a visitor", Browser::anonymous(&network)),
+            ("an account", account(&["access content"]).await.1),
+            (
+                "an editor",
+                Browser {
+                    host: editor.host.clone(),
+                    ip: editor.ip.clone(),
+                    cookies: editor.cookies.clone(),
+                },
+            ),
+        ] {
+            let closed = |path: &str, page: &str| {
+                for text in ["Harbour boats", "Where the boats lie", "Lost oar"] {
+                    assert!(
+                        !page.contains(text),
+                        "{who} reads {text:?} at {path}: {page}"
+                    );
+                }
+            };
+            for path in [
+                format!("/api/v1/category/{HARBOUR_BOATS}"),
+                format!("/api/v1/category/{HARBOUR_BOATS}/tags"),
+                format!("/api/v1/category/{HARBOUR_BOATS}/roots"),
+                format!("/api/v1/tag/{}", lost.id),
+                format!("/api/v1/tag/{}/ancestors", lost.id),
+            ] {
+                let (status, page) = browser.get(&path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{who} {path}: {page}");
+                closed(&path, &page);
+            }
+            for path in ["/api/v1/categories", "/topics", &format!("/item/{story}")] {
+                closed(path, &browser.page(path).await);
+            }
+        }
+        let page = editor.page(&edit).await;
+        // The form names the tag the item has, as it did, and not the club's category.
+        for text in ["Harbour boats", "Where the boats lie"] {
+            assert!(!page.contains(text), "the edit form prints {text:?}");
+        }
+        // Who may not see the tag may still save the item that names it.
+        let saved = network
+            .on(app().state.items().update(
+                story,
+                serde_json::from_value::<UpdateItem>(json!({
+                    "title": "Found at sea again", "fields": { "field_topic": lost.id },
+                }))
+                .expect("a change"),
+                &UserContext::authenticated(
+                    editor_id,
+                    vec!["edit any content".to_string(), "access content".to_string()],
+                ),
+            ))
+            .await
+            .expect("an editor saves it")
+            .expect("the item is there");
+        assert_eq!(saved.fields["field_topic"], json!(lost.id));
+        let (status, page) = get_route(&network, &listing, &format!("/{prefix}/lost-oar")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a visitor's tag page: {page}"
+        );
+        let router = trovato_kernel::routes::feed::build_feed_router(std::slice::from_ref(&feed));
+        for file in ["feed.xml", "feed.atom"] {
+            let (status, page) =
+                serve(&network, router.clone(), &format!("/{prefix}-feed/{file}")).await;
+            assert_eq!(status, StatusCode::OK, "{file}: {page}");
+            assert!(page.contains("Found at sea"), "{file}: {page}");
+            assert!(!page.contains("Lost oar"), "{file}: {page}");
+        }
+
+        // The club goes, on its own site: the copy and its tag stay.
+        let gone = tenant_scope::scope(
+            scope_of(harbour),
+            app().state.items().delete(club, &admin()),
+        )
+        .await;
+        gone.expect("delete the club");
+        app().state.clear_local_caches().await;
+        assert_eq!(count_tags(pool, DEFAULT_TENANT_ID, HARBOUR_BOATS).await, 1);
+
+        // A category administrator sees it and deletes it.
+        let browser = Browser::owner_of(&network).await;
+        let list = browser.page("/admin/structure/categories").await;
+        assert!(list.contains("Harbour boats"), "{list}");
+        let tags = format!("/admin/structure/categories/{HARBOUR_BOATS}/tags");
+        assert!(browser.page(&tags).await.contains("Lost oar"));
+        let form = format!("/admin/structure/categories/{HARBOUR_BOATS}/edit");
+        assert!(browser.page(&form).await.contains("Where the boats lie"));
+        let (status, page) = browser
+            .submit(
+                &format!("/admin/structure/categories/{HARBOUR_BOATS}/delete"),
+                "category_delete_form",
+                "",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(count_tags(pool, DEFAULT_TENANT_ID, HARBOUR_BOATS).await, 0);
+        let left: Vec<String> = rows_of(pool, HARBOUR_BOATS)
+            .await
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(left, ["harbour"], "the club's own site keeps its category");
+        browser.page(&format!("/item/{story}")).await;
     });
 }
 
@@ -2054,8 +2381,8 @@ async fn the_upgrade_changes_nothing_any_site_reads() {
 /// A tag in a category only another site has, which a `config import` without
 /// `--site` could make: its site gets a copy of the category, and the tag, its
 /// parents and the items that name it stay as they were. Before this migration one
-/// site at most has a name, so there is one category to copy. The copy has no owner
-/// that is another site's.
+/// site at most has a name, so there is one category to copy. An owner comes along,
+/// its own site's or not: without it the category would be everybody's to read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tag_in_another_sites_category_gets_a_copy_of_it() {
     let db = trovato_test_utils::ScratchDb::create("bg57s8_lost").await;
@@ -2126,7 +2453,7 @@ async fn a_tag_in_another_sites_category_gets_a_copy_of_it() {
     };
     let group = |id: Uuid| Some((Some("group".to_string()), Some(id.to_string())));
     assert_eq!(owner(two, "sails").await, group(club), "its own is kept");
-    assert_eq!(owner(three, "sails").await, Some((None, None)));
+    assert_eq!(owner(three, "sails").await, group(club), "kept on the copy");
     assert_eq!(owner(main, "sails").await, None, "nobody asked for it");
     assert_eq!(owner(one, "oars").await, group(ours));
     // The tag's own site lists it, with its slug and its parent.

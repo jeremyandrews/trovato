@@ -989,7 +989,8 @@ one on every site that has it, and each is the site's alone.
 - **Commands without a site mean the main site's.** `trovato config export` writes
   the main site's content of every kind and names each other site with the command
   that exports it; `trovato config import` leaves a tag of another site as it is, with
-  a warning. Give each site its own folder:
+  a warning. Give each site its own folder, and import into a site only the folder
+  that holds its own files:
 
   ```sh
   trovato config export config

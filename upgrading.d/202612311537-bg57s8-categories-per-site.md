@@ -42,28 +42,42 @@ every site at once. Now each site has its own:
 - A config import that would give two tags of one category the same slug stops before
   it writes anything, and names the file.
 
-**Sets exported before this release** still import:
+**A set exported before this release** without `--site` holds every site's content. On
+an install of one site it imports as before. On an install of several sites, export
+each site again after the upgrade, into a folder of its own, and keep the old set for
+what you have to look up. If you import the old one all the same:
 
 - Without `--site`, the main site's tags are written. A tag stored on another site
   stays as it is, with one warning for each site that says how many. It was changed
-  before. `--site` imports a site's tags into it. A category that only another site has
-  is made on the main site, with a warning.
+  before. To change such tags from files, import a folder that holds only that site's
+  own files into the site.
+- **Do not import the whole set with `--site`.** It stops at the main site's tags, and
+  without those it copies the tags of every other site into the one you name.
+- A tag whose parent is another site's tag stops the import before it writes anything,
+  the dry run included. The message names both. Such a tag was deleted on its site
+  after the export, as a rule: leave its file out.
+- An item whose type only its own site has is refused, as before this release.
+- A category that only another site has is made on the main site, with a warning.
 - With `--site`, into a site made after this upgrade, a set may name a category that
   only the main site has now. The import stops before it writes anything and names the
   command that gives the site the category:
   `trovato site adopt-template <site> category <id>`. Run it and import again.
 
 **What happens to what you have.** Machine names, tags, items, gathers and stages do
-not change, and every page shows what it showed. A site that has a category of a name
-keeps its own. Each site gets its own copy of:
+not change, and every page shows what it showed, with one exception that the last point
+below names. A site that has a category of a name keeps its own. Each site gets its own
+copy of:
 
 - every category of the main site that belongs to nobody;
 - a category of the main site that belongs to a group, when the site has a tag in it or
   the group is the site's. **It does not get one that belongs to a group of another
   site and holds none of its tags**; that stays on the main site alone;
 - a category that only another site has, when one of the site's own tags is in it. A
-  `config import` without `--site` could make such a tag, and no page of the site
-  showed it. The copy belongs to nobody when the group is another site's.
+  `config import` without `--site` could make such a tag, and the site did not list the
+  category. When a group of the other site owns the category, it owns the copy too:
+  only who administers every category, or those of every group, sees the copy, and a
+  category administrator can delete it. Pages and feeds do not print the name of the
+  tag to anybody else; the edit form of an item that has the tag does.
 
 **A plugin or script of your own.** A plugin cannot read or write the table `category`
 through the host, before or now, so a plugin's code needs no change. Its migrations and

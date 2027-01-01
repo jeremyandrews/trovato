@@ -930,7 +930,8 @@ async fn import_set(
         remap_ids(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
     } else {
-        leave_other_sites_tags(pool, dir, &mut parsed, &mut result.warnings).await?;
+        leave_other_sites_tags(pool, &mut parsed, &mut result.warnings).await?;
+        refuse_parents_of_other_sites(pool, &parsed, &mut failures).await?;
     }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
@@ -2078,10 +2079,10 @@ async fn exports_of_other_sites(pool: &PgPool, dir: &Path) -> Result<Vec<String>
 /// Take the tags stored on another site than the main one out of a set imported
 /// without `--site`, with a warning for each site: they stay as they are, as that
 /// site's categories do. A set holds such a tag when it was exported while every
-/// site's were in one list.
+/// site's were in one list. The warning names no command: with `--site` the whole set
+/// is refused for the main site's tags, and brings those of every other site along.
 async fn leave_other_sites_tags(
     pool: &PgPool,
-    dir: &Path,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
@@ -2119,10 +2120,58 @@ async fn leave_other_sites_tags(
             ("tags", "stay as they are")
         };
         warnings.push(format!(
-            "{count} {tags} of the set stored on the site '{site}' {stay}: `trovato config \
-             import {} --site {site}` imports that site's",
-            dir.display()
+            "{count} {tags} of the set stored on the site '{site}' {stay}; to change them from \
+             files, import a folder that holds only that site's own files into the site"
         ));
+    }
+    Ok(())
+}
+
+/// Refuse, in a set imported without `--site`, each tag whose parent is stored on
+/// another site than the main one, where the tag would be written: a parent is a tag
+/// of the same category, and the write would stop on it with half of the set stored.
+/// Called once the tags another site has are out of the set
+/// ([`leave_other_sites_tags`]).
+async fn refuse_parents_of_other_sites(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let tags = || parsed.get(entity_types::TAG).into_iter().flatten();
+    let parents: Vec<Uuid> = tags().flat_map(|pe| pe.tag_parents.clone()).collect();
+    if parents.is_empty() {
+        return Ok(());
+    }
+    let elsewhere: HashMap<Uuid, (String, String)> = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT tag.id, tag.label, site.machine_name FROM category_tag_rows tag \
+             JOIN tenant site ON site.id = tag.tenant_id \
+             WHERE tag.id = ANY($1) AND tag.tenant_id <> $2",
+    )
+    .bind(&parents)
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites have the parents of the set's tags")?
+    .into_iter()
+    .map(|(id, label, site)| (id, (label, site)))
+    .collect();
+    for pe in tags() {
+        let Some(tag) = pe.entity.as_tag() else {
+            continue;
+        };
+        for parent in &pe.tag_parents {
+            if let Some((label, site)) = elsewhere.get(parent) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "the tag '{}' ({}) has the parent '{label}' ({parent}), which is a tag \
+                         of the site '{site}': the main site cannot have a tag under it; leave \
+                         this file out, or take the parent out of it",
+                        tag.label, tag.id
+                    ),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -2417,7 +2466,7 @@ async fn warn_of_other_sites_categories(
     for (id, sites) in elsewhere {
         warnings.push(format!(
             "the category '{id}' is made on the main site; the one of that name on {sites} stays \
-             as it is (`--site` imports into a site)"
+             as it is"
         ));
     }
     Ok(())

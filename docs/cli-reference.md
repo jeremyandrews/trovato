@@ -1034,9 +1034,12 @@ Without `--site`:
   sites.
 - An import writes to the main site what is new. A tag stored on another site stays as
   it is, and so does that site's category; only a set from before each site had its
-  own categories holds such a tag. One warning for each site says how many there are,
-  and that `--site` imports them there. Any other row stored on another site is
-  changed there, as it always was.
+  own categories holds such a tag. One warning for each site says how many there are.
+  To change them from files, import a folder that holds only that site's own files
+  into the site. Do not give `--site` the whole set: it refuses the main site's tags,
+  and copies those of a third site into the one you name. A tag whose parent is
+  another site's stops the import before it writes anything, and the dry run too. Any
+  other row stored on another site is changed there, as it always was.
 
 With or without `--site`, an import keeps what it replaces: every item it
 creates or changes gets a version in its history, by the `system` account with
