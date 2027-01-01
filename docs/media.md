@@ -30,27 +30,34 @@ files themselves are at `/admin/content/files`.
 
 - **Add media** on the library, or `/admin/content/media/add`, lists the media
   types you may create. Each opens the type's form at
-  `/admin/content/media/add/{type}`: the name, the file (uploaded in the form,
-  or chosen with "Browse media") and the type's other fields, such as an
-  image's alternative text. A saved media item is in the library.
+  `/admin/content/media/add/{type}`: the name, the file, uploaded in the form,
+  and the type's other fields, such as an image's alternative text. A saved
+  media item is in the library. A file belongs to one media item: a file chosen
+  with "Browse media" that is already another media item's is refused, and
+  the form says to use that media item or upload the file again.
 - The name in the library opens `/admin/content/media/{id}/edit`, the same
   form with the item's values. Below it, **Used in** lists the items that use
   it, twenty at a time with "Next page": only those you may view. A holder of
   `administer media` also sees how many uses it has, and how many uses on the
   page are in items they may not view.
-- **Delete** asks first. A media item a published item or an item in a stage
-  uses is not deleted: the page says so and names up to ten of the items using
-  it. A holder of `administer media` may tick **Delete even if used**; the
+- **Delete** asks first. A media item a published item or an item in a
+  stage uses is not deleted, from here or from any other delete: the page
+  says so and names up to ten of the items using it. A holder of `administer media` may tick **Delete even if used**; the
   items keep a reference to nothing, which their pages skip. A media item only
   unpublished items use is deleted once you confirm; the page names them.
 - Deleting a media item removes its files and their image style derivatives
-  from storage, and a CDN in front of the site is told to drop them.
+  from storage, and a CDN in front of the site is told to drop them. A file
+  the storage fails to remove is not served, and the file cleanup tries it
+  again.
 - In the **Table** display, tick rows and **Delete selected** to delete up to a
   page of them at once. The confirmation names those in use, which are skipped
   unless you hold `administer media` and tick **Delete even if used**.
 - The table has a **Uses** column for holders of `administer media`.
 - Saving a media item tells the page cache and a CDN to drop the pages of the
-  items that use it.
+  items that use it; past 500 of them, they drop every page, as for any change
+  that large.
+- Editing a media item needs `access media overview` and the media
+  permission to edit it, not the content administration permissions.
 
 ## An image's alternative text
 

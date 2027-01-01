@@ -134,6 +134,21 @@ impl Delta {
 ///
 /// The statement's failure.
 pub async fn apply(conn: &mut PgConnection, deltas: &[Delta]) -> Result<()> {
+    apply_keyed(conn, deltas, None).await
+}
+
+/// [`apply`], writing the deltas of the name `only.0` only for the keys that
+/// are the ids of items of the kind `only.1`, in the same statement: a count
+/// kept for items of one kind whose source rows name items of any.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn apply_keyed(
+    conn: &mut PgConnection,
+    deltas: &[Delta],
+    only: Option<(&str, i16)>,
+) -> Result<()> {
     let mut summed: BTreeMap<(&str, &str, &str), i64> = BTreeMap::new();
     for delta in deltas {
         *summed
@@ -154,9 +169,15 @@ pub async fn apply(conn: &mut PgConnection, deltas: &[Delta]) -> Result<()> {
         scopes.push(scope);
         amounts.push(amount);
     }
+    let (only_name, only_kind) = only.map_or((None, None), |(name, kind)| (Some(name), Some(kind)));
     sqlx::query(
         "INSERT INTO item_aggregate (name, key, scope, value) \
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) \
+         SELECT d.name, d.key, d.scope, d.value \
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) \
+             WITH ORDINALITY AS d(name, key, scope, value, n) \
+         WHERE CASE WHEN $5::text IS NULL OR d.name <> $5 THEN TRUE \
+               ELSE EXISTS (SELECT 1 FROM item i WHERE i.id = d.key::uuid AND i.kind = $6) END \
+         ORDER BY d.n \
          ON CONFLICT (name, key, scope) DO UPDATE \
              SET value = item_aggregate.value + EXCLUDED.value",
     )
@@ -164,6 +185,8 @@ pub async fn apply(conn: &mut PgConnection, deltas: &[Delta]) -> Result<()> {
     .bind(&keys)
     .bind(&scopes)
     .bind(&amounts)
+    .bind(only_name)
+    .bind(only_kind)
     .execute(conn)
     .await
     .context("failed to apply the aggregate deltas")?;
@@ -332,12 +355,17 @@ async fn count_source(conn: &mut PgConnection, name: &str, key: &str, scope: &st
             let Ok(media) = key.parse::<Uuid>() else {
                 return Ok(0);
             };
-            // The source a recount reads: one key's rows, by the primary key.
-            sqlx::query_scalar("SELECT count(*) FROM item_reference WHERE target_id = $1")
-                .bind(media)
-                .fetch_one(conn)
-                .await
-                .context("failed to count a media item's uses")
+            // The source a recount reads: one key's rows, by the primary key,
+            // when the key is a media item; any other item has no such count.
+            sqlx::query_scalar(
+                "SELECT count(*) FROM item_reference WHERE target_id = $1 \
+                 AND EXISTS (SELECT 1 FROM item WHERE id = $1 AND kind = $2)",
+            )
+            .bind(media)
+            .bind(crate::content::kind::MEDIA_CODE)
+            .fetch_one(conn)
+            .await
+            .context("failed to count a media item's uses")
         }
         _ => bail!("no source counts the aggregate '{name}' in scope '{scope}'"),
     }
@@ -503,11 +531,19 @@ pub async fn rebuild(
     };
     let mut report = RebuildReport::default();
     for name in names {
-        if name == MEDIA_PUBLIC_USES {
-            report.items += media_uses::mark_all(pool, tenant).await?;
+        // The two counts of media: the public uses are marked first, and
+        // each count reads its own keys.
+        if name == MEDIA_PUBLIC_USES || name == MEDIA_USES {
+            if name == MEDIA_PUBLIC_USES {
+                report.items += media_uses::mark_all(pool, tenant).await?;
+            }
             let (mut after, mut keys) = (Uuid::nil(), 0u64);
             loop {
-                let page = media_uses::counted(pool, tenant, after).await?;
+                let page = if name == MEDIA_USES {
+                    media_uses::used(pool, tenant, after).await?
+                } else {
+                    media_uses::counted(pool, tenant, after).await?
+                };
                 let Some(last) = page.last().copied() else {
                     break;
                 };
@@ -527,32 +563,6 @@ pub async fn rebuild(
                 .execute(pool)
                 .await
                 .context("failed to delete the counts of deleted media items")?;
-                report.orphans += gone.rows_affected();
-            }
-        }
-        if name == MEDIA_USES {
-            let (mut after, mut keys) = (Uuid::nil(), 0u64);
-            loop {
-                let page = media_uses::used(pool, tenant, after).await?;
-                let Some(last) = page.last().copied() else {
-                    break;
-                };
-                for media in page {
-                    rebuild_key_with(pool, name, &media.to_string(), |_| async {}).await?;
-                    keys += 1;
-                }
-                after = last;
-            }
-            report.keys.insert(name.to_string(), keys);
-            if tenant.is_none() {
-                let gone = sqlx::query(
-                    "DELETE FROM item_aggregate a WHERE a.name = $1 AND NOT EXISTS \
-                     (SELECT 1 FROM item i WHERE i.id::text = a.key)",
-                )
-                .bind(name)
-                .execute(pool)
-                .await
-                .context("failed to delete the use counts of deleted items")?;
                 report.orphans += gone.rows_affected();
             }
         }

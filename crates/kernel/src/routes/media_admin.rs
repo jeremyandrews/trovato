@@ -106,25 +106,24 @@ async fn add_chooser(State(state): State<AppState>, session: Session) -> Respons
         Err(refusal) => return refusal,
     };
     let viewer = admin_user_context(&state, &user).await;
-    let mut offered = Vec::new();
-    for (definition, _) in state.content_types().media_types() {
-        match state
-            .items()
-            .may_create_type(&definition.machine_name, &viewer)
-            .await
-        {
-            Ok(true) => offered.push(Offered {
-                machine_name: definition.machine_name.clone(),
-                label: definition.label.clone(),
-                description: definition.description.clone(),
-            }),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "failed to decide who may create media");
-                return render_server_error("Failed to load the media types.");
-            }
-        }
-    }
+    // The media rule's create is one decision for every media type, which
+    // `media_types` lists already.
+    let may_create =
+        crate::access::media::may_create_media(&crate::access::ViewerFacts::of(&viewer));
+    let offered: Vec<Offered> = if may_create {
+        state
+            .content_types()
+            .media_types()
+            .into_iter()
+            .map(|(definition, _)| Offered {
+                machine_name: definition.machine_name,
+                label: definition.label,
+                description: definition.description,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if offered.is_empty() && !viewer.is_admin() {
         return render_forbidden("You do not have permission to view this page.");
     }
@@ -284,7 +283,7 @@ async fn render_delete(
 ) -> Response {
     let (uses, users) = match tokio::try_join!(
         media_usage::uses(state.db(), item.id),
-        media_usage::named_users(state, viewer, item.id)
+        media_usage::named_users(state, viewer, item.id, 5)
     ) {
         Ok(found) => found,
         Err(e) => {
@@ -508,7 +507,7 @@ async fn bulk_confirm(
             }
         };
         let users = if uses.any() {
-            match media_usage::named_users(&state, &viewer, item.id).await {
+            match media_usage::named_users(&state, &viewer, item.id, 1).await {
                 Ok(users) => users,
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), "failed to read a media item's uses");

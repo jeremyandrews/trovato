@@ -1024,6 +1024,21 @@ async fn render_content_form_page(
     if let Some(preview) = &preview {
         context.insert("preview_html", &preview.html);
     }
+    // A media item's page lists its uses whatever answers it: a failed save,
+    // a search for media and a preview show the first page of them.
+    let used_in = match (used_in, item) {
+        (Some(used_in), _) => Some(used_in),
+        (None, Some(item)) if item.kind == crate::content::kind::MEDIA_CODE => {
+            match super::media_admin::used_in_view(state, user_ctx, item, None).await {
+                Ok(used_in) => Some(used_in),
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), item_id = %item.id, "failed to read a media item's uses");
+                    return render_server_error("The media item's uses could not be read.");
+                }
+            }
+        }
+        _ => None,
+    };
     if let Some(used_in) = &used_in {
         context.insert("used_in", used_in);
     }
@@ -1367,7 +1382,18 @@ async fn edit_gate(
     ),
     Response,
 > {
-    let user = require_any_permission(state, session, &[ADMIN_PAGES, EDIT_ANY_CONTENT]).await?;
+    // A media editor works from the library (`access media overview`), and
+    // reaches a media item's form without the content admin's permissions.
+    let user = require_any_permission(
+        state,
+        session,
+        &[
+            ADMIN_PAGES,
+            EDIT_ANY_CONTENT,
+            crate::access::media::ACCESS_MEDIA_OVERVIEW,
+        ],
+    )
+    .await?;
     let user_ctx = admin_user_context(state, &user).await;
     let stage = if writing {
         // A stage that cannot be read fails the save rather than sending it to Live.
@@ -1397,6 +1423,12 @@ async fn edit_gate(
             return Err(render_server_error("The item could not be read."));
         }
     };
+    // Any other item is the content admin's alone: not there for the rest.
+    if item.kind != crate::content::kind::MEDIA_CODE
+        && !(user_ctx.is_admin() || user_ctx.can(ADMIN_PAGES) || user_ctx.can(EDIT_ANY_CONTENT))
+    {
+        return Err(render_not_found());
+    }
     // A check that fails is a server error, not a refusal.
     let decide = |op: &'static str| {
         let (item, user_ctx) = (&item, &user_ctx);
@@ -2313,6 +2345,27 @@ async fn edit_media_form(
     .await
 }
 
+/// Save a media item's edit form: an item that is not of media has no such
+/// form here, whatever the generic edit form would do with it.
+///
+/// POST /admin/content/media/{id}/edit
+async fn edit_media_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+    post: ItemPost,
+) -> Response {
+    match state.items().load_shown(item_id).await {
+        Ok(Some(item)) if item.kind == crate::content::kind::MEDIA_CODE => {}
+        Ok(_) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), item_id = %item_id, "failed to load a media item");
+            return render_server_error("The media item could not be read.");
+        }
+    }
+    edit_content_submit(State(state), session, Path(item_id), post).await
+}
+
 /// Build admin content routes.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -2343,7 +2396,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/content/media/{id}/edit",
-            get(edit_media_form).post(edit_content_submit.erased()),
+            get(edit_media_form).post(edit_media_submit.erased()),
         )
 }
 

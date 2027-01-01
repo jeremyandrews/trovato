@@ -80,7 +80,8 @@ pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) 
 
 /// Move both counts of the media items in `rows`, `(media item, change of
 /// its public uses, change of its uses)` for each row of `item_reference`
-/// written or deleted: one statement, none when nothing moved.
+/// written or deleted: one statement, none when nothing moved. A row names
+/// an item of any kind; the count of uses is kept for media items alone.
 ///
 /// # Errors
 ///
@@ -88,15 +89,24 @@ pub(crate) async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) 
 pub(crate) async fn apply_counts(conn: &mut PgConnection, rows: &[(Uuid, i64, i64)]) -> Result<()> {
     let mut deltas = Vec::with_capacity(rows.len() * 2);
     for (media, public, all) in rows {
-        deltas.push(Delta::new(
-            MEDIA_PUBLIC_USES,
-            media.to_string(),
-            ALL,
-            *public,
-        ));
-        deltas.push(Delta::new(MEDIA_USES, media.to_string(), ALL, *all));
+        if *public != 0 {
+            deltas.push(Delta::new(
+                MEDIA_PUBLIC_USES,
+                media.to_string(),
+                ALL,
+                *public,
+            ));
+        }
+        if *all != 0 {
+            deltas.push(Delta::new(MEDIA_USES, media.to_string(), ALL, *all));
+        }
     }
-    super::apply(conn, &deltas).await
+    super::apply_keyed(
+        conn,
+        &deltas,
+        Some((MEDIA_USES, crate::content::kind::MEDIA_CODE)),
+    )
+    .await
 }
 
 /// The advisory lock, as an SQL expression, between a write that marks a use by
@@ -357,7 +367,7 @@ pub(super) async fn counted(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) ->
 pub(super) async fn used(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) -> Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT i.id FROM item i WHERE i.id > $1 AND ($2::uuid IS NULL OR i.tenant_id = $2) \
-         AND (EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = i.id) \
+         AND ((i.kind = $6 AND EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = i.id)) \
               OR EXISTS (SELECT 1 FROM item_aggregate a WHERE a.name = $3 \
                          AND a.key = i.id::text AND a.scope = $4)) \
          ORDER BY i.id LIMIT $5",
@@ -367,6 +377,7 @@ pub(super) async fn used(pool: &PgPool, tenant: Option<Uuid>, after: Uuid) -> Re
     .bind(MEDIA_USES)
     .bind(ALL)
     .bind(REBUILD_BATCH)
+    .bind(crate::content::kind::MEDIA_CODE)
     .fetch_all(pool)
     .await
     .context("failed to read a page of used items")

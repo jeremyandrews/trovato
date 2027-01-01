@@ -1185,7 +1185,8 @@ Per read path:
 - **The page cache**: tiles and menus are rendered per viewer from the
   in-process caches; a tile or menu link write purges the site tag, as tile and
   menu writes do today; a media write purges the tags of the items that use it
-  (from `item_reference`, by the queue when they are more than 1,000).
+  (from `item_reference`, through the edge cache's queue, which asks for
+  everything past 500 tags).
 - **Cross site**: every new table and column is per site; a `Media` field may
   only name media of the item's site; a menu link's target and parent must be
   in its site; a placement's tile must be in its site.
@@ -1723,12 +1724,21 @@ store), BG11u (stages for non content kinds).
    the media item is read on the site first, and its rows are its site's. A
    refusal names up to ten users the actor may view; "used in" reads twenty
    rows a page and says how many it hid only to `administer media`.
-   `media_uses` counts every `item_reference` row naming the media item, moved
+   The delete is `ItemService::delete_media`: the uses are checked again in its
+   transaction once it holds the media item's row, which a new reference must
+   share, and the rows of its files go in that transaction, their addresses
+   queued in `pending_file_erasure` until their bytes are gone. Every delete of
+   a media item goes through it, so the generic delete, its tool, a plugin and
+   the command line are refused a used one; only the library forces. "Used in"
+   pages by a cursor anchored on the last row shown, with a count of the rows
+   read past it, so an address never names an item the reader may not view.
+   `media_uses` counts every `item_reference` row naming a media item, moved
    by each statement that writes the rows (`references::write`, `move_rows`,
    `drop_stage`, `rewrite`, the menu links' references, and a delete's
-   `release`), and is recounted by `trovato aggregates rebuild media_uses`. A
-   media edit queues the purge of its users' item tags, everything past 1,000
-   uses, through the edge cache's own queue. The generic delete screens send a
+   `release`, a menu link's included), written for media targets alone, and
+   is recounted by `trovato aggregates rebuild media_uses`. A media edit queues
+   the purge of its users' item tags through the edge cache's own queue, which
+   asks for everything past its 500 tags. The generic delete screens send a
    media item to its own.
 
 10. **The Media field and its formatter (BG15k).** **Built.**

@@ -123,10 +123,9 @@ pub async fn uses_in(conn: &mut sqlx::PgConnection, media: Uuid) -> Result<Uses>
     })
 }
 
-/// Where a page of "used in" starts: the row after this one, by the primary
-/// key of `item_reference` past its target.
+/// A row of `item_reference` past its target: its place in the primary key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UseCursor {
+pub struct UseKey {
     /// The source of the row.
     pub source: Uuid,
     /// The field of the row.
@@ -135,28 +134,58 @@ pub struct UseCursor {
     pub stage: Uuid,
 }
 
+/// Where a page of "used in" starts: `skip` rows past `anchor`, by the
+/// primary key of `item_reference` past its target, or past the first row
+/// when there is no anchor. The anchor is always a row the reader was shown,
+/// so the address never names an item the reader may not view; the rows
+/// after it that were not shown are only counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UseCursor {
+    /// The last row the reader was shown, if any.
+    pub anchor: Option<UseKey>,
+    /// How many rows after it the reader has already paged past.
+    pub skip: usize,
+}
+
+/// The most rows a cursor may skip: a bound on what one page reads.
+const MAX_SKIP: usize = 100_000;
+
 impl UseCursor {
     /// The cursor `token` writes ([`Self::token`]), or `None`.
     pub fn parse(token: &str) -> Option<Self> {
-        let mut parts = token.splitn(3, '.');
-        let source = parts.next()?.parse().ok()?;
+        let mut parts = token.splitn(4, '.');
+        let skip: usize = parts.next()?.parse().ok()?;
+        if skip > MAX_SKIP {
+            return None;
+        }
+        let Some(source) = parts.next() else {
+            return Some(Self { anchor: None, skip });
+        };
+        let source = source.parse().ok()?;
         let stage = parts.next()?.parse().ok()?;
         let field = parts.next()?.to_string();
         (!field.is_empty() && field.len() <= 64).then_some(Self {
-            source,
-            field,
-            stage,
+            anchor: Some(UseKey {
+                source,
+                field,
+                stage,
+            }),
+            skip,
         })
     }
 
     /// The cursor as an address carries it.
     pub fn token(&self) -> String {
-        format!(
-            "{}.{}.{}",
-            self.source.simple(),
-            self.stage.simple(),
-            self.field
-        )
+        match &self.anchor {
+            Some(key) => format!(
+                "{}.{}.{}.{}",
+                self.skip,
+                key.source.simple(),
+                key.stage.simple(),
+                key.field
+            ),
+            None => self.skip.to_string(),
+        }
     }
 }
 
@@ -190,10 +219,12 @@ pub struct UsedInPage {
     pub hidden: usize,
 }
 
-/// A page of the uses of `media` after `after` that `viewer` may see:
-/// [`USED_IN_PER_PAGE`] rows read by keyset on the primary key, and the items
-/// they name read by theirs. A row whose item the viewer may not view is
-/// counted in `hidden` and not shown.
+/// A page of the uses of `media` from `after` that `viewer` may see: `limit`
+/// rows read by keyset on the primary key from the cursor's anchor (the rows
+/// it skips are read and dropped, never an `OFFSET`), and the items they name
+/// read by theirs. A row whose item the viewer may not view is counted in
+/// `hidden` and not shown. The next cursor is anchored on the last row shown,
+/// so it never names one the viewer may not view.
 ///
 /// # Errors
 ///
@@ -205,8 +236,9 @@ pub async fn used_in(
     after: Option<&UseCursor>,
     limit: usize,
 ) -> Result<UsedInPage> {
-    let (source, field, stage) = match after {
-        Some(c) => (Some(c.source), Some(c.field.clone()), Some(c.stage)),
+    let start = after.cloned().unwrap_or_default();
+    let (source, field, stage) = match &start.anchor {
+        Some(k) => (Some(k.source), Some(k.field.clone()), Some(k.stage)),
         None => (None, None, None),
     };
     let rows: Vec<(Uuid, String, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -220,20 +252,13 @@ pub async fn used_in(
     .bind(source)
     .bind(field)
     .bind(stage)
-    .bind(i64::try_from(limit + 1).unwrap_or(i64::MAX))
+    .bind(i64::try_from(start.skip + limit + 1).unwrap_or(i64::MAX))
     .fetch_all(state.db())
     .await
     .context("failed to read a page of a media item's uses")?;
+    let rows: Vec<_> = rows.into_iter().skip(start.skip).collect();
     let more = rows.len() > limit;
     let rows: Vec<_> = rows.into_iter().take(limit).collect();
-    let next = more
-        .then(|| rows.last())
-        .flatten()
-        .map(|(source, field, stage, _)| UseCursor {
-            source: *source,
-            field: field.clone(),
-            stage: *stage,
-        });
     let ids: Vec<Uuid> = rows
         .iter()
         .map(|(s, ..)| *s)
@@ -250,13 +275,19 @@ pub async fn used_in(
         let allowed = state.items().check_access(item, "view", viewer).await?;
         may_view.insert(*id, allowed);
     }
-    let mut page = UsedInPage {
-        next,
-        ..UsedInPage::default()
-    };
+    let mut page = UsedInPage::default();
+    // The last row shown, and how many rows were read past it.
+    let mut last: Option<UseKey> = None;
+    let mut past = 0;
     for (source, field, stage, published) in rows {
         match items.get(&source) {
             Some(item) if may_view.get(&source).copied().unwrap_or(false) => {
+                last = Some(UseKey {
+                    source,
+                    field: field.clone(),
+                    stage,
+                });
+                past = 0;
                 page.rows.push(UseRow {
                     source,
                     title: item.title.clone(),
@@ -267,15 +298,29 @@ pub async fn used_in(
                         .then(|| format!("/item/{source}")),
                 });
             }
-            _ => page.hidden += 1,
+            _ => {
+                page.hidden += 1;
+                past += 1;
+            }
         }
     }
+    page.next = more.then(|| match last {
+        Some(anchor) => UseCursor {
+            anchor: Some(anchor),
+            skip: past,
+        },
+        None => UseCursor {
+            anchor: start.anchor,
+            skip: start.skip + past,
+        },
+    });
     Ok(page)
 }
 
 /// Up to [`NAMED_USERS`] items that use `media` and `viewer` may view, each
 /// once: what a confirmation or a refusal names. Reads the first pages of
-/// [`used_in`] until it has them, at most five.
+/// [`used_in`] until it has them, at most `pages`: a bulk confirmation, which
+/// names them for up to fifty media items, reads one each.
 ///
 /// # Errors
 ///
@@ -284,11 +329,12 @@ pub async fn named_users(
     state: &AppState,
     viewer: &UserContext,
     media: Uuid,
+    pages: usize,
 ) -> Result<Vec<UseRow>> {
     let mut named: Vec<UseRow> = Vec::new();
     let mut seen = HashSet::new();
     let mut after: Option<UseCursor> = None;
-    for _ in 0..5 {
+    for _ in 0..pages.max(1) {
         let page = used_in(state, viewer, media, after.as_ref(), USED_IN_PER_PAGE).await?;
         for row in page.rows {
             if named.len() < NAMED_USERS && seen.insert(row.source) {
@@ -447,11 +493,20 @@ mod tests {
     #[test]
     fn a_cursor_reads_back_what_it_writes() {
         let cursor = UseCursor {
-            source: Uuid::now_v7(),
-            field: "field_image.x".to_string(),
-            stage: LIVE_STAGE_ID,
+            anchor: Some(UseKey {
+                source: Uuid::now_v7(),
+                field: "field_image.x".to_string(),
+                stage: LIVE_STAGE_ID,
+            }),
+            skip: 3,
         };
         assert_eq!(UseCursor::parse(&cursor.token()), Some(cursor));
+        let unanchored = UseCursor {
+            anchor: None,
+            skip: 20,
+        };
+        assert_eq!(UseCursor::parse(&unanchored.token()), Some(unanchored));
+        assert_eq!(UseCursor::parse("100001"), None);
         assert_eq!(UseCursor::parse("nonsense"), None);
         assert_eq!(UseCursor::parse(""), None);
     }
