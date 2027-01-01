@@ -8,19 +8,20 @@ The static index is built by the kernel, not by a plugin, because a WASM plugin 
 
 ### PostgreSQL full text search
 
-`item.search_vector` is a `tsvector` that a trigger keeps current. The trigger `trg_item_search` fires before an insert, or before an update of `title`, `fields` or `type`, and calls the function `item_search_vector`. A second trigger on `comment` recomputes the vector of an item when a comment is written, edited, published, unpublished, moved or deleted, so a comment is searchable inside its own transaction.
+`item.search_vector` is a `tsvector` that a trigger keeps current. The trigger `trg_item_search` fires before an insert, or before an update of `title`, `fields` or `type`, and calls the function `item_search_vector`. A comment is an item with a vector of its own, its search entry, which the trigger `trg_item_search_comment` writes with the comment, so it is searchable inside its own transaction. A comment write leaves its item's vector alone.
 
 The vector holds:
 
 - the title, at weight A;
-- every text field the type declares (`Text` and `TextLong`, value and summary), plus a `Link` field's title and a `List` field's label, each at the weight the item's site gives it, and at D when it has none. A weight says how much a field counts. It does not decide whether the field is searched;
-- the body and subject of every published comment under a published parent, at D, unless the item's comment mode is hidden.
+- every text field the type declares (`Text` and `TextLong`, value and summary), plus a `Link` field's title and a `List` field's label, each at the weight the item's site gives it, and at D when it has none. A weight says how much a field counts. It does not decide whether the field is searched.
+
+A comment's entry holds its subject, its body and the text of the fields its type adds, all at D, as far as every reader of the comment may see them: no field limited to roles, no link to an item, nothing of a comment that is not published or stands under one that is not. Hiding a comment empties the entries under it in the same transaction. Above 10,000 of them cron does it, and until it has, no search reads those entries.
 
 Markup is stripped before indexing. A weight is a letter from A to D for one field of one content type. Every site has its own: `search_field_config` holds what plugins ship, `site_search_field_config` what a site set, and once a site has set one weight of a type only its own weights of that type count. The database function `search_weights_of(site, type)` answers which those are. An administrator, or on a site's own host its owner, sets weights on the type's search screen, and a config set carries them. A change is applied to the site's content of that type at the next cron run.
 
-A type can switch itself out of search or switch its comments out. Both are stored in the type's settings under `search`, as `{"include": ..., "comments": ...}`, and only an explicit `false` turns one off. The screen is `/admin/structure/types/{type}/search` and needs `administer site`, or `administer site item types` on a site's own host. Saving it recomputes the type's vectors and queues the type's items for the static index.
+A type can switch itself out of search or switch its comments out. Both are stored in the type's settings under `search`, as `{"include": ..., "comments": ...}`, and only an explicit `false` turns one off. The screen is `/admin/structure/types/{type}/search` and needs `administer site`, or `administer site item types` on a site's own host. A comment type has no such screen. Saving it recomputes the type's vectors and queues the type's items for the static index. Comments need nothing: a search asks for the switches as they are, and for the item's comment mode, so a change holds at once.
 
-`SearchService::search` builds the query. The visitor's words are read the way `websearch_to_tsquery` reads them: every word must match, a quoted phrase matches as a phrase, `or` matches either side and a leading dash excludes a word. The kernel then renders each word as a prefix match, so `kernel` finds `kerneltrap`. Parsing never fails on punctuation. Results are ranked by `ts_rank` times the type boost from the search settings, then by creation date, and each carries a `ts_headline` snippet with markup stripped.
+`SearchService::search` builds the query. The visitor's words are read the way `websearch_to_tsquery` reads them: every word must match, a quoted phrase matches as a phrase, `or` matches either side and a leading dash excludes a word. An item is searched together with its comments, piece by piece: each word may stand in the item or in any of its visible comments, a phrase stands whole in one of them, and an excluded word removes the item when either has it. The kernel then renders each word as a prefix match, so `kernel` finds `kerneltrap`. Parsing never fails on punctuation. An item that holds every word itself comes before one found with the help of its comments. Then results are ranked by `ts_rank` of the item's own words times the type boost from the search settings, then by creation date, and each carries a `ts_headline` snippet of the item's own text with markup stripped.
 
 What a visitor finds depends on who they are, in one predicate shared by the count and the page, so a total never counts a row the page does not show. Server search covers the Live stage and, for a holder of `use stages` who switched to a stage, that stage as well. It needs `search content` and `access content`. [../admin-permissions.md](../admin-permissions.md#search) lists who finds what, including unpublished items, group rules and plugin access answers.
 
@@ -218,7 +219,7 @@ A queued item that is not searchable, such as a draft or an item anonymous visit
 
 ## Retrieval for chat
 
-The chat endpoint uses the PostgreSQL backend for retrieval. `search_for_context` runs `search_unrecorded` with the viewer's own visibility, keeps hits ranked at or above `rag_min_score`, loads them, and passes each through the item and field access seam before any text reaches the prompt, so the chatbot never quotes a field the viewer may not see. See [ai-integration.md](ai-integration.md#the-chat-endpoint).
+The chat endpoint uses the PostgreSQL backend for retrieval. `search_for_context` runs `search_for_question` with the viewer's own visibility, which asks with the first 32 words of a longer question. It keeps hits ranked at or above `rag_min_score`, and those of which a comment the viewer may read says a word asked for, since a comment is worth little in a rank whatever it says. It loads them, and passes each through the item and field access seam before any text reaches the prompt, so the chatbot never quotes a field the viewer may not see. See [ai-integration.md](ai-integration.md#the-chat-endpoint).
 
 ## Semantic search
 

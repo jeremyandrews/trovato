@@ -236,8 +236,8 @@ A site may give comments fields of its own
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments
-were in, is a view with its columns that refuses every write. The search vector
-of an item holds the words of the comments a visitor of it sees. See part 9 of
+were in, is a view with its columns that refuses every write. Each
+comment has a search entry of its own, by which a search finds its item. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Tag items
@@ -1027,7 +1027,9 @@ row until a publish.
 - **A deletion** is a `stage_deletion` row (`stage_id`, `entity_type`,
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
-  deletions the same way.
+  deletions the same way. The undo of a publish that made a menu link records the
+  link with its translations as they were: one added or published on Live since is a
+  conflict, as it is for an item. A draft over published words is not.
 - **An address** changed in a stage is the stage's pending revision's value
   (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
   deletion record of the item's Live row. The stage's lookup reads its own

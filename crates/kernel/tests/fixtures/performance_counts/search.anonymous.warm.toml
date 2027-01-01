@@ -1,5 +1,5 @@
 ["search.anonymous.warm"]
-queries = 9
+queries = 7
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -8,21 +8,13 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.anonymous.warm".statements."select:item:2f401e19"]
+["search.anonymous.warm".statements."commit:-:9505cacb"]
 count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where (search_vector @@ to_tsquery(?) and kind = ? and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[]))"
+sql = "commit"
 
-["search.anonymous.warm".statements."select:item:7351f644"]
-count = 2
-sql = "select id, type, author_id, status, stage_id, kind from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and ((item.kind = ? and not (item.status = ?))) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) limit $?"
-
-["search.anonymous.warm".statements."select:item:a4773694"]
+["search.anonymous.warm".statements."select:-:ecd4c48d"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet, created from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (search_vector @@ to_tsquery(?) and kind = ? and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) order by rank desc, item.created desc, item.id desc limit $? offset $?"
-
-["search.anonymous.warm".statements."select:item:ba4bc36d"]
-count = 1
-sql = "select distinct type from item where (search_vector @@ to_tsquery(?) and kind = ? and status = ? and stage_id = any($?)) order by type"
+sql = "select set_config(?, true), set_config(?, true)"
 
 ["search.anonymous.warm".statements."select:select:821185de"]
 count = 1
@@ -39,3 +31,7 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["search.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["search.anonymous.warm".statements."with:item:ed245287"]
+count = 1
+sql = "with found as materialized ( select item.id, item.type, (item.search_vector @@ to_tsquery(?, ($?::text[])[?])) as own, (case when item.search_vector @@ to_tsquery(?, ($?::text[])[?]) then ts_rank(item.search_vector, to_tsquery(?, ($?::text[])[?])) else greatest(ts_rank(item.search_vector, to_tsquery(?, ($?::text[])[?])), ?::real) end) * coalesce(boost.factor, ?::real) as rank, item.created, coalesce(true and kind = ? and status = ? and stage_id = any($?), false) as shown, coalesce(((item.kind = ? and not (item.status = ?))), false) as undecided from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (item.id, (item.kind = ? and item.comment_mode is distinct from ? and item.tenant_id::text || ? || item.type <> all(array( select s.id::text || ? || t.type from tenant s cross join lateral item_types_of(s.id) t where t.kind = ? and (t.settings->?->? = ? or t.settings->?->? = ? or t.settings->>? = ?))) and (coalesce(item.comment_mode, ?) in (?) or item.tenant_id::text || ? || item.type <> all(array( select s.id::text || ? || t.type from tenant s cross join lateral item_types_of(s.id) t where t.kind = ? and (t.settings->>? = ?)))))) in (select f.h, v.shown from (select r.h, bit_or(r.own) as own, bit_or(r.said) as said from (select e.id as h, (e.search_vector @@ to_tsquery(?, ($?::text[])[?]))::int * ?::bigint as own, ?::bigint as said from item e where e.kind = ? and e.search_vector @@ to_tsquery(?, ($?::text[])[?]) union all select c.host_id as h, ?::bigint as own, (w.words @@ to_tsquery(?, ($?::text[])[?]))::int * ?::bigint as said from item c cross join lateral (select case when (select exists (select ? from comment_search_fields)) and exists (select ? from comment_search_fields f where f.tenant_id = c.tenant_id and f.type = c.type and jsonb_exists_any(c.fields, f.names) and (c.host_id, c.thread) > (f.after_host, f.after_thread)) then comment_entry_words(c.tenant_id, c.type, c.title, c.fields) else c.search_vector end as words offset ?) w where c.kind = ? and c.status = ? and c.search_vector @@ to_tsquery(?, ($?::text[])[?]) and not exists (select ? from comment_search_pending p where p.host_id = c.host_id and c.thread > p.thread and c.thread < p.thread || ?)) r group by r.h having ((numnode(to_tsquery(?, ($?::text[])[?])) > ? and ((bit_or(r.own) | bit_or(r.said)) | ((numnode(to_tsquery(?, ($?::text[])[?])) = ?)::int * ?::bigint)) & ?::bigint = ?::bigint))) f cross join (values (true), (false)) v(shown) where case when v.shown then ((numnode(to_tsquery(?, ($?::text[])[?])) > ? and ((f.own | f.said) | ((numnode(to_tsquery(?, ($?::text[])[?])) = ?)::int * ?::bigint)) & ?::bigint = ?::bigint)) else ((numnode(to_tsquery(?, ($?::text[])[?])) > ? and ((f.own) | ((numnode(to_tsquery(?, ($?::text[])[?])) = ?)::int * ?::bigint)) & ?::bigint = ?::bigint)) end) and item.kind = ? and item.stage_id = any($?) and ($?::uuid[] is null or item.id = any($?::uuid[])) ) select of_all.total, of_all.types, numnode(to_tsquery(?, ($?::text[])[?])) as terms, case when exists (select ? from found where found.undecided) then array(select found.id from found where found.undecided and (cardinality($?::text[]) = ? or found.type = any($?::text[])) limit ?) end as undecided, page.* from ( select count(*) filter (where found.shown and (cardinality($?::text[]) = ? or found.type = any($?::text[]))) as total, coalesce(array_agg(distinct found.type order by found.type) filter (where found.shown), ?) as types from found ) of_all left join ( select row_number() over (order by found.own desc, found.rank desc, found.created desc, found.id desc) as place, item.id, item.type, item.title, found.rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?, ($?::text[])[?]), ? ) as snippet, item.created from ( select found.* from found where found.shown and (cardinality($?::text[]) = ? or found.type = any($?::text[])) order by found.own desc, found.rank desc, found.created desc, found.id desc limit $? offset $? ) found join item on item.id = found.id ) page on true order by page.place"

@@ -26,7 +26,9 @@
 //! get one key, and a reply to a comment being deleted either finds its parent
 //! gone or is in the range the delete takes. Every such write takes the two
 //! locks in this order, after the row of the account that writes
-//! (`hold_writer`) and before any comment's own row. The erasure of an
+//! (`hold_writer`) and before any comment's own row. With the row of a comment the
+//! database holds its type too (`comment_type_held`), which a change of the type waits
+//! for, before it touches a row (`ItemType::wait_for_comments`). The erasure of an
 //! account does the same for every item it commented on
 //! (`hold_hosts_of_author`).
 //!

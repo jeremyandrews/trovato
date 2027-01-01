@@ -37,6 +37,11 @@
         {% if query_too_long %}
             <p class="search-too-short messages error" role="alert">{% if it %}La ricerca è troppo lunga: il massimo è {{ max_query_length }} byte.{% else %}Your search is too long. Searches can be at most {{ max_query_length }} bytes.{% endif %}</p>
         {% endif %}
+        {% if too_many_words %}
+            <p class="search-too-short messages error" role="alert">{% if it %}La ricerca ha troppe parole, quindi non è stato cercato nulla: il massimo è {{ max_words }} parole o frasi diverse.{% else %}Your search has too many words, so nothing was searched. A search can hold at most {{ max_words }} different words or phrases.{% endif %}</p>
+        {% elif took_too_long %}
+            <p class="search-too-short messages error" role="alert">{% if it %}La ricerca richiedeva troppo tempo ed è stata interrotta. Prova con meno parole o con parole meno comuni.{% else %}Your search took too long and was stopped. Try fewer or less common words.{% endif %}</p>
+        {% endif %}
 
         {% if query %}
         {# B257: the filter and the sort, a plain GET form back to /search. The
@@ -69,7 +74,7 @@
         </form>
         {% endif %}
 
-        {% if query %}
+        {% if query and not too_many_words and not took_too_long %}
             {% if not no_terms %}
             <p class="search-summary" aria-live="polite">{% if it %}{{ total }} risultat{% if total == 1 %}o{% else %}i{% endif %} per “{{ query }}”{% else %}{{ total }} result{% if total != 1 %}s{% endif %} for “{{ query }}”{% endif %}</p>
             {% endif %}

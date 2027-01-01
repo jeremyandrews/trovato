@@ -1795,9 +1795,16 @@ impl ContentTypeRegistry {
             // It says what the shipped type says: the site needs no copy.
             return tx.rollback().await.context("failed to undo a type write");
         }
+        // A comment is found by the words of the fields its type has, and no longer by
+        // those of one that goes or is limited.
+        let site = crate::tenant_scope::write_tenant();
+        let reread = crate::search::entries::fields_changed(&mut tx, site, &row.type_name).await?;
         tx.commit()
             .await
             .context("failed to commit the type write")?;
+        if reread {
+            crate::search::reindexed(site);
+        }
 
         self.cache_written(&row, target.site, target.site.is_none());
         Ok(())
@@ -1903,6 +1910,7 @@ impl ContentTypeRegistry {
     /// Returns whether a `List` field's labels changed for a key it already
     /// had or lost a key, the change that leaves stored search text stale:
     /// the caller reindexes the type ([`crate::search::SearchService::reindex_own_type`]).
+    /// Never of a comment type, whose entries the edit's own transaction made again.
     pub async fn edit_field(
         &self,
         type_name: &str,
@@ -1973,7 +1981,7 @@ impl ContentTypeRegistry {
 
         self.persist_fields_locked(type_name, &def).await?;
         info!(type_name = %type_name, field = %field_name, "field updated");
-        Ok(labels_changed)
+        Ok(labels_changed && row.kind != crate::content::kind::COMMENT_KIND)
     }
 
     /// `category` if this request's site has a category of that machine name.

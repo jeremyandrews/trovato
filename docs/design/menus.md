@@ -309,6 +309,54 @@ them, so they cost a page no statement. Entries of one weight are drawn in the o
 plugins registered them: by the weight of the plugin's taps, then by its name, then as the
 plugin lists them.
 
+## Languages
+
+A link is translated as every item is: its words in a language are an item of kind
+`translation` on the link. Two addresses lead there, for who may change the links: the tab
+**Translate** on the form of a link, and **Translate** beside each row of a menu, the links
+of plugins among them.
+
+**What a link shows on a page**, the first there is of:
+
+1. the published words of the link in the language of the page. In the default language
+   too: a link that was written in another one can have words in it, as the older links can
+   after the default changes;
+2. in every language but the default, the title the page of the link has in it, when the
+   text of the link is the page's own title, and the viewer may see the page;
+3. the text of the link as it was written.
+
+A draft is not drawn, nor are words that were taken off the site. Without the content
+translation plugin every link shows its original text.
+
+**Everything else is the original's in every language:** where the link leads, its parent,
+its weight, its menu, and whether it is shown. Links with the same weight stay in the
+order of their original titles. The translation form names these, and refuses a value sent
+for one. The tools leave it out. A link whose page is translated leads to the page in the
+reader's language, and one whose page is not keeps the address of the original, whatever
+the link itself says.
+
+**A menu gives nobody the title of a page they may not see.** The statement that reads the
+translated titles of the pages also reads what decides who may see each: its kind, status,
+stage and author, and the types of the groups it is in. The item access rule is asked with
+that in memory for each viewer (`content::link_pages`), so a page view costs no statement
+more. What the rule would need a statement for is answered with the text of the link:
+
+- a page in a group that is not open to every visitor and every member, for everybody but
+  administrators. Which groups somebody is a member of is not at hand;
+- a page in more than four groups, for people who are signed in;
+- on a site with a plugin that decides who may see an item (`trovato_blog` is one), a page
+  that is not published, and any page for people who see it by another permission than
+  `access content`;
+- a page that is not on Live.
+
+To show a translated title for such a link, translate the link itself.
+
+The published words come in the statement that reads the links, so a page runs as many
+statements as before, with ten links or ten thousand. A site with one language, or without
+the plugin, does not ask for them.
+
+Switching the plugin on or off for a site clears the cached menus on every server.
+
 ## What other systems ship
 
 | System | Menus or menu places it ships | Source |
