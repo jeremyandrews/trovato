@@ -99,6 +99,9 @@ in "Slowest tests".
 
 ### One app start
 
+These are the numbers from before B686, which about halved them ("What B686
+changed" below).
+
 An app start is most of a small target. On CI's hosted runners, with four
 cores, the start of `shared_app()` took a median of 1.35 s over 358 starts, each
 in a process that starts one app (run 52867848495, 2026-12-31, B575ci). Three
@@ -288,6 +291,40 @@ now 61 percent of the cycle.
   anything. (True of the shared database. Not of the scratch databases: by
   2026-12-31 some fifty targets applied every migration to an empty one, many
   once for each test. See "What B686 changed".)
+
+## What B686 changed
+
+The suite had grown to 5,800 to 6,300 s of normalized test time over both
+passes. Measured on CI with `main` and the branch one after the other on the same
+six runners (run 53064877067, 2027-01-01), each shard on `main`'s scale:
+
+| Shard | `main` | With B686 |
+|---|---|---|
+| 1 | 993 s | 628 s |
+| 2 | 1,035 s | 595 s |
+| 3 | 1,074 s | 698 s |
+| 4 | 1,113 s | 687 s |
+| 5 | 1,015 s | 730 s |
+| 6 | 1,092 s | 730 s |
+| All | 6,321 s | 4,069 s |
+
+- **The app start.** The median process of a small target that still has an app of
+  its own takes 0.9 s, from 1.8 s. The fixture opens its connections when a test
+  asks for one, where it opened 25 first, and the dev profile optimizes the few
+  dependencies a start and a query spend their time in
+  ([docs/testing-ci.md](../testing-ci.md), "Dependencies optimized").
+- **Groups.** 105 small targets share eight apps
+  (`.config/ci-test-groups.txt`): 53 s over both passes, from 421 s.
+- **Migrated templates.** A test that needs a database of its own copies one that
+  holds every migration, or every migration up to the one it is about
+  (`migrated_db`). About fifty files applied them all again, often in each test.
+- **The expensive targets.** [docs/testing-ci.md](../testing-ci.md), "Writing a
+  test that costs little", lists what each spent its time on.
+
+A change that makes every target faster does not show in the normalized total by
+itself: a shard divides its times by how fast its runner looks against
+`.config/ci-test-weights.txt`, so the runner looks faster instead. The weights
+were measured again with this change for that reason.
 
 ## Failures that depend on how the suite is run
 
