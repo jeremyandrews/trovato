@@ -1,12 +1,18 @@
 //! Build account archives on disk and publish their bounded volumes through the file store.
 
 use crate::{
+    content::ItemService,
+    display::link_targets,
     file::FileStorage,
-    models::{Role, SiteConfig, User},
+    models::{Role, SiteConfig, User, tenant::DEFAULT_TENANT_ID},
+    permissions::PermissionService,
+    plugin::field_guards,
     services::{
         email::{EmailService, NewMail},
         session_registry::SessionRegistry,
     },
+    tap::UserContext,
+    tenant_scope,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,10 +20,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
+    collections::{HashMap, HashSet},
     io::{Seek, Write},
     sync::Arc,
 };
 use tokio_stream::StreamExt;
+use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -137,8 +145,154 @@ fn item_object(
     object
 }
 
+/// What a person may see of the fields their comments of one site and type hold
+/// beside a comment's own.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Viewable {
+    /// The fields.
+    fields: Vec<FieldDefinition>,
+    /// The items their links lead to that the person may open.
+    linked: HashSet<Uuid>,
+}
+
+/// What a person may see of the fields their comments hold, as
+/// [`viewable_fields`] decided it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ViewableFields {
+    /// By the site and the type of the comment.
+    by_type: HashMap<(Uuid, String), Viewable>,
+    /// Whether some of it could not be decided, and is not in `by_type`.
+    undecided: bool,
+}
+
+/// How many of the items links lead to are read and decided at a time.
+const LINKS_AT_ONCE: usize = 500;
+
+/// Those of the items the links in `fields` lead to, in the comments of `user` of
+/// the type `item_type` on `site`, that `viewer` may open.
+async fn linked_items(
+    pool: &PgPool,
+    items: &ItemService,
+    viewer: &UserContext,
+    (site, item_type): (Uuid, &str),
+    fields: &[FieldDefinition],
+) -> Result<HashSet<Uuid>> {
+    let links: Vec<&str> = link_targets::link_fields(fields).collect();
+    let mut linked = HashSet::new();
+    if links.is_empty() {
+        return Ok(linked);
+    }
+    let named: Vec<String> = sqlx::query_scalar(crate::models::comment::EXPORT_LINKS_SQL)
+        .bind(viewer.id)
+        .bind(site)
+        .bind(item_type)
+        .bind(links)
+        .fetch_all(pool)
+        .await
+        .context("failed to read what the links of comments lead to")?;
+    let named: Vec<Uuid> = named.iter().filter_map(|id| id.parse().ok()).collect();
+    for some in named.chunks(LINKS_AT_ONCE) {
+        let some = some.iter().copied().collect();
+        linked.extend(link_targets::try_viewable(items, viewer, &some).await?);
+    }
+    Ok(linked)
+}
+
+/// Decide what `user` may see of the fields their comments hold: once for each
+/// type, with their own roles on the site the comments are on, whoever asked for
+/// the export and whatever runs it. The items their links lead to are decided
+/// with them, [`LINKS_AT_ONCE`] at a time.
+///
+/// Asked right before the document is written, which reads the comments as they
+/// are then: what is decided earlier can be taken from the person before that.
+/// What cannot be decided is withheld and logged by name, and the document says
+/// that something was left out; so is everything while a plugin that guards fields
+/// is missing or does not answer ([`crate::plugin::field_guards`]).
+pub(crate) async fn viewable_fields(
+    pool: &PgPool,
+    items: Option<Arc<ItemService>>,
+    permissions: &PermissionService,
+    user: &User,
+) -> ViewableFields {
+    let mut viewable = ViewableFields::default();
+    let held =
+        sqlx::query_as::<_, (Uuid, String, Vec<String>)>(crate::models::comment::EXPORT_FIELDS_SQL)
+            .bind(user.id)
+            .bind(tenant_scope::tenant())
+            .fetch_all(pool)
+            .await;
+    let held = match held {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "the added fields of comments are left out of a data export");
+            viewable.undecided = true;
+            return viewable;
+        }
+    };
+    for (site, item_type, names) in held {
+        let decide = async {
+            let items = items.as_ref().context("no item service")?;
+            let viewer = permissions.user_context_fresh(user).await?;
+            let fields = items
+                .viewable_added_fields(&viewer, &item_type, &names)
+                .await?;
+            let linked = linked_items(pool, items, &viewer, (site, &item_type), &fields).await?;
+            anyhow::Ok((
+                Viewable { fields, linked },
+                items.hides_every_field(&viewer),
+            ))
+        };
+        let decide = field_guards::noting_failures(decide);
+        // A job over every site of a hosted install is in no site's scope.
+        let (decided, unanswered) =
+            if tenant_scope::current().is_none() && crate::background_fair::hosted() {
+                let scope = tenant_scope::Scope {
+                    tenant: site,
+                    network_host: site == DEFAULT_TENANT_ID,
+                };
+                tenant_scope::scope(scope, decide).await
+            } else {
+                decide.await
+            };
+        match decided {
+            Ok((fields, hidden)) => {
+                viewable.undecided |= hidden || unanswered;
+                viewable.by_type.insert((site, item_type), fields);
+            }
+            Err(e) => {
+                viewable.undecided = true;
+                tracing::error!(error = %e, user_id = %user.id, item_type, "the added fields of a comment type are left out of a data export");
+            }
+        }
+    }
+    viewable
+}
+
+/// What the comment `row` holds in the fields its type adds that are among
+/// `viewable`, a link to an item that is not left out as on the comment's page;
+/// `None` for nothing. A reference is the id stored, which a page's data give
+/// whether the item is shown or not.
+fn fields_shown(row: &Value, viewable: &ViewableFields) -> Option<Value> {
+    let site = row["tenant_id"].as_str()?.parse().ok()?;
+    let may = viewable
+        .by_type
+        .get(&(site, row["type"].as_str()?.to_string()))?;
+    let shown: serde_json::Map<String, Value> = row["fields"]
+        .as_object()?
+        .iter()
+        .filter(|(name, _)| may.fields.iter().any(|f| f.field_name == **name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut shown = Value::Object(shown);
+    link_targets::drop_hidden(&mut shown, &may.fields, &may.linked);
+    shown
+        .as_object()
+        .is_some_and(|shown| !shown.is_empty())
+        .then_some(shown)
+}
+
 /// Shape one authored comment as an ActivityStreams 2.0 `Note`.
-fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
+fn comment_object(row: &Value, base: &str, profile: &str, viewable: &ViewableFields) -> Value {
     let id = row["id"].as_str().unwrap_or_default();
     let item = row["item_id"].as_str().unwrap_or_default();
     let reply = match row["parent_id"].as_str() {
@@ -161,6 +315,11 @@ fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
     });
     if let Some(subject) = row["subject"].as_str().filter(|s| !s.is_empty()) {
         object["name"] = json!(subject);
+    }
+    // What the comment holds in the fields its type adds, whoever put it there:
+    // those the person may see. An item gives every field it stores.
+    if let Some(fields) = fields_shown(row, viewable) {
+        object["trovato:fields"] = fields;
     }
     object
 }
@@ -263,6 +422,7 @@ async fn add_rows_on_sites(
 }
 
 /// Write the version two document, fetching authored content one row at a time.
+/// `viewable` is what [`viewable_fields`] decided for `user`.
 /// With `fields_withheld` an account that is no administrator's gets its items
 /// without their fields: a plugin that guards fields is missing, and only it
 /// knows which of them its author may not read ([`crate::plugin::field_guards`]).
@@ -273,6 +433,7 @@ pub(crate) async fn write_document(
     base_url: &str,
     fields_withheld: bool,
     plugins: PluginData,
+    viewable: &ViewableFields,
     unavailable: &std::collections::HashSet<Uuid>,
     user: &User,
     out: &mut (impl Write + Send),
@@ -313,6 +474,10 @@ pub(crate) async fn write_document(
         "Content you only viewed: this site keeps no reading history.",
         "Session tokens and credential material.",
     ];
+    // Without the names of the fields, which nobody decided the person may know.
+    if viewable.undecided {
+        not_included.push("Some fields of your comments.");
+    }
     if fields_withheld {
         not_included.push(
             "The text and other fields of your content and your profile: they are unavailable at the moment. \
@@ -399,7 +564,7 @@ pub(crate) async fn write_document(
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
             } else if field == "comments" {
-                comment_object(&row, base, &profile)
+                comment_object(&row, base, &profile, viewable)
             } else {
                 row
             };
@@ -441,6 +606,8 @@ pub struct ArchiveWorker {
     pub dispatcher: Arc<crate::tap::TapDispatcher>,
     /// Host services a plugin's export call reaches.
     pub tap_services: crate::tap::RequestServices,
+    /// What the account of an archive may do, for the fields of its comments.
+    pub permissions: PermissionService,
 }
 
 impl ArchiveWorker {
@@ -724,6 +891,13 @@ impl ArchiveWorker {
         }
         drop(rows);
         let missing = unavailable.len() as i64;
+        // Decided now and not before the uploads were copied, which can take long:
+        // what is limited or unpublished meanwhile is not in the document. This
+        // takes a second connection while `conn` holds the attempt, briefly. That is
+        // no new kind of risk: the plugins asked above take theirs from the same
+        // pool, with the attempt held just so.
+        let items = self.tap_services.item_service();
+        let viewable = Box::pin(viewable_fields(&self.pool, items, &self.permissions, user)).await;
         let mut document = ZipWriter::new(tempfile::tempfile()?);
         document.start_file("export.json", deflate)?;
         Box::pin(write_document(
@@ -732,6 +906,7 @@ impl ArchiveWorker {
             &base,
             self.dispatcher.runtime().guard_missing_here(),
             plugins,
+            &viewable,
             &unavailable,
             user,
             &mut document,
@@ -839,4 +1014,38 @@ pub(crate) async fn queue_account_parts(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What nothing was decided about is withheld: another type's or site's
+    /// decision does not stand in for it.
+    #[test]
+    fn a_comment_whose_type_was_not_decided_gives_no_added_field() {
+        let site = Uuid::now_v7();
+        let row = json!({ "tenant_id": site, "type": "review", "fields": { "mood": "glad" } });
+        let mood = Viewable {
+            fields: vec![FieldDefinition::new(
+                "mood",
+                trovato_sdk::types::FieldType::TextLong,
+            )],
+            linked: HashSet::new(),
+        };
+        let decided = |site, name: &str| ViewableFields {
+            by_type: HashMap::from([((site, name.to_string()), mood.clone())]),
+            undecided: false,
+        };
+        for viewable in [
+            ViewableFields::default(),
+            decided(site, "comment"),
+            decided(Uuid::now_v7(), "review"),
+        ] {
+            let object = comment_object(&row, "", "", &viewable);
+            assert_eq!(object.get("trovato:fields"), None, "{viewable:?}");
+        }
+        let object = comment_object(&row, "", "", &decided(site, "review"));
+        assert_eq!(object["trovato:fields"], json!({ "mood": "glad" }));
+    }
 }

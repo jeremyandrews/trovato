@@ -150,6 +150,38 @@ pub(crate) async fn build(
         .await
 }
 
+/// The elements of `definition`'s fields alone, for a form that is not an
+/// item's own (a comment's), showing the values of `stored`, with a place for
+/// each value of `posted` on a form shown again: the widgets [`build`] gives the
+/// same fields. No media field is listed.
+pub(crate) async fn field_elements(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    definition: &ContentTypeDefinition,
+    modes: HashMap<String, FieldMode>,
+    stored: Option<&Value>,
+    posted: Option<&PostedForm>,
+) -> Vec<(String, FormElement)> {
+    let titles = reference_titles(state, user, definition, stored, posted, &modes).await;
+    let language = active_language(state, session).await;
+    let shown = posted
+        .map(|posted| shown(definition, stored, &modes, posted))
+        .unwrap_or_default();
+    FormBuilder::new(definition.clone())
+        .with_field_kinds(state.field_kinds().clone())
+        .with_permitted_formats(permitted_text_formats(user))
+        .with_reference_titles(titles)
+        .with_placeholders(record_reference_placeholders(state, definition, &language))
+        .with_default_placeholder(translate(state, "Search...", &language))
+        .with_owner_hint(translate(state, "Choose the owner first", &language))
+        .with_field_modes(modes)
+        .with_slots(posted.map(|p| slots(definition, p)).unwrap_or_default())
+        .with_shown(shown)
+        .with_posted(posted)
+        .build_fields(stored)
+}
+
 /// The controls for the fields of `content_type`, holding what `item` holds, as
 /// `user` may see and change them. `posted` is what [`build`] says of it. `modes` are
 /// the fields' modes when they were decided before. With them comes what the `Media`
@@ -170,16 +202,14 @@ pub(crate) async fn field_builder(
         Some(modes) => modes,
         None => super::item::field_modes_for(state, user, type_name, content_type, item).await,
     };
-    let titles = match item {
-        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
-        None => HashMap::new(),
-    };
+    let stored = item.map(|item| &item.fields);
+    let titles = reference_titles(state, user, content_type, stored, posted, &modes).await;
     let language = active_language(state, session).await;
     let mut media =
         super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
             .await?;
     let shown = posted
-        .map(|posted| shown(content_type, item, &modes, posted))
+        .map(|posted| shown(content_type, stored, &modes, posted))
         .unwrap_or_default();
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -197,7 +227,8 @@ pub(crate) async fn field_builder(
         .with_default_placeholder(translate(state, "Search...", &language))
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
-        .with_layout_access(user);
+        .with_layout_access(user)
+        .with_posted(posted);
     // A failure to read the limits leaves the size off the widget; the server
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
@@ -223,11 +254,11 @@ pub(crate) async fn field_builder(
 /// an editor reaches a field that another one opens.
 fn shown(
     content_type: &ContentTypeDefinition,
-    item: Option<&Item>,
+    stored: Option<&Value>,
     modes: &HashMap<String, FieldMode>,
     posted: &PostedForm,
 ) -> HashMap<String, bool> {
-    let stored = item.and_then(|i| i.fields.as_object());
+    let stored = stored.and_then(Value::as_object);
     let rendered: Vec<String> = content_type
         .fields
         .iter()
@@ -398,16 +429,21 @@ pub(crate) async fn render_preview(
 /// A `category_term` field points at a term, not an item, and shows the
 /// term's name: the editor may edit this item, which already holds it, and
 /// term names are what every term page shows. So does every tag a
-/// `CategoryReference` field holds.
+/// `CategoryReference` field holds. What `posted`, the submission the form is
+/// shown again for, names beside them has its title too, a term of a vocabulary
+/// this user may read as an item they may, as far as [`posted_ids`] goes. Items and
+/// terms are read in one batch each, however many there are.
 async fn reference_titles(
     state: &AppState,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
-    item: &Item,
+    stored: Option<&Value>,
+    posted: Option<&PostedForm>,
     modes: &HashMap<String, FieldMode>,
 ) -> HashMap<String, String> {
     let mut ids: Vec<Uuid> = Vec::new();
     let mut term_ids: Vec<Uuid> = Vec::new();
+    let mut sent_terms: Vec<Uuid> = Vec::new();
     for field in &content_type.fields {
         if modes.get(&field.field_name) == Some(&FieldMode::Hidden) {
             continue;
@@ -417,7 +453,13 @@ async fn reference_titles(
             FieldType::CategoryReference(_) => "category_term",
             _ => continue,
         };
-        let values: Vec<&Value> = match item.fields.get(&field.field_name) {
+        let sent = posted.map_or_else(Vec::new, |p| posted_ids(field, p));
+        if target == "category_term" {
+            sent_terms.extend(sent);
+        } else {
+            ids.extend(sent);
+        }
+        let values: Vec<&Value> = match stored.and_then(|s| s.get(&field.field_name)) {
             Some(Value::Array(values)) => values.iter().collect(),
             Some(value) => vec![value],
             None => Vec::new(),
@@ -435,30 +477,56 @@ async fn reference_titles(
     }
     ids.sort_unstable();
     ids.dedup();
-    term_ids.sort_unstable();
-    term_ids.dedup();
+    let mut all_terms = [term_ids.as_slice(), &sent_terms].concat();
+    all_terms.sort_unstable();
+    all_terms.dedup();
 
-    let mut titles = HashMap::new();
-    for id in term_ids {
-        if let Ok(Some(term)) = state.categories().get_tag(id).await {
-            titles.insert(term.id.to_string(), term.label);
-        }
-    }
+    let terms = crate::models::Tag::find_by_ids(state.db(), &all_terms)
+        .await
+        .unwrap_or_default();
+    let (mut terms, sent): (Vec<_>, Vec<_>) =
+        terms.into_iter().partition(|t| term_ids.contains(&t.id));
+    terms.extend(
+        crate::content::owned_vocabulary::visible_terms(state, user, sent, |t| &t.category_id)
+            .await
+            .unwrap_or_default(),
+    );
+    let mut titles: HashMap<String, String> = terms
+        .into_iter()
+        .map(|term| (term.id.to_string(), term.label))
+        .collect();
     let targets = Item::find_by_ids(state.db(), &ids)
         .await
         .unwrap_or_default();
-    for target in targets {
-        // Editing this item says nothing about reading the one it points at.
-        if state
-            .items()
-            .check_access(&target, "view", user)
-            .await
-            .unwrap_or(false)
-        {
+    // Editing this item says nothing about reading the one it points at.
+    let allowed = state.items().access_batch(&targets, "view", user).await;
+    for (target, allowed) in targets.into_iter().zip(allowed) {
+        if allowed {
             titles.insert(target.id.to_string(), target.title);
         }
     }
     titles
+}
+
+/// How many of the ids posted for a field that holds any number have their titles
+/// read: more than an editor adds to one form by hand. What is stored is not counted.
+const POSTED_TITLES: usize = 500;
+
+/// The ids `posted` names for `field`, each once and no more than the field may hold,
+/// or [`POSTED_TITLES`] where it holds any number.
+fn posted_ids(field: &trovato_sdk::types::FieldDefinition, posted: &PostedForm) -> Vec<Uuid> {
+    let most = usize::try_from(field.cardinality)
+        .ok()
+        .filter(|most| *most > 0)
+        .unwrap_or(POSTED_TITLES);
+    let mut seen = std::collections::HashSet::new();
+    posted
+        .values_of(&field.field_name)
+        .into_iter()
+        .filter_map(|id| id.trim().parse::<Uuid>().ok())
+        .filter(|id| seen.insert(*id))
+        .take(most)
+        .collect()
 }
 
 /// After `item` was saved published: a warning naming the media it holds that
@@ -940,6 +1008,9 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                 | ElementType::Markup { .. }
                 | ElementType::Hidden
                 | ElementType::Password => {}
+                ElementType::Checkboxes { .. } => {
+                    element.default_value = Some(serde_json::json!(posted.checkbox_values(name)));
+                }
                 // None selected posts nothing, which is what the user last saw.
                 // Those selected come first, in the order they were sent.
                 ElementType::Select {
@@ -1066,9 +1137,15 @@ fn add_another(
 ) -> crate::form::AjaxResponse {
     use crate::form::AjaxResponse;
 
+    // A comment form names its comment type apart: it opens no item's form.
+    let of_comment = form_state
+        .extra
+        .get(crate::content::comment_fields::COMMENT_TYPE_SETTING)
+        .and_then(Value::as_str);
     let Some(definition) = form_state
         .item_type
         .as_deref()
+        .or(of_comment)
         .and_then(|t| state.content_types().get(t))
         .and_then(|ct| {
             ct.fields
@@ -1116,6 +1193,8 @@ fn add_another(
         .widget(&definition, None, FieldMode::Editable);
     widget.title = None;
     widget.required = false;
+    // Named by the field's label, as those the form was drawn with.
+    let widget = widget.attribute("aria-labelledby", format!("label-{field}"));
     let name = format!("{field}[{count}]");
     let html = match state.theme().render_form_element_html(
         &name,
@@ -2219,9 +2298,37 @@ mod publishing_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // A failed unwrap is the test's failure.
 mod tests {
     use super::*;
     use trovato_sdk::types::FieldDefinition;
+
+    #[test]
+    fn the_ids_posted_are_read_once_and_no_more_than_the_field_holds() {
+        let posted = |many: u128| {
+            let ids = (0..many).flat_map(|n| [Uuid::from_u128(n + 1); 2]);
+            let ids = ids.enumerate();
+            PostedForm(
+                ids.map(|(n, id)| (format!("near[{n}]"), id.to_string()))
+                    .chain([("near[9999]".to_string(), "no id".to_string())])
+                    .collect(),
+            )
+        };
+        let read = |cardinality: i32, many: u128| {
+            let field = serde_json::from_value(serde_json::json!({
+                "field_name": "near", "field_type": { "RecordReference": "place" },
+                "label": "Near", "cardinality": cardinality,
+            }));
+            let ids = posted_ids(&field.unwrap(), &posted(many));
+            let first: Vec<Uuid> = (1..=ids.len() as u128).map(Uuid::from_u128).collect();
+            assert_eq!(ids, first, "each once, in order");
+            ids.len()
+        };
+        assert_eq!(read(-1, 3), 3);
+        assert_eq!(read(-1, 4000), POSTED_TITLES);
+        assert_eq!(read(3, 4000), 3);
+        assert_eq!(read(1, 2), 1);
+    }
 
     fn lists(names: &[&str]) -> ContentTypeDefinition {
         ContentTypeDefinition {
@@ -2262,5 +2369,8 @@ mod tests {
         let form = posted(&["a[3]", "b[3]", "c[3]", "d[3]"]);
         let slots = slots(&lists(&names), &form);
         assert_eq!(slots.values().sum::<usize>(), 4, "{slots:?}");
+        // A place no form has is past the values sent, the greatest there is too.
+        let far = posted(&["a[0]", &format!("a[{}]", usize::MAX)]);
+        assert_eq!(super::slots(&lists(&names), &far).get("a"), Some(&1));
     }
 }

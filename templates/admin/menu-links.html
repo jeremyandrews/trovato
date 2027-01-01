@@ -79,4 +79,92 @@
 {% else %}
 {{ list::empty(message=t(s="This menu has no links."), add_url="/admin/structure/menus/" ~ menu.name ~ "/add", add_label=t(s="Add the first one")) }}
 {% endif %}
+
+{% if entries or unused %}
+{#- What plugins put in this menu (menu::entries): no rows of the site, so each is
+    changed on a form of its own. -#}
+<section class="admin-card" id="plugin-entries" aria-labelledby="plugin-entries-heading">
+    <h2 id="plugin-entries-heading">{{ t(s="Entries from plugins") }}</h2>
+    {% if entries %}
+    <p>{{ t(s="Plugins put these in the menu. Override one to rename, move or hide it on this site. Who may open its page does not change.") }}</p>
+    {% if links_instead %}<p><strong>{{ t(s="Visitors see the links above and not these entries, because this menu has links of its own.") }}</strong></p>{% endif %}
+    <div class="table-scroll" role="region" aria-labelledby="plugin-entries-caption" tabindex="0">
+        <table class="table table--stack">
+            <caption id="plugin-entries-caption">{{ t(s="Entries plugins put in the {name} menu", name=menu.label) }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Title") }}</th>
+                    <th scope="col">{{ t(s="Path") }}</th>
+                    <th scope="col">{{ t(s="Under") }}</th>
+                    <th scope="col">{{ t(s="Weight") }}</th>
+                    <th scope="col">{{ t(s="Visibility") }}</th>
+                    <th scope="col">{{ t(s="Plugin") }}</th>
+                    <th scope="col" class="operations">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for entry in entries %}
+                <tr>
+                    <th scope="row">
+                        {%- for i in range(end=entry.depth) %}<span class="menu-tree__indent" aria-hidden="true">&nbsp;&nbsp;&nbsp;&nbsp;</span>{% endfor -%}
+                        {%- if entry.depth > 0 %}<span aria-hidden="true">&#8735;</span> {% endif -%}
+                        <span id="entry-{{ loop.index }}">{{ entry.title }}</span>
+                        {%- if entry.plugin_title %}<br><small>{{ t(s="The plugin says: {value}", value=entry.plugin_title) }}</small>{% endif -%}
+                    </th>
+                    <td><code>{{ entry.path }}</code></td>
+                    <td>
+                        {%- if entry.parent %}{{ entry.parent }}{% else %}{{ t(s="Top level") }}{% endif -%}
+                        {%- if entry.plugin_parent is string %}<br><small>{% if entry.plugin_parent %}{{ t(s="The plugin says: {value}", value=entry.plugin_parent) }}{% else %}{{ t(s="The plugin says: Top level") }}{% endif %}</small>{% endif -%}
+                    </td>
+                    <td>
+                        {{- entry.weight -}}
+                        {%- if entry.plugin_weight is number %}<br><small>{{ t(s="The plugin says: {value}", value=entry.plugin_weight) }}</small>{% endif -%}
+                    </td>
+                    <td>{% if entry.shown == "yes" %}{{ t(s="Shown") }}{% elif entry.shown == "no" %}{{ t(s="Hidden") }}{% else %}{{ t(s="Hidden with the entry above it") }}{% endif %}</td>
+                    <td>{{ entry.plugin }}</td>
+                    <td class="operations">
+                        {{ list::row_action(href=entry.href, text=t(s="Override", ctx="row action"), id="act-override-" ~ loop.index, row_id="entry-" ~ loop.index) }}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    {% if unused %}
+    <h3 id="unused-overrides-heading">{{ t(s="Overrides that are not used") }}</h3>
+    <p>{{ t(s="This site cannot change these entries now, for example because their plugin is off or gone. Each override counts again as soon as it can.") }}</p>
+    <div class="table-scroll" role="region" aria-labelledby="unused-overrides-heading" tabindex="0">
+        <table class="table table--stack">
+            <caption class="visually-hidden">{{ t(s="Overrides in the {name} menu that are not used", name=menu.label) }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Path") }}</th>
+                    <th scope="col">{{ t(s="Title") }}</th>
+                    <th scope="col">{{ t(s="Under") }}</th>
+                    <th scope="col">{{ t(s="Weight") }}</th>
+                    <th scope="col">{{ t(s="Visibility") }}</th>
+                    <th scope="col" class="operations">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in unused %}
+                <tr>
+                    <th scope="row" id="unused-{{ loop.index }}"><code>{{ row.path }}</code></th>
+                    <td>{% if row.says.title %}{{ row.says.title }}{% else %}&mdash;{% endif %}</td>
+                    <td>{% if row.says.parent is defined %}{% if row.says.parent %}<code>{{ row.says.parent }}</code>{% else %}{{ t(s="Top level") }}{% endif %}{% else %}&mdash;{% endif %}</td>
+                    <td>{% if row.says.weight is defined %}{{ row.says.weight }}{% else %}&mdash;{% endif %}</td>
+                    <td>{% if row.hides %}{{ t(s="Hidden") }}{% else %}&mdash;{% endif %}</td>
+                    <td class="operations">
+                        {{ list::delete_link(href=row.href, text=t(s="Remove", ctx="row action"), id="act-remove-" ~ loop.index, row_id="unused-" ~ loop.index) }}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+{% endif %}
 {% endblock content %}
+
