@@ -1010,8 +1010,8 @@ impl Alone<'_> {
 /// [`PerfSite::alone`], and settle its writes before letting go: a cleanup
 /// runs after the test's body, outside its turn, and a write there would
 /// otherwise bump a cache generation inside another test's measured visit.
-/// Every cleanup of a performance test goes through here: what a page reads
-/// through a cache (a site setting, a gather) is not always plain to see.
+/// For a cleanup that changes what a page reads through a cache, such as a site
+/// setting or a gather, which is not always plain to see.
 pub fn defer_cleanup_alone<F, Fut>(cleanup: F)
 where
     F: FnOnce() -> Fut + Send + 'static,

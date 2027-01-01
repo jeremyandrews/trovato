@@ -76,6 +76,37 @@ pub async fn migrated_scratch_file_copy(label: &str) -> trovato_test_utils::Scra
 ///
 /// As [`migrated_scratch_db`], or when no migration is named so.
 pub async fn scratch_db_migrated_before(label: &str, first: &str) -> trovato_test_utils::ScratchDb {
+    // One lock, and so one connection, for each template this process uses, and
+    // one reading of the migrations.
+    type Name = std::sync::Arc<tokio::sync::OnceCell<String>>;
+    static BEFORE: std::sync::Mutex<std::collections::BTreeMap<String, Name>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let run = migrated_run().await;
+    let name = BEFORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(first.to_string())
+        .or_default()
+        .clone();
+    let template = name
+        .get_or_init(|| async {
+            let migrator = migrations_before(first).await;
+            let key = format!("before_{}", hash_of(&migrator));
+            trovato_test_utils::standing_template(run, &key, |pool| async move {
+                migrator
+                    .run(&pool)
+                    .await
+                    .expect("migrate the template database");
+            })
+            .await
+        })
+        .await;
+    trovato_test_utils::ScratchDb::create_from_template(&run.scratch_label(label), template).await
+}
+
+/// The kernel migrations that sort before the one whose file name has `first`
+/// in it.
+async fn migrations_before(first: &str) -> sqlx::migrate::Migrator {
     let mut migrator = migrations_on_disk().await;
     let limit = migrator
         .migrations
@@ -89,29 +120,7 @@ pub async fn scratch_db_migrated_before(label: &str, first: &str) -> trovato_tes
         .filter(|m| m.version < limit)
         .cloned()
         .collect();
-    // One lock, and so one connection, for each template this process uses.
-    type Name = std::sync::Arc<tokio::sync::OnceCell<String>>;
-    static BEFORE: std::sync::Mutex<std::collections::BTreeMap<String, Name>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let run = migrated_run().await;
-    let key = format!("before_{}", hash_of(&migrator));
-    let name = BEFORE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(key.clone())
-        .or_default()
-        .clone();
-    let template = name
-        .get_or_init(|| {
-            trovato_test_utils::standing_template(run, &key, |pool| async move {
-                migrator
-                    .run(&pool)
-                    .await
-                    .expect("migrate the template database");
-            })
-        })
-        .await;
-    trovato_test_utils::ScratchDb::create_from_template(&run.scratch_label(label), template).await
+    migrator
 }
 
 async fn migrated_run() -> &'static trovato_test_utils::ScratchRun {
