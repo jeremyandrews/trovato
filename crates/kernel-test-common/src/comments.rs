@@ -76,6 +76,7 @@ impl<'a> Seed<'a> {
             &ImportedComment {
                 id: self.id,
                 host_id: self.item,
+                item_type: trovato_kernel::content::comment_kind::COMMENT_TYPE,
                 parent_id: self.parent,
                 author_id: self.author,
                 title: self.subject,

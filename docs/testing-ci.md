@@ -836,6 +836,27 @@ their slot. The incremental data also added 13 GiB to `target/`, which the
 slot script deletes whole over 40 GiB. It would be worth another look if a
 slot were ever tied to a branch.
 
+**A cold slot does not reliably fit the job's 21 minutes.** Measured on
+2027-01-01 from empty target directories, the same sources one build after the
+other on a runner that shared its machine, in both orders (B686):
+
+| Run | Dev profile | Plugins | Integration build | CPU |
+|---|---|---|---|---|
+| 53110312728, first | Before B686 | 49 s | 894 s | 4613 s |
+| 53110312728, second | With the crates B686 optimizes | 51 s | 991 s | 4930 s |
+| 53086527769, first | With the crates B686 optimizes | 100 s | 1144 s | 5438 s |
+| 53086527769, second | Before B686 | 58 s | 1001 s | 5371 s |
+
+The claim, the pack and the upload are about 170 s more, so a cold job took 18.5
+to 20.5 minutes before B686 and 20 to 23.5 with it: some do not fit. Two pairs
+cannot say how much of the difference is B686's. On a machine with 32 cores the
+integration build took 1331 and 1418 s of CPU time with the profile before, and
+1350, 1353 and 1455 s with this one: 1% more on average, where the same sources
+differ by 7% from one build to the next. Optimizing the two `sqlx` crates at level
+1 instead of 3 saved nothing (1373 and 1402 s). What would end it is a slot that
+never starts empty, such as one seeded from another slot's `target/`, and that is
+the runner image's `claim-slot.sh`, not this repository's.
+
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull
 request that added the routing (S25d) removes the path altogether.
@@ -1105,6 +1126,10 @@ A target may join when every test in it:
   else: no whole listing, no count of statements, events or log lines;
 - changes no setting, plugin, language or default role that another test reads,
   no environment variable, and installs no process wide logger;
+- spends no rate limit it shares: a request that is counted by address or by
+  account comes from an address (`common::test_ip_for`) or an account
+  (`common::username`) of its own, since thirty runs of a group fit into a minute
+  and ten confirmations a minute are let through from one address;
 - runs no cron and no queue, and does not depend on what a shared cache holds:
   a neighbour may fill it or empty it at any time. A test may drop a cache whose
   next reader only fills it again, as `gather_permission_test` does with the
@@ -1172,6 +1197,17 @@ surplus; divide it by what a second of weight takes under instrumentation
 offset, 0.46 in December 2026, as the weights count two passes and Coverage
 runs one).
 
+### The database of a CI job
+
+`scripts/ci-database-role.sh` makes the tests' role. In the jobs that run the
+integration targets (Test, Coverage, Flake hunt and Flake gate), whose step sets
+`CI_DATABASE_TUNING`, it also turns off what only matters to a server that has to
+survive a power cut (`fsync`, `synchronous_commit`, `full_page_writes`) and just
+in time compiling (`jit`), which spends 200 ms on a query of 5 ms when a
+neighbour's rows make a table look large (B686). A CI database lives as long as
+its job. Neither changes a plan or an answer, and no test of what survives a crash
+exists that could miss them. Every other job keeps the server's own settings.
+
 ### The shared fixture is a library
 
 Every integration target is its own test binary, and every binary compiles
@@ -1196,8 +1232,8 @@ the kernel library instead of building beside it. That step went from about
 ### Four tests at a time inside a target
 
 `scripts/ci-test-shard.sh` sets `RUST_TEST_THREADS=4`, the runner's core
-count. Every `TestApp` opens a pool of up to 25 connections against a Postgres
-allowing 100, and with more threads the busiest targets (`config_storage_test`)
+count. Every `TestApp` has a pool of up to 25 connections, opened as its tests ask
+for them (B686), against a Postgres allowing 100, and with more threads the busiest targets (`config_storage_test`)
 time out waiting for one. Set the variable to run more or fewer.
 
 Tests that share site-wide state take a `static` lock, and two things about
@@ -1246,7 +1282,9 @@ against itself.
 `opt-level = 3` in the dev profile. Most of a test's CPU is in those two, and
 this cuts it about three times. Optimizing every dependency cuts it further but
 triples a cold dependency build in CI; the comment there has the numbers. The
-workspace's own crates still build unoptimized.
+workspace's own crates still build unoptimized. So are the template parser's look
+at the stack, what a connection to PostgreSQL computes to prove its password and
+SHA-256 (B686): a start of the app is mostly those.
 
 Build tests, Unit tests and Doc tests also build with line tables instead
 of full debug info (`CARGO_PROFILE_DEV_DEBUG`): backtraces keep their files
@@ -1854,6 +1892,59 @@ How each one measures:
   B318, B468) failed drift, on targets whose weights were stale or whose
   runner was slow. [The measurement](design/ci-time-2026-12.md) has the
   runs, the replay and why the time grew.
+
+### Writing a test that costs little
+
+Almost every test that made the suite slow was written with care and passed its
+30 s line. What it cost came from its setup, not from what it checks. In the
+order to ask:
+
+1. **Does it need an app?** A rule that can be tested as a function belongs in a
+   unit test, which starts nothing.
+2. **Use the shared app.** `common::shared_app()` inside `common::run_test`. An
+   app of a test's own (`TestApp::new`, `with_config`, `for_site`) is a second
+   start; build one only for a setting that is read at start, and then one for
+   all the tests of the file that need the same setting.
+3. **Join a group.** A small target that meets the rules of
+   [Groups of small targets](#groups-of-small-targets) gets a line in
+   `.config/ci-test-groups.txt` in the pull request that adds it. Alone, most of
+   its time is the start of its app.
+4. **A database of your own is a copy, not a migration.**
+   `common::migrated_db::migrated_scratch_db("label")` copies a migrated
+   template that exists once per server; `ScratchDb::create` followed by
+   `run_migrations` applies every migration again. A test of one migration takes
+   `scratch_db_migrated_before("label", "name_of_the_migration")`, which copies
+   the database as it was just before it. Run the migrations by hand only when
+   running them is what the test checks.
+5. **Seed as few rows as still prove it, and seed them once.** Where a plan or
+   a limit needs many rows, find the number where the test starts to fail for
+   the wrong reason and stay a few times above it. When several tests need the
+   same rows, or indexes built over them, put them in one template and copy it
+   (`Fixture` in `field_index_test.rs`).
+6. **Wait for a fact, not for a time.** Ask whether the thing has happened
+   instead of sleeping until it must have. `common::settle_cache_generations()`
+   sleeps 750 ms each time, because it waits for other servers; a test that only
+   reads through its own app usually needs no wait, since a write clears the
+   cache of its own server before it returns.
+7. **Send independent requests side by side.** Hundreds of requests, commands or
+   timeouts that do not depend on each other need not queue. Keep in order what
+   has an order, and assert that every one of them was sent.
+
+Before a test is made cheaper, break the code it guards and see it fail, then do
+the same with the cheaper version. A test that got faster because it no longer
+looks is the one thing worse than a slow one.
+
+What made the most expensive targets slow, when B686 went through them:
+
+| Target | What its time went on | What it does now |
+| --- | --- | --- |
+| `group_conversation_plan_test` | A seed of 100,000 conversations, for two query plans | 20,000 conversations, where both plans still turn to a sequential scan without their indexes |
+| `permission_route_walk_test` | Every write route asked one after another, and 750 ms of sleep around each grant | Four requests at a time, and it asks whether the grant is in force |
+| `performance_test` | 750 ms of sleep before each measured page, and cleanups that changed the site under its neighbours | The fixture waits for the watcher's next two looks, with the watcher looking more often, and a cleanup takes the site to itself |
+| `field_index_test` | Every test built the same indexes over the same 12,000 items | Templates with the indexes built, and 1,200 items where no plan is read |
+| `site_audit_test` | Fourteen runs of the `trovato` program, one after another, each ending with a wait of a second | The next starts once the one before has recorded its change, and so during that wait |
+| `redis_stuck_test` | Real five second timeouts, waited out one test at a time | The same timeouts, waited out together |
+| `tag_move_test`, `tile_move_test`, `comment_move_test`, `menu_move_test` and about forty more | Every migration applied to an empty database, for each test | A copy of a template |
 
 ### What the gates measure since B575a, and why it is stable
 

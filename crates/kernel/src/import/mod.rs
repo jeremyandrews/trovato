@@ -192,6 +192,8 @@ pub(crate) struct Run<'a> {
     /// The moderation workflow of each type a record has named, `None` for a
     /// type that is not moderated.
     pub(crate) workflows: HashMap<String, Option<crate::content::moderation::ModerationWorkflow>>,
+    /// The comment type of each content type a comment record has met.
+    pub(crate) comment_types: HashMap<String, String>,
     /// The text formats a record may name ([`allowed_formats`]): every one
     /// the site has, or with `--as` those the person may use.
     pub(crate) formats: Vec<String>,
@@ -404,6 +406,7 @@ pub(crate) async fn import_from<R: BufRead>(
         formats,
         mover,
         workflows: HashMap::new(),
+        comment_types: HashMap::new(),
         tenant: crate::tenant_scope::write_tenant(),
         security_events: Vec::new(),
         role_grants: Vec::new(),

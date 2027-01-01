@@ -636,9 +636,15 @@ pub(crate) const MANY: usize = 1_000;
 
 /// Tell the planner of the `stored` links of a set, when they are many, for the
 /// statements that follow: it plans for the few there were before otherwise.
+///
+/// Only a hint, so it never waits: `SKIP_LOCKED` leaves the statistics as they
+/// are while another session holds the table's `ANALYZE` lock. The caller's
+/// transaction is open, and a `DROP INDEX CONCURRENTLY` or `CREATE INDEX
+/// CONCURRENTLY` of `item` holding that lock waits for it to end: waiting here
+/// would be a deadlock.
 pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
     if stored >= MANY {
-        sqlx::query("ANALYZE item")
+        sqlx::query("ANALYZE (SKIP_LOCKED) item")
             .execute(conn)
             .await
             .context("failed to count the links stored")?;

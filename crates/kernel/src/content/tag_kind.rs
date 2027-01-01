@@ -84,6 +84,42 @@ pub const SLUG: &str = "slug";
 /// The field naming the tag's parents.
 pub const PARENT: &str = "parent";
 
+/// A tag's own fields, which every tag type has and the tag's values hold:
+/// any other field of its type is one a site added.
+pub const OWN_FIELDS: [&str; 4] = [DESCRIPTION, WEIGHT, SLUG, PARENT];
+
+/// The fields of `fields` beyond a tag's own ([`OWN_FIELDS`]): the ones a
+/// site's tag type added, as stored.
+pub fn extra_fields(fields: &Value) -> serde_json::Map<String, Value> {
+    fields
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter(|(name, _)| !OWN_FIELDS.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write `extra` into `fields`: each field it names beyond a tag's own set
+/// to its value, or removed where the value is null; every other field as it
+/// is. A tag's own field in `extra` is left out.
+fn put_extra_fields(fields: &mut Value, extra: &serde_json::Map<String, Value>) {
+    if let Some(map) = fields.as_object_mut() {
+        for (name, value) in extra {
+            if OWN_FIELDS.contains(&name.as_str()) {
+                continue;
+            }
+            if value.is_null() {
+                map.remove(name);
+            } else {
+                map.insert(name.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// The unique index that keeps a slug to one tag of a category on a site.
 pub const SLUG_INDEX: &str = "idx_item_tag_slug";
 
@@ -133,6 +169,10 @@ pub struct NewTag {
     /// plugin owns: what `tap_vocabulary_owner_access` resolves to the
     /// category's owner, as on that route. `None` asks with the stored owner id.
     pub owner_key: Option<String>,
+    /// The values of the fields its tag type has beyond a tag's own
+    /// ([`OWN_FIELDS`]), by field name, as an item stores them. A tag's own
+    /// field named here is left out: the members above hold those.
+    pub fields: serde_json::Map<String, Value>,
 }
 
 /// An edit of a tag: what is `None` stays as it is, as for a tag of
@@ -151,6 +191,10 @@ pub struct TagChange {
     pub parent_ids: Option<Vec<Uuid>>,
     /// The owner route's key, as [`NewTag::owner_key`].
     pub owner_key: Option<String>,
+    /// The fields of its tag type beyond a tag's own ([`OWN_FIELDS`]) that
+    /// change: each one named is set, or removed where its value is null;
+    /// one not named stays as stored. `None` changes none.
+    pub fields: Option<serde_json::Map<String, Value>>,
 }
 
 /// A tag item, with the values a tag of `category_tag` has.
@@ -728,6 +772,9 @@ fn edited_fields(stored: &Value, change: &TagChange) -> Value {
             map.insert(DESCRIPTION.to_string(), description);
         }
     }
+    if let Some(extra) = &change.fields {
+        put_extra_fields(&mut fields, extra);
+    }
     fields
 }
 
@@ -1107,12 +1154,13 @@ pub(crate) async fn create_kernel_tag(
         }
         .into());
     };
-    let fields = fields_of(
+    let mut fields = fields_of(
         new.description.as_deref(),
         new.slug.as_deref(),
         new.weight.unwrap_or(0),
         &new.parent_ids,
     );
+    put_extra_fields(&mut fields, &new.fields);
     insert_tag_item(
         pool,
         id,
@@ -1314,6 +1362,20 @@ impl ItemService {
         .await
         .context("failed to read the category's tag type")?;
         Ok(Some((category, tag_type)))
+    }
+
+    /// The tag type of `category` as this request's site reads it, the type
+    /// its tags are made of; `None` for a category the site does not see and
+    /// for the workflow stages.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn tag_type_of(&self, category: &str) -> Result<Option<String>> {
+        Ok(self
+            .tag_category(category)
+            .await?
+            .map(|(_, tag_type)| tag_type))
     }
 
     /// The category of the tag item `id` on this request's site; `None` for
@@ -1566,6 +1628,13 @@ impl ItemService {
             new.weight.unwrap_or(0),
             &new.parent_ids,
         );
+        put_extra_fields(&mut fields, &new.fields);
+        if !new.fields.is_empty() {
+            // A field of the type `user` may not edit is not theirs to set.
+            let extra = Value::Object(new.fields.clone());
+            self.gate_field_writes_for(user, &tag_type, Some(&extra), None, None)
+                .await?;
+        }
         let (refs, _, _, kind) = self
             .checked_file_references(
                 &tag_type,
@@ -1692,6 +1761,39 @@ impl ItemService {
             return Err(TagRefused::Denied.into());
         }
         let label = change.label.clone().unwrap_or_else(|| item.title.clone());
+        // The fields its type added that `user` may not edit stay as stored,
+        // as for every item: a change to one is refused.
+        let gated;
+        let change = match &change.fields {
+            Some(extra) => {
+                let mut proposed = item.fields.clone();
+                put_extra_fields(&mut proposed, extra);
+                // Decided with the groups holding the tag, as its form was.
+                let block = self.field_access_block(item.id, user).await;
+                let kept = self
+                    .gate_field_writes_for(
+                        user,
+                        &item.item_type,
+                        Some(&proposed),
+                        Some(&item.fields),
+                        block.as_ref(),
+                    )
+                    .await?
+                    .unwrap_or(proposed);
+                // What the gate kept of each field named: one it copied back
+                // is written as stored, one removed stays removed.
+                let named = extra
+                    .keys()
+                    .map(|name| (name.clone(), kept.get(name).cloned().unwrap_or(Value::Null)))
+                    .collect();
+                gated = TagChange {
+                    fields: Some(named),
+                    ..change.clone()
+                };
+                &gated
+            }
+            None => change,
+        };
         // The change, made of whichever stored fields it is written over: the
         // ones read here, or the locked row's when another write came between.
         let edited = |stored: &Value| edited_fields(stored, change);
@@ -1779,13 +1881,15 @@ impl ItemService {
         if !self.may_tag(&item, "update", None, user).await? {
             return Err(TagRefused::Denied.into());
         }
+        // Decided with the groups holding the tag, as every item edit is.
+        let block = self.field_access_block(item.id, user).await;
         let submitted = self
             .gate_field_writes_for(
                 user,
                 &item.item_type,
                 input.fields.as_ref(),
                 Some(&item.fields),
-                None,
+                block.as_ref(),
             )
             .await?;
         let title = input.title.unwrap_or_else(|| item.title.clone());

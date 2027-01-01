@@ -57,8 +57,7 @@ fn shipped_plugins() -> Vec<String> {
 #[test]
 fn the_catalogue_files_are_what_a_fresh_install_holds() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg57s4_shipped").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("bg57s4_shipped").await;
         // Installed as `trovato install` and the install form install a site:
         // that step ships a definition too (the `page` body's editor).
         assert!(

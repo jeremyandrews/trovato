@@ -79,9 +79,8 @@ const EPOCH_FIELD: &str = "_epoch";
 const SEQ_FIELD: &str = "_scoped_seq";
 
 /// The most distinct sites of one kind a watcher clears one by one in a poll;
-/// past it the whole kind goes. Each site's clear leaves a pending predicate
-/// in the cache that every read must pass until the cache has swept it, so
-/// the number bounds that work.
+/// past it the whole kind goes. Each site's clear reads the whole cache once,
+/// so the number bounds that work.
 const SCOPED_COLLAPSE: usize = 32;
 
 /// The most owed per site bumps one poll sends; past it they are sent as
@@ -976,7 +975,7 @@ impl Generations {
                     }
                 }
                 // Many sites of one kind in one poll: the whole kind, which
-                // leaves no pending predicate behind in the cache.
+                // does not read the cache once for each.
                 let mut sites: HashMap<CacheKind, HashSet<Uuid>> = HashMap::new();
                 for (kind, tenant) in &current.scoped {
                     sites.entry(*kind).or_default().insert(*tenant);

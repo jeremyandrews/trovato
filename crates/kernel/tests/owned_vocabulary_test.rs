@@ -842,10 +842,7 @@ async fn an_owned_vocabulary_round_trips_through_config() {
         path
     };
 
-    let db = trovato_test_utils::ScratchDb::create("b108_owned_out").await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate");
+    let db = common::migrated_db::migrated_scratch_db("b108_owned_out").await;
     let id = "club_boats";
     sqlx::query(
         "INSERT INTO category (id, label, owner_type, owner_id) VALUES ($1, 'Boats', 'club', 'club-7')",
@@ -872,10 +869,7 @@ async fn an_owned_vocabulary_round_trips_through_config() {
         "a site-wide vocabulary exports as before"
     );
 
-    let fresh = trovato_test_utils::ScratchDb::create("b108_owned_in").await;
-    trovato_kernel::db::run_migrations(fresh.pool())
-        .await
-        .expect("migrate");
+    let fresh = common::migrated_db::migrated_scratch_db("b108_owned_in").await;
     import_config(
         &DirectConfigStorage::new(fresh.pool().clone()),
         fresh.pool(),

@@ -32,6 +32,11 @@ fn quote_ident(name: &str) -> String {
 /// connection as long as the thread, which waits forever. Returns once the
 /// lock is held.
 fn hold_while_running(server_url: &str, name: &str) {
+    hold_lock_while_running(server_url, name, "pg_advisory_lock");
+}
+
+/// [`hold_while_running`] with the lock function `take`.
+fn hold_lock_while_running(server_url: &str, name: &str, take: &'static str) {
     let url = format!("{server_url}/postgres");
     let name = name.to_string();
     let (held, wait) = std::sync::mpsc::channel();
@@ -44,7 +49,7 @@ fn hold_while_running(server_url: &str, name: &str) {
             let mut conn = PgConnection::connect(&url)
                 .await
                 .expect("connect to hold the template lock");
-            sqlx::query("SELECT pg_advisory_lock($1, hashtext($2))")
+            sqlx::query(AssertSqlSafe(format!("SELECT {take}($1, hashtext($2))")))
                 .bind(TEMPLATE_LOCK_CLASS)
                 .bind(&name)
                 .execute(&mut conn)
@@ -55,7 +60,7 @@ fn hold_while_running(server_url: &str, name: &str) {
             drop(conn);
         });
     });
-    wait.recv().expect("the template lock was not taken");
+    blocking(|| wait.recv()).expect("the template lock was not taken");
 }
 
 /// The scratch databases to drop when this process exits.
@@ -225,6 +230,149 @@ impl ScratchRun {
     pub fn scratch_label(&self, label: &str) -> String {
         let cut = label.floor_char_boundary(RUN_LABEL_MAX);
         format!("{}_{}", self.tag, &label[..cut])
+    }
+}
+
+/// What the name of a standing template starts with; its key follows.
+const STANDING_PREFIX: &str = "trovato_standing_";
+
+/// What the comment on a standing template starts with; the time it was made, in
+/// seconds since 1970, follows. Only a database that says so is ever dropped, so
+/// one that somebody else named alike stays.
+const STANDING_MARK: &str = "trovato standing template, made ";
+
+/// How long a standing template that no process uses is kept.
+const STANDING_KEPT_SECS: i64 = 24 * 60 * 60;
+
+/// The name of the template `key`, for [`ScratchDb::create_from_template`]:
+/// built by the first process on this server that asks for it, and then used by
+/// every later one.
+///
+/// For a database that depends on nothing but its key, which names what it was
+/// built from (a hash of the migrations): a CI shard runs some hundred test
+/// processes against one server, and each used to build its own (B686). `build`
+/// fills the empty database it is given. Two processes that ask at once take
+/// turns, and a build that failed or was killed leaves nothing under the
+/// template's name: the database gets it only once it is complete.
+///
+/// A process holds a shared lock on each template it uses. Whoever builds one
+/// drops those made more than a day ago that nobody holds, and no database that
+/// was not made here, whatever its name.
+///
+/// # Panics
+///
+/// If `DATABASE_URL` is unset, the server cannot be reached, or `build` panics.
+pub async fn standing_template<F, Fut>(run: &ScratchRun, key: &str, build: F) -> String
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let name = format!("{STANDING_PREFIX}{key}");
+    assert!(name.len() <= 63, "{name} is longer than a database's name");
+    let database_url = crate::env::database_url();
+    let without_query = database_url
+        .split_once('?')
+        .map_or(database_url.as_str(), |(base, _)| base);
+    let (server_url, _) = without_query
+        .rsplit_once('/')
+        .expect("DATABASE_URL must include a database name");
+    // Before the look whether it exists, so nobody drops it in between.
+    hold_lock_while_running(server_url, &name, "pg_advisory_lock_shared");
+    let mut admin = PgConnection::connect(&format!("{server_url}/postgres"))
+        .await
+        .expect("failed to connect to the postgres maintenance database");
+    if database_exists(&mut admin, &name).await {
+        return name;
+    }
+    // One builder at a time; the lock goes with the connection.
+    sqlx::query("SELECT pg_advisory_lock($1, hashtext($2))")
+        .bind(TEMPLATE_LOCK_CLASS)
+        .bind(format!("build {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("wait for another builder of the template");
+    if database_exists(&mut admin, &name).await {
+        return name;
+    }
+    drop_old_standing(&mut admin, &format!("{server_url}/postgres")).await;
+    let mut db = ScratchDb::create(&run.scratch_label("standing")).await;
+    build(db.pool().clone()).await;
+    if let Some(pool) = db.pool.take() {
+        // Postgres renames and copies only a database nobody is connected to.
+        pool.close().await;
+    }
+    for sql in [
+        // That it is one, and when it was made, for `drop_old_standing`.
+        format!(
+            "COMMENT ON DATABASE {} IS '{STANDING_MARK}{}'",
+            quote_ident(&db.name),
+            unix_now()
+        ),
+        format!(
+            "ALTER DATABASE {} RENAME TO {}",
+            quote_ident(&db.name),
+            quote_ident(&name)
+        ),
+    ] {
+        admin
+            .execute(AssertSqlSafe(sql))
+            .await
+            .unwrap_or_else(|e| panic!("failed to keep {name}: {e}"));
+    }
+    // `Drop` does nothing for a database whose name has been taken.
+    db.name.clear();
+    name
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+async fn database_exists(admin: &mut PgConnection, name: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        .bind(name)
+        .fetch_one(admin)
+        .await
+        .expect("look for the template")
+}
+
+/// Drop the standing templates older than [`STANDING_KEPT_SECS`] that no
+/// process holds. A database without [`STANDING_MARK`] is not ours to drop.
+async fn drop_old_standing(admin: &mut PgConnection, maintenance_url: &str) {
+    let old: Vec<String> = sqlx::query_scalar(
+        "SELECT d.datname::text FROM pg_database d \
+         WHERE starts_with(d.datname, $1) \
+         AND substring(shobj_description(d.oid, 'pg_database') \
+                       FROM '^' || $3 || '([0-9]{1,18})$')::bigint < $2",
+    )
+    .bind(STANDING_PREFIX)
+    .bind(unix_now() - STANDING_KEPT_SECS)
+    .bind(STANDING_MARK)
+    .fetch_all(&mut *admin)
+    .await
+    .expect("list the standing templates");
+    for name in old {
+        // Exclusive while it is dropped: refused when a process uses it, and a
+        // process that comes for it meanwhile waits and then builds its own.
+        let Ok(mut conn) = PgConnection::connect(maintenance_url).await else {
+            return;
+        };
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, hashtext($2))")
+            .bind(TEMPLATE_LOCK_CLASS)
+            .bind(&name)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap_or(false);
+        if free {
+            let _ = conn
+                .execute(AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {}",
+                    quote_ident(&name)
+                )))
+                .await;
+        }
     }
 }
 
@@ -512,7 +660,26 @@ impl Drop for ScratchDb {
         // test's runtime, where `Runtime::block_on` panics, and dropping a
         // database is work that has to be awaited. Joined, so the database is
         // gone before the test function returns.
-        let _ = std::thread::spawn(move || drop_database_blocking(&server_url, &name)).join();
+        let dropping = std::thread::spawn(move || drop_database_blocking(&server_url, &name));
+        let _ = blocking(|| dropping.join());
+    }
+}
+
+/// Run `wait`, which blocks this thread, without stopping the tests beside this
+/// one.
+///
+/// On a worker of a shared runtime the other tasks, and the sockets, are handed
+/// to another worker first. Otherwise a neighbour can be stopped halfway through
+/// signing in to the server, and `DROP DATABASE` waits for every session that is
+/// signing in: each then waits for the other, until the server gives up on the
+/// sign in after a minute.
+fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
     }
 }
 
@@ -524,6 +691,28 @@ mod tests {
     fn an_identifier_is_quoted_and_its_quotes_doubled() {
         assert_eq!(quote_ident("trovato_x_1"), r#""trovato_x_1""#);
         assert_eq!(quote_ident(r#"a" OR "b"#), r#""a"" OR ""b""#);
+    }
+
+    /// The one worker waits for what only another task of the runtime can bring.
+    #[test]
+    fn a_wait_on_a_worker_lets_the_other_tasks_go_on() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let (started, start) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            start.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            send.send("brought").unwrap();
+        });
+        let waits = runtime.spawn(async move {
+            started.send(()).unwrap();
+            super::blocking(|| receive.recv_timeout(std::time::Duration::from_secs(10)))
+        });
+        assert_eq!(runtime.block_on(waits).unwrap(), Ok("brought"));
     }
 
     /// A name Postgres would cut loses the end of its id, and one cut inside a

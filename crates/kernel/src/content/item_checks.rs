@@ -23,6 +23,7 @@
 //! locked row, so two concurrent saves, one clearing `title` and one clearing
 //! `body`, cannot both pass "at least one of title, body".
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -122,10 +123,22 @@ pub struct Titles<'a> {
     pub stored_status: Option<i16>,
 }
 
+/// `fields` without `names`.
+pub(crate) fn without<'a>(fields: &'a Value, names: &[String]) -> Cow<'a, Value> {
+    let mut fields = Cow::Borrowed(fields);
+    if !names.is_empty()
+        && let Some(map) = fields.to_mut().as_object_mut()
+    {
+        map.retain(|name, _| !names.contains(name));
+    }
+    fields
+}
+
 /// The rule checks of [`check_write`] ([`rules::check`]): `fields`,
 /// `titles.input` and `titles.status` are what the write stores, `previous`,
 /// `titles.stored` and `titles.stored_status` the item as stored (`None` on
-/// a create).
+/// a create). A stored value of [`TypeRules::unseen`] counts as missing, and so does
+/// one of [`TypeRules::kept`] in the write.
 fn check_rules(
     type_rules: &TypeRules,
     definitions: &[FieldDefinition],
@@ -133,7 +146,9 @@ fn check_rules(
     previous: Option<&Value>,
     titles: Titles<'_>,
 ) -> Vec<FieldValueError> {
-    let stored = previous.map(|fields| Values {
+    let given = without(fields, &type_rules.kept);
+    let held = previous.map(|fields| without(fields, &type_rules.unseen));
+    let stored = held.as_deref().map(|fields| Values {
         title: titles.stored.unwrap_or(titles.input),
         fields,
         status: titles.stored_status.or(titles.status),
@@ -143,7 +158,7 @@ fn check_rules(
         definitions,
         Values {
             title: titles.input,
-            fields,
+            fields: &given,
             status: titles.status,
         },
         stored,
@@ -158,6 +173,14 @@ pub(crate) enum LinkTargets<'a> {
     /// must be one this writer may view (`ItemService` decides that part). `None`
     /// for a comment written from a subject and a body, which name no media.
     Now(Option<&'a crate::tap::UserContext>),
+    /// As `Now`, for a comment, with the fields this writer sent: a stored link they
+    /// are not shown is judged as missing, and one they sent as new; and with the links
+    /// their form showed ([`TypeRules::shown`]).
+    Comment(
+        &'a crate::tap::UserContext,
+        Option<&'a serde_json::Map<String, Value>>,
+        Option<&'a serde_json::Map<String, Value>>,
+    ),
     /// [`Self::Now`] for a writer whose save makes media items with it, each
     /// given by its id and its type: they are not there yet, so `ItemService`
     /// judges every field that names one by that type.
@@ -194,7 +217,11 @@ async fn check_values_in(
         kinds,
     );
     if let Some(unseen) = unseen {
-        let targets = field_values::link_targets(fields, definitions, previous);
+        let mut targets = field_values::link_targets(fields, definitions, previous);
+        targets.retain(|t| {
+            let shown = type_rules.shown.get(&t.field);
+            shown.and_then(super::field_value::link_target) != Some(t.item)
+        });
         errors.extend(field_values::check_link_targets(conn, &targets, known, unseen).await?);
     }
     if errors.is_empty() {
@@ -323,6 +350,39 @@ pub struct LockedCheck {
 }
 
 impl LockedCheck {
+    /// Bring `fields`, what the update of a comment makes of `locked`, the row as read
+    /// under its lock, in line with what was judged over `judged`, when another save
+    /// changed a `Link` between the two. Such a field keeps its locked value unless
+    /// `given`, what was judged, has a new one of the writer's own there. Whether they
+    /// may see the locked one was not asked, so the rules count it as missing.
+    pub(crate) fn links_moved(
+        &mut self,
+        fields: &mut Value,
+        given: &Value,
+        judged: &Value,
+        locked: &Value,
+    ) {
+        let Some(fields) = fields.as_object_mut() else {
+            return;
+        };
+        for name in crate::display::link_targets::link_fields(&self.definitions) {
+            if judged.get(name) == locked.get(name) {
+                continue;
+            }
+            let rules = Arc::make_mut(&mut self.type_rules);
+            rules.unseen.push(name.to_string());
+            let new = given.get(name);
+            if !constraints::is_empty(new) && new != judged.get(name) {
+                continue;
+            }
+            rules.kept.push(name.to_string());
+            match locked.get(name) {
+                Some(value) => fields.insert(name.to_string(), value.clone()),
+                None => fields.remove(name),
+            };
+        }
+    }
+
     /// The field definitions the write was judged with.
     pub fn definitions(&self) -> &[FieldDefinition] {
         &self.definitions

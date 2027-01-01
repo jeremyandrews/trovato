@@ -225,6 +225,81 @@ fn chain(ids: &[Uuid]) -> (Vec<FieldDefinition>, LensConfig, Support) {
     (defs, config, support)
 }
 
+/// Content drawn inside a comment is drawn as content is anywhere else: nothing
+/// of a list its look draws no list of, and the label of a text of spaces.
+#[test]
+fn content_nested_in_a_comment_is_drawn_as_content() {
+    let defs = vec![
+        FieldDefinition::new("marks", FieldType::Integer).label("Marks"),
+        FieldDefinition::new("said", FieldType::Text { max_length: None }).label("Said"),
+        FieldDefinition::new("name", FieldType::Text { max_length: None }).label("Name"),
+    ];
+    let page = item(
+        Uuid::now_v7(),
+        "page",
+        json!({ "marks": [4, 2], "said": " ", "name": "Ash" }),
+        defs,
+    );
+    let own = plan(
+        &page,
+        &ResolvedLens::generated(lens::FULL, &page.definitions),
+        &Support::default(),
+    );
+    let mut support = Support::default();
+    let id = page.id.unwrap();
+    support.items.insert(id, page);
+
+    let comment = item(
+        Uuid::now_v7(),
+        "comment",
+        json!({ "next": [id.to_string()], "marks": [4, 2] }),
+        vec![
+            FieldDefinition::new("next", FieldType::RecordReference("page".into())),
+            FieldDefinition::new("marks", FieldType::Integer).label("Marks"),
+        ],
+    );
+    let config: LensConfig = serde_json::from_value(json!({
+        "fields": [{ "field": "next", "look": "reference_lens" }, { "field": "marks" }]
+    }))
+    .unwrap();
+    let lens = ResolvedLens {
+        lens: lens::FULL.into(),
+        config,
+        generated: false,
+        version: 1,
+    };
+    let visibility = FieldVisibility::of_filtered(&comment.fields);
+    let context = Context {
+        every_value: true,
+        ..Context::default()
+    };
+    let tree = plan_display(&DisplayInput {
+        item: &comment,
+        lens: &lens,
+        visibility: &visibility,
+        locale: "en",
+        support: &support,
+        context: &context,
+        path: TraversalPath::starting_at(comment.id),
+    });
+    assert_eq!(field_order(&tree.lens), ["next", "marks"]);
+    let targets = next_targets(&tree.lens);
+    let Target::Lens { node } = &targets[0] else {
+        panic!("not drawn through a lens: {targets:?}");
+    };
+    assert_eq!(field_order(&own.lens), ["said", "name"]);
+    assert_eq!(field_order(node), field_order(&own.lens));
+
+    // A comment a field points at is drawn as a comment.
+    support.items.get_mut(&id).unwrap().meta.comment = true;
+    let tree = plan(&comment, &lens, &support);
+    let targets = next_targets(&tree.lens);
+    let Target::Lens { node } = &targets[0] else {
+        panic!("not drawn through a lens: {targets:?}");
+    };
+    assert_eq!(field_order(node), ["marks", "name"]);
+}
+
 /// The targets of `node`'s `next` field.
 fn next_targets(node: &LensNode) -> Vec<Target> {
     node.fields()

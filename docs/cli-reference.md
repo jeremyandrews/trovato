@@ -437,7 +437,8 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 - `adopt-template` gives an existing site its own copy of a network template.
   The kinds are `role`, whose `<id>` is the network role's machine name, and
   `item_type`, whose `<id>` is the machine name of a type the main site wrote.
-  A type is copied with all its fields; a site that has one of the name keeps it,
+  A type is copied with all its fields, and with the comment type its comments
+  are of when the site has none of that name; a site that has one of the name keeps it,
   and with `--replace` it is made as the template is now, `added: ` and
   `removed: ` naming its fields, while the site's items keep what they hold. A type
   the kernel or a plugin ships is refused: every site has it. For a role: a new

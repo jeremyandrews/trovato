@@ -1329,10 +1329,7 @@ fn numbered_and_offset_tag_reads_keep_the_counted_path() {
 #[test]
 fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg11p7_plans").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("bg11p7_plans").await;
         let pool = db.pool();
         let tenant: Uuid = sqlx::query_scalar("SELECT id FROM tenant ORDER BY created LIMIT 1")
             .fetch_one(pool)

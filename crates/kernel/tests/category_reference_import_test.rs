@@ -9,6 +9,8 @@
 //! Its own scratch database, as `file_reference_import_test.rs` uses, because
 //! it imports config sets.
 
+mod common;
+
 use std::path::PathBuf;
 
 use trovato_kernel::config_storage::DirectConfigStorage;
@@ -98,9 +100,8 @@ async fn stored(pool: &sqlx::PgPool, id: Uuid) -> Option<serde_json::Value> {
 
 #[tokio::test]
 async fn config_import_runs_the_field_value_check() {
-    let db = trovato_test_utils::ScratchDb::create("b72_tagref_import").await;
+    let db = common::migrated_db::migrated_scratch_db("b72_tagref_import").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let storage = DirectConfigStorage::new(pool.clone());
 
     // Too many topics.

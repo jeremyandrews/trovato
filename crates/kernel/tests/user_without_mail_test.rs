@@ -813,11 +813,7 @@ mod cli {
     }
 
     async fn migrated(label: &str) -> ScratchDb {
-        let db = ScratchDb::create(label).await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
-        db
+        super::common::migrated_db::migrated_scratch_db(label).await
     }
 
     #[derive(sqlx::FromRow)]

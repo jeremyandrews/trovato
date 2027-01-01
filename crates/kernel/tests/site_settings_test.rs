@@ -97,11 +97,7 @@ fn fixture() -> &'static Fixture {
 
 /// An install of a test's own, whose network settings it may change.
 async fn own_install() -> (ScratchDb, Fixture) {
-    ScratchDb::drop_stale("sitesettings").await;
-    let db = ScratchDb::create("sitesettings").await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate the scratch database");
+    let db = common::migrated_db::migrated_scratch_db("sitesettings").await;
     let fixture = hosted(Some(db.url())).await;
     (db, fixture)
 }

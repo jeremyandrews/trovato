@@ -50,7 +50,8 @@ use crate::services::people;
 use crate::state::AppState;
 use crate::tools::content_type_ops::{
     AccessProblem, AccessRule, AccessRules, FIELD_ACCESS_SET, FieldAccessRule, FieldAccessSetInput,
-    OPERATIONS, Operation, RoleGrants, access_problems, roles_with_grants, stored_rules,
+    OPERATIONS, Operation, RoleGrants, access_problems, limited_fields, roles_with_grants,
+    stored_rules,
 };
 
 const FORM_ID: &str = "field_access_form";
@@ -371,7 +372,7 @@ async fn show(
             return render_server_error("The roles could not be loaded.");
         }
     };
-    let choices = stored_rules(&type_name, &content_type.fields, &roles);
+    let choices = stored_rules(&type_name, &limited_fields(&state, &content_type), &roles);
     render(
         &state,
         &session,
@@ -415,7 +416,7 @@ async fn save(
             return render_server_error("The roles could not be loaded.");
         }
     };
-    let fields = &content_type.fields;
+    let fields = &limited_fields(&state, &content_type);
     let before = stored_rules(&type_name, fields, &roles);
     let choices = posted_choices(&posted, fields, &roles, &before);
     // The tool makes the same check; asking it here first puts each problem

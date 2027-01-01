@@ -68,6 +68,7 @@ pub mod auth;
 pub mod batch;
 pub mod category;
 pub mod comment;
+pub(crate) mod comment_fields;
 pub mod cron;
 pub(crate) mod external_login;
 pub mod feed;

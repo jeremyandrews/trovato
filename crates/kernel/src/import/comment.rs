@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use super::record::CommentRecord;
 use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_order, require_user};
-use crate::content::comment_kind::{self, COMMENT_TYPE, ImportedComment, NewComment};
+use crate::content::comment_fields;
+use crate::content::comment_kind::{self, ImportedComment, NewComment};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::content::media::adopt_files;
 use crate::models::CommentStatus;
@@ -38,6 +39,7 @@ struct StoredComment {
 #[derive(sqlx::FromRow)]
 struct StoredRow {
     host_id: Uuid,
+    item_type: String,
     author_id: Uuid,
     title: String,
     fields: Value,
@@ -52,10 +54,10 @@ impl StoredRow {
     /// first.
     async fn find(run: &mut Run<'_>, id: Uuid, lock: bool) -> Result<Option<Self>> {
         sqlx::query_as(if lock {
-            "SELECT host_id, author_id, title, fields, status, created, changed FROM item \
+            "SELECT host_id, type AS item_type, author_id, title, fields, status, created, changed FROM item \
              WHERE id = $1 AND tenant_id = $2 AND kind = 1 AND host_id IS NOT NULL FOR UPDATE"
         } else {
-            "SELECT host_id, author_id, title, fields, status, created, changed FROM item \
+            "SELECT host_id, type AS item_type, author_id, title, fields, status, created, changed FROM item \
              WHERE id = $1 AND tenant_id = $2 AND kind = 1 AND host_id IS NOT NULL"
         })
         .bind(id)
@@ -110,12 +112,25 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     };
     let mut row = StoredRow::find(run, r.id, false).await?;
     if let Some(found) = &row
-        && found.as_record() != wanted
+        && (found.as_record() != wanted || r.fields.is_some())
     {
         comment_kind::hold_thread(&mut run.tx, found.host_id).await?;
         row = StoredRow::find(run, r.id, true).await?;
     }
     let stored = row.as_ref().map(StoredRow::as_record);
+    // What the file says of the fields the comment type adds: a field it does
+    // not name stays as it is, and a null takes a value away.
+    for value in r.fields.iter().flat_map(|f| f.values()) {
+        if let Some(format) = value["format"].as_str() {
+            super::require_format(run, format)?;
+        }
+    }
+    let extra_unchanged = |row: &StoredRow| {
+        r.fields
+            .iter()
+            .flatten()
+            .all(|(name, value)| row.fields.get(name).unwrap_or(&Value::Null) == value)
+    };
     if stored.is_none() {
         refuse_other_site(run, SiteTable::Comment, r.id).await?;
         let taken: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1")
@@ -131,7 +146,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         }
     }
     if let Some(stored) = &stored {
-        if *stored == wanted {
+        if *stored == wanted && row.as_ref().is_some_and(extra_unchanged) {
             return Ok(Outcome::Unchanged);
         }
         // Its place in the thread is given once, when it is written.
@@ -144,8 +159,8 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         }
     }
 
-    let item: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2 AND {}",
+    let host_type: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT type FROM item WHERE id = $1 AND tenant_id = $2 AND {}",
         crate::content::kind::standalone_predicate(),
     )))
     .bind(r.item_id)
@@ -153,13 +168,19 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the item")?;
-    if item.is_none() {
+    let Some(host_type) = host_type else {
         refuse_other_site(run, SiteTable::Item, r.item_id).await?;
         anyhow::bail!(
             "item {} does not exist (stored, or on an earlier line)",
             r.item_id
         );
-    }
+    };
+    // A stored comment stays of its type; a new one is of the type its item's
+    // names now.
+    let item_type = match &row {
+        Some(row) => row.item_type.clone(),
+        None => comment_type_of(run, host_type).await?,
+    };
     if let Some(parent) = r.parent_id {
         let on: Option<Uuid> = sqlx::query_scalar(
             "SELECT host_id FROM item WHERE id = $1 AND tenant_id = $2 AND kind = 1",
@@ -195,11 +216,17 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     let (title, fields, refs): (String, Value, _) = run
         .state
         .items()
-        .check_imported_comment(&new, row.as_ref().map(|s| (s.title.as_str(), &s.fields)))
+        .check_imported_comment(
+            &new,
+            &item_type,
+            r.fields,
+            row.as_ref().map(|s| (s.title.as_str(), &s.fields)),
+        )
         .await?;
     let comment = ImportedComment {
         id: r.id,
         host_id: r.item_id,
+        item_type: &item_type,
         parent_id: r.parent_id,
         author_id: r.author_id,
         title: &title,
@@ -220,7 +247,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     }
     let item = |fields| ItemRow {
         id: r.id,
-        item_type: COMMENT_TYPE,
+        item_type: &item_type,
         fields,
         menu: None,
     };
@@ -245,6 +272,17 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     } else {
         Outcome::Updated
     })
+}
+
+/// The type of the comments on items of `host_type`, read once for each type.
+async fn comment_type_of(run: &mut Run<'_>, host_type: String) -> Result<String> {
+    if let Some(known) = run.comment_types.get(&host_type) {
+        return Ok(known.clone());
+    }
+    let row = crate::models::ItemType::find_by_type(&mut *run.tx, &host_type).await?;
+    let named = comment_fields::type_of(row.as_ref().map(|t| &t.settings)).to_string();
+    run.comment_types.insert(host_type, named.clone());
+    Ok(named)
 }
 
 /// Import one `delete` record naming a comment: remove it, through

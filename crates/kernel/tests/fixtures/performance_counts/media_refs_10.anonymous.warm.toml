@@ -16,9 +16,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item where host_id = $? and kind = ? and status = ? order by language"
 
-["media_refs_10.anonymous.warm".statements."select:item_aggregate:3f4f4359"]
+["media_refs_10.anonymous.warm".statements."select:item_aggregate:63e0968e"]
 count = 1
-sql = "select r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread, coalesce((select n.value from item_aggregate n where n.name = ? and n.key = $?::uuid::text and n.scope = ?), ?) as total from item r where r.host_id = $? and r.kind = ? and r.thread > $?::text and r.status = ? order by r.thread limit $?"
+sql = "select r.id, r.host_id, r.type as item_type, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread, coalesce((select n.value from item_aggregate n where n.name = ? and n.key = $?::uuid::text and n.scope = ?), ?) as total from item r where r.host_id = $? and r.kind = ? and r.thread > $?::text and r.status = ? order by r.thread limit $?"
 
 ["media_refs_10.anonymous.warm".statements."select:item_type:272bb8cc"]
 count = 1
