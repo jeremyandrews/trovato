@@ -50,19 +50,49 @@ async fn with_comments(site: &Site) {
     with_comments_of(site, &added).await;
 }
 
+/// One of the two files of [`RECORDER`].
+fn recorder_file(extension: &str) -> Vec<u8> {
+    let taps = common::project_root().join("plugins").join(RECORDER);
+    std::fs::read(taps.join(format!("{RECORDER}.{extension}")))
+        .unwrap_or_else(|e| panic!("{e}: build it with ./scripts/ci-build-plugins.sh"))
+}
+
+/// A plugin with every tap of [`RECORDER`], which a save asks as it asks that one,
+/// and with no opinion: in a server that is started for another test, which would
+/// compile the whole recorder for nothing.
+fn listener_wat() -> String {
+    let taps = ["comment_insert", "comment_update", "comment_delete"]
+        .into_iter()
+        .chain(["item_insert", "item_update", "item_delete"])
+        .map(|tap| (tap, 1000, 2))
+        .chain([("comment_access", 1010, 9)]);
+    let functions: String = taps
+        .map(|(tap, at, len)| {
+            format!(
+                r#"(func (export "tap_{tap}") (param i32 i32) (result i64)
+                     (i64.or (i64.shl (i64.const {at}) (i64.const 32)) (i64.const {len})))"#
+            )
+        })
+        .collect();
+    format!(
+        r#"(module (memory (export "memory") 3)
+             (data (i32.const 1000) "{{}}") (data (i32.const 1010) "\"Neutral\"")
+             {functions})"#
+    )
+}
+
+/// Put the recorder itself in the place of [`listener_wat`], for a test that reads what
+/// it wrote down. After [`with_comments`], before the server starts.
+fn with_the_recorder(site: &Site) {
+    let module = site.plugins.join(RECORDER).join(format!("{RECORDER}.wasm"));
+    std::fs::write(module, recorder_file("wasm")).unwrap();
+}
+
 /// [`with_comments`], whose type adds the fields `added`.
 async fn with_comments_of(site: &Site, added: &[Value]) {
     use trovato_kernel::models::item_type::{CreateItemType, ItemType};
-    let taps = common::project_root().join("plugins").join(RECORDER);
-    let read = |extension: &str| {
-        let file = taps.join(format!("{RECORDER}.{extension}"));
-        std::fs::read(&file)
-            .unwrap_or_else(|e| panic!("{e}: build it with ./scripts/ci-build-plugins.sh"))
-    };
-    let manifest = String::from_utf8(read("info.toml")).unwrap();
-    site.write(RECORDER, &manifest, "");
-    let module = site.plugins.join(RECORDER).join(format!("{RECORDER}.wasm"));
-    std::fs::write(module, read("wasm")).unwrap();
+    let manifest = String::from_utf8(recorder_file("info.toml")).unwrap();
+    site.write(RECORDER, &manifest, &listener_wat());
     // It opens the comment screens by being enabled.
     let idle = field_guard_site::manifest("trovato_comments", "", "");
     let module = r#"(module (memory (export "memory") 1))"#;
@@ -681,6 +711,7 @@ fn public_fields_hold_nothing_a_failing_guard_may_hide() {
     run_test(async {
         let site = Site::guarded("b663_said_public").await;
         with_comments(&site).await;
+        with_the_recorder(&site);
         let mut app = Box::pin(site.start()).await;
         let talk = talk(&app).await;
         for (how, shown) in [("ok", true), ("trap", false), ("missing", false)] {
@@ -1275,7 +1306,7 @@ fn a_limit_on_the_words_holds_while_the_guard_is_missing() {
     run_test(async {
         let site = Site::guarded("b663_said_limit").await;
         with_comments(&site).await;
-        let limited = async |on: bool| {
+        let limited = async |app: &TestApp, on: bool| {
             sqlx::query(
                 "UPDATE item_type SET settings = jsonb_set(settings, '{fields,0,settings}', $2) \
                  WHERE type = $1",
@@ -1285,10 +1316,12 @@ fn a_limit_on_the_words_holds_while_the_guard_is_missing() {
             .execute(site.pool())
             .await
             .unwrap();
+            app.state.content_types().reload_from_db().await.unwrap();
+            app.state.items().flush_field_access_cache();
         };
         let mut told = Vec::new();
-        for (on, broken) in [(false, false), (true, false), (false, true), (true, true)] {
-            limited(on).await;
+        // A start for the guard alone: the types are read again for a limit.
+        for broken in [false, true] {
             if broken {
                 break_guard(&site);
             }
@@ -1305,9 +1338,12 @@ fn a_limit_on_the_words_holds_while_the_guard_is_missing() {
             }))
             .unwrap();
             app.state.gather().register_query(query).await.unwrap();
-            let found = page(&app, "/api/v1/query/own_words/execute", "").await;
-            let found: Value = serde_json::from_str(&found).unwrap();
-            told.push(found["total"].clone());
+            for on in [false, true] {
+                limited(&app, on).await;
+                let found = page(&app, "/api/v1/query/own_words/execute", "").await;
+                let found: Value = serde_json::from_str(&found).unwrap();
+                told.push(found["total"].clone());
+            }
         }
         assert_eq!(told, [1, 0, 1, 0].map(|n| json!(n)));
     });
