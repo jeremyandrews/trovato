@@ -11574,18 +11574,31 @@ fn scale_app(host: bool) -> &'static TestApp {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(async move {
-                TestApp::with_config(|config| {
-                    // The timing layer keeps each statement's text.
-                    config.runtime.profile_fingerprints = true;
-                    // No other test's generation bump reaches these apps.
-                    config.redis_url = scale_redis_url();
-                    if host {
-                        config.runtime.tenant_resolution = TenantResolution::Host;
-                        config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
-                        config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                // A start reads which plugins are enabled, then what is known of
+                // those it could not load. A test beside this one (another copy of
+                // this program in the flake gate) that removes its fixture's row
+                // between the two leaves an enabled plugin nothing is known of,
+                // and this app would hide every field from visitors for good: its
+                // item pages would not look for what refers to the item, and the
+                // other app's would. Such a start is made again.
+                for _ in 0..20 {
+                    let app = TestApp::with_config(|config| {
+                        // The timing layer keeps each statement's text.
+                        config.runtime.profile_fingerprints = true;
+                        // No other test's generation bump reaches these apps.
+                        config.redis_url = scale_redis_url();
+                        if host {
+                            config.runtime.tenant_resolution = TenantResolution::Host;
+                            config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
+                            config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                        }
+                    })
+                    .await;
+                    if !app.state.items().field_guard_missing() {
+                        return app;
                     }
-                })
-                .await
+                }
+                panic!("an enabled plugin that may guard fields is missing at every start");
             })
         })
         .join()
