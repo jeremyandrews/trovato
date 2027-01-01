@@ -3037,6 +3037,36 @@ fn flake_budget_waits_for_the_unit_tests_a_helper_selects_but_not_for_cluster() 
     );
 }
 
+/// The harness job runs for a path of the harness, or for a test the gate
+/// selects, so a wait is never for a job this run left out.
+#[test]
+fn flake_budget_waits_for_the_harness_only_when_the_change_edits_its_test() {
+    const HARNESS: &str = "trovato-pagefind-harness";
+    let pkgs = super::select::workspace_packages(&crate::paths::repo_root()).unwrap();
+    let harness = pkgs.iter().find(|p| p.name == HARNESS).unwrap();
+    let path = format!("{}/tests/tokenizer_parity.rs", harness.dir);
+    let selected = |test: &str, reason: &str| Pick {
+        test: test.into(),
+        reason: reason.into(),
+        path: path.clone(),
+        ..pick("it", HARNESS, "tokenizer_parity")
+    };
+    let edited = selected("edited", "test changed (x.rs:1)");
+    let helped = selected("helped", "test helper changed (x.rs:1: h)");
+    let waits = |picks: &[Pick]| budget_groups(picks, &pkgs).contains(&PAGEFIND_HARNESS);
+    assert!(edited.is_direct() && !helped.is_direct());
+    assert!(waits(std::slice::from_ref(&edited)));
+    assert!(waits(&[helped.clone(), edited]));
+    assert!(!waits(std::slice::from_ref(&helped)));
+    // Nor when another artifact is waited for.
+    let unit = Pick {
+        reason: "test changed (x.rs:1)".into(),
+        ..pick("unit", KERNEL, "thing")
+    };
+    assert!(!waits(&[unit, helped]));
+    assert!(crate::changed_jobs::runs_the_harness(&path), "{path}");
+}
+
 #[test]
 fn flake_budget_the_changed_tests_run_before_a_helper_selected_unit_can_fail() {
     // The first unit is selected only through a helper and fails in run 1;

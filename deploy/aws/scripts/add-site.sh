@@ -71,10 +71,22 @@ if ! has_value "$(secret db-app)"; then
     P="$(random_hex 32)" U="${db}_app_a" export P U
     put_secret "$(secret db-app)" "$(jq -nc '{username: env.U, password: env.P}')"
 fi
+# ENCRYPTION_KEY: administrators and site owners need a second factor, and an
+# authenticator app needs the key (B676).
 if ! has_value "$(secret app-keys)"; then
-    JWT="$(random_hex 32)" CRON="$(random_hex 24)" METRICS="$(random_hex 24)" HEALTH="$(random_hex 24)" export JWT CRON METRICS HEALTH
-    put_secret "$(secret app-keys)" "$(jq -nc '{JWT_SECRET: env.JWT, CRON_KEY: env.CRON, METRICS_TOKEN: env.METRICS, HEALTH_TOKEN: env.HEALTH}')"
+    JWT="$(random_hex 32)" CRON="$(random_hex 24)" METRICS="$(random_hex 24)" HEALTH="$(random_hex 24)" ENC="$(random_hex 32)" export JWT CRON METRICS HEALTH ENC
+    put_secret "$(secret app-keys)" "$(jq -nc '{JWT_SECRET: env.JWT, CRON_KEY: env.CRON, METRICS_TOKEN: env.METRICS, HEALTH_TOKEN: env.HEALTH, ENCRYPTION_KEY: env.ENC}')"
 else
+    # Add an ENCRYPTION_KEY to a secret written without one, keeping every
+    # other key as it is. One that is there is never replaced: what it sealed
+    # opens with it alone.
+    keys="$(aws secretsmanager get-secret-value --secret-id "$(secret app-keys)" --query SecretString --output text)" ||
+        die "could not read $(secret app-keys) (nothing is written over it)"
+    if [[ -z "$(jq -r '.ENCRYPTION_KEY // empty' <<<"$keys")" ]]; then
+        ENC="$(random_hex 32)" export ENC
+        put_secret "$(secret app-keys)" "$(jq -c '. + {ENCRYPTION_KEY: env.ENC}' <<<"$keys")"
+    fi
+    unset keys
     # A hosted site's cron needs CRON_KEY: add it to a secret written without
     # one, keeping every other key as it is.
     if [[ "$(jq -r 'if .hosted then "yes" else "no" end' <<<"$s")" == yes ]]; then
@@ -90,7 +102,7 @@ fi
 for empty in stripe cloudflare; do
     has_value "$(secret "$empty")" || put_secret "$(secret "$empty")" '{}'
 done
-unset P U JWT CRON METRICS HEALTH
+unset P U JWT CRON METRICS HEALTH ENC
 
 # 3. Manifests, rendered from tofu's outputs and committed.
 "$AWS_DIR/scripts/render-site.sh" "$site" "$image"

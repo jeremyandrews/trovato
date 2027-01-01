@@ -307,6 +307,11 @@ impl Browser {
     async fn submit(&self, page: &str, form_id: &str, action: &str, fields: &str) -> Answer {
         let html = self.page(page).await;
         let mut body = form_fields(&html, form_id);
+        // What a browser sends of the form as drawn: the second factor box
+        // when it is ticked, as it starts on a new role (B676).
+        if form_id == ROLE_FORM && factor_ticked(&html) {
+            body.push_str("&requires_second_factor=1");
+        }
         if !fields.is_empty() {
             body.push('&');
             body.push_str(fields);
@@ -782,6 +787,7 @@ fn the_screen_the_tool_and_the_command_line_do_the_same() {
                     .call("role_update", json!({ "id": role, "label": "Reception" }))
                     .await
                     .unwrap();
+                without_second_factor(role).await;
                 agent
                     .call("role_delete", json!({ "id": role }))
                     .await
@@ -1056,6 +1062,7 @@ fn an_owner_hands_out_only_what_they_hold() {
         forged_grid(&deputy_browser, desk, desk, &both, &both).await;
         assert!(held(desk).await.is_empty());
 
+        without_second_factor(desk).await;
         for what in ["edit", "delete"] {
             let path = format!("{ROLES}/{keeper}/{what}");
             assert_eq!(
@@ -1453,4 +1460,29 @@ fn the_network_host_keeps_its_own_roles_and_screens() {
         );
         assert!(!grid.contains(&theirs.to_string()));
     });
+}
+
+/// Turn off the second factor the site's role `id` requires by default
+/// (B676), as its owner could at the form: a role that requires one is deleted
+/// only by an administrator at the role's page in a browser, and the tests that
+/// call this delete it otherwise, to test something else.
+async fn without_second_factor(id: Uuid) {
+    sqlx::query("UPDATE roles SET requires_second_factor = false WHERE id = $1")
+        .bind(id)
+        .execute(&app().db)
+        .await
+        .expect("turn the role's second factor off");
+}
+
+/// Whether the role form on `html` shows the second factor box ticked.
+fn factor_ticked(html: &str) -> bool {
+    let Some(form) = common::form_in(html, ROLE_FORM) else {
+        return false;
+    };
+    let Some(at) = form.find("name=\"requires_second_factor\"") else {
+        return false;
+    };
+    let from = form[..at].rfind('<').unwrap_or(0);
+    let to = at + form[at..].find('>').unwrap_or(0);
+    form[from..to].contains("checked")
 }

@@ -380,6 +380,14 @@ fn a_parent_of_another_category_or_site_is_refused() {
             .execute(&app.db)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO category (tenant_id, id, label, hierarchy) VALUES ($1, $2, $2, 2)",
+        )
+        .bind(site)
+        .bind(&c)
+        .execute(&app.db)
+        .await
+        .expect("the site's own category of the name");
         let foreign = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
