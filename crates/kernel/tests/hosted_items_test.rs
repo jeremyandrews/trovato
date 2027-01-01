@@ -745,7 +745,9 @@ fn a_link_comes_back_with_its_translations() {
         let db = site.db();
         let page = site.item(LIVE_STAGE_ID, "Page").await;
         let with_page = site.link(&format!("/item/{page}"), "Page").await;
-        let apart = site.link("/user/login", "Sign in").await;
+        // An address no other run has in the main menu: a publish refuses one that is taken.
+        let apart = format!("https://example.org/{}", Uuid::now_v7());
+        let apart = site.link(&apart, "Our partner").await;
         for item in [page, with_page, apart] {
             site.words(item, "it", None).await;
             site.words(item, "he", None).await;
