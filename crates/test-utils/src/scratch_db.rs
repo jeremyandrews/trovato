@@ -60,7 +60,7 @@ fn hold_lock_while_running(server_url: &str, name: &str, take: &'static str) {
             drop(conn);
         });
     });
-    wait.recv().expect("the template lock was not taken");
+    blocking(|| wait.recv()).expect("the template lock was not taken");
 }
 
 /// The scratch databases to drop when this process exits.
@@ -652,7 +652,26 @@ impl Drop for ScratchDb {
         // test's runtime, where `Runtime::block_on` panics, and dropping a
         // database is work that has to be awaited. Joined, so the database is
         // gone before the test function returns.
-        let _ = std::thread::spawn(move || drop_database_blocking(&server_url, &name)).join();
+        let dropping = std::thread::spawn(move || drop_database_blocking(&server_url, &name));
+        let _ = blocking(|| dropping.join());
+    }
+}
+
+/// Run `wait`, which blocks this thread, without stopping the tests beside this
+/// one.
+///
+/// On a worker of a shared runtime the other tasks, and the sockets, are handed
+/// to another worker first. Otherwise a neighbour can be stopped halfway through
+/// signing in to the server, and `DROP DATABASE` waits for every session that is
+/// signing in: each then waits for the other, until the server gives up on the
+/// sign in after a minute.
+fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
     }
 }
 
@@ -664,6 +683,28 @@ mod tests {
     fn an_identifier_is_quoted_and_its_quotes_doubled() {
         assert_eq!(quote_ident("trovato_x_1"), r#""trovato_x_1""#);
         assert_eq!(quote_ident(r#"a" OR "b"#), r#""a"" OR ""b""#);
+    }
+
+    /// The one worker waits for what only another task of the runtime can bring.
+    #[test]
+    fn a_wait_on_a_worker_lets_the_other_tasks_go_on() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let (started, start) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            start.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            send.send("brought").unwrap();
+        });
+        let waits = runtime.spawn(async move {
+            started.send(()).unwrap();
+            super::blocking(|| receive.recv_timeout(std::time::Duration::from_secs(10)))
+        });
+        assert_eq!(runtime.block_on(waits).unwrap(), Ok("brought"));
     }
 
     /// A name Postgres would cut loses the end of its id, and one cut inside a
