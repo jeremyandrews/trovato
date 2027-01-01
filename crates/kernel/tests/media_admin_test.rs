@@ -530,6 +530,9 @@ fn administer_media_deletes_a_used_media_item_when_forced() {
         let (media, (file, filename, _)) = image(app, &format!("bg15j forced {}", stamp())).await;
         let using = format!("bg15j forced page {}", stamp());
         let source = page(app, &using, Uuid::nil(), true, Some(file)).await;
+        // Rendered once before, so whatever it caches holds the image.
+        let before = page_at(app, &format!("/item/{source}"), &cookies).await;
+        assert!(before.contains(&filename), "the page shows the image first");
 
         let html = page_at(app, &delete_path(media), &cookies).await;
         assert!(html.contains(r#"name="force""#), "the force box: {html}");
@@ -556,7 +559,6 @@ fn administer_media_deletes_a_used_media_item_when_forced() {
         );
         assert!(!exists(app, media).await, "the media item is gone");
 
-        app.state.items().invalidate(source);
         let shown = page_at(app, &format!("/item/{source}"), &cookies).await;
         assert!(shown.contains(&using), "the page renders");
         assert!(!shown.contains(&filename), "without the deleted file");
@@ -644,9 +646,16 @@ fn a_bulk_delete_of_five_with_two_used_deletes_three() {
         page(app, &users[0], Uuid::nil(), true, Some(media[1].1.0)).await;
         page(app, &users[1], Uuid::nil(), true, Some(media[3].1.0)).await;
 
+        // The rows ticked as a browser ticks them: the table's own checkboxes,
+        // which belong to the bulk form by their `form` attribute.
         let library = page_at(app, "/admin/content/media?display=table", &cookies).await;
+        let boxes = inputs_named_ids(&library, r#"form="media_bulk_form""#);
         let mut body = common::form_fields(&library, "media_bulk_form");
         for (id, _) in &media {
+            assert!(
+                boxes.contains(&id.to_string()),
+                "the table has a box for {id}"
+            );
             body.push_str(&format!("&ids={id}"));
         }
         let confirm = post(app, "/admin/content/media/bulk", body, &cookies).await;
@@ -657,8 +666,16 @@ fn a_bulk_delete_of_five_with_two_used_deletes_three() {
                 "the confirmation names the used row {n}"
             );
         }
+        // The confirmation's own hidden ids, posted back as they are.
+        let form = common::form_in(&confirm.page, "media_bulk_delete_form").expect("the form");
+        let carried = inputs_named_ids(form, "");
+        assert_eq!(
+            carried.len(),
+            media.len(),
+            "the confirmation carries the five"
+        );
         let mut body = common::form_fields(&confirm.page, "media_bulk_delete_form");
-        for (id, _) in &media {
+        for id in &carried {
             body.push_str(&format!("&ids={id}"));
         }
         let done = post(app, "/admin/content/media/bulk/delete", body, &cookies).await;
@@ -676,6 +693,22 @@ fn a_bulk_delete_of_five_with_two_used_deletes_three() {
             );
         }
     });
+}
+
+/// The values of the `<input name="ids">` tags of `html` whose tag carries
+/// `marker`.
+fn inputs_named_ids(html: &str, marker: &str) -> Vec<String> {
+    html.split("<input")
+        .skip(1)
+        .filter_map(|tag| {
+            let tag = &tag[..tag.find('>')?];
+            if !tag.contains(r#"name="ids""#) || !tag.contains(marker) {
+                return None;
+            }
+            let start = tag.find(r#"value=""#)? + 7;
+            Some(tag[start..start + tag[start..].find('"')?].to_string())
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -978,5 +1011,415 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
                 );
             }
         }
+    });
+}
+
+// =============================================================================
+// Every way in
+// =============================================================================
+
+/// The generic delete of an item, its tool and `ItemService::delete` refuse a
+/// media item a published page or an open stage revision uses, whoever asks:
+/// only the media library's delete forces it.
+#[test]
+fn every_other_delete_of_a_used_media_item_is_refused() {
+    use trovato_kernel::content::media_usage::MediaInUse;
+    use trovato_kernel::tools::{Channel, Mode, Principal, ToolError};
+    run_test(async {
+        let app = site();
+        let (editor, cookies) = common::user_holding(app, "bg15j_generic", EDITOR).await;
+        let editor_ctx =
+            UserContext::authenticated(editor, EDITOR.iter().map(|p| p.to_string()).collect());
+        let (media, (file, _, _)) = image(app, &format!("bg15j generic {}", stamp())).await;
+        page(
+            app,
+            &format!("bg15j generic page {}", stamp()),
+            Uuid::nil(),
+            true,
+            Some(file),
+        )
+        .await;
+
+        for who in [&editor_ctx, &admin()] {
+            let refused = app.state.items().delete(media, who).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.downcast_ref::<MediaInUse>().is_some()),
+                "ItemService::delete: {refused:?}"
+            );
+        }
+        let tool = trovato_kernel::tools::invoke(
+            &app.state,
+            &Principal::session(editor),
+            Channel::Api,
+            "item_delete",
+            json!({ "id": media }),
+            Mode::Execute,
+        )
+        .await
+        .map(|out| out.into_value());
+        assert!(
+            matches!(tool, Err(ToolError::Conflict { .. })),
+            "item_delete: {tool:?}"
+        );
+        let html = page_at(app, &format!("/item/{media}/delete"), &cookies).await;
+        let body = common::form_fields(&html, "item_delete");
+        let answered = post(app, &format!("/item/{media}/delete"), body, &cookies).await;
+        assert_eq!(answered.status, StatusCode::CONFLICT, "{}", answered.page);
+        assert!(exists(app, media).await, "the media item stays");
+
+        // An open stage revision's use is refused the same way.
+        let (staged, (file, _, _)) = image(app, &format!("bg15j generic staged {}", stamp())).await;
+        let source = page(
+            app,
+            &format!("bg15j generic src {}", stamp()),
+            Uuid::nil(),
+            true,
+            None,
+        )
+        .await;
+        let s = stage(app).await;
+        app.state
+            .items()
+            .update_in_stage(
+                source,
+                set_fields(json!({ "field_image": file.to_string() })),
+                s,
+                &admin(),
+            )
+            .await
+            .expect("the stage save")
+            .expect("the item");
+        let refused = app.state.items().delete(staged, &editor_ctx).await;
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<MediaInUse>().is_some()),
+            "a staged use: {refused:?}"
+        );
+        assert!(exists(app, staged).await);
+    });
+}
+
+/// A reference that is being written while the delete runs holds the media
+/// item's key: the delete waits for it under the row lock and then sees it, so
+/// the media item is refused rather than taken with the new use.
+#[test]
+fn a_use_written_while_the_delete_runs_refuses_it() {
+    use trovato_kernel::content::media_usage::MediaInUse;
+    run_test(async {
+        let app = site();
+        let (media, _) = image(app, &format!("bg15j racing {}", stamp())).await;
+        let source = page(
+            app,
+            &format!("bg15j racing page {}", stamp()),
+            Uuid::nil(),
+            true,
+            None,
+        )
+        .await;
+
+        // A save that is writing a published use, not yet committed.
+        let mut writing = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             SELECT $1, $2, 'field_image', $3, TRUE, tenant_id FROM item WHERE id = $2",
+        )
+        .bind(media)
+        .bind(source)
+        .bind(LIVE_STAGE_ID)
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+
+        let state = app.state.clone();
+        let deleting = tokio::spawn(async move { state.items().delete(media, &admin()).await });
+        // The delete is waiting on the media item's row.
+        let mut waited = 0u32;
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                   AND query LIKE '%FOR UPDATE%' AND query LIKE '%FROM item WHERE id%')",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            waited += 1;
+            assert!(waited < 100_000, "the delete never waited on the row");
+            tokio::task::yield_now().await;
+        }
+        writing.commit().await.unwrap();
+        let outcome = deleting.await.unwrap();
+        assert!(
+            outcome
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<MediaInUse>().is_some()),
+            "{outcome:?}"
+        );
+        assert!(exists(app, media).await, "the media item stays");
+    });
+}
+
+/// The generic delete of an unused media item takes its files' rows with it
+/// and queues their bytes for erasure, which keeps them from being served
+/// until the file cleanup removes them.
+#[test]
+fn a_deleted_media_items_files_wait_in_the_erasure_queue() {
+    run_test(async {
+        let app = site();
+        let (media, (file, _, uri)) = image(app, &format!("bg15j queued {}", stamp())).await;
+        let db = app.db.clone();
+        let queued_uri = uri.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM pending_file_erasure WHERE uri = $1")
+                .bind(queued_uri)
+                .execute(&db)
+                .await;
+        });
+        assert!(app.state.items().delete(media, &admin()).await.unwrap());
+        let row: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
+                .bind(file)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(!row, "the file's row went with the media item");
+        let queued: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pending_file_erasure WHERE uri = $1)")
+                .bind(&uri)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(queued, "its bytes are queued for erasure");
+        assert!(
+            app.state
+                .files()
+                .is_other_spelling_of_managed(&uri)
+                .await
+                .unwrap(),
+            "and not served meanwhile"
+        );
+        assert_eq!(
+            app.state
+                .files()
+                .erase_pending_uris(std::slice::from_ref(&uri))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!app.state.files().storage().exists(&uri).await.unwrap());
+    });
+}
+
+/// A menu link to a media item's file counts as a use, and its delete takes
+/// the use out of the count.
+#[test]
+fn a_menu_links_delete_takes_its_use_out_of_the_count() {
+    use trovato_kernel::models::{CreateMenuLink, MenuLink};
+    run_test(async {
+        let app = site();
+        let (media, (_, _, uri)) = image(app, &format!("bg15j linked {}", stamp())).await;
+        // The file's address as a page links it.
+        let address = format!("/files/{}", uri.trim_start_matches("local://"));
+        let link = MenuLink::create(
+            &app.db,
+            CreateMenuLink {
+                menu_name: Some("main".to_string()),
+                path: address,
+                title: format!("bg15j link {}", stamp()),
+                parent_id: None,
+                weight: Some(0),
+                hidden: Some(false),
+                plugin: None,
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create the link")
+        .id;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            MenuLink::delete(&db, link).await.ok();
+        });
+        assert_eq!(uses(app, media).await, 1, "the link is a use");
+        assert!(MenuLink::delete(&app.db, link).await.unwrap());
+        assert_eq!(uses(app, media).await, 0, "its delete is one use less");
+    });
+}
+
+/// Twenty uses in drafts the reader may not view, then a published one: the
+/// first page says only that it shows nothing the reader may view, its next
+/// page address names none of the drafts, and the next page shows the
+/// published one.
+#[test]
+fn used_in_never_names_a_hidden_source_in_its_address() {
+    run_test(async {
+        let app = site();
+        let (_, reader) = common::user_holding(app, "bg15j_peek", EDITOR).await;
+        let (author, _) = common::user_holding(app, "bg15j_drafter", &["access content"]).await;
+        let tag = stamp();
+        let (media, (file, _, _)) = image(app, &format!("bg15j peeked {tag}")).await;
+        let per_page = trovato_kernel::content::media_usage::USED_IN_PER_PAGE;
+        let mut drafts = Vec::new();
+        for n in 0..per_page {
+            drafts.push(
+                page(
+                    app,
+                    &format!("bg15j peek draft {tag} {n:03}"),
+                    author,
+                    false,
+                    Some(file),
+                )
+                .await,
+            );
+        }
+        let shown = format!("bg15j peek shown {tag}");
+        page(app, &shown, author, true, Some(file)).await;
+
+        let first = page_at(app, &edit_path(media), &reader).await;
+        assert!(!first.contains(&shown));
+        assert!(
+            !first.contains("Nothing you may view uses this media item."),
+            "not said of every page: {first}"
+        );
+        assert!(first.contains("Nothing you may view on this page of uses."));
+        let next = link_with(&first, "uses_after=").expect("a next page");
+        for draft in &drafts {
+            assert!(
+                !next.contains(&draft.simple().to_string()) && !next.contains(&draft.to_string()),
+                "the address names a hidden draft: {next}"
+            );
+        }
+        let second = page_at(app, &next, &reader).await;
+        assert!(second.contains(&shown), "the published use: {second}");
+        assert!(link_with(&second, "uses_after=").is_none(), "the last page");
+    });
+}
+
+/// A holder of `access media overview` and `edit any media`, without the
+/// content admin's permissions, follows the library's link to a media item's
+/// form and saves it; a failed save shows the uses again; the media address
+/// is not a way to any other item's form.
+#[test]
+fn a_media_editor_edits_from_the_library_without_content_admin_permissions() {
+    run_test(async {
+        let app = site();
+        let held = ["access content", "access media overview", "edit any media"];
+        let (_, cookies) = common::user_holding(app, "bg15j_mediaonly", &held).await;
+        let tag = stamp();
+        let (media, (file, _, _)) = image(app, &format!("bg15j editable {tag}")).await;
+        let using = format!("bg15j editable page {tag}");
+        let other = page(app, &using, Uuid::nil(), true, Some(file)).await;
+
+        let library = page_at(app, "/admin/content/media?display=table", &cookies).await;
+        let href = link_with(&library.replace("&#x2F;", "/"), &format!("{media}/edit"))
+            .expect("the library's edit link");
+        let html = page_at(app, &href, &cookies).await;
+        assert!(html.contains(&using), "its uses");
+
+        let file_text = file.to_string();
+        // A title left empty: the form again, with its uses.
+        let failed = submit(
+            app,
+            &href,
+            "item_edit_image",
+            &[
+                ("title", ""),
+                ("file", &file_text),
+                ("alt", "A red square"),
+                ("status", "1"),
+            ],
+            &cookies,
+        )
+        .await;
+        assert!(!failed.status.is_redirection(), "{}", failed.page);
+        assert!(
+            failed.page.contains("Used in") && failed.page.contains(&using),
+            "{}",
+            failed.page
+        );
+
+        let renamed = format!("bg15j renamed {tag}");
+        let saved = submit(
+            app,
+            &href,
+            "item_edit_image",
+            &[
+                ("title", &renamed),
+                ("file", &file_text),
+                ("alt", "A red square"),
+                ("status", "1"),
+            ],
+            &cookies,
+        )
+        .await;
+        assert!(
+            saved.status.is_redirection(),
+            "{} {}",
+            saved.status,
+            saved.page
+        );
+        let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(media)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(title, renamed);
+
+        // Not another item's form, by either address.
+        assert_eq!(
+            get(app, &edit_path(other), &cookies).await.status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(app, &format!("/admin/content/{other}/edit"), &cookies)
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// The media edit address saves media alone: a post naming a page there is
+/// not found, and the page is as it was.
+#[test]
+fn the_media_edit_address_saves_no_other_item() {
+    run_test(async {
+        let app = site();
+        let title = format!("bg15j untouched {}", stamp());
+        let other = page(app, &title, Uuid::nil(), true, None).await;
+        let (_, cookies) = common::user_holding(
+            app,
+            "bg15j_contentadmin",
+            &[
+                "access administration pages",
+                "access content",
+                "edit any content",
+            ],
+        )
+        .await;
+        let html = page_at(app, &format!("/admin/content/{other}/edit"), &cookies).await;
+        let body = format!(
+            "{}&title={}",
+            common::form_fields(&html, &format!("item_edit_{PAGE}")),
+            urlencoding::encode("bg15j changed")
+        );
+        let answered = post(app, &edit_path(other), body, &cookies).await;
+        assert_eq!(answered.status, StatusCode::NOT_FOUND, "{}", answered.page);
+        let stored: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(other)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, title);
     });
 }
