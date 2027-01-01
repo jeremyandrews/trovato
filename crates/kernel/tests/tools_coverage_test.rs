@@ -65,9 +65,11 @@ const METHODS: &[&str] = &["post", "put", "delete", "patch"];
 const DIRECT_WRITES: &[&str] = &[
     "items().create_retained(",
     "items().create_addressed(",
+    "items().create_with_media(",
     "items().update(",
     "items().update_moderated_in(",
     "items().update_addressed(",
+    "items().update_with_media(",
     "items().delete(",
     "items().revert_to_revision(",
     "items().delete_revision(",

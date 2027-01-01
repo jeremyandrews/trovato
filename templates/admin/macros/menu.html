@@ -1,0 +1,4 @@
+{#- Where a menu link leads, for whoever looks at a menu's screens: the title of its
+    page only when they may see the page (`menu_edit::pages_shown` decides), and always
+    the address, which the menu prints to every visitor. -#}
+{% macro leads_to(path, page="", unseen=false) %}{% if page %}{{ page }} <code>{{ path }}</code>{% elif unseen %}<code>{{ path }}</code> <small>{{ t(s="A page you may not see") }}</small>{% else %}<code>{{ path }}</code>{% endif %}{% endmacro leads_to %}

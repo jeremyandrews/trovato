@@ -8,6 +8,7 @@
 //! submission goes through `FormService::process`, whose built-in validation
 //! is the submission builder, and a save through `FormService::submitted`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
@@ -17,13 +18,19 @@ use uuid::Uuid;
 
 use crate::content::preview::{self, PreviewMode};
 use crate::content::submission::{
-    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+    PostedForm, build_item_fields_with_kinds, is_visible, permitted_text_formats,
 };
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
+use crate::models::item::RevisionChanged;
+use crate::models::menu_link::LinksOfPage;
+use crate::models::menu_link_store::SeenLink;
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
+
+use super::admin_menu::{STAYS_UNDER, STAYS_UNDER_LABEL};
+use super::item_media::{FormMedia, ItemPost, Pending};
 
 /// The request state a form tap runs with: the user, and the full services
 /// handle, so a plugin altering or validating a form can use the host API.
@@ -35,7 +42,8 @@ pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
 /// route's own `extra` elements, through `FormService::build`.
 ///
 /// `posted` is the submission the form is shown again for: the media it chose
-/// are listed though they are not stored.
+/// are listed though they are not stored, and what it searches a `Media` field
+/// for is found ([`super::item_media::form_media`]).
 ///
 /// `preview` is the preview of what was submitted the form is shown again
 /// under, which is what lets a type whose preview is required offer Save.
@@ -59,45 +67,23 @@ pub(crate) async fn build(
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
     // The preview decided them for this same item.
-    let modes = match preview {
-        Some(preview) => preview.modes.clone(),
-        None => super::item::field_modes_for(state, user, type_name, content_type, item).await,
-    };
+    let modes = preview.map(|preview| preview.modes.clone());
     let previewed = preview.is_some();
-    let titles = match item {
-        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
-        None => HashMap::new(),
-    };
-    let language = active_language(state, session).await;
-    let media_choices =
-        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
-    let mut builder = FormBuilder::new(content_type.clone())
-        .with_field_kinds(state.field_kinds().clone())
-        .with_permitted_formats(permitted_text_formats(user))
-        .with_reference_titles(titles)
-        .with_media_choices(media_choices)
-        .with_item_id(item.map(|i| i.id))
-        .with_placeholders(record_reference_placeholders(
-            state,
-            content_type,
-            &language,
-        ))
-        .with_default_placeholder(translate(state, "Search...", &language))
-        .with_owner_hint(translate(state, "Choose the owner first", &language))
-        .with_field_modes(modes)
-        .with_layout_access(user)
+    let (builder, media) = field_builder(
+        state,
+        session,
+        user,
+        content_type,
+        item,
+        posted,
+        modes,
+        action,
+    )
+    .await?;
+    let previewed = previewed || media.previewed;
+    let builder = builder
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
         .with_title_optional(type_rules(state, type_name).await.title_optional());
-    // A failure to read the limits leaves the size off the widget; the server
-    // still enforces the limit on the upload.
-    // Only a form with a file field has anywhere to show it.
-    let has_file_field = content_type.fields.iter().any(|f| {
-        crate::content::file_refs::is_file_field(f)
-            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
-    });
-    if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
-        builder = builder.with_upload_limit(limit);
-    }
     let mut extra = extra;
     if let Some(moderation) = &moderation {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
@@ -121,7 +107,7 @@ pub(crate) async fn build(
         }
     };
     let settings = type_row.as_ref().map(|row| &row.settings);
-    extra.extend(menu_element(state, user, settings, item).await);
+    extra.extend(menu_element(state, user, settings, item, action).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
     extra.extend(retention_element(user, item));
     let mode = PreviewMode::of(settings);
@@ -135,8 +121,17 @@ pub(crate) async fn build(
     }
     .elements(extra);
     // A type that must be previewed offers Save only under a preview.
-    if mode == PreviewMode::Required && !previewed {
+    let save = mode != PreviewMode::Required || previewed;
+    if !save {
         form.elements.remove("op");
+    }
+    if media.uploads {
+        form = form.attribute("enctype", "multipart/form-data");
+    }
+    if let Some(button) = media.enter_button(save)
+        && let Some(title) = form.elements.get_mut("title")
+    {
+        title.prefix = Some(button);
     }
 
     let mut form_state = FormState::new(form.form_id.clone(), form.form_build_id.clone());
@@ -145,6 +140,7 @@ pub(crate) async fn build(
             .extra
             .insert(preview::PREVIEWED.to_string(), Value::Bool(true));
     }
+    media.remember(&mut form_state);
     form_state.user_id = Some(user.id);
     form_state.item_id = item.map(|i| i.id);
     form_state.item_type = Some(type_name.clone());
@@ -152,6 +148,134 @@ pub(crate) async fn build(
         .forms()
         .build(form, session, &tap_state(state, user), form_state)
         .await
+}
+
+/// The controls for the fields of `content_type`, holding what `item` holds, as
+/// `user` may see and change them. `posted` is what [`build`] says of it. `modes` are
+/// the fields' modes when they were decided before. With them comes what the `Media`
+/// fields list, for the state of the form at `action` to keep ([`FormMedia::remember`]).
+#[allow(clippy::too_many_arguments)] // One form, and who it is for.
+pub(crate) async fn field_builder(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    posted: Option<&PostedForm>,
+    modes: Option<HashMap<String, FieldMode>>,
+    action: &str,
+) -> anyhow::Result<(FormBuilder, FormMedia)> {
+    let type_name = &content_type.machine_name;
+    let modes = match modes {
+        Some(modes) => modes,
+        None => super::item::field_modes_for(state, user, type_name, content_type, item).await,
+    };
+    let titles = match item {
+        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
+        None => HashMap::new(),
+    };
+    let language = active_language(state, session).await;
+    let mut media =
+        super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
+            .await?;
+    let shown = posted
+        .map(|posted| shown(content_type, item, &modes, posted))
+        .unwrap_or_default();
+    let mut builder = FormBuilder::new(content_type.clone())
+        .with_field_kinds(state.field_kinds().clone())
+        .with_permitted_formats(permitted_text_formats(user))
+        .with_reference_titles(titles)
+        .with_media(std::mem::take(&mut media.widgets))
+        .with_slots(posted.map(|p| slots(content_type, p)).unwrap_or_default())
+        .with_shown(shown)
+        .with_item_id(item.map(|i| i.id))
+        .with_placeholders(record_reference_placeholders(
+            state,
+            content_type,
+            &language,
+        ))
+        .with_default_placeholder(translate(state, "Search...", &language))
+        .with_owner_hint(translate(state, "Choose the owner first", &language))
+        .with_field_modes(modes)
+        .with_layout_access(user);
+    // A failure to read the limits leaves the size off the widget; the server
+    // still enforces the limit on the upload.
+    // Only a form with a file field has anywhere to show it.
+    let has_file_field = content_type.fields.iter().any(|f| {
+        crate::content::file_refs::is_file_field(f)
+            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
+    });
+    if has_file_field {
+        // Read already when a `Media` field shows it too.
+        let limit = match media.limit.take() {
+            Some(limit) => Some(limit),
+            None => state.files().upload_limit_summary(user.id).await.ok(),
+        };
+        if let Some(limit) = limit {
+            builder = builder.with_upload_limit(limit);
+        }
+    }
+    Ok((builder, media))
+}
+
+/// Whether each field of `content_type` with a `visible_when` condition shows
+/// for what `posted` says, as a save of it decides: with no script this is how
+/// an editor reaches a field that another one opens.
+fn shown(
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    modes: &HashMap<String, FieldMode>,
+    posted: &PostedForm,
+) -> HashMap<String, bool> {
+    let stored = item.and_then(|i| i.fields.as_object());
+    let rendered: Vec<String> = content_type
+        .fields
+        .iter()
+        .map(|f| &f.field_name)
+        .filter(|name| modes.get(*name).copied().unwrap_or_default() == FieldMode::Editable)
+        .cloned()
+        .collect();
+    content_type
+        .fields
+        .iter()
+        .filter(|f| f.visible_when_condition().is_some())
+        .map(|f| {
+            let shown = is_visible(f, content_type, stored, &rendered, Some(posted));
+            (f.field_name.clone(), shown)
+        })
+        .collect()
+}
+
+/// How many slots each multi value field of `posted` had: a script adds them
+/// one by one, and a form shown again has to have room for what was typed. All
+/// the fields together get no more than `posted` has values.
+fn slots(content_type: &ContentTypeDefinition, posted: &PostedForm) -> HashMap<String, usize> {
+    let most = posted.0.len();
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for (key, _) in &posted.0 {
+        let Some((field, rest)) = key.split_once('[') else {
+            continue;
+        };
+        let Some(delta) = rest
+            .split_once(']')
+            .and_then(|(delta, _)| delta.parse::<usize>().ok())
+            .filter(|delta| *delta < most)
+        else {
+            continue;
+        };
+        if content_type.fields.iter().any(|f| f.field_name == field) {
+            let count = slots.entry(field.to_string()).or_default();
+            *count = (*count).max(delta + 1);
+        }
+    }
+    let mut left = most;
+    for field in &content_type.fields {
+        if let Some(count) = slots.get_mut(&field.field_name) {
+            *count = (*count).min(left);
+            left -= *count;
+        }
+    }
+    slots
 }
 
 /// The preview mode of `type_name`: its `preview_mode` setting, or the
@@ -335,67 +459,6 @@ async fn reference_titles(
         }
     }
     titles
-}
-
-/// What each `Media` field on the form lists: the media sent and stored, then the
-/// newest the user may use, each unpublished one marked. A field the user may
-/// not see is not read.
-async fn media_choices(
-    state: &AppState,
-    user: &UserContext,
-    content_type: &ContentTypeDefinition,
-    item: Option<&Item>,
-    posted: Option<&PostedForm>,
-    modes: &HashMap<String, FieldMode>,
-    language: &str,
-) -> anyhow::Result<HashMap<String, Vec<(String, String)>>> {
-    let fields: Vec<&trovato_sdk::types::FieldDefinition> = content_type
-        .fields
-        .iter()
-        .filter(|f| crate::content::media_field::is_media_field(f))
-        .filter(|f| modes.get(&f.field_name) != Some(&FieldMode::Hidden))
-        .collect();
-    if fields.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let chosen = fields
-        .iter()
-        .map(|field| {
-            let name = &field.field_name;
-            let sent = posted.map_or_else(Vec::new, |p| p.checkbox_values(name));
-            let mut ids: Vec<Uuid> = sent
-                .iter()
-                .filter_map(|id| id.trim().parse().ok())
-                .collect();
-            ids.extend(crate::content::file_refs::distinct_uuids(
-                item.and_then(|i| i.fields.get(name)),
-            ));
-            let mut seen = std::collections::HashSet::new();
-            ids.retain(|id| seen.insert(*id));
-            (name.clone(), ids)
-        })
-        .collect();
-    let unseen = translate(state, "A media item you may not see", language);
-    let hidden = translate(state, "not shown to visitors", language);
-    let choices = state.items().media_choices(user, &fields, &chosen).await?;
-    Ok(choices
-        .into_iter()
-        .map(|(field, listed)| {
-            let options = listed
-                .into_iter()
-                .map(|choice| {
-                    let name = choice.name.unwrap_or_else(|| unseen.clone());
-                    let label = if choice.shown {
-                        name
-                    } else {
-                        format!("{name} ({hidden})")
-                    };
-                    (choice.id.to_string(), label)
-                })
-                .collect();
-            (field, options)
-        })
-        .collect())
 }
 
 /// After `item` was saved published: a warning naming the media it holds that
@@ -659,17 +722,58 @@ pub(crate) async fn type_rules(
     }
 }
 
-/// Check a submission: CSRF, the form state, the title, the submission builder
-/// and `tap_form_validate`. On success, the form state and the field map to
-/// save.
-pub(crate) async fn process(
+/// A submission found fit to save.
+pub(crate) struct Processed<'a> {
+    pub form_state: FormState,
+    /// The field map to save. A field an upload was sent for holds the id its
+    /// media item gets.
+    pub fields: Map<String, Value>,
+    /// The uploads to store and to save with the item.
+    pub uploads: Vec<Pending>,
+    /// The submission with those ids among its values, for `tap_form_submit`.
+    pub posted: Cow<'a, PostedForm>,
+}
+
+impl Processed<'_> {
+    /// The field map for a preview, which makes no media item: the fields
+    /// without what is uploaded.
+    pub fn without_uploads(self) -> Map<String, Value> {
+        let mut fields = self.fields;
+        for upload in &self.uploads {
+            let (field, id) = upload.names();
+            let id = id.to_string();
+            match fields.get_mut(field) {
+                Some(Value::Array(ids)) => ids.retain(|v| v.as_str() != Some(id.as_str())),
+                _ => {
+                    fields.remove(field);
+                }
+            }
+        }
+        fields
+    }
+}
+
+/// Check a submission: CSRF, the form state, the title, the uploads, the
+/// submission builder and `tap_form_validate`. Nothing is stored: that is the
+/// caller's, once it is about to save ([`super::item_media::store`]).
+pub(crate) async fn process<'a>(
     state: &AppState,
     session: &Session,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
     item: Option<&Item>,
-    posted: &PostedForm,
-) -> Result<(FormState, Map<String, Value>), ProcessError> {
+    post: &'a ItemPost,
+) -> Result<Processed<'a>, ProcessError> {
+    // Each upload is a choice of the media item it will be.
+    let mut sent = Pending::of(state, content_type, post);
+    let mut with_uploads = Cow::Borrowed(&post.form);
+    for (field, id) in sent.uploads.iter().map(Pending::names) {
+        with_uploads
+            .to_mut()
+            .0
+            .push((format!("{field}[]"), id.to_string()));
+    }
+    let posted: &PostedForm = &with_uploads;
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
     // An empty title the type's rules or title constraints judge is left to
@@ -696,63 +800,93 @@ pub(crate) async fn process(
     // preview. A preview itself is always allowed.
     let must_preview = !wants_preview(posted)
         && preview_mode(state, &content_type.machine_name).await == PreviewMode::Required;
-    state
-        .forms()
-        .process(
-            &build_id,
-            posted,
-            session,
-            &tap_state(state, user),
-            |form_state| {
-                if form_state.item_type.as_deref() != Some(content_type.machine_name.as_str())
-                    || form_state.item_id != item.map(|i| i.id)
-                {
-                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
-                }
-                let mut errors = Vec::new();
-                if must_preview
-                    && form_state.extra.get(preview::PREVIEWED) != Some(&Value::Bool(true))
-                {
-                    errors.push(ValidationError::form("Preview this item before saving it."));
-                }
-                if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
-                    errors.push(ValidationError::field("title", "Title is required."));
-                }
-                let built = build_item_fields_with_kinds(
-                    item.and_then(|i| i.fields.as_object()),
-                    content_type,
-                    &form_state.rendered_fields,
-                    posted,
-                    &formats,
-                    state.field_kinds(),
-                );
-                // A page builder field's page is checked against the
-                // registry here, so the form shows each refused value at its
-                // field; ItemService checks it again on every other path.
-                if let Ok(fields) = &built {
-                    errors.extend(page_builder_errors(
-                        state.page_builder_components(),
-                        content_type,
-                        fields,
-                        item.map(|i| &i.fields),
-                    ));
-                }
-                match built {
-                    Ok(fields) if errors.is_empty() => Ok(fields),
-                    Ok(_) => Err(errors),
-                    Err(more) => {
-                        errors.extend(more);
-                        Err(errors)
+    let refused = std::mem::take(&mut sent.errors);
+    let (form_state, fields) =
+        state
+            .forms()
+            .process(
+                &build_id,
+                posted,
+                session,
+                &tap_state(state, user),
+                |form_state| {
+                    if form_state.item_type.as_deref() != Some(content_type.machine_name.as_str())
+                        || form_state.item_id != item.map(|i| i.id)
+                    {
+                        return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
                     }
-                }
-            },
-        )
-        .await
+                    let mut errors = Vec::new();
+                    if must_preview
+                        && form_state.extra.get(preview::PREVIEWED) != Some(&Value::Bool(true))
+                    {
+                        errors.push(ValidationError::form("Preview this item before saving it."));
+                    }
+                    if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
+                        errors.push(ValidationError::field("title", "Title is required."));
+                    }
+                    let stored = item.and_then(|i| i.fields.as_object());
+                    // What is wrong with a file sent for a field that is hidden, or
+                    // was not on the form, is as beside the point as its values.
+                    errors.extend(
+                        content_type
+                            .fields
+                            .iter()
+                            .filter(|f| form_state.rendered_fields.contains(&f.field_name))
+                            .filter(|f| {
+                                let rendered = &form_state.rendered_fields;
+                                is_visible(f, content_type, stored, rendered, Some(posted))
+                            })
+                            .filter_map(|f| refused.get(&f.field_name).cloned()),
+                    );
+                    let built = build_item_fields_with_kinds(
+                        stored,
+                        content_type,
+                        &form_state.rendered_fields,
+                        posted,
+                        &formats,
+                        state.field_kinds(),
+                    );
+                    // A page builder field's page is checked against the
+                    // registry here, so the form shows each refused value at its
+                    // field; ItemService checks it again on every other path.
+                    if let Ok(fields) = &built {
+                        errors.extend(page_builder_errors(
+                            state.page_builder_components(),
+                            content_type,
+                            fields,
+                            item.map(|i| &i.fields),
+                        ));
+                    }
+                    match built {
+                        Ok(fields) if errors.is_empty() => Ok(fields),
+                        Ok(_) => Err(errors),
+                        Err(more) => {
+                            // A field whose file was refused was not left empty.
+                            errors.extend(more.into_iter().filter(|e| {
+                                e.field.as_ref().is_none_or(|f| !refused.contains_key(f))
+                            }));
+                            Err(errors)
+                        }
+                    }
+                },
+            )
+            .await?;
+    // A file sent for a field that was not saved goes nowhere.
+    sent.uploads.retain(|upload| {
+        let (field, id) = upload.names();
+        crate::content::file_refs::distinct_uuids(fields.get(field)).contains(&id)
+    });
+    Ok(Processed {
+        form_state,
+        fields,
+        uploads: sent.uploads,
+        posted: with_uploads,
+    })
 }
 
 /// Every registry error in the page builder fields `fields` changes, each as
 /// a form error on its item field naming the component and component field.
-fn page_builder_errors(
+pub(crate) fn page_builder_errors(
     registry: &crate::content::page_builder_components::ComponentRegistry,
     content_type: &ContentTypeDefinition,
     fields: &Map<String, Value>,
@@ -788,7 +922,14 @@ fn page_builder_errors(
 pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
     fn walk(elements: &mut std::collections::BTreeMap<String, FormElement>, posted: &PostedForm) {
         for (name, element) in elements.iter_mut() {
-            if element.disabled || name.starts_with('_') {
+            // What the form was opened on stays so while its editor corrects it.
+            if [MENU_LINK_SHOWN, MENU_LINK_WAS].contains(&name.as_str())
+                && let Some(was) = posted.get(name)
+            {
+                element.default_value = Some(Value::String(was.to_string()));
+                continue;
+            }
+            if element.disabled || (name.starts_with('_') && name != "_stage") {
                 continue;
             }
             match element.element_type {
@@ -889,6 +1030,10 @@ pub(crate) async fn ajax(
 
 /// Whether `user` may still open the form `form_state` was built for.
 async fn may_open(state: &AppState, user: &UserContext, form_state: &FormState) -> bool {
+    if form_state.item_type.as_deref() == Some(crate::content::menu_link_kind::MENU_LINK_TYPE) {
+        // A link's form: who may change the menus may change every link.
+        return user.can(crate::services::site_menu::permission_here());
+    }
     if let Some(item_id) = form_state.item_id {
         let Ok(Some(item)) = state.items().load_shown(item_id).await else {
             return false;
@@ -1407,8 +1552,62 @@ pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
 
 /// Posted beside the menu settings: the id of the item's link the form showed,
 /// empty when it showed none. The save changes or removes only that link, so
-/// a link the form did not show (added while it was open) is left alone.
+/// a link the form did not show (added while it was open) is left alone, and one
+/// that is gone is not made again.
 const MENU_LINK_SHOWN: &str = "_menu_link";
+
+/// Posted beside the menu settings: the link the form showed as it was then, empty when
+/// it showed none ([`ShownLink`]). A form from before says nothing.
+const MENU_LINK_WAS: &str = "_menu_was";
+
+/// The item's link as a form showed it: what tells a save whether its editor changed the
+/// menu settings, and whether anybody else changed the link meanwhile.
+#[derive(Debug, PartialEq, Eq)]
+struct ShownLink {
+    /// The link's revision. A move to another menu is none, so the place counts too.
+    revision: String,
+    weight: i32,
+    /// What the parent select stood at.
+    place: String,
+    title: String,
+}
+
+impl ShownLink {
+    /// As the form carries it.
+    fn posted(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.revision, self.weight, self.place, self.title
+        )
+    }
+
+    /// Read it back; `None` for what no form writes.
+    fn read(posted: &str) -> Option<Self> {
+        let mut parts = posted.splitn(4, '|');
+        let mut next = || parts.next().map(str::to_string);
+        Some(Self {
+            revision: next()?,
+            weight: next()?.parse().ok()?,
+            place: next()?,
+            title: next()?,
+        })
+    }
+
+    /// Whether `link`, now at `revision`, is still what the form showed.
+    fn is_still(&self, link: &crate::models::MenuLink, revision: Option<Uuid>) -> bool {
+        self.revision == revision.map(|id| id.to_string()).unwrap_or_default()
+            && self.place.split(':').next() == Some(link.menu_name.as_str())
+    }
+
+    /// Whether the posted menu settings are the ones the form showed.
+    fn is_left_alone(&self, posted: &PostedForm) -> bool {
+        let value = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        posted.contains("menu_enabled")
+            && value("menu_title") == self.title.trim()
+            && value("menu_parent") == self.place
+            && value("menu_weight") == self.weight.to_string()
+    }
+}
 
 /// What the menu settings of a form are made of.
 struct MenuChoices {
@@ -1421,6 +1620,10 @@ struct MenuChoices {
     /// The kernel link that points at the item, in the first of `menus` that
     /// has one.
     current: Option<crate::models::MenuLink>,
+    /// The revision `current` is at.
+    revision: Option<Uuid>,
+    /// The ids of the links written with an address of the item.
+    by_address: std::collections::HashSet<Uuid>,
 }
 
 /// The menus a form for `item` (none for a new one) offers, `settings` being
@@ -1435,19 +1638,23 @@ async fn menu_choices(
     let live = crate::models::stage::LIVE_STAGE_ID;
     // The item's own link leads to it and was written so, by its path or by its
     // id alone: a link written with an address of it is another one's.
-    let page = item.map(|item| format!("/item/{}", item.id));
-    let read = async |stage| {
-        crate::models::MenuLink::find_by_stage_written(state.db(), stage, page.as_deref()).await
-    };
-    let (mut links, mut to_item) = read(live).await?;
+    let page = item.map(|item| item.id);
+    let read =
+        async |stage| crate::models::MenuLink::find_by_stage_written(state.db(), stage, page).await;
+    let LinksOfPage {
+        mut links,
+        written: mut to_item,
+        mut by_address,
+    } = read(live).await?;
     if stage != live {
-        let (staged, also) = read(stage).await?;
-        links.extend(staged);
-        to_item.extend(also);
+        let staged = read(stage).await?;
+        links.extend(staged.links);
+        to_item.extend(staged.written);
+        by_address.extend(staged.by_address);
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == crate::plugin::names::CORE && to_item.contains(&link.id)
+        link.plugin == crate::plugin::names::CORE && to_item.contains_key(&link.id)
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())
@@ -1470,7 +1677,11 @@ async fn menu_choices(
     Ok(MenuChoices {
         links,
         menus,
+        revision: current
+            .as_ref()
+            .and_then(|link| to_item.get(&link.id).copied().flatten()),
         current,
+        by_address,
     })
 }
 
@@ -1483,6 +1694,7 @@ pub(crate) async fn menu_element(
     user: &UserContext,
     settings: Option<&serde_json::Value>,
     item: Option<&Item>,
+    action: &str,
 ) -> Vec<(String, FormElement)> {
     if !user.can(crate::services::site_menu::permission_here()) {
         return Vec::new();
@@ -1501,6 +1713,8 @@ pub(crate) async fn menu_element(
         links,
         menus,
         current,
+        revision,
+        by_address,
     } = match menu_choices(state, settings, item, stage).await {
         Ok(choices) => choices,
         Err(e) => {
@@ -1531,18 +1745,33 @@ pub(crate) async fn menu_element(
             ));
         }
     }
-    let parent_value = current.map_or_else(
-        || format!("{}:", first.name),
-        |c| {
-            format!(
-                "{}:{}",
-                c.menu_name,
-                c.parent_id.map(|p| p.to_string()).unwrap_or_default()
-            )
-        },
-    );
+    let mut parent_value = current.map_or_else(|| format!("{}:", first.name), under);
+    // One text more at the most, for the note below and this.
+    let stays = current.is_some() && !parents.iter().any(|(value, _)| *value == parent_value);
+    let text = if stays || !by_address.is_empty() {
+        Some(super::admin_nav::AdminText::for_page(state, user, action).await)
+    } else {
+        None
+    };
+    if let (true, Some(current), Some(text)) = (stays, current, &text) {
+        // Its menu's own choice comes first, and this after it.
+        let top = format!("{}:", current.menu_name);
+        let at = parents
+            .iter()
+            .position(|(value, _)| *value == top)
+            .map_or(parents.len(), |at| at + 1);
+        parent_value = format!("{top}{STAYS_UNDER}");
+        let label = text.plain(STAYS_UNDER_LABEL, &[]);
+        parents.insert(at, (parent_value.clone(), format!("— {label}")));
+    }
 
-    let fieldset = FormElement::fieldset()
+    let shown = current.map(|link| ShownLink {
+        revision: revision.map(|id| id.to_string()).unwrap_or_default(),
+        weight: link.weight,
+        place: parent_value.clone(),
+        title: link.title.clone(),
+    });
+    let mut fieldset = FormElement::fieldset()
         .title("Menu settings")
         .weight(crate::content::STATUS_WEIGHT + 7)
         .attribute("id", "menu-settings")
@@ -1586,13 +1815,61 @@ pub(crate) async fn menu_element(
             FormElement::hidden()
                 .default_value(current.map(|c| c.id.to_string()).unwrap_or_default())
                 .weight(5),
+        )
+        .child(
+            MENU_LINK_WAS,
+            FormElement::hidden()
+                .default_value(shown.map(|shown| shown.posted()).unwrap_or_default())
+                .weight(5),
         );
+    if let Some(text) = text.filter(|_| !by_address.is_empty()) {
+        let named = links.iter().filter(|link| by_address.contains(&link.id));
+        let notes: String = named
+            .map(|link| address_note(&text, &menus, link))
+            .collect();
+        fieldset = fieldset.child("menu_by_address", FormElement::markup(notes).weight(6));
+    }
     vec![("menu".to_string(), fieldset)]
 }
 
+/// What the parent select posts for the place `link` has: its menu, and the link it is
+/// under.
+fn under(link: &crate::models::MenuLink) -> String {
+    let parent = link.parent_id.map(|id| id.to_string()).unwrap_or_default();
+    format!("{}:{parent}", link.menu_name)
+}
+
+/// What the menu settings say of `link`, which leads to the item by an address of it
+/// and so is not theirs to change: where it is, and the way to its own form.
+fn address_note(
+    text: &super::admin_nav::AdminText,
+    menus: &[crate::models::Menu],
+    link: &crate::models::MenuLink,
+) -> String {
+    let menu = menus
+        .iter()
+        .find(|menu| menu.name == link.menu_name)
+        .map_or(link.menu_name.as_str(), |menu| menu.label.as_str());
+    let said = text.html(
+        "This page is also in {menu} as a link to {path}.",
+        &[("menu", menu), ("path", &link.path)],
+    );
+    let change = if link.plugin == crate::plugin::names::CORE {
+        format!(
+            r#" <a href="/admin/structure/menus/{}/{}/edit">{}</a>"#,
+            crate::routes::helpers::html_escape(&link.menu_name),
+            link.id,
+            text.html("Change the link “{title}”", &[("title", &link.title)])
+        )
+    } else {
+        String::new()
+    };
+    format!(r#"<p class="form-item__description">{said}{change}</p>"#)
+}
+
 /// Apply the menu settings a saved form asked for to `item`: create or update
-/// its link (pointing at `/item/{id}`, which the menus show at the item's
-/// alias) when "Provide a menu link" is checked, remove it when unchecked.
+/// its link (which leads to the item itself, at whatever address it has) when
+/// "Provide a menu link" is checked, remove it when unchecked.
 /// Nothing when the form did not offer the settings, or the user may not edit
 /// the menus. The item is already saved, so a change that cannot be made is
 /// not an error for the save: it leaves the link as it was and tells the
@@ -1655,9 +1932,12 @@ enum MenuProblem {
 }
 
 impl MenuProblem {
-    /// A failed write: the parent was moved while the form was saved, or the
-    /// database failed.
+    /// A failed write: the link or its parent was changed while the form was saved, or
+    /// the database failed.
     fn of_write(error: anyhow::Error) -> Self {
+        if error.downcast_ref::<RevisionChanged>().is_some() {
+            return Self::ChangedMeanwhile;
+        }
         if crate::models::menu_link::ParentProblem::of_error(&error).is_some() {
             return Self::ParentGone;
         }
@@ -1688,6 +1968,8 @@ async fn save_menu_link(
         links,
         menus,
         current,
+        revision,
+        by_address: _,
     } = menu_choices(
         state,
         row.as_ref().map(|row| &row.settings),
@@ -1699,25 +1981,53 @@ async fn save_menu_link(
     let shown = posted
         .get(MENU_LINK_SHOWN)
         .and_then(|v| Uuid::parse_str(v.trim()).ok());
-    if current.as_ref().map(|c| c.id) != shown && current.is_some() {
+    let same_link = current.as_ref().map(|c| c.id) == shown;
+    let enabled = posted.contains("menu_enabled");
+    if let Some(was) = posted.get(MENU_LINK_WAS) {
+        // Settings nobody touched leave the menu as it is now, whoever changed it. Those
+        // somebody did are about the link the form showed, and no other.
+        let was = ShownLink::read(was);
+        let left_alone = match &was {
+            Some(was) => was.is_left_alone(posted),
+            None => !enabled,
+        };
+        if left_alone {
+            return Ok(());
+        }
+        let as_shown = match (&was, &current) {
+            (Some(was), Some(link)) => was.is_still(link, revision),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_link || !as_shown {
+            return Err(MenuProblem::ChangedMeanwhile);
+        }
+    } else if !same_link && (current.is_some() || enabled) {
+        // Another link than the form showed, or none to change: a second is not made.
         return Err(MenuProblem::ChangedMeanwhile);
     }
+    // Asked again by the write, which holds the link.
+    let seen = current.as_ref().map(|link| SeenLink {
+        id: link.id,
+        menu_name: link.menu_name.clone(),
+        revision,
+    });
     // A save in a stage writes the stage's rows; a link on Live is Live's
     // (B441): a change to it is refused, an unchanged one is left alone.
     let on_live = |link: &crate::models::MenuLink| {
         item.stage_id != crate::models::stage::LIVE_STAGE_ID && link.stage_id != item.stage_id
     };
 
-    if !posted.contains("menu_enabled") {
+    if !enabled {
         if let Some(link) = current {
             if on_live(&link) {
                 return Err(MenuProblem::OnLive);
             }
             state
                 .menu_links()
-                .delete(link.id)
+                .delete_seen(link.id, seen.as_ref())
                 .await
-                .map_err(MenuProblem::Failed)?;
+                .map_err(MenuProblem::of_write)?;
         }
         return Ok(());
     }
@@ -1746,6 +2056,11 @@ async fn save_menu_link(
         .unwrap_or_default();
     let parent_id = match parent.trim() {
         "" => None,
+        // Where it is now, which the form does not name.
+        STAYS_UNDER => {
+            let stays = current.as_ref().filter(|link| link.menu_name == menu);
+            stays.ok_or(MenuProblem::ParentGone)?.parent_id
+        }
         parent => Some(
             Uuid::parse_str(parent)
                 .ok()
@@ -1765,16 +2080,19 @@ async fn save_menu_link(
         // A new link is on the item's stage, so it goes live with the item.
         state
             .menu_links()
-            .create(crate::models::CreateMenuLink {
-                menu_name: Some(menu.to_string()),
-                path: format!("/item/{}", item.id),
-                title,
-                parent_id,
-                weight: Some(weight),
-                hidden: None,
-                plugin: None,
-                stage_id: Some(item.stage_id),
-            })
+            .create_to_page(
+                crate::models::CreateMenuLink {
+                    menu_name: Some(menu.to_string()),
+                    path: format!("/item/{}", item.id),
+                    title,
+                    parent_id,
+                    weight: Some(weight),
+                    hidden: None,
+                    plugin: None,
+                    stage_id: Some(item.stage_id),
+                },
+                item.id,
+            )
             .await
             .map_err(MenuProblem::of_write)?;
         return Ok(());
@@ -1790,19 +2108,22 @@ async fn save_menu_link(
     if on_live(&link) {
         return Err(MenuProblem::OnLive);
     }
-    if link.menu_name != menu {
+    let moves = link.menu_name != menu;
+    if moves {
         // The links under it move with it.
         let subtree: Vec<Uuid> = own_subtree.into_iter().collect();
         state
             .menu_links()
-            .move_to_menu(&subtree, menu)
+            .move_seen(&subtree, seen.as_ref(), menu)
             .await
             .map_err(MenuProblem::of_write)?;
     }
     state
         .menu_links()
-        .update(
+        .update_seen(
             link.id,
+            // Asked just now by the move, a write of its own.
+            seen.as_ref().filter(|_| !moves),
             crate::models::UpdateMenuLink {
                 menu_name: None,
                 path: None,
@@ -1894,5 +2215,52 @@ mod publishing_tests {
         );
         assert_eq!(parse_authored_on("yesterday"), None);
         assert_eq!(parse_authored_on("2026-13-02T03:04"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trovato_sdk::types::FieldDefinition;
+
+    fn lists(names: &[&str]) -> ContentTypeDefinition {
+        ContentTypeDefinition {
+            machine_name: "t".to_string(),
+            label: "T".to_string(),
+            description: String::new(),
+            title_label: None,
+            fields: names
+                .iter()
+                .map(|name| {
+                    FieldDefinition::new(name, FieldType::Text { max_length: None }).cardinality(-1)
+                })
+                .collect(),
+        }
+    }
+
+    fn posted(names: &[&str]) -> PostedForm {
+        PostedForm(
+            names
+                .iter()
+                .map(|name| (name.to_string(), String::new()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_form_shown_again_has_room_for_every_value_it_sent() {
+        let form = posted(&["title", "_token", "a[0]", "a[2]", "b[1]_part", "other[1]"]);
+        let slots = slots(&lists(&["a", "b", "c"]), &form);
+        assert_eq!(slots.get("a"), Some(&3), "the second was left out");
+        assert_eq!(slots.get("b"), Some(&2));
+        assert_eq!(slots.len(), 2);
+    }
+
+    #[test]
+    fn a_form_has_no_more_slots_than_it_sent_values() {
+        let names = ["a", "b", "c", "d"];
+        let form = posted(&["a[3]", "b[3]", "c[3]", "d[3]"]);
+        let slots = slots(&lists(&names), &form);
+        assert_eq!(slots.values().sum::<usize>(), 4, "{slots:?}");
     }
 }

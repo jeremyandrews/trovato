@@ -13,7 +13,7 @@ const doc = fs.readFileSync(path.join(here, '../../docs/admin/inventory.md'), 'u
 const kernel = doc.split('<!-- kernel routes -->')[1].split('<!-- end kernel routes -->')[0];
 
 /** Not pages: images and JSON endpoints. */
-const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/config/image-styles/preview', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
+const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/config/image-styles/preview', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest', '/admin/structure/menus/{menu}/pages']);
 
 export const routes = kernel
   .split('\n')
@@ -40,7 +40,6 @@ export const routes = kernel
  */
 export const EXPECTED_UNSEEDED = new Map([
   ['/admin/content/files/{id}', 'no file is uploaded'],
-  ['/admin/structure/menus/{menu}/{id}/edit', 'no menu link is generated'],
   ['/admin/structure/records/{type}', 'no record type is defined'],
   ['/admin/structure/records/{type}/{id}', 'no record type is defined'],
   ['/admin/structure/tiles/{id}/edit', 'no tile is placed'],
@@ -74,6 +73,10 @@ export const SEEDED_PLUGINS = new Set(
 
 /** Routes whose instances are linked from another page than their parent path. */
 const LISTED_ON = {
+  // The menu scripts/seed-site.sh imports with links in it; the menus listed
+  // before it have none.
+  '/admin/structure/menus/{menu}/{id}/edit': '/admin/structure/menus/partner_links',
+  '/admin/structure/menus/{menu}/{id}/delete': '/admin/structure/menus/partner_links',
   // The one item scripts/seed-translation.sh translates (BG167d). Its older
   // Italian version links its comparison with the current one.
   '/admin/content/{id}/translate/{lang}': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate',

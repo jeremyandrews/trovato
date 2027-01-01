@@ -30,10 +30,14 @@ use super::kind::{
     COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND, TRANSLATION_KIND, stands_alone,
 };
 use crate::models::menu::STANDARD_MENUS;
+use crate::models::menu_link_store::LinkWrite;
+#[allow(unused_imports)] // Named in the documentation.
+use crate::models::menu_link_store::PathTaken;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateItem, Item};
+use crate::models::{CreateItem, Item, UpdateItem};
 use crate::services::site_menu::permission_here;
 use crate::tap::UserContext;
+use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition};
 
 /// The type of a menu link item: the one the kernel seeds.
 pub const MENU_LINK_TYPE: &str = "menu_link";
@@ -48,6 +52,68 @@ pub const WEIGHT: &str = "weight";
 const EXPANDED: &str = "expanded";
 /// The field holding what the link is about.
 const DESCRIPTION: &str = "description";
+
+/// The fields every menu link has. Who may change the site's menus decides who
+/// changes them, whatever a limit on a field of an item says.
+pub(crate) const KERNEL_FIELDS: [&str; 5] = [LINK, PARENT, WEIGHT, EXPANDED, DESCRIPTION];
+
+/// The names of the controls a link's own form has, which no field of a link may
+/// have: they are posted beside the fields.
+const FORM_NAMES: [&str; 16] = [
+    "title",
+    "status",
+    "log",
+    "op",
+    "path",
+    "path_shown",
+    "parent_id",
+    "hidden",
+    "leads",
+    "leads_page",
+    "leads_path",
+    "found",
+    "page",
+    "page_autocomplete",
+    "find_pages",
+    "revision",
+];
+
+/// Whether `name` is taken on the type `item_type`, by a control of the form of a
+/// menu link.
+pub(super) fn takes_name(item_type: &str, name: &str) -> bool {
+    item_type == MENU_LINK_TYPE && FORM_NAMES.contains(&name)
+}
+
+/// `content_type`, the type of a menu link, with only the fields the site gave its
+/// links: those a link's form shows after its own controls.
+pub(crate) fn added_fields(mut content_type: ContentTypeDefinition) -> ContentTypeDefinition {
+    content_type.fields.retain(|field| {
+        let name = field.field_name.as_str();
+        !KERNEL_FIELDS.contains(&name) && !FORM_NAMES.contains(&name)
+    });
+    content_type
+}
+
+/// The setting that lets a menu link's own field hold any address a menu may lead
+/// to ([`crate::menu::link_path`]), `mailto:` and `tel:` among them, where another
+/// `Link` field holds a web address or a path.
+const MENU_ADDRESS: &str = "menu_address";
+
+/// Say in the field `definitions` of a menu link type that [`LINK`] takes the
+/// addresses of a menu.
+pub(super) fn take_menu_addresses(definitions: &mut [FieldDefinition]) {
+    for field in definitions.iter_mut().filter(|d| d.field_name == LINK) {
+        if !field.settings.is_object() {
+            field.settings = json!({});
+        }
+        field.settings[MENU_ADDRESS] = json!(true);
+    }
+}
+
+/// Whether `field` takes the addresses of a menu.
+pub(super) fn takes_menu_address(field: &FieldDefinition) -> bool {
+    field.settings.get(MENU_ADDRESS) == Some(&json!(true))
+}
 
 /// A menu link to make.
 #[derive(Debug, Clone)]
@@ -73,6 +139,8 @@ pub struct NewMenuLink {
     /// The stage it is made in: Live, the only one a menu link may be on, when
     /// `None`.
     pub stage_id: Option<Uuid>,
+    /// The values of the fields a site gave its links, by name.
+    pub more: serde_json::Map<String, Value>,
 }
 
 impl NewMenuLink {
@@ -89,12 +157,15 @@ impl NewMenuLink {
             enabled: true,
             language: None,
             stage_id: None,
+            more: serde_json::Map::new(),
         }
     }
 
     /// Its field map.
     fn fields(&self) -> Value {
-        let mut fields = json!({ LINK: self.link, WEIGHT: self.weight });
+        let mut fields = Value::Object(self.more.clone());
+        fields[LINK] = self.link.clone();
+        fields[WEIGHT] = json!(self.weight);
         if let Some(parent) = self.parent {
             fields[PARENT] = json!(parent);
         }
@@ -251,6 +322,25 @@ impl ItemService {
     /// [`InvalidFieldValues`], or a failed statement;
     /// nothing is stored.
     pub async fn create_menu_link(&self, new: NewMenuLink, user: &UserContext) -> Result<Item> {
+        self.create_link(new, LinkWrite::default(), user).await
+    }
+
+    /// [`Self::create_menu_link`] for a link a person writes on a screen or with
+    /// a tool, with what they ask for that a field cannot say. The address they
+    /// lead it to must be free in the menu.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_menu_link`], and [`PathTaken`].
+    pub async fn create_link(
+        &self,
+        mut new: NewMenuLink,
+        write: LinkWrite,
+        user: &UserContext,
+    ) -> Result<Item> {
+        if let Some(leads) = &write.leads {
+            new.link = leads.value();
+        }
         if !user.can(permission_here()) {
             warn!(user_id = %user.id, "menu link refused: the user may not change menus");
             return Err(MenuLinkRefused::Denied.into());
@@ -274,9 +364,37 @@ impl ItemService {
             language: new.language,
             log: None,
         };
-        let made = self.create_in_menu(input, user, &new.menu).await?;
+        let made = self.create_in_menu(input, user, &new.menu, &write).await?;
         crate::menu::invalidate_config_menus();
         Ok(made)
+    }
+
+    /// Change the menu link `id`: [`Self::update_expecting`], with what a person
+    /// asks for that a field cannot say. `None` when the site has no such link.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update`], [`crate::models::item::RevisionChanged`] when the
+    /// link is no longer at revision `expected`, and [`PathTaken`].
+    pub async fn update_link(
+        &self,
+        id: Uuid,
+        mut input: UpdateItem,
+        write: &LinkWrite,
+        expected: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        if self
+            .load(id)
+            .await?
+            .is_none_or(|item| item.kind != MENU_LINK_CODE)
+        {
+            return Ok(None);
+        }
+        if let (Some(leads), Some(fields)) = (&write.leads, &mut input.fields) {
+            fields[LINK] = leads.value();
+        }
+        self.update_as_link(id, input, write, expected, user).await
     }
 
     /// Check what a menu link alone must keep: it has a text, and its parent is

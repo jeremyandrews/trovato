@@ -936,6 +936,7 @@ mod tests {
                 hidden,
                 plugin: "core".to_string(),
                 stage_id: stage,
+                follows_page: false,
                 created: 0,
                 changed: 0,
             },

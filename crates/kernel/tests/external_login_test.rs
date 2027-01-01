@@ -134,7 +134,7 @@ fn external_account_pages_consume_state_and_preserve_the_last_method() {
         let path = "/user/linked-accounts";
         let page = html(app.request_with_cookies(get(path), &cookie).await).await;
         assert!(page.contains("1234"));
-        let fields = common::form_fields(&page, "external_unlink");
+        let fields = common::form_fields(&page, "user_external_unlink");
         let post = Request::post(path)
             .header("content-type", "application/x-www-form-urlencoded")
             .header("x-forwarded-for", &ip)
@@ -471,12 +471,13 @@ fn linking_a_provider_answers_with_a_page_that_moves_on() {
             .to_string();
         assert!(policy.contains("form-action 'self';"), "{policy}");
         let page = html(response).await;
-        let fields = common::form_fields(&page, "external_link");
+        let fields = common::form_fields(&page, "user_external_link");
         let post = Request::post(path)
             .header("content-type", "application/x-www-form-urlencoded")
             .header("x-forwarded-for", &ip)
+            // The proof that the account is its owner's (B674).
             .body(Body::from(format!(
-                "{fields}&action=link&choice={provider}"
+                "{fields}&action=link&choice={provider}&current_password=test-login-password"
             )))
             .expect("link");
         let response = app.request_with_cookies(post, &cookie).await;

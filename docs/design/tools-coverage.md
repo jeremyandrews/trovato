@@ -427,6 +427,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | sign in, installer and plumbing | POST | `/user/register/json` | `auth::register_json` | allowlisted: sign up by a visitor: no principal exists yet; the account is made by the registration flow |
 | sign in, installer and plumbing | POST | `/user/webauthn/login/finish` | `webauthn::login_finish` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
 | sign in, installer and plumbing | POST | `/user/webauthn/login/start` | `webauthn::login_start` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
+| sign in, installer and plumbing | POST | `/user/webauthn/proof/start` | `webauthn::proof_start` | allowlisted: WebAuthn ceremony: the challenge for a passkey that proves the account is its owner's, answered by the authenticator; it changes no site data |
 | sign in, installer and plumbing | POST | `/user/webauthn/register/finish` | `webauthn::register_finish` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
 | sign in, installer and plumbing | POST | `/user/webauthn/register/start` | `webauthn::register_start` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
 

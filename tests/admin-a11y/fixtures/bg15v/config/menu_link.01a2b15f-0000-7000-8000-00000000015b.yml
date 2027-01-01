@@ -1,0 +1,11 @@
+id: 01a2b15f-0000-7000-8000-00000000015b
+menu_name: partner_links
+path: /search
+title: Search the plants
+parent_id: 01a2b15f-0000-7000-8000-00000000015a
+weight: 1
+hidden: false
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1798000000
+changed: 1798000000

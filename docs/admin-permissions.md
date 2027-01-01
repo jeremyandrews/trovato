@@ -304,6 +304,27 @@ works and the password signs in to the pages that set up a new one, and nothing
 else. If what they lost is their only passkey, tick the box that removes their
 passkeys: while one that works here is left, the password is refused.
 
+### Adding a passkey or an app asks who it is
+
+An open session is not enough to add a way into an account. Registering a passkey at
+`/user/passkeys`, setting up an app at `/user/two-factor`, making account recovery codes
+and linking an external provider at `/user/linked-accounts` each ask first, in the same
+step, for the proof the account gives:
+
+| The account | What it is asked for |
+|---|---|
+| has an authenticator app | a code from the app, or an unused recovery code; the password is not enough |
+| no app, a role requires a second factor, a passkey that works here | one of its passkeys; the password is not enough |
+| no app, a password | the current password, or one of its passkeys |
+| no app, no password, a passkey that works here | one of its passkeys |
+| none of these (signs in through an external provider, or only has passkeys of an old domain) | a sign in less than 10 minutes ago in this browser; otherwise sign out, sign in again and come back |
+
+The page shows the field it needs before the button is pressed. A wrong password or code
+counts toward the account's sign in lock and its limit of 5 a minute, as at sign in, and
+is recorded as `account.proof_refused` with the reason. A session held for a second factor
+(below) is asked the same, and adds nothing to an account that got a factor meanwhile.
+Somebody who has none of these and whose sign in is too old signs out and in again.
+
 ### Requiring a second factor
 
 The role form has **Requires a second factor**, on every role but `anonymous`, the
