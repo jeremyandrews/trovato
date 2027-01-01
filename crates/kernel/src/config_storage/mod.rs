@@ -226,7 +226,9 @@ pub(crate) fn translation_refusal(
         | Refused::Denied
         | Refused::Title
         | Refused::LongTitle
-        | Refused::Fields => {
+        | Refused::Fields
+        | Refused::UnstorableTitle
+        | Refused::UnstorableFields => {
             format!("item_translation of item {item_id} into '{language}': {refused}")
         }
     }

@@ -928,7 +928,9 @@ fn translation_error_code(e: &anyhow::Error) -> i32 {
             | TranslationRefused::OwnLanguage
             | TranslationRefused::Title
             | TranslationRefused::LongTitle
-            | TranslationRefused::Fields,
+            | TranslationRefused::Fields
+            | TranslationRefused::UnstorableTitle
+            | TranslationRefused::UnstorableFields,
         ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),
     }

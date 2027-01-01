@@ -883,6 +883,10 @@ pub enum TranslationRefused {
     LongTitle,
     /// The fields are not an object of values by field name.
     Fields,
+    /// The title holds a character the database cannot.
+    UnstorableTitle,
+    /// A value or a name in the fields holds one.
+    UnstorableFields,
 }
 
 impl std::fmt::Display for TranslationRefused {
@@ -900,6 +904,9 @@ impl std::fmt::Display for TranslationRefused {
             Self::Title => "a translation needs a title",
             Self::LongTitle => "a title has at most 255 characters",
             Self::Fields => "a translation gives its fields by name",
+            Self::UnstorableTitle | Self::UnstorableFields => {
+                "This holds a character that cannot be stored. Type it again."
+            }
         })
     }
 }
