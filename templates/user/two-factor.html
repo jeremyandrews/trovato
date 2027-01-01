@@ -118,4 +118,7 @@
     <p class="account-page__back"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
     {% endif %}
 </div>
+{# Asks for a passkey before a setup is sent, when that is the proof the
+   account gives: static/js/account-proof.js. #}
+<script src="/static/js/account-proof.js?v={{ asset_version() }}" defer></script>
 {% endblock %}

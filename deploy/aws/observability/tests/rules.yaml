@@ -186,6 +186,86 @@ tests:
           - exp_labels: { severity: morning, site: a }
             exp_annotations: { summary: "a: fewer than 95% of writes and admin pages answer within a second" }
 
+  # A cron call waits for its whole run, and no one waits for the call: Alloy
+  # marks it slo="cron" (scripts/test-observability.sh), so one run in seven
+  # taking over a second says nothing here, alone or beside fast saves.
+  - name: slow cron calls are not people waiting
+    interval: 1m
+    input_series:
+      - { series: 'http_request_duration_seconds_bucket{site="alone",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="1.024"}', values: '0+6x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="alone",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="+Inf"}', values: '0+7x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="mixed",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="1.024"}', values: '0+6x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="mixed",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="+Inf"}', values: '0+7x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="mixed",slo="write",method="POST",path="/x",status="303",pod="1",le="1.024"}', values: '0+1x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="mixed",slo="write",method="POST",path="/x",status="303",pod="1",le="+Inf"}', values: '0+1x500' }
+      # Many fast cron calls do not hide one slow save in ten either.
+      - { series: 'http_request_duration_seconds_bucket{site="people",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="1.024"}', values: '0+20x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="people",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1",le="+Inf"}', values: '0+20x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="people",slo="write",method="POST",path="/x",status="303",pod="1",le="1.024"}', values: '0+9x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="people",slo="write",method="POST",path="/x",status="303",pod="1",le="+Inf"}', values: '0+10x500' }
+    alert_rule_test:
+      - { eval_time: 420m, alertname: CronFailing, exp_alerts: [] }
+      - eval_time: 420m
+        alertname: WritesSlow
+        exp_alerts:
+          - exp_labels: { severity: morning, site: people }
+            exp_annotations: { summary: "people: fewer than 95% of writes and admin pages answer within a second" }
+
+  # Twenty slow answers, as WritesFailing asks for twenty failures.
+  - name: one slow save among the few of a quiet network is not a trend, thirty are
+    interval: 1m
+    input_series:
+      - { series: 'http_request_duration_seconds_bucket{site="quiet",slo="write",method="POST",path="/x",status="303",pod="1",le="1.024"}', values: '0x60 1x60 2x60 3x320' }
+      - { series: 'http_request_duration_seconds_bucket{site="quiet",slo="write",method="POST",path="/x",status="303",pod="1",le="+Inf"}', values: '0x60 1x60 3x60 4x320' }
+      - { series: 'http_request_duration_seconds_bucket{site="slow",slo="write",method="POST",path="/x",status="303",pod="1",le="1.024"}', values: '0x500' }
+      - { series: 'http_request_duration_seconds_bucket{site="slow",slo="write",method="POST",path="/x",status="303",pod="1",le="+Inf"}', values: '0x120 0+1x30 30x350' }
+    alert_rule_test:
+      - eval_time: 300m
+        alertname: WritesSlow
+        exp_alerts:
+          - exp_labels: { severity: morning, site: slow }
+            exp_annotations: { summary: "slow: fewer than 95% of writes and admin pages answer within a second" }
+
+  # What the write rules said of cron before it had a label of its own: every
+  # call fails, one in ten does. And what they never saw: calls that are
+  # refused, or cut off, or never made, where only the job knows.
+  - name: a cron call that fails is noticed, and is not a failing write
+    interval: 1m
+    input_series:
+      - { series: 'http_requests_total{site="broken",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="some",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="some",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+9x500' }
+      # Refused calls, which anyone can make, neither hide one failure in ten
+      # nor are failures.
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+9x500' }
+      - { series: 'http_requests_total{site="guessed",slo="cron",method="POST",path="/cron/{key}",status="403",pod="1"}', values: '0+30x500' }
+      - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="403",pod="1"}', values: '0+30x500' }
+      - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="200",pod="1"}', values: '0+1x500' }
+      - { series: 'http_requests_total{site="fine",slo="cron",method="POST",path="/cron/{key}",status="500",pod="1"}', values: '0x200 1x300' }
+      - { series: 'kube_cronjob_created{namespace="fine",cronjob="trovato-cron"}', values: '0x500' }
+      - { series: 'kube_cronjob_status_last_successful_time{namespace="fine",cronjob="trovato-cron"}', values: '0+60x500' }
+      - { series: 'kube_cronjob_created{namespace="refused",cronjob="trovato-cron"}', values: '0x500' }
+      - { series: 'kube_cronjob_status_last_successful_time{namespace="refused",cronjob="trovato-cron"}', values: '0+60x360 21600x140' }
+      - { series: 'kube_cronjob_created{namespace="never",cronjob="trovato-cron"}', values: '0x500' }
+    alert_rule_test:
+      - { eval_time: 420m, alertname: WritesFailing, exp_alerts: [] }
+      - { eval_time: 420m, alertname: WritesFailingSlowly, exp_alerts: [] }
+      - { eval_time: 420m, alertname: JobNotRunning, exp_alerts: [] }
+      - eval_time: 420m
+        alertname: CronFailing
+        exp_alerts:
+          - exp_labels: { severity: morning, site: broken }
+            exp_annotations: { summary: "broken: cron calls fail, or none has succeeded for half an hour" }
+          - exp_labels: { severity: morning, site: some }
+            exp_annotations: { summary: "some: cron calls fail, or none has succeeded for half an hour" }
+          - exp_labels: { severity: morning, site: guessed }
+            exp_annotations: { summary: "guessed: cron calls fail, or none has succeeded for half an hour" }
+          - exp_labels: { severity: morning, site: refused }
+            exp_annotations: { summary: "refused: cron calls fail, or none has succeeded for half an hour" }
+          - exp_labels: { severity: morning, site: never }
+            exp_annotations: { summary: "never: cron calls fail, or none has succeeded for half an hour" }
+
   - name: what heals itself is a morning item
     interval: 1m
     input_series:

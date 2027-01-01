@@ -771,6 +771,13 @@ async fn setup_session(
             .await?;
         session.insert(SESSION_USER_ID, user_id).await?;
         session.insert(SESSION_TENANT_ID, write_tenant()).await?;
+        // When, for a change that a recent sign in proves (B674).
+        session
+            .insert(
+                crate::services::account_proof::SESSION_SIGNED_IN_AT,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?;
         session
             .insert(SESSION_ACTIVE_STAGE, Option::<String>::None)
             .await?;

@@ -370,10 +370,14 @@ pub(crate) async fn check_link_write(conn: &mut PgConnection, write: LinkWrite<'
         0
     };
     if deepest > limit && deepest > was {
-        return Err(refused(
-            constraints::MAX_DEPTH,
-            format!("Parent link: would put links deeper than the {limit} levels this menu has."),
-        ));
+        let mut message =
+            format!("Parent link: would put links deeper than the {limit} levels this menu has.");
+        if limit < DEPTH_LIMIT {
+            message.push_str(&format!(
+                " The menu's settings can allow more: Most levels, up to {DEPTH_LIMIT}."
+            ));
+        }
+        return Err(refused(constraints::MAX_DEPTH, message));
     }
     super::item_checks::test_hooks::after_menu_check().await;
     Ok(())

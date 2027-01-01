@@ -1,4 +1,5 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/menu.html" as menus %}
 
 {% block page_title %}{{ t(s="Delete {name}", name=title) }}{% endblock page_title %}
 
@@ -9,6 +10,7 @@
     {% else %}
     <p>{{ t(s="Delete this link?") }}</p>
     {% endif %}
+    <p>{{ t(s="It leads to:") }} {{ menus::leads_to(path=link_path, page=page, unseen=unseen) }}</p>
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     <p><a href="/admin/structure/menus/{{ menu.name }}">{{ t(s="Cancel") }}</a></p>
 </div>

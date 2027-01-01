@@ -8,7 +8,8 @@
 //! that is never more than N (the B371 guard).
 //!
 //! The turn is a row of `background_turn` per resource (a plugin queue, the
-//! timers, an outbox): the site the last claim ended on. The claim reads it and
+//! timers, an outbox; the sweep of old image derivatives keeps its own turn
+//! there too): the site the last claim ended on. The claim reads it and
 //! moves it in one statement, so every server sees the same turn and a claim
 //! costs no statement beyond the claim itself. Sites with ready rows are found
 //! with a loose index scan (one index probe per site, never a read of a site's

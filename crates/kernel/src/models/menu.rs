@@ -246,8 +246,11 @@ impl Menu {
         Ok(said)
     }
 
-    /// Change the label and description of the menu `name` of here; `false`
-    /// when there is none. A standard menu without a record is given one.
+    /// Change the label and description of the menu `name` of here, and how many
+    /// levels it has when `max_depth` says so: not fewer than its links have, read
+    /// under the menu's lock, as every write of its links is
+    /// ([`crate::content::menu_tree`]). A standard menu without a record is given
+    /// one.
     ///
     /// # Errors
     ///
@@ -257,21 +260,45 @@ impl Menu {
         name: &str,
         label: &str,
         description: &str,
-    ) -> Result<bool> {
+        max_depth: Option<i32>,
+    ) -> Result<Relabelled> {
         if is_standard(name) {
             Self::named(name, label).insert(pool).await?;
         }
-        let done = sqlx::query(
-            "UPDATE menu SET label = $3, description = $4 WHERE tenant_id = $1 AND name = $2",
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let stored: Option<i32> = sqlx::query_scalar(
+            "SELECT max_depth FROM menu WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
+        )
+        .bind(write_tenant())
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock a menu")?;
+        let Some(stored) = stored else {
+            return Ok(Relabelled::NoMenu);
+        };
+        let wanted = max_depth.unwrap_or(stored);
+        if wanted < stored {
+            let most = crate::content::menu_tree::DEPTH_LIMIT;
+            let levels = crate::content::menu_tree::levels(&mut tx, name, most).await?;
+            if levels > wanted {
+                return Ok(Relabelled::TooShallow(levels));
+            }
+        }
+        sqlx::query(
+            "UPDATE menu SET label = $3, description = $4, max_depth = $5 \
+             WHERE tenant_id = $1 AND name = $2",
         )
         .bind(write_tenant())
         .bind(name)
         .bind(label)
         .bind(description)
-        .execute(pool)
+        .bind(wanted)
+        .execute(&mut *tx)
         .await
         .context("failed to change a menu")?;
-        Ok(done.rows_affected() > 0)
+        tx.commit().await.context("failed to commit a menu")?;
+        Ok(Relabelled::Done(wanted))
     }
 
     /// Delete the record of the menu `name` of here, its links or not.
@@ -319,6 +346,17 @@ impl Menu {
         .await
         .context("failed to read what uses a menu")
     }
+}
+
+/// What [`Menu::relabel`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relabelled {
+    /// The menu is changed and has this many levels.
+    Done(i32),
+    /// Nothing is changed: its links have this many levels, more than were asked for.
+    TooShallow(i32),
+    /// There is no such menu.
+    NoMenu,
 }
 
 /// What uses a menu ([`Menu::uses`]).
