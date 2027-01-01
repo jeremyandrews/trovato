@@ -58,6 +58,12 @@ const KINDS: &[Kind] = &[
                  deleted copy to the shared row its site reads then",
             ),
             (
+                "crates/kernel/migrations/20270102214403_comment_search_entries.sql",
+                6,
+                "the trigger on both tables that notes what a comment type says anew: a site's own row \
+                 for that site, the shared one for each site that has none of its own",
+            ),
+            (
                 "crates/kernel/src/services/catalogue_split.rs",
                 8,
                 "the first start, which divides the rows between the two tables",
