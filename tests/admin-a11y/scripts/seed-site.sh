@@ -33,7 +33,8 @@ done
 "$TROVATO" config import tests/admin-a11y/fixtures/bg15v/config
 
 # A shipped content type the site has changed: only such a type can be put back
-# as shipped, on a page of its own.
+# as shipped, on a page of its own. The same of the type's search weights, one of
+# which it sets.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg57s5/config
 
 # Room for form posts at the pace of the checks.

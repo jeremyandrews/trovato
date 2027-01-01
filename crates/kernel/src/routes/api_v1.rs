@@ -751,7 +751,7 @@ async fn list_page_builder_components(
 
 /// The lenses an editor may draw a referenced item through, each with its
 /// label in the viewer's language: the kernel's lenses a card or a list
-/// cell is drawn with, then every lens a site builder saved, by name.
+/// cell is drawn with, then every other the site draws with, by name.
 fn reference_lens_choices() -> serde_json::Value {
     use crate::display::lens;
     let kernel = [
@@ -767,7 +767,7 @@ fn reference_lens_choices() -> serde_json::Value {
             serde_json::json!({ "value": value, "label": crate::i18n::text(label, &[]) })
         })
         .collect();
-    for name in lens::lens_names() {
+    for name in lens::offered_lens_names() {
         if lens::KERNEL_LENSES.contains(&name.as_str()) {
             continue;
         }
