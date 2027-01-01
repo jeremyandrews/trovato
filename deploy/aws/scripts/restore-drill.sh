@@ -312,6 +312,17 @@ admin="drill-$(openssl rand -hex 4)"
 password="$(openssl rand -hex 24)"
 role="$(sql -c "SELECT name FROM roles WHERE is_admin AND tenant_id IS NULL ORDER BY created LIMIT 1")"
 [[ -n "$role" ]] || role="$(sql -c "SELECT name FROM roles WHERE is_admin ORDER BY created LIMIT 1")"
+# A site's administrator roles require a second factor (B676), which the
+# drill's administrator, signing in with a password to read private files,
+# has not got. On a copy of such a schema it holds a role of its own with the
+# every permission setting and no second factor; the copy is thrown away.
+if [[ "$(sql -c "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'roles' AND column_name = 'requires_second_factor')")" == t ]]; then
+    role="drill_$(openssl rand -hex 4)"
+    sql -v role="$role" >/dev/null <<'SQL'
+INSERT INTO roles (id, name, machine_name, is_admin, requires_second_factor)
+VALUES (gen_random_uuid(), :'role', :'role', true, false);
+SQL
+fi
 s3_env=(S3_BUCKET="$target_bucket" S3_PREFIX=files FILE_STORAGE=s3)
 if [[ "$mode" == local ]]; then
     s3_env+=(S3_REGION="${AWS_DEFAULT_REGION:-us-east-1}" S3_ENDPOINT="$site_s3_endpoint" S3_ALLOW_HTTP=true AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY")

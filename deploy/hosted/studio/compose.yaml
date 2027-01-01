@@ -22,6 +22,9 @@ x-kernel: &kernel
     SITE_URL: http://trovato.site:3100
     COOKIE_SECURE: never
     CRON_KEY: ${CRON_KEY:?install.env}
+    # The network administrator and every site owner need a second factor, and
+    # an authenticator app needs this key (`openssl rand -hex 32`, in install.env).
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:?install.env}
     # The image's catalogue first, then site plugins assembled on the host.
     PLUGINS_DIR: /app/plugins:/plugins-extra
     TEMPLATES_DIR: /app/templates

@@ -5,7 +5,9 @@
 
 use crate::content::owned_vocabulary;
 use crate::error::AppError;
-use crate::models::{Category, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag};
+use crate::models::{
+    Category, CategoryRefused, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag,
+};
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{
     get_user_context, inject_site_context, require_csrf_header, require_permission_json,
@@ -49,6 +51,16 @@ async fn authorize_category_mutation(
     require_permission_json(state, session, ADMINISTER_CATEGORIES).await?;
     require_csrf_header(session, headers).await?;
     Ok(())
+}
+
+/// The answer to a failed change of a category: `403` with the reason for one
+/// the site may not change, else an internal error.
+fn change_failed(e: anyhow::Error) -> AppError {
+    if e.is::<CategoryRefused>() {
+        AppError::with_status(StatusCode::FORBIDDEN, e.to_string())
+    } else {
+        AppError::internal(e)
+    }
 }
 
 /// Create the category router.
@@ -273,7 +285,7 @@ async fn update_category(
         .categories()
         .update_category(&id, input)
         .await
-        .map_err(AppError::internal)?
+        .map_err(change_failed)?
         .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "category not found"))?;
 
     Ok(Json(CategoryResponse {
@@ -297,7 +309,7 @@ async fn delete_category(
         .categories()
         .delete_category(&id)
         .await
-        .map_err(AppError::internal)?;
+        .map_err(change_failed)?;
 
     if deleted {
         Ok(StatusCode::NO_CONTENT)

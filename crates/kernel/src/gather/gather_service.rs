@@ -3295,7 +3295,17 @@ impl GatherService {
             }
         }
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
-        if let Some(scope) = tenant_filter {
+        // Outside a request a category's machine name means the main site's, so
+        // a list of categories or of tags is the main site's there.
+        let main_site = crate::tenant_scope::current().is_none()
+            && matches!(
+                builder.base_table(),
+                "category" | "category_tag" | "category_tag_rows"
+            )
+            && !builder.network_wide();
+        if main_site {
+            builder = builder.with_tenant(crate::models::tenant::DEFAULT_TENANT_ID);
+        } else if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
         } else if let Some(scope) = join_filter {
             builder = builder.with_join_tenant(scope.tenant);

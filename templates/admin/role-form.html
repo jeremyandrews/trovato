@@ -13,7 +13,7 @@
 {% if factor_warning == "passkeys_only" %}
 {{ t(s="This server has no ENCRYPTION_KEY, so nobody can set up an authenticator app. If a role requires a second factor, whoever holds it can only register a passkey. Set ENCRYPTION_KEY before you turn that on.") }}
 {% else %}
-{{ t(s="This server has no ENCRYPTION_KEY and passkeys do not work at this address, so nobody can set up a second factor and no role can start to require one here.") }}
+{{ t(s="This server has no ENCRYPTION_KEY and passkeys do not work at this address, so nobody can set up a second factor. A role that requires one by default asks nobody for it here, and no role can start to require one here. Set ENCRYPTION_KEY and restart the server.") }}
 {% endif %}
 </div>
 {% endif %}

@@ -73,6 +73,10 @@ services:
       # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
       RUST_LOG: info,sqlx=warn
       PORT: "3000"
+      # The administrator role requires a second factor, and an authenticator
+      # app needs ENCRYPTION_KEY: put `ENCRYPTION_KEY=<output of openssl rand -hex 32>`
+      # in .env and uncomment this (an empty value refuses startup).
+      # ENCRYPTION_KEY: ${ENCRYPTION_KEY}
     depends_on:
       postgres:
         condition: service_healthy
