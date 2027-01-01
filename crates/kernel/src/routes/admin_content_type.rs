@@ -3981,6 +3981,19 @@ impl SearchPageForms {
     }
 }
 
+/// [`require_type_admin`] of the search settings of `type_name`. No profile is searched, so
+/// the site's profiles have none.
+async fn require_search_admin(
+    state: &AppState,
+    session: &Session,
+    type_name: &str,
+) -> Result<crate::models::User, axum::response::Response> {
+    if type_name == PROFILE_TYPE {
+        return Err(render_not_found());
+    }
+    require_type_admin(state, session, Some(type_name)).await
+}
+
 /// Manage search field configuration for a content type.
 ///
 /// GET /admin/structure/types/{type}/search
@@ -3989,7 +4002,7 @@ async fn manage_search_config(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4131,7 +4144,7 @@ async fn save_search_switches(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -4218,7 +4231,7 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4307,7 +4320,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4372,7 +4385,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4436,7 +4449,7 @@ async fn restore_search_weights_form(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4503,7 +4516,7 @@ async fn restore_search_weights_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4557,7 +4570,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
