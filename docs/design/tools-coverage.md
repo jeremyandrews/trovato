@@ -213,7 +213,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | --- | --- | --- | --- | --- |
 | items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | `item_create` |
 | items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | `item_bulk` |
-| items | POST | `/admin/content/media/add/{type}` | `admin_content::add_content_submit` | `item_create` |
+| items | POST | `/admin/content/media/add/{type}` | `admin_content::add_media_submit` | `item_create` |
 | items | POST | `/admin/content/media/bulk` | `media_admin::bulk_confirm` | allowlisted: media bulk delete confirmation: shows the ticked rows and who uses them; the delete is the next post, through media_delete |
 | items | POST | `/admin/content/media/bulk/delete` | `media_admin::bulk_delete` | `media_delete` |
 | items | POST | `/admin/content/media/{id}/delete` | `media_admin::delete_media` | `media_delete` |

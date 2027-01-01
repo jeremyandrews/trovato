@@ -2158,6 +2158,23 @@ async fn add_media_form(
     add_content_form(State(state), session, Path(type_name)).await
 }
 
+/// Save the add form of a media type, under the library: a type that is not
+/// of media has no such form.
+///
+/// POST /admin/content/media/add/{type}
+async fn add_media_submit(
+    State(state): State<AppState>,
+    session: Session,
+    lang: Extension<crate::middleware::language::ResolvedLanguage>,
+    Path(type_name): Path<String>,
+    form: Form<Vec<(String, String)>>,
+) -> Response {
+    if Place::of(&state, &type_name) != Place::Media {
+        return render_not_found();
+    }
+    add_content_submit(State(state), session, lang, Path(type_name), form).await
+}
+
 /// A media item's edit form, with the page of its uses below it that the
 /// address asks for (`uses_after`).
 ///
@@ -2230,7 +2247,7 @@ pub fn router() -> Router<AppState> {
         // A media item's forms (BG15 part 9): the same form, under the library.
         .route(
             "/admin/content/media/add/{type}",
-            get(add_media_form).post(add_content_submit.erased()),
+            get(add_media_form).post(add_media_submit.erased()),
         )
         .route(
             "/admin/content/media/{id}/edit",
