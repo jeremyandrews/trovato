@@ -1292,7 +1292,7 @@ impl SearchService {
     /// The first `limit` items found for a question someone asked the chat, uncounted: for
     /// its first words where it has more than a search takes. Those of a lower rank than
     /// `min_rank` are left out, but for an item whose comments say a word asked for:
-    /// what they say is worth little in a rank, whatever they say ([`COMMENT_RANK`]).
+    /// what they say is worth little in a rank, whatever they say.
     pub async fn search_for_question(
         &self,
         question: &str,
