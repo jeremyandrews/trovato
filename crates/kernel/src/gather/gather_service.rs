@@ -366,6 +366,8 @@ struct RunScope<'a> {
     by_cursor: bool,
     /// The rows before the first page, which no page shows.
     skip: u32,
+    /// How many includes this run is inside of.
+    depth: u8,
 }
 
 impl RunScope<'static> {
@@ -377,6 +379,7 @@ impl RunScope<'static> {
         own_tables: &[],
         by_cursor: true,
         skip: 0,
+        depth: 0,
     };
 }
 
@@ -1914,6 +1917,7 @@ impl GatherService {
             own_tables: &scope.own_tables,
             by_cursor: false,
             skip: 0,
+            depth: 0,
         };
         self.run_definition(
             definition,
@@ -2071,8 +2075,16 @@ impl GatherService {
         // nothing either (B663).
         let fields_closed =
             !scope.own_base && self.fields_closed(&resolved_definition, &viewer).await?;
-        if fields_closed && self.drop_field_steering(&mut resolved_definition, context) {
-            return Ok(GatherResult::empty(page, requested.min(max_page)));
+        if fields_closed {
+            // An include's own includes stay, and find nothing by a field its rows
+            // are without: the rows have a key for each.
+            let nested = (scope.depth > 0).then(|| resolved_definition.includes.clone());
+            if self.drop_field_steering(&mut resolved_definition, context) {
+                return Ok(GatherResult::empty(page, requested.min(max_page)));
+            }
+            if let Some(nested) = nested {
+                resolved_definition.includes = nested;
+            }
         }
         // A table with no stages is read whole, as a plugin's own table is
         // (`host::query`): its definition need not say `"stage_aware": false`.
@@ -2490,9 +2502,11 @@ impl GatherService {
             .context("failed to commit query transaction")?;
 
         // Execute includes (batched sub-queries). Child gathers inherit the
-        // viewer via the cloned context, so they are access-filtered too.
-        if !includes.is_empty() {
-            self.execute_includes(&mut rows, &includes, stage_ids, context, 0)
+        // viewer via the cloned context, so they are access-filtered too. Those of
+        // an include wait until its rows are as they are given (below).
+        if !includes.is_empty() && scope.depth == 0 {
+            let rows = (rows.as_mut_slice(), row_items.as_slice(), &builder);
+            self.execute_includes(rows, &includes, stage_ids, context, 0)
                 .await?;
         }
 
@@ -2523,6 +2537,12 @@ impl GatherService {
                 }
                 Some(_) => {}
             }
+        }
+
+        if !includes.is_empty() && scope.depth > 0 {
+            let rows = (rows.as_mut_slice(), row_items.as_slice(), &builder);
+            self.execute_includes(rows, &includes, stage_ids, context, scope.depth)
+                .await?;
         }
 
         let item_ids: Vec<Uuid> = row_items.iter().map(|item| item.id).collect();
@@ -4763,11 +4783,20 @@ impl GatherService {
 
     /// Execute batched include sub-queries and distribute results into parent items.
     ///
+    /// The parents are the rows a gather gave, the item of each (none for rows that
+    /// are no items) and the builder it was read with, which says what of a row reads
+    /// as empty ([`GatherQueryBuilder::row_reads_empty`]). The rows of an include are
+    /// chosen by its child field in a statement, which has that rule.
+    ///
     /// `depth` tracks recursion level; includes within includes are supported up to
     /// `MAX_INCLUDE_DEPTH` levels. Child contextual values are resolved per-include.
     fn execute_includes<'a>(
         &'a self,
-        parent_items: &'a mut [serde_json::Value],
+        (parent_items, row_items, builder): (
+            &'a mut [serde_json::Value],
+            &'a [access::RowItem],
+            &'a GatherQueryBuilder,
+        ),
         includes: &'a HashMap<String, super::types::IncludeDefinition>,
         stage_ids: &'a [Uuid],
         context: &'a QueryContext,
@@ -4785,11 +4814,27 @@ impl GatherService {
 
             for (include_name, include_def) in includes {
                 // 1. Collect and deduplicate parent binding values
-                let mut seen = HashSet::new();
-                let parent_values: Vec<String> = parent_items
+                let path = include_def.parent_field.as_str();
+                let parents: Vec<Option<String>> = parent_items
                     .iter()
-                    .filter_map(|item| extract_field_value(item, &include_def.parent_field))
-                    .filter(|v| seen.insert(v.clone()))
+                    .enumerate()
+                    .map(|(at, row)| {
+                        let empty = row_items
+                            .get(at)
+                            .is_some_and(|item| builder.row_reads_empty(row, item, path));
+                        if empty {
+                            None
+                        } else {
+                            extract_field_value(row, path)
+                        }
+                    })
+                    .collect();
+                let mut seen = HashSet::new();
+                let parent_values: Vec<String> = parents
+                    .iter()
+                    .flatten()
+                    .filter(|v| seen.insert((*v).clone()))
+                    .cloned()
                     .collect();
 
                 if parent_values.is_empty() {
@@ -4851,13 +4896,6 @@ impl GatherService {
                     continue;
                 }
 
-                // Split child includes before executing (they recurse separately)
-                let child_includes = child_def.includes.clone();
-                let child_def_for_query = QueryDefinition {
-                    includes: HashMap::new(),
-                    ..child_def
-                };
-
                 // Default limit for child queries; warn if results may be truncated
                 let default_child_limit: u32 = 1000;
                 let child_display = include_def.display.clone().unwrap_or(QueryDisplay {
@@ -4865,15 +4903,19 @@ impl GatherService {
                     ..Default::default()
                 });
 
-                // 3. Execute child query (single batched query)
+                // 3. Execute child query (single batched query), and its own includes
                 let child_result = self
-                    .execute_definition_with_stages(
-                        &child_def_for_query,
+                    .run_definition(
+                        &child_def,
                         &child_display,
                         1,
                         HashMap::new(),
                         stage_ids,
                         context,
+                        &RunScope {
+                            depth: depth + 1,
+                            ..RunScope::SITE
+                        },
                     )
                     .await
                     .context(format!("failed to execute include '{include_name}'"))?;
@@ -4888,23 +4930,9 @@ impl GatherService {
                 }
 
                 // 4. Distribute child results into parent items
-                let mut child_items: Vec<serde_json::Value> = child_result.items;
+                let child_items: Vec<serde_json::Value> = child_result.items;
 
-                // Recursively execute nested includes on child items
-                if !child_includes.is_empty() {
-                    self.execute_includes(
-                        &mut child_items,
-                        &child_includes,
-                        stage_ids,
-                        context,
-                        depth + 1,
-                    )
-                    .await?;
-                }
-
-                for item in parent_items.iter_mut() {
-                    let parent_val = extract_field_value(item, &include_def.parent_field);
-
+                for (item, parent_val) in parent_items.iter_mut().zip(parents) {
                     let matching: Vec<&serde_json::Value> = child_items
                         .iter()
                         .filter(|child| {
@@ -6505,15 +6533,11 @@ type CommentFieldNames = std::collections::BTreeMap<String, Vec<String>>;
 /// Whether anything in `row` may be a link to an item: a value of its `fields`,
 /// or a column on its own ([`link_column`]).
 fn holds_item_link(row: &serde_json::Value) -> bool {
-    let names_item = |value: &serde_json::Value| value.get("target_item").is_some();
     let whole = row.get("fields").and_then(serde_json::Value::as_object);
-    whole.is_some_and(|fields| {
-        fields.values().any(|value| {
-            names_item(value) || value.as_array().is_some_and(|v| v.iter().any(names_item))
-        })
-    }) || row
-        .as_object()
-        .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
+    whole.is_some_and(|fields| fields.values().any(super::query_builder::names_an_item))
+        || row
+            .as_object()
+            .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
 }
 
 /// The columns of a comment's `row` that hold a link to an item, by their name in

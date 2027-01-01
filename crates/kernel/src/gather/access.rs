@@ -593,7 +593,9 @@ pub(crate) enum Reads<'a> {
     Plain,
     /// The field of this name.
     Field(&'a str),
-    /// Every field, or a name that is not known.
+    /// Every field at once: the column of them, or one made of them.
+    Whole,
+    /// A name that is not known, which may be anything.
     Anything,
 }
 
@@ -601,9 +603,16 @@ impl<'a> Reads<'a> {
     /// What the name `field` reads.
     pub(crate) fn of(field: &'a str) -> Self {
         match field.strip_prefix("fields.") {
-            _ if names_all_words(field) => Self::Anything,
+            _ if names_all_words(field) => Self::Whole,
             Some(path) => Self::Field(governing_field(path)),
             None if super::query_builder::PLAIN_ITEM_COLUMNS.contains(&field) => Self::Plain,
+            None if matches!(
+                field,
+                "fields" | "search_vector" | super::field_sql::COPY_COLUMN
+            ) =>
+            {
+                Self::Whole
+            }
             None => Self::Anything,
         }
     }
@@ -632,7 +641,7 @@ impl<'a> Reads<'a> {
         match self {
             Self::Plain => false,
             Self::Field(name) => fields.iter().any(|f| f == name),
-            Self::Anything => !fields.is_empty(),
+            Self::Whole | Self::Anything => !fields.is_empty(),
         }
     }
 }

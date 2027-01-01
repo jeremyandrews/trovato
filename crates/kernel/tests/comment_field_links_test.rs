@@ -158,6 +158,247 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
     });
 }
 
+/// An include of a gather of comments is matched on what a filter of it could read: no
+/// link to an item, for nobody, and neither a hidden field nor a value left under a
+/// name the comment type has no field for. A page that is called what such a value
+/// says would tell of it by being listed beside the comment. Content is matched on its
+/// own links as before, and a comment on its other values.
+#[test]
+fn an_include_is_not_matched_on_a_comments_link_to_an_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let types = app.state.content_types();
+        for (name, kind) in [("see", "link"), ("plain", "text")] {
+            types
+                .add_field(&s.comments, name, name, kind)
+                .await
+                .expect("a field");
+        }
+        let pages = host_type(app, None).await;
+        let shut = host_of(app, &pages, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        let items = app.state.items();
+        items
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let said = ["draft", "left", "plain"].map(|what| format!("{what} {}", suffix()));
+        let [draft, left, plain] = &said;
+        for title in [draft, left, plain, &s.word] {
+            host_of(app, &pages, title).await;
+        }
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(s.comment)
+            .bind(json!({ "see": { "target_item": shut, "title": draft },
+                          "left": left, "plain": plain }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // An item whose own link and text say the same.
+        types
+            .add_field(&s.host_name, "see", "See", "link")
+            .await
+            .expect("a link");
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(s.host)
+            .bind(json!({ "see": { "target_item": shut, "title": draft } }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        items.invalidate(s.host);
+        items.invalidate(s.comment);
+
+        let boss = administrator(app).await;
+        let include = |definition: Value, parent: &str, child: &str| {
+            json!({ "definition": definition, "parent_field": parent, "child_field": child,
+                    "singular": false })
+        };
+        let titled = json!({ "base_table": "item", "item_type": pages,
+                             "fields": [{ "field_name": "id" }, { "field_name": "title" }] });
+        let comments = json!({ "base_table": "item", "kinds": ["comment"],
+                               "item_type": s.comments });
+        let on_host = json!([{ "field": "host_id", "operator": "equals", "value": s.host }]);
+        let host = json!({ "base_table": "item", "item_type": s.host_name });
+        let id = json!({ "field_name": "id" });
+        let whole = json!([id, { "field_name": "fields" }]);
+        let labelled = json!([id, { "field_name": "fields.see", "label": "fields" }]);
+        let column = json!([id, { "field_name": "fields.plain", "label": "told" }]);
+        let all = json!([]);
+        let mut wrong = Vec::new();
+        for (fields, parent, visitor, administrator) in [
+            (&all, "fields.see.title", false, false),
+            (&whole, "fields.see.title", false, false),
+            (&labelled, "fields.title", false, false),
+            (&all, "fields.left", false, false),
+            (&whole, "fields.left", false, false),
+            (&all, "fields.mood", false, true),
+            (&all, "fields.plain", true, true),
+            (&whole, "fields.plain", true, true),
+            (&column, "told", true, true),
+        ] {
+            let mut listed = comments.clone();
+            listed["fields"] = fields.clone();
+            let mut inner = listed.clone();
+            listed["filters"] = on_host.clone();
+            listed["includes"] = json!({ "found": include(titled.clone(), parent, "title") });
+            inner["includes"] = listed["includes"].clone();
+            // The same one level down, under the item the comments are on.
+            inner["fields"]
+                .as_array_mut()
+                .unwrap()
+                .extend((*fields != all).then(|| json!({ "field_name": "host_id" })));
+            let mut above = host.clone();
+            above["includes"] = json!({ "said": include(inner, "id", "host_id") });
+            for (what, definition) in [("listed", listed), ("nested", above)] {
+                let id = gather(app, definition).await;
+                let run = format!("/api/v1/query/{id}/execute");
+                for (who, cookies, finds) in [
+                    ("visitor", "", visitor),
+                    ("administrator", boss.as_str(), administrator),
+                ] {
+                    let answer: Value =
+                        serde_json::from_str(&page(app, cookies, &run).await).expect("the rows");
+                    let rows = match what {
+                        "listed" => &answer["data"],
+                        _ => &answer["data"][0]["said"],
+                    };
+                    let rows = rows.as_array().expect("the comments");
+                    assert_eq!(rows.len(), 2, "{what}, {parent}: {answer}");
+                    let found = rows
+                        .iter()
+                        .any(|row| !row["found"].as_array().expect("an include").is_empty());
+                    if found != finds {
+                        wrong.push(format!("{what}, {parent}, {who}: {found} in {fields}"));
+                    }
+                }
+            }
+        }
+        // Comments matched to the page they name, and content on its own link.
+        let found = async |definition: Value| {
+            let id = gather(app, definition).await;
+            let run = format!("/api/v1/query/{id}/execute");
+            let answer: Value = serde_json::from_str(&page(app, "", &run).await).unwrap();
+            let rows = answer["data"].as_array().unwrap().clone();
+            assert!(!rows.is_empty(), "{answer}");
+            rows.iter()
+                .map(|row| row["found"].as_array().unwrap().len())
+                .sum::<usize>()
+        };
+        for (child, finds) in [
+            ("fields.see.title", 0),
+            ("fields.left", 0),
+            ("fields.plain", 1),
+        ] {
+            let mut above = titled.clone();
+            above["includes"] = json!({ "found": include(comments.clone(), "title", child) });
+            let found = found(above).await;
+            if found != finds {
+                wrong.push(format!("comments by {child}: {found}"));
+            }
+        }
+        let mut above = host.clone();
+        above["includes"] =
+            json!({ "found": include(titled.clone(), "fields.see.title", "title") });
+        assert_eq!(found(above).await, 1, "content is matched as before");
+        assert!(wrong.is_empty(), "matched: {wrong:#?}");
+    });
+}
+
+/// The whole of a comment's fields, by which a gather may be ordered or filtered, reads
+/// as empty where it holds a link to an item or a value left under no field: neither
+/// the order nor an answer to a visitor's guess says what those hold. A comment
+/// without them is found and ordered by its fields.
+#[test]
+fn the_whole_of_a_comments_fields_tells_of_no_link_by_filter_or_order() {
+    run_test(async {
+        let app = shared_app().await;
+        let link = json!({ "field_name": "see", "field_type": "Link", "label": "See",
+                           "required": false, "cardinality": 1, "settings": {} });
+        let comments = comment_type(app, &[link, text("free", "Free")]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &host_name, "bg11p10 whole").await;
+        let shut = host_of(app, &host_name, "bg11p10 shut").await;
+        let hidden = serde_json::from_value(json!({ "status": 0 })).unwrap();
+        let items = app.state.items();
+        items
+            .update(shut, hidden, &admin())
+            .await
+            .expect("unpublish");
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            let writer = admin().id;
+            let seed = common::comments::Seed::new(host, writer, "same");
+            said.push(seed.store(&app.db).await);
+        }
+        let store = async |id: Uuid, fields: Value| {
+            sqlx::query("UPDATE item SET type = $2, fields = fields - 'see' - 'left' - 'free' || $3 WHERE id = $1")
+                .bind(id)
+                .bind(&comments)
+                .bind(fields)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        // Of one type: an order by every field is dropped while any comment type
+        // listed hides one.
+        let listing = |sorts: Value| {
+            json!({ "base_table": "item", "kinds": ["comment"], "item_type": comments,
+                    "fields": [{ "field_name": "id" }], "sorts": sorts,
+                    "filters": [{ "field": "host_id", "operator": "equals", "value": host }] })
+        };
+        let ids = async |run: &str| -> Vec<Value> {
+            let answer: Value = serde_json::from_str(&page(app, "", run).await).unwrap();
+            let rows = answer["data"].as_array().unwrap();
+            rows.iter().map(|row| row["id"].clone()).collect()
+        };
+        let ordered = gather(
+            app,
+            listing(json!([{ "field": "fields", "direction": "asc" }])),
+        )
+        .await;
+        let run = format!("/api/v1/query/{ordered}/execute");
+        let says = |name: &str, word: &str| match name {
+            "see" => json!({ "see": { "target_item": shut, "title": word } }),
+            name => json!({ name: word }),
+        };
+        let mut told = Vec::new();
+        for (name, moves) in [("see", false), ("left", false), ("free", true)] {
+            let mut orders = Vec::new();
+            for word in ["aaaa", "zzzz"] {
+                store(said[0], says(name, word)).await;
+                store(said[1], says(name, "mmmm")).await;
+                orders.push(ids(&run).await);
+            }
+            if (orders[0] != orders[1]) != moves {
+                told.push(format!("the order by {name}: {orders:?}"));
+            }
+        }
+        let mut chosen = listing(json!([]));
+        let asks = json!({ "field": "fields", "operator": "equals", "value": null,
+                           "exposed": true });
+        chosen["filters"].as_array_mut().unwrap().push(asks.clone());
+        let chosen = gather(app, chosen).await;
+        for (name, finds) in [("see", 0), ("left", 0), ("free", 1)] {
+            store(said[0], says(name, "merger")).await;
+            store(said[1], json!({})).await;
+            let guess: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+                .bind(said[0])
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            let run = format!("/api/v1/query/{chosen}/execute?");
+            // A value that is JSON itself, sent as the text of it.
+            let guess = json!(guess.to_string()).to_string();
+            let found = ids(&encoded(run, &[("fields", &guess)])).await;
+            if found.len() != finds {
+                told.push(format!("a guess of {name}: {found:?}"));
+            }
+        }
+        assert!(told.is_empty(), "told: {told:#?}");
+    });
+}
+
 /// The rows of content are as they were: a link left under another field stays
 /// as it is stored.
 #[test]
