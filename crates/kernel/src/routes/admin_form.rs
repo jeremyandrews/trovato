@@ -80,6 +80,36 @@ async fn render_boxed(
     render_in(state, session, &viewer, &text, form, errors).await
 }
 
+/// [`render`] of a form that has the fields of an item of `item_type`, `item` or a
+/// new one, so that "Add another" knows whose field it adds a value to.
+pub(crate) async fn render_for_item(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    item_type: &str,
+    item: Option<uuid::Uuid>,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
+    let mut form_state = FormState::new(form.form_id.clone(), "");
+    form_state.user_id = Some(viewer.id);
+    form_state.item_type = Some(item_type.to_string());
+    form_state.item_id = item;
+    let text = super::admin_nav::AdminText::for_page(state, viewer, "/admin/").await;
+    let form = state
+        .forms()
+        .build(
+            form,
+            session,
+            &super::item_form::tap_state(state, viewer),
+            form_state,
+        )
+        .await
+        .map_err(display_failed)?;
+    text.scope(|| state.theme().render_form_with_errors(&form, errors))
+        .map_err(display_failed)
+}
+
 /// [`render`] for a caller that already holds the viewer and the page's
 /// admin text, so several forms on one page look them up once.
 pub async fn render_in(
@@ -262,6 +292,24 @@ async fn check_as_boxed(
     form_id: &str,
     extra: Vec<ValidationError>,
 ) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
+    let judge = |_: &FormState| {
+        if extra.is_empty() { Ok(()) } else { Err(extra) }
+    };
+    check_with(state, session, viewer, posted, form_id, judge)
+        .await
+        .map(|(form_state, ())| form_state)
+}
+
+/// [`check_as`] with the caller's own validation run on the saved form state, which
+/// says what the form showed: what it makes of the submission is handed back.
+pub(crate) async fn check_with<T>(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    posted: &PostedForm,
+    form_id: &str,
+    judge: impl FnOnce(&FormState) -> Result<T, Vec<ValidationError>>,
+) -> Result<(FormState, T), Result<Vec<ValidationError>, Response>> {
     let result = state
         .forms()
         .process(
@@ -272,16 +320,14 @@ async fn check_as_boxed(
             |form_state| {
                 if form_state.form_id != form_id {
                     Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)])
-                } else if extra.is_empty() {
-                    Ok(())
                 } else {
-                    Err(extra)
+                    judge(form_state)
                 }
             },
         )
         .await;
     match result {
-        Ok((form_state, ())) => Ok(form_state),
+        Ok(checked) => Ok(checked),
         Err(ProcessError::Csrf) => Err(Err(render_error(
             "Invalid or expired form token. Please try again.",
         ))),

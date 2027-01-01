@@ -9,6 +9,7 @@
 {% block page_intro %}<p class="page-intro">{{ t(s="A menu is a set of links with a name. To show one on the site, place a tile of the type Menu in a region and choose the menu.") }}</p>{% endblock page_intro %}
 {% block page_actions %}
 {{ list::add_link(url="/admin/structure/menus/add", label=t(s="Add menu")) }}
+{% if link_fields %}<a href="/admin/structure/types/menu_link/fields" class="button button--secondary">{{ t(s="Fields of menu links") }}</a>{% endif %}
 {% endblock page_actions %}
 
 {% block content %}
