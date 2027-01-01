@@ -3,7 +3,7 @@
 Checked 2026-12-22 by BG85e on local hosted networks brought up from
 `deploy/hosted/studio/compose.yaml`, with kernel release 0.107.0 and with
 `main` at `48c0dd2a` (built here, and as published), trovato-site at
-`ecca4c93c60613f0241b55c2cdd9ff8369df5a50` (the commit `setup.sh` pins) and the
+`ecca4c93c60613f0241b55c2cdd9ff8369df5a50` (the commit `setup.sh` pinned then) and the
 stock theme. The site was loaded with `deploy/aws/scripts/load-network.sh`,
 once onto a new network and once over the site the previous `setup.sh` left.
 The standalone site for comparison is that same trovato-site commit run
@@ -17,6 +17,17 @@ closed. The pictures are in `docs/images/bg117/`.
 
 trovato.rs is a stock site: it has no plugin of its own. Front page, docs,
 news, Italian pages, redirects and `/llms.txt` come from its config.
+
+Pin moved on 2027-01-01 by C42b, from `ecca4c93c60613f0241b55c2cdd9ff8369df5a50`
+to `d3f8f77d02197e9af71256a54ea0faf08d4323bc`. The only changes under `config/`
+and `static/` between the two are the text of twelve files: the seven news and
+blog posts, `/why` and `/get-started`, and the Italian versions of
+`/blog/twenty-fields-one-row`, `/why` and `/get-started`. On that date the seven
+posts and `/it/blog/twenty-fields-one-row` were loaded onto https://trovato.rs
+on their own, with `trovato config import --site trovato-rs`. `/why`,
+`/get-started`, `/it/why` and `/it/get-started` were left out: both English
+pages had been edited on the live site. Those four live pages differ from the
+pin, and a full load with `setup.sh` replaces them, the live edits included.
 
 The next run diffs this table: a row that no longer holds is a fix to name, a
 new row is a regression. Rank is how much a visitor notices.
