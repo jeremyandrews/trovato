@@ -396,7 +396,7 @@ pub struct BrowsedFile {
     pub media_type: Option<String>,
     /// What it says its picture shows: its words, `""` when it is marked
     /// decorative, `None` when nobody has said
-    /// ([`crate::content::media::alt_sql`]).
+    /// (as `content::media::alt_sql` reads it).
     pub alt: Option<String>,
     /// Whether it is marked decorative.
     pub decorative: bool,
