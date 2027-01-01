@@ -3,6 +3,7 @@
 //! There is no in-process tier. Every server reads the same Redis, so a value
 //! invalidated by one server is gone for all of them at once.
 
+pub(crate) mod drop_entries;
 pub mod generation;
 pub mod page;
 pub(crate) mod reload;
