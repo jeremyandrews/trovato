@@ -3330,7 +3330,7 @@ impl GatherService {
     ///
     /// # Errors
     ///
-    /// The statement's failure.
+    /// The comment fields of every site cannot be read.
     async fn searches_of(
         &self,
         definition: &QueryDefinition,

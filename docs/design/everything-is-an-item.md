@@ -872,8 +872,8 @@ SELECT ... FROM item WHERE kind = 0 AND <the viewer's SearchVisibility>
   AND id IN (SELECT id FROM item WHERE kind = 0 AND search_vector @@ $1[2]
              UNION ALL
              SELECT host_id FROM item WHERE kind = 1 AND status = 1 AND search_vector @@ $1[2])
-  AND (<its comments are searched> OR search_vector @@ $1[2])
   AND ... -- the same for every further word
+  AND (<its comments are searched> OR <its own words hold every piece>)
   AND NOT search_vector @@ $1[4]                         -- an excluded one
   AND NOT EXISTS (SELECT 1 FROM item WHERE host_id = ... AND search_vector @@ $1[4])
 ```
@@ -897,6 +897,30 @@ entries in batches (`CronService::drain_comment_entries`).
 
 A gather with a full text filter asks the same question, so a listing of posts
 finds one by its comments, and a listing of comments each by its own entry.
+
+**What it costs**, measured on a laptop that was busy with other work, with 100,000 posts and
+1,000,000 comments. The median of seven requests, in milliseconds, with the part before
+and after it; the results and totals are the same in both:
+
+| Search | Posts found | Before | After |
+| --- | --- | --- | --- |
+| a rare word | 6 | 27 | 33 |
+| a word that a tenth of the comments hold | 61,313 | 550 | 1,829 |
+| two such words | 37,550 | 367 | 2,548 |
+| a rare word and a common one | 3 | 34 | 1,069 |
+| a common word without another | 23,763 | 297 | 5,628 |
+| either of two words | 61,316 | 554 | 2,477 |
+| a phrase | 8,652 | 1,035 | 331 |
+
+A search reads every comment that holds a word, three times: for the total, for the page
+and for what a plugin may say of the items found. Making one comment write cheap is paid
+for here. The write itself (a new comment, in milliseconds):
+
+| Comments on the post | Before | After |
+| --- | --- | --- |
+| 10 | 5 | 1 |
+| 1,000 | 31 | 1 |
+| 100,000 | 2,590 | 1 |
 
 ## Tags as items
 
