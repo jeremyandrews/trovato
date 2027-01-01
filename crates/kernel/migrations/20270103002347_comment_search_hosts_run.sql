@@ -1,5 +1,5 @@
 -- no-transaction
--- Each comment has its own search entry, 7 of 8: the vectors of the items with
+-- Each comment has its own search entry, 7 of 9: the vectors of the items with
 -- comments, without the words of their threads.
 --
 -- Runs the procedure of the file before this one, 10,000 items a batch, each batch

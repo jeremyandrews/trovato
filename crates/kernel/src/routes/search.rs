@@ -18,6 +18,7 @@ use crate::content::ACCESS_CONTENT;
 use crate::models::UrlAlias;
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{read_stages, session_stage};
+use crate::search::SearchTimedOut;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -423,7 +424,7 @@ async fn search_page(
     // and the page below are both built from it, so they agree by
     // construction. A query that is too long searches nothing, so it builds
     // no visibility and the page is the server's, with its message.
-    let mut visibility = if too_long {
+    let visibility = if too_long {
         None
     } else {
         Some(state.items().search_visibility(&viewer, &stage_ids).await)
@@ -525,24 +526,42 @@ async fn search_page(
                 .into_response();
         }
     };
-    let searched = match (&visibility, engine) {
-        (Some(visibility), Engine::Server) => {
-            state
-                .search()
-                .search_filtered(&query, visibility, &filter, limit, offset)
-                .await
-        }
-        _ => Ok(crate::search::SearchResults {
-            query: String::new(),
-            results: Vec::new(),
-            total: 0,
-            offset,
-            limit,
-            no_terms: false,
-        }),
+    let too_many_words = crate::search::has_too_many_words(&query);
+    let nothing = || crate::search::SearchResults {
+        query: String::new(),
+        results: Vec::new(),
+        total: 0,
+        offset,
+        limit,
+        no_terms: false,
+        types: None,
     };
-    let mut results = match searched {
-        Ok(r) => r,
+    // Its result rows go through the shared access seam (FR-8 Story 3.7): what drops
+    // items the viewer cannot see and redacts restricted-field snippets.
+    let searched = match &visibility {
+        Some(visibility) if !too_many_words => {
+            let search = state.search();
+            match search
+                .search_offering_types(&query, visibility, &filter, limit, offset)
+                .await
+            {
+                Ok(found) => {
+                    state
+                        .items()
+                        .shown_search_results(search, found, visibility, &filter, &viewer)
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ => Ok(nothing()),
+    };
+    let (results, took_too_long) = match searched {
+        Ok(r) => (r, false),
+        Err(e) if SearchTimedOut::is(&e) => {
+            tracing::warn!("a search took too long");
+            (nothing(), true)
+        }
         Err(e) => {
             tracing::error!(error = %e, "search failed");
             return (
@@ -560,28 +579,6 @@ async fn search_page(
     crate::edge_cache::tags::record_tag(&crate::edge_cache::tags::search_tag(
         crate::tenant_scope::write_tenant(),
     ));
-
-    // FR-8 Story 3.7 — route result rows through the shared access seam: drop
-    // items the viewer cannot see and redact restricted-field snippets.
-    if let Some(visibility) = &mut visibility {
-        let shown = state
-            .items()
-            .shown_search_results(state.search(), results, visibility, &filter, &viewer)
-            .await;
-        results = match shown {
-            Ok(shown) => shown,
-            Err(e) => {
-                tracing::error!(error = %e, "search failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Html("Search error".to_string()),
-                )
-                    .into_response();
-            }
-        };
-        // What the page says of the search beside its results.
-        visibility.titles_only = state.items().hides_every_field(&viewer);
-    }
 
     // Calculate pagination
     let total_pages = (results.total + limit - 1) / limit;
@@ -756,20 +753,12 @@ async fn search_page(
 
     // The filter controls (B257): the types this viewer may find, each
     // checked when the request asked for it, and the sorts. Both are plain
-    // data for the template's GET form, which works without JavaScript.
-    let listed = match &visibility {
-        Some(visibility) => state.search().filterable_types(&query, visibility).await,
-        None => Ok(Vec::new()),
-    };
-    let offered = match listed {
-        Ok(types) => types,
-        Err(e) => {
-            tracing::warn!(error = %e, "search type filter could not be listed");
-            Vec::new()
-        }
-    };
+    // data for the template's GET form, which works without JavaScript. Where nothing was
+    // searched, those the request asked for, so that it keeps them.
+    let offered = results.types.as_ref().unwrap_or(&filter.types);
     let type_options: Vec<TypeOption> = offered
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|name| TypeOption {
             label: state
                 .content_types()
@@ -818,6 +807,9 @@ async fn search_page(
     context.insert("filters_active", &filter_params.is_filtered());
     context.insert("query_too_long", &too_long);
     context.insert("max_query_length", &crate::search::MAX_QUERY_LENGTH);
+    context.insert("too_many_words", &too_many_words);
+    context.insert("max_words", &crate::search::MAX_WORDS);
+    context.insert("took_too_long", &took_too_long);
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
     context.insert("results", &result_views);
@@ -850,7 +842,10 @@ async fn search_page(
 
     // Render template
     match state.theme().tera().render("search.html", &context) {
-        Ok(html) if too_long => (StatusCode::BAD_REQUEST, Html(html)).into_response(),
+        Ok(html) if too_long || too_many_words => {
+            (StatusCode::BAD_REQUEST, Html(html)).into_response()
+        }
+        Ok(html) if took_too_long => (StatusCode::SERVICE_UNAVAILABLE, Html(html)).into_response(),
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = ?e, "failed to render search template");
@@ -879,6 +874,10 @@ async fn search_json(
             crate::search::MAX_QUERY_LENGTH
         ))
         .into_response();
+    }
+    if crate::search::has_too_many_words(&query) {
+        return crate::error::AppError::bad_request(crate::search::too_many_words_told())
+            .into_response();
     }
     if query.trim().is_empty() {
         return Json(Page::<SearchResultJson>::empty(window)).into_response();
@@ -926,6 +925,14 @@ async fn search_json(
     };
     let results = match searched.await {
         Ok(r) => r,
+        Err(e) if SearchTimedOut::is(&e) => {
+            tracing::warn!("a search took too long");
+            return crate::error::AppError::with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                SearchTimedOut::TOLD,
+            )
+            .into_response();
+        }
         Err(e) => {
             tracing::error!(error = %e, "search failed");
             return crate::error::AppError::with_status(

@@ -880,3 +880,464 @@ fn a_comment_write_leaves_the_item_and_the_other_comments_alone() {
         );
     });
 }
+
+// =============================================================================
+// What a change of a type does to the entries
+// =============================================================================
+
+/// Of the kinds besides content none is found by its comments: who switches the comments
+/// of its type off is asked of content types alone.
+#[test]
+fn a_listing_of_another_kind_finds_nothing_by_comments() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = format!("bg11p11_m{}", suffix());
+        forget_type(app, &name);
+        let settings = json!({
+            "fields": [{ "field_name": "file", "field_type": "File", "label": "File" }],
+            "media": { "source": "file", "source_field": "file" },
+            "search": { "comments": false }, "comment_mode": "hidden",
+        });
+        let input = serde_json::from_value(json!({
+            "type_name": name, "label": name, "has_title": true, "plugin": "core",
+            "settings": settings, "kind": "media",
+        }))
+        .unwrap();
+        trovato_kernel::models::ItemType::upsert(&app.db, input)
+            .await
+            .expect("a media type");
+        let w = own_words();
+        let media = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+                               fields, language) \
+             VALUES ($1, $2, $3, 1, $4, 1, 1, $5, '{}', 'en')",
+        )
+        .bind(media)
+        .bind(&name)
+        .bind(w("title"))
+        .bind(Uuid::nil())
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("a media item");
+        comment(app, media, None, &w("harbour")).await;
+        let asked = json!({ "field": "search_vector", "operator": "full_text_search",
+                            "value": null, "exposed": true });
+        let listed = json!({ "base_table": "item", "kinds": ["media"], "filters": [asked] });
+        let listing = gather(app, listed).await;
+        let boss = administrator(app).await;
+        for (word, total) in [("title", 1), ("harbour", 0)] {
+            let word = w(word);
+            let asked = format!("/api/v1/query/{listing}/execute?search_vector={word}");
+            let listed: Value = serde_json::from_str(&page(app, &boss, &asked).await).unwrap();
+            assert_eq!(listed["total"], json!(total), "{word}: {listed}");
+        }
+    });
+}
+
+/// Make comment `id` one of the type `of`, with `fields` as they are.
+async fn give(app: &TestApp, id: Uuid, of: &str, fields: Value) {
+    sqlx::query("UPDATE item SET type = $3, fields = fields || $2 WHERE id = $1")
+        .bind(id)
+        .bind(fields)
+        .bind(of)
+        .execute(&app.db)
+        .await
+        .expect("give the comment a value");
+}
+
+/// A comment type put back as shipped, or whose copy is deleted, takes the words of the
+/// fields it loses out of the entries as it does: nothing else has to run after it.
+#[test]
+fn a_type_put_back_takes_the_words_of_its_fields_with_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let w = own_words();
+        for restores in [true, false] {
+            let comments = comment_type(app, &[]).await;
+            let item_type = host_type(app, Some(&comments)).await;
+            let host = host_of(app, &item_type, "plain").await;
+            let types = app.state.content_types();
+            types
+                .add_field(&comments, "note", "Note", "text")
+                .await
+                .unwrap();
+            let id = comment(app, host, None, &w("body")).await;
+            let word = w(if restores { "restored" } else { "deleted" });
+            give(app, id, &comments, json!({ "note": word })).await;
+            assert_eq!(found(app, &word).await, [host]);
+            let model = trovato_kernel::models::ItemType::find_by_type(&app.db, &comments);
+            assert!(model.await.unwrap().is_some());
+            if restores {
+                let lost = trovato_kernel::models::ItemType::restore(&app.db, &comments).await;
+                assert_eq!(lost.unwrap().unwrap(), ["note"]);
+            } else {
+                let gone = trovato_kernel::models::ItemType::delete(&app.db, &comments).await;
+                assert!(gone.unwrap(), "the site's copy");
+            }
+            assert_eq!(found(app, &word).await, NOTHING, "{word}");
+            assert!(found(app, &w("body")).await.contains(&host));
+        }
+    });
+}
+
+/// Wait until `done`, or until a statement waits for the transaction of `pid`; whether it
+/// waits.
+async fn blocked_by(app: &TestApp, pid: i32, done: impl Fn() -> bool) -> bool {
+    while !done() {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                            WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if waits {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    false
+}
+
+async fn pid_of(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// A comment published while its type loses a field is not left with the words of it: of
+/// the two, the one that comes second waits for the other.
+#[test]
+fn a_comment_published_while_its_type_changes_keeps_no_word_of_it() {
+    run_test(async {
+        let app: &'static TestApp = shared_app().await;
+        let w = own_words();
+        let comments = comment_type(app, &[]).await;
+        let item_type = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &item_type, "plain").await;
+        let types = app.state.content_types();
+        types
+            .add_field(&comments, "note", "Note", "text")
+            .await
+            .unwrap();
+        let id = comment(app, host, None, &w("body")).await;
+        give(app, id, &comments, json!({ "note": w("noted") })).await;
+        set_status(app, id, CommentStatus::Pending).await;
+
+        // The write of the comment stops after it wrote its row, at the host's place in
+        // the queue of the static index.
+        let mut gate = app.db.begin().await.unwrap();
+        sqlx::query("SELECT search_index_queue_put($1, NULL, 1::smallint, 'comment')")
+            .bind(host)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let held = pid_of(&mut gate).await;
+        let publishes = tokio::spawn(set_status(app, id, CommentStatus::Published));
+        assert!(blocked_by(app, held, || publishes.is_finished()).await);
+        let writer: i32 = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(held)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let named = comments.clone();
+        let changes = tokio::spawn(async move {
+            app.state
+                .content_types()
+                .delete_field(&named, "note")
+                .await
+                .expect("remove the field");
+        });
+        blocked_by(app, writer, || changes.is_finished()).await;
+        gate.rollback().await.unwrap();
+        publishes.await.unwrap();
+        changes.await.unwrap();
+        assert_eq!(found(app, &w("body")).await, [host]);
+        assert_eq!(found(app, &w("noted")).await, NOTHING);
+        entries_made(app, &comments).await;
+        assert_eq!(found(app, &w("noted")).await, NOTHING, "in its entry");
+    });
+}
+
+/// The same of a comment that is new, when the site changes a shipped type for the first
+/// time: there is no row of the site's own yet that the comment could hold.
+#[test]
+fn a_comment_posted_while_its_type_is_first_changed_keeps_no_word_of_it() {
+    use trovato_kernel::content::comment_kind::{ImportedComment, place_import};
+    run_test(async {
+        let app: &'static TestApp = shared_app().await;
+        let w = own_words();
+        let comments = comment_type(app, &[text("note", "Note")]).await;
+        // As shipped.
+        sqlx::query("DELETE FROM site_item_type WHERE type = $1")
+            .bind(&comments)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE item_type SET template = FALSE WHERE type = $1")
+            .bind(&comments)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let item_type = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &item_type, "plain").await;
+        let fields = json!({ "body": { "value": w("body"), "format": "plain_text" },
+                             "note": w("noted") });
+        let mut posts = app.db.begin().await.unwrap();
+        place_import(
+            &mut posts,
+            &ImportedComment {
+                id: Uuid::now_v7(),
+                host_id: host,
+                item_type: &comments,
+                parent_id: None,
+                author_id: Uuid::nil(),
+                title: "",
+                fields: &fields,
+                status: 1,
+                created: 1,
+                changed: 1,
+            },
+        )
+        .await
+        .expect("a comment");
+        let writer = pid_of(&mut posts).await;
+        let named = comments.clone();
+        let changes = tokio::spawn(async move {
+            app.state
+                .content_types()
+                .delete_field(&named, "note")
+                .await
+                .expect("remove the field");
+        });
+        blocked_by(app, writer, || changes.is_finished()).await;
+        posts.commit().await.unwrap();
+        changes.await.unwrap();
+        assert_eq!(found(app, &w("body")).await, [host]);
+        assert_eq!(found(app, &w("noted")).await, NOTHING);
+        entries_made(app, &comments).await;
+        assert_eq!(found(app, &w("noted")).await, NOTHING, "in its entry");
+    });
+}
+
+/// The words of the entry of `comment`.
+async fn entry(app: &TestApp, comment: Uuid) -> String {
+    sqlx::query_scalar("SELECT search_vector::text FROM item WHERE id = $1")
+        .bind(comment)
+        .fetch_one(&app.db)
+        .await
+        .expect("the entry")
+}
+
+/// Let cron make the entries of the comments of `comment_type` that wait.
+async fn entries_made(app: &TestApp, comment_type: &str) {
+    loop {
+        app.state.cron().drain_comment_entries().await.unwrap();
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM comment_search_fields WHERE type = $1)",
+        )
+        .bind(comment_type)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if !waits {
+            return;
+        }
+        // Another test's run is at it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Limiting a field of a comment type writes no comment, however many there are: the
+/// search leaves its words out from then on, and cron writes the entries that hold them.
+#[test]
+fn limiting_a_field_hides_its_words_at_once_and_writes_the_entries_later() {
+    run_test(async {
+        let app = shared_app().await;
+        let w = own_words();
+        let comments = comment_type(app, &[text("note", "Note")]).await;
+        let item_type = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &item_type, "plain").await;
+        let id = comment(app, host, None, &w("body")).await;
+        give(app, id, &comments, json!({ "note": w("noted") })).await;
+        let without = comment(app, host, None, &w("other")).await;
+        give(app, without, &comments, json!({})).await;
+        let (name, _) = common::owned_login(app, "bg11p11-boss", true).await;
+        let boss: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let raw = common::tool_token(app, boss).await;
+        let written = async || -> Vec<String> {
+            sqlx::query_scalar("SELECT xmin::text FROM item WHERE id = ANY($1) ORDER BY id")
+                .bind([id, without])
+                .fetch_all(&app.db)
+                .await
+                .unwrap()
+        };
+        let before = written().await;
+        // What another test's cron does is not told apart from what the change does: this
+        // holds cron off.
+        let mut gate = app.db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('comment_search_fields', 0))")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let input = json!({ "content_type": comments, "rules": [
+            { "field": "note", "operation": "view", "anyone": false },
+            { "field": "note", "operation": "edit", "anyone": false }] });
+        let (status, told) = common::call_tool(app, &raw, "field_access_set", input).await;
+        assert!(status.is_success(), "{status} {told}");
+        assert_eq!(written().await, before, "the change wrote a comment");
+        assert!(entry(app, id).await.contains(&w("noted")));
+
+        let noted = w("noted");
+        for viewer in [visitor(), admin()] {
+            for (query, hosts) in [
+                (noted.clone(), &NOTHING[..]),
+                (format!("{noted} {}", w("body")), &NOTHING[..]),
+                // That it is there is not told by what is left out, either.
+                (format!("{} -{noted}", w("body")), &[host][..]),
+                (w("body"), &[host][..]),
+                (w("other"), &[host][..]),
+            ] {
+                assert_eq!(found_by(app, &viewer, &[], &query).await, hosts, "{query}");
+            }
+        }
+        // One written now has none of it, and waits for nothing.
+        let later = comment(app, host, None, &w("later")).await;
+        give(app, later, &comments, json!({ "note": w("noted") })).await;
+        assert!(!entry(app, later).await.contains(&w("noted")));
+
+        gate.rollback().await.unwrap();
+        entries_made(app, &comments).await;
+        let after = written().await;
+        assert_ne!(after[0], before[0], "the entry was not made again");
+        assert_eq!(
+            after[1], before[1],
+            "a comment without the field was written"
+        );
+        assert!(!entry(app, id).await.contains(&w("noted")));
+        assert_eq!(found(app, &noted).await, NOTHING);
+        assert_eq!(found(app, &w("body")).await, [host]);
+    });
+}
+
+/// An excluded word is looked for in the comments of each item found while they are few,
+/// and by the index when they are many: the same items are left out.
+#[test]
+fn a_word_is_excluded_from_many_as_from_few() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                               stage_id, language) \
+             SELECT gen_random_uuid(), $1, $2, $3, 1, 1, 1, '{}', $4, 'en' \
+             FROM generate_series(1, 2100)",
+        )
+        .bind(&item_type)
+        .bind(told("{many} thing", &w))
+        .bind(Uuid::nil())
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("many items");
+        let mut hosts = Vec::new();
+        for title in [
+            "{many} {few}",
+            "{many} {few}",
+            "{many} {few} {spoiler}",
+            "{many} {few}",
+        ] {
+            hosts.push(host_of(app, &item_type, &told(title, &w)).await);
+        }
+        comment(app, hosts[0], None, &w("spoiler")).await;
+        comment(app, hosts[1], None, &w("harmless")).await;
+        // Its comments are not searched, so nothing in one leaves it out.
+        comment(app, hosts[3], None, &w("spoiler")).await;
+        sqlx::query("UPDATE item SET comment_mode = 'hidden' WHERE id = $1")
+            .bind(hosts[3])
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let total = async |query: &str| {
+            let query = told(query, &w);
+            search_page(app, &visitor(), &[], &query, SearchSort::Relevance, (5, 0))
+                .await
+                .total
+        };
+        assert_eq!(total("{many}").await, 2104);
+        assert_eq!(total("{many} -{spoiler}").await, 2102);
+        assert_eq!(total("{few} -{spoiler}").await, 2);
+        // And by either of two groups, each with its own.
+        assert_eq!(total("{few} -{spoiler} or {spoiler} -{harmless}").await, 4);
+        sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&item_type)
+            .execute(&app.db)
+            .await
+            .expect("the items go");
+    });
+}
+
+/// A word typed again asks for nothing more, and as many as a search takes are all asked
+/// for, of the item and its comments together.
+#[test]
+fn words_may_be_repeated_and_many() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        let words: Vec<String> = (0..trovato_kernel::search::MAX_WORDS)
+            .map(|n| w(&format!("word{n}x")))
+            .collect();
+        let whole = host_of(app, &item_type, "plain").await;
+        comment(app, whole, None, &words.join(" ")).await;
+        let split = host_of(app, &item_type, &words[..10].join(" ")).await;
+        comment(app, split, None, &words[8..20].join(" ")).await;
+        comment(app, split, None, &words[20..].join(" ")).await;
+        let short = host_of(app, &item_type, &words[..10].join(" ")).await;
+        comment(app, short, None, &words[11..].join(" ")).await;
+        let mut both = vec![whole, split];
+        both.sort_unstable();
+        assert_eq!(found(app, &words.join(" ")).await, both);
+        let again = vec![words[10].as_str(); 40].join(" ");
+        assert_eq!(found(app, &again).await, both);
+        let order = [words[10].as_str(), &again, "or", &again].join(" ");
+        assert_eq!(found(app, &order).await, both);
+    });
+}
+
+/// A comment with more words than an entry holds is stored, and found by those it begins
+/// with.
+#[test]
+fn a_very_long_comment_is_found_by_its_beginning() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let host = host_of(app, &item_type, "plain").await;
+        let w = own_words();
+        let id = comment(app, host, None, "short").await;
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_build_object('body', jsonb_build_object('value', \
+               $2 || ' ' || (SELECT string_agg(md5(n::text), ' ') FROM generate_series(1, 60000) n) \
+               || ' ' || $3, 'format', 'plain_text')) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(w("first"))
+        .bind(w("last"))
+        .execute(&app.db)
+        .await
+        .expect("a very long comment");
+        assert_eq!(found(app, &w("first")).await, [host]);
+        assert_eq!(found(app, &w("last")).await, NOTHING);
+    });
+}

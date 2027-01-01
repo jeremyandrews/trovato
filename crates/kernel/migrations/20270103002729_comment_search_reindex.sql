@@ -1,0 +1,12 @@
+-- no-transaction
+-- Each comment has its own search entry, 8 of 9: the index of the words of everything
+-- but comments, made again.
+--
+-- It was built while the posts held the words of their threads (file 1), since the
+-- search may not be without one, and stays as large when those are gone (file 7).
+--
+-- CONCURRENTLY, alone in this no-transaction file, so it blocks no write to `item`. If
+-- it stops half way the index goes on as it was, beside one named
+-- `idx_item_words_ccnew`: run the migrations again, and drop that one with
+-- `DROP INDEX CONCURRENTLY`.
+REINDEX INDEX CONCURRENTLY idx_item_words;

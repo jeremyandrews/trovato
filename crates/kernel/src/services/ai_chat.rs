@@ -390,6 +390,10 @@ impl ChatService {
         visibility: &crate::search::SearchVisibility,
     ) -> (String, bool) {
         let nothing = || (String::new(), false);
+        // A long question: no item holds every word of it.
+        if crate::search::has_too_many_words(query) {
+            return nothing();
+        }
         // Unrecorded: retrieval for the chat is not a visitor's search.
         let results = match self
             .search

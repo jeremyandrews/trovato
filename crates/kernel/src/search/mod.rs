@@ -7,6 +7,41 @@
 /// JSON API and the MCP tools refuse a longer one alike.
 pub const MAX_QUERY_LENGTH: usize = 1000;
 
+/// The most words and phrases a search takes ([`has_too_many_words`]), each counted once
+/// however often it is typed.
+pub const MAX_WORDS: usize = entries::MAX_PIECES;
+
+/// The time a statement of a search may take, as a gather's. A search that takes longer
+/// is given up ([`SearchTimedOut`]): it holds a connection that other pages wait for.
+pub(crate) const STATEMENT_TIMEOUT: &str = crate::gather::SITE_STATEMENT_TIMEOUT;
+
+/// A statement of a search took longer than it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the search took too long")]
+pub struct SearchTimedOut;
+
+impl SearchTimedOut {
+    /// What a caller is told.
+    pub const TOLD: &'static str =
+        "The search took too long and was stopped. Search for fewer or less common words.";
+
+    /// Whether `error` is this.
+    pub fn is(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+/// Whether `query` asks for more words and phrases than a search takes ([`MAX_WORDS`]).
+/// Nothing is found for such a query: the caller refuses it and says so.
+pub fn has_too_many_words(query: &str) -> bool {
+    read_query(&crate::content::page_meta::text_of(query.trim())).is_too_long()
+}
+
+/// What a caller is told of a query with too many words.
+pub fn too_many_words_told() -> String {
+    format!("a search takes at most {MAX_WORDS} different words or phrases")
+}
+
 pub mod analytics;
 pub(crate) mod entries;
 pub mod index_queue;
@@ -179,14 +214,15 @@ impl SearchSort {
         }
     }
 
-    /// The `ORDER BY` terms: fixed strings, never built from input.
+    /// The `ORDER BY` terms over the columns of what was found (`found` in
+    /// [`SearchService::search_with`]): fixed strings, never built from input.
     fn order_by(self) -> &'static str {
         match self {
             // What holds every word itself, then what needs its comments for one.
-            Self::Relevance => "own DESC, rank DESC, item.created DESC, item.id DESC",
-            Self::Newest => "item.created DESC, item.id DESC",
-            Self::Oldest => "item.created ASC, item.id ASC",
-            Self::Title => "lower(item.title) ASC, item.id ASC",
+            Self::Relevance => "found.own DESC, found.rank DESC, found.created DESC, found.id DESC",
+            Self::Newest => "found.created DESC, found.id DESC",
+            Self::Oldest => "found.created ASC, found.id ASC",
+            Self::Title => "found.title_key ASC, found.id ASC",
         }
     }
 }
@@ -593,6 +629,114 @@ impl SearchVisibility {
         }
     }
 
+    /// The one statement of a search. What the query finds is read once (`found`), and the
+    /// total, the types, the page and the rows a plugin may decide are of that, so they
+    /// agree. Its binds are those of [`SearchService::search_with`]. `correction` is what
+    /// the plugins changed; while it is empty, `undecided` names the rows they may decide,
+    /// at most one more than they are asked about, and is `NULL` where there are none of
+    /// any type. `types` are all types with `every_type`, before the filter keeps some.
+    ///
+    /// The snippet is `ts_headline` over the title and body with tags stripped, highlighted
+    /// with fixed markers that [`snippet::render`] escapes and turns into `<mark>` (B123).
+    fn search_sql(
+        &self,
+        asked: &entries::Asked,
+        filter: &SearchFilter,
+        limited: &site_limits::LimitedTypes,
+        correction: &PluginCorrection,
+        every_type: bool,
+    ) -> String {
+        let (own, rank) = self.ranked(asked);
+        let order = filter.sort.order_by();
+        let region = self.plugin_region().filter(|_| correction.is_empty());
+        let kept = "(cardinality($8::text[]) = 0 OR found.type = ANY($8::text[]))";
+        format!(
+            r#"
+            WITH found AS MATERIALIZED (
+                SELECT
+                    item.id,
+                    item.type,
+                    {own} AS own,
+                    ({rank}) * COALESCE(boost.factor, 1.0::real) AS rank,
+                    item.created,
+                    COALESCE({shown}, FALSE) AS shown,
+                    COALESCE({region}, FALSE) AS undecided{title_key}
+                FROM item
+                LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
+                    ON boost.item_type = item.type
+                -- Every row that is shown or that a plugin may decide is one of these.
+                WHERE {matching} AND item.kind = 0 AND item.stage_id = ANY($2){tenant}
+                  AND {restriction}
+            )
+            SELECT of_all.total, of_all.types, numnode({WHOLE}) AS terms, {undecided}, page.*
+            FROM (
+                SELECT COUNT(*) FILTER (WHERE found.shown AND {kept}) AS total,
+                       {types} AS types
+                FROM found
+            ) of_all
+            LEFT JOIN (
+                SELECT
+                    row_number() OVER (ORDER BY {order}) AS place,
+                    item.id,
+                    item.type,
+                    item.title,
+                    found.rank,
+                    ts_headline(
+                        'english',
+                        -- B123: tags stripped from the source before
+                        -- highlighting; see crate::search::snippet.
+                        {source},
+                        {WHOLE},
+                        '{options}'
+                    ) AS snippet,
+                    item.created
+                FROM (
+                    SELECT found.* FROM found WHERE found.shown AND {kept}
+                    ORDER BY {order} LIMIT $4 OFFSET $5
+                ) found
+                JOIN item ON item.id = found.id
+            ) page ON TRUE
+            ORDER BY page.place
+            "#,
+            matching = self.matching(asked),
+            shown = self.predicate_with("TRUE", correction, 10, 11),
+            tenant = crate::tenant_scope::sql_filter("item.tenant_id"),
+            region = region.as_deref().unwrap_or("FALSE"),
+            undecided = if region.is_some() {
+                format!(
+                    "CASE WHEN EXISTS (SELECT 1 FROM found WHERE found.undecided) THEN \
+                     ARRAY(SELECT found.id FROM found WHERE found.undecided AND {kept} \
+                           LIMIT {}) END AS undecided",
+                    PLUGIN_REGION_LIMIT + 1
+                )
+            } else {
+                "NULL::uuid[] AS undecided".to_string()
+            },
+            restriction = if every_type {
+                "($9::uuid[] IS NULL OR item.id = ANY($9::uuid[]))".to_string()
+            } else {
+                filter_sql(8, 9)
+            },
+            title_key = if filter.sort == SearchSort::Title {
+                ", lower(item.title) AS title_key"
+            } else {
+                ""
+            },
+            types = if every_type {
+                "COALESCE(array_agg(DISTINCT found.type ORDER BY found.type) \
+                          FILTER (WHERE found.shown), '{}')"
+            } else {
+                "NULL::text[]"
+            },
+            source = if self.titles_only {
+                snippet::TITLE_SQL.to_string()
+            } else {
+                limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL)
+            },
+            options = snippet::HEADLINE_OPTIONS,
+        )
+    }
+
     /// The plugins' answers on the rows of this search they may decide
     /// (`$1` the texts of the query, `$2` the stage list): nothing when no plugin
     /// answers `tap_item_access`, or when more rows than
@@ -612,24 +756,16 @@ impl SearchVisibility {
             .as_ref()
             .map(|g| format!(" AND NOT ({})", g.governed_sql()))
             .unwrap_or_default();
-        let rows: Vec<RegionRow> = sqlx::query_as(
+        let mut tx = timed(pool).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
             // Built from compile-time constants, the region and the group
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
+                "SELECT item.id FROM item \
                  WHERE {matching} \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
-                // The statement without fields is the one search ran
-                // before B411, so a site no plugin declares fields on runs
-                // it unchanged. With them it reads the declared keys of the
-                // declared types alone, never a whole field document.
-                fields = plugins
-                    .fields_sql
-                    .as_deref()
-                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
-                    .unwrap_or_default(),
                 matching = self.matching(asked),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
@@ -642,10 +778,35 @@ impl SearchVisibility {
         .bind(PLUGIN_REGION_LIMIT + 1)
         .bind(&filter.types)
         .bind(filter.item_ids.as_deref())
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
+        .map_err(given_up)
         .context("failed to find the rows plugins decide")?;
-        if rows.len() as i64 > PLUGIN_REGION_LIMIT {
+        // Given back before the plugins are asked, who may need one.
+        tx.commit().await.context("failed to end a search")?;
+        self.judged(pool, ids).await
+    }
+
+    /// The condition on `item` of the rows a plugin may decide, among those on a stage the
+    /// viewer may read: none without plugins, or for who bypasses them.
+    fn plugin_region(&self) -> Option<String> {
+        let plugins = self.plugins.as_ref().filter(|_| !self.admin_bypass)?;
+        // A governed row is decided by group rules before any plugin.
+        let ungoverned = self
+            .group
+            .as_ref()
+            .map(|g| format!(" AND NOT ({})", g.governed_sql()))
+            .unwrap_or_default();
+        Some(format!("({}){ungoverned}", plugins.region))
+    }
+
+    /// The plugins' answers on `ids`, rows they may decide. None when they are more than
+    /// [`PLUGIN_REGION_LIMIT`].
+    async fn judged(&self, pool: &PgPool, ids: Vec<Uuid>) -> Result<PluginCorrection> {
+        let Some(plugins) = self.plugins.as_ref().filter(|_| !ids.is_empty()) else {
+            return Ok(PluginCorrection::default());
+        };
+        if ids.len() as i64 > PLUGIN_REGION_LIMIT {
             tracing::warn!(
                 limit = PLUGIN_REGION_LIMIT,
                 "search matched more rows a plugin may decide than are asked about; \
@@ -653,9 +814,25 @@ impl SearchVisibility {
             );
             return Ok(PluginCorrection::default());
         }
-        if rows.is_empty() {
-            return Ok(PluginCorrection::default());
-        }
+        let rows: Vec<RegionRow> = sqlx::query_as(
+            // Built from constants and the declared fields, whose names the query
+            // builder escaped: no raw input.
+            AssertSqlSafe(format!(
+                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
+                 WHERE id = ANY($1)",
+                // The declared keys of the declared types alone, never a whole field
+                // document, and no field on a site no plugin declares any on (B411).
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
+            )),
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to read the rows plugins decide")?;
         Ok(plugins.judge.judge(rows).await)
     }
 
@@ -711,6 +888,10 @@ pub struct SearchResults {
     /// the results page says why rather than only "no results".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_terms: bool,
+    /// The types of what the query finds, whichever the search was narrowed to, where
+    /// they were asked for ([`SearchService::search_offering_types`]).
+    #[serde(default, skip)]
+    pub types: Option<Vec<String>>,
 }
 
 /// One lexeme, or a phrase of them: what a search word or a `"quoted
@@ -992,6 +1173,46 @@ impl SearchService {
             .await
     }
 
+    /// [`search_filtered`](Self::search_filtered), and the types to offer beside the
+    /// results ([`SearchResults::types`]): those [`filterable_types`](Self::filterable_types)
+    /// names, read with them.
+    pub async fn search_offering_types(
+        &self,
+        query: &str,
+        visibility: &SearchVisibility,
+        filter: &SearchFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<SearchResults> {
+        let settings = self.settings().await;
+        let results = self
+            .search_with(&settings, query, visibility, filter, (limit, offset), true)
+            .await?;
+        self.count(&settings, query, offset, &results);
+        Ok(results)
+    }
+
+    /// Count a search in the analytics, on its first page.
+    fn count(&self, settings: &SearchSettings, query: &str, offset: i64, results: &SearchResults) {
+        if offset == 0 {
+            self.analytics
+                .record(settings, query, u64::try_from(results.total).unwrap_or(0));
+        }
+    }
+
+    /// `found` searched for again by what `visibility` shows, uncounted.
+    pub(crate) async fn search_again(
+        &self,
+        found: &SearchResults,
+        visibility: &SearchVisibility,
+        filter: &SearchFilter,
+    ) -> Result<SearchResults> {
+        let settings = self.settings().await;
+        let (page, offer) = ((found.limit, found.offset), found.types.is_some());
+        self.search_with(&settings, &found.query, visibility, filter, page, offer)
+            .await
+    }
+
     /// [`search`](Self::search) narrowed and ordered by `filter` (B257).
     pub async fn search_filtered(
         &self,
@@ -1003,12 +1224,9 @@ impl SearchService {
     ) -> Result<SearchResults> {
         let settings = self.settings().await;
         let results = self
-            .search_with(&settings, query, visibility, filter, limit, offset)
+            .search_with(&settings, query, visibility, filter, (limit, offset), false)
             .await?;
-        if offset == 0 {
-            self.analytics
-                .record(&settings, query, u64::try_from(results.total).unwrap_or(0));
-        }
+        self.count(&settings, query, offset, &results);
         Ok(results)
     }
 
@@ -1036,7 +1254,7 @@ impl SearchService {
         offset: i64,
     ) -> Result<SearchResults> {
         let settings = self.settings().await;
-        self.search_with(&settings, query, visibility, filter, limit, offset)
+        self.search_with(&settings, query, visibility, filter, (limit, offset), false)
             .await
     }
 
@@ -1102,10 +1320,14 @@ impl SearchService {
         if !correction.is_empty() {
             types = types.bind(&correction.denied).bind(&correction.granted);
         }
-        types
-            .fetch_all(&self.pool)
+        let mut tx = timed(&self.pool).await?;
+        let types = types
+            .fetch_all(&mut *tx)
             .await
-            .context("failed to list searchable types")
+            .map_err(given_up)
+            .context("failed to list searchable types")?;
+        tx.commit().await.context("failed to end a search")?;
+        Ok(types)
     }
 
     /// Search for items matching the query.
@@ -1117,17 +1339,17 @@ impl SearchService {
     ///
     /// `visibility` is the one statement of what the viewer may be shown
     /// (B248, [`crate::content::ItemService::search_visibility`]): the count
-    /// query and the ranked page query below are built from the same
-    /// predicate, so they agree by construction and `total` can never count a
-    /// row the page does not show.
+    /// and the page are of the same rows, found once, so they agree by construction
+    /// and `total` can never count a row the page does not show. With `offer` the types
+    /// of what was found come with them.
     async fn search_with(
         &self,
         settings: &SearchSettings,
         query: &str,
         visibility: &SearchVisibility,
         filter: &SearchFilter,
-        limit: i64,
-        offset: i64,
+        (limit, offset): (i64, i64),
+        offer: bool,
     ) -> Result<SearchResults> {
         let query_clean = query.trim();
         if query_clean.is_empty() {
@@ -1138,6 +1360,7 @@ impl SearchService {
                 offset,
                 limit,
                 no_terms: false,
+                types: offer.then(Vec::new),
             });
         }
 
@@ -1164,119 +1387,69 @@ impl SearchService {
         // before this file used `websearch_to_tsquery` at all (B307).
         let query_text = crate::content::page_meta::text_of(query_clean);
         let asked = read_query(&query_text);
+        if asked.is_too_long() {
+            anyhow::bail!("{}", too_many_words_told());
+        }
         debug!(query = %query_clean, ?asked, "executing search");
 
         let (boost_types, boost_values) = settings.type_boost_arrays();
-        let stage_ids = visibility.stage_ids.as_slice();
-        // One predicate for both statements below, chosen once from the
-        // viewer's `SearchVisibility`: the count and the page cannot disagree
-        // about which rows match, because they are the same `WHERE`.
-        // The plugins' answers on the rows they may decide go into both
-        // statements alike, so the total still counts exactly the rows the
-        // pages show.
         let limited = site_limits::limited_types(&self.pool).await?;
-        let correction = visibility
-            .plugin_correction(&self.pool, &asked, filter)
-            .await?;
-        let corrected = !correction.is_empty();
-        let matching = visibility.matching(&asked);
-        // The filter binds sit before the plugins' lists, so each statement
-        // keeps one fixed numbering. The restriction is outside the access
-        // predicate and outside a plugin's grant, so it can only narrow.
-        let predicate = format!(
-            "({}) AND {}",
-            visibility.predicate_with(&matching, &correction, 6, 7),
-            filter_sql(4, 5)
-        );
-
-        let mut count = sqlx::query_as::<_, (i64, i32)>(
-            // Built from compile-time constants and the group predicate,
-            // whose names and ids the query builder escaped: no raw input.
-            AssertSqlSafe(format!(
-                r#"
-                SELECT COUNT(*), numnode({WHOLE})
-                FROM item
-                WHERE {predicate}
-                "#
-            )),
-        )
-        .persistent(false)
-        .bind(asked.texts())
-        .bind(stage_ids)
-        .bind(visibility.own_unpublished_author)
-        .bind(&filter.types)
-        .bind(filter.item_ids.as_deref());
-        if corrected {
-            count = count.bind(&correction.denied).bind(&correction.granted);
+        let statement = |correction: &PluginCorrection, every_type: bool| {
+            visibility.search_sql(&asked, filter, &limited, correction, every_type)
+        };
+        let ask =
+            async |correction: &PluginCorrection, every_type: bool| -> Result<Vec<FoundRow>> {
+                // Built from compile-time constants and the access predicate, whose names and
+                // ids the query builder escaped: no raw input.
+                let statement = AssertSqlSafe(statement(correction, every_type));
+                let mut search = sqlx::query_as::<_, FoundRow>(statement)
+                    .persistent(false)
+                    .bind(asked.texts())
+                    .bind(visibility.stage_ids.as_slice())
+                    .bind(visibility.own_unpublished_author)
+                    .bind(limit)
+                    .bind(offset)
+                    .bind(&boost_types)
+                    .bind(&boost_values)
+                    .bind(&filter.types)
+                    .bind(filter.item_ids.as_deref());
+                if !correction.is_empty() {
+                    search = search.bind(&correction.denied).bind(&correction.granted);
+                }
+                let mut tx = timed(&self.pool).await?;
+                let rows = search
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(given_up)
+                    .context("failed to search")?;
+                tx.commit().await.context("failed to end a search")?;
+                Ok(rows)
+            };
+        // The rows a plugin may decide come with what is found. Mostly there are none, and
+        // this is the answer. Otherwise the plugins are asked, and what they change goes
+        // into the statement, so that the total counts exactly the rows the pages show.
+        let mut rows = ask(&PluginCorrection::default(), offer).await?;
+        let undecided = rows.first_mut().and_then(|row| row.undecided.take());
+        // The plugins are asked about no more rows than the filter leaves, so the types
+        // before one is chosen are then a question of their own.
+        let offered_apart = offer && undecided.is_some() && !filter.types.is_empty();
+        if let Some(ids) = undecided {
+            let correction = visibility.judged(&self.pool, ids).await?;
+            if !correction.is_empty() {
+                rows = ask(&correction, offer && !offered_apart).await?;
+            }
         }
-        let (total, terms) = count
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count search results")?;
-        let predicate = format!(
-            "({}) AND {}",
-            visibility.predicate_with(&matching, &correction, 10, 11),
-            filter_sql(8, 9)
-        );
-
-        // The ranked page, over the same predicate. The snippet is
-        // `ts_headline` over the title and body with tags stripped,
-        // highlighted with fixed markers that [`snippet::render`] escapes and
-        // turns into `<mark>` (B123).
-        let (own, rank) = visibility.ranked(&asked);
-        let mut page = sqlx::query_as::<_, SearchResultRow>(
-            // Built from compile-time constants and the group predicate,
-            // whose names and ids the query builder escaped: no raw input.
-            AssertSqlSafe(format!(
-                r#"
-                SELECT
-                    id,
-                    type,
-                    title,
-                    {own} AS own,
-                    ({rank}) * COALESCE(boost.factor, 1.0::real) AS rank,
-                    ts_headline(
-                        'english',
-                        -- B123: tags stripped from the source before
-                        -- highlighting; see crate::search::snippet.
-                        {source},
-                        {WHOLE},
-                        '{options}'
-                    ) as snippet,
-                    created
-                FROM item
-                LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
-                    ON boost.item_type = item.type
-                WHERE {predicate}
-                ORDER BY {order}
-                LIMIT $4 OFFSET $5
-                "#,
-                order = filter.sort.order_by(),
-                source = if visibility.titles_only {
-                    snippet::TITLE_SQL.to_string()
-                } else {
-                    limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL)
-                },
-                options = snippet::HEADLINE_OPTIONS,
-            )),
-        )
-        .persistent(false)
-        .bind(asked.texts())
-        .bind(stage_ids)
-        .bind(visibility.own_unpublished_author)
-        .bind(limit)
-        .bind(offset)
-        .bind(&boost_types)
-        .bind(&boost_values)
-        .bind(&filter.types)
-        .bind(filter.item_ids.as_deref());
-        if corrected {
-            page = page.bind(&correction.denied).bind(&correction.granted);
-        }
-        let results = page
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to execute search query")?;
+        let first = rows.first().context("a search answered nothing")?;
+        let (total, terms) = (first.total, first.terms);
+        let types = if offered_apart {
+            Some(self.filterable_types(query, visibility).await?)
+        } else {
+            first.types.clone()
+        };
+        let results: Vec<SearchResult> = rows
+            .into_iter()
+            .filter_map(|row| row.result.result())
+            .collect();
 
         debug!(
             query = %query_clean,
@@ -1287,11 +1460,12 @@ impl SearchService {
 
         Ok(SearchResults {
             query: query.to_string(),
-            results: results.into_iter().map(|r| r.into()).collect(),
+            results,
             total,
             offset,
             limit,
             no_terms: terms == 0,
+            types,
         })
     }
 
@@ -1359,6 +1533,28 @@ impl SearchService {
     }
 }
 
+/// A transaction whose statements are given up after [`STATEMENT_TIMEOUT`]. They are not
+/// compiled (`jit`): PostgreSQL guesses a high cost for a search of comments, and
+/// compiling one took 0.3 to 0.8 seconds, where a rare word is found in milliseconds.
+async fn timed(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await.context("failed to begin a search")?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true), set_config('jit', 'off', true)")
+        .bind(STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await
+        .context("failed to limit a search")?;
+    Ok(tx)
+}
+
+/// `error` of a statement, as [`SearchTimedOut`] when the database gave it up.
+fn given_up(error: sqlx::Error) -> anyhow::Error {
+    let canceled = error.as_database_error().and_then(|e| e.code());
+    if canceled.as_deref() == Some("57014") {
+        return SearchTimedOut.into();
+    }
+    error.into()
+}
+
 /// Build the search vectors of the items of `site`'s type `item_type` again and
 /// queue them for the static index.
 pub(crate) async fn reindex_type(pool: &PgPool, site: Uuid, item_type: &str) -> Result<u64> {
@@ -1374,6 +1570,27 @@ pub(crate) async fn reindex_type(pool: &PgPool, site: Uuid, item_type: &str) -> 
 pub(crate) fn reindexed(site: Uuid) {
     crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, site);
     crate::edge_cache::purge([crate::edge_cache::tags::search_tag(site)]);
+}
+
+/// What the change of a type from `before` to `after` does to the search vectors of the
+/// items of `site`, in the transaction of the change: the comments that hold a field
+/// that changed are noted and searched as the type says now, and the items of any other kind are reindexed
+/// when the type says something else of their words. Whether any was; the caller says so
+/// ([`reindexed`]) once it committed.
+pub(crate) async fn type_changed_in(
+    conn: &mut sqlx::PgConnection,
+    site: Uuid,
+    before: &crate::models::ItemType,
+    after: &crate::models::ItemType,
+) -> Result<bool> {
+    if after.kind == crate::content::kind::COMMENT_KIND {
+        return entries::fields_changed(conn, site, before, after).await;
+    }
+    if before.indexed_as(after) {
+        return Ok(false);
+    }
+    reindex_type_in(conn, site, &after.type_name).await?;
+    Ok(true)
 }
 
 /// [`reindex_type`] in the caller's transaction, for a change to the type that
@@ -1403,29 +1620,44 @@ pub(crate) async fn reindex_type_in(
     Ok(result.rows_affected())
 }
 
+/// What the one statement of a search answers: what is true of all of it on every row,
+/// and a result on each, or on none.
+#[derive(sqlx::FromRow)]
+struct FoundRow {
+    total: i64,
+    types: Option<Vec<String>>,
+    terms: i32,
+    /// The rows a plugin may decide ([`SearchVisibility::search_sql`]).
+    undecided: Option<Vec<Uuid>>,
+    #[sqlx(flatten)]
+    result: SearchResultRow,
+}
+
 /// Internal row type for search results.
 #[derive(sqlx::FromRow)]
 struct SearchResultRow {
-    id: Uuid,
+    id: Option<Uuid>,
     #[sqlx(rename = "type")]
-    item_type: String,
-    title: String,
-    rank: f32,
+    item_type: Option<String>,
+    title: Option<String>,
+    rank: Option<f32>,
     snippet: Option<String>,
-    created: i64,
+    created: Option<i64>,
 }
 
-impl From<SearchResultRow> for SearchResult {
-    fn from(row: SearchResultRow) -> Self {
-        Self {
-            id: row.id,
-            item_type: row.item_type,
-            title: row.title,
-            rank: row.rank,
+impl SearchResultRow {
+    /// The result of the row, if it has one.
+    fn result(self) -> Option<SearchResult> {
+        let row = self;
+        Some(SearchResult {
+            id: row.id?,
+            item_type: row.item_type?,
+            title: row.title?,
+            rank: row.rank?,
             // The one place a snippet is built: see [`snippet`].
             snippet: row.snippet.as_deref().map(snippet::render),
-            created: row.created,
-        }
+            created: row.created?,
+        })
     }
 }
 
@@ -1481,7 +1713,7 @@ mod tests {
         let asked = |text: &str| read_query(text);
         for text in ["cat", "-cat"] {
             let found = v.matching(&asked(text));
-            assert!(found.contains("item.search_vector @@"), "{found}");
+            assert!(found.contains("e.search_vector @@"), "{found}");
             assert!(found.contains("c.search_vector @@"), "{found}");
         }
         v.titles_only = true;
@@ -1558,6 +1790,7 @@ mod tests {
             offset: 0,
             limit: 10,
             no_terms: false,
+            types: None,
         };
 
         let json = serde_json::to_string(&results).unwrap();

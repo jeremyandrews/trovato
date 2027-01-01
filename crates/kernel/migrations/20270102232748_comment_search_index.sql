@@ -1,5 +1,5 @@
 -- no-transaction
--- Each comment has its own search entry, 5 of 8: the index a search finds them by.
+-- Each comment has its own search entry, 5 of 9: the index a search finds them by.
 --
 -- On every comment and not on the published ones: the entry of one that nobody sees
 -- is empty and adds no word, and a listing of comments that a moderator searches

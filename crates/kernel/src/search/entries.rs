@@ -14,11 +14,16 @@
 //! - the pieces of a group, between one `or` and the next, are all asked for;
 //! - a piece of nothing but words too common to index asks for nothing.
 //!
+//! The items and the comments with any piece are read once, each row says which of them it
+//! has, and the answers are put together by item ([`Asked::sql`]).
+//!
 //! What leaves the comments of an item out of search (its own comment setting, its
 //! type's, the type's search switches) is read by the search and not by the entries, so
-//! changing one of them writes no comment.
+//! changing one of them writes no comment. Nor does a change of what a comment type says of
+//! its fields: the search reads the comments that hold one as the type says now, until
+//! cron has made their entries again ([`fields_changed`], [`catch_up`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
@@ -42,20 +47,31 @@ impl Default for CommentsRead {
     }
 }
 
-/// A word or a phrase of a query, by its place in [`Asked::texts`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Piece {
-    at: usize,
-    excluded: bool,
+/// The most words and phrases one query may hold, each counted once however often it
+/// was typed: every one costs each row that holds any a comparison more, and a bit of a
+/// 64 bit number. A search for more is refused, never made without some of them.
+pub(crate) const MAX_PIECES: usize = 32;
+
+/// Up to how many items the comments of each are read for an excluded word; of more,
+/// every comment that has such a word is.
+const FEW: usize = 2_000;
+
+/// What the pieces of a group between two `or` ask for: the places of those wanted and
+/// of those excluded in [`Asked::pieces`].
+#[derive(Debug, Clone, Default)]
+struct Group {
+    wanted: BTreeSet<usize>,
+    excluded: BTreeSet<usize>,
 }
 
 /// A query in pieces, as it was typed.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Asked {
-    /// `to_tsquery` text: the whole query, each piece without its exclusion, and last
-    /// all pieces asked for, either of them.
+    /// `to_tsquery` text: the whole query, each of its `pieces` once and without an
+    /// exclusion, all that are wanted, either of them, and all excluded, either of them.
     texts: Vec<String>,
-    groups: Vec<Vec<Piece>>,
+    pieces: usize,
+    groups: Vec<Group>,
     /// The site whose items and comments are read; each site's with `None`.
     site: Option<Uuid>,
 }
@@ -69,33 +85,54 @@ pub(crate) enum Finds {
     EveryKind,
 }
 
+/// Which item the words of a comment count for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// The comment, which a listing of comments finds.
+    Itself,
+    /// The item it is on.
+    Host,
+}
+
 impl Asked {
     /// The query `whole` of the request's site, and its `groups` of pieces, each
     /// `to_tsquery` text and whether it is excluded.
     pub(crate) fn new(whole: String, groups: Vec<Vec<(String, bool)>>) -> Self {
-        let mut texts = vec![whole];
-        let mut wanted = Vec::new();
-        let groups = groups
+        let mut pieces: Vec<String> = Vec::new();
+        let groups: Vec<Group> = groups
             .into_iter()
-            .map(|pieces| {
-                pieces
-                    .into_iter()
-                    .map(|(text, excluded)| {
-                        if !excluded {
-                            wanted.push(format!("({text})"));
-                        }
-                        texts.push(text);
-                        Piece {
-                            at: texts.len() - 1,
-                            excluded,
-                        }
-                    })
-                    .collect()
+            .map(|typed| {
+                let mut group = Group::default();
+                for (text, excluded) in typed {
+                    let at = pieces.iter().position(|p| *p == text).unwrap_or_else(|| {
+                        pieces.push(text);
+                        pieces.len() - 1
+                    });
+                    if excluded {
+                        group.excluded.insert(at);
+                    } else {
+                        group.wanted.insert(at);
+                    }
+                }
+                group
             })
             .collect();
-        texts.push(wanted.join(" | "));
+        let any = |of: &dyn Fn(&Group) -> &BTreeSet<usize>| {
+            let places: BTreeSet<usize> = groups.iter().flat_map(of).copied().collect();
+            let texts: Vec<String> = places
+                .iter()
+                .map(|at| format!("({})", pieces[*at]))
+                .collect();
+            texts.join(" | ")
+        };
+        let (wanted, excluded) = (any(&|g| &g.wanted), any(&|g| &g.excluded));
+        let count = pieces.len();
+        let mut texts = vec![whole];
+        texts.append(&mut pieces);
+        texts.extend([wanted, excluded]);
         Self {
             texts,
+            pieces: count,
             groups,
             site: crate::tenant_scope::tenant(),
         }
@@ -107,6 +144,11 @@ impl Asked {
         self
     }
 
+    /// Whether it holds more words and phrases than a search takes ([`MAX_PIECES`]).
+    pub(crate) fn is_too_long(&self) -> bool {
+        self.pieces > MAX_PIECES
+    }
+
     /// What each place of the query's texts is bound to, in their order.
     pub(crate) fn texts(&self) -> &[String] {
         &self.texts
@@ -114,116 +156,107 @@ impl Asked {
 
     /// The place of the text every wanted piece is in, for a rank.
     pub(crate) fn any_wanted(&self) -> usize {
-        self.texts.len().saturating_sub(1)
+        self.pieces + 1
     }
 
     /// That `item`, a row of the statement this is put into, is found by the query
     /// (the module's rule). `tsquery` writes the query of a place in [`Self::texts`];
     /// every other value in the text is the kernel's own, or escaped.
+    ///
+    /// The items and the comments that hold any wanted piece are read once, however many
+    /// pieces there are: each row says by a number, a bit for each piece, which it has,
+    /// and the numbers of an item and of its comments are put together. What an item and
+    /// its comments have and what it has itself stay apart, because the comments of some
+    /// are not searched.
     pub(crate) fn sql(
         &self,
         finds: Finds,
         comments: &CommentsRead,
         tsquery: &dyn Fn(usize) -> String,
     ) -> String {
-        let group = |row: &str, pieces: &[Piece]| {
-            // The database says which pieces hold a word it indexes, while it plans: a
-            // group of none finds nothing.
-            let nodes: Vec<String> = pieces
-                .iter()
-                .map(|piece| format!("numnode({})", tsquery(piece.at)))
-                .collect();
-            let mut asked = vec![format!("{} > 0", nodes.join(" + "))];
-            asked.extend(
-                pieces
-                    .iter()
-                    .map(|piece| self.piece(row, *piece, finds, comments, tsquery)),
-            );
-            // What was found by the comments of an item whose comments are not searched
-            // goes again.
-            let own: Vec<String> = pieces
-                .iter()
-                .filter(|piece| !piece.excluded)
-                .map(|piece| own_has(row, &tsquery(piece.at)))
-                .collect();
-            if !own.is_empty() && matches!(comments, CommentsRead::Without(_)) {
-                let shown = self.comments_are_searched(row);
-                asked.push(format!("({shown} OR ({}))", own.join(" AND ")));
-            }
-            asked.join(" AND ")
-        };
-        match self.groups.as_slice() {
-            [] => "FALSE".to_string(),
-            [pieces] => group("item", pieces),
-            // Each group on its own, so that each is found by the indexes.
-            groups => {
-                let found: Vec<String> = groups
-                    .iter()
-                    .map(|pieces| {
-                        format!(
-                            "SELECT g.id FROM item g WHERE {}{} AND {}",
-                            own_kinds("g", finds, true),
-                            self.on_site("g"),
-                            group("g", pieces)
-                        )
-                    })
-                    .collect();
-                format!("item.id IN ({})", found.join(" UNION ALL "))
-            }
+        if self.groups.is_empty() || self.is_too_long() {
+            return "FALSE".to_string();
         }
+        let CommentsRead::Without(hidden) = comments else {
+            return self.own_sql(tsquery);
+        };
+        let rows = Rows {
+            asked: self,
+            finds,
+            hidden,
+            tsquery,
+        };
+        let any = rows.having(self.any_wanted(), "");
+        let all: String = any.join(" UNION ALL ");
+        let found = format!(
+            "SELECT r.h, bit_or(r.own) AS own, bit_or(r.said) AS said FROM ({all}{bare}) r \
+             GROUP BY r.h HAVING {held}",
+            bare = rows.without_a_wanted_word(),
+            held = rows.found("bit_or(r.own) | bit_or(r.said)", false),
+        );
+        let found = if self.groups.iter().all(|g| g.excluded.is_empty()) {
+            found
+        } else {
+            rows.with_the_excluded(&found)
+        };
+        // Whether its comments are searched is a question about the item, so each found
+        // goes with both answers, and the item takes its own.
+        format!(
+            "(item.id, {shown}) IN (SELECT f.h, v.shown FROM ({found}) f \
+               CROSS JOIN (VALUES (TRUE), (FALSE)) v(shown) \
+               WHERE CASE WHEN v.shown THEN {with_comments} ELSE {alone} END)",
+            shown = self.comments_are_searched("item"),
+            with_comments = rows.found("f.own | f.said", true),
+            alone = rows.found("f.own", true),
+        )
     }
 
-    /// That `row` or one of its comments has `piece`, or that none of them does.
-    fn piece(
+    /// [`Self::sql`] of one of several searches that all have to find an item, of a query
+    /// with more words than one takes: one whose words are all too common to index asks
+    /// for nothing, unless the whole query does.
+    pub(crate) fn sql_of_part(
         &self,
-        row: &str,
-        piece: Piece,
         finds: Finds,
         comments: &CommentsRead,
         tsquery: &dyn Fn(usize) -> String,
     ) -> String {
-        let words = tsquery(piece.at);
-        let own = format!("{row}.search_vector @@ {words}");
-        let Some(said) = comment_has(comments, &words) else {
-            return if piece.excluded {
-                format!("NOT ({own})")
-            } else {
-                own_has(row, &words)
-            };
-        };
-        let site = self.on_site("c");
-        if piece.excluded {
-            let shown = self.comments_are_searched(row);
-            return format!(
-                "NOT ({own}) AND NOT EXISTS (SELECT 1 FROM item c \
-                 WHERE c.host_id = {row}.id{site} AND {said} AND {shown})"
-            );
-        }
-        let of_comments = match finds {
-            Finds::Content => String::new(),
-            Finds::EveryKind => {
-                format!(" UNION ALL SELECT c.id FROM item c WHERE {said}{site}")
-            }
-        };
-        // The two halves are read by an index of their own each, which no `OR` is. A piece
-        // without a word that is indexed is in every item: the third is no part of the plan
-        // otherwise.
+        let words: Vec<String> = self.groups.iter().map(|g| nodes(g, tsquery)).collect();
         format!(
-            "{row}.id IN (SELECT e.id FROM item e \
-                 WHERE {kinds}{of_site} AND e.search_vector @@ {words} \
-                 UNION ALL SELECT c.host_id FROM item c WHERE {said}{site}{of_comments} \
-                 UNION ALL SELECT a.id FROM item a \
-                 WHERE numnode({words}) = 0 AND {any_kind}{of_any})",
-            kinds = own_kinds("e", finds, false),
-            of_site = self.on_site("e"),
-            any_kind = own_kinds("a", finds, true),
-            of_any = self.on_site("a"),
+            "(numnode({whole}) > 0 AND ({words} = 0 OR {found}))",
+            whole = tsquery(0),
+            words = words.join(" + "),
+            found = self.sql(finds, comments, tsquery)
         )
     }
 
-    /// That the comments of `row` are searched: its own comment setting and its type's
-    /// show them, and the type is in search with its comments. The types that say
-    /// otherwise are few, and read once in a statement.
+    /// [`Self::sql`] where no comment is read: what an item holds itself.
+    fn own_sql(&self, tsquery: &dyn Fn(usize) -> String) -> String {
+        let groups: Vec<String> = self
+            .groups
+            .iter()
+            .map(|group| {
+                let mut asked = vec![format!("{} > 0", nodes(group, tsquery))];
+                asked.extend(group.wanted.iter().map(|at| {
+                    let words = tsquery(at + 1);
+                    format!("(item.search_vector @@ {words} OR numnode({words}) = 0)")
+                }));
+                asked.extend(
+                    (group.excluded.iter())
+                        .map(|at| format!("NOT (item.search_vector @@ {})", tsquery(at + 1))),
+                );
+                asked.join(" AND ")
+            })
+            .collect();
+        match groups.as_slice() {
+            [one] => one.clone(),
+            _ => format!("(({}))", groups.join(") OR (")),
+        }
+    }
+
+    /// That the comments of `row` are searched: it is content, whose type alone has the
+    /// switches, its own comment setting and its type's show them, and the type is in
+    /// search with its comments. The types that say otherwise are few, and read once in a
+    /// statement. Never `NULL`.
     fn comments_are_searched(&self, row: &str) -> String {
         let of_site = self
             .site
@@ -238,7 +271,7 @@ impl Asked {
             )
         };
         format!(
-            "({row}.comment_mode IS DISTINCT FROM 'hidden' AND {left_out} \
+            "({row}.kind = 0 AND {row}.comment_mode IS DISTINCT FROM 'hidden' AND {left_out} \
               AND (COALESCE({row}.comment_mode, '') IN ('open', 'closed') OR {hiding}))",
             left_out = types(
                 "t.settings->'search'->'include' = 'false' \
@@ -257,58 +290,220 @@ impl Asked {
     }
 }
 
-/// That `row` has the piece `words` itself, or that the piece holds no word to ask for.
-fn own_has(row: &str, words: &str) -> String {
-    format!("({row}.search_vector @@ {words} OR numnode({words}) = 0)")
-}
-
-/// The rows of `alias` a search finds, by literals the indexes' own conditions are
-/// proved by; without the comments, whose index is another, unless `comments`. What hangs
-/// on no other item is neither a comment nor a translation.
-fn own_kinds(alias: &str, finds: Finds, comments: bool) -> String {
-    match finds {
-        Finds::Content => format!("{alias}.kind = 0"),
-        Finds::EveryKind if comments => format!("{alias}.kind <> 8"),
-        Finds::EveryKind => format!("{alias}.host_id IS NULL"),
-    }
-}
-
-/// That the comment `c` is seen by a visitor and its entry has `words`; `None` when no
-/// comment is read.
-///
-/// A reply whose entry waits to be made again, since a comment above it was hidden or
-/// shown, is left out until it is. Of a comment with fields a plugin hides from the
-/// viewer, its words without them have to have it too.
-fn comment_has(comments: &CommentsRead, words: &str) -> Option<String> {
-    let CommentsRead::Without(hidden) = comments else {
-        return None;
-    };
-    let mut said = format!(
-        "c.kind = 1 AND c.status = 1 AND c.search_vector @@ {words} \
-         AND NOT EXISTS (SELECT 1 FROM comment_search_pending p WHERE p.host_id = c.host_id \
-                         AND c.thread > p.thread AND c.thread < p.thread || '/')"
-    );
-    let hiding: Vec<(String, String)> = hidden
-        .iter()
-        .filter(|(_, fields)| !fields.is_empty())
-        .map(|(comment_type, fields)| {
-            let names: Vec<String> = fields.iter().map(|f| text_literal(f)).collect();
-            (text_literal(comment_type), names.join(", "))
-        })
+/// How many words that are indexed the pieces of `group` hold. The database says it while
+/// it plans: a group of none finds nothing.
+fn nodes(group: &Group, tsquery: &dyn Fn(usize) -> String) -> String {
+    let places = group.wanted.union(&group.excluded);
+    let nodes: Vec<String> = places
+        .map(|at| format!("numnode({})", tsquery(at + 1)))
         .collect();
-    if !hiding.is_empty() {
-        let types: Vec<&str> = hiding.iter().map(|(name, _)| name.as_str()).collect();
-        let without: String = hiding
-            .iter()
-            .map(|(name, fields)| format!(" WHEN {name} THEN ARRAY[{fields}]::text[]"))
+    nodes.join(" + ")
+}
+
+/// The bit of the piece at `at`.
+fn bit(at: usize) -> u64 {
+    1 << at
+}
+
+/// The rows a query reads, and what each of them has of it.
+struct Rows<'a> {
+    asked: &'a Asked,
+    finds: Finds,
+    /// The fields a plugin hides from the viewer, by comment type.
+    hidden: &'a BTreeMap<String, Vec<String>>,
+    tsquery: &'a dyn Fn(usize) -> String,
+}
+
+impl Rows<'_> {
+    /// The pieces that `vector` has, as a number.
+    fn bits(&self, vector: &str) -> String {
+        let bits: Vec<String> = (0..self.asked.pieces)
+            .map(|at| {
+                let words = (self.tsquery)(at + 1);
+                format!("({vector} @@ {words})::int * {}::bigint", bit(at))
+            })
             .collect();
-        said += &format!(
-            " AND (c.type NOT IN ({}) OR comment_entry_words(c.tenant_id, c.type, c.title, \
-             c.fields, CASE c.type{without} END) @@ {words})",
-            types.join(", ")
-        );
+        bits.join(" + ")
     }
-    Some(said)
+
+    /// The statements that read each row whose words match the query at `text` and for
+    /// which `only` (` AND` a condition on `{row}`) holds: `h`, the item it counts for,
+    /// what that one has `own`, and what was `said` in a comment on it.
+    ///
+    /// The items and the comments are read by an index of their own each, whose
+    /// condition each statement states in literals.
+    fn having(&self, text: usize, only: &str) -> Vec<String> {
+        let words = (self.tsquery)(text);
+        let items = match self.finds {
+            Finds::Content => "e.kind = 0",
+            Finds::EveryKind => "e.host_id IS NULL",
+        };
+        let mut rows = vec![format!(
+            "SELECT e.id AS h, {bits} AS own, 0::bigint AS said FROM item e \
+             WHERE {items}{site}{only} AND e.search_vector @@ {words}",
+            bits = self.bits("e.search_vector"),
+            site = self.asked.on_site("e"),
+            only = only.replace("{row}", "e.id"),
+        )];
+        rows.push(self.comments(Of::Host, text, &only.replace("{row}", "c.host_id")));
+        if self.finds == Finds::EveryKind {
+            rows.push(self.comments(Of::Itself, text, &only.replace("{row}", "c.id")));
+        }
+        rows
+    }
+
+    /// The comments a visitor sees whose entries match the query at `text`.
+    ///
+    /// A reply whose entry waits to be made again, since a comment above it was hidden or
+    /// shown, is left out until it is.
+    fn comments(&self, of: Of, text: usize, only: &str) -> String {
+        let bits = self.bits("w.words");
+        let (id, own, said) = match of {
+            Of::Itself => ("c.id", bits.as_str(), "0::bigint"),
+            Of::Host => ("c.host_id", "0::bigint", bits.as_str()),
+        };
+        // `OFFSET 0`: read once for all the pieces.
+        format!(
+            "SELECT {id} AS h, {own} AS own, {said} AS said FROM item c \
+             CROSS JOIN LATERAL (SELECT {words_read} AS words OFFSET 0) w \
+             WHERE c.kind = 1 AND c.status = 1{site}{only} AND c.search_vector @@ {words} \
+             AND NOT EXISTS (SELECT 1 FROM comment_search_pending p WHERE p.host_id = c.host_id \
+                             AND c.thread > p.thread AND c.thread < p.thread || '/')",
+            words_read = self.words_read(),
+            site = self.asked.on_site("c"),
+            words = (self.tsquery)(text),
+        )
+    }
+
+    /// The words of the comment `c` this viewer may be told of: its entry's, but for a
+    /// comment that holds a value in a field a plugin hides from them, whose words are
+    /// made without it, and for one that holds a value in a field its type says something
+    /// else of since its entry was made (`comment_search_fields`), whose are made as it
+    /// says now.
+    fn words_read(&self) -> String {
+        let mut of_type = String::new();
+        for (name, fields) in self.hidden.iter().filter(|(_, f)| !f.is_empty()) {
+            let fields: Vec<String> = fields.iter().map(|f| text_literal(f)).collect();
+            of_type += &format!(
+                " WHEN {} THEN ARRAY[{}]::text[]",
+                text_literal(name),
+                fields.join(", ")
+            );
+        }
+        let without = if of_type.is_empty() {
+            String::new()
+        } else {
+            let hidden = format!("CASE c.type{of_type} END");
+            format!(
+                " WHEN jsonb_exists_any(c.fields, {hidden}) \
+                 THEN comment_entry_words(c.tenant_id, c.type, c.title, c.fields, {hidden})"
+            )
+        };
+        format!(
+            "CASE{without} \
+             WHEN (SELECT EXISTS (SELECT 1 FROM comment_search_fields)) \
+                  AND EXISTS (SELECT 1 FROM comment_search_fields f \
+                              WHERE f.tenant_id = c.tenant_id AND f.type = c.type \
+                              AND jsonb_exists_any(c.fields, f.names) \
+                              AND (c.host_id, c.thread) > (f.after_host, f.after_thread)) \
+             THEN comment_entry_words(c.tenant_id, c.type, c.title, c.fields) \
+             ELSE c.search_vector END"
+        )
+    }
+
+    /// Every row that may be found, where a group asks for no word that is indexed and
+    /// excludes one that is: no index finds what it is not in. The database leaves it out
+    /// of the plan of any other query.
+    fn without_a_wanted_word(&self) -> String {
+        let bare: Vec<String> = self
+            .asked
+            .groups
+            .iter()
+            .filter(|group| !group.excluded.is_empty())
+            .map(|group| {
+                let only = |places: &BTreeSet<usize>| {
+                    let group = Group {
+                        wanted: places.clone(),
+                        ..Group::default()
+                    };
+                    nodes(&group, self.tsquery)
+                };
+                let excluded = format!("{} > 0", only(&group.excluded));
+                if group.wanted.is_empty() {
+                    excluded
+                } else {
+                    format!("({} = 0 AND {excluded})", only(&group.wanted))
+                }
+            })
+            .collect();
+        if bare.is_empty() {
+            return String::new();
+        }
+        let kinds = match self.finds {
+            Finds::Content => "a.kind = 0",
+            Finds::EveryKind => "a.kind <> 8",
+        };
+        format!(
+            " UNION ALL SELECT a.id, 0::bigint, 0::bigint FROM item a WHERE {kinds}{} AND ({})",
+            self.asked.on_site("a"),
+            bare.join(" OR ")
+        )
+    }
+
+    /// The rows of `found`, with what they have of the excluded pieces.
+    ///
+    /// Of a few, each is looked at; of many, everything with such a piece is read, by the
+    /// index. Which of the two is known when `found` is, and the other is not begun.
+    fn with_the_excluded(&self, found: &str) -> String {
+        let text = self.asked.pieces + 2;
+        let all = self.having(text, "").join(" UNION ALL ");
+        let of_each = self.having(text, " AND {row} = m.h").join(" UNION ALL ");
+        format!(
+            "WITH m AS MATERIALIZED ({found}), n AS MATERIALIZED (SELECT count(*) AS n FROM m) \
+             SELECT x.h, bit_or(x.own) AS own, bit_or(x.said) AS said FROM ( \
+               SELECT m.h, m.own, m.said, TRUE AS found FROM m \
+               UNION ALL SELECT a.h, a.own, a.said, FALSE FROM ({all}) a \
+                 WHERE (SELECT n FROM n) > {FEW} \
+               UNION ALL SELECT m.h, o.own, o.said, FALSE FROM m CROSS JOIN LATERAL ( \
+                 SELECT bit_or(o.own) AS own, bit_or(o.said) AS said FROM ({of_each}) o) o \
+                 WHERE (SELECT n FROM n) <= {FEW} \
+             ) x GROUP BY x.h HAVING bool_or(x.found)"
+        )
+    }
+
+    /// That what has the pieces `has` is found by a group: it has all that are wanted and,
+    /// if `excluding`, none that are excluded. A piece of nothing but words too common to
+    /// index is in everything that is asked for, and a group of such pieces alone finds
+    /// nothing.
+    fn found(&self, has: &str, excluding: bool) -> String {
+        let groups: Vec<String> = self
+            .asked
+            .groups
+            .iter()
+            .map(|group| {
+                let mask = |places: &BTreeSet<usize>| places.iter().map(|at| bit(*at)).sum::<u64>();
+                let nothing: Vec<String> = (group.wanted.iter())
+                    .map(|at| {
+                        let words = (self.tsquery)(at + 1);
+                        format!("(numnode({words}) = 0)::int * {}::bigint", bit(*at))
+                    })
+                    .collect();
+                let mut asked = vec![format!("{} > 0", nodes(group, self.tsquery))];
+                if !group.wanted.is_empty() {
+                    let wanted = mask(&group.wanted);
+                    asked.push(format!(
+                        "(({has}) | ({})) & {wanted}::bigint = {wanted}::bigint",
+                        nothing.join(" + ")
+                    ));
+                }
+                if excluding && !group.excluded.is_empty() {
+                    asked.push(format!("({has}) & {}::bigint = 0", mask(&group.excluded)));
+                }
+                asked.join(" AND ")
+            })
+            .collect();
+        format!("(({}))", groups.join(") OR ("))
+    }
 }
 
 /// The names of the fields of a comment type that an entry reads another way under
@@ -343,10 +538,15 @@ fn read_otherwise(before: &serde_json::Value, after: &serde_json::Value) -> Vec<
     names
 }
 
-/// Make the entries of the comments of `site` again that hold a value in a field of
-/// their type `before`, now `after`, which an entry reads another way. In the
-/// transaction that changes the type, so that no search finds a comment by what is
-/// hidden since. How many; none of another kind of item.
+/// Note that the comments of `site` that hold a value in a field of their type `before`,
+/// now `after`, which an entry reads another way, have entries to be made again: in the
+/// transaction that changes the type and without writing one of them, however many they
+/// are. From then on a search reads those comments as the type says now, and cron makes
+/// their entries ([`catch_up`]). Whether there is a comment of it at all.
+///
+/// The caller holds the type since before it changed it
+/// ([`crate::models::ItemType::wait_for_comments`]), so every comment written by then is
+/// seen here and by cron, and one written after it reads the type as changed.
 ///
 /// # Errors
 ///
@@ -356,50 +556,84 @@ pub(crate) async fn fields_changed(
     site: Uuid,
     before: &crate::models::item_type::ItemType,
     after: &crate::models::item_type::ItemType,
-) -> Result<u64> {
+) -> Result<bool> {
     if after.kind != crate::content::kind::COMMENT_KIND {
-        return Ok(0);
+        return Ok(false);
     }
     let names = read_otherwise(&before.settings, &after.settings);
     if names.is_empty() {
-        return Ok(0);
+        return Ok(false);
     }
-    let written = sqlx::query(
-        // Whatever is written into an entry, the database writes what it is.
-        "UPDATE item SET search_vector = ''::tsvector WHERE id IN ( \
-             SELECT id FROM item WHERE kind = 1 AND tenant_id = $1 AND type = $2 AND status = 1 \
-             AND fields ?| $3 ORDER BY host_id, thread FOR NO KEY UPDATE)",
+    let noted = sqlx::query(
+        // A change before this one may wait still: its fields begin again with these.
+        "INSERT INTO comment_search_fields AS f (tenant_id, type, names) \
+         SELECT $1, $2, $3 \
+         WHERE EXISTS (SELECT 1 FROM item WHERE kind = 1 AND tenant_id = $1 AND type = $2) \
+         ON CONFLICT (tenant_id, type) DO UPDATE \
+         SET names = ARRAY(SELECT DISTINCT unnest(f.names || EXCLUDED.names)), \
+             after_host = EXCLUDED.after_host, after_thread = EXCLUDED.after_thread, \
+             queued = EXCLUDED.queued",
     )
     .bind(site)
     .bind(&after.type_name)
     .bind(names)
     .execute(conn)
     .await
-    .context("failed to make the search entries of comments again")?;
-    Ok(written.rows_affected())
+    .context("failed to note the fields whose search entries change")?;
+    Ok(noted.rows_affected() > 0)
 }
 
-/// How many replies one statement makes the entries of again, as the database does in a
+/// How many comments one statement makes the entries of again, as the database does in a
 /// write (`comment_entries_below`).
 const BATCH: i32 = 10_000;
 
 /// Make the entries that wait, a batch in each transaction, until none do or another
-/// server is at it. How many comments that were.
+/// server is at it: those under a comment that was hidden or shown, then those of a type
+/// that says something else of a field. After each batch the cached searches of the sites
+/// that wait are dropped, which were answered without it. How many comments it went
+/// through.
 ///
 /// # Errors
 ///
 /// The statement's failure. What was done stays done.
 pub(crate) async fn catch_up(pool: &PgPool) -> Result<i64> {
+    let replies = batches(
+        pool,
+        "SELECT DISTINCT i.tenant_id FROM comment_search_pending p \
+         JOIN item i ON i.id = p.host_id",
+        "SELECT comment_entries_catch_up($1)",
+    );
+    let replies = replies.await?;
+    let fields = batches(
+        pool,
+        "SELECT DISTINCT tenant_id FROM comment_search_fields",
+        "SELECT comment_entries_of_fields($1)",
+    );
+    Ok(replies + fields.await?)
+}
+
+/// Run `batch` while `sites` names a site that waits for it ([`catch_up`]).
+async fn batches(pool: &PgPool, sites: &'static str, batch: &'static str) -> Result<i64> {
     let mut total = 0;
     loop {
-        let done: Option<i64> = sqlx::query_scalar("SELECT comment_entries_catch_up($1)")
+        let waiting: Vec<Uuid> = sqlx::query_scalar(sites)
+            .fetch_all(pool)
+            .await
+            .context("failed to read whose search entries wait")?;
+        if waiting.is_empty() {
+            return Ok(total);
+        }
+        let done: Option<i64> = sqlx::query_scalar(batch)
             .bind(BATCH)
             .fetch_one(pool)
             .await
-            .context("failed to make the search entries of replies again")?;
+            .context("failed to make the search entries of comments again")?;
         let Some(done) = done else {
             return Ok(total);
         };
+        for site in waiting {
+            super::reindexed(site);
+        }
         total += done;
     }
 }
@@ -423,35 +657,76 @@ mod tests {
     }
 
     #[test]
-    fn the_texts_are_the_whole_each_piece_and_all_wanted() {
+    fn the_texts_are_the_whole_each_piece_once_all_wanted_and_all_excluded() {
         let asked = asked(vec![
-            vec![("a", false), ("b <-> c", true)],
-            vec![("d", false)],
+            vec![("a", false), ("b <-> c", true), ("a", false)],
+            vec![("d", false), ("a", true)],
         ]);
-        assert_eq!(asked.texts(), ["whole", "a", "b <-> c", "d", "(a) | (d)"]);
+        assert_eq!(
+            asked.texts(),
+            ["whole", "a", "b <-> c", "d", "(a) | (d)", "(a) | (b <-> c)"]
+        );
         assert_eq!(asked.any_wanted(), 4);
+    }
+
+    /// However many pieces there are, and however often one is typed, the items are read
+    /// once and the comments once.
+    #[test]
+    fn the_rows_are_read_once_for_all_the_pieces() {
+        let names: Vec<String> = (0..MAX_PIECES).map(|n| format!("w{n}")).collect();
+        let many = |count: usize| {
+            let pieces = names[..count].iter().map(|n| (n.as_str(), false));
+            sql(
+                &asked(vec![pieces.collect()]),
+                Finds::Content,
+                &CommentsRead::default(),
+            )
+        };
+        let repeated = sql(
+            &asked(vec![vec![("w0", false); 20]]),
+            Finds::Content,
+            &CommentsRead::default(),
+        );
+        assert_eq!(repeated, many(1));
+        for found in [many(1), many(2), many(MAX_PIECES)] {
+            assert_eq!(found.matches("FROM item ").count(), 2, "{found}");
+        }
+        // Nor for groups.
+        let groups = names.iter().map(|n| vec![(n.as_str(), false)]).collect();
+        let found = sql(&asked(groups), Finds::Content, &CommentsRead::default());
+        assert_eq!(found.matches("FROM item ").count(), 2, "{found}");
+
+        let mut pieces: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
+        pieces.push(("more", false));
+        let too_long = asked(vec![pieces]);
+        assert!(too_long.is_too_long());
+        assert_eq!(
+            sql(&too_long, Finds::Content, &CommentsRead::default()),
+            "FALSE"
+        );
     }
 
     /// The kind is a literal in every part, so that each part is read by its index.
     #[test]
     fn a_piece_is_looked_for_in_the_items_and_in_the_comments() {
-        let one = asked(vec![vec![("a", false)]]);
+        let one = asked(vec![vec![("a", false), ("b", true)]]);
         let found = sql(&one, Finds::Content, &CommentsRead::default());
         for part in [
-            "item.id IN (SELECT e.id FROM item e WHERE e.kind = 0 AND e.search_vector @@ q1",
-            "UNION ALL SELECT c.host_id FROM item c WHERE c.kind = 1 AND c.status = 1 \
-             AND c.search_vector @@ q1",
-            "UNION ALL SELECT a.id FROM item a WHERE numnode(q1) = 0 AND a.kind = 0)",
-            " OR ((item.search_vector @@ q1 OR numnode(q1) = 0)))",
+            "FROM item e WHERE e.kind = 0 AND e.search_vector @@ q3",
+            "WHERE c.kind = 1 AND c.status = 1 AND c.search_vector @@ q3",
+            // Nothing wanted that is indexed: no index finds what does not have `b`.
+            "FROM item a WHERE a.kind = 0 AND ((numnode(q1) = 0 AND numnode(q2) > 0))",
+            // The excluded, of each item found or of all.
+            "FROM item e WHERE e.kind = 0 AND e.search_vector @@ q4",
+            "FROM item e WHERE e.kind = 0 AND e.id = m.h AND e.search_vector @@ q4",
+            "c.status = 1 AND c.host_id = m.h AND c.search_vector @@ q4",
+            "& 2::bigint = 0",
         ] {
             assert!(found.contains(part), "{part}\nin {found}");
         }
         let every = sql(&one, Finds::EveryKind, &CommentsRead::default());
         assert!(every.contains("e.host_id IS NULL"), "{every}");
-        assert!(
-            every.contains("UNION ALL SELECT c.id FROM item c"),
-            "{every}"
-        );
+        assert!(every.contains("SELECT c.id AS h"), "{every}");
     }
 
     #[test]

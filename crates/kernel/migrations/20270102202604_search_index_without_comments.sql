@@ -1,5 +1,5 @@
 -- no-transaction
--- Each comment has its own search entry, 1 of 8: the words of everything but
+-- Each comment has its own search entry, 1 of 9: the words of everything but
 -- comments (BG11 part 11, docs/design/everything-is-an-item.md).
 --
 -- The comments are about to have words of their own, in an index of their own.

@@ -158,7 +158,7 @@ pub struct GatherQueryBuilder {
 
     /// What a full text filter asks for, by its value, and what it may read of the
     /// comments ([`Self::with_searches`]).
-    searches: HashMap<String, crate::search::entries::Asked>,
+    searches: HashMap<String, Vec<crate::search::entries::Asked>>,
     comments_read: crate::search::CommentsRead,
 }
 
@@ -270,11 +270,12 @@ impl GatherQueryBuilder {
     }
 
     /// What the full text filters over `item` ask for, by the text of each
-    /// ([`super::full_text_query`]), and what they may read of the comments on an item. A
-    /// filter whose text is not among them reads the items' own words alone.
+    /// ([`super::full_text_query`]), in searches that all have to find the item, and what
+    /// they may read of the comments on an item. A filter whose text is not among them
+    /// reads the items' own words alone.
     pub(crate) fn with_searches(
         mut self,
-        searches: HashMap<String, crate::search::entries::Asked>,
+        searches: HashMap<String, Vec<crate::search::entries::Asked>>,
         comments: crate::search::CommentsRead,
     ) -> Self {
         self.searches = searches;
@@ -2369,10 +2370,16 @@ impl GatherQueryBuilder {
                     } else {
                         crate::search::entries::Finds::EveryKind
                     };
-                    let sql = asked.sql(finds, &self.comments_read, &|at| {
-                        format!("to_tsquery('english', ${})", at + 1)
-                    });
-                    return Some(Expr::cust_with_values(sql, asked.texts().to_vec()));
+                    let tsquery = |at: usize| format!("to_tsquery('english', ${})", at + 1);
+                    let mut found = Cond::all();
+                    for part in asked {
+                        let sql = match asked.as_slice() {
+                            [one] => one.sql(finds, &self.comments_read, &tsquery),
+                            _ => part.sql_of_part(finds, &self.comments_read, &tsquery),
+                        };
+                        found = found.add(Expr::cust_with_values(sql, part.texts().to_vec()));
+                    }
+                    return Some(found.into());
                 }
                 let sql = format!("{table}.search_vector @@ to_tsquery('english', $1)");
                 Some(Expr::cust_with_values(sql, [tsquery]))

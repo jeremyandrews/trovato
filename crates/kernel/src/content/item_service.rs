@@ -6696,10 +6696,7 @@ impl ItemService {
             ..visibility.clone()
         };
         // The same search, so not counted a second time.
-        let (limit, offset) = (found.limit, found.offset);
-        let mut found = search
-            .search_unrecorded_filtered(&found.query, &titles, filter, limit, offset)
-            .await?;
+        let mut found = search.search_again(&found, &titles, filter).await?;
         found.results = self.filter_search_results(found.results, viewer).await;
         Ok(found)
     }

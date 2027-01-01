@@ -1,5 +1,5 @@
 -- no-transaction
--- Each comment has its own search entry, 2 of 8: `idx_item_words` serves what
+-- Each comment has its own search entry, 2 of 9: `idx_item_words` serves what
 -- this index did. It goes before the comments are written, so that it is not
 -- filled with their words first.
 --

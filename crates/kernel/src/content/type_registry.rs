@@ -1753,7 +1753,7 @@ impl ContentTypeRegistry {
         tx.commit()
             .await
             .context("failed to commit the type write")?;
-        if reread > 0 {
+        if reread {
             crate::search::reindexed(site);
         }
 
@@ -1861,6 +1861,7 @@ impl ContentTypeRegistry {
     /// Returns whether a `List` field's labels changed for a key it already
     /// had or lost a key, the change that leaves stored search text stale:
     /// the caller reindexes the type ([`crate::search::SearchService::reindex_own_type`]).
+    /// Never of a comment type, whose entries the edit's own transaction made again.
     pub async fn edit_field(
         &self,
         type_name: &str,
@@ -1931,7 +1932,7 @@ impl ContentTypeRegistry {
 
         self.persist_fields_locked(type_name, &def).await?;
         info!(type_name = %type_name, field = %field_name, "field updated");
-        Ok(labels_changed)
+        Ok(labels_changed && row.kind != crate::content::kind::COMMENT_KIND)
     }
 
     /// `category` if a category with that machine name exists.

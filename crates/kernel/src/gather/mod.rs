@@ -74,6 +74,9 @@ pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
     Box::pin(make())
 }
 
+/// The time a statement of a site's gather may take; a search's may take as long.
+pub(crate) const SITE_STATEMENT_TIMEOUT: &str = "10s";
+
 /// The words a full text filter's `value` asks for, each on its own: letters and digits,
 /// whatever stands between them.
 fn full_text_words(value: &str) -> Vec<&str> {

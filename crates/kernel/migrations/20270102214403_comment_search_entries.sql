@@ -1,11 +1,11 @@
--- Each comment has its own search entry, 3 of 8: who writes it.
+-- Each comment has its own search entry, 3 of 9: who writes it.
 --
 -- Until now a write of a comment built its host's search vector again over the
 -- whole thread. From here on a comment item has a vector of its own, written by
 -- the database whoever writes the row, and empty unless a visitor of the host sees
 -- the comment: published, with every comment above it there and published.
 --
--- The eight files are applied while the release before serves and posts comments,
+-- The nine files are applied while the release before serves and posts comments,
 -- in the order that leaves no comment without a way to be found:
 --
 --   3. This file: every comment written from now on has its entry. The host's
@@ -16,7 +16,8 @@
 --      touching it. This release searches the entries; the one before finds a host
 --      by its comments until file 7 reaches it.
 --   7. The vectors of the hosts without the words of their threads, in batches.
---   8. What only the move needed goes.
+--   8. The index of the hosts' words is made small again.
+--   9. What only the move needed goes.
 
 -- ---------------------------------------------------------------------------
 -- What an entry holds
@@ -30,12 +31,16 @@
 -- everything of an erased comment. `p_hidden` leaves out more fields, those a plugin
 -- hides from one viewer (`crates/kernel/src/search/entries.rs`).
 --
--- A comment too long for a vector keeps the words up to there: its write never fails
--- for them.
+-- A comment too long for a vector keeps the words it begins with: what does not fit is
+-- halved until it does, and its write never fails for it.
+--
+-- Its query keeps one plan: planned for every comment, as the database
+-- would choose, six sevenths of the time went into plans.
 CREATE FUNCTION comment_entry_words(p_tenant UUID, p_type TEXT, p_title TEXT, p_fields JSONB,
                                     p_hidden TEXT[] DEFAULT '{}')
 RETURNS tsvector
-LANGUAGE plpgsql STABLE SET enable_seqscan TO 'off' AS $$
+LANGUAGE plpgsql STABLE SET enable_seqscan TO 'off'
+    SET plan_cache_mode TO 'force_generic_plan' AS $$
 DECLARE
     vector tsvector := ''::tsvector;
     part TEXT;
@@ -104,10 +109,21 @@ BEGIN
         WHERE words <> ''
         ORDER BY said.n
     LOOP
-        vector := vector || to_tsvector('english', regexp_replace(part, '<[^>]*>', ' ', 'g'));
+        part := regexp_replace(part, '<[^>]*>', ' ', 'g');
+        vector := vector || to_tsvector('english', part);
     END LOOP;
     RETURN vector;
 EXCEPTION WHEN program_limit_exceeded THEN
+    WHILE length(part) > 1 LOOP
+        -- Up to a space, so that no word is cut.
+        part := left(part, length(part) / 2);
+        part := COALESCE(substring(part FROM '^(.*)\s'), part);
+        BEGIN
+            RETURN vector || to_tsvector('english', part);
+        EXCEPTION WHEN program_limit_exceeded THEN
+            NULL;
+        END;
+    END LOOP;
     RETURN vector;
 END;
 $$;
@@ -137,6 +153,24 @@ BEGIN
     RETURN TRUE;
 END;
 $$;
+
+-- A comment's entry is written by what its type says, so a write of one holds the type
+-- as it is until it ends: a change of the type waits for it, before it touches a row
+-- (`ItemType::wait_for_comments`), and holds off the next. A lock of its own and not
+-- the type's row: one that a site is only now given holds no comment back.
+CREATE FUNCTION comment_type_held() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(
+        hashtextextended('comment_type:' || NEW.tenant_id || ':' || NEW.type, 0));
+    RETURN NEW;
+END;
+$$;
+-- The first of the triggers by its name, and so before `item_type_known` holds a row of
+-- the type. Only a comment has both a host and a thread; its kind is not set yet.
+CREATE TRIGGER comment_type_held
+    BEFORE INSERT OR UPDATE OF title, fields, type, tenant_id, status, host_id, thread, search_vector
+    ON item FOR EACH ROW WHEN (NEW.host_id IS NOT NULL AND NEW.thread IS NOT NULL)
+    EXECUTE FUNCTION comment_type_held();
 
 -- The entry is the database's alone: whatever a statement writes into it, this
 -- writes what it is. To have one made again, write anything.
@@ -246,6 +280,78 @@ BEGIN
         WHERE host_id = job.host_id AND thread = job.thread;
     END IF;
     RETURN done;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- The comments of a type that says something else of a field
+-- ---------------------------------------------------------------------------
+
+-- The fields of a site's comment type that entries still hold as the type said before it
+-- was changed. The change writes this row and no comment. From then on a search reads a
+-- comment that holds a value in one of `names` by what the type says now, until cron has
+-- made its entry again. Those up to (`after_host`, `after_thread`) have theirs.
+CREATE TABLE comment_search_fields (
+    tenant_id UUID NOT NULL REFERENCES tenant (id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    names TEXT[] NOT NULL,
+    after_host UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+    after_thread TEXT COLLATE "C" NOT NULL DEFAULT '',
+    queued TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, type)
+);
+
+-- Go on with the type that waits longest: through the next `batch` comments, of any
+-- type, in the order of their threads, which has an index. How many it went through, or
+-- NULL when none waits, or another server is at it, or the type was changed again
+-- meanwhile, which begins it again at the next run.
+--
+-- What waits is read and not locked: a change of the type may hold this up, and writes
+-- the row.
+CREATE FUNCTION comment_entries_of_fields(batch INT) RETURNS BIGINT
+LANGUAGE plpgsql SET enable_seqscan TO 'off' AS $$
+DECLARE
+    job comment_search_fields;
+    to_host UUID;
+    to_thread TEXT COLLATE "C";
+    done BIGINT;
+BEGIN
+    IF NOT pg_try_advisory_xact_lock(hashtextextended('comment_search_fields', 0)) THEN
+        RETURN NULL;
+    END IF;
+    SELECT * INTO job FROM comment_search_fields ORDER BY queued, tenant_id, type LIMIT 1;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    WITH next AS MATERIALIZED (
+        SELECT host_id, thread FROM item
+        WHERE host_id IS NOT NULL AND kind = 1
+          AND (host_id, thread) > (job.after_host, job.after_thread)
+        ORDER BY host_id, thread LIMIT batch)
+    SELECT n.host_id, n.thread, (SELECT count(*) FROM next) INTO to_host, to_thread, done
+    FROM next n ORDER BY n.host_id DESC, n.thread DESC LIMIT 1;
+    IF to_host IS NOT NULL THEN
+        UPDATE item SET search_vector = ''::tsvector WHERE id IN (
+            SELECT id FROM item
+            WHERE host_id IS NOT NULL AND kind = 1 AND status = 1
+              AND tenant_id = job.tenant_id AND type = job.type AND fields ?| job.names
+              AND (host_id, thread) > (job.after_host, job.after_thread)
+              AND (host_id, thread) <= (to_host, to_thread)
+            ORDER BY host_id, thread FOR NO KEY UPDATE);
+    END IF;
+    PERFORM 1 FROM comment_search_fields
+    WHERE tenant_id = job.tenant_id AND type = job.type AND queued = job.queued
+    FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF COALESCE(done, 0) < batch THEN
+        DELETE FROM comment_search_fields WHERE tenant_id = job.tenant_id AND type = job.type;
+    ELSE
+        UPDATE comment_search_fields SET after_host = to_host, after_thread = to_thread
+        WHERE tenant_id = job.tenant_id AND type = job.type;
+    END IF;
+    RETURN COALESCE(done, 0);
 END;
 $$;
 

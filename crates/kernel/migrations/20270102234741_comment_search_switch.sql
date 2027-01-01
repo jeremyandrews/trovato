@@ -1,4 +1,4 @@
--- Each comment has its own search entry, 6 of 8: a host's vector stops holding the
+-- Each comment has its own search entry, 6 of 9: a host's vector stops holding the
 -- words of its thread, and a comment's write stops touching its host.
 --
 -- Every comment has its entry and the entries have their index, so this release finds
@@ -10,9 +10,11 @@
 -- that is not on the list. So whoever writes now is waited for.
 LOCK TABLE item IN SHARE ROW EXCLUSIVE MODE;
 
--- The hosts whose vectors still hold words of their threads. File 8 drops it.
+-- The hosts whose vectors still hold words of their threads, one that is deleted
+-- meanwhile among them. File 9 drops it: with a foreign key to `item` that would hold off
+-- every read of `item` until the reads before it are done.
 CREATE TABLE comment_search_host_left (
-    host_id UUID PRIMARY KEY REFERENCES item (id) ON DELETE CASCADE
+    host_id UUID PRIMARY KEY
 );
 INSERT INTO comment_search_host_left (host_id)
 SELECT DISTINCT host_id FROM item WHERE kind = 1 AND host_id IS NOT NULL;

@@ -374,7 +374,7 @@ impl RunScope<'static> {
     /// A site's gather: the 10 second timeout it has always had, content base,
     /// the kernel's join tables only.
     const SITE: Self = Self {
-        timeout: "10s",
+        timeout: super::SITE_STATEMENT_TIMEOUT,
         own_base: false,
         own_tables: &[],
         by_cursor: true,
@@ -3336,7 +3336,7 @@ impl GatherService {
         definition: &QueryDefinition,
         viewer: &UserContext,
     ) -> Result<(
-        HashMap<String, crate::search::entries::Asked>,
+        HashMap<String, Vec<crate::search::entries::Asked>>,
         crate::search::CommentsRead,
     )> {
         let mut searches = HashMap::new();
@@ -3371,12 +3371,23 @@ impl GatherService {
                     }
                 }
             }
-            let words = super::full_text_words(&value);
-            let pieces = words.into_iter().map(|w| (w.to_string(), false)).collect();
-            let mut asked = crate::search::entries::Asked::new(text.clone(), vec![pieces]);
-            if every_site {
-                asked = asked.of_every_site();
-            }
+            // All of them are asked for, so more than one search takes are asked for by
+            // several, each of which has to find the item.
+            let words: std::collections::BTreeSet<&str> =
+                super::full_text_words(&value).into_iter().collect();
+            let words: Vec<&str> = words.into_iter().collect();
+            let asked = words
+                .chunks(crate::search::MAX_WORDS)
+                .map(|words| {
+                    let pieces = words.iter().map(|w| (w.to_string(), false)).collect();
+                    let asked = crate::search::entries::Asked::new(text.clone(), vec![pieces]);
+                    if every_site {
+                        asked.of_every_site()
+                    } else {
+                        asked
+                    }
+                })
+                .collect();
             searches.insert(text, asked);
         }
         Ok((searches, comments))

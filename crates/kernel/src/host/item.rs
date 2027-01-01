@@ -780,7 +780,9 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     {
                         return host_errors::ERR_ITEM_SEARCH_IDS_TOO_MANY;
                     }
-                    if input.query.len() > crate::search::MAX_QUERY_LENGTH {
+                    if input.query.len() > crate::search::MAX_QUERY_LENGTH
+                        || crate::search::has_too_many_words(&input.query)
+                    {
                         return host_errors::ERR_PARAM_DESERIALIZE;
                     }
                     if reentry::inside_access_decision() {

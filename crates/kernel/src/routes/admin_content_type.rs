@@ -1607,7 +1607,7 @@ async fn restore_type_submit(
         Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
-    let output = match super::web_tool::run(
+    match super::web_tool::run(
         &state,
         user.id,
         content_type_ops::CONTENT_TYPE_RESTORE,
@@ -1615,20 +1615,15 @@ async fn restore_type_submit(
     )
     .await
     {
-        Ok(output) => output,
+        Ok(_) => {}
         Err(error @ crate::tools::ToolError::Internal) => {
             return super::web_tool::failure(&error, "The content type could not be put back.");
         }
         Err(error) => {
             return super::web_tool::refusal(&error, "You cannot put this content type back.");
         }
-    };
-    admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
-        return render_server_error(
-            "The content type was put back, but the search index could not be rebuilt.",
-        );
     }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
     super::flash::set(
         &session,
         super::flash::Level::Status,

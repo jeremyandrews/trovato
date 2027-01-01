@@ -1,5 +1,5 @@
 -- no-transaction
--- Each comment has its own search entry, 4 of 8: the entries of the comments that
+-- Each comment has its own search entry, 4 of 9: the entries of the comments that
 -- are there.
 --
 -- Runs the procedure of the file before this one, 10,000 comments a batch, each

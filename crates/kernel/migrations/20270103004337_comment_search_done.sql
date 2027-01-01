@@ -1,4 +1,4 @@
--- Each comment has its own search entry, 8 of 8: what only the move needed goes.
+-- Each comment has its own search entry, 9 of 9: what only the move needed goes.
 --
 -- trovato:contract 0.107.0: no release reads these but the triggers, which this file replaces, and the files before it
 
