@@ -427,6 +427,72 @@ fn a_hidden_comment_and_the_replies_to_it_are_not_found() {
     });
 }
 
+/// A comment with too many replies for one write is hidden and shown at once all the same:
+/// no search finds a reply until the queue has made its entry again.
+#[test]
+fn a_thread_too_large_for_one_write_is_hidden_at_once() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        let host = host_of(app, &item_type, "plain").await;
+        let top = comment(app, host, None, &w("top")).await;
+        comment(app, host, Some(top), &w("leaf")).await;
+        let beside = comment(app, host, None, &w("beside")).await;
+        // One more than a write makes again, without a word.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                               stage_id, tenant_id, item_group_id, language, host_id, thread) \
+             SELECT md5(t.id::text || n)::uuid, t.type, '', t.author_id, 1, t.created, t.changed, \
+                    '{}', t.stage_id, t.tenant_id, md5(t.id::text || n)::uuid, t.language, \
+                    t.host_id, t.thread || '.zz' || lpad(n::text, 6, '0') \
+             FROM item t, generate_series(1, 10000) n WHERE t.id = $1",
+        )
+        .bind(top)
+        .execute(&app.db)
+        .await
+        .expect("10,000 replies");
+        let cron = app.state.cron();
+        let entry = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM item WHERE host_id = $1 AND search_vector <> ''",
+            )
+            .bind(host)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(found(app, &w("leaf")).await, [host]);
+
+        set_status(app, top, CommentStatus::Spam).await;
+        assert_eq!(entry().await, 2, "the reply's entry waits");
+        assert_eq!(found(app, &w("leaf")).await, NOTHING);
+        assert_eq!(found(app, &w("beside")).await, [host]);
+        // Another test's run may be at it.
+        while entry().await == 2 {
+            cron.drain_comment_entries().await.unwrap();
+        }
+        assert_eq!(entry().await, 1, "the one beside it");
+
+        set_status(app, top, CommentStatus::Published).await;
+        assert_eq!(found(app, &w("top")).await, [host]);
+        assert_eq!(
+            found(app, &w("leaf")).await,
+            NOTHING,
+            "until its entry is made"
+        );
+        // Hidden and shown again before the queue comes to it.
+        set_status(app, top, CommentStatus::Unpublished).await;
+        set_status(app, top, CommentStatus::Published).await;
+        set_status(app, beside, CommentStatus::Unpublished).await;
+        while found(app, &w("leaf")).await.is_empty() {
+            cron.drain_comment_entries().await.unwrap();
+        }
+        assert_eq!(found(app, &w("leaf")).await, [host]);
+        assert_eq!(found(app, &w("beside")).await, NOTHING);
+    });
+}
+
 /// A stage beside Live, removed when the test ends.
 async fn another_stage(app: &TestApp) -> Uuid {
     let (id, name) = (Uuid::now_v7(), format!("bg11p11-{}", suffix()));
@@ -526,6 +592,19 @@ fn each_switch_leaves_the_comments_out_at_once() {
             .await
             .unwrap()
         };
+        // As a save of the type does, whose own items may be searched another way.
+        let save = |settings: Value| {
+            let item_type = item_type.clone();
+            async move {
+                let types = app.state.content_types();
+                types
+                    .replace(&item_type, &item_type, None, settings)
+                    .await
+                    .unwrap();
+                let search = app.state.search();
+                search.reindex_own_type(&item_type).await.unwrap();
+            }
+        };
         let before = written().await;
         for (key, off, titles) in [
             ("search", json!({ "comments": false }), vec![host]),
@@ -535,20 +614,13 @@ fn each_switch_leaves_the_comments_out_at_once() {
         ] {
             let mut switched = settings.clone();
             switched[key] = off.clone();
-            let types = app.state.content_types();
-            types
-                .replace(&item_type, &item_type, None, switched)
-                .await
-                .unwrap();
+            save(switched).await;
             assert_eq!(found(app, &w("harbour")).await, NOTHING, "{key}: {off}");
             assert_eq!(found(app, &w("title")).await, titles, "{key}: {off}");
             // An excluded word of a comment that is not searched leaves nothing out.
             let without = told("{title} -{harbour}", &w);
             assert_eq!(found(app, &without).await, titles, "{key}: {off}");
-            types
-                .replace(&item_type, &item_type, None, settings.clone())
-                .await
-                .unwrap();
+            save(settings.clone()).await;
             assert_eq!(found(app, &w("harbour")).await, [host], "{key} on again");
         }
         // The item's own setting, which decides over its type's.
@@ -564,11 +636,7 @@ fn each_switch_leaves_the_comments_out_at_once() {
         }
         let mut hidden = settings.clone();
         hidden["comment_mode"] = json!("hidden");
-        let types = app.state.content_types();
-        types
-            .replace(&item_type, &item_type, None, hidden)
-            .await
-            .unwrap();
+        save(hidden).await;
         assert_eq!(
             found(app, &w("harbour")).await,
             [host],
@@ -618,13 +686,14 @@ fn a_comment_is_found_only_by_what_everybody_is_shown() {
         store(holds).await;
         let hidden = ["limited", "linked", "among", "undeclared"];
         let shown = ["noted", "away"];
-        let listing = gather(
-            app,
-            json!({ "base_table": "item", "kinds": ["comment", "content"], "filters": [
-                { "field": "search_vector", "operator": "full_text_search", "value": null,
-                  "exposed": true }] }),
-        )
-        .await;
+        // A gather of the items and one of the comments, each with a search.
+        let mut listings = Vec::new();
+        for kind in ["content", "comment"] {
+            let asked = json!({ "field": "search_vector", "operator": "full_text_search",
+                                "value": null, "exposed": true });
+            let listed = json!({ "base_table": "item", "kinds": [kind], "filters": [asked] });
+            listings.push(gather(app, listed).await);
+        }
         for cookies in [&s.outsider.1, &s.reader.1, &administrator(app).await] {
             for (word, all) in hidden
                 .map(|h| (h, false))
@@ -635,16 +704,12 @@ fn a_comment_is_found_only_by_what_everybody_is_shown() {
                 let html = page(app, cookies, &format!("/search?q={word}&engine=server")).await;
                 let has = html.contains(&format!("/item/{}", s.host));
                 assert_eq!(has, all, "{word}: {html}");
-                let listed = page(
-                    app,
-                    cookies,
-                    &format!("/api/v1/query/{listing}/execute?search_vector={word}"),
-                )
-                .await;
-                let listed: Value = serde_json::from_str(&listed).unwrap();
-                // The comment itself, and the item it is on.
-                let total = if all { 2 } else { 0 };
-                assert_eq!(listed["total"], json!(total), "{word}: {listed}");
+                for listing in &listings {
+                    let asked = format!("/api/v1/query/{listing}/execute?search_vector={word}");
+                    let listed: Value =
+                        serde_json::from_str(&page(app, cookies, &asked).await).unwrap();
+                    assert_eq!(listed["total"], json!(i32::from(all)), "{word}: {listed}");
+                }
             }
         }
 
@@ -672,6 +737,27 @@ fn a_comment_is_found_only_by_what_everybody_is_shown() {
     });
 }
 
+/// A comment type has no search settings: what a comment says weighs the same in every
+/// field, and the switch for comments is the type's they are on.
+#[test]
+fn a_comment_type_has_no_search_settings() {
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[text("note", "Note")]).await;
+        let item_type = host_type(app, Some(&comments)).await;
+        let boss = administrator(app).await;
+        let of = |name: &str| format!("/admin/structure/types/{name}/search");
+        page(app, &boss, &of(&item_type)).await;
+        for path in ["", "/restore", "/note/delete"] {
+            let answer = get(app, &boss, &format!("{}{path}", of(&comments))).await;
+            assert_eq!(answer.status, 404, "{path}: {}", answer.html);
+        }
+        let all = page(app, &boss, "/admin/config/search").await;
+        assert!(all.contains(&of(&item_type)), "{all}");
+        assert!(!all.contains(&of(&comments)), "{all}");
+    });
+}
+
 // =============================================================================
 // What a write touches
 // =============================================================================
@@ -679,20 +765,23 @@ fn a_comment_is_found_only_by_what_everybody_is_shown() {
 /// How many rows one statement of a comment write changes, by table.
 async fn rows_changed(app: &TestApp, sql: &str, id: Uuid) -> Vec<(String, i64)> {
     let mut tx = app.db.begin().await.unwrap();
+    // Of this statement: the connection may hold counts it has not reported yet.
+    let count = "SELECT relname::text, n_tup_ins + n_tup_upd + n_tup_del \
+                 FROM pg_stat_xact_user_tables ORDER BY 1";
+    let before: Vec<(String, i64)> = sqlx::query_as(count).fetch_all(&mut *tx).await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .bind(id)
         .execute(&mut *tx)
         .await
         .unwrap();
-    let counted = sqlx::query_as(
-        "SELECT relname::text, n_tup_ins + n_tup_upd + n_tup_del FROM pg_stat_xact_user_tables \
-         WHERE n_tup_ins + n_tup_upd + n_tup_del > 0 ORDER BY 1",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let after: Vec<(String, i64)> = sqlx::query_as(count).fetch_all(&mut *tx).await.unwrap();
     tx.rollback().await.unwrap();
-    counted
+    after
+        .into_iter()
+        .zip(before)
+        .map(|((table, after), (_, before))| (table, after - before))
+        .filter(|(_, changed)| *changed > 0)
+        .collect()
 }
 
 /// A comment is written on its own: the item, its vector and the comments beside it are
