@@ -3,7 +3,8 @@
 //! Provides high-level operations on categories and tags with TTL-based
 //! Moka caching for fast lookups.
 
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::drop_entries::drop_entries;
+use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{
     Category, CreateCategory, CreateTag, Tag, TagWithDepth, UpdateCategory, UpdateTag,
@@ -21,6 +22,19 @@ const MAX_CAPACITY: u64 = 1_000;
 /// A category cache key: the request's site ([`crate::tenant_scope::tenant`],
 /// `None` outside a `host` mode request) and the category id.
 type CacheKey = (Option<Uuid>, String);
+
+/// The category of the workflow stages, whose tags every site sees.
+const STAGES: &str = "stages";
+
+/// Tell every server that categories or tags of this request's site changed,
+/// after the write commits: that site's entries go and no other's. Outside a
+/// request a tag's id may name any site's, so every site's go.
+pub(crate) fn bump_site() {
+    match crate::tenant_scope::tenant() {
+        Some(tenant) => bump_tenant(CacheKind::Categories, tenant),
+        None => bump(CacheKind::Categories),
+    }
+}
 
 /// Service for managing categories and tags with caching.
 pub struct CategoryService {
@@ -107,7 +121,7 @@ impl CategoryService {
         let category = Category::create(&self.pool, input).await?;
         self.category_cache
             .insert(Self::tag_cache_key(&category.id), category.clone());
-        bump(CacheKind::Categories);
+        bump_site();
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit(
             "create",
@@ -127,13 +141,9 @@ impl CategoryService {
     ) -> Result<Option<Category>> {
         let category = Category::update(&self.pool, id, input).await?;
         if let Some(ref c) = category {
-            if crate::tenant_scope::tenant().is_some() {
-                // Every site holds its own copy of a shared vocabulary.
-                self.category_cache.invalidate_all();
-            }
             self.category_cache
                 .insert(Self::tag_cache_key(id), c.clone());
-            bump(CacheKind::Categories);
+            bump_site();
             crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit(
                 "update",
@@ -152,14 +162,9 @@ impl CategoryService {
         // takes one, and each is announced deleted.
         let deleted = Tag::delete_category(&self.pool, id).await?.is_some();
         if deleted {
-            if crate::tenant_scope::tenant().is_some() {
-                self.category_cache.invalidate_all();
-                self.tag_cache.invalidate_all();
-            } else {
-                self.category_cache.invalidate(&Self::tag_cache_key(id));
-                self.tag_cache.invalidate(&Self::tag_cache_key(id));
-            }
-            bump(CacheKind::Categories);
+            self.category_cache.invalidate(&Self::tag_cache_key(id));
+            self.tag_cache.invalidate(&Self::tag_cache_key(id));
+            bump_site();
             crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("delete", "category", id, serde_json::json!({}))
                 .await;
@@ -310,6 +315,22 @@ impl CategoryService {
         Ok(tag)
     }
 
+    /// After `ItemService` wrote the tag `id` of `category_id` (its
+    /// `create_tag` or `update_tag`, which tell plugins): the category's
+    /// tag lists cleared here and the write audited, as this service's own
+    /// tag writes are. `action` is `create` or `update`.
+    pub async fn tag_written(&self, action: &str, id: Uuid, category_id: &str, label: &str) {
+        // The write told every server already (`CacheKind::Categories`).
+        self.clear_here(category_id);
+        self.audit(
+            action,
+            "tag",
+            id,
+            serde_json::json!({ "category": category_id, "label": label }),
+        )
+        .await;
+    }
+
     /// After a change of `tag`, as stored now: its category's cache cleared,
     /// `tap_categories_term_update` sent and the change audited.
     async fn announce_change(&self, tag: &Tag) {
@@ -454,24 +475,34 @@ impl CategoryService {
     // Cache management
     // -------------------------------------------------------------------------
 
-    /// Invalidate a category's tag list, here and on every other server (which
-    /// clear all their category caches). Call it after the write commits.
+    /// Invalidate the tag list of a category of this request's site, here and on
+    /// every other server (which clear that site's category caches). The workflow
+    /// stages are every site's, and go everywhere. Call it after the write
+    /// commits.
     pub fn invalidate_cache(&self, category_id: &str) {
-        if crate::tenant_scope::tenant().is_some() {
-            // Each site holds its own copy of a shared vocabulary's list.
+        self.clear_here(category_id);
+        if category_id == STAGES {
+            bump(CacheKind::Categories);
+        } else {
+            bump_site();
+        }
+    }
+
+    /// [`Self::invalidate_cache`] but for telling the other servers: this
+    /// server's list of `category_id` on the request's site (the workflow stages
+    /// are every site's) and the edge cache.
+    fn clear_here(&self, category_id: &str) {
+        if category_id == STAGES {
             self.tag_cache.invalidate_all();
         } else {
             self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
         }
-        bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
 
-    /// The category and tag list cache key of `category_id`: the vocabulary
-    /// alone outside a `host` request, as before, and the request's site with
-    /// it inside one, since each site sees only its own and the network's
-    /// vocabularies, and only its own tags of a shared one (hosted tenancy
-    /// part 2).
+    /// The category and tag list cache key of `category_id`: the machine name
+    /// alone outside a `host` request, where it means the main site's, and the
+    /// request's site with it inside one, since each site has its own.
     fn tag_cache_key(category_id: &str) -> CacheKey {
         (crate::tenant_scope::tenant(), category_id.to_string())
     }
@@ -486,6 +517,16 @@ impl CategoryService {
     pub fn clear_local(&self) {
         self.tag_cache.invalidate_all();
         self.category_cache.invalidate_all();
+    }
+
+    /// Clear what this server holds for the site `tenant`, and for no other: what
+    /// a bump of that site's categories does here. What is held outside a request
+    /// is the main site's.
+    pub fn clear_local_tenant(&self, tenant: Uuid) {
+        let main = tenant == crate::models::tenant::DEFAULT_TENANT_ID;
+        let theirs = move |key: &CacheKey| key.0.map_or(main, |held| held == tenant);
+        drop_entries(&self.tag_cache, |key, _| theirs(key));
+        drop_entries(&self.category_cache, |key, _| theirs(key));
     }
 
     // -------------------------------------------------------------------------

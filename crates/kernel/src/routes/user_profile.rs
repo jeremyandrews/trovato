@@ -16,12 +16,17 @@
 //! it deliberately lets a viewer who may read profiles tell a blocked account
 //! from a missing one, which still answers `404`.
 
+use std::collections::HashSet;
+
 use crate::routes::routing::get;
-use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::{Extension, Router};
 use tower_sessions::Session;
 
+use crate::content::kind::PROFILE_TYPE;
+use crate::display::load::Rendered;
+use crate::middleware::language::ResolvedLanguage;
 use crate::models::User;
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -36,11 +41,15 @@ pub const ACCESS_USER_PROFILES: &str = "access user profiles";
 
 /// GET /user: the signed-in user's own account page; the login form for
 /// nobody, as Drupal's `/user` is.
-async fn my_account(State(state): State<AppState>, session: Session) -> Response {
+async fn my_account(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(language): Extension<ResolvedLanguage>,
+) -> Response {
     match super::helpers::session_user(&state, &session).await {
         Some(me) => {
             let viewer = get_user_context(&session, &state).await;
-            render_account(&state, &session, &viewer, &me).await
+            render_account(&state, &session, &viewer, &me, &language.0).await
         }
         None => Redirect::to("/user/login").into_response(),
     }
@@ -50,6 +59,7 @@ async fn my_account(State(state): State<AppState>, session: Session) -> Response
 async fn profile_by_id(
     State(state): State<AppState>,
     session: Session,
+    Extension(language): Extension<ResolvedLanguage>,
     Path(id): Path<String>,
 ) -> Response {
     let viewer = get_user_context(&session, &state).await;
@@ -60,13 +70,14 @@ async fn profile_by_id(
         return refusal;
     }
     let target = state.users().find_by_id(id).await.ok().flatten();
-    show(&state, &session, &viewer, target).await
+    show(&state, &session, &viewer, target, &language.0).await
 }
 
 /// GET /users/{name}: an account by its name, Drupal's `users/[user:name]`.
 async fn profile_by_name(
     State(state): State<AppState>,
     session: Session,
+    Extension(language): Extension<ResolvedLanguage>,
     Path(name): Path<String>,
 ) -> Response {
     let viewer = get_user_context(&session, &state).await;
@@ -77,7 +88,7 @@ async fn profile_by_name(
     if !own && let Err(refusal) = may_read_profiles(&viewer, None) {
         return refusal;
     }
-    show(&state, &session, &viewer, target).await
+    show(&state, &session, &viewer, target, &language.0).await
 }
 
 /// Whether `viewer` may read profiles at all (their own always).
@@ -127,6 +138,7 @@ async fn show(
     session: &Session,
     viewer: &UserContext,
     target: Option<User>,
+    language: &str,
 ) -> Response {
     let Some(target) = target.filter(|t| !t.is_service()) else {
         return render_not_found();
@@ -134,7 +146,119 @@ async fn show(
     if !may_open(viewer, &target) {
         return refuse(viewer);
     }
-    render_account(state, session, viewer, &target).await
+    render_account(state, session, viewer, &target, language).await
+}
+
+/// What `target`'s profile says to `viewer`, through the type's `full` lens; `None`
+/// when it says nothing to them.
+///
+/// Which fields those can be is known without a statement. So where a site opened none
+/// to the viewer, and where the person has only the kernel's own, which are on no page,
+/// nothing is read.
+async fn rendered_profile(
+    state: &AppState,
+    viewer: &UserContext,
+    target: &User,
+    language: &str,
+) -> Option<(String, Rendered)> {
+    let mut definitions = state.content_types().get(PROFILE_TYPE)?.fields;
+    definitions.retain(|f| crate::content::profile_kind::is_told_on_a_page(&f.field_name));
+    if definitions.is_empty() {
+        return None;
+    }
+    let shown: Option<HashSet<String>> = if viewer.is_author(target.id) {
+        None
+    } else {
+        state.items().shown_profile_fields(viewer).await
+    };
+    if let Some(shown) = shown {
+        definitions.retain(|f| shown.contains(&f.field_name));
+    }
+    if definitions.is_empty() {
+        return None;
+    }
+
+    let id = crate::content::profile_kind::id_of(state.db(), target.id).await;
+    let loaded = match id {
+        Ok(Some(id)) => state.items().load_for_view(id, viewer).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (mut item, outputs) = match loaded {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => {
+            // Made later, it has something to say: a kept page goes with any item saved.
+            crate::edge_cache::tags::record_items();
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, user_id = %target.id, "the profile could not be read; the page shows none");
+            return None;
+        }
+    };
+    if language != state.default_language() {
+        super::helpers::apply_translation_overlay(state.items(), &mut item, language).await;
+    }
+    // The overlay brings the words of every field there is one of.
+    let names: Vec<String> = definitions.iter().map(|f| f.field_name.clone()).collect();
+    let allowed = state
+        .items()
+        .accessible_fields_of(viewer, &item, &names, "view")
+        .await;
+    if let Some(fields) = item.fields.as_object_mut() {
+        fields.retain(|name, _| allowed.contains(name));
+    }
+    definitions.retain(|f| allowed.contains(&f.field_name));
+    if let Some(settled) =
+        crate::display::link_targets::settled(state, viewer, &item.fields, &definitions, language)
+            .await
+    {
+        item.fields = settled;
+    }
+    let rendered = super::item::render_item_fields(
+        state,
+        viewer,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &item.title,
+            fields: &item.fields,
+            definitions: &definitions,
+            lens: crate::display::lens::FULL,
+            language,
+            stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
+        },
+    )
+    .await;
+    // With what a plugin that names the kind adds, as an item's page shows it.
+    let added = outputs.iter().map(|o| state.theme().render_view_output(o));
+    let html: String = std::iter::once(rendered.tree.lens.html())
+        .chain(added)
+        .collect();
+    (!html.trim().is_empty()).then_some((html, rendered))
+}
+
+/// Give the page what `profile`'s fields need in its head, and its root values.
+fn insert_assets(state: &AppState, context: &mut tera::Context, profile: Rendered) {
+    let looks: Vec<String> = profile.tree.stylesheets.iter().cloned().collect();
+    let behaviours = crate::display::behaviour::scripts(&profile.tree.behaviours);
+    for (stylesheets, scripts) in [
+        (&profile.stylesheets, &behaviours),
+        (&looks, &profile.scripts),
+    ] {
+        super::helpers::merge_page_assets(
+            state.theme(),
+            context,
+            stylesheets,
+            scripts,
+            state.runtime().map_tiles.as_ref(),
+        );
+    }
+    if let Some(root) = profile.page_root {
+        context.insert("page_root", &root);
+    }
 }
 
 /// Render the account page for `target` as `viewer` sees it.
@@ -143,6 +267,7 @@ async fn render_account(
     session: &Session,
     viewer: &UserContext,
     target: &User,
+    language: &str,
 ) -> Response {
     let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
@@ -165,6 +290,12 @@ async fn render_account(
             "blocked": !target.is_active(),
         }),
     );
+    // Boxed: a large future, which most of these pages never run.
+    let profile = Box::pin(rendered_profile(state, viewer, target, language)).await;
+    if let Some((html, profile)) = profile {
+        context.insert("profile", &html);
+        insert_assets(state, &mut context, profile);
+    }
     context.insert("own", &own);
     context.insert("edit_url", &edit_url);
     context.insert("view_url", &format!("/user/{}", target.id));

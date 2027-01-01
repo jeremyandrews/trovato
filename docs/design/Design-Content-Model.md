@@ -105,6 +105,14 @@ fields. It is on its account's site, its author is the account and never changes
 state of the account. It is never among what the account wrote: no listing,
 count, export of posts or change of author meets it.
 
+A field of the profile type has one setting more than another field, `visibility`:
+`public` (whoever may see the profile), `members` (of them, who is signed in) or
+`private` (the person and holders of `administer users`), which is also what a field
+without the setting is. It is applied where every field access is decided, before a
+limit of the field and before `tap_field_access`, which can narrow it and never open
+it. The page `/user/{id}` shows the fields, and `/user/profile` edits them with the
+account.
+
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
 (`trovato import`, config import, `trovato generate`, a stage publish) cannot
@@ -198,7 +206,8 @@ A site may give comments fields of its own
   everybody, an administrator too, also when everybody may open the item. A link to
   an address is read there as any value is. A filter or a sort on the whole of
   `fields` finds no fields in a comment that holds a link to an item, or a value left
-  under a name its type has no field for.
+  under a name its type has no field for. A `Link` field of a profile is read by the
+  same rule (`gather/item_links.rs`); the links of content are found as they are stored.
 - A comment saved by somebody who may not open an item it links to keeps the link:
   a field left out or cleared stays as it is, and a new value takes the place of the
   link. So does a link to an item that is gone. An empty value for a link field in
@@ -251,6 +260,12 @@ ids: `category_tag` holds the workflow stages alone, `category_tag_hierarchy` is
 a view of the tags' parents with its columns, and `category_tag_rows` a view of
 the tag items and the stages under the columns of `category_tag`, which a
 gather or a plugin's read naming `category_tag` reads.
+
+A category's tag type may have fields beyond a tag's own
+(`tag_kind::OWN_FIELDS`). The tag admin form adds them as `FormBuilder` builds
+them for any item form, and saves them with the tag through `create_tag` and
+`update_tag` (`NewTag::fields`, `TagChange::fields`), judged by the type's field
+checks; a tag's config file carries them under `fields` when it has any.
 
 `item_tag_parent` holds one row per tag and parent, an index of the `parent`
 field written by every writer of an item row in the write's own transaction

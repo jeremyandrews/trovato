@@ -40,7 +40,35 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// A second app on the same database with no `ENCRYPTION_KEY`, at an address
+/// where passkeys do not work: nobody could set a second factor up there
+/// (B676).
+fn plain_app() -> &'static TestApp {
+    static PLAIN: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+    PLAIN.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app_with(|config| {
+                    config.encryption_key = None;
+                    config.site_url = "http://intranet.example".to_string();
+                    config.runtime.site_url = "http://intranet.example".to_string();
+                }),
+            ))
+        })
+        .join()
+        .expect("plugin admin nav plain app init thread panicked")
+    })
+}
+
 async fn build_app() -> TestApp {
+    build_app_with(|_| {}).await
+}
+
+async fn build_app_with(
+    customize: impl FnOnce(&mut trovato_kernel::config::Config) + Send + 'static,
+) -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -61,6 +89,7 @@ async fn build_app() -> TestApp {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
+        customize(config);
     })
     .await
 }
@@ -188,6 +217,34 @@ fn a_plugin_admin_page_carries_the_site_problems_banner_for_an_administrator() {
             "{html}"
         );
         assert!(html.contains("This site cannot send email: no mail transport"));
+    });
+}
+
+/// A plugin's admin page carries the warning that the second factor a role
+/// requires by default is not asked for, on a server where nobody could set
+/// one up, as a kernel admin page does (B676).
+#[test]
+fn a_plugin_admin_page_carries_the_second_factor_warning() {
+    common::run_test(async {
+        let app = plain_app();
+        // A role made now requires a factor by default.
+        let role = app
+            .state
+            .roles()
+            .create_with(&common::owned_name("b676plugin"), false)
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, role.id);
+        let (_id, cookies) = common::user_holding(
+            app,
+            "b676plugin",
+            &["access administration pages", PERM_WRITE, "administer site"],
+        )
+        .await;
+        let (status, html) = get(app, &cookies, DASHBOARD_PATH).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("tpa-admin-content"), "{html}");
+        assert!(html.contains("is not asked for"), "no warning: {html}");
     });
 }
 

@@ -2156,8 +2156,11 @@ store), BG11u (stages for non content kinds).
     - The menu settings of an item's form stay on `MenuLinkService`: they write
       a link beside the item's own save, on the item's stage.
     - Deleting a page with its links, the children lifted, and the import of old
-      `menu_link.*.yml` came with BG15u. Overrides of plugin entries are a change of
-      their own.
+      `menu_link.*.yml` came with BG15u.
+    - Overrides of plugin entries: `settings.overrides` of the menu, by the path of the
+      entry ([menus.md](menus.md#entries-of-plugins)). They are read with the links, in one
+      statement. Tests: `menu_override_test`, `menu_override_sites_test` and
+      `menu_admin_statements_test`. An entry its plugin keeps out of menus is not put in one.
     - The weight of a link is edited on its form, and not in the list.
 
 ### Aliases and redirects

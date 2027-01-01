@@ -1948,13 +1948,14 @@ async fn a_new_site_gets_its_first_menu() {
         .unwrap();
     let links = tenant_scope::scope(scope_of(new), MenuLink::find_by_stage(pool, LIVE))
         .await
-        .unwrap();
+        .unwrap()
+        .links;
     assert!(
         links.iter().any(|l| l.id == home && l.path == "/"),
         "{links:?}"
     );
     // Outside a site's scope they are not listed with the network's.
-    let unscoped = MenuLink::find_by_stage(pool, LIVE).await.unwrap();
+    let unscoped = MenuLink::find_by_stage(pool, LIVE).await.unwrap().links;
     assert!(!unscoped.iter().any(|l| l.id == home));
     let storage = DirectConfigStorage::new(pool.clone());
     let exported = storage.list("menu_link", None).await.unwrap();

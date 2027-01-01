@@ -1112,10 +1112,35 @@ and field access for free, which fields on the account row do not.
 and deletion with the account, the rule of the Kind step
 (`crate::access::profile`, its SQL form and the Lean model), the section
 `profile_fields` of the person's data export, and `tap_user_update` for a save.
-`/user/{id}` and `/user/profile` do not show the fields yet, and every field
-of a profile is closed to everybody but its person and holders of
-`administer users`, whatever `settings.visibility` says: the second pull
-request reads that setting and builds the pages.
+
+**Built (second pull request):** who sees each field, below, and the two pages.
+
+- `/user/{id}` and `/users/{name}` draw the profile through the type's `full` lens,
+  each field the viewer is shown, and never the six fields about notifications: those
+  are settings, not something a person says. Which fields could be shown is known
+  before the profile is read, so the page of a site that opened none runs no statement
+  it did not run before.
+- `/user/profile` has the fields after the account's own elements, in the same form
+  (`user_profile_form`, `routes/user_profile_form.rs`). Both halves are checked and
+  what is wrong is shown at once, each beside its field. Both are saved in one
+  transaction (`ItemService::update_with_account`), so what is refused in one half
+  changes nothing in the other, and plugins hear of it once, by `tap_user_update`. The
+  account's elements keep their names: no field of a profile can take one of them. A
+  post changes the fields it has an element of. The form marks a box or a list that may
+  post nothing (`_shown_<field>`), so one that was emptied is told from one a program
+  left out. A required field that is empty and stays empty refuses nothing.
+- The menus come before the account, and the account before the profile, in this save
+  too. It holds the account from the start as its own update does, so two saves of one
+  account take turns. A save writes the fields the person changed over those stored when
+  its turn comes, so two of different fields keep both, and of two of one field the later
+  stays. Changed is measured against what the form showed: a browser posts every field,
+  and the form's state has a digest of each as it was drawn (`form/as_posted.rs`). A form
+  shown again keeps the digests of the first, so what was typed stays a change.
+- No workflow moderates a profile, as none moderates a menu link. The type's form does
+  not offer it, and the form, the registry and a config import refuse it; a type that has
+  it already is read as one without.
+- The type takes no new Media or File field, nor one in a section: `access/files.rs`
+  opens a file by the content that shows it, and has no rule for a profile yet.
 
 ### Field access per field
 
@@ -1125,6 +1150,56 @@ of `administer users`). New profile fields default to `private`. The kernel
 applies it in the existing field access path (`tap_field_access` and the
 gather field projection), so a private field never reaches a template, a
 gather row, search, the JSON API, MCP or the data export of someone else.
+
+Built as follows.
+
+- **One place.** `ItemService::field_access_decisions_on` closes the fields that the
+  setting does not open to the viewer, before a site's limits of a field and before any
+  plugin is asked. So a limit or a plugin can take a field away and never open one.
+- **The setting is a site's own**, as the profile type is. A read that crosses sites
+  (`network_wide`) shows no field of a profile of another site than the request's, whose
+  type is the one that is read, and chooses and orders none by one. Only a network
+  administrator is shown them: `administer users` is a permission on one site's accounts.
+- **A field without the setting is private**, and so is one with a word the kernel does
+  not know. The field screen and a config import refuse such a word. The kernel's six
+  fields are private always.
+- **A gather that filters or orders profiles by a field** asks which fields the viewer is
+  shown before it runs. When they are shown every field it reads, it lists the profiles
+  by them. When one is closed, or the gather reads something that may hold any
+  field (a search, a ranking, a plugin's operator), it leaves out every profile but the
+  viewer's own, and that one too while a plugin that guards fields is missing or does not
+  answer. A field that a limit or a plugin refuses the viewer lists no profile at all when
+  it steers, their own neither, and who administers accounts is held to that as well
+  (`ItemService::refused_profile_fields`). One who is refused any field finds only their
+  own profile by what may be any. An administrator is refused none, as for content. A joined profile is reached by nobody, whatever its fields say. A list of
+  translations asks only when a profile has one.
+- **A link to an item** in a profile reads as empty wherever a gather reads the field
+  without asking who may open the item: in a filter, an order, a part of the link, the
+  choices of a filter, an include matched by it, and in the words a translation has for it.
+  So it is for comments, by the same code (`gather/item_links.rs`), for everybody. A row
+  shows the link to who may open the item. A filter or an order on the whole of the fields
+  reads a profile that holds such a link as one without fields. No other field holds one:
+  a write of the profile type is refused when a field that is no `Link`, and is new, of
+  another type than before or open to more than the person, has a name under which a
+  profile, a translation of one or what a stage holds of either has such a link
+  (`profile_kind::refuse_links_left`). It holds the type's row and then, for a new or
+  changed field, those of the profiles, so a save that is under way is waited for, and a
+  later one is held to the type as it then is.
+- **What is left of a deleted field** in a profile is shown to nobody and chooses nobody, by
+  the same code: with the field went who may see it. It stays stored, and in the person's
+  own download, and a new field of the name shows it to those that field is open to.
+- **The values a filter offers** come from the fields the viewer is shown, and those of an
+  open field are read each time and never kept, so a closed field, a changed value and a
+  blocked person are gone from them at once.
+- **A translation of a profile** shows a field when the profile does, to every viewer and
+  whoever wrote it: it is decided as the profile it translates, with the person it is about
+  and the site it is on (`ItemService::profile_rows`). So nobody sees the words of a deleted
+  field, and a limit holds for them.
+- **A kept page** names the profile it shows, and a change of the type empties the cache of
+  its site, so closing a field takes it off every kept page.
+- **The audit trail and stored proposals** still keep no word of a profile, whatever its
+  fields say: they are read later, when a field may have been closed.
+
 Profiles are not searchable in this plan: their search vector is empty, as for
 every kind but content and comments. A people search is a gather over
 profiles that projects `public` fields only.
@@ -1146,8 +1221,10 @@ All are `private`. A plugin adds a channel by adding a Boolean field to the
 profile type in its install config (`notify_<channel>`), which the editable
 types rule below keeps editable. `user_mail_preference` stays: it is the
 one click unsubscribe ledger behind a token in each mail, runtime state the
-law requires to work without signing in, and the mail host call keeps
-honouring both it and `notify_email`.
+law requires to work without signing in, and the mail host call honours
+both it and `notify_email`: `mail.send-to-user` answers that the member opted
+out when either says no. A profile without the value, and an account without a
+profile, are mailed. The other five fields are stored and read by nothing yet.
 
 ## Forms and submissions
 
@@ -2022,8 +2099,36 @@ every kind is an item.
     (`insert_tag_item`, `edit_tag_item`, `delete_tag_items`), the one
     `ItemService`'s tag writes use once they have judged the writer, so a
     category's delete takes its tags in one transaction with the tag delete's
-    code. The tag admin forms on `FormBuilder`, the `/item/{id}` redirect to
-    the category page and the guide are the second half.
+    code.
+    **Built, second half (BG11p13):** the tag admin forms keep their ids
+    (`category_tag_form`, `category_tag_delete_form`) and their own elements
+    for the label, description, slug, weight and parent, under the names they
+    had, and add every other field of the category's tag type as `FormBuilder`
+    builds it for an item form, with the field modes of the viewer; the
+    submission builder reads those back. A save is `ItemService::create_tag`
+    or `update_tag` (the added fields in `NewTag::fields` and
+    `TagChange::fields`), so the type's field checks judge it, a refused value
+    shows beside its field, the tag rule decides the writer (with the owner
+    route's key on an owner's screens) and the label, the parents and the
+    fields are one revision and one `tap_categories_term_update`; the edit
+    form links to `/item/{id}/revisions`. `/item/{id}` of a tag with no page
+    of its own answers 301 to its category's tag list for a viewer who may
+    open it, and 404 to anyone else, as before; the JSON address keeps its
+    404. A tag's config file carries its added fields under `fields`, only
+    when it has any; an import judges them with `item_checks::check_write`
+    before anything is written, rewrites the ids they name when it copies the
+    set into a site, and leaves them as they are for a file without the key.
+    The parent selector shows a tag's first parent; a save that leaves it
+    there keeps every parent (`TagChange::parent_ids` is `None`), so a second
+    parent and one of another category survive an edit. The added fields are
+    built by the item form's own builder
+    (`item_form::field_builder`), so a Media field offers the media the editor
+    may choose and a reference shows its title. They have no "add another" of
+    their own on the tag form: a repeating multi value field shows its stored
+    values and an empty slot while it has room, and a List or Media field of
+    several values is one control, as on every item form. A workflow stage
+    stays a row of `category_tag`: its form has no added fields and no
+    revisions link.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows

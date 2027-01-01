@@ -349,23 +349,24 @@ impl ItemType {
             .context("failed to list item types")
     }
 
-    /// Every comment type of every site, the shared ones and each site's own,
-    /// each with the settings of its row: for a listing over all the sites.
+    /// Every type of `kind` of every site, the shared ones and each site's own,
+    /// each with its owner and the settings of its row: for a listing over all the sites.
     ///
     /// # Errors
     ///
     /// The statement's failure.
-    pub(crate) async fn comment_types_of_every_site(
+    pub(crate) async fn types_of_every_site(
         pool: &PgPool,
-    ) -> Result<Vec<(String, serde_json::Value)>> {
+        kind: &str,
+    ) -> Result<Vec<(Option<Uuid>, String, serde_json::Value)>> {
         sqlx::query_as(
-            "SELECT type, settings FROM item_type WHERE kind = $1 \
-             UNION ALL SELECT type, settings FROM site_item_type WHERE kind = $1",
+            "SELECT NULL::uuid, type, settings FROM item_type WHERE kind = $1 \
+             UNION ALL SELECT tenant_id, type, settings FROM site_item_type WHERE kind = $1",
         )
-        .bind(crate::content::kind::COMMENT_KIND)
+        .bind(kind)
         .fetch_all(pool)
         .await
-        .context("failed to read every site's comment types")
+        .with_context(|| format!("failed to read every site's types of the kind '{kind}'"))
     }
 
     /// Every site's own types, with their owner, or only `site`'s: for the
@@ -541,11 +542,38 @@ impl ItemType {
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
         Self::wait_for_site_deletions(&mut tx).await?;
+        if input.type_name == crate::content::kind::PROFILE_TYPE {
+            let shared = Self::lock_shared(&mut tx, &input.type_name).await?;
+            let own = match site {
+                Some(site) => Self::lock_own(&mut tx, site, &input.type_name).await?,
+                None => None,
+            };
+            if let Some(stored) = own.or(shared.map(|shared| shared.item_type)) {
+                let settings = input.settings.clone().unwrap_or_default();
+                Self::refuse_links_left(&mut tx, site, &stored, &settings).await?;
+            }
+        }
         let row = Self::upsert_in(&mut tx, input, site, set_kind, false).await?;
         tx.commit()
             .await
             .context("failed to commit the type write")?;
         Ok(row)
+    }
+
+    /// Refuse to give `site` (the sites that read the shared row, for `None`) the
+    /// settings `next` instead of those of `stored`, when that is the type of its
+    /// profiles and a field would show links people entered in another
+    /// ([`crate::content::profile_kind::refuse_links_left`]).
+    async fn refuse_links_left(
+        conn: &mut sqlx::PgConnection,
+        site: Option<Uuid>,
+        stored: &Self,
+        next: &serde_json::Value,
+    ) -> Result<()> {
+        if stored.kind != crate::content::kind::PROFILE_KIND {
+            return Ok(());
+        }
+        crate::content::profile_kind::refuse_links_left(conn, site, &stored.settings, next).await
     }
 
     /// Config import's write of a whole type into the request's site, in one
@@ -581,6 +609,7 @@ impl ItemType {
                     &settings,
                 )?;
             }
+            Self::refuse_links_left(&mut tx, opened.site, &opened.row, &settings).await?;
             crate::content::type_import::refuse_dropping_held(
                 &mut tx,
                 crate::tenant_scope::write_tenant(),
@@ -1229,6 +1258,10 @@ impl ItemType {
         let Some((own, shipped)) = settings else {
             return Ok(None);
         };
+        if type_name == crate::content::kind::PROFILE_TYPE {
+            let site = Some(tenant);
+            crate::content::profile_kind::refuse_links_left(&mut tx, site, &own, &shipped).await?;
+        }
         let lost = crate::content::type_import::removed_fields(&own, &shipped);
         for field in &lost {
             crate::models::Role::revoke_field_permissions(&mut *tx, type_name, Some(field), site)
@@ -1273,8 +1306,8 @@ impl ItemType {
         Self::wait_for_site_deletions(&mut tx).await?;
         let tenant = crate::tenant_scope::write_tenant();
         let shared = Self::hold_for_site(&mut tx, tenant, type_name).await?;
-        let before = Self::find_for(&mut *tx, tenant, type_name).await?;
-        let of_comments = before
+        let stored = Self::find_for(&mut *tx, tenant, type_name).await?;
+        let of_comments = stored
             .as_ref()
             .is_some_and(|t| t.kind == crate::content::kind::COMMENT_KIND);
         let own = sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
@@ -1284,6 +1317,12 @@ impl ItemType {
             .await
             .context("failed to delete item type")?;
         let mut deleted = own.rows_affected();
+        if deleted > 0
+            && let Some(stored) = &stored
+            && let Some(shipped) = Self::find_for(&mut *tx, tenant, type_name).await?
+        {
+            Self::refuse_links_left(&mut tx, Some(tenant), stored, &shipped.settings).await?;
+        }
         if site.is_none() && deleted == 0 {
             deleted = sqlx::query("DELETE FROM item_type WHERE type = $1 AND template")
                 .bind(type_name)
@@ -1304,7 +1343,7 @@ impl ItemType {
         }
         crate::models::Role::revoke_type_permissions(&mut *tx, type_name, site).await?;
         let reindexed =
-            deleted > 0 && Self::words_follow(&mut tx, tenant, type_name, before).await?;
+            deleted > 0 && Self::words_follow(&mut tx, tenant, type_name, stored).await?;
         tx.commit().await.context("failed to commit")?;
         if reindexed {
             crate::search::reindexed(tenant);

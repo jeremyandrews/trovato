@@ -308,6 +308,10 @@ pub struct FormElement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 
+    /// What the element says of itself besides its help text, and describes its input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<FormNote>,
+
     /// AJAX callback configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ajax: Option<AjaxConfig>,
@@ -475,6 +479,7 @@ impl FormElement {
             prefix: None,
             suffix: None,
             unit: None,
+            note: None,
             ajax: None,
             data_options: false,
             option_groups: Vec::new(),
@@ -574,6 +579,23 @@ impl FormElement {
         self.unit = Some(unit.into());
         self
     }
+
+    /// Set the note the element has besides its help text.
+    pub fn note(mut self, note: FormNote) -> Self {
+        self.note = Some(note);
+        self
+    }
+}
+
+/// A sentence that belongs to a form element besides its help text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormNote {
+    /// The HTML id it is drawn under, which its inputs are described by.
+    pub id: String,
+    /// The sentence, in English, which the template translates; `None` for an input that
+    /// another element's note describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Element type variants with type-specific configuration.

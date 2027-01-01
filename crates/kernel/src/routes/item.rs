@@ -537,32 +537,7 @@ pub(crate) async fn field_modes_for(
     // The item's own group context decides both, so the form shows what the
     // viewer's roles in the item's groups allow; a new item has none yet.
     let (may_view, may_edit) = match item {
-        Some(item) => {
-            // One read of the group facts serves both operations, so they
-            // agree on one membership snapshot.
-            let block = state.items().field_access_block(item.id, user).await;
-            let items = state.items();
-            (
-                items
-                    .field_access_decisions_for(
-                        user,
-                        &item.item_type,
-                        &names,
-                        "view",
-                        block.as_ref(),
-                    )
-                    .await,
-                items
-                    .field_access_decisions_for(
-                        user,
-                        &item.item_type,
-                        &names,
-                        "edit",
-                        block.as_ref(),
-                    )
-                    .await,
-            )
-        }
+        Some(item) => state.items().field_access_to_edit(user, item, &names).await,
         None => (
             state
                 .items()
@@ -637,9 +612,17 @@ async fn own_address(
             match state.gather().term_page(item.id, &language).await {
                 // An alias written straight to the table may name another
                 // host; the site is not left for it.
-                Ok(page) => page
+                Ok(Some(page)) => Some(page)
                     .filter(|page| super::helpers::is_local_path(page))
                     .map(|page| format!("{prefix}{page}")),
+                // A tag with no page of its own is shown on its category's
+                // page, for a viewer who may open it (BG11 part 13).
+                Ok(None) if asked == ItemAddress::Page => {
+                    super::admin_taxonomy::category_page(state, viewer, item.id)
+                        .await
+                        .map(|page| format!("{prefix}{page}"))
+                }
+                Ok(None) => None,
                 Err(e) => {
                     tracing::warn!(item_id = %item.id, error = %e, "a tag's page could not be read");
                     None

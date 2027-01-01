@@ -162,24 +162,26 @@ accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
 pass of the Test shards (about 45), and the release image the Cluster job
 tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
 change can affect it (B575bv, B575bx). The fifth answer is whether the
-administration is checked (B575cd) and in which modes (B575ce). The job *Which checks this change needs*
+administration is checked (B575cd) and in which modes (B575ce), and the sixth
+whether the [Pagefind Harness](#the-pagefind-harness-and-the-release-build) runs (B575cf). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
 files than the pull request says it changes runs everything. When that job fails,
-Coverage and every theme run, the release image is built and the administration
-is checked in every mode; the Test shards do not read it, and each asks the
+Coverage, every theme and the Pagefind Harness run, the release image is built and
+the administration is checked in every mode; the Test shards do not read it, and each asks the
 same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
 dispatched run always run everything, and the nightly run always runs the theme
 checks on every theme and the administration's in every mode (it has never run
 Coverage). Every other job runs on every pull request as before, the kernel of
-the accessibility checks included.
+the accessibility checks included, but one: `Build` never runs on a pull request.
 
 What a pull request leaves out can therefore fail on `main` first. That is
 accepted: it is a break in a theme or in a mode of the administration the pull
 request did not check, a break in the administration from a path wrongly on the
 list that skips its checks, a test that passes once and fails on a used database, what
-only instrumentation brings out, and what only the optimised release build does.
+only instrumentation brings out, what only the optimised release build does, and a
+kernel change that breaks the Pagefind Harness.
 
 **Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
 (the list of plugins the job builds is there), `.config/`, `.cargo/`,
@@ -326,6 +328,54 @@ every part passed and every test was counted.
 `crates/ci-tools/`: the shared fixture and the CI, which both passes stand on.
 Every other pull request runs each integration test once.
 
+### The Pagefind Harness and the release build
+
+Until B575cf both ran on every pull request, about 30 runner minutes together. In
+the 600 newest CI runs before it neither failed once. In the failed runs read back
+to 2026-12-03, `Build` failed on four pull requests' runs, and another job showed
+the same error each time. The harness failed in 22: once on a download, once on a
+kernel that compiled nowhere, and 20 times on what it alone shows. Nineteen of
+those were its own lock file, stale after a dependency changed, and one a field
+added to a struct in `cron/`. Each of the 20 changed a path that still runs it.
+
+**Pagefind Harness** ([what it proves](design/incremental-search-index.md#the-harness))
+runs when a changed path is one of these (`runs_the_harness` in the rule):
+
+- `crates/pagefind-harness/` and `crates/search-index/`;
+- `crates/kernel/src/search/`, the files of `crates/kernel/src/cron/` that build
+  the index, and the other kernel files that code calls to choose an item's text,
+  fields and comments and to write a field as text (`HARNESS_FILES`). Unit tests
+  read what that code calls and what `cron/` holds, and fail on a file that is
+  neither on the list nor named there as left out. Left out are the item service,
+  which decides what a visitor may see from a database the harness's tests do not
+  have, plain types, what a page draws around a field's text (scripts, widths,
+  maps), the files a plugin declares its display in, and the scheduled work that
+  is no search (`cron/tasks.rs`, `cron/tap_turns.rs`);
+- any `Cargo.toml`, `Cargo.lock` or `build.rs`, `rust-toolchain.toml`,
+  `clippy.toml`, `.rustfmt.toml`, `.cargo/` but its advisory pin. The harness has
+  a lock file of its own, which a new dependency of the kernel makes stale;
+- the `Dockerfile` (it names the Pagefind release), `ci.yml`, a script the job
+  runs, the Flake gate's tool in `crates/ci-tools/`, or the rule itself.
+
+It also runs when the [Flake gate](#the-flake-gate) selects one of its tests, which
+can happen with none of those paths changed: the gate selects a test that shares a
+word with a changed helper or fixture. So the rule asks the gate's own selection
+(`selected_harness_test`), and a selection that fails runs the job. On a pull
+request the gate waits for the harness's artifact only when a test of the harness
+itself changed, and its `--or-build` wait ends when the job has ended, skipped or
+not, so it never waits for an artifact that will not come.
+
+The harness builds the kernel, so any other kernel change that breaks it (a renamed
+function, say) shows on `main` first.
+
+**Build** compiles the kernel with `--release`, and the plugins. It runs on every
+push to `main` and every dispatched run. Nothing reads what it makes, and Build
+tests builds the same plugins by the same script, which a unit test and
+`scripts/ci-check-plugin-build-parity.sh` hold. On a pull request the kernel is
+compiled for release only by the Cluster image job, when the change reaches
+something that build treats differently ([the list](#the-cluster-jobs-image)).
+`./scripts/pre-commit-check.sh --full` still does it locally.
+
 ### One pass
 
 Until B575bx every pull request ran the integration tests twice on one database,
@@ -388,6 +438,11 @@ list nor named in the test as data. It follows a path from the root or from
 the script's own directory, a variable in front of it or not; one put together
 some other way it cannot see. A list of changed files that cannot be read builds
 the image too.
+
+It also builds it when a changed Rust file outside a crate's `tests/` names
+`debug_assertions`, before the change or after it (`profile_code`): such code is
+compiled in one profile and not in the other, so a pull request that edits it
+compiles the kernel for release before it merges.
 
 So what a pull request may no longer show is a fault only the release build
 brings out while nothing on the list changed: one of the optimized profile, of

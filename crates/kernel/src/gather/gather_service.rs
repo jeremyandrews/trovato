@@ -13,8 +13,9 @@ use super::extension::GatherExtensionRegistry;
 use super::facet::{FacetAccess, OptionValues};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::item_links::{ItemLinkFields, MayHold};
 use super::paging;
-use super::query_builder::GatherQueryBuilder;
+use super::query_builder::{GatherQueryBuilder, SteeredBy, Withheld};
 use super::ranked;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
@@ -1179,10 +1180,11 @@ impl GatherService {
         field: &str,
         access: &FacetAccess,
     ) -> Option<(Option<Uuid>, String)> {
-        access.shareable().then(|| {
+        let (rows, shareable) = access.rows_by([field.strip_prefix("fields.").unwrap_or(field)]);
+        shareable.then(|| {
             (
                 crate::tenant_scope::tenant(),
-                format!("{what}::{item_type}::{field}::{}", access.rows()),
+                format!("{what}::{item_type}::{field}::{rows}"),
             )
         })
     }
@@ -1249,7 +1251,7 @@ impl GatherService {
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
-        let rows = self.option_rows(item_type, [jsonb_key], access);
+        let rows = access.option_rows([jsonb_key]);
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
             // step finds the next value above the last that an item the viewer
@@ -1390,9 +1392,8 @@ impl GatherService {
         // are then the expressions the fields' indexes cover.
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let chosen_by = eq_scope.iter().map(|(key, _)| key.as_str());
-        let read = std::iter::once(jsonb_key).chain(chosen_by);
-        let rows = self.option_rows(item_type, read, access);
+        let read = Self::facet_fields(jsonb_key, &eq_scope, &tag_scope);
+        let rows = access.option_rows(read);
 
         // With the field indexed and its whole option list known (no
         // more values than the cap), ask once per option whether any item in scope
@@ -1446,29 +1447,16 @@ impl GatherService {
         Ok(Arc::new(Self::option_values(values)))
     }
 
-    /// The conditions of `access` on the items of `item_type` whose fields `keys`
-    /// an option list reads: of comments, not one that holds a link to an item in a
-    /// `Link` among them, as the rows of a gather are not chosen by one. Keys must
-    /// already have passed [`is_valid_field_name`].
-    fn option_rows<'a>(
-        &self,
-        item_type: &str,
-        keys: impl IntoIterator<Item = &'a str>,
-        access: &FacetAccess,
-    ) -> String {
-        let mut rows = access.rows().to_string();
-        let types = self.content_types.get();
-        let types = types.filter(|t| t.kind_of(item_type) == crate::content::kind::COMMENT_KIND);
-        let fields = types.map(|t| t.cached_fields(item_type));
-        let fields = fields.unwrap_or_default();
-        for key in keys {
-            let name = access::governing_field(key);
-            if crate::display::link_targets::link_fields(&fields).any(|link| link == name) {
-                let link = super::field_sql::links_item_sql("item", name);
-                rows.push_str(&format!(" AND NOT {link}"));
-            }
-        }
-        rows
+    /// Every field a faceted option list reads: its `source`, and those its scope
+    /// narrows it by.
+    fn facet_fields<'a>(
+        source: &'a str,
+        eq_scope: &'a [(String, String)],
+        tag_scope: &'a [(String, Vec<String>)],
+    ) -> impl Iterator<Item = &'a str> {
+        let scoped = eq_scope.iter().map(|(key, _)| key.as_str());
+        let tagged = tag_scope.iter().map(|(key, _)| key.as_str());
+        std::iter::once(source).chain(scoped).chain(tagged)
     }
 
     /// The `AND …` conditions of a facet's scope, and the values bound to
@@ -1576,7 +1564,8 @@ impl GatherService {
         }
 
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let read = Self::facet_fields(jsonb_key, &eq_scope, &tag_scope);
+        let rows = access.option_rows(read);
         let of_type = if item_type.is_empty() {
             "TRUE".to_string()
         } else {
@@ -2834,7 +2823,7 @@ impl GatherService {
     /// as they are stored; whatever draws the row gives them their address
     /// ([`crate::display::link_targets`]). No statement when no row has one.
     ///
-    /// The columns of a comment are read by the fields `field_map` says they are:
+    /// The columns of a comment or a profile are read by the fields `field_map` says they are:
     /// a list of links loses the hidden ones, and what is no `Link` stays, whatever
     /// it looks like ([`link_columns`]).
     async fn drop_hidden_links(
@@ -2850,32 +2839,35 @@ impl GatherService {
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
             return;
         };
-        let is_comment = |item: &access::RowItem| item.kind == crate::content::kind::COMMENT_CODE;
+        // The rows whose columns are read by the field each is of.
+        let by_field = |item: &access::RowItem| {
+            item.holds_a_profile() || item.kind == crate::content::kind::COMMENT_CODE
+        };
         let mut link_fields: HashMap<&str, Vec<trovato_sdk::types::FieldDefinition>> =
             HashMap::new();
         let mut named = std::collections::BTreeSet::new();
         for (row, item) in rows.iter().zip(row_items) {
             // Most rows have none, which their type need not be asked about.
             if !holds_item_link(row)
-                && !(is_comment(item) && !link_columns(row, field_map, &[]).is_empty())
+                && !(by_field(item) && !link_columns(row, field_map, &[]).is_empty())
             {
                 continue;
             }
-            if !link_fields.contains_key(item.item_type.as_str()) {
+            if !link_fields.contains_key(item.fields_of()) {
                 let mut fields = types
-                    .get_or_load(&item.item_type)
+                    .get_or_load(item.fields_of())
                     .await
                     .ok()
                     .flatten()
                     .map(|def| def.fields)
                     .unwrap_or_default();
-                if !is_comment(item) {
+                if !by_field(item) {
                     fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
                 }
-                link_fields.insert(&item.item_type, fields);
+                link_fields.insert(item.fields_of(), fields);
             }
-            let fields = &link_fields[item.item_type.as_str()];
-            if is_comment(item) {
+            let fields = &link_fields[item.fields_of()];
+            if by_field(item) {
                 for (_, column) in link_columns(row, field_map, fields) {
                     named.extend(
                         form_values(Some(&column))
@@ -2897,10 +2889,10 @@ impl GatherService {
         }
         let shown = link_targets::viewable(items, viewer, &named).await;
         for (row, item) in rows.iter_mut().zip(row_items) {
-            let Some(fields) = link_fields.get(item.item_type.as_str()) else {
+            let Some(fields) = link_fields.get(item.fields_of()) else {
                 continue;
             };
-            if is_comment(item) {
+            if by_field(item) {
                 for (key, mut column) in link_columns(row, field_map, fields) {
                     let hidden = |v: &serde_json::Value| {
                         link_target(v).is_some_and(|id| !shown.contains(&id))
@@ -3273,18 +3265,18 @@ impl GatherService {
         // The fields of a joined item are decided by no pass over the rows, and
         // which comments a listing chooses by a field tells what it holds.
         // A plugin's own table joined to `item` too, whose rows no pass filters.
-        let (hidden_comment_fields, (added_comment_fields, comment_link_fields)) =
-            if reaches_comments(&builder_def) {
-                let nobody = UserContext::anonymous();
-                let every_site = crosses_sites(&builder_def);
-                let viewer = context.viewer.as_ref().unwrap_or(&nobody);
-                (
-                    self.hidden_comment_fields(viewer, every_site).await?,
-                    self.added_comment_fields(every_site).await?,
-                )
-            } else {
-                Default::default()
-            };
+        let every_site = crosses_sites(&builder_def);
+        let hidden_comment_fields = if reaches_comments(&builder_def) {
+            let nobody = UserContext::anonymous();
+            let viewer = context.viewer.as_ref().unwrap_or(&nobody);
+            self.hidden_comment_fields(viewer, every_site).await?
+        } else {
+            Default::default()
+        };
+        let comment_types = self.comment_type_fields(&builder_def, every_site).await?;
+        let item_link_fields = self
+            .item_link_fields(&builder_def, &comment_types, every_site)
+            .await?;
         // While every field is hidden the comments' own choose rows for the gather's
         // maker, but for one that is hidden by a limit too.
         let mut unchosen = hidden_comment_fields.clone();
@@ -3296,7 +3288,17 @@ impl GatherService {
         }
         let (searches, comments_read) = self.searches_of(&builder_def, viewer).await?;
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
-        if let Some(scope) = tenant_filter {
+        // Outside a request a category's machine name means the main site's, so
+        // a list of categories or of tags is the main site's there.
+        let main_site = crate::tenant_scope::current().is_none()
+            && matches!(
+                builder.base_table(),
+                "category" | "category_tag" | "category_tag_rows"
+            )
+            && !builder.network_wide();
+        if main_site {
+            builder = builder.with_tenant(crate::models::tenant::DEFAULT_TENANT_ID);
+        } else if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
         } else if let Some(scope) = join_filter {
             builder = builder.with_join_tenant(scope.tenant);
@@ -3308,8 +3310,8 @@ impl GatherService {
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
             .with_hidden_comment_fields(hidden_comment_fields, unchosen)
-            .with_added_comment_fields(added_comment_fields)
-            .with_comment_link_fields(comment_link_fields)
+            .with_added_comment_fields(added_comment_fields(&comment_types))
+            .with_item_link_fields(item_link_fields)
             .with_searches(searches, comments_read)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
@@ -3320,6 +3322,44 @@ impl GatherService {
                     .map(|items| items.access_field_declarations())
                     .unwrap_or_default(),
             );
+        let mut steered = builder.reads_a_profiles_fields();
+        let everywhere = tenant_filter.is_none();
+        // One that lists no profile asks nobody about them, unless it may list a
+        // translation of one: a plugin that fails about profiles would hide the fields of
+        // everything else on the page.
+        if let (Some(items), Some(_)) = (self.item_access.get(), &steered)
+            && !super::access::ListedKinds::of(builder.definition()).profiles
+            && !items.lists_translated_profiles(viewer, everywhere).await
+        {
+            steered = None;
+        }
+        let builder = match (self.item_access.get(), steered) {
+            (Some(items), Some(by)) => {
+                let (shown, refused, those) = match by {
+                    SteeredBy::Fields(names) => {
+                        let names: HashSet<String> = names.into_iter().collect();
+                        (
+                            items.shown_profile_fields(viewer).await,
+                            items.refused_profile_fields(viewer, Some(&names)).await,
+                            Withheld::Everybodys,
+                        )
+                    }
+                    SteeredBy::Anything => {
+                        let refused = items.refused_profile_fields(viewer, None).await;
+                        (None, refused, Withheld::Others)
+                    }
+                };
+                let withheld = match refused {
+                    None => Withheld::Everybodys,
+                    Some(refused) if refused.is_empty() => Withheld::Nobodys,
+                    Some(_) => those,
+                };
+                builder
+                    .with_shown_profile_fields(shown.unwrap_or_default())
+                    .with_profiles_withheld(withheld)
+            }
+            _ => builder,
+        };
         Ok((builder, tag_fields))
     }
 
@@ -3366,7 +3406,9 @@ impl GatherService {
                     && !viewer.is_network_admin()
                     && let crate::search::CommentsRead::Without(hidden) = &mut comments
                 {
-                    for (name, fields) in self.added_comment_fields(true).await?.0 {
+                    for (name, fields) in
+                        added_comment_fields(&self.comment_types_of_every_site().await?)
+                    {
                         hidden.entry(name).or_default().extend(fields);
                     }
                 }
@@ -3913,7 +3955,7 @@ impl GatherService {
             if viewer.is_network_admin() {
                 return Ok(hidden);
             }
-            hidden = self.added_comment_fields(true).await?.0;
+            hidden = added_comment_fields(&self.comment_types_of_every_site().await?);
             hidden.retain(|_, fields| !fields.is_empty());
         }
         let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
@@ -3941,40 +3983,77 @@ impl GatherService {
         Ok(hidden)
     }
 
-    /// The fields each comment type adds to those every comment has, by the
-    /// type's name: of the types this request reads, or of every site's
-    /// (`every_site`), where one name may be the type of several. After them those
-    /// that are a `Link`.
+    /// The comment types `definition` may read a field of, with their fields: those this
+    /// request reads, or every site's (`every_site`), where one name may be the type of
+    /// several. None when it reaches no comment.
     ///
     /// # Errors
     ///
     /// When a comment type cannot be read.
-    async fn added_comment_fields(
+    pub(super) async fn comment_type_fields(
         &self,
+        definition: &QueryDefinition,
         every_site: bool,
-    ) -> Result<(CommentFieldNames, CommentFieldNames)> {
-        let (mut added, mut links) = (CommentFieldNames::new(), CommentFieldNames::new());
-        let mut add = |name: String, fields: Vec<trovato_sdk::types::FieldDefinition>| {
-            let linking = crate::display::link_targets::link_fields(&fields).map(str::to_string);
-            links.entry(name.clone()).or_default().extend(linking);
-            let names = fields.into_iter().map(|f| f.field_name);
-            let names = names.filter(|f| !is_a_comments_own(f));
-            added.entry(name).or_default().extend(names);
-        };
-        if every_site {
-            let types = crate::models::ItemType::comment_types_of_every_site(&self.pool).await?;
-            for (name, settings) in types {
-                add(
-                    name,
-                    crate::content::type_registry::definitions_of(&settings),
-                );
-            }
-        } else if let Some(types) = self.content_types.get() {
-            for comment_type in types.comment_types().await? {
-                add(comment_type.machine_name, comment_type.fields);
-            }
+    ) -> Result<CommentTypes> {
+        if !reaches_comments(definition) {
+            return Ok(Vec::new());
         }
-        Ok((added, links))
+        if every_site {
+            return self.comment_types_of_every_site().await;
+        }
+        let Some(types) = self.content_types.get() else {
+            return Ok(Vec::new());
+        };
+        let types = types.comment_types().await?.into_iter();
+        Ok(types.map(|t| (t.machine_name, t.fields)).collect())
+    }
+
+    /// Every site's comment types, with their fields.
+    async fn comment_types_of_every_site(&self) -> Result<CommentTypes> {
+        use crate::content::type_registry::definitions_of;
+        let kind = crate::content::kind::COMMENT_KIND;
+        let types = crate::models::ItemType::types_of_every_site(&self.pool, kind).await?;
+        let types = types.into_iter();
+        Ok(types
+            .map(|(_, name, settings)| (name, definitions_of(&settings)))
+            .collect())
+    }
+
+    /// The `Link` fields of the comments of `comment_types`, and of the profiles
+    /// `definition` lists or whose translations it may: of this request's type, or of
+    /// every site's (`every_site`).
+    ///
+    /// # Errors
+    ///
+    /// When the type of a profile cannot be read: which of its fields are links is not
+    /// known then, and no row is told.
+    pub(super) async fn item_link_fields(
+        &self,
+        definition: &QueryDefinition,
+        comment_types: &CommentTypes,
+        every_site: bool,
+    ) -> Result<ItemLinkFields> {
+        use crate::content::kind::{PROFILE_KIND, PROFILE_TYPE};
+        let mut links = ItemLinkFields::default();
+        for (name, fields) in comment_types {
+            links.of_comments(name, fields);
+        }
+        let may = MayHold::base_of(definition);
+        if !(may.profiles || may.translations) {
+            return Ok(links);
+        }
+        if every_site {
+            let types = crate::models::ItemType::types_of_every_site(&self.pool, PROFILE_KIND);
+            for (owner, _, settings) in types.await? {
+                let fields = crate::content::type_registry::definitions_of(&settings);
+                links.of_profiles(owner, &fields);
+            }
+        } else if let Some(types) = self.content_types.get()
+            && let Some(profile) = types.get_or_load(PROFILE_TYPE).await?
+        {
+            links.of_profiles(None, &profile.fields);
+        }
+        Ok(links)
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -4027,10 +4106,14 @@ impl GatherService {
             .items
             .iter()
             .map(|item| (item.id, item.item_type.as_str(), item.author_id));
-        let profiles = ItemService::profile_rows(&mut *db, rows, viewer).await;
+        let every_site = builder.definition().network_wide;
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer, every_site).await;
+        for item in &mut page.items {
+            item.of_profile = profiles.is_translated(item.id);
+        }
         // A `false` decision means "drop this field".
         let mut decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)
+            .field_access_decisions_page_on(&mut *db, viewer, &asked, "view", &profiles)
             .await;
         if crosses_sites(builder.definition()) {
             // An administrator of the network is shown the fields the site's own
@@ -4048,6 +4131,13 @@ impl GatherService {
                 for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
                     let shown = sees_all && builder.a_comment_type_adds(item_type, name);
                     decided.insert(name.clone(), shown);
+                }
+            }
+            // The same of profiles and their translations, by the site each is of.
+            for (decided, (id, _, names)) in decisions.iter_mut().zip(&asked) {
+                if let Some(site) = profiles.site_of(*id) {
+                    let shown = |name: &String| (name.clone(), builder.a_profile_has(site, name));
+                    decided.extend(names.iter().map(shown));
                 }
             }
         }
@@ -6606,20 +6696,34 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
 /// Names of fields by the comment type that has them.
 type CommentFieldNames = std::collections::BTreeMap<String, Vec<String>>;
 
+/// Comment types by name, each with its fields; of several sites a name may come twice.
+type CommentTypes = Vec<(String, Vec<trovato_sdk::types::FieldDefinition>)>;
+
+/// The fields `types` add to those every comment has, by the type's name.
+fn added_comment_fields(types: &CommentTypes) -> CommentFieldNames {
+    let mut added = CommentFieldNames::new();
+    for (name, fields) in types {
+        let names = fields.iter().map(|f| f.field_name.clone());
+        let names = names.filter(|f| !is_a_comments_own(f));
+        added.entry(name.clone()).or_default().extend(names);
+    }
+    added
+}
+
 /// Whether anything in `row` may be a link to an item: a value of its `fields`,
 /// or a column on its own ([`link_column`]).
 fn holds_item_link(row: &serde_json::Value) -> bool {
     let whole = row.get("fields").and_then(serde_json::Value::as_object);
-    whole.is_some_and(|fields| fields.values().any(super::query_builder::names_an_item))
+    whole.is_some_and(|fields| fields.values().any(super::item_links::names_an_item))
         || row
             .as_object()
             .is_some_and(|columns| columns.values().any(|value| link_column(value).is_some()))
 }
 
-/// The columns of a comment's `row` that hold a link to an item, by their name in
-/// the row, each read back from the text a column gives it as: of those `field_map`
-/// ([`access::field_projection_map`]) says a field is in, without the ones that
-/// `fields`, the comment type's, say are no `Link`.
+/// The columns of a comment's or a profile's `row` that hold a link to an item, by their
+/// name in the row, each read back from the text a column gives it as: of those
+/// `field_map` ([`access::field_projection_map`]) says a field is in, without the ones
+/// that `fields`, the type's, say are no `Link`.
 fn link_columns(
     row: &serde_json::Value,
     field_map: &[(String, String)],

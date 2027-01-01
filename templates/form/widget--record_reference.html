@@ -12,7 +12,7 @@
     <input type="text" id="{{ name }}_autocomplete"
            {% if element.attributes['data-search-name'] %}name="{{ element.attributes['data-search-name'] }}"{% endif %}
            {% if element.attributes['data-listed'] %}data-listed="{{ element.attributes['data-listed'] }}"{% endif %}
-           {% if element.description or group_error or shown_error %}aria-describedby="{% if element.description %}description-{{ name }} {% endif %}{% if group_error %}{{ group_error }} {% endif %}{% if shown_error %}error-{{ name }}{% endif %}"{% endif %}
+           {% if element.description or element.note or group_error or shown_error %}aria-describedby="{% if element.description %}description-{{ name }} {% endif %}{% if element.note %}{{ element.note.id }} {% endif %}{% if group_error %}{{ group_error }} {% endif %}{% if shown_error %}error-{{ name }}{% endif %}"{% endif %}
            {% if group_error or shown_error %}aria-invalid="true"{% endif %}
            class="form-text record-ref-autocomplete"
            data-target-type="{{ element.attributes['data-target-type'] | default(value='') }}"
@@ -28,5 +28,5 @@
            {% if element.attributes['aria-labelledby'] %}aria-labelledby="{{ element.attributes['aria-labelledby'] }}"{% endif %}
            {% if element.required %}required{% endif %}{% if element.disabled %} disabled{% endif %}>
     <div class="record-ref-results" id="{{ name }}_results"></div>
-    {% if shown_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=shown_error) }}</div>{% endif %}
+    {% if shown_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=shown_error) }}</div>{% endif %}{% if element.note %}{% include "form/note.html" %}{% endif %}
 </div>

@@ -669,8 +669,16 @@ pub fn resolve(value: Option<&serde_json::Value>, workflow_id: &str) -> Moderati
     })
 }
 
-/// Whether a content type's settings turn moderation on.
-pub fn is_moderated(settings: &serde_json::Value) -> bool {
+/// Whether the `settings` of the content type `item_type` turn moderation on.
+///
+/// Never of a profile: nobody publishes one, and a person's own save of their account is
+/// theirs to make. A type that says so all the same is read as one that does not.
+pub fn is_moderated(item_type: &str, settings: &serde_json::Value) -> bool {
+    item_type != crate::content::kind::PROFILE_TYPE && asks_for_moderation(settings)
+}
+
+/// Whether `settings` say that a type is moderated, whichever it is.
+pub(crate) fn asks_for_moderation(settings: &serde_json::Value) -> bool {
     settings
         .get(SETTING)
         .and_then(serde_json::Value::as_bool)

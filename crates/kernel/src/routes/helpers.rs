@@ -936,6 +936,7 @@ async fn render_admin_template_boxed(
         context.insert("csrf_token", &token);
     }
     add_site_problems_banner(state, viewer, &mut context);
+    add_second_factor_banner(state, viewer, &mut context).await;
     // Where this viewer works, and the switcher (B431), for a holder of
     // `use stages`: once per page.
     if let Some(session) = super::flash::request_session()
@@ -980,6 +981,37 @@ pub fn add_site_problems_banner(
                 "host": crate::site_problems::request_public_host(),
             }),
         );
+    }
+}
+
+/// Tell the people who manage roles or the site, on every admin page, that
+/// nobody can set up a second factor where this request is, so the one that
+/// administrators and site owners need by default is not asked for (B676):
+/// sets `second_factor_unasked` to the warning for `page--admin.html`, on a
+/// kernel admin page and a plugin's alike. The cheap checks come first: a
+/// server with `ENCRYPTION_KEY`, or a viewer who would not see it, reads
+/// neither the site's passkey address nor the database.
+pub async fn add_second_factor_banner(
+    state: &AppState,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+) {
+    if state.secret_box().is_some()
+        || !(viewer.can("administer site")
+            || viewer.can(crate::services::people::permission_here()))
+    {
+        return;
+    }
+    let here = state.factors_here();
+    match crate::services::second_factor::defaults_unasked(state.db(), here).await {
+        Ok(true) => context.insert(
+            "second_factor_unasked",
+            crate::services::second_factor::DEFAULTS_UNASKED,
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read whether a second factor goes unasked");
+        }
     }
 }
 
