@@ -776,13 +776,15 @@ async fn an_item_api_call_inside_an_access_decision_fails_closed() {
 /// The handle is also weak, so this asserts it upgrades while the app is alive:
 /// a cycle-free wiring that drops its target immediately would be just as
 /// broken as no wiring at all.
-#[tokio::test]
-async fn the_app_binds_an_item_service_into_its_tap_services() {
-    let app = common::shared_app().await;
-    assert!(
-        app.state.tap_services().item_service().is_some(),
-        "AppState must bind the item service the item-api host functions decide with"
-    );
+#[test]
+fn the_app_binds_an_item_service_into_its_tap_services() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        assert!(
+            app.state.tap_services().item_service().is_some(),
+            "AppState must bind the item service the item-api host functions decide with"
+        );
+    });
 }
 
 /// Services with no item service bound refuse with their own code, not with

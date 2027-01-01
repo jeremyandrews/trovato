@@ -25,6 +25,16 @@ if [ "${1:-}" != "--check" ]; then
     login="${DATABASE_URL#*://}"
     login="${login%%@*}"
     export APP_ROLE="${login%%:*}" APP_PASSWORD="${login#*:}"
+    # The server of a CI job lives as long as the job, and no test takes its power
+    # away: what it writes need not reach the disk, which every commit and every
+    # CREATE and DROP DATABASE otherwise waits for. And no just in time
+    # compiling: where a neighbour's rows make a table look large it spends 200 ms
+    # on a query of 5 ms. Neither changes a plan or an answer (B686). Before the
+    # files below, the last of which takes the superuser's password away.
+    for setting in "fsync = off" "synchronous_commit = off" "full_page_writes = off" "jit = off"; do
+        psql "$SUPERUSER_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET $setting"
+    done
+    psql "$SUPERUSER_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "SELECT pg_reload_conf()" > /dev/null
     for file in docker/postgres/init/*.sql; do
         psql "$SUPERUSER_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -f "$file"
     done
