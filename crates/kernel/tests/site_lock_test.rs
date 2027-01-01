@@ -366,6 +366,9 @@ async fn on_own_database(name: &str) {
 /// The state of the fixture's session once it has asked, after `since`, for the
 /// advisory lock that `holder` has: `idle` between two asks, `idle in
 /// transaction` when they share one, `active` when it waits in a statement.
+///
+/// A session that asked last and has no advisory lock was refused. On a database
+/// of the test's own only `holder` has one to refuse it.
 async fn state_of_waiter(
     watcher: &mut sqlx::PgConnection,
     holder: i32,
@@ -377,7 +380,9 @@ async fn state_of_waiter(
             "SELECT state FROM pg_stat_activity \
              WHERE datname = current_database() AND pid NOT IN (pg_backend_pid(), $1) \
                AND query LIKE 'SELECT pg\\_%advisory%lock($1)' AND query_start > $2 \
-               AND (state LIKE 'idle%' OR wait_event = 'advisory')",
+               AND (state LIKE 'idle%' OR wait_event = 'advisory') \
+               AND NOT EXISTS (SELECT FROM pg_locks l WHERE l.pid = pg_stat_activity.pid \
+                               AND l.locktype = 'advisory' AND l.granted)",
         )
         .bind(holder)
         .bind(since)
@@ -392,14 +397,64 @@ async fn state_of_waiter(
     panic!("the fixture never asked for its lock");
 }
 
+/// What to say of an index build that ended in `error` while `what` waited, when
+/// `in_the_way` were the last sessions seen blocking it. It was held up only if
+/// it ran out of time and some session was: a statement can be cancelled, or be
+/// slow, with nothing in its way.
+fn build_failure(what: &str, error: &sqlx::Error, in_the_way: &[String]) -> String {
+    // query_canceled, which the statement timeout raises.
+    let cancelled = error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code == "57014");
+    let how = if cancelled && !in_the_way.is_empty() {
+        "was held up"
+    } else {
+        "failed"
+    };
+    format!("the index build {how} while {what} waited: {error}; last in its way: {in_the_way:?}")
+}
+
+/// A build that runs out of time with nothing in its way, or fails in another
+/// way, is not said to have been held up.
+#[test]
+fn a_build_is_held_up_only_by_a_session_in_its_way() {
+    run_test(async {
+        let mut session = advisory_session().await;
+        sqlx::query("SET statement_timeout = '50ms'")
+            .execute(&mut session)
+            .await
+            .unwrap();
+        let timed_out = sqlx::query("SELECT pg_sleep(600)")
+            .execute(&mut session)
+            .await
+            .unwrap_err();
+        let other = sqlx::query("SELECT 1 / 0")
+            .execute(&mut session)
+            .await
+            .unwrap_err();
+        session.close().await.ok();
+        let blocker = ["pid 1, idle in transaction".to_string()];
+
+        assert!(build_failure("it", &timed_out, &blocker).contains("held up"));
+        for said in [
+            build_failure("it", &timed_out, &[]),
+            build_failure("it", &other, &blocker),
+        ] {
+            assert!(!said.contains("held up"), "{said}");
+        }
+        assert!(build_failure("it", &other, &[]).contains("division by zero"));
+    });
+}
+
 /// Whoever waits for a lock that is held while an app boots, or while a
 /// plugin's tables are made, holds no snapshot: the audit log plugin builds its
 /// index with `CREATE INDEX CONCURRENTLY`, which waits for every older one, and
 /// two copies of one target on a fresh database would wait for each other.
 ///
-/// An index build waits for every session of its database, so the test runs
-/// again as a child on a database of its own, where only the fixtures are in
-/// its way.
+/// The build waits for an older snapshot of any session in its database, so the
+/// test runs again as a child on a database of its own, where only the fixtures
+/// can have one.
 #[test]
 fn a_waiting_fixture_does_not_hold_up_an_index() {
     if std::env::var_os(ON_OWN_DATABASE).is_none() {
@@ -495,7 +550,8 @@ fn a_waiting_fixture_does_not_hold_up_an_index() {
                         "SELECT concat_ws(', ', 'pid ' || pid, state, \
                                           'in a transaction for ' || (clock_timestamp() - xact_start), \
                                           query) \
-                         FROM pg_stat_activity WHERE pid = ANY(pg_blocking_pids($1))",
+                         FROM unnest(pg_blocking_pids($1)) AS blocking (pid) \
+                         JOIN pg_stat_activity USING (pid)",
                     )
                     .bind(builder_pid)
                     .fetch_all(&mut watcher)
@@ -507,20 +563,7 @@ fn a_waiting_fixture_does_not_hold_up_an_index() {
                 }
             };
             if let Err(error) = built {
-                // 57014 is the statement timeout: the build waited.
-                let timed_out = error
-                    .as_database_error()
-                    .and_then(|e| e.code())
-                    .is_some_and(|code| code == "57014");
-                let how = if timed_out {
-                    "held up"
-                } else {
-                    "failed, not held up,"
-                };
-                failures.push(format!(
-                    "the index build {how} while {what} waited: {error}; \
-                     last in its way: {in_the_way:?}"
-                ));
+                failures.push(build_failure(what, &error, &in_the_way));
             }
             holder.close().await.unwrap();
             builder.close().await.unwrap();

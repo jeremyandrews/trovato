@@ -1764,8 +1764,8 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
     let db = app.db.clone();
     let handle = shared_runtime_handle();
 
-    // One at a time in this process: every caller that waits below holds a
-    // connection of the pool, and the migration needs one more of the same pool.
+    // One at a time in this process: every caller that waits below has a
+    // connection beyond the pool's, so a process opens one and not one a test.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME
         .lock()
