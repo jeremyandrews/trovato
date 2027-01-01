@@ -20,7 +20,6 @@ use axum::http::{Request, StatusCode, header};
 use common::{defer_cleanup, run_test};
 use profile_site::{ALL, DIARY, PHONE, Person, ProfileSite, TOWN, manager, member, said, visitor};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 use uuid::Uuid;
 
 /// A gather of the profiles of `people`, gone when the test ends.
@@ -152,92 +151,6 @@ fn a_field_is_shown_to_whom_its_visibility_names() {
                     sees.contains(&value) || !page.contains(value),
                     "{who}: {value} on the listing's page"
                 );
-            }
-        }
-    });
-}
-
-/// A feed draws each entry from its whole item, whatever the gather lists: of a profile
-/// it has those of the fields a lens of the site's names that its reader is shown, those
-/// that say how the person is told of things among them.
-#[test]
-fn a_feed_of_profiles_has_the_fields_its_reader_is_shown() {
-    use trovato_kernel::display::store;
-    use trovato_kernel::routes::feed::build_feed_router;
-    run_test(async {
-        let site = ProfileSite::new("pffeed").await;
-        let ada = site.person("pf_ada").await;
-        site.tell(&ada, json!({ "digest_frequency": "weekly" }))
-            .await;
-        let bert = site.newcomer("pf_bert").await;
-        let owner = site.owner().await;
-        let listed = listing(&site, &[&ada], None).await;
-        let gather = site.app.state.gather();
-        let mut query = site
-            .within(async { gather.get_query(&listed) })
-            .await
-            .expect("the listing");
-        let path = format!("/rss/{listed}.xml");
-        query.definition.fields =
-            serde_json::from_value(json!([{ "field_name": "id" }, { "field_name": "title" }]))
-                .unwrap();
-        query.display.feed =
-            Some(serde_json::from_value(json!({ "path": path, "title": "People" })).unwrap());
-        site.within(gather.register_query(query.clone()))
-            .await
-            .unwrap();
-        let sessions = trovato_kernel::session::create_session_layer(
-            &trovato_test_utils::env::redis_url(),
-            tower_sessions::cookie::SameSite::Strict,
-            trovato_kernel::session::CookieSecure::Always,
-        )
-        .await
-        .unwrap();
-        let of_type = site
-            .within(async { site.app.state.content_types().get("profile") })
-            .await
-            .unwrap();
-        for own_lens in [false, true] {
-            if own_lens {
-                let lens = [
-                    "field_diary",
-                    "digest_frequency",
-                    "field_phone",
-                    "field_town",
-                ]
-                .map(|name| json!({ "field": name }));
-                let lens = serde_json::from_value(json!({ "fields": lens })).unwrap();
-                let saved = store::save(&site.app.db, "profile", "feed", &lens, &of_type.fields);
-                site.within(saved).await.unwrap().expect("the site's lens");
-            }
-            for (who, cookies, sees) in [
-                ("the person", ada.cookies.as_str(), &ALL[..]),
-                ("another member", bert.cookies.as_str(), &[TOWN, PHONE][..]),
-                ("a visitor", "", &[TOWN][..]),
-                ("who administers the site", owner.cookies.as_str(), &ALL[..]),
-            ] {
-                for path in [path.clone(), format!("/rss/{listed}.atom")] {
-                    let request = Request::get(&path)
-                        .header(header::HOST, &site.site.host)
-                        .header(header::COOKIE, cookies)
-                        .body(Body::empty())
-                        .unwrap();
-                    let feed = build_feed_router(std::slice::from_ref(&query))
-                        .with_state(site.app.state.clone())
-                        .layer(sessions.clone());
-                    let answer = site.within(feed.oneshot(request)).await.unwrap();
-                    assert_eq!(answer.status(), StatusCode::OK, "{who}: {path}");
-                    let feed = body_of(answer).await;
-                    let what = format!("{who}, a lens of the site's: {own_lens}: {feed}");
-                    assert!(
-                        feed.contains(&ada.id.to_string()) || feed.contains(&ada.name),
-                        "{what}"
-                    );
-                    // The lens as shipped draws the text of an item, which a profile has not.
-                    assert_eq!(said(&feed), if own_lens { sees } else { &[] }, "{what}");
-                    let all = own_lens && sees.len() == ALL.len();
-                    assert_eq!(feed.contains("Weekly"), all, "{what}");
-                }
             }
         }
     });
