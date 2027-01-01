@@ -97,11 +97,39 @@
 
     {% if webauthn_available %}
     {# ── Register a new one ──────────────────────────────────────────────── #}
-    <div class="account-page__register">
+    {# The proof that this is the account's owner comes first (B674): which,
+       services::account_proof decides, and static/js/passkeys.js sends. #}
+    {% set too_old = "recent_sign_in" in proofs and not signed_in_recently %}
+    <div class="account-page__register" id="passkey-register" data-proofs="{{ proofs | join(sep=' ') }}">
+        <h2 class="account-page__section">{{ t(s="Register a passkey") }}</h2>
+        {% if "code" in proofs %}
+        <div class="form-item">
+            <label for="passkey-proof-code" class="form-item__label">{{ t(s="Code from your app, or a recovery code") }}</label>
+            <input type="text" id="passkey-proof-code" name="code" class="form-text account-input"
+                   autocomplete="one-time-code" autocapitalize="none" spellcheck="false"
+                   aria-describedby="passkey-proof-help passkey-proof-error">
+            <p id="passkey-proof-help" class="form-item__description">{{ t(s="Your account has an authenticator app, so a passkey is added only with one of its codes.") }}</p>
+        </div>
+        {% elif "password" in proofs %}
+        <div class="form-item">
+            <label for="passkey-proof-password" class="form-item__label">{{ t(s="Current password") }}</label>
+            <input type="password" id="passkey-proof-password" name="current_password" class="form-text account-input"
+                   autocomplete="current-password"
+                   aria-describedby="passkey-proof-help passkey-proof-error">
+            <p id="passkey-proof-help" class="form-item__description">
+                {% if "passkey" in proofs %}{{ t(s="Or leave it empty, and your device asks for one of your existing passkeys first.") }}{% else %}{{ t(s="To confirm that this is your account.") }}{% endif %}
+            </p>
+        </div>
+        {% elif "passkey" in proofs %}
+        <p id="passkey-proof-help" class="form-item__description">{{ t(s="Your device asks for one of your existing passkeys first, then makes the new one.") }}</p>
+        {% elif too_old %}
+        <div id="passkey-proof-help" class="notice notice--warn" role="status">{{ t(s="To confirm that this is your account, sign out, sign in again, and come back here within 10 minutes.") }}</div>
+        {% endif %}
+        <p id="passkey-proof-error" class="form-item__error" role="alert" hidden></p>
         <label for="new-passkey-name" class="form-item__label">{{ t(s="Name this device (optional)") }}</label>
         <input type="text" id="new-passkey-name" class="form-text account-input" maxlength="64"
                placeholder="{{ t(s='e.g. Work laptop') }}">
-        <button type="button" id="register-passkey" class="account-button account-button--large">
+        <button type="button" id="register-passkey" class="account-button account-button--large"{% if too_old %} disabled aria-describedby="passkey-proof-help"{% endif %}>
             {{ t(s="Register a passkey") }}
         </button>
     </div>
@@ -133,5 +161,6 @@
 
 {# The page's script (rename, revoke, remove the password, register) is
    static/js/passkeys.js: the Content-Security-Policy runs no inline script. #}
+<script src="/static/js/account-proof.js?v={{ asset_version() }}" defer></script>
 <script src="/static/js/passkeys.js?v={{ asset_version() }}" defer></script>
 {% endblock %}

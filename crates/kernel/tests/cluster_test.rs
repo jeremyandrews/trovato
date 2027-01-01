@@ -826,7 +826,8 @@ async fn s03_session_form_and_passkey_cross_nodes() {
             On::A,
             Method::POST,
             "/user/webauthn/register/start",
-            &json!({}),
+            // The proof that the account is its owner's (B674).
+            &json!({"current_password": ADMIN_PASSWORD}),
             &csrf,
         )
         .await;
