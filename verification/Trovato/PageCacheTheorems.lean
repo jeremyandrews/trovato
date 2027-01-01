@@ -18,9 +18,17 @@ and the check reads the entry's versions, so a hit is the answer of a check.
    that SHA 256 has no collision between their two encodings (an explicit
    hypothesis, not an axiom); `key_preimages_differ` proves the encodings
    differ, from `encodeParts_injective`.
-4. `freshness` and `freshness_stored_before`: after an invalidation of a tag,
-   no check returns an entry whose versions were read before it.
-5. `no_race`: a render whose lookup came before an invalidation never stores.
+4. `freshness` and `freshness_stored_before`: after an invalidation of a
+   field, no check returns an entry carrying it whose versions were read
+   before it; per site (`freshness_site`: a purge of site `s` naming tag `t`
+   misses every entry of `s` built from `t`) and for every site
+   (`freshness_network`).
+5. `no_race`: a render whose lookup came before an invalidation reaching its
+   page (one that raises its site's counter or the network's) never stores.
+   New in B644: `site_isolation` and `site_isolation_stored`, a purge of
+   other sites alone leaves every entry of a site exactly as fresh as it was
+   and that site's counters unchanged; `stored_fields`, every stored entry's
+   fields are its recorded tags in both forms of its own site.
 6. `clear_everywhere_misses`: after `clear_everywhere` every page stored
    before it is a miss.
 7. `hit_equals_miss`: a hit serves what the store step that made its entry
@@ -40,7 +48,7 @@ open Trovato.EdgeCache (Input DecisionInput decisionInput requestMayBeShared)
 theorem upd_other {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (b : β) (h : x ≠ a) :
     upd f a b x = f x := by simp [upd, h]
 
-theorem mem_zip_map {l : List String} {f : String → Nat} {t : String} {v : Nat}
+theorem mem_zip_map {α : Type} {l : List α} {f : α → Nat} {t : α} {v : Nat}
     (h : (t, v) ∈ l.zip (l.map f)) : v = f t := by
   induction l with
   | nil => simp at h
@@ -50,7 +58,7 @@ theorem mem_zip_map {l : List String} {f : String → Nat} {t : String} {v : Nat
     · rfl
     · exact ih h
 
-theorem mem_zip_of_mem {ts : List String} {vs : List Nat} {t : String}
+theorem mem_zip_of_mem {α : Type} {ts : List α} {vs : List Nat} {t : α}
     (hl : ts.length = vs.length) (ht : t ∈ ts) : ∃ v, (t, v) ∈ ts.zip vs := by
   induction ts generalizing vs with
   | nil => simp at ht
@@ -68,10 +76,10 @@ theorem mem_zip_of_mem {ts : List String} {vs : List Nat} {t : String}
 
 /-- Every stored version is at most the current one, and equals it only if
 its tag was last invalidated before the versions were read. -/
-def VI (versions : String → Nat) (lastBump : String → Nat) (e : Entry) : Prop :=
+def VI (versions : Field → Nat) (lastBump : Field → Nat) (e : Entry) : Prop :=
   ∀ t v, (t, v) ∈ e.tags.zip e.versions → v ≤ versions t ∧ (v = versions t → lastBump t < e.stamp)
 
-theorem VI_bumpOne {s : State} {e : Entry} (t : String) (h : VI s.versions s.lastBump e) :
+theorem VI_bumpOne {s : State} {e : Entry} (t : Field) (h : VI s.versions s.lastBump e) :
     VI (bumpOne s t).versions (bumpOne s t).lastBump e := by
   intro t' v hm
   obtain ⟨h1, h2⟩ := h t' v hm
@@ -83,7 +91,7 @@ theorem VI_bumpOne {s : State} {e : Entry} (t : String) (h : VI s.versions s.las
     exact ⟨h1, h2⟩
 
 
-theorem foldl_bumpOne_fields (ts : List String) (s : State) :
+theorem foldl_bumpOne_fields (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).entries = s.entries ∧ (ts.foldl bumpOne s).pending = s.pending ∧
     (ts.foldl bumpOne s).writing = s.writing ∧ (ts.foldl bumpOne s).epoch = s.epoch ∧
     (ts.foldl bumpOne s).purges = s.purges ∧ (ts.foldl bumpOne s).clock = s.clock ∧
@@ -95,31 +103,31 @@ theorem foldl_bumpOne_fields (ts : List String) (s : State) :
     simp only [List.foldl_cons, h1, h2, h3, h4, h5, h6, h7, h8]
     simp [bumpOne]
 
-@[simp] theorem foldl_entries (ts : List String) (s : State) :
+@[simp] theorem foldl_entries (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).entries = s.entries := (foldl_bumpOne_fields ts s).1
-@[simp] theorem foldl_pending (ts : List String) (s : State) :
+@[simp] theorem foldl_pending (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).pending = s.pending := (foldl_bumpOne_fields ts s).2.1
-@[simp] theorem foldl_writing (ts : List String) (s : State) :
+@[simp] theorem foldl_writing (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).writing = s.writing := (foldl_bumpOne_fields ts s).2.2.1
-@[simp] theorem foldl_epoch (ts : List String) (s : State) :
+@[simp] theorem foldl_epoch (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).epoch = s.epoch := (foldl_bumpOne_fields ts s).2.2.2.1
-@[simp] theorem foldl_purges (ts : List String) (s : State) :
+@[simp] theorem foldl_purges (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).purges = s.purges := (foldl_bumpOne_fields ts s).2.2.2.2.1
-@[simp] theorem foldl_clock (ts : List String) (s : State) :
+@[simp] theorem foldl_clock (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).clock = s.clock := (foldl_bumpOne_fields ts s).2.2.2.2.2.1
-@[simp] theorem foldl_reading (ts : List String) (s : State) :
+@[simp] theorem foldl_reading (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).reading = s.reading := (foldl_bumpOne_fields ts s).2.2.2.2.2.2.1
-@[simp] theorem foldl_stale (ts : List String) (s : State) :
+@[simp] theorem foldl_stale (ts : List Field) (s : State) :
     (ts.foldl bumpOne s).stale = s.stale := (foldl_bumpOne_fields ts s).2.2.2.2.2.2.2
 
-theorem foldl_bumpOne_VI (ts : List String) (s : State) (e : Entry)
+theorem foldl_bumpOne_VI (ts : List Field) (s : State) (e : Entry)
     (h : VI s.versions s.lastBump e) :
     VI (ts.foldl bumpOne s).versions (ts.foldl bumpOne s).lastBump e := by
   induction ts generalizing s with
   | nil => simpa using h
   | cons t ts ih => exact ih (bumpOne s t) (VI_bumpOne t h)
 
-theorem foldl_bumpOne_lastBump (ts : List String) (s : State) (t : String) :
+theorem foldl_bumpOne_lastBump (ts : List Field) (s : State) (t : Field) :
     ((ts.foldl bumpOne s).lastBump t = s.lastBump t ∧ t ∉ ts) ∨
     ((ts.foldl bumpOne s).lastBump t = s.clock ∧ t ∈ ts) := by
   induction ts generalizing s with
@@ -143,25 +151,31 @@ theorem foldl_bumpOne_lastBump (ts : List String) (s : State) (t : String) :
 
 /-- Where a stored entry came from: a pending render of a request with this
 key, and a response the store gate accepted, whose status, content type,
-language, body and map it holds. -/
+language, body, map and recorded tags it holds; its site is the request's,
+and its fields are its recorded tags in both forms of that site. -/
 def Origin (cfg : Config) (k : Bytes) (e : Entry) : Prop :=
   ∃ p resp, lookupKey p.req = some p.key ∧ p.key = k ∧
-    storeGate cfg p resp = some (e.content_type, e.tags) ∧
+    storeGate cfg p resp = some (e.content_type, e.recorded) ∧
     e.status = resp.status ∧ e.content_language = resp.content_language ∧
     e.body = resp.body ∧ e.map = resp.map ∧
-    resp.body.utf8ByteSize ≤ MAX_BODY_BYTES ∧ e.tags.length ≤ MAX_TAGS
+    resp.body.utf8ByteSize ≤ MAX_BODY_BYTES ∧ e.recorded.length ≤ MAX_TAGS ∧
+    e.site = p.req.site ∧ e.tags = fieldsOf e.site e.recorded
 
 /-- What holds of every entry stored or being stored. -/
 def Good (cfg : Config) (s : State) (k : Bytes) (e : Entry) : Prop :=
-  Origin cfg k e ∧ SITE ∈ e.tags ∧ e.stamp < s.clock ∧ VI s.versions s.lastBump e
+  Origin cfg k e ∧ Field.net SITE ∈ e.tags ∧ e.stamp < s.clock ∧ VI s.versions s.lastBump e
+
+/-- Counters read for a page of `site`, each at most the current one. -/
+def PairLe (s : State) (site : String) (pp : Nat × Nat) : Prop :=
+  pp.1 ≤ s.purges (some site) ∧ pp.2 ≤ s.purges none
 
 /-- What holds of every pending render. -/
 def PendOK (s : State) (p : Pending) : Prop :=
-  lookupKey p.req = some p.key ∧ p.head = p.req.head ∧ p.purges ≤ s.purges
+  lookupKey p.req = some p.key ∧ p.head = p.req.head ∧ PairLe s p.req.site p.purges
 
 /-- What holds of every entry a lookup found and has not checked. -/
 def ReadOK (cfg : Config) (s : State) (rd : Reading) : Prop :=
-  lookupKey rd.req = some rd.key ∧ rd.purges ≤ s.purges ∧ Good cfg s rd.key rd.entry
+  lookupKey rd.req = some rd.key ∧ PairLe s rd.req.site rd.purges ∧ Good cfg s rd.key rd.entry
 
 /-- The invariant. -/
 structure Inv (cfg : Config) (s : State) : Prop where
@@ -181,7 +195,12 @@ theorem inv_init (cfg : Config) : Inv cfg init where
 /-- `s'` comes after `s` with no invalidation between: the clock and the purge
 counter no smaller, the versions and the ghost stamps the same. -/
 def Later (s s' : State) : Prop :=
-  s.clock ≤ s'.clock ∧ s.purges ≤ s'.purges ∧ s'.versions = s.versions ∧ s'.lastBump = s.lastBump
+  s.clock ≤ s'.clock ∧ (∀ c, s.purges c ≤ s'.purges c) ∧ s'.versions = s.versions ∧
+    s'.lastBump = s.lastBump
+
+theorem pairLe_mono {s s' : State} {site : String} {pp : Nat × Nat}
+    (hm : ∀ c, s.purges c ≤ s'.purges c) (h : PairLe s site pp) : PairLe s' site pp :=
+  ⟨Nat.le_trans h.1 (hm _), Nat.le_trans h.2 (hm _)⟩
 
 theorem good_later {cfg : Config} {s s' : State} {k : Bytes} {e : Entry} (hl : Later s s')
     (h : Good cfg s k e) : Good cfg s' k e := by
@@ -192,12 +211,12 @@ theorem good_later {cfg : Config} {s s' : State} {k : Bytes} {e : Entry} (hl : L
 theorem pend_later {s s' : State} {p : Pending} (hl : Later s s') (h : PendOK s p) :
     PendOK s' p := by
   obtain ⟨h1, h2, h3⟩ := h
-  exact ⟨h1, h2, by have := hl.2.1; omega⟩
+  exact ⟨h1, h2, pairLe_mono hl.2.1 h3⟩
 
 theorem read_later {cfg : Config} {s s' : State} {rd : Reading} (hl : Later s s')
     (h : ReadOK cfg s rd) : ReadOK cfg s' rd := by
   obtain ⟨h1, h2, h3⟩ := h
-  exact ⟨h1, by have := hl.2.1; omega, good_later hl h3⟩
+  exact ⟨h1, pairLe_mono hl.2.1 h2, good_later hl h3⟩
 
 theorem upd_some {α β : Type} [DecidableEq α] {f : α → Option β} {a x : α} {b : Option β}
     {v : β} (h : upd f a b x = some v) : (x = a ∧ b = some v) ∨ f x = some v := by
@@ -244,9 +263,9 @@ theorem inv_of_later {cfg : Config} {s s' : State} (h : Inv cfg s) (hl : Later s
     · exact good_later hl (h.writing_ok rid k e h')
     · exact h'
 
-theorem later_tick {s s' : State} (hc : s'.clock = s.clock) (hp : s.purges ≤ s'.purges)
+theorem later_tick {s s' : State} (hc : s'.clock = s.clock) (hp : s'.purges = s.purges)
     (hv : s'.versions = s.versions) (hb : s'.lastBump = s.lastBump) : Later s (tick s') :=
-  ⟨by simp [tick]; omega, by simpa [tick] using hp, by simpa [tick] using hv,
+  ⟨by simp [tick]; omega, fun c => by simp [tick, hp], by simpa [tick] using hv,
     by simpa [tick] using hb⟩
 
 theorem good_tick {cfg : Config} {s : State} {k : Bytes} {e : Entry} (h : Good cfg s k e) :
@@ -256,6 +275,22 @@ theorem good_tick {cfg : Config} {s : State} {k : Bytes} {e : Entry} (h : Good c
 
 theorem pageTags_site (tags : List String) : SITE ∈ pageTags tags := by
   unfold pageTags; split <;> simp_all
+
+theorem mem_fieldsOf {site t : String} {tags : List String} (h : t ∈ tags) :
+    Field.site site t ∈ fieldsOf site tags ∧ Field.net t ∈ fieldsOf site tags := by
+  unfold fieldsOf
+  constructor <;> (rw [List.mem_flatMap]; exact ⟨t, h, by simp⟩)
+
+/-- Every field of a page of `site` is in that site's form or the network's. -/
+theorem fieldsOf_scoped {site : String} {tags : List String} {f : Field}
+    (h : f ∈ fieldsOf site tags) : (∃ t, f = .site site t) ∨ (∃ t, f = .net t) := by
+  unfold fieldsOf at h
+  rw [List.mem_flatMap] at h
+  obtain ⟨t, -, ht⟩ := h
+  simp only [List.mem_cons, List.mem_nil_iff, or_false] at ht
+  rcases ht with rfl | rfl
+  · exact Or.inl ⟨t, rfl⟩
+  · exact Or.inr ⟨t, rfl⟩
 
 theorem storeGate_tags {cfg : Config} {p : Pending} {resp : Response} {ct : String}
     {tags : List String} (h : storeGate cfg p resp = some (ct, tags)) :
@@ -280,39 +315,39 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
   | lookup rid r =>
     simp only [step]
     split
-    · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    · exact inv_of_later h (later_tick rfl rfl rfl rfl)
         (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
         (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
     · rename_i k hk
-      have hnew : ∀ rid' p, (tick (beginRender s rid k r s.purges)).pending rid' = some p →
-          s.pending rid' = some p ∨ PendOK (tick (beginRender s rid k r s.purges)) p := by
+      have hnew : ∀ rid' p, (tick (beginRender s rid k r (countersOf s r.site))).pending rid' = some p →
+          s.pending rid' = some p ∨ PendOK (tick (beginRender s rid k r (countersOf s r.site))) p := by
         intro rid' p hp
         try simp only [tick, beginRender] at hp
         rcases upd_some hp with ⟨-, hsome⟩ | hp
         · simp only [Option.some.injEq] at hsome; subst hsome
-          exact Or.inr ⟨hk, rfl, by simp [tick, beginRender]⟩
+          exact Or.inr ⟨hk, rfl, by simp [tick, beginRender, PairLe, countersOf]⟩
         · exact Or.inl hp
       split
-      · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl) hnew
+      · exact inv_of_later h (later_tick rfl rfl rfl rfl) hnew
           (fun _ _ hr => Or.inl hr) (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
       · rename_i e he
         split
-        · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl) hnew
+        · exact inv_of_later h (later_tick rfl rfl rfl rfl) hnew
             (fun _ _ hr => Or.inl hr) (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
-        · have hl : Later s (tick { s with reading := upd s.reading rid (some ⟨k, e, s.purges, r⟩) }) :=
-            later_tick rfl (Nat.le_refl _) rfl rfl
+        · have hl : Later s (tick { s with reading := upd s.reading rid (some ⟨k, e, countersOf s r.site, r⟩) }) :=
+            later_tick rfl rfl rfl rfl
           refine inv_of_later h hl (fun _ _ hp => Or.inl hp) ?_
             (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
           intro rid' rd hr
           try simp only [tick] at hr
           rcases upd_some hr with ⟨-, hsome⟩ | hr
           · simp only [Option.some.injEq] at hsome; subst hsome
-            exact Or.inr ⟨hk, by simp [tick], good_later hl (h.entries_ok k e he)⟩
+            exact Or.inr ⟨hk, by simp [tick, PairLe, countersOf], good_later hl (h.entries_ok k e he)⟩
           · exact Or.inl hr
   | check rid =>
     simp only [step]
     split
-    · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    · exact inv_of_later h (later_tick rfl rfl rfl rfl)
         (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
         (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
     · rename_i rd hrd
@@ -322,43 +357,43 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
         rw [hs'] at h'
         exact upd_none_some h'
       split
-      · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+      · exact inv_of_later h (later_tick rfl rfl rfl rfl)
           (fun _ _ hp => Or.inl hp) (fun rid' rd' hr => Or.inl (hreads _ rfl rid' rd' hr))
           (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
       · obtain ⟨hk, hpu, -⟩ := h.reading_ok rid rd hrd
-        refine inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl) ?_
+        refine inv_of_later h (later_tick rfl rfl rfl rfl) ?_
           (fun rid' rd' hr => Or.inl (hreads _ rfl rid' rd' hr))
           (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
         intro rid' p hp
         try simp only [tick, beginRender] at hp
         rcases upd_some hp with ⟨-, hsome⟩ | hp
         · simp only [Option.some.injEq] at hsome; subst hsome
-          exact Or.inr ⟨hk, rfl, by simp [tick, beginRender]; omega⟩
+          exact Or.inr ⟨hk, rfl, by simpa [tick, beginRender, PairLe] using hpu⟩
         · exact Or.inl hp
   | evict rid =>
     simp only [step]
     split
-    · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    · exact inv_of_later h (later_tick rfl rfl rfl rfl)
         (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
         (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
     · split
       · split
-        · refine inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+        · refine inv_of_later h (later_tick rfl rfl rfl rfl)
             (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr) ?_
             (fun _ _ _ hw => Or.inl hw)
           intro k' e' he
           try simp only [tick] at he
           exact Or.inl (upd_none_some he)
-        · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+        · exact inv_of_later h (later_tick rfl rfl rfl rfl)
             (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
             (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
-      · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+      · exact inv_of_later h (later_tick rfl rfl rfl rfl)
           (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
           (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
   | store rid resp ep =>
     simp only [step]
     split
-    · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    · exact inv_of_later h (later_tick rfl rfl rfl rfl)
         (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
         (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
     · rename_i p hp
@@ -368,21 +403,21 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
         rw [hs'] at h'
         exact upd_none_some h'
       split
-      · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+      · exact inv_of_later h (later_tick rfl rfl rfl rfl)
           (fun rid' p' hp' => Or.inl (hpend _ rfl rid' p' hp')) (fun _ _ hr => Or.inl hr)
           (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
       · rename_i ct tags hg
         split
-        · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+        · exact inv_of_later h (later_tick rfl rfl rfl rfl)
             (fun rid' p' hp' => Or.inl (hpend _ rfl rid' p' hp')) (fun _ _ hr => Or.inl hr)
             (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
         · rename_i hsize
           simp only [not_or, Nat.not_lt] at hsize
           split
-          · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+          · exact inv_of_later h (later_tick rfl rfl rfl rfl)
               (fun rid' p' hp' => Or.inl (hpend _ rfl rid' p' hp')) (fun _ _ hr => Or.inl hr)
               (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
-          · refine inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+          · refine inv_of_later h (later_tick rfl rfl rfl rfl)
               (fun rid' p' hp' => Or.inl (hpend _ rfl rid' p' hp')) (fun _ _ hr => Or.inl hr)
               (fun _ _ he => Or.inl he) ?_
             intro rid' k' e' hw
@@ -393,8 +428,9 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
               obtain ⟨hk, -, -⟩ := h.pending_ok rid p hp
               have htags := storeGate_tags hg
               refine Or.inr ⟨⟨p, resp, hk, rfl, hg, rfl, rfl, rfl, rfl, by omega,
-                by dsimp only; omega⟩, ?_, ?_, ?_⟩
-              · rw [htags]; exact pageTags_site _
+                by dsimp only; omega, rfl, rfl⟩, ?_, ?_, ?_⟩
+              · show Field.net SITE ∈ fieldsOf p.req.site tags
+                rw [htags]; exact (mem_fieldsOf (pageTags_site _)).2
               · simp [tick]
               · intro t v hm
                 have := mem_zip_map hm
@@ -403,12 +439,12 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
   | commit rid =>
     simp only [step]
     split
-    · exact inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    · exact inv_of_later h (later_tick rfl rfl rfl rfl)
         (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr)
         (fun _ _ he => Or.inl he) (fun _ _ _ hw => Or.inl hw)
     · rename_i k e hw
       have hl : Later s (tick { s with entries := upd s.entries k (some e), writing := upd s.writing rid none }) :=
-        later_tick rfl (Nat.le_refl _) rfl rfl
+        later_tick rfl rfl rfl rfl
       refine inv_of_later h hl (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr) ?_ ?_
       · intro k' e' he
         try simp only [tick] at he
@@ -419,35 +455,39 @@ theorem inv_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) :
       · intro rid' k' e' hw'
         try simp only [tick] at hw'
         exact Or.inl (upd_none_some hw')
-  | invalidate tags all =>
+  | invalidate batch all =>
     simp only [step]
+    have hmono : ∀ c, s.purges c ≤
+        (tick (bumpCounters ((bumpedFields batch all).foldl bumpOne s) batch all)).purges c := by
+      intro c; simp only [tick, bumpCounters, foldl_purges]; split <;> omega
     have goodF : ∀ k e, Good cfg s k e →
-        Good cfg (tick { (bumped tags all).foldl bumpOne s with purges := s.purges + 1 }) k e := by
+        Good cfg (tick (bumpCounters ((bumpedFields batch all).foldl bumpOne s) batch all)) k e := by
       intro k e ⟨h1, h2, h3, h4⟩
-      exact ⟨h1, h2, by simp [tick]; omega, foldl_bumpOne_VI _ s e h4⟩
+      exact ⟨h1, h2, by simp [tick, bumpCounters]; omega,
+        by simpa [tick, bumpCounters] using foldl_bumpOne_VI _ s e h4⟩
     refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · intro t
       have := h.lastBump_lt t
-      simp only [tick, foldl_clock]
-      rcases foldl_bumpOne_lastBump (bumped tags all) s t with ⟨h', -⟩ | ⟨h', -⟩ <;>
+      simp only [tick, bumpCounters, foldl_clock]
+      rcases foldl_bumpOne_lastBump (bumpedFields batch all) s t with ⟨h', -⟩ | ⟨h', -⟩ <;>
         rw [h'] <;> omega
     · intro rid p hp
-      simp only [tick, foldl_pending] at hp
+      simp only [tick, bumpCounters, foldl_pending] at hp
       obtain ⟨a, b, c⟩ := h.pending_ok rid p hp
-      exact ⟨a, b, by simp [tick]; omega⟩
+      exact ⟨a, b, pairLe_mono hmono c⟩
     · intro rid rd hr
-      simp only [tick, foldl_reading] at hr
+      simp only [tick, bumpCounters, foldl_reading] at hr
       obtain ⟨a, b, c⟩ := h.reading_ok rid rd hr
-      exact ⟨a, by simp [tick]; omega, goodF _ _ c⟩
+      exact ⟨a, pairLe_mono hmono b, goodF _ _ c⟩
     · intro k e he
-      simp only [tick, foldl_entries] at he
+      simp only [tick, bumpCounters, foldl_entries] at he
       exact goodF k e (h.entries_ok k e he)
     · intro rid k e he
-      simp only [tick, foldl_writing] at he
+      simp only [tick, bumpCounters, foldl_writing] at he
       exact goodF k e (h.writing_ok rid k e he)
   | expire k =>
     simp only [step]
-    refine inv_of_later h (later_tick rfl (Nat.le_refl _) rfl rfl)
+    refine inv_of_later h (later_tick rfl rfl rfl rfl)
       (fun _ _ hp => Or.inl hp) (fun _ _ hr => Or.inl hr) ?_ (fun _ _ _ hw => Or.inl hw)
     intro k' e' he
     try simp only [tick] at he
@@ -476,43 +516,51 @@ theorem exec_snoc (cfg : Config) (s : State) (a : List Event) (ev : Event) :
 
 theorem clock_step (cfg : Config) (s : State) (ev : Event) :
     (step cfg s ev).1.clock = s.clock + 1 := by
-  cases ev <;> simp only [step] <;> (repeat' split) <;> simp [tick, beginRender]
+  cases ev <;> simp only [step] <;> (repeat' split) <;> simp [tick, beginRender, bumpCounters]
 
-theorem purges_step (cfg : Config) (s : State) (ev : Event) :
-    s.purges ≤ (step cfg s ev).1.purges := by
-  cases ev <;> simp only [step] <;> (repeat' split) <;> simp [tick, beginRender]
+theorem purges_step (cfg : Config) (s : State) (ev : Event) (c : Option String) :
+    s.purges c ≤ (step cfg s ev).1.purges c := by
+  cases ev with
+  | invalidate batch all =>
+    simp only [step, tick, bumpCounters, foldl_purges]; split <;> omega
+  | _ => simp only [step] <;> (repeat' split) <;> simp [tick, beginRender]
 
-theorem purges_exec (cfg : Config) (s : State) (evs : List Event) :
-    s.purges ≤ (exec cfg s evs).purges := by
+theorem purges_exec (cfg : Config) (s : State) (evs : List Event) (c : Option String) :
+    s.purges c ≤ (exec cfg s evs).purges c := by
   induction evs generalizing s with
   | nil => exact Nat.le_refl _
-  | cons ev evs ih => exact Nat.le_trans (purges_step cfg s ev) (ih _)
+  | cons ev evs ih => exact Nat.le_trans (purges_step cfg s ev c) (ih _)
 
+/-- An invalidation that raises the counter `c` leaves it higher than before. -/
 theorem purges_exec_invalidate (cfg : Config) (s : State) (evs : List Event)
-    (tags : List String) (all : Bool) (hm : Event.invalidate tags all ∈ evs) :
-    s.purges < (exec cfg s evs).purges := by
+    (batch : List (Option String × List String)) (all : Bool) (c : Option String)
+    (hc : raises batch all c = true) (hm : Event.invalidate batch all ∈ evs) :
+    s.purges c < (exec cfg s evs).purges c := by
   induction evs generalizing s with
   | nil => simp at hm
   | cons ev evs ih =>
     simp only [List.mem_cons] at hm
     rcases hm with rfl | hm
-    · have := purges_exec cfg (step cfg s (.invalidate tags all)).1 evs
-      simp only [step, tick] at this
+    · have := purges_exec cfg (step cfg s (.invalidate batch all)).1 evs c
+      have hstep : (step cfg s (.invalidate batch all)).1.purges c = s.purges c + 1 := by
+        simp [step, tick, bumpCounters, hc]
+      rw [hstep] at this
+      show s.purges c < (exec cfg (step cfg s (.invalidate batch all)).1 evs).purges c
       exact Nat.lt_of_lt_of_le (Nat.lt_succ_self _) this
-    · exact Nat.lt_of_le_of_lt (purges_step cfg s ev) (ih _ hm)
+    · exact Nat.lt_of_le_of_lt (purges_step cfg s ev c) (ih _ hm)
 
-theorem lastBump_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) (t : String) :
+theorem lastBump_step (cfg : Config) (s : State) (ev : Event) (h : Inv cfg s) (t : Field) :
     s.lastBump t ≤ (step cfg s ev).1.lastBump t := by
   cases ev with
-  | invalidate tags all =>
-    simp only [step, tick]
+  | invalidate batch all =>
+    simp only [step, tick, bumpCounters]
     have := h.lastBump_lt t
-    rcases foldl_bumpOne_lastBump (bumped tags all) s t with ⟨h', -⟩ | ⟨h', -⟩ <;>
+    rcases foldl_bumpOne_lastBump (bumpedFields batch all) s t with ⟨h', -⟩ | ⟨h', -⟩ <;>
       rw [h'] <;> omega
   | _ => simp only [step] <;> (repeat' split) <;> simp [tick, beginRender]
 
 theorem lastBump_exec (cfg : Config) (s : State) (evs : List Event) (h : Inv cfg s)
-    (t : String) : s.lastBump t ≤ (exec cfg s evs).lastBump t := by
+    (t : Field) : s.lastBump t ≤ (exec cfg s evs).lastBump t := by
   induction evs generalizing s with
   | nil => exact Nat.le_refl _
   | cons ev evs ih =>
@@ -568,8 +616,8 @@ theorem reading_step (cfg : Config) (s : State) (ev : Event) (rid : Nat) (rd : R
     split at h
     · exact Or.inl h
     · exact Or.inl h
-  | invalidate tags all =>
-    simp only [step, tick, foldl_reading] at h
+  | invalidate batch all =>
+    simp only [step, tick, bumpCounters, foldl_reading] at h
     exact Or.inl h
   | expire k => exact Or.inl h
 
@@ -605,7 +653,7 @@ type, language, body and map of `resp`. -/
 def MadeBy (cfg : Config) (s : State) (k : Bytes) (e : Entry) (rid : Nat) (resp : Response)
     (ep : String) : Prop :=
   ∃ p, s.pending rid = some p ∧ p.key = k ∧ (step cfg s (.store rid resp ep)).2 = .stored true ∧
-    storeGate cfg p resp = some (e.content_type, e.tags) ∧ e.status = resp.status ∧
+    storeGate cfg p resp = some (e.content_type, e.recorded) ∧ e.status = resp.status ∧
     e.content_language = resp.content_language ∧ e.body = resp.body ∧ e.map = resp.map
 
 theorem present_step (cfg : Config) (s : State) (ev : Event) (k : Bytes) (e : Entry)
@@ -632,8 +680,8 @@ theorem present_step (cfg : Config) (s : State) (ev : Event) (k : Bytes) (e : En
           · exact Or.inl (Or.inl he)
         · exact Or.inl (Or.inl he)
     | expire k' => exact Or.inl (Or.inl (upd_none_some he))
-    | invalidate tags all =>
-      simp only [step, tick, foldl_entries] at he
+    | invalidate batch all =>
+      simp only [step, tick, bumpCounters, foldl_entries] at he
       exact Or.inl (Or.inl he)
     | lookup rid' r =>
       simp only [step] at he
@@ -691,8 +739,8 @@ theorem present_step (cfg : Config) (s : State) (ev : Event) (k : Bytes) (e : En
       split at hw
       · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
       · exact Or.inl (Or.inr (Or.inl ⟨rid, upd_none_some hw⟩))
-    | invalidate tags all =>
-      simp only [step, tick, foldl_writing] at hw
+    | invalidate batch all =>
+      simp only [step, tick, bumpCounters, foldl_writing] at hw
       exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
     | expire k' => exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
     | lookup rid' r =>
@@ -1011,29 +1059,30 @@ theorem key_separation {α : Type} (sha256 : Bytes → α)
 
 /-! ## 4. Freshness -/
 
-theorem foldl_bumpOne_lastBump_mem (ts : List String) (s : State) (t : String) (h : t ∈ ts) :
+theorem foldl_bumpOne_lastBump_mem (ts : List Field) (s : State) (t : Field) (h : t ∈ ts) :
     (ts.foldl bumpOne s).lastBump t = s.clock := by
   rcases foldl_bumpOne_lastBump ts s t with ⟨-, hn⟩ | ⟨h', -⟩
   · exact absurd h hn
   · exact h'
 
-/-- Once an invalidation of tag `t` has completed, no later lookup returns an entry carrying `t` whose versions were read before it. -/
-theorem freshness (cfg : Config) (evs₁ evs₂ : List Event) (tags : List String) (all : Bool)
-    (t : String) (ht : t ∈ bumped tags all) (rid : Nat) (e : Entry)
-    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate tags all] ++ evs₂)) (.check rid)).2
+/-- Once an invalidation of field `t` has completed, no later lookup returns an entry carrying `t` whose versions were read before it. -/
+theorem freshness (cfg : Config) (evs₁ evs₂ : List Event)
+    (batch : List (Option String × List String)) (all : Bool)
+    (t : Field) (ht : t ∈ bumpedFields batch all) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate batch all] ++ evs₂)) (.check rid)).2
       = .hit e)
     (hte : t ∈ e.tags) :
     (exec cfg init evs₁).clock < e.stamp := by
   let s₁ := exec cfg init evs₁
-  let s₂ := (step cfg s₁ (.invalidate tags all)).1
-  have hs₂ : exec cfg init (evs₁ ++ [.invalidate tags all]) = s₂ := by
+  let s₂ := (step cfg s₁ (.invalidate batch all)).1
+  have hs₂ : exec cfg init (evs₁ ++ [.invalidate batch all]) = s₂ := by
     rw [exec_append]; rfl
   have hinv₁ : Inv cfg s₁ := inv_reachable cfg evs₁
   have hinv₂ : Inv cfg s₂ := inv_step cfg s₁ _ hinv₁
   have hb : s₂.lastBump t = s₁.clock := by
-    show (tick { (bumped tags all).foldl bumpOne s₁ with purges := s₁.purges + 1 }).lastBump t
+    show (tick (bumpCounters ((bumpedFields batch all).foldl bumpOne s₁) batch all)).lastBump t
       = s₁.clock
-    simp only [tick]
+    simp only [tick, bumpCounters]
     exact foldl_bumpOne_lastBump_mem _ _ _ ht
   rw [exec_append, hs₂] at h
   let s₃ := exec cfg s₂ evs₂
@@ -1050,31 +1099,85 @@ theorem freshness (cfg : Config) (evs₁ evs₂ : List Event) (tags : List Strin
   show s₁.clock < e.stamp
   omega
 
-/-- Once an invalidation of tag `t` has completed, no later lookup returns an entry stored, decided, or found before it that carries `t`. -/
-theorem freshness_stored_before (cfg : Config) (evs₁ evs₂ : List Event) (tags : List String)
-    (all : Bool) (t : String) (ht : t ∈ bumped tags all) (rid : Nat) (e e₀ : Entry) (k : Bytes)
-    (before : Present (exec cfg init evs₁) k e₀)
-    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate tags all] ++ evs₂)) (.check rid)).2
+/-- Once an invalidation of field `t` has completed, no later lookup returns an entry stored, decided, or found before it that carries `t`. -/
+theorem freshness_stored_before (cfg : Config) (evs₁ evs₂ : List Event)
+    (batch : List (Option String × List String))
+    (all : Bool) (t : Field) (ht : t ∈ bumpedFields batch all) (rid : Nat) (e e₀ : Entry)
+    (k : Bytes) (before : Present (exec cfg init evs₁) k e₀)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate batch all] ++ evs₂)) (.check rid)).2
       = .hit e)
     (hte : t ∈ e.tags) : e ≠ e₀ := by
-  have hlt := freshness cfg evs₁ evs₂ tags all t ht rid e h hte
+  have hlt := freshness cfg evs₁ evs₂ batch all t ht rid e h hte
   have hst := present_stamp cfg evs₁ k e₀ before
   intro heq
   subst heq
   omega
 
+/-- Every entry a check returns is of the site of its request, and carries
+its recorded tags in both forms of that site. -/
+theorem hit_fields (cfg : Config) (evs : List Event) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init evs) (.check rid)).2 = .hit e) :
+    e.tags = fieldsOf e.site e.recorded := by
+  obtain ⟨rd, hrd, hre, -⟩ := hit_entry h
+  obtain ⟨-, -, ⟨p, resp, -, -, -, -, -, -, -, -, -, -, hf⟩, -⟩ :=
+    (inv_reachable cfg evs).reading_ok rid rd hrd
+  rw [← hre]; exact hf
+
+/-- Every stored entry is of one site, and its fields are its recorded tags in
+both forms of that site (`cache::page::entry_fields`). -/
+theorem stored_fields (cfg : Config) (evs : List Event) (k : Bytes) (e : Entry)
+    (h : (exec cfg init evs).entries k = some e) :
+    e.tags = fieldsOf e.site e.recorded ∧
+      ∀ f ∈ e.tags, (∃ t, f = .site e.site t) ∨ (∃ t, f = .net t) := by
+  obtain ⟨⟨p, resp, -, -, -, -, -, -, -, -, -, -, hf⟩, -⟩ :=
+    (inv_reachable cfg evs).entries_ok k e h
+  exact ⟨hf, fun f hm => fieldsOf_scoped (hf ▸ hm)⟩
+
+/-- 4, per site: once a purge of the site `s` naming tag `t` has completed,
+no later lookup returns an entry of site `s`, built from `t`, whose versions
+were read before it. -/
+theorem freshness_site (cfg : Config) (evs₁ evs₂ : List Event)
+    (batch : List (Option String × List String)) (s t : String) (ts : List String)
+    (hb : (some s, ts) ∈ batch) (ht : t ∈ ts) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate batch false] ++ evs₂)) (.check rid)).2
+      = .hit e)
+    (hsite : e.site = s) (hrec : t ∈ e.recorded) :
+    (exec cfg init evs₁).clock < e.stamp := by
+  refine freshness cfg evs₁ evs₂ batch false (.site s t) ?_ rid e h ?_
+  · simp only [bumpedFields, Bool.false_eq_true, ↓reduceIte, List.mem_flatMap]
+    exact ⟨(some s, ts), hb, by simp [ht]⟩
+  · rw [hit_fields cfg _ rid e h, hsite]; exact (mem_fieldsOf hrec).1
+
+/-- 4, every site: once a purge of every site naming tag `t` has completed,
+no later lookup returns an entry of any site, built from `t`, whose versions
+were read before it. -/
+theorem freshness_network (cfg : Config) (evs₁ evs₂ : List Event)
+    (batch : List (Option String × List String)) (t : String) (ts : List String)
+    (hb : (none, ts) ∈ batch) (ht : t ∈ ts) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate batch false] ++ evs₂)) (.check rid)).2
+      = .hit e)
+    (hrec : t ∈ e.recorded) :
+    (exec cfg init evs₁).clock < e.stamp := by
+  refine freshness cfg evs₁ evs₂ batch false (.net t) ?_ rid e h ?_
+  · simp only [bumpedFields, Bool.false_eq_true, ↓reduceIte, List.mem_flatMap]
+    exact ⟨(none, ts), hb, by simp [ht]⟩
+  · rw [hit_fields cfg _ rid e h]; exact (mem_fieldsOf hrec).2
+
 /-! ## 5. No race -/
 
-/-- What a request's render and found entry hold of the purge counter. -/
-def PurgesAtMost (s : State) (rid P : Nat) : Prop :=
-  (∀ p, s.pending rid = some p → p.purges ≤ P) ∧ (∀ rd, s.reading rid = some rd → rd.purges ≤ P)
+/-- What a request's render and found entry hold of the purge counters, as
+`Q` of the counters read and the site. -/
+def AtMost (s : State) (rid : Nat) (Q : Nat × Nat → String → Prop) : Prop :=
+  (∀ p, s.pending rid = some p → Q p.purges p.req.site) ∧
+    (∀ rd, s.reading rid = some rd → Q rd.purges rd.req.site)
 
-theorem purgesAtMost_step (cfg : Config) (s : State) (ev : Event) (rid P : Nat)
-    (h : PurgesAtMost s rid P) (hev : ∀ r, ev ≠ .lookup rid r) :
-    PurgesAtMost (step cfg s ev).1 rid P := by
+theorem atMost_step (cfg : Config) (s : State) (ev : Event) (rid : Nat)
+    (Q : Nat × Nat → String → Prop)
+    (h : AtMost s rid Q) (hev : ∀ r, ev ≠ .lookup rid r) :
+    AtMost (step cfg s ev).1 rid Q := by
   obtain ⟨hp, hr⟩ := h
   have keep : ∀ s' : State, s'.pending rid = s.pending rid → s'.reading rid = s.reading rid →
-      PurgesAtMost s' rid P := by
+      AtMost s' rid Q := by
     intro s' h1 h2
     exact ⟨fun p h => hp p (h1 ▸ h), fun rd h => hr rd (h2 ▸ h)⟩
   cases ev with
@@ -1116,7 +1219,7 @@ theorem purgesAtMost_step (cfg : Config) (s : State) (ev : Event) (rid P : Nat)
       · exact keep _ rfl rfl
   | store rid' resp ep =>
     have hpend : ∀ s' : State, s'.pending = upd s.pending rid' none →
-        s'.reading = s.reading → PurgesAtMost s' rid P := by
+        s'.reading = s.reading → AtMost s' rid Q := by
       intro s' h1 h2
       refine ⟨fun p h => ?_, fun rd h => hr rd (h2 ▸ h)⟩
       rw [h1] at h
@@ -1136,63 +1239,77 @@ theorem purgesAtMost_step (cfg : Config) (s : State) (ev : Event) (rid P : Nat)
     split
     · exact keep _ rfl rfl
     · exact keep _ rfl rfl
-  | invalidate tags all => exact keep _ (by simp [step, tick]) (by simp [step, tick])
+  | invalidate batch all =>
+    exact keep _ (by simp [step, tick, bumpCounters]) (by simp [step, tick, bumpCounters])
   | expire k => exact keep _ rfl rfl
 
-theorem purgesAtMost_exec (cfg : Config) (s : State) (evs : List Event) (rid P : Nat)
-    (h : PurgesAtMost s rid P) (hev : ∀ ev ∈ evs, ∀ r, ev ≠ .lookup rid r) :
-    PurgesAtMost (exec cfg s evs) rid P := by
+theorem atMost_exec (cfg : Config) (s : State) (evs : List Event) (rid : Nat)
+    (Q : Nat × Nat → String → Prop)
+    (h : AtMost s rid Q) (hev : ∀ ev ∈ evs, ∀ r, ev ≠ .lookup rid r) :
+    AtMost (exec cfg s evs) rid Q := by
   induction evs generalizing s with
   | nil => exact h
   | cons ev evs ih =>
-    exact ih _ (purgesAtMost_step cfg s ev rid P h (hev ev (by simp)))
+    exact ih _ (atMost_step cfg s ev rid Q h (hev ev (by simp)))
       (fun e he => hev e (by simp [he]))
 
-/-- A store never succeeds when a purge happened since its render began. -/
+/-- A store never succeeds when a counter its page depends on moved since its
+render began. -/
 theorem store_refused_after_purge (cfg : Config) (s : State) (rid : Nat) (p : Pending)
-    (resp : Response) (ep : String) (hp : s.pending rid = some p) (hne : s.purges ≠ p.purges) :
+    (resp : Response) (ep : String) (hp : s.pending rid = some p)
+    (hne : countersOf s p.req.site ≠ p.purges) :
     (step cfg s (.store rid resp ep)).2 = .stored false := by
   simp only [step, hp]
   split
   · rfl
   · split
     · rfl
-    · simp_all
+    · simp_all [countersOf]
 
-/-- For any interleaving, a render that began before an invalidation which completes before its store never stores. -/
+/-- What the lookup of `r` by request `rid` leaves: every render and found entry
+of the request holds what `Q` asks, given that the state before did, and that
+the counters the lookup reads do. -/
+theorem atMost_lookup (cfg : Config) (s : State) (rid : Nat) (r : Request)
+    (Q : Nat × Nat → String → Prop) (h : AtMost s rid Q) (hq : Q (countersOf s r.site) r.site) :
+    AtMost (step cfg s (.lookup rid r)).1 rid Q := by
+  obtain ⟨hp, hr⟩ := h
+  simp only [step]
+  split
+  · exact ⟨hp, hr⟩
+  · split
+    · refine ⟨fun p h => ?_, hr⟩
+      simp only [tick, beginRender, upd_same, Option.some.injEq] at h
+      subst h; exact hq
+    · split
+      · refine ⟨fun p h => ?_, hr⟩
+        simp only [tick, beginRender, upd_same, Option.some.injEq] at h
+        subst h; exact hq
+      · refine ⟨hp, fun rd h => ?_⟩
+        simp only [tick, upd_same, Option.some.injEq] at h
+        subst h; exact hq
+
+/-- For any interleaving, a render that began before an invalidation reaching
+its page, which completes before its store, never stores. An invalidation
+reaches it when it raises the network's counter (a purge of every site, or of
+everything), whatever else the request did; or when it raises the counter of
+the request's own site, for a request that is new at its lookup (as every
+request of the Rust is: a request's render and found entry are its own). -/
 theorem no_race (cfg : Config) (evs₁ evs₂ evs₃ : List Event) (rid : Nat) (r : Request)
-    (resp : Response) (ep : String) (tags : List String) (all : Bool)
-    (hother : ∀ ev ∈ evs₂ ++ evs₃, ∀ r', ev ≠ .lookup rid r') :
-    (step cfg (exec cfg init (evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate tags all] ++ evs₃))
+    (resp : Response) (ep : String) (batch : List (Option String × List String)) (all : Bool)
+    (hother : ∀ ev ∈ evs₂ ++ evs₃, ∀ r', ev ≠ .lookup rid r')
+    (hreach : raises batch all none = true ∨
+      (raises batch all (some r.site) = true ∧
+        (exec cfg init evs₁).pending rid = none ∧ (exec cfg init evs₁).reading rid = none)) :
+    (step cfg (exec cfg init (evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate batch all] ++ evs₃))
       (.store rid resp ep)).2 = .stored false := by
   let s₀ := exec cfg init evs₁
-  let P := s₀.purges
   have hinv₀ : Inv cfg s₀ := inv_reachable cfg evs₁
-  -- The lookup left every render and found entry of the request at the
-  -- counter it read, or older.
-  have h₁ : PurgesAtMost (step cfg s₀ (.lookup rid r)).1 rid P := by
-    have hp := hinv₀.pending_ok rid
-    have hr := hinv₀.reading_ok rid
-    simp only [step]
-    split
-    · exact ⟨fun p h => (hp p h).2.2, fun rd h => (hr rd h).2.1⟩
-    · split
-      · refine ⟨fun p h => ?_, fun rd h => (hr rd h).2.1⟩
-        simp only [tick, beginRender, upd_same, Option.some.injEq] at h
-        subst h; exact Nat.le_refl _
-      · split
-        · refine ⟨fun p h => ?_, fun rd h => (hr rd h).2.1⟩
-          simp only [tick, beginRender, upd_same, Option.some.injEq] at h
-          subst h; exact Nat.le_refl _
-        · refine ⟨fun p h => (hp p h).2.2, fun rd h => ?_⟩
-          simp only [tick, upd_same, Option.some.injEq] at h
-          subst h; exact Nat.le_refl _
-  have hl : evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate tags all] ++ evs₃ =
-      evs₁ ++ ([.lookup rid r] ++ (evs₂ ++ [.invalidate tags all] ++ evs₃)) := by simp
+  have hl : evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate batch all] ++ evs₃ =
+      evs₁ ++ ([.lookup rid r] ++ (evs₂ ++ [.invalidate batch all] ++ evs₃)) := by simp
   rw [hl, exec_append, exec_append]
   have e1 : exec cfg (exec cfg init evs₁) [.lookup rid r] = (step cfg s₀ (.lookup rid r)).1 := rfl
   rw [e1]
-  have hrest : ∀ ev ∈ evs₂ ++ [.invalidate tags all] ++ evs₃, ∀ r', ev ≠ .lookup rid r' := by
+  have hrest : ∀ ev ∈ evs₂ ++ [.invalidate batch all] ++ evs₃, ∀ r', ev ≠ .lookup rid r' := by
     intro ev hev r' heq
     subst heq
     simp only [List.mem_append, List.mem_singleton] at hev
@@ -1200,17 +1317,156 @@ theorem no_race (cfg : Config) (evs₁ evs₂ evs₃ : List Event) (rid : Nat) (
     · exact hother _ (by simp [h]) r' rfl
     · cases h
     · exact hother _ (by simp [h]) r' rfl
-  have h₂ := purgesAtMost_exec cfg _ _ rid P h₁ hrest
-  have hgt : P < (exec cfg (step cfg s₀ (.lookup rid r)).1
-      (evs₂ ++ [.invalidate tags all] ++ evs₃)).purges :=
-    Nat.lt_of_le_of_lt (purges_step cfg s₀ (.lookup rid r))
-      (purges_exec_invalidate cfg _ (evs₂ ++ [.invalidate tags all] ++ evs₃) tags all (by simp))
-  generalize exec cfg (step cfg s₀ (.lookup rid r)).1 (evs₂ ++ [.invalidate tags all] ++ evs₃)
-    = S at h₂ hgt ⊢
-  cases hp : S.pending rid with
-  | none => simp [step, hp]
-  | some p =>
-    exact store_refused_after_purge cfg S rid p resp ep hp (by have := h₂.1 p hp; omega)
+  have hgt : ∀ c, raises batch all c = true → s₀.purges c < (exec cfg (step cfg s₀ (.lookup rid r)).1
+      (evs₂ ++ [.invalidate batch all] ++ evs₃)).purges c := fun c hc =>
+    Nat.lt_of_le_of_lt (purges_step cfg s₀ (.lookup rid r) c)
+      (purges_exec_invalidate cfg _ (evs₂ ++ [.invalidate batch all] ++ evs₃) batch all c hc
+        (by simp))
+  rcases hreach with hnet | ⟨hsite, hnp, hnr⟩
+  · -- The network's counter: every render of the request read it at most as it was.
+    let Q : Nat × Nat → String → Prop := fun pp _ => pp.2 ≤ s₀.purges none
+    have h₁ : AtMost (step cfg s₀ (.lookup rid r)).1 rid Q :=
+      atMost_lookup cfg s₀ rid r Q
+        ⟨fun p h => (hinv₀.pending_ok rid p h).2.2.2, fun rd h => (hinv₀.reading_ok rid rd h).2.1.2⟩
+        (Nat.le_refl _)
+    have h₂ := atMost_exec cfg _ _ rid Q h₁ hrest
+    have hg := hgt none hnet
+    generalize exec cfg (step cfg s₀ (.lookup rid r)).1 (evs₂ ++ [.invalidate batch all] ++ evs₃)
+      = S at h₂ hg ⊢
+    cases hp : S.pending rid with
+    | none => simp [step, hp]
+    | some p =>
+      refine store_refused_after_purge cfg S rid p resp ep hp ?_
+      have := h₂.1 p hp
+      intro heq
+      have h2 := congrArg Prod.snd heq
+      simp only [countersOf] at h2
+      simp only [Q] at this
+      omega
+  · -- The site's counter: the request's only render is of its own site.
+    let Q : Nat × Nat → String → Prop := fun pp σ => pp.1 ≤ s₀.purges (some r.site) ∧ σ = r.site
+    have h₁ : AtMost (step cfg s₀ (.lookup rid r)).1 rid Q :=
+      atMost_lookup cfg s₀ rid r Q
+        ⟨fun p h => (by simp [s₀, hnp] at h), fun rd h => (by simp [s₀, hnr] at h)⟩
+        ⟨Nat.le_refl _, rfl⟩
+    have h₂ := atMost_exec cfg _ _ rid Q h₁ hrest
+    have hg := hgt (some r.site) hsite
+    generalize exec cfg (step cfg s₀ (.lookup rid r)).1 (evs₂ ++ [.invalidate batch all] ++ evs₃)
+      = S at h₂ hg ⊢
+    cases hp : S.pending rid with
+    | none => simp [step, hp]
+    | some p =>
+      refine store_refused_after_purge cfg S rid p resp ep hp ?_
+      obtain ⟨hle, hs⟩ := h₂.1 p hp
+      intro heq
+      have h1 := congrArg Prod.fst heq
+      simp only [countersOf, hs] at h1
+      omega
+
+/-- An invalidation of everything reaches every render: the network's counter. -/
+theorem raises_all (batch : List (Option String × List String)) :
+    raises batch true none = true := by simp [raises]
+
+/-- A purge of site `s` naming a tag raises that site's counter. -/
+theorem raises_site {batch : List (Option String × List String)} {s : String}
+    {ts : List String} (hb : (some s, ts) ∈ batch) (hne : ts ≠ []) :
+    raises batch false (some s) = true := by
+  simp only [raises, Bool.false_eq_true, ↓reduceIte, List.any_eq_true, Bool.and_eq_true,
+    beq_iff_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff]
+  exact ⟨(some s, ts), hb, rfl, hne⟩
+
+/-- A purge of every site naming a tag raises the network's counter. -/
+theorem raises_network {batch : List (Option String × List String)}
+    {ts : List String} (hb : (none, ts) ∈ batch) (hne : ts ≠ []) :
+    raises batch false none = true := by
+  simp only [raises, Bool.false_eq_true, ↓reduceIte, List.any_eq_true, Bool.and_eq_true,
+    beq_iff_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff]
+  exact ⟨(none, ts), hb, rfl, hne⟩
+
+/-! ## Site isolation -/
+
+theorem foldl_bumpOne_versions_not_mem (ts : List Field) (s : State) (t : Field)
+    (h : t ∉ ts) : (ts.foldl bumpOne s).versions t = s.versions t := by
+  induction ts generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.mem_cons, not_or] at h
+    simp only [List.foldl_cons]
+    rw [ih _ h.2]
+    simp [bumpOne, upd_other _ _ h.1]
+
+theorem all_congr_mem {α : Type} (l : List α) (f g : α → Bool) (h : ∀ x ∈ l, f x = g x) :
+    l.all f = l.all g := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.all_cons]
+    rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
+
+theorem mem_zip_left {α β : Type} {l : List α} {m : List β} {x : α × β} (h : x ∈ l.zip m) :
+    x.1 ∈ l := by
+  induction l generalizing m with
+  | nil => simp at h
+  | cons a as ih =>
+    cases m with
+    | nil => simp at h
+    | cons b bs =>
+      simp only [List.zip_cons_cons, List.mem_cons] at h
+      rcases h with rfl | h
+      · simp
+      · exact List.mem_cons_of_mem _ (ih h)
+
+/-- The new theorem of B644: a purge of other sites alone (no purge of every
+site, not everything) leaves every entry of site `s` exactly as fresh as it
+was, and the purge counters a page of `s` depends on where they were, so a
+render of `s` in flight still stores. -/
+theorem site_isolation (cfg : Config) (st : State) (batch : List (Option String × List String))
+    (s : String) (hother : ∀ b ∈ batch, ∃ s', b.1 = some s' ∧ s' ≠ s) (e : Entry)
+    (hfields : ∀ f ∈ e.tags, (∃ t, f = .site s t) ∨ (∃ t, f = .net t)) :
+    fresh (step cfg st (.invalidate batch false)).1 e = fresh st e ∧
+      countersOf (step cfg st (.invalidate batch false)).1 s = countersOf st s := by
+  have hnot : ∀ f ∈ e.tags, f ∉ bumpedFields batch false := by
+    intro f hf hb
+    simp only [bumpedFields, Bool.false_eq_true, ↓reduceIte, List.mem_flatMap] at hb
+    obtain ⟨b, hbm, hfb⟩ := hb
+    obtain ⟨s', h1, h2⟩ := hother b hbm
+    rw [h1] at hfb
+    simp only [List.mem_map] at hfb
+    obtain ⟨t, -, rfl⟩ := hfb
+    rcases hfields _ hf with ⟨t', ht'⟩ | ⟨t', ht'⟩
+    · cases ht'; exact h2 rfl
+    · cases ht'
+  have hraise : ∀ c, c = some s ∨ c = none → raises batch false c = false := by
+    intro c hc
+    simp only [raises, Bool.false_eq_true, ↓reduceIte, List.any_eq_false, Bool.and_eq_true,
+      beq_iff_eq, not_and]
+    intro b hbm hbc
+    obtain ⟨s', h1, h2⟩ := hother b hbm
+    rcases hc with rfl | rfl
+    · rw [h1] at hbc; cases hbc; exact absurd rfl h2
+    · rw [h1] at hbc; cases hbc
+  constructor
+  · simp only [step, fresh, tick, bumpCounters, foldl_epoch]
+    congr 1
+    apply all_congr_mem
+    intro x hx
+    rw [foldl_bumpOne_versions_not_mem _ _ _ (hnot _ (mem_zip_left hx))]
+  · simp only [step, countersOf, tick, bumpCounters, foldl_purges,
+      hraise (some s) (Or.inl rfl), hraise none (Or.inr rfl)]
+    simp
+
+/-- `site_isolation` for what the cache holds: after any run, a purge of other
+sites alone leaves every stored entry of site `s` exactly as fresh as it was,
+and the counters of `s` where they were. -/
+theorem site_isolation_stored (cfg : Config) (evs : List Event)
+    (batch : List (Option String × List String)) (s : String)
+    (hother : ∀ b ∈ batch, ∃ s', b.1 = some s' ∧ s' ≠ s) (k : Bytes) (e : Entry)
+    (h : (exec cfg init evs).entries k = some e) (hs : e.site = s) :
+    fresh (step cfg (exec cfg init evs) (.invalidate batch false)).1 e =
+        fresh (exec cfg init evs) e ∧
+      countersOf (step cfg (exec cfg init evs) (.invalidate batch false)).1 s =
+        countersOf (exec cfg init evs) s :=
+  site_isolation cfg _ batch s hother e (hs ▸ (stored_fields cfg evs k e h).2)
 
 /-! ## 6. Clear everything -/
 
@@ -1229,7 +1485,7 @@ theorem clear_everywhere_misses (cfg : Config) (evs₁ between evs₂ : List Eve
   obtain ⟨rd, hrd, hre, -⟩ := hit_entry h
   have hsite := (hinv.reading_ok rid rd hrd).2.2.2.1
   rw [hre] at hsite
-  exact freshness cfg evs₁ _ [] true SITE (by simp [bumped]) rid e h hsite
+  exact freshness cfg evs₁ _ [] true (.net SITE) (by simp [bumpedFields]) rid e h hsite
 
 /-- After `clear_everywhere`, no entry stored, being stored, or found before it is ever served again. -/
 theorem clear_everywhere_stored_before (cfg : Config) (evs₁ between evs₂ : List Event)
@@ -1252,7 +1508,7 @@ theorem hitInput_prepare (cfg : Config) (r : Request) (e : Entry) :
 accepted as on the hit that serves the entry stored from it. -/
 theorem layer_hit_eq_miss (cfg : Config) (p : Pending) (resp : Response) (r : Request)
     (e : Entry) (hr : requestMayBeShared r.get_or_head r.has_session_cookie r.has_authorization)
-    (hg : storeGate cfg p resp = some (e.content_type, e.tags)) (hs : e.status = resp.status) :
+    (hg : storeGate cfg p resp = some (e.content_type, e.recorded)) (hs : e.status = resp.status) :
     EdgeCache.layer (edgeInput cfg p.req resp) = EdgeCache.layer (hitInput cfg r e) := by
   obtain ⟨-, hsh, hset, -, hv, hct, -, -, -, -⟩ := storeGate_some hg
   have hcc : (EdgeCache.prepare (edgeInput cfg p.req resp)).1 = [] := by
@@ -1279,8 +1535,8 @@ theorem hit_equals_miss (cfg : Config) (evs : List Event) (rid : Nat) (e : Entry
         evs = a ++ .store rid' resp ep :: b ∧
         (exec cfg init a).pending rid' = some p ∧ p.key = rd.key ∧
         (step cfg (exec cfg init a) (.store rid' resp ep)).2 = .stored true ∧
-        hitServed rd.req.head e = { missServed rd.req.head resp with recorded := e.tags } ∧
-        (∀ t, headerTags e.tags t ↔ headerTags resp.tags t) ∧
+        hitServed rd.req.head e = { missServed rd.req.head resp with recorded := e.recorded } ∧
+        (∀ t, headerTags e.recorded t ↔ headerTags resp.tags t) ∧
         EdgeCache.layer (edgeInput cfg p.req resp) = EdgeCache.layer (hitInput cfg rd.req e) := by
   obtain ⟨rd, hrd, hre, -⟩ := hit_entry h
   obtain ⟨hk, -, -⟩ := (inv_reachable cfg evs).reading_ok rid rd hrd

@@ -64,6 +64,7 @@ use sha2::{Digest, Sha256};
 use trovato_kernel::cache::page::{
     self, Lookup, LookupRead, MAX_BODY_BYTES, PageCache, PreparedStore, Read,
 };
+use trovato_kernel::edge_cache::PurgeScope;
 use trovato_kernel::edge_cache::tags::{self, SITE};
 use trovato_kernel::middleware::edge_cache::{
     CacheControlIfSetsCookie, LayerSettings, cache_layer_headers, page_cache_storable,
@@ -145,13 +146,20 @@ fn redis_url() -> String {
     }
 }
 
+/// The two sites a case's requests are of (`ReqSpec::tenant`).
+const SITES: [Uuid; 2] = [
+    DEFAULT_TENANT_ID,
+    Uuid::from_u128(0xB400_5000_0000_0000_0000_0000_0000_0001),
+];
+
 /// Delete the keys a case may have made: the entries under `keys`, the
-/// version hash and the purge counter. Nothing else in the database is
+/// version hash and the purge counters. Nothing else in the database is
 /// touched.
 async fn reset(conn: &mut MultiplexedConnection, keys: &BTreeSet<String>) {
     let _: () = redis::cmd("DEL")
         .arg(page::TAGS_KEY)
-        .arg(page::PURGES_KEY)
+        .arg(page::NETWORK_PURGES_KEY)
+        .arg(SITES.map(page::site_purges_key).to_vec())
         .arg(keys.iter().collect::<Vec<_>>())
         .query_async(conn)
         .await
@@ -311,11 +319,7 @@ impl ReqSpec {
     }
 
     fn tenant(&self) -> Uuid {
-        if self.other_tenant {
-            Uuid::from_u128(0xB400_5000_0000_0000_0000_0000_0000_0001)
-        } else {
-            DEFAULT_TENANT_ID
-        }
+        SITES[usize::from(self.other_tenant)]
     }
 
     fn method(&self) -> Method {
@@ -619,12 +623,14 @@ enum Step {
     Store(usize, RespSpec),
     /// A store decided earlier (picked by index) writes its entry.
     Commit(usize),
-    /// A write changes the data behind a tag.
-    Write(usize),
-    /// The drain applies every tag written since the last drain.
+    /// A write changes the data behind a tag, on one site (`Some`, an index
+    /// of [`SITES`]) or on every site (`None`).
+    Write(Option<usize>, usize),
+    /// The drain applies every tag written since the last drain, each in its
+    /// write's scope.
     Drain,
-    /// An explicit purge of some tags, or of everything.
-    Purge(u8, bool),
+    /// An explicit purge of some tags in a scope, or of everything.
+    Purge(Option<usize>, u8, bool),
     /// `clear_everywhere` begins: its first increment of `site`.
     Clear,
     /// A `clear_everywhere` begun earlier ends: its second increment.
@@ -633,15 +639,42 @@ enum Step {
     Expire(ReqSpec),
 }
 
+/// A write's scope: one of the two sites, or every site.
+fn scope() -> impl Strategy<Value = Option<usize>> {
+    prop_oneof![Just(None), Just(Some(0)), Just(Some(1))]
+}
+
+/// What a write in `scope` of `tag` changes, as the data and the field it is
+/// purged by are named: the tag's site form for a site, the tag for every
+/// site.
+fn data_key(scope: Option<usize>, tag: &str) -> String {
+    match scope {
+        Some(site) => tags::site_form(SITES[site], tag),
+        None => tag.to_string(),
+    }
+}
+
+/// `scope` as the drain names it, and as the oracle reads it.
+fn purge_scope(scope: Option<usize>) -> (PurgeScope, Value) {
+    match scope {
+        Some(site) => (
+            PurgeScope::Site(SITES[site]),
+            json!(SITES[site].to_string()),
+        ),
+        None => (PurgeScope::Network, Value::Null),
+    }
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         8 => req_spec().prop_map(Step::Lookup),
         8 => any::<usize>().prop_map(Step::Check),
         5 => (any::<usize>(), resp_spec()).prop_map(|(i, r)| Step::Store(i, r)),
         8 => any::<usize>().prop_map(Step::Commit),
-        2 => (0..4usize).prop_map(Step::Write),
+        2 => (scope(), 0..4usize).prop_map(|(s, t)| Step::Write(s, t)),
         2 => Just(Step::Drain),
-        1 => (any::<u8>(), prop::bool::weighted(0.2)).prop_map(|(t, a)| Step::Purge(t, a)),
+        1 => (scope(), any::<u8>(), prop::bool::weighted(0.2))
+            .prop_map(|(s, t, a)| Step::Purge(s, t, a)),
         1 => Just(Step::Clear),
         1 => Just(Step::ClearEnd),
         1 => req_spec().prop_map(Step::Expire),
@@ -674,7 +707,7 @@ struct Render<'k> {
     rid: usize,
     spec: ReqSpec,
     key: &'k str,
-    purges: u64,
+    purges: page::Purges,
     /// The data version of each tag when the render began.
     snapshot: BTreeMap<String, u64>,
 }
@@ -878,7 +911,7 @@ async fn run_case(
     let mut answers: Vec<Value> = Vec::new();
     let mut data: BTreeMap<String, u64> = BTreeMap::new();
     // Tags written whose purge has not completed.
-    let mut unpurged: BTreeSet<String> = BTreeSet::new();
+    let mut unpurged: BTreeSet<(Option<usize>, String)> = BTreeSet::new();
     let mut found: Vec<Found<'_>> = Vec::new();
     let mut renders: Vec<Render<'_>> = Vec::new();
     let mut writing: Vec<Writing<'_>> = Vec::new();
@@ -899,7 +932,7 @@ async fn run_case(
                     answers.push(json!({"kind": "bypass", "key": Value::Null}));
                     continue;
                 };
-                match cache.read(key).await {
+                match cache.read(key, spec.tenant()).await {
                     Read::Found(read) => {
                         found.push(Found {
                             rid,
@@ -940,6 +973,10 @@ async fn run_case(
                 match read.check().await {
                     Lookup::Hit(entry) => {
                         counts.hits += 1;
+                        let unpurged: BTreeSet<String> = unpurged
+                            .iter()
+                            .map(|(scope, tag)| data_key(*scope, tag))
+                            .collect();
                         check_hit(&spec, page.as_deref(), &entry, &data, &unpurged, &settings)
                             .await?;
                         answers.push(json!({
@@ -950,7 +987,9 @@ async fn run_case(
                                 "content_language": entry.content_language,
                                 "body_len": entry.body.len(),
                                 "body_head": entry.body.chars().take(64).collect::<String>(),
-                                "pairs": sorted_pairs(&entry.tags, &entry.versions),
+                                "pairs": sorted_pairs(&entry.fields, &entry.versions),
+                                "recorded": entry.tags,
+                                "site": spec.tenant().to_string(),
                                 "map": entry.map,
                             }
                         }));
@@ -977,7 +1016,8 @@ async fn run_case(
                 }
                 let render = renders.remove(pick % renders.len());
                 let tags = resp.tags();
-                let prefix = snapshot_body(render.rid, &tags, &render.snapshot);
+                let prefix =
+                    snapshot_body(render.rid, render.spec.tenant(), &tags, &render.snapshot);
                 let (body, pad) = resp.body(&prefix);
                 events.push(json!({
                     "op": "store", "rid": render.rid, "response": resp.model(&body, pad),
@@ -1016,6 +1056,7 @@ async fn run_case(
                         cache
                             .prepare_store(
                                 render.key,
+                                render.spec.tenant(),
                                 render.purges,
                                 page.status,
                                 &page.content_type,
@@ -1057,40 +1098,43 @@ async fn run_case(
                 pages.insert(w.key, w.page);
                 answers.push(json!({"kind": "done"}));
             }
-            Step::Write(tag) => {
+            Step::Write(scope, tag) => {
                 let tag = TAGS[*tag].to_string();
-                *data.entry(tag.clone()).or_default() += 1;
-                unpurged.insert(tag);
+                *data.entry(data_key(*scope, &tag)).or_default() += 1;
+                unpurged.insert((*scope, tag));
             }
             Step::Drain => {
                 if unpurged.is_empty() {
                     continue;
                 }
-                let tags: Vec<String> = std::mem::take(&mut unpurged).into_iter().collect();
-                events.push(json!({"op": "invalidate", "tags": tags, "all": false}));
-                page::invalidate(redis, &tags, false)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let written = std::mem::take(&mut unpurged);
+                let mut batch: Vec<(Option<usize>, Vec<String>)> = Vec::new();
+                for (scope, tag) in written {
+                    match batch.iter_mut().find(|(s, _)| *s == scope) {
+                        Some((_, tags)) => tags.push(tag),
+                        None => batch.push((scope, vec![tag])),
+                    }
+                }
+                invalidate_batch(redis, &mut events, &batch, false).await?;
                 answers.push(json!({"kind": "done"}));
             }
-            Step::Purge(bits, all) => {
+            Step::Purge(scope, bits, all) => {
                 let tags: Vec<String> = TAGS
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| bits & (1 << i) != 0)
                     .map(|(_, t)| (*t).to_string())
                     .collect();
-                if *all || tags.is_empty() {
+                if *all {
                     unpurged.clear();
                 } else {
-                    for t in &tags {
-                        unpurged.remove(t);
-                    }
+                    // What this purge completes: each write of a named tag
+                    // in its scope, and for every site's purge every site's.
+                    unpurged.retain(|(written, tag)| {
+                        !(tags.contains(tag) && (scope.is_none() || written == scope))
+                    });
                 }
-                events.push(json!({"op": "invalidate", "tags": tags, "all": all}));
-                page::invalidate(redis, &tags, *all)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                invalidate_batch(redis, &mut events, &[(*scope, tags)], *all).await?;
                 answers.push(json!({"kind": "done"}));
             }
             Step::Clear | Step::ClearEnd => {
@@ -1103,8 +1147,8 @@ async fn run_case(
                     open_clears += 1;
                 }
                 unpurged.clear();
-                events.push(json!({"op": "invalidate", "tags": [], "all": true}));
-                page::invalidate(redis, &[], true)
+                events.push(json!({"op": "invalidate", "batch": [], "all": true}));
+                page::invalidate(redis, &page::Purge::everything())
                     .await
                     .map_err(|e| e.to_string())?;
                 answers.push(json!({"kind": "done"}));
@@ -1127,13 +1171,44 @@ async fn run_case(
     Ok((events, answers))
 }
 
+/// Apply `batch` (tags in a scope) and, with `all`, everything, as the drain
+/// does (`edge_cache::page_purge_of`, then `cache::page::invalidate`), and
+/// tell the oracle the same.
+async fn invalidate_batch(
+    redis: &redis::Client,
+    events: &mut Vec<Value>,
+    batch: &[(Option<usize>, Vec<String>)],
+    all: bool,
+) -> Result<(), String> {
+    let scoped: Vec<(PurgeScope, Vec<String>)> = batch
+        .iter()
+        .map(|(scope, tags)| (purge_scope(*scope).0, tags.clone()))
+        .collect();
+    let model: Vec<Value> = batch
+        .iter()
+        .map(|(scope, tags)| json!({"site": purge_scope(*scope).1, "tags": tags}))
+        .collect();
+    events.push(json!({"op": "invalidate", "batch": model, "all": all}));
+    let purge = trovato_kernel::edge_cache::page_purge_of(&scoped, all);
+    page::invalidate(redis, &purge)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The body's start: which render, and the data version of each tag it
-/// recorded, as the render read them.
-fn snapshot_body(rid: usize, tags: &[String], snapshot: &BTreeMap<String, u64>) -> String {
+/// recorded as the render of a page of `site` read them: the tag's data on
+/// its site and on every site.
+fn snapshot_body(
+    rid: usize,
+    site: Uuid,
+    tags: &[String],
+    snapshot: &BTreeMap<String, u64>,
+) -> String {
     let versions: Vec<String> = tags
         .iter()
         .filter(|t| TAGS.contains(&t.as_str()))
-        .map(|t| format!("{t}={}", snapshot.get(t).copied().unwrap_or(0)))
+        .flat_map(|t| [tags::site_form(site, t), t.clone()])
+        .map(|k| format!("{k}={}", snapshot.get(&k).copied().unwrap_or(0)))
         .collect();
     format!("<p>r{rid} {}</p>", versions.join(" "))
 }
@@ -1177,6 +1252,12 @@ fn normalize(lean: &Value) -> Result<Vec<Value>, String> {
                 obj.remove("tags");
                 obj.remove("versions");
                 obj.insert("pairs".into(), json!(sorted_pairs(&tags, &versions)));
+                // The recorded tags, in the Rust's order (a set's).
+                let mut recorded: Vec<String> =
+                    serde_json::from_value(entry["recorded"].clone()).unwrap_or_default();
+                recorded.sort();
+                recorded.dedup();
+                entry["recorded"] = json!(recorded);
             }
             o
         })

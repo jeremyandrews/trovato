@@ -374,10 +374,24 @@ the lookup (`PageCache::read`: the entry and the purge counter; then
 delete of a stale entry), the store gate
 (`storable`, which `store_after_render` calls with what the edge cache layer's
 `prepare_headers` gathered), the store (`PageCache::prepare_store`: `HSETNX`
-of the epoch, the purge counter and the versions read in one transaction;
-then `PreparedStore::commit`: the `SET`), and the invalidation (`cache::page::invalidate`, one `HINCRBY` a tag
-and one `INCR` of `page:v1:purges` in one transaction), which the purge drain
+of the epoch, the purge counters and the versions read in one transaction;
+then `PreparedStore::commit`: the `SET`), and the invalidation (`cache::page::invalidate`, one `HINCRBY` a field
+and one `INCR` of each purge counter it raises, in one transaction), which the purge drain
 calls and `cache::clear_everywhere` calls twice (`clearEverywhere`).
+
+Since B644 every tag is scoped to its site. A page of a site is checked
+against each tag it was built from twice (`fieldsOf`, the Rust
+`cache::page::entry_fields`): in the site's form (`Field.site`, the field
+`<site>/<tag>`), which a purge of that site raises, and as it is
+(`Field.net`), which a purge of every site raises. The purge counters are
+scoped the same way: one per site (`page:v2:purges:<site>`) and one for every
+site (`page:v2:purges:net`); a lookup and a store read the pair its site
+depends on (`countersOf`). An invalidation is the drain's batch as
+`edge_cache::Pending` builds it: each element the tags of a purge of one site
+or of every site, or everything (`all`). It raises the fields of each tag in
+the form of its purge, the counter of each site a purge names a tag of, and
+the network's counter when a purge of every site names one or everything is
+purged.
 
 The shareability rule is not restated: `Trovato/EdgeCache.lean` names its two
 halves (`requestMayBeShared`, `DecisionInput.couldBeShared`,
@@ -388,7 +402,7 @@ The page cache model reads the response through `EdgeCache.decisionInput` and
 `EdgeCache.prepare`, the same functions the B400h theorems are about.
 
 Redis is its keys: the entries, the version hash with its epoch field, and the
-purge counter. Each Redis call the Rust makes is one atomic step, as Redis runs
+purge counters. Each Redis call the Rust makes is one atomic step, as Redis runs
 it. A request is up to five steps other requests may come between: its
 lookup (the entry and the purge counter; with no entry its render begins,
 holding the counter it read), its check (the versions: a hit, or the render
@@ -421,23 +435,40 @@ Redis (the invariant `Inv` holds of every state a run reaches, `inv_reachable`):
    eight big endian bytes, proven injective), and so different keys given
    that SHA 256 has no collision between those two encodings, a hypothesis
    of the theorem about those two inputs alone, not an axiom.
-4. **Freshness** (`freshness`, `freshness_stored_before`). Once an
-   invalidation of tag `t` has completed, no later check returns an entry that
-   carries `t` and was stored, decided and not yet written, or found by a
-   lookup, before it.
+4. **Freshness** (`freshness`, `freshness_stored_before`, `freshness_site`,
+   `freshness_network`). Once an invalidation of field `f` has completed, no
+   later check returns an entry that carries `f` and was stored, decided and
+   not yet written, or found by a lookup, before it. Per site: once a purge of
+   site `s` naming tag `t` has completed, no later check returns an entry of
+   `s` built from `t` whose versions were read before it; once a purge of
+   every site naming `t` has, no entry of any site built from `t`
+   (`hit_fields`, `stored_fields`: every entry's fields are its recorded tags
+   in both forms of its own site).
 5. **No race** (`no_race`). For any interleaving, a render whose lookup came
-   before an invalidation which completes before its store never stores,
-   whether the render began at the lookup or at its check; with theorem 4,
-   no entry outlives a purge of a tag it carries.
+   before an invalidation reaching its page, which completes before its
+   store, never stores, whether the render began at the lookup or at its
+   check. An invalidation reaches it when it raises the network's counter (a
+   purge of every site, or of everything), whatever else the request did; or
+   when it raises the counter of the request's own site, for a request that is
+   new at its lookup, as every request of the Rust is. With theorem 4, no
+   entry outlives a purge of a tag it carries, of its site or of every site.
 6. **Clear everything** (`clear_everywhere_misses`,
    `clear_everywhere_stored_before`). After `clear_everywhere`, every entry
-   stored before it is a miss: every entry carries `site`, which it increments.
+   stored before it is a miss: every entry carries `site` as it is, which it
+   increments.
+8. **Site isolation** (`site_isolation`, `site_isolation_stored`, B644). An
+   invalidation whose purges name only sites other than `s` (no purge of every
+   site, not everything) leaves every entry of `s` exactly as fresh as it was,
+   and the counters a page of `s` depends on where they were, so a render of
+   `s` in flight still stores. A write on one site empties that site's pages
+   and no other's.
 7. **Hit equals miss** (`hit_equals_miss`, `present_hist`,
    `layer_hit_eq_miss`). A hit names the store step of the run that made its
    entry, which answered `stored true`; it serves that response's status,
    content type, content language and body (none for a `HEAD`, as on a miss:
    `hitServed`, `missServed`) and records the stored tags, which name the
-   same tag header as the tags the miss recorded, so the edge cache layer
+   same tag header as the tags the miss recorded (the entry's recorded
+   tags, not its fields), so the edge cache layer
    leaves the same `Cache-Control`, `Vary` and tag header as on the miss that
    stored it.
 
@@ -461,42 +492,43 @@ The stated assumptions:
   `HMGET` and its delete are three steps of the model, and the store's
   transaction and its `SET` two, with any step of another request between
   them.
-- Redis keeps `page:v1:tags` and `page:v1:purges`, which carry no time to
+- Redis keeps `page:v2:tags` and the purge counters, which carry no time to
   live. The epoch makes every entry miss if the version hash is lost; losing
-  the purge counter is not modeled.
+  a purge counter is not modeled.
+- A field's name is injective on what the kernel records: no site id
+  contains `/` (they are UUIDs), and no recorded tag has the form
+  `<site id>/<rest>`, so `<site>/<tag>` names one site's tag and a bare tag
+  names no site's. The model keys versions by the structured `Field`.
+- A write's purge is scoped to the site it is made on
+  (`edge_cache::PurgeScope::current`), to the site of what it wrote, or to
+  every site (a network setting, a network plugin variable, a shared plugin
+  table, a write made outside any site's scope); purging every site is the
+  fallback wherever the site cannot be known.
 - The settings, the asset and map versions in the key and the reading of
   `Content-Type` as HTML are the same on the miss and the hit (one server, one
   build). The layers between the edge cache layer and the lookup add no
   `Set-Cookie`, `Cache-Control` or `Vary` to a hit (theorem 7).
 - Theorem 4 is about invalidations. A write invalidates a page only when it
-  records a purge tag, which the drain applies about a second later; the
-  writes that change what an anonymous page shows and record no purge are
-  listed in `docs/deployment/cdn.md`, "Page cache", and stay stale until
-  `PAGE_CACHE_TTL` ends: a user's display name, profile or status
-  (`services/user.rs`, `update`); a plugin variable and the plugin settings
-  form (`plugin.*` site settings); enabling, disabling or uninstalling a
-  plugin network wide from the admin (`plugin/lifecycle.rs`); a plugin's
-  writes to its own tables (`host/db.rs`); a URL alias created, changed or
-  deleted from the alias admin (`services/url_alias.rs`: the key is the
-  address asked for, before the alias resolves); a file uploaded or stored
-  (`file/service.rs`); the runtime state settings (`installed`,
-  `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`,
-  `file_store`); and the command line writes that end without clearing the
-  page cache or draining, `trovato stage publish` and `trovato stage undo`
-  (which record a purge of everything that no drain in that process applies),
-  `trovato item revision-delete`, and the repairs `trovato aggregates
-  rebuild` (the comment counts a listing shows), `trovato references rebuild`
-  (the reference index) and `trovato search rebuild` (its cron run records no
-  purge; search pages carry `items`). Interface translations (`trovato locale
-  import`) and the other command line writes that change site data clear the
-  page cache through `clear_everywhere` but send no CDN purge.
+  records a purge, which the drain applies about a second later, and a clean
+  stop applies in a last drain at shutdown. Since B644 every write the kernel
+  makes that changes what an anonymous page shows records one (a table of
+  them, with the test of each, is in `docs/deployment/cdn.md`, "What a write
+  purges"); `crates/kernel/tests/page_cache_purge_test.rs` guards the rows, and a new write
+  path to a table public pages read fails a test until it purges or is
+  reviewed. What stays stale until `PAGE_CACHE_TTL` ends: output built from
+  the clock with no write behind it (the `date_relative` look, the gather
+  filters `CurrentTime` and `CurrentDate`, the profile's "member for"); the
+  purges recorded in the last second before a crash or a kill; and writes made
+  outside the kernel (SQL run by hand).
 
 ### How it is held to the Rust
 
 `trovato_spec --page-cache` reads one run per line (the settings and its
 steps) and writes the answer of every step, each lookup's with the key's pre
 hash encoding. `crates/kernel/tests/page_cache_lean_differential_test.rs`
-generates runs of lookups, checks, stores, commits, writes, drains, purges,
+generates runs of lookups, checks, stores, commits, writes, drains, purges
+(batches of purges of one site, of every site and of everything, as the
+drain builds them, over requests of more than one site),
 clears (each half its own step) and expiries, so other requests' steps fall
 between a lookup and its check and between a store and its `SET`;
 requests with methods, `Cookie` lines (the session cookie sometimes in a second

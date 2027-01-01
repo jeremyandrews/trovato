@@ -46,13 +46,15 @@ def requestFromJson (j : Json) : Except String Request := do
   let str (f : String) : Except String String := do fromJson? (← j.getObjVal? f)
   let host : Option String ← fromJson? (j.getObjValD "host")
   let requested : Option String ← fromJson? (j.getObjValD "requested")
+  let tenant ← str "tenant"
   return {
     get_or_head := ← bool "get_or_head"
     head := ← bool "head"
     has_session_cookie := ← bool "has_session_cookie"
     has_authorization := ← bool "has_authorization"
     host := host.map bytesOf
-    tenant := bytesOf (← str "tenant")
+    tenant := bytesOf tenant
+    site := tenant
     tenant_from_header := ← bool "tenant_from_header"
     https := ← bool "https"
     requested := requested.map bytesOf
@@ -100,9 +102,13 @@ def eventFromJson (j : Json) : Except String Event := do
   | "evict" => return .evict (← rid)
   | "commit" => return .commit (← rid)
   | "invalidate" =>
-    let tags : Array String ← fromJson? (← j.getObjVal? "tags")
+    let batch : Array Json ← fromJson? (← j.getObjVal? "batch")
+    let batch ← batch.toList.mapM fun b => do
+      let site : Option String ← fromJson? (b.getObjValD "site")
+      let tags : Array String ← fromJson? (← b.getObjVal? "tags")
+      return (site, tags.toList)
     let all : Bool ← fromJson? (← j.getObjVal? "all")
-    return .invalidate tags.toList all
+    return .invalidate batch all
   | "expire" =>
     let r ← requestFromJson (← j.getObjVal? "request")
     return .expire ((lookupKey r).getD [])
@@ -116,8 +122,10 @@ def entryToJson (e : Entry) : Json :=
     ("content_language", toJson e.content_language),
     ("body_len", toJson e.body.utf8ByteSize),
     ("body_head", toJson (e.body.take 64).copy),
-    ("tags", toJson e.tags),
+    ("tags", toJson (e.tags.map fieldString)),
     ("versions", toJson e.versions),
+    ("recorded", toJson e.recorded),
+    ("site", toJson e.site),
     ("map", toJson e.map)]
 
 /-- Encode one answer; a lookup's carries its key. -/

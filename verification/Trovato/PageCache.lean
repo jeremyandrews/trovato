@@ -11,9 +11,15 @@ the request gate and the key (`lookup_key`, `entry_key`), the lookup
 (`cache::page::invalidate`, which the purge drain and
 `cache::clear_everywhere` call).
 
-Redis is modeled as its keys: the entries, the version hash `page:v1:tags`
-(a tag missing from it is version 0) with its epoch field, and the purge
-counter `page:v1:purges`. Each Redis call the Rust makes is one atomic step
+Redis is modeled as its keys: the entries, the version hash `page:v2:tags`
+(a field missing from it is version 0) with its epoch field, and the purge
+counters, one per site (`page:v2:purges:<site>`) and one for every site
+(`page:v2:purges:net`). Since B644 every tag is scoped to its site: a page of
+a site is checked against each tag it was built from in the site's form
+(`Field.site`), which a purge of that site raises, and as it is
+(`Field.net`), which a purge of every site raises; an invalidation is the
+drain's batch of purges, each of one site or of every site, and raises the
+counter of each site it names and the network's when it names every site. Each Redis call the Rust makes is one atomic step
 here, as Redis runs it (a `MULTI` pipeline or one command). A request is
 split into the steps other requests may interleave with: its lookup (the
 entry and the purge counter, `PageCache::read`, which begins the render
@@ -62,6 +68,25 @@ def MAX_QUERY_BYTES : Nat := 1024
 def MAX_TAGS : Nat := 256
 /-- `edge_cache::tags::SITE`: the tag every stored page carries. -/
 def SITE : String := "site"
+
+/-- A field of the version hash: a tag in its network form, or in the form
+of one site (`edge_cache::tags::site_form`). -/
+inductive Field where
+  /-- The tag as it is: what a purge of every site raises. -/
+  | net (t : String)
+  /-- The tag of the site `s`: what a purge of that site raises. -/
+  | site (s t : String)
+  deriving DecidableEq, Repr
+
+/-- The field's name in the hash: the tag, or `<site>/<tag>`. -/
+def fieldString : Field → String
+  | .net t => t
+  | .site s t => s ++ "/" ++ t
+
+/-- `cache::page::entry_fields`: each tag of a page of `site` in its site
+form and as it is. -/
+def fieldsOf (site : String) (tags : List String) : List Field :=
+  tags.flatMap (fun t => [.site site t, .net t])
 
 /-! ## Bytes and the key -/
 
@@ -113,6 +138,9 @@ structure Request where
   host : Option Bytes
   /-- The tenant's id, as `Uuid::to_string` writes it. -/
   tenant : Bytes
+  /-- The same id as a string: the site its page's fields and purge counter
+  are scoped to (`middleware::page_cache::request_site`). -/
+  site : String
   /-- The tenant is not the default one and `X-Tenant-Id` chose it. -/
   tenant_from_header : Bool
   /-- The scheme, as `forwarded_https` resolves it. -/
@@ -209,7 +237,12 @@ structure Entry where
   content_type : String
   content_language : Option String
   body : String
-  tags : List String
+  /-- The fields checked (the Rust `Entry.fields`). -/
+  tags : List Field
+  /-- The tags the render recorded, replayed on a hit (the Rust `Entry.tags`). -/
+  recorded : List String
+  /-- The site the page is of. -/
+  site : String
   versions : List Nat
   epoch : String
   map : Bool
@@ -220,8 +253,8 @@ structure Entry where
 /-- `PendingStore`: a render begun by a miss. -/
 structure Pending where
   key : Bytes
-  /-- The purge counter read with the lookup. -/
-  purges : Nat
+  /-- The purge counters read with the lookup: the site's and the network's. -/
+  purges : Nat × Nat
   head : Bool
   /-- Ghost: the request. -/
   req : Request
@@ -230,8 +263,8 @@ structure Pending where
 structure Reading where
   key : Bytes
   entry : Entry
-  /-- The purge counter read with the entry. -/
-  purges : Nat
+  /-- The purge counters read with the entry: the site's and the network's. -/
+  purges : Nat × Nat
   /-- Ghost: the request. -/
   req : Request
 
@@ -239,12 +272,13 @@ structure Reading where
 structure State where
   /-- The entries, by key. -/
   entries : Bytes → Option Entry
-  /-- `page:v1:tags`: each tag's version (missing is 0). -/
-  versions : String → Nat
-  /-- The epoch field of `page:v1:tags`. -/
+  /-- `page:v2:tags`: each field's version (missing is 0). -/
+  versions : Field → Nat
+  /-- The epoch field of `page:v2:tags`. -/
   epoch : Option String
-  /-- `page:v1:purges`. -/
-  purges : Nat
+  /-- The purge counters: `some s` is `page:v2:purges:<s>`, `none` is
+  `page:v2:purges:net`. -/
+  purges : Option String → Nat
   /-- The entry each request's lookup found and has not yet checked. -/
   reading : Nat → Option Reading
   /-- The stale entry each request's check found and has not yet deleted. -/
@@ -255,12 +289,12 @@ structure State where
   writing : Nat → Option (Bytes × Entry)
   /-- Ghost: the number of the next step. -/
   clock : Nat
-  /-- Ghost: the step that last invalidated each tag (0: none did). -/
-  lastBump : String → Nat
+  /-- Ghost: the step that last invalidated each field (0: none did). -/
+  lastBump : Field → Nat
 
 /-- An empty Redis. -/
 def init : State :=
-  { entries := fun _ => none, versions := fun _ => 0, epoch := none, purges := 0,
+  { entries := fun _ => none, versions := fun _ => 0, epoch := none, purges := fun _ => 0,
     reading := fun _ => none, stale := fun _ => none, pending := fun _ => none,
     writing := fun _ => none, clock := 1, lastBump := fun _ => 0 }
 
@@ -286,9 +320,11 @@ inductive Event where
   | store (rid : Nat) (resp : Response) (epoch : String)
   /-- The store's `SET`. -/
   | commit (rid : Nat)
-  /-- `cache::page::invalidate tags all`: the drain, or one half of
-  `clear_everywhere`. -/
-  | invalidate (tags : List String) (all : Bool)
+  /-- `cache::page::invalidate`: the drain's batch, as `edge_cache::Pending`
+  builds it (each element the tags of one site's purge, `some s`, or of a
+  purge of every site, `none`), or everything (`all`), which one half of
+  `clear_everywhere` is. -/
+  | invalidate (batch : List (Option String × List String)) (all : Bool)
   /-- An entry's time to live ends. -/
   | expire (key : Bytes)
 
@@ -317,9 +353,13 @@ def fresh (s : State) (e : Entry) : Bool :=
 /-- The entry as Redis holds it: everything but the ghost. -/
 def Entry.stored (e : Entry) : Entry := { e with stamp := 0 }
 
-/-- Begin a render: the pending key and the purge counter read with the
+/-- The purge counters a page of `site` depends on, as the lookup and the
+store read them: the site's and the network's. -/
+def countersOf (s : State) (site : String) : Nat × Nat := (s.purges (some site), s.purges none)
+
+/-- Begin a render: the pending key and the purge counters read with the
 lookup. -/
-def beginRender (s : State) (rid : Nat) (k : Bytes) (r : Request) (purges : Nat) : State :=
+def beginRender (s : State) (rid : Nat) (k : Bytes) (r : Request) (purges : Nat × Nat) : State :=
   { s with pending := upd s.pending rid (some { key := k, purges := purges, head := r.head, req := r }) }
 
 /-- The tags a stored page carries: those the render recorded, and `site`. -/
@@ -341,13 +381,26 @@ def storeGate (cfg : Config) (p : Pending) (resp : Response) : Option (String ×
       else if resp.body_utf8 = false then none
       else some (ct, pageTags resp.tags)
 
-/-- The tags `invalidate` adds one to: `site` for everything (or no tags),
-the tags otherwise. -/
-def bumped (tags : List String) (all : Bool) : List String :=
-  if all || tags.isEmpty then [SITE] else tags
+/-- The fields `invalidate` adds one to: `site` as it is for everything, each
+tag in the form of its purge's scope otherwise. -/
+def bumpedFields (batch : List (Option String × List String)) (all : Bool) : List Field :=
+  if all then [.net SITE]
+  else batch.flatMap (fun b => match b.1 with
+    | some s => b.2.map (Field.site s)
+    | none => b.2.map Field.net)
+
+/-- Whether `invalidate` raises the counter `c`: the network's for
+everything; otherwise a site's when a purge of that site names a tag, and the
+network's when a purge of every site does. -/
+def raises (batch : List (Option String × List String)) (all : Bool) (c : Option String) : Bool :=
+  if all then c == none else batch.any (fun b => b.1 == c && !b.2.isEmpty)
+
+/-- One `INCR` of each counter the batch raises. -/
+def bumpCounters (s : State) (batch : List (Option String × List String)) (all : Bool) : State :=
+  { s with purges := fun c => if raises batch all c then s.purges c + 1 else s.purges c }
 
 /-- One `HINCRBY`. -/
-def bumpOne (s : State) (t : String) : State :=
+def bumpOne (s : State) (t : Field) : State :=
   { s with versions := upd s.versions t (s.versions t + 1), lastBump := upd s.lastBump t s.clock }
 
 /-- The next step's number. -/
@@ -360,13 +413,13 @@ def step (cfg : Config) (s : State) : Event → State × Output
     | none => (tick s, .bypass)
     | some k =>
       match s.entries k with
-      | none => (tick (beginRender s rid k r s.purges), .miss)
+      | none => (tick (beginRender s rid k r (countersOf s r.site)), .miss)
       | some e =>
         -- An entry that cannot be checked is a miss before the version read.
         if e.tags = [] ∨ e.tags.length ≠ e.versions.length then
-          (tick (beginRender s rid k r s.purges), .miss)
+          (tick (beginRender s rid k r (countersOf s r.site)), .miss)
         else
-          let rd : Reading := { key := k, entry := e, purges := s.purges, req := r }
+          let rd : Reading := { key := k, entry := e, purges := countersOf s r.site, req := r }
           (tick { s with reading := upd s.reading rid (some rd) }, .found)
   | .check rid =>
     match s.reading rid with
@@ -400,12 +453,14 @@ def step (cfg : Config) (s : State) : Event → State × Output
         else
           let epoch := s.epoch.getD ep
           let s := { s with epoch := some epoch }
-          if s.purges ≠ p.purges then (tick s, .stored false)
+          if countersOf s p.req.site ≠ p.purges then (tick s, .stored false)
           else
+            let fields := fieldsOf p.req.site tags
             let e : Entry :=
               { status := resp.status, content_type := ct,
-                content_language := resp.content_language, body := resp.body, tags := tags,
-                versions := tags.map s.versions, epoch := epoch, map := resp.map,
+                content_language := resp.content_language, body := resp.body, tags := fields,
+                recorded := tags, site := p.req.site,
+                versions := fields.map s.versions, epoch := epoch, map := resp.map,
                 stamp := s.clock }
             (tick { s with writing := upd s.writing rid (some (p.key, e)) }, .stored true)
   | .commit rid =>
@@ -413,8 +468,8 @@ def step (cfg : Config) (s : State) : Event → State × Output
     | none => (tick s, .done)
     | some (k, e) =>
       (tick { s with entries := upd s.entries k (some e), writing := upd s.writing rid none }, .done)
-  | .invalidate tags all =>
-    (tick { (bumped tags all).foldl bumpOne s with purges := s.purges + 1 }, .done)
+  | .invalidate batch all =>
+    (tick (bumpCounters ((bumpedFields batch all).foldl bumpOne s) batch all), .done)
   | .expire k => (tick { s with entries := upd s.entries k none }, .done)
 
 /-- The state after a run. -/
@@ -470,7 +525,7 @@ language and body, none for a `HEAD`, and the stored tags it records. -/
 def hitServed (head : Bool) (e : Entry) : Served :=
   { status := e.status, content_type := some e.content_type,
     content_language := e.content_language, body := if head then "" else e.body,
-    recorded := e.tags }
+    recorded := e.recorded }
 
 /-- What a miss serves of the response it rendered. -/
 def missServed (head : Bool) (resp : Response) : Served :=

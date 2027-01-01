@@ -170,6 +170,33 @@ impl Pending {
     }
 }
 
+/// The page cache's share of `pending`: what [`crate::cache::page::invalidate`]
+/// applies.
+fn page_purge(pending: &Pending) -> crate::cache::page::Purge {
+    crate::cache::page::Purge {
+        tags: pending.tags.iter().cloned().collect(),
+        sites: pending.sites.iter().copied().collect(),
+        network: pending.network,
+        all: pending.all,
+    }
+}
+
+/// The purge a drain applies to the page cache for writes that recorded
+/// `batch` (each tags in a scope) and, with `all`, everything: for the
+/// differential test against the Lean model (B400s, B644), which builds its
+/// invalidations through the drain's own accumulation.
+#[doc(hidden)]
+pub fn page_purge_of(batch: &[(PurgeScope, Vec<String>)], all: bool) -> crate::cache::page::Purge {
+    let mut pending = Pending::new();
+    for (scope, tags) in batch {
+        pending.add(*scope, tags.iter().cloned(), false);
+    }
+    if all {
+        pending.add(PurgeScope::Network, Vec::<String>::new(), true);
+    }
+    page_purge(&pending)
+}
+
 /// What writes recorded since the last drain, for every purge plugin.
 static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 
@@ -324,12 +351,7 @@ async fn drain_to_the_end(
         let mut batch = std::mem::take(&mut *PAGE_RETRY.lock().unwrap_or_else(|e| e.into_inner()));
         batch.merge(fresh.clone());
         if !batch.is_empty() {
-            let purge = crate::cache::page::Purge {
-                tags: batch.tags.iter().cloned().collect(),
-                sites: batch.sites.iter().copied().collect(),
-                network: batch.network,
-                all: batch.all,
-            };
+            let purge = page_purge(&batch);
             if let Err(e) = crate::cache::page::invalidate(redis, &purge).await {
                 warn!(error = %e, "could not invalidate the page cache; the next drain tries again");
                 PAGE_RETRY
