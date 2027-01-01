@@ -2995,6 +2995,39 @@ mod tests {
         );
     }
 
+    /// A browser reads the first `aria-describedby` of a control alone, so the box of a
+    /// reference has one that names all there is to say of it.
+    #[test]
+    fn a_reference_with_an_error_is_described_once() {
+        use crate::form::{FormElement, ValidationError};
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let reference = |title: &str| FormElement::widget("record_reference").title(title);
+        let form = Form::new("probe")
+            .element("near", reference("Near").description("Where it is"))
+            .element(
+                "far",
+                FormElement::container()
+                    .title("Far")
+                    .child("far[0]", FormElement::widget("record_reference")),
+            );
+        let errors = ["near", "far"].map(|name| ValidationError::field(name, "No such item."));
+        let html = engine.render_form_with_errors(&form, &errors).unwrap();
+        for (name, said) in [
+            ("near", "description-near error-near"),
+            ("far[0]", "error-far"),
+        ] {
+            let (_, tag) = html
+                .split_once(&format!(r#"id="{name}_autocomplete""#))
+                .unwrap();
+            let (tag, _) = tag.split_once('>').unwrap();
+            let all: Vec<&str> = tag.split("aria-describedby=\"").skip(1).collect();
+            assert_eq!(all.len(), 1, "{name}: {tag}");
+            assert_eq!(all[0].split('"').next().unwrap().trim(), said, "{name}");
+            assert_eq!(tag.matches("aria-invalid").count(), 1, "{name}: {tag}");
+        }
+    }
+
     #[test]
     fn test_is_admin_path() {
         assert!(ThemeEngine::is_admin_path("/admin"));
