@@ -817,9 +817,8 @@ other on a runner that shared its machine (run 53086527769, B686):
 The claim, the pack and the upload are about 170 s more, so a cold job takes 20.5
 to 23.5 minutes, before B686 too. The crates B686 added are 1.2% of the CPU time;
 the rest of the difference follows the machine's load, which the wall time of one
-pair cannot tell apart. A job cancelled after its build leaves the slot
-warm, so running it again passes. What would end it is a slot that never starts
-empty, such as one seeded from another slot's `target/`, and that is the runner image's
+pair cannot tell apart. What would end it is a slot that never starts empty, such
+as one seeded from another slot's `target/`, and that is the runner image's
 `claim-slot.sh`, not this repository's.
 
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
