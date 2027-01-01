@@ -49,6 +49,9 @@ run_check "Format check" cargo fmt --all -- --check
 ci_tools_build || true
 run_check "No Docker Hub images" "${CI_CHECK_IMAGE_REGISTRIES:-false}"
 run_check "No new Python files" "${CI_CHECK_NO_NEW_PYTHON:-false}"
+# A workflow that can publish or write runs pinned actions only (matches CI: the
+# Infrastructure job; B681).
+run_check "Pinned actions" ./scripts/ci-check-pinned-actions.sh
 # The tools coverage pending list only loses lines (matches CI: the Format job;
 # B624a), against the merge base of HEAD and origin/main.
 run_check "Tools coverage pending list never gains a line" "${CI_CHECK_PENDING_LIST:-false}"
