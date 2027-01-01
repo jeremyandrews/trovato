@@ -251,7 +251,10 @@ cargo run --release --manifest-path crates/pagefind-harness/Cargo.toml -- \
 
 **CI runs all of these tests, the CLI comparisons included.** The harness is not
 a root workspace member, so no other job builds it. The `Pagefind Harness` job
-in `ci.yml` does it on its own manifest and lockfile:
+in `ci.yml` does it on its own manifest and lockfile. It runs on every push to
+`main`, and on a pull request that changes search code or what the job runs on
+([the list](../testing-ci.md#the-pagefind-harness-and-the-release-build)). Any
+other kernel change that breaks the harness shows on `main`. The job does this:
 
 * it downloads the pinned `pagefind` 1.3.0 Linux release and sets
   `PAGEFIND_BIN`;
