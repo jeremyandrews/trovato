@@ -23,6 +23,8 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::content::comment_fields;
+use crate::content::comment_kind::COMMENT_TYPE;
 use crate::content::comment_settings::{CommentMode, CommentSettings};
 use crate::content::declared;
 use crate::content::rules::{self, TypeRules};
@@ -136,6 +138,8 @@ struct CachedType {
     def: ContentTypeDefinition,
     rules: Arc<TypeRules>,
     comments: CommentMode,
+    /// The type of its items' comments, as its settings name it.
+    comment_type: String,
     /// A media type's source and source field; `None` for any other type.
     media: Option<crate::content::media::MediaTypeSettings>,
 }
@@ -196,6 +200,21 @@ pub enum AddFieldError {
         category: String,
     },
 
+    /// A comment type cannot have a field of this name: a comment, or its form,
+    /// has something called so.
+    #[error("{problem}")]
+    NameNotForComments {
+        /// What is wrong, in words.
+        problem: String,
+    },
+
+    /// A comment type cannot have a field of this kind.
+    #[error("{problem}")]
+    TypeNotForComments {
+        /// What is wrong, in words.
+        problem: String,
+    },
+
     /// Loading the content type, or writing the new field list, failed.
     #[error(transparent)]
     Other(#[from] anyhow::Error),
@@ -220,6 +239,13 @@ pub enum CreateContentTypeError {
     InvalidRules {
         /// What is wrong, in words.
         problem: String,
+    },
+
+    /// `settings.comment_type` names what is no comment type.
+    #[error("There is no comment type named '{name}'.")]
+    UnknownCommentType {
+        /// What was named.
+        name: String,
     },
 
     /// Writing the row failed.
@@ -881,6 +907,43 @@ impl ContentTypeRegistry {
             .is_none_or(|(_, facts)| facts.has_page)
     }
 
+    /// The comment types the request's site has, by label: what an admin gives
+    /// fields to and a content type names for its comments. [`Self::list`] has
+    /// none of them. Whoever leaves out what a viewer may not see asks this for
+    /// the fields there are, so a type the cache dropped is read again and one
+    /// that cannot be read is an error, never a type less.
+    ///
+    /// # Errors
+    ///
+    /// When a type is not cached and cannot be loaded.
+    pub async fn comment_types(&self) -> Result<Vec<ContentTypeDefinition>> {
+        let mut types = Vec::new();
+        for name in self.names_where(|facts| facts.kind == crate::content::kind::COMMENT_KIND) {
+            types.extend(self.get_or_load(&name).await?);
+        }
+        types.sort_by_cached_key(|t| (t.label.to_lowercase(), t.machine_name.clone()));
+        Ok(types)
+    }
+
+    /// The names of the types the request's site reads whose facts `wanted`
+    /// takes, each once: a type of its own stands for the shared one, and a
+    /// template is the main site's alone.
+    fn names_where(&self, wanted: impl Fn(&TypeFacts) -> bool) -> Vec<String> {
+        let tenant = crate::tenant_scope::write_tenant();
+        let facts = self.inner.facts.read();
+        let own = facts.get(&Some(tenant));
+        let shared = facts.get(&None).into_iter().flatten().filter(|(name, f)| {
+            (!f.template || tenant == DEFAULT_TENANT_ID)
+                && !own.is_some_and(|own| own.contains_key(*name))
+        });
+        own.into_iter()
+            .flatten()
+            .chain(shared)
+            .filter(|(_name, f)| wanted(f))
+            .map(|(name, _f)| name.clone())
+            .collect()
+    }
+
     /// The kind name of a type's items: `content` for a type that is not known.
     pub fn kind_of(&self, type_name: &str) -> String {
         self.known(type_name).map_or_else(
@@ -989,6 +1052,16 @@ impl ContentTypeRegistry {
             .unwrap_or_default()
     }
 
+    /// The type a new comment on an item of `type_name` is of: what its settings
+    /// name, else the kernel's own, as for a type that is not there.
+    pub async fn comment_type_of(&self, type_name: &str) -> String {
+        if let Err(e) = self.get_or_load(type_name).await {
+            tracing::warn!(error = %e, type_name, "failed to read a type for its comments");
+        }
+        self.cached_type(type_name)
+            .map_or_else(|| COMMENT_TYPE.to_string(), |c| c.comment_type)
+    }
+
     /// Every media type the request sees, by label, with its source and source
     /// field when its settings name them.
     pub fn media_types(
@@ -1008,6 +1081,37 @@ impl ContentTypeRegistry {
             .collect();
         types.sort_by_cached_key(|(t, _)| (t.label.to_lowercase(), t.machine_name.clone()));
         types
+    }
+
+    /// Those of `names` that are no field of the comment type `type_name`; none
+    /// for a type of another kind, whose items show what they hold whether or not
+    /// a field says so. A comment holds the values of a field that was deleted
+    /// from its type, and with the field went the rules on who may see them. Read
+    /// as [`Self::limited_fields`] is; of a type that cannot be read every name is
+    /// one, but a comment's own fields.
+    pub(crate) async fn undeclared_on_a_comment(
+        &self,
+        type_name: &str,
+        names: &[String],
+    ) -> Vec<String> {
+        if self.kind_of(type_name) != crate::content::kind::COMMENT_KIND {
+            return Vec::new();
+        }
+        let def = match self.cached(type_name) {
+            Some(cached) => Some(cached),
+            None => self.get_or_load(type_name).await.unwrap_or_else(|e| {
+                warn!(error = %e, type_name, "comment type unreadable; its added fields withheld");
+                None
+            }),
+        };
+        let declared = |name: &String| {
+            comment_fields::OWN.contains(&name.as_str())
+                || def
+                    .iter()
+                    .flat_map(|d| &d.fields)
+                    .any(|f| f.field_name == *name)
+        };
+        names.iter().filter(|n| !declared(n)).cloned().collect()
     }
 
     /// The fields of a type whose `operation` is limited, read from the loaded
@@ -1074,25 +1178,10 @@ impl ContentTypeRegistry {
     /// By label, then machine name: the order of every list made of it, on
     /// every server and after every start.
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
-        let tenant = crate::tenant_scope::write_tenant();
-        let names: Vec<String> = {
-            let facts = self.inner.facts.read();
-            let made_of = |facts: &TypeFacts| {
-                !crate::content::kind::is_kernels_own(&facts.kind)
-                    && facts.kind != crate::content::kind::TILE_KIND
-            };
-            let own = facts.get(&Some(tenant));
-            let shared = facts.get(&None).into_iter().flatten().filter(|(name, f)| {
-                (!f.template || tenant == DEFAULT_TENANT_ID)
-                    && !own.is_some_and(|own| own.contains_key(*name))
-            });
-            own.into_iter()
-                .flatten()
-                .chain(shared)
-                .filter(|(_name, f)| made_of(f))
-                .map(|(name, _f)| name.clone())
-                .collect()
-        };
+        let names = self.names_where(|facts| {
+            !crate::content::kind::is_kernels_own(&facts.kind)
+                && facts.kind != crate::content::kind::TILE_KIND
+        });
         let mut types: Vec<ContentTypeDefinition> =
             names.iter().filter_map(|name| self.cached(name)).collect();
         types.sort_by_cached_key(|t| (t.label.to_lowercase(), t.machine_name.clone()));
@@ -1156,6 +1245,7 @@ impl ContentTypeRegistry {
             def,
             rules,
             comments: CommentSettings::of(Some(&row.settings)).mode,
+            comment_type: comment_fields::type_of(Some(&row.settings)).to_string(),
             media: crate::content::media::MediaTypeSettings::of(&row.settings),
         };
         match owner {
@@ -1186,19 +1276,20 @@ impl ContentTypeRegistry {
     }
 
     /// Put the shipped type `machine_name` back on the request's site
-    /// ([`ItemType::restore`]): `false` when the site had not changed it. Its
-    /// items keep every value they hold.
-    pub async fn restore(&self, machine_name: &str) -> Result<bool> {
+    /// ([`ItemType::restore`]): the fields it lost, `None` when the site had not
+    /// changed it. Its items keep every value they hold. The permissions of those
+    /// fields are gone, so the caller drops the permission cache.
+    pub async fn restore(&self, machine_name: &str) -> Result<Option<Vec<String>>> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        if !ItemType::restore(&self.inner.pool, machine_name).await? {
-            return Ok(false);
-        }
+        let Some(lost) = ItemType::restore(&self.inner.pool, machine_name).await? else {
+            return Ok(None);
+        };
         let owner = Some(crate::tenant_scope::write_tenant());
         self.forget(owner, machine_name);
         Self::announce(owner);
         info!(type_name = %machine_name, "content type put back as shipped");
-        Ok(true)
+        Ok(Some(lost))
     }
 
     /// The row input `create` and `replace` both write.
@@ -1239,14 +1330,78 @@ impl ContentTypeRegistry {
         description: Option<&str>,
         settings: serde_json::Value,
     ) -> Result<(), CreateContentTypeError> {
-        refuse_invalid_rules(&definitions_of(&settings), &settings)?;
-        let input = Self::core_type_input(
+        self.refuse_unknown_comment_type(&settings).await?;
+        self.create_of_kind(
             machine_name,
             label,
             description,
             settings,
-            "content".to_string(),
-        );
+            crate::content::kind::CONTENT_KIND,
+        )
+        .await
+    }
+
+    /// Create a new comment type: the fields every comment has
+    /// ([`comment_fields::base_settings`]), to which a site adds its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub async fn create_comment_type(
+        &self,
+        machine_name: &str,
+        label: &str,
+        description: Option<&str>,
+    ) -> Result<(), CreateContentTypeError> {
+        self.create_of_kind(
+            machine_name,
+            label,
+            description,
+            comment_fields::base_settings(),
+            crate::content::kind::COMMENT_KIND,
+        )
+        .await
+    }
+
+    /// Refuse `settings` whose `comment_type` is no comment type of the request's
+    /// site. The kernel's own, and an empty name, which means it, always are.
+    async fn refuse_unknown_comment_type(
+        &self,
+        settings: &serde_json::Value,
+    ) -> Result<(), CreateContentTypeError> {
+        let named = match settings.get(comment_fields::COMMENT_TYPE_SETTING) {
+            None | Some(serde_json::Value::Null) => return Ok(()),
+            Some(serde_json::Value::String(_)) => comment_fields::type_of(Some(settings)),
+            Some(other) => {
+                return Err(CreateContentTypeError::UnknownCommentType {
+                    name: other.to_string(),
+                });
+            }
+        };
+        if named == COMMENT_TYPE {
+            return Ok(());
+        }
+        let found = ItemType::find_by_type(&self.inner.pool, named).await?;
+        if found.is_some_and(|row| row.kind == crate::content::kind::COMMENT_KIND) {
+            return Ok(());
+        }
+        Err(CreateContentTypeError::UnknownCommentType {
+            name: named.to_string(),
+        })
+    }
+
+    /// Write a new type of `kind`.
+    async fn create_of_kind(
+        &self,
+        machine_name: &str,
+        label: &str,
+        description: Option<&str>,
+        settings: serde_json::Value,
+        kind: &str,
+    ) -> Result<(), CreateContentTypeError> {
+        refuse_invalid_rules(&definitions_of(&settings), &settings)?;
+        let input =
+            Self::core_type_input(machine_name, label, description, settings, kind.to_string());
 
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
@@ -1280,6 +1435,7 @@ impl ContentTypeRegistry {
         settings: serde_json::Value,
     ) -> Result<()> {
         refuse_invalid_rules(&definitions_of(&settings), &settings)?;
+        self.refuse_unknown_comment_type(&settings).await?;
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
         // A type keeps its kind: replacing its definition never changes it, so
@@ -1326,6 +1482,11 @@ impl ContentTypeRegistry {
             );
         };
         patch.remove("fields");
+        let settings = serde_json::Value::Object(patch);
+        self.refuse_unknown_comment_type(&settings).await?;
+        let serde_json::Value::Object(patch) = settings else {
+            return Ok(());
+        };
 
         // Held from the check to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
@@ -1367,11 +1528,12 @@ impl ContentTypeRegistry {
                 description = $3, \
                 has_title = true, \
                 title_label = COALESCE($4, {table}.title_label, 'Title'), \
-                settings = {merge} \
+                settings = {merge} || {kept} \
              WHERE {filter} \
              RETURNING {ITEM_TYPE_COLS}",
             table = target.table,
             merge = merge_settings_sql(target.table, "$5"),
+            kept = ItemType::kept_settings_sql(target.table),
             filter = target.filter(5),
         );
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
@@ -1438,6 +1600,11 @@ impl ContentTypeRegistry {
             .await?
             .context("content type not found")?;
 
+        let of_comments = self.kind_of(type_name) == crate::content::kind::COMMENT_KIND;
+        if of_comments && let Some(problem) = comment_fields::name_problem(field_name) {
+            return Err(AddFieldError::NameNotForComments { problem });
+        }
+
         // Compared with `==`, which is how `update_field`, `delete_field` and
         // every other field lookup in the kernel compares a machine name.
         // `is_valid_machine_name` confines admin-supplied names to lowercase
@@ -1467,6 +1634,11 @@ impl ContentTypeRegistry {
             }
             other => other,
         };
+        if of_comments && !comment_fields::supports(&field_type) {
+            return Err(AddFieldError::TypeNotForComments {
+                problem: comment_fields::UNSUPPORTED.to_string(),
+            });
+        }
 
         // A new long text field is edited in the rich text editor.
         let settings = if matches!(field_type, FieldType::TextLong) {
@@ -1488,7 +1660,12 @@ impl ContentTypeRegistry {
         // This used to build `{"fields": ...}` and write it over the whole
         // column, so adding a field dropped `title_label`, `published_default`
         // and every other settings key the type carried.
-        self.persist_fields(type_name, &def).await?;
+        self.persist_fields(type_name, &def).await.map_err(
+            |e| match comment_fields::used_for_links(&e) {
+                Some(problem) => AddFieldError::NameNotForComments { problem },
+                None => AddFieldError::Other(e),
+            },
+        )?;
 
         info!(type_name = %type_name, field = %field_name, "field added");
         Ok(())
@@ -1781,6 +1958,12 @@ impl ContentTypeRegistry {
             .await?
             .context("content type not found")?;
         let mut def = self.definition_from_row(&row);
+
+        if row.kind == crate::content::kind::COMMENT_KIND
+            && comment_fields::OWN.contains(&field_name)
+        {
+            anyhow::bail!("field '{field_name}' is part of every comment");
+        }
 
         let before = def.fields.len();
         let problems_before = rules::type_problems(&def.fields, &row.settings);

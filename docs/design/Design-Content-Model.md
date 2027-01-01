@@ -150,8 +150,80 @@ A comment is an item of the kernel's type `comment` (kind
 `comment_thread` (`crate::content::comment_kind`) are its operations. A generic
 create refuses the type, because a comment needs its host; so does config import.
 `trovato import` takes comments as records of their own type. Comment items are Live only, are in no listing, and
-fire the comment taps, never the item taps. The type is not offered where
-content types are listed.
+fire the comment taps, never the item taps. A comment type is not offered where
+content types are listed: the content types screen lists it apart, as a
+comment type.
+
+A site may give comments fields of its own
+(`crate::content::comment_fields`):
+
+- A comment type is an item type of kind `comment`. `comment` is the one the
+  kernel ships; an administrator of the main site makes others at
+  **Structure > Content types**, and gives any of them fields and rules on the
+  screens a content type has.
+- As with every item type, each site has its own. A site's owner changes the
+  comment types the site has, for that site alone, and puts `comment` back as
+  shipped there. A type a site writes itself is a content type, so its owner
+  makes no comment type: a new site gets a copy of each the main site made, and
+  `trovato site adopt-template` gives one to an older site.
+- `item_type.settings.comment_type` of a content type names the type of the
+  comments on its items, `comment` when it is absent. It is a type of the same
+  site: any other name is refused when the content type is saved, in the admin
+  and by config import, a content type a site adopts brings the comment type it
+  names, and a comment type that a content type names is not deleted. Changing it is for new comments: an older one keeps its type and its
+  fields, so one thread may hold comments of two types. A reply takes the type
+  its host names now, not its parent's.
+- The subject and the body keep their place, names and messages. The fields the
+  type adds come after the body, in the type's order, on the comment, reply,
+  edit and moderation forms, and are checked, limited to roles, drawn and
+  formatted as the fields of any item are.
+- `body`, `parent` and `tombstone` are the kernel's: they cannot be edited or
+  deleted there, and `parent` and `tombstone` are shown nowhere. A field may not
+  take the name of a control of the comment form (`subject`, `parent_id`,
+  `status` and the like), and a media, file or page builder field is not offered.
+- A required field added later is not asked of the comments made before it: an
+  edit that leaves it empty is saved.
+- A gather over comments drops an exposed filter or a sort on a field its viewer
+  may not see. One that chooses comments by such a field itself, in a filter a
+  visitor cannot change or in a relationship, or that reads one through a join
+  of `item`, finds no comment of the type that hides it: the rows, their order
+  and their number are the same whatever the field holds.
+- A link of a comment to an item is shown only to those who may open the item: in
+  the thread, in the API, in the edit form, in a gather's row and in an export. In
+  the edit form such a field is empty and not asked for, as one the comment never had.
+  Where a gather reads the field without a reader to ask about (a filter, a sort, a
+  part of the value such as `fields.see.title`, a join of `item`, an include matched
+  by it, the choices of a filter), a `Link` field of a comment that names an item
+  reads as empty for
+  everybody, an administrator too, also when everybody may open the item. A link to
+  an address is read there as any value is. A filter or a sort on the whole of
+  `fields` finds no fields in a comment that holds a link to an item, or a value left
+  under a name its type has no field for.
+- A comment saved by somebody who may not open an item it links to keeps the link:
+  a field left out or cleared stays as it is, and a new value takes the place of the
+  link. So does a link to an item that is gone. An empty value for a link field in
+  which its writer is shown nothing is taken as not sent, whether a link is there or
+  not, so the answer is the same and the stored comment keeps what it has by the time
+  it is written. A form remembers the links it showed, for its own comment alone, and one
+  that comes back as it was, or empty where none was, is no change, whoever may open the
+  item by then: a link to an item never becomes the item's address. A field emptied in
+  the form takes away the link it showed while its item is still open to the writer: one
+  whose item was hidden or deleted since stays, and so does another link stored since. A
+  new text for that link is saved alike whether its item is hidden by then or gone, and a
+  field its condition hides is not written. A link somebody else stores while a save waits stays, unless the save has
+  a new one of its own. No answer tells of the link: the rules across fields judge the
+  comment as its writer sees it, and the link sent as it is stored is a value like any
+  other.
+- A name a comment type has ever used for a `Link` is never another kind of field on
+  that type, whatever its comments hold. The table `comment_link_name` remembers the
+  names, and a trigger on the types writes and reads it, so the field screens, a
+  config import, an adopted template, putting the type back as shipped, deleting a
+  site's copy and plain SQL are refused alike, with a message that says so. A site's
+  type is held to its own names and those of a type every site reads, and such a type
+  to every site's. A template is the main site's own type: its names are that site's,
+  and no other site minds them. The upgrade also remembers the names under which a
+  comment, or a past version of one, held a link to an item before. The names go with
+  their site, and when their site reads no type of that name any more.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

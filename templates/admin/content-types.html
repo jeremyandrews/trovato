@@ -39,4 +39,43 @@
 {% else %}
 {{ list::empty(message=t(s="No content types defined."), add_url="/admin/structure/types/add", add_label=t(s="Add content type")) }}
 {% endif %}
+{% if comment_types or may_add_comment_type %}
+<section aria-labelledby="comment-types-heading">
+    <h2 id="comment-types-heading">{{ t(s="Comment types") }}</h2>
+    <p>{{ t(s="What a comment holds besides its subject and text. A content type names its comments' type in its comment settings.") }}</p>
+    {% if may_add_comment_type %}<p>{{ list::add_link(url="/admin/structure/types/add?kind=comment", label=t(s="Add comment type")) }}</p>{% endif %}
+    {% if comment_types %}
+    <div class="table-scroll" role="region" aria-labelledby="comment-types-caption" tabindex="0">
+        <table class="table">
+            <caption id="comment-types-caption">{{ t(s="Comment types") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Name") }}</th>
+                    <th scope="col">{{ t(s="Machine name") }}</th>
+                    <th scope="col">{{ t(s="Description") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for ct in comment_types %}
+                <tr>
+                    {% if ct.machine_name is matching("^[a-z0-9_-]+$") %}{% set key = ct.machine_name %}{% else %}{% set key = "comments." ~ loop.index %}{% endif %}
+                    <th scope="row">
+                        <a id="row-{{ key }}" href="/admin/structure/types/{{ ct.machine_name }}/edit">{{ ct.label }}</a>
+                        {% if ct.machine_name in changed %}<span class="badge">{{ t(s="Changed on this site") }}</span>{% endif %}
+                    </th>
+                    <td><code>{{ ct.machine_name }}</code></td>
+                    <td>{{ ct.description | default(value="-") }}</td>
+                    <td class="operations">
+                        {{ list::row_action(href="/admin/structure/types/" ~ ct.machine_name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
+                        {{ list::row_action(href="/admin/structure/types/" ~ ct.machine_name ~ "/fields", text=t(s="Manage fields", ctx="row action"), id="act-fields-" ~ key, row_id="row-" ~ key) }}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+{% endif %}
 {% endblock content %}

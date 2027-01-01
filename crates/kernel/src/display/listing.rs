@@ -125,6 +125,7 @@ impl Row {
                 author,
                 type_label: None,
                 excerpt: None,
+                comment: false,
             },
             files,
             media_read: true,
@@ -189,6 +190,8 @@ pub struct Options<'a> {
     /// Each row's template also gets its [`super::brief::Brief`] (a `dense`
     /// list).
     pub brief: bool,
+    /// [`Context::every_value`]: the fields of comments.
+    pub every_value: bool,
 }
 
 /// The first rows of a listing drawn their own way ([`Options::lead`]).
@@ -222,6 +225,7 @@ impl<'a> Options<'a> {
             card_link: false,
             eager_first_image: false,
             brief: false,
+            every_value: false,
         }
     }
 }
@@ -328,7 +332,7 @@ const FILE_LOOKS: &[&str] = &[
 ];
 
 /// The looks that show category terms.
-const CATEGORY_LOOKS: &[&str] = &[
+pub(super) const CATEGORY_LOOKS: &[&str] = &[
     "category_label",
     "category_link",
     "category_chip",
@@ -528,7 +532,7 @@ pub async fn render(
         support
             .files
             .extend(row.files.iter().map(|(k, v)| (*k, v.clone())));
-        for (name, look) in load::walked(resolved, &row.fields, definitions) {
+        for (name, look) in load::walked(resolved, &row.fields, definitions, options.every_value) {
             let Some(look) = look else { continue };
             let value = row.fields.get(&name);
             let is_media = definitions
@@ -609,14 +613,14 @@ pub async fn render(
     } = &mut support;
     page.read(state, viewer, media, &media_rows, files).await;
 
-    // Referenced items: a batch per depth, each access checked.
-    if !wanted.is_empty() {
-        load::load_targets(state, viewer, wanted, &mut support, options.language).await;
-    }
-
     // Category terms, their pages, and the hierarchy for a trail.
     if !term_ids.is_empty() {
         support.terms = load_terms(state, viewer, &term_ids, trail).await;
+    }
+
+    // Referenced items: a batch per depth, each access checked.
+    if !wanted.is_empty() {
+        load::load_targets(state, viewer, wanted, &mut support, options.language).await;
     }
 
     // Link aliases, one query.
@@ -642,6 +646,7 @@ pub async fn render(
         image_sizes: options.image_sizes.cloned(),
         eager_first_image: false,
         card_link: options.card_link,
+        every_value: options.every_value,
     };
     let theme = state.theme();
     let tera = theme.tera();

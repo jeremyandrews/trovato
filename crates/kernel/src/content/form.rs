@@ -111,6 +111,8 @@ pub struct FormBuilder {
     upload_limit: Option<crate::file::UploadLimitSummary>,
     /// Whether the title may be left empty (`with_title_optional`).
     title_optional: bool,
+    /// The submission the form is shown again for (`with_posted`).
+    posted: Option<super::submission::PostedForm>,
 }
 
 /// Weight of the title element: first.
@@ -210,7 +212,40 @@ impl FormBuilder {
             shown: Default::default(),
             upload_limit: None,
             title_optional: false,
+            posted: None,
         }
+    }
+
+    /// Show the form again for `posted`: a field that holds several values gets
+    /// a place for each one typed, beside what is stored, and a reference shows
+    /// the title of what was chosen. The values themselves are put back by
+    /// `routes::item_form::redisplay`.
+    pub fn with_posted(mut self, posted: Option<&super::submission::PostedForm>) -> Self {
+        self.posted = posted.cloned();
+        self
+    }
+
+    /// What the control `input` of `field` shows: what is stored, or for a
+    /// reference the one chosen in the submission, whose title goes with it.
+    fn chosen<'v>(
+        &self,
+        field: &FieldDefinition,
+        input: &str,
+        value: Option<&'v serde_json::Value>,
+        mode: FieldMode,
+    ) -> Option<std::borrow::Cow<'v, serde_json::Value>> {
+        use std::borrow::Cow;
+        let reference = matches!(
+            field.field_type,
+            FieldType::RecordReference(_) | FieldType::CategoryReference(_)
+        );
+        if reference
+            && mode == FieldMode::Editable
+            && let Some(id) = self.posted.as_ref().and_then(|p| p.get(input))
+        {
+            return Some(Cow::Owned(serde_json::Value::from(id)));
+        }
+        value.map(Cow::Borrowed)
     }
 
     /// Leave the title element optional: the type's `at_least_one` rule
@@ -298,8 +333,11 @@ impl FormBuilder {
         self
     }
 
-    /// The slots of a multi value field on a form: its stored values, then one
-    /// empty while there is room, and as many more as the form is to show.
+    /// The slots of a multi value field on a form, and whether another value fits: its
+    /// stored values, then one empty while there is room. A form shown again has those
+    /// that were posted, each typed value though it is past the limit, and one empty
+    /// after the last with something in it: with no script there is no other way to
+    /// another value.
     fn slots_of<'v>(
         &self,
         field: &FieldDefinition,
@@ -309,6 +347,20 @@ impl FormBuilder {
         let stored = field_value::form_values(value);
         let most = usize::try_from(field.cardinality).unwrap_or(usize::MAX);
         let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
+        let posted = self.posted.as_ref();
+        if mode == FieldMode::Editable
+            && let Some(filled) = posted.and_then(|p| p.slots_of(&field.field_name))
+            && let Some(places) = self.slots.get(&field.field_name).copied()
+        {
+            // No more than [`Self::with_slots`] allows all the fields together.
+            let filled = filled.min(places);
+            let room = filled < most;
+            // What somebody else stored meanwhile does not fill the place to type in.
+            slots.truncate(places);
+            let wanted = places.min(filled.max(most));
+            slots.resize(wanted.max(filled + usize::from(room)), None);
+            return (slots, room);
+        }
         if mode == FieldMode::Editable {
             let least = self.slots.get(&field.field_name).copied().unwrap_or(0);
             let wanted = (slots.len() + 1).max(least).min(most);
@@ -449,13 +501,11 @@ impl FormBuilder {
         form.element("op", FormElement::submit("Save").weight(SUBMIT_WEIGHT))
     }
 
-    /// The controls of the type's fields alone, holding `item`'s values, for a form
-    /// that has controls of its own for the rest of the item.
-    ///
-    /// A field this viewer may not see is not among them, value included.
-    pub fn field_inputs(&self, item: Option<&Item>) -> Vec<(String, FormElement)> {
-        let stored = item.and_then(|i| i.fields.as_object());
-        let mut inputs = Vec::new();
+    /// The elements of the type's fields, each weighted by its place in the
+    /// type, showing the values of `stored`, an item's fields.
+    pub fn build_fields(&self, stored: Option<&serde_json::Value>) -> Vec<(String, FormElement)> {
+        let mut built = Vec::new();
+        // A field this viewer may not see is not rendered, value included.
         for (index, field) in self.content_type.fields.iter().enumerate() {
             let mode = self.mode_of(&field.field_name);
             // A system field (a media source's metadata) is the kernel's to
@@ -463,30 +513,36 @@ impl FormBuilder {
             if mode == FieldMode::Hidden || crate::content::media::is_system_field(field) {
                 continue;
             }
-            let value = item.and_then(|i| i.fields.get(&field.field_name));
+            let value = stored.and_then(|s| s.get(&field.field_name));
             let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
             let elements = self.field_elements(field, value, mode, weight);
             match field.visible_when_condition() {
-                None => inputs.extend(elements),
+                None => built.extend(elements),
                 Some(when) => {
                     let shown = self.shown.get(&field.field_name).copied();
                     let shown = shown.unwrap_or_else(|| {
                         crate::content::submission::is_visible(
                             field,
                             &self.content_type,
-                            stored,
+                            stored.and_then(serde_json::Value::as_object),
                             &[],
                             None,
                         )
                     });
-                    inputs.push((
+                    built.push((
                         format!("{}--when", field.field_name),
                         visible_when_wrapper(&when, shown, weight, elements),
                     ));
                 }
             }
         }
-        inputs
+        built
+    }
+
+    /// The controls of the type's fields alone, holding `item`'s values, for a form
+    /// that has controls of its own for the rest of the item ([`Self::build_fields`]).
+    pub fn field_inputs(&self, item: Option<&Item>) -> Vec<(String, FormElement)> {
+        self.build_fields(item.map(|i| &i.fields))
     }
 
     /// The element(s) one field renders as, under its own name.
@@ -521,7 +577,11 @@ impl FormBuilder {
             if locked && mode == FieldMode::Editable {
                 mode = FieldMode::ReadOnly;
             }
-            let mut widget = self.widget(field, value, mode);
+            let mut widget = self.widget(
+                field,
+                self.chosen(field, name, value, mode).as_deref(),
+                mode,
+            );
             if locked {
                 widget = widget.description(
                     "This field is in a text format you may not use, so it cannot be changed here.",
@@ -597,11 +657,13 @@ impl FormBuilder {
             }
         }
         for (delta, slot) in slots.into_iter().enumerate() {
-            let mut widget = self.widget(field, slot, mode);
+            let input = format!("{name}[{delta}]");
+            let shown = self.chosen(field, &input, slot, mode);
+            let mut widget = self.widget(field, shown.as_deref(), mode);
             widget.title = None;
             widget.required = false;
             let delta_weight = i32::try_from(delta).unwrap_or(i32::MAX);
-            container = container.child(format!("{name}[{delta}]"), widget.weight(delta_weight));
+            container = container.child(input, widget.weight(delta_weight));
         }
         vec![(name.clone(), container)]
     }
@@ -1522,6 +1584,46 @@ mod tests {
     /// by the route and handed to the builder — never the raw target type
     /// machine name — and falls back to a plain "Search..." when the target's
     /// label was not supplied (B190).
+    /// With no script the empty place a form shows is the one way to another value, so
+    /// one follows the last value typed. An empty one that was posted is not added to,
+    /// and a value past a limit lowered meanwhile is there for its author to see.
+    #[test]
+    fn a_form_shown_again_leaves_one_place_after_the_values_typed() {
+        use crate::content::submission::PostedForm;
+        for (most, posted, places, room) in [
+            (-1, &["one"][..], 2, true),
+            (-1, &["one", ""], 2, true),
+            (-1, &["one", "", ""], 3, true),
+            (-1, &[""], 1, true),
+            (2, &["one"], 2, true),
+            (2, &["one", "two"], 2, false),
+            (2, &["one", "two", "three"], 3, false),
+            (2, &["one", "", "", ""], 2, true),
+            (1, &["", "", ""], 1, true),
+        ] {
+            let field = FieldDefinition::new("lines", FieldType::Text { max_length: None })
+                .cardinality(most);
+            let sent = posted.iter().enumerate();
+            let sent = sent.map(|(n, value)| (format!("lines[{n}]"), (*value).to_string()));
+            let sent = PostedForm(sent.collect());
+            let slots = std::collections::HashMap::from([("lines".to_string(), posted.len())]);
+            let builder = FormBuilder::new(ContentTypeDefinition {
+                machine_name: "t".to_string(),
+                label: "T".to_string(),
+                description: String::new(),
+                title_label: None,
+                fields: vec![field.clone()],
+            })
+            .with_slots(slots)
+            .with_posted(Some(&sent));
+            let stored = serde_json::json!(["old", "b", "c", "d", "e"]);
+            let (shown, fits) = builder.slots_of(&field, Some(&stored), FieldMode::Editable);
+            assert_eq!((shown.len(), fits), (places, room), "{most}: {posted:?}");
+            let left = shown.iter().skip(posted.len()).flatten().count();
+            assert_eq!(left, 0, "{most}: {posted:?} has an empty place");
+        }
+    }
+
     #[test]
     fn a_record_reference_placeholder_shows_a_human_label() {
         let ct = ContentTypeDefinition {

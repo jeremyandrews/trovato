@@ -606,6 +606,7 @@ fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
             }),
             type_label: Some("Post".into()),
             excerpt: Some("<mark>harbour</mark> at dawn".into()),
+            comment: false,
         },
     };
     let config: LensConfig = serde_json::from_value(json!({

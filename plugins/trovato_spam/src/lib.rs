@@ -21,8 +21,12 @@
 //! 1. `tap_comment_insert` pushes a classification job. Nothing slow happens on
 //!    the request that posted the comment.
 //! 2. `tap_queue_worker` drains it under the background principal, asks the
-//!    provider to classify the subject and the body, and saves the verdict
-//!    through the item service, as any change of a comment's status is saved.
+//!    provider to classify the subject, the body and the text of the fields the
+//!    comment's type adds, and saves the verdict through the item service, as any
+//!    change of a comment's status is saved. A field that only some roles are
+//!    shown, and a link to an item a visitor may not open, are not judged: their
+//!    text is neither queued nor sent to the provider, and what they hold is for
+//!    the people who may see it to moderate.
 //!
 //! # Failure posture: closed, into the review queue
 //!
@@ -56,6 +60,9 @@
 //! Every decision is logged, so a false positive can be found later rather than
 //! inferred.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde_json::{Value, json};
 use trovato_sdk::host_errors::ERR_ITEM_CHANGED;
 use trovato_sdk::plugin_tap;
@@ -66,6 +73,9 @@ const PLUGIN: &str = "trovato_spam";
 
 /// Logical queue this plugin owns.
 const QUEUE_NAME: &str = "comment_moderation";
+
+/// The parts of a field's value that are not its words ([`text_of`]).
+const NOT_WORDS: [&str; 6] = ["e164", "format", "id", "target_id", "timezone", "zone"];
 
 /// How often a verdict is tried again when the comment was saved meanwhile
 /// with its text and status as they were.
@@ -161,14 +171,7 @@ fn tap_comment_insert(comment: Value) -> Value {
         return json!({ "queued": false, "reason": "no comment id" });
     };
 
-    let job = json!({
-        "comment_id": id,
-        "item_id": comment.get("item_id"),
-        "author_id": comment.get("author_id"),
-        "subject": comment.get("subject"),
-        "body": comment.get("body"),
-        "status_at_insert": comment.get("status"),
-    });
+    let job = job_of(id, &comment);
 
     match trovato_sdk::host::queue_push(QUEUE_NAME, &job) {
         Ok(()) => json!({ "queued": true, "comment_id": id }),
@@ -184,6 +187,95 @@ fn tap_comment_insert(comment: Value) -> Value {
             json!({ "queued": false, "reason": "queue push failed" })
         }
     }
+}
+
+/// The classification job for `comment`: what it says to everybody, who wrote it
+/// and where, and the status it was created in.
+fn job_of(id: &str, comment: &Value) -> Value {
+    json!({
+        "comment_id": id,
+        "item_id": comment.get("item_id"),
+        "author_id": comment.get("author_id"),
+        "subject": comment.get("subject"),
+        "body": comment.get("body"),
+        "fields": public_texts(comment),
+        "seal": seal_of(public_values(comment).map(|(name, _)| name), |name| {
+            comment.get("fields").and_then(|fields| fields.get(name))
+        }),
+        "status_at_insert": comment.get("status"),
+    })
+}
+
+/// What everybody is shown of the fields the comment's type adds: the kernel's
+/// answer (`public_fields`), which leaves out a field limited to some roles, a
+/// link to an item a visitor may not open, and the ids.
+fn public_values(comment: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    let values = comment.get("public_fields").and_then(Value::as_object);
+    values.into_iter().flatten()
+}
+
+/// The text of each of those fields, an empty one for a field that shows
+/// nothing.
+fn public_texts(comment: &Value) -> BTreeMap<String, String> {
+    public_values(comment)
+        .map(|(name, value)| (name.clone(), text_of(value)))
+        .collect()
+}
+
+/// A number that says what the fields named hold, with what a visitor is not
+/// shown of them: so an edit since is seen, of a link that was not judged too,
+/// without its text in the job. `None` when no field is named.
+fn seal_of<'a>(
+    names: impl Iterator<Item = &'a String>,
+    held: impl Fn(&str) -> Option<&'a Value>,
+) -> Option<u64> {
+    fn add(value: &Value, hasher: &mut DefaultHasher) {
+        match value {
+            Value::Null => 0u8.hash(hasher),
+            Value::Array(values) => {
+                (1u8, values.len()).hash(hasher);
+                values.iter().for_each(|v| add(v, hasher));
+            }
+            Value::Object(parts) => {
+                let sorted: BTreeMap<&String, &Value> = parts.iter().collect();
+                (2u8, sorted.len()).hash(hasher);
+                for (key, value) in sorted {
+                    key.hash(hasher);
+                    add(value, hasher);
+                }
+            }
+            Value::String(text) => (3u8, text).hash(hasher),
+            // The database may write a number otherwise than it was sent.
+            Value::Bool(_) | Value::Number(_) => 4u8.hash(hasher),
+        }
+    }
+    let mut hasher = DefaultHasher::new();
+    let mut any = false;
+    for name in names {
+        any = true;
+        name.hash(&mut hasher);
+        add(held(name).unwrap_or(&Value::Null), &mut hasher);
+    }
+    any.then(|| hasher.finish())
+}
+
+/// The words of a field's value, one a line: every text in it but what says how
+/// it is kept (its format, a time zone, the id of what it points at).
+fn text_of(value: &Value) -> String {
+    fn gather(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) if !text.trim().is_empty() => out.push(text.clone()),
+            Value::Array(values) => values.iter().for_each(|v| gather(v, out)),
+            Value::Object(parts) => parts
+                .iter()
+                .filter(|(key, _)| !NOT_WORDS.contains(&key.as_str()))
+                .for_each(|(_, v)| gather(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    gather(value, &mut out);
+    out.join("\n")
 }
 
 /// Classify one comment and apply the verdict.
@@ -328,18 +420,30 @@ fn classification_prompt(job: &Value, words: &Words) -> String {
         "" => String::new(),
         subject => format!("Subject:\n{}\n\n", truncate(subject, 1000)),
     };
+    let fields: String = words
+        .fields
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(name, text)| format!("\n\nField {name}:\n{}", truncate(text, 1000)))
+        .collect();
     format!(
-        "Comment on item {item}, by account {author}.\n\n{subject}Comment:\n{}\n\nOne word: publish, hold, or spam.",
-        truncate(&words.body, 4000)
+        "Comment on item {item}, by account {author}.\n\n{subject}Comment:\n{}{}\n\nOne word: publish, hold, or spam.",
+        truncate(&words.body, 4000),
+        truncate(&fields, 8000)
     )
 }
 
-/// What a verdict is about: a comment's subject and its body.
+/// What a verdict is about: a comment's subject, its body and the text of the
+/// fields its type adds that everybody is shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Words {
     /// `None` in a job queued before subjects were judged.
     subject: Option<String>,
     body: String,
+    /// By name; none in a job queued before the fields were judged.
+    fields: BTreeMap<String, String>,
+    /// What those fields held ([`seal_of`]).
+    seal: Option<u64>,
 }
 
 impl Words {
@@ -349,19 +453,27 @@ impl Words {
         Self {
             subject: text("subject"),
             body: text("body").unwrap_or_default(),
+            fields: job
+                .get("fields")
+                .and_then(|fields| serde_json::from_value(fields.clone()).ok())
+                .unwrap_or_default(),
+            seal: job.get("seal").and_then(Value::as_u64),
         }
     }
 
-    /// Whether they are what the comment says now: its title and its body's
-    /// text.
+    /// Whether they are what the comment says now: its title, its body's text
+    /// and what each field judged holds.
     fn are_of(&self, item: &Item) -> bool {
         let body = item.fields.get("body").and_then(|body| body.get("value"));
         self.subject.as_ref().is_none_or(|s| *s == item.title)
             && body.and_then(Value::as_str).unwrap_or_default() == self.body
+            && self.seal == seal_of(self.fields.keys(), |name| item.fields.get(name))
     }
 
     fn is_empty(&self) -> bool {
-        self.subject().trim().is_empty() && self.body.trim().is_empty()
+        self.subject().trim().is_empty()
+            && self.body.trim().is_empty()
+            && self.fields.values().all(String::is_empty)
     }
 
     fn subject(&self) -> &str {
@@ -494,6 +606,7 @@ mod tests {
         let words = Words {
             subject: Some("Buy".into()),
             body: "this".into(),
+            ..Words::default()
         };
         let from = [STATUS_PENDING];
         let judged = comment("Buy", "this", STATUS_PENDING);
@@ -527,6 +640,84 @@ mod tests {
         assert!(!words.is_empty());
         assert!(classification_prompt(&json!({}), &words).contains("Subject:\nCheap pills"));
         assert!(!classification_prompt(&json!({}), &body("hello")).contains("Subject:"));
+    }
+
+    /// The fields everybody is shown are judged with the rest: their words, not
+    /// how they are kept. One that only some see is in no job, and one filled
+    /// since the job was queued was not judged.
+    #[test]
+    fn the_fields_everybody_sees_are_judged() {
+        let mut said = json!({
+            "id": "c1",
+            "body": "",
+            "public_fields": {
+                "note": { "value": "Cheap pills", "format": "filtered_html" },
+                "place": null,
+                "links": [{ "uri": "https://example.com/casino", "title": "Play" }],
+                "rating": 5,
+            },
+            "fields": {
+                "note": { "value": "Cheap pills", "format": "filtered_html" },
+                "links": [
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-hidden", "title": "Merger with Acme" },
+                ],
+                "rating": 5,
+                "secret": "kept",
+            },
+        });
+        let job = job_of("c1", &said);
+        assert_eq!(
+            job["fields"],
+            json!({
+                "note": "Cheap pills",
+                "place": "",
+                "links": "Play\nhttps://example.com/casino",
+                "rating": "",
+            })
+        );
+        for kept in ["Merger", "0190-hidden", "secret"] {
+            assert!(!job.to_string().contains(kept), "{kept}: {job}");
+        }
+        let words = Words::of_job(&job);
+        assert!(!words.is_empty());
+        let prompt = classification_prompt(&job, &words);
+        assert!(prompt.contains("Field note:\nCheap pills"), "{prompt}");
+        assert!(prompt.contains("casino") && !prompt.contains("Field place"));
+
+        let mut stored = comment("", "", STATUS_PENDING);
+        for (name, value) in said["fields"].as_object_mut().unwrap() {
+            stored.fields.insert(name.clone(), value.take());
+        }
+        assert!(words.are_of(&stored));
+        // What is not judged is not said to be so, and a change of it is seen.
+        stored.fields.insert("secret".into(), json!("other"));
+        assert!(words.are_of(&stored));
+        for (field, value) in [
+            ("place", json!("Casino")),
+            (
+                "links",
+                json!([
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-hidden", "title": "Casino" },
+                ]),
+            ),
+            (
+                "links",
+                json!([
+                    { "uri": "https://example.com/casino", "title": "Play" },
+                    { "target_item": "0190-open", "title": "Merger with Acme" },
+                ]),
+            ),
+        ] {
+            let was = stored.fields.insert(field.into(), value);
+            assert!(!words.are_of(&stored), "{field}");
+            match was {
+                Some(was) => stored.fields.insert(field.into(), was),
+                None => stored.fields.remove(field),
+            };
+        }
+        assert!(words.are_of(&stored));
     }
 
     #[test]

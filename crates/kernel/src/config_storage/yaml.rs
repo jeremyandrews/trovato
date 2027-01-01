@@ -2445,6 +2445,7 @@ async fn validate_references(
     };
     validate_item_translations(storage, pool, parsed, failures).await;
     validate_kernels_own_types(pool, parsed, failures).await;
+    validate_comment_types(pool, parsed, failures).await;
     validate_translated_fields(pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
@@ -2683,6 +2684,112 @@ async fn validate_kernels_own_types(
             error,
         });
     }
+}
+
+/// Refuse an imported comment type that is not one ([`comment_type_problem`]),
+/// and an imported type whose items' comments would be of a type that is no
+/// comment type once the set is in: not in the set, and not stored.
+async fn validate_comment_types(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    use crate::content::comment_fields::{COMMENT_TYPE_SETTING, type_of};
+    use crate::content::{comment_kind::COMMENT_TYPE, kind::COMMENT_KIND};
+    let incoming: HashMap<&str, &ItemType> = parsed
+        .get(entity_types::ITEM_TYPE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| pe.entity.as_item_type())
+        .map(|t| (t.type_name.as_str(), t))
+        .collect();
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(t) = pe.entity.as_item_type() else {
+            continue;
+        };
+        if t.kind == COMMENT_KIND
+            && let Some(problem) = match comment_type_problem(t) {
+                Some(problem) => Some(problem),
+                None => comment_type_of_no_site(pool, t).await,
+            }
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("item type '{}': {problem}", t.type_name),
+            });
+        }
+        if t.settings
+            .get(COMMENT_TYPE_SETTING)
+            .is_none_or(serde_json::Value::is_null)
+        {
+            continue;
+        }
+        let named = type_of(Some(&t.settings));
+        if named == COMMENT_TYPE {
+            continue;
+        }
+        let kind = match incoming.get(named) {
+            Some(t) => Ok(Some(t.kind.clone())),
+            None => ItemType::find_by_type(pool, named)
+                .await
+                .map(|found| found.map(|row| row.kind)),
+        };
+        let error = match kind {
+            Ok(Some(kind)) if kind == COMMENT_KIND => continue,
+            Ok(_) => format!(
+                "item type '{}': `{COMMENT_TYPE_SETTING}` names '{named}', which is no comment type \
+                 of this site or of the import",
+                t.type_name
+            ),
+            Err(e) => format!("failed to look up the comment type '{named}': {e:#}"),
+        };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
+    }
+}
+
+/// Why the request's site cannot be given the comment type `item_type`: a site
+/// writes content types itself, and has the comment types it was given, which it
+/// changes. The main site makes new ones.
+async fn comment_type_of_no_site(pool: &PgPool, item_type: &ItemType) -> Option<String> {
+    crate::tenant_scope::site_host_tenant()?;
+    match ItemType::exists(pool, &item_type.type_name).await {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "this site has no comment type of that name, and only the main site makes one; an \
+             operator gives the site a copy with `trovato site adopt-template <site> item_type {}`",
+            item_type.type_name
+        )),
+        Err(e) => Some(format!("failed to look for the comment type: {e:#}")),
+    }
+}
+
+/// What makes `item_type`, of the kind comment, no comment type: one of the
+/// fields every comment has is not there or has a limit, which nothing honours,
+/// or it has one no comment can have.
+fn comment_type_problem(item_type: &ItemType) -> Option<String> {
+    use crate::content::comment_fields::{OWN, definitions_problem};
+    use crate::content::field_limits::FieldLimits;
+    let fields = crate::content::type_registry::definitions_of(&item_type.settings);
+    OWN.iter()
+        .find(|own| !fields.iter().any(|f| f.field_name == **own))
+        .map(|own| format!("a comment type has the field '{own}', and this one does not"))
+        .or_else(|| {
+            let limited = fields.iter().find(|f| {
+                OWN.contains(&f.field_name.as_str())
+                    && (FieldLimits::check(&f.settings).is_err()
+                        || !FieldLimits::from_settings(&f.settings).is_open())
+            })?;
+            Some(format!(
+                "field '{}': `settings.access` limits a field a comment type adds, and this one is \
+                 a comment's own, which everybody who reads the comment is shown. Take `access` \
+                 out of it",
+                limited.field_name
+            ))
+        })
+        .or_else(|| definitions_problem(&fields))
 }
 
 /// The most translations a refusal of an import names.

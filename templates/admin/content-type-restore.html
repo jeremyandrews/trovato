@@ -5,7 +5,7 @@
 
 {% block content %}
 <div class="admin-card confirm">
-    <p class="confirm__question">{{ t(s="Put this content type back as it came with the system or its plugin? Every change this site made to its name, its settings and its fields is lost.") }}</p>
+    <p class="confirm__question">{% if of_comments %}{{ t(s="Put this comment type back as it came with the system? Every change this site made to its name and its fields is lost.") }}{% else %}{{ t(s="Put this content type back as it came with the system or its plugin? Every change this site made to its name, its settings and its fields is lost.") }}{% endif %}</p>
     {% if going.label != going.shipped_label %}
     <p>{{ t(s="It is named {name} again.", name=going.shipped_label) }}</p>
     {% endif %}
@@ -15,7 +15,7 @@
         {% for label in going.fields_lost_labels %}<li>{{ label }}</li>{% endfor %}
     </ul>
     {% endif %}
-    <p>{{ t(s="The content stays. What it holds in a field that goes is kept, and may still show on its page. A limit on who may see or change a field goes with the change that set it.") }}</p>
+    <p>{% if of_comments %}{{ t(s="The comments stay. What they hold in a field that goes is kept, and no longer shown. A limit on who may see or change a field goes with the change that set it.") }}{% else %}{{ t(s="The content stays. What it holds in a field that goes is kept, and may still show on its page. A limit on who may see or change a field goes with the change that set it.") }}{% endif %}</p>
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     <p><a href="/admin/structure/types/{{ type_name }}/edit">{{ t(s="Cancel") }}</a></p>
 </div>
