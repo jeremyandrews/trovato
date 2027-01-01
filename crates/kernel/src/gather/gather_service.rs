@@ -15,7 +15,7 @@ use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
 use super::item_links::{ItemLinkFields, MayHold};
 use super::paging;
-use super::query_builder::{GatherQueryBuilder, SteeredBy};
+use super::query_builder::{GatherQueryBuilder, SteeredBy, Withheld};
 use super::ranked;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
@@ -2841,8 +2841,7 @@ impl GatherService {
         };
         // The rows whose columns are read by the field each is of.
         let by_field = |item: &access::RowItem| {
-            use crate::content::kind::{COMMENT_CODE, PROFILE_CODE};
-            matches!(item.kind, COMMENT_CODE | PROFILE_CODE)
+            item.holds_a_profile() || item.kind == crate::content::kind::COMMENT_CODE
         };
         let mut link_fields: HashMap<&str, Vec<trovato_sdk::types::FieldDefinition>> =
             HashMap::new();
@@ -2854,9 +2853,9 @@ impl GatherService {
             {
                 continue;
             }
-            if !link_fields.contains_key(item.item_type.as_str()) {
+            if !link_fields.contains_key(item.fields_of()) {
                 let mut fields = types
-                    .get_or_load(&item.item_type)
+                    .get_or_load(item.fields_of())
                     .await
                     .ok()
                     .flatten()
@@ -2865,9 +2864,9 @@ impl GatherService {
                 if !by_field(item) {
                     fields.retain(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link));
                 }
-                link_fields.insert(&item.item_type, fields);
+                link_fields.insert(item.fields_of(), fields);
             }
-            let fields = &link_fields[item.item_type.as_str()];
+            let fields = &link_fields[item.fields_of()];
             if by_field(item) {
                 for (_, column) in link_columns(row, field_map, fields) {
                     named.extend(
@@ -2890,7 +2889,7 @@ impl GatherService {
         }
         let shown = link_targets::viewable(items, viewer, &named).await;
         for (row, item) in rows.iter_mut().zip(row_items) {
-            let Some(fields) = link_fields.get(item.item_type.as_str()) else {
+            let Some(fields) = link_fields.get(item.fields_of()) else {
                 continue;
             };
             if by_field(item) {
@@ -3324,14 +3323,24 @@ impl GatherService {
         }
         let builder = match (self.item_access.get(), steered) {
             (Some(items), Some(by)) => {
-                let (shown, withheld) = match by {
+                let (shown, refused, those) = match by {
                     SteeredBy::Fields(names) => {
-                        let shown = items.shown_profile_fields(viewer).await;
-                        let names: Vec<String> = names.into_iter().collect();
-                        let withheld = items.withholds_profile_fields(viewer, &names, "view", None);
-                        (shown, withheld.await)
+                        let names: HashSet<String> = names.into_iter().collect();
+                        (
+                            items.shown_profile_fields(viewer).await,
+                            items.refused_profile_fields(viewer, Some(&names)).await,
+                            Withheld::Everybodys,
+                        )
                     }
-                    SteeredBy::Anything => (None, items.withholds_any_profile_field(viewer).await),
+                    SteeredBy::Anything => {
+                        let refused = items.refused_profile_fields(viewer, None).await;
+                        (None, refused, Withheld::Others)
+                    }
+                };
+                let withheld = match refused {
+                    None => Withheld::Everybodys,
+                    Some(refused) if refused.is_empty() => Withheld::Nobodys,
+                    Some(_) => those,
                 };
                 builder
                     .with_shown_profile_fields(shown.unwrap_or_default())
@@ -4015,6 +4024,9 @@ impl GatherService {
             .map(|item| (item.id, item.item_type.as_str(), item.author_id));
         let every_site = builder.definition().network_wide;
         let profiles = ItemService::profile_rows(&mut *db, rows, viewer, every_site).await;
+        for item in &mut page.items {
+            item.of_profile = profiles.is_translated(item.id);
+        }
         // A `false` decision means "drop this field".
         let mut decisions = items
             .field_access_decisions_page_on(&mut *db, viewer, &asked, "view", &profiles)
@@ -4037,30 +4049,22 @@ impl GatherService {
                     decided.insert(name.clone(), shown);
                 }
             }
-            let profile = |i: &access::RowItem| i.kind == crate::content::kind::PROFILE_CODE;
-            if sees_all && page.items.iter().any(profile) {
-                // The same of profiles, by the site each is of.
-                let ids: Vec<Uuid> = page.items.iter().map(|i| i.id).collect();
-                let sites = sqlx::query_as("SELECT id, tenant_id FROM item WHERE id = ANY($1)")
-                    .bind(ids)
-                    .fetch_all(&mut *db);
-                let sites: HashMap<Uuid, Uuid> = match sites.await {
-                    Ok(sites) => sites.into_iter().collect(),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "the sites of a listing's profiles could not be read");
-                        HashMap::new()
-                    }
-                };
-                for ((decided, (_, _, names)), item) in
-                    decisions.iter_mut().zip(&asked).zip(&page.items)
-                {
-                    for name in names.iter().filter(|_| profile(item)) {
-                        let site = sites.get(&item.id);
-                        let shown = site.is_some_and(|site| builder.a_profile_has(*site, name));
-                        decided.insert(name.clone(), shown);
-                    }
+            // The same of profiles and their translations, by the site each is of.
+            for (decided, (id, _, names)) in decisions.iter_mut().zip(&asked) {
+                if let Some(site) = profiles.site_of(*id) {
+                    let shown = |name: &String| (name.clone(), builder.a_profile_has(site, name));
+                    decided.extend(names.iter().map(shown));
                 }
             }
+        }
+        // What a profile holds that is as none to everybody.
+        let whole = whole_fields_keys.iter().map(String::as_str);
+        let whole: Vec<&str> = whole.chain(is_star.then_some("fields")).collect();
+        for ((row, item), decided) in page.rows.iter().zip(&page.items).zip(&mut decisions) {
+            let held = whole.iter().filter(|_| item.holds_a_profile());
+            let held = held.filter_map(|key| row.get(*key)?.as_object()).flatten();
+            let none = held.filter(|(name, value)| builder.is_misplaced(name, value));
+            decided.extend(none.map(|(name, _)| (name.clone(), false)));
         }
 
         // The search vector is the words of every field in one column, which no

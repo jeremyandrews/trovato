@@ -1718,6 +1718,20 @@ fn field_add_form(
             format!("{} ({})", k.kind.label, k.plugin),
         )
     }));
+    let mut machine_name = FormElement::textfield()
+        .title("Machine name")
+        .default_value(values.name.clone())
+        .required()
+        .attribute("pattern", "[a-z][a-z0-9_]*")
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .weight(1);
+    if type_name == PROFILE_TYPE {
+        machine_name = machine_name.description(
+            "If a deleted field had this name, what people entered there comes back with it, \
+             and becomes visible to everybody you show the field to.",
+        );
+    }
     crate::form::Form::new(field_add_form_id(type_name))
         .action(format!("/admin/structure/types/{type_name}/fields/add"))
         .element(
@@ -1731,17 +1745,7 @@ fn field_add_form(
                 .attribute("data-machine-name-max", "32")
                 .weight(0),
         )
-        .element(
-            "name",
-            FormElement::textfield()
-                .title("Machine name")
-                .default_value(values.name.clone())
-                .required()
-                .attribute("pattern", "[a-z][a-z0-9_]*")
-                .attribute("spellcheck", "false")
-                .attribute("autocapitalize", "none")
-                .weight(1),
-        )
+        .element("name", machine_name)
         .element(
             "field_type",
             FormElement::select(type_options)
@@ -2791,7 +2795,8 @@ fn visibility_element(
         .title("Who sees this")
         .description(
             "The person and who administers accounts always see it. Everybody else sees it on \
-             the profile, in listings and through the API only when this says so.",
+             the profile, in listings and through the API only when this says so. If you let \
+             more people see it, what people have already entered becomes visible to them too.",
         )
         .default_value(held.unwrap_or(Visibility::Private.as_str()))
         .required()

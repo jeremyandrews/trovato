@@ -94,6 +94,21 @@ pub(crate) enum SteeredBy {
     Anything,
 }
 
+/// The profiles that a gather steered by a field leaves out, whatever its visibility
+/// opens, because a limit or a plugin refuses one to the viewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Withheld {
+    /// None: the visibility alone decides.
+    #[default]
+    Nobodys,
+    /// All but the viewer's own: what steers the gather may be any field, the refused one
+    /// among them.
+    Others,
+    /// All of them: the refused field itself steers it, or a plugin that guards fields is
+    /// missing or does not answer.
+    Everybodys,
+}
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -157,9 +172,9 @@ pub struct GatherQueryBuilder {
     /// The fields of somebody else's profile the viewer is shown
     /// ([`Self::with_shown_profile_fields`]).
     shown_profile_fields: std::collections::HashSet<String>,
-    /// Whether every profile is left out of a gather steered by a field of one
-    /// ([`Self::with_profiles_withheld`]).
-    profiles_withheld: bool,
+    /// Which profiles are left out of a gather steered by a field of one, whatever its
+    /// visibility ([`Self::with_profiles_withheld`]).
+    profiles_withheld: Withheld,
 
     /// The fields the viewer may not see, by comment type
     /// ([`Self::with_hidden_comment_fields`]).
@@ -200,7 +215,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             shown_profile_fields: Default::default(),
-            profiles_withheld: false,
+            profiles_withheld: Withheld::default(),
             hidden_comment_fields: Default::default(),
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
@@ -230,7 +245,7 @@ impl GatherQueryBuilder {
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
             shown_profile_fields: Default::default(),
-            profiles_withheld: false,
+            profiles_withheld: Withheld::default(),
             hidden_comment_fields: Default::default(),
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
@@ -344,10 +359,9 @@ impl GatherQueryBuilder {
         self
     }
 
-    /// Say that a plugin which guards fields is missing or does not answer
-    /// (`ItemService::withholds_profile_fields`): a gather that is steered by a field
-    /// then lists no profile, the viewer's own neither.
-    pub(crate) fn with_profiles_withheld(mut self, withheld: bool) -> Self {
+    /// Say which profiles the gather does not list, as the viewer is refused one of the
+    /// fields that steer it (`ItemService::refused_profile_fields`).
+    pub(crate) fn with_profiles_withheld(mut self, withheld: Withheld) -> Self {
         self.profiles_withheld = withheld;
         self
     }
@@ -879,7 +893,11 @@ impl GatherQueryBuilder {
         let rule = match self.steered_by() {
             SteeredBy::Fields(names) if names.is_empty() => None,
             // Nobody's own is among them.
-            _ if self.profiles_withheld => shown_fields(None, every_site),
+            _ if self.profiles_withheld == Withheld::Everybodys => shown_fields(None, every_site),
+            _ if self.profiles_withheld == Withheld::Others => {
+                let only = viewer.map(|v| UserContext::authenticated(v.id, Vec::new()));
+                shown_fields(only.as_ref(), every_site)
+            }
             _ if all_here => shown_open_fields(viewer, every_site),
             SteeredBy::Fields(names)
                 if names.iter().all(|n| self.shown_profile_fields.contains(n)) =>
@@ -1319,11 +1337,14 @@ impl GatherQueryBuilder {
                     // but for a part of a link, which no longer says where it leads.
                     let expr = match &field.table_alias {
                         Some(alias) => self.unless_unread(alias, jsonb_path, expr),
-                        None if jsonb_path.contains('.') => {
+                        None => {
                             let name = super::access::governing_field(jsonb_path);
-                            Self::unless(self.links_an_item(table, name), expr)
+                            let may = self.may_hold(table);
+                            let none = self.item_link_fields.misplaced(table, name, may);
+                            let part = jsonb_path.contains('.');
+                            let link = part.then(|| self.links_an_item(table, name)).flatten();
+                            Self::unless(none.into_iter().chain(link).reduce(SimpleExpr::or), expr)
                         }
-                        None => expr,
                     };
                     query.expr_as(expr, Alias::new(field.result_key()));
                 } else if field.field_name == "title" && self.translation_applies_to(table) {
@@ -1542,6 +1563,12 @@ impl GatherQueryBuilder {
                 ..Default::default()
             },
         }
+    }
+
+    /// Whether a profile's `value` under `name` is as none
+    /// ([`super::item_links::ItemLinkFields::is_misplaced`]).
+    pub(crate) fn is_misplaced(&self, name: &str, value: &serde_json::Value) -> bool {
+        self.item_link_fields.is_misplaced(name, value)
     }
 
     /// Whether the profiles of the site `tenant` have the field `name`.

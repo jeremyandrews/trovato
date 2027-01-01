@@ -49,10 +49,14 @@ pub struct FacetAccess {
 struct ProfileFacets {
     /// The fields of somebody else's profile the viewer is shown.
     shown: std::collections::HashSet<String>,
-    /// ` AND ...` for a list that reads these alone.
+    /// Those a limit or a plugin keeps from the viewer in any profile; `None` is all.
+    refused: Option<std::collections::HashSet<String>>,
+    /// ` AND ...` for a list that reads none of these, and only what they are shown.
     open: String,
-    /// ` AND ...` for any other.
+    /// ` AND ...` for any other that reads none of these.
     closed: String,
+    /// ` AND ...` for one that reads one of them: nobody's gives a value.
+    none: String,
 }
 
 impl FacetAccess {
@@ -65,9 +69,18 @@ impl FacetAccess {
         let Some(profiles) = &self.profiles else {
             return (self.rows.clone(), self.shareable);
         };
-        let mut fields = fields.into_iter().map(super::access::governing_field);
-        let open = fields.all(|name| profiles.shown.contains(name));
-        let rule = if open {
+        let fields: Vec<&str> = fields
+            .into_iter()
+            .map(super::access::governing_field)
+            .collect();
+        let refused = match &profiles.refused {
+            Some(refused) => fields.iter().any(|name| refused.contains(*name)),
+            None => true,
+        };
+        let open = !refused && fields.iter().all(|name| profiles.shown.contains(*name));
+        let rule = if refused {
+            &profiles.none
+        } else if open {
             &profiles.open
         } else {
             &profiles.closed
@@ -283,37 +296,32 @@ impl GatherService {
             use crate::content::profile_kind::{shown_fields, shown_open_fields};
             // Translations of other content alone are nobody's profile to ask about.
             let everywhere = definition.network_wide;
-            let (shown, withheld) = match self.item_service() {
+            let (shown, refused) = match self.item_service() {
                 Some(items)
                     if lists.profiles
                         || items.lists_translated_profiles(viewer, everywhere).await =>
                 {
                     (
                         items.shown_profile_fields(viewer).await,
-                        items.withholds_any_profile_field(viewer).await,
+                        items.refused_profile_fields(viewer, None).await,
                     )
                 }
-                _ => (None, false),
+                _ => (None, Some(Default::default())),
             };
-            let rule = |sql| format!(" AND ({})", crate::group::rules::render(sql));
+            let rule = |sql: Option<_>| {
+                let sql = sql.map(|sql| format!(" AND ({})", crate::group::rules::render(sql)));
+                sql.unwrap_or_default()
+            };
             // Options are the site's own, also of a gather of every site.
-            if withheld {
-                // A guard of fields is missing or silent: nobody's gives one, the
-                // viewer's own neither.
-                shown_fields(None, false).map(|none| ProfileFacets {
-                    shown: Default::default(),
-                    open: rule(none.clone()),
-                    closed: rule(none),
-                })
-            } else {
-                shown_fields(Some(viewer), false)
-                    .zip(shown_open_fields(Some(viewer), false))
-                    .map(|(closed, open)| ProfileFacets {
-                        shown: shown.unwrap_or_default(),
-                        open: rule(open),
-                        closed: rule(closed),
-                    })
-            }
+            let closed = shown_fields(Some(viewer), false);
+            let every = closed.is_none() && refused.as_ref().is_some_and(|r| r.is_empty());
+            (!every).then(|| ProfileFacets {
+                shown: shown.unwrap_or_default(),
+                refused,
+                open: rule(shown_open_fields(Some(viewer), false)),
+                closed: rule(closed),
+                none: rule(shown_fields(None, false)),
+            })
         } else {
             None
         };

@@ -19,7 +19,8 @@ use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 
 use super::handlers::is_safe_identifier;
-use crate::content::kind::{COMMENT_CODE, PROFILE_CODE};
+use crate::content::kind::COMMENT_CODE;
+use crate::content::kind::PROFILE_CODE;
 use crate::content::profile_kind::{is_the_kernels, original_profile_that};
 
 /// The jsonpath of a link to an item, alone or in a list: what
@@ -88,9 +89,28 @@ impl ItemLinkFields {
     pub(crate) fn of_row(&self, item: &super::access::RowItem) -> Option<&Vec<String>> {
         match item.kind {
             COMMENT_CODE => self.comments.get(&item.item_type),
-            PROFILE_CODE => Some(&self.profiles),
-            _ => None,
+            _ => item.holds_a_profile().then_some(&self.profiles),
         }
+    }
+
+    /// Whether `name` is no `Link` of a profile and `value` is a link to an item all the
+    /// same, as of a field that was made again with another type: nobody is asked about
+    /// the item, so it is as none.
+    pub(crate) fn is_misplaced(&self, name: &str, value: &serde_json::Value) -> bool {
+        names_an_item(value) && !self.profiles.iter().any(|f| f == name)
+    }
+
+    /// [`Self::is_misplaced`] of the field `name` of a row of `table` in a statement, for
+    /// what it selects: an index of the field is not read there.
+    pub(crate) fn misplaced(&self, table: &str, name: &str, may: MayHold) -> Option<SimpleExpr> {
+        let asks = may.profiles || may.translations;
+        let safe = is_safe_identifier(table) && is_safe_identifier(name);
+        if !asks || !safe || self.profiles.iter().any(|f| f == name) {
+            return None;
+        }
+        let profile = Expr::col((Alias::new(table), Alias::new("kind"))).eq(PROFILE_CODE);
+        let of_one = profile.or(original_profile_that(table, |_| Expr::val(true).into()));
+        Some(holds_one(table, name).and(of_one))
     }
 
     /// Whether the profiles of the site `tenant` have the field `name`.
@@ -226,7 +246,7 @@ impl ItemLinkFields {
 
 /// Whether a `Link` field's `value` holds a link to an item, alone or in a list: what
 /// [`ItemLinkFields::hold`] asks in a statement, of a row that is read already.
-pub(super) fn names_an_item(value: &serde_json::Value) -> bool {
+pub(crate) fn names_an_item(value: &serde_json::Value) -> bool {
     let names = |value: &serde_json::Value| value.get("target_item").is_some();
     names(value) || value.as_array().is_some_and(|all| all.iter().any(names))
 }

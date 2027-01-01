@@ -16,7 +16,7 @@ pub mod field_index;
 pub mod field_sql;
 mod gather_service;
 mod handlers;
-mod item_links;
+pub(crate) mod item_links;
 pub mod joinable;
 #[doc(hidden)]
 pub mod lean_spec;

@@ -709,10 +709,7 @@ pub(super) async fn check(
         let others = stored.filter(|name| !changes.contains_key(*name));
         let names: Vec<String> = changes.keys().chain(others).cloned().collect();
         let items = state.items();
-        if items
-            .withholds_profile_fields(user, &names, "edit", Some(*id))
-            .await
-        {
+        if items.withholds_profile_fields(user, &names, *id).await {
             checked.profile = None;
             checked.withheld = true;
         }
