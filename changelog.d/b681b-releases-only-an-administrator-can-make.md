@@ -1,0 +1,3 @@
+Only an administrator of the repository can create, move or delete a `v*` tag, and the workflows that publish run pinned actions.
+
+Any pushed `v*` tag publishes a release, `latest` included. A tag ruleset on the repository now keeps those tags to its administrators, whose releases publish as before, with no approval and no wait. The four workflows that can publish an image or write to the repository named most of their actions by movable tags, so whoever moved one of those tags could have run code with the right to publish. They now name full commits, and `scripts/ci-check-pinned-actions.sh` fails CI on a workflow with such rights that does not. `docs/RELEASING.md` says who can push a release tag and how to move a pin.

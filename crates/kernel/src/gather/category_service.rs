@@ -310,6 +310,22 @@ impl CategoryService {
         Ok(tag)
     }
 
+    /// After `ItemService` wrote the tag `id` of `category_id` (its
+    /// `create_tag` or `update_tag`, which tell plugins): the category's
+    /// tag lists cleared here and the write audited, as this service's own
+    /// tag writes are. `action` is `create` or `update`.
+    pub async fn tag_written(&self, action: &str, id: Uuid, category_id: &str, label: &str) {
+        // The write told every server already (`CacheKind::Categories`).
+        self.clear_here(category_id);
+        self.audit(
+            action,
+            "tag",
+            id,
+            serde_json::json!({ "category": category_id, "label": label }),
+        )
+        .await;
+    }
+
     /// After a change of `tag`, as stored now: its category's cache cleared,
     /// `tap_categories_term_update` sent and the change audited.
     async fn announce_change(&self, tag: &Tag) {
@@ -457,13 +473,19 @@ impl CategoryService {
     /// Invalidate a category's tag list, here and on every other server (which
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
+        self.clear_here(category_id);
+        bump(CacheKind::Categories);
+    }
+
+    /// [`Self::invalidate_cache`] but for telling the other servers: this
+    /// server's list of `category_id` and the edge cache.
+    fn clear_here(&self, category_id: &str) {
         if crate::tenant_scope::tenant().is_some() {
             // Each site holds its own copy of a shared vocabulary's list.
             self.tag_cache.invalidate_all();
         } else {
             self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
         }
-        bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
 

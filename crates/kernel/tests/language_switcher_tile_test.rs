@@ -345,11 +345,7 @@ fn network() -> &'static TestApp {
             let handle = common::shared_runtime_handle();
             std::thread::spawn(move || {
                 handle.block_on(async {
-                    trovato_test_utils::ScratchDb::drop_stale("switcher").await;
-                    let db = trovato_test_utils::ScratchDb::create("switcher").await;
-                    trovato_kernel::db::run_migrations(db.pool())
-                        .await
-                        .expect("migrate the network");
+                    let db = common::migrated_db::migrated_scratch_db("switcher").await;
                     let url = db.url();
                     let app = TestApp::with_config(|config| config.database_url = url).await;
                     sqlx::query("DELETE FROM language WHERE id <> 'en'")

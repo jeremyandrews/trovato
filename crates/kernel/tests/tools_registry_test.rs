@@ -171,6 +171,7 @@ fn the_kernel_registers_every_operation() {
         "menu_link_delete",
         "menu_link_update",
         "menu_list",
+        "menu_override_set",
         "menu_update",
         "oauth_client_revoke",
         "oauth_consent_revoke",

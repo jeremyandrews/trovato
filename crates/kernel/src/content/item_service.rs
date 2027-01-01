@@ -22,6 +22,7 @@ use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
 use super::translation_drafts::{self, Asked};
+use crate::cache::drop_entries::drop_entries;
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
@@ -219,7 +220,7 @@ pub(super) struct ItemServiceInner {
     /// The loaded content types, whose fields carry the limits a site builder
     /// set (B531). Set once by `AppState`; a service built without it knows no
     /// limit.
-    content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
+    pub(super) content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
     /// Whether a path is open to a viewer ([`ItemService::set_path_gate`]).
     path_gate: std::sync::OnceLock<PathGate>,
     /// The file store, which a media item's source reads an image's
@@ -1191,8 +1192,6 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
-                    // One site's entries are dropped by `clear_local_tenant`.
-                    .support_invalidation_closures()
                     .build(),
                 field_access_cache,
                 metrics,
@@ -3537,6 +3536,22 @@ impl ItemService {
         .fetch_optional(&self.inner.pool)
         .await
         .context("failed to load item translation")
+    }
+
+    /// The definition of `item_type`, loaded when it is not yet: `None` for no
+    /// such type, or from a service built without the registry.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub(super) async fn definition_of(
+        &self,
+        item_type: &str,
+    ) -> Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
+        match self.inner.content_types.get() {
+            Some(types) => types.get_or_load(item_type).await,
+            None => Ok(None),
+        }
     }
 
     /// The fields of `item_type`, from the loaded types: what a translation of
@@ -6041,24 +6056,32 @@ impl ItemService {
         let mut conn = self.inner.pool.acquire().await?;
         let (mut definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
-        let conn = match links {
-            LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _)
-                if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) =>
-            {
-                // Not held while the decision takes one of its own.
-                drop(conn);
-                self.ask_only_what_is_shown(
-                    item_type,
-                    item,
-                    writer,
-                    &mut definitions,
-                    &mut type_rules,
-                )
+        let mut seen = previous.map(std::borrow::Cow::Borrowed);
+        if let (LinkTargets::Comment(writer, sent, shown), Some(stored)) = (links, previous) {
+            type_rules.shown = shown.cloned().unwrap_or_default();
+            // Not held while the decision takes one of its own.
+            drop(conn);
+            let hidden =
+                crate::display::link_targets::hidden_in(self, writer, &definitions, stored).await;
+            // A list is kept whatever is sent.
+            let (new, kept) = hidden.iter().cloned().partition::<Vec<_>, _>(|name| {
+                !stored[name].is_array()
+                    && !super::constraints::is_empty(sent.and_then(|sent| sent.get(name)))
+            });
+            seen = Some(crate::content::item_checks::without(stored, &new));
+            (type_rules.unseen, type_rules.kept) = (hidden, kept);
+            conn = self.inner.pool.acquire().await?;
+        }
+        if let LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _) = links
+            && kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND)
+        {
+            // Not held while the decision takes one of its own.
+            drop(conn);
+            self.ask_only_what_is_shown(item_type, item, writer, &mut definitions, &mut type_rules)
                 .await;
-                self.inner.pool.acquire().await?
-            }
-            _ => conn,
-        };
+            conn = self.inner.pool.acquire().await?;
+        }
+        let previous = seen.as_deref();
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
@@ -6085,7 +6108,9 @@ impl ItemService {
             _ => HashSet::new(),
         };
         let (conn, unseen) = match links {
-            LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _)
+            LinkTargets::Now(Some(writer))
+            | LinkTargets::With(writer, _)
+            | LinkTargets::Comment(writer, ..)
                 if crate::content::media_field::ids_in(fields, &definitions)
                     .next()
                     .is_some() =>
@@ -6097,7 +6122,9 @@ impl ItemService {
                     .await?;
                 (self.inner.pool.acquire().await?, Some(unseen))
             }
-            LinkTargets::Now(_) | LinkTargets::With(..) => (conn, Some(HashSet::new())),
+            LinkTargets::Now(_) | LinkTargets::With(..) | LinkTargets::Comment(..) => {
+                (conn, Some(HashSet::new()))
+            }
             LinkTargets::Later => (conn, None),
         };
         let locked = crate::content::item_checks::check_item(
@@ -6873,22 +6900,39 @@ impl ItemService {
             .map(|n| (*n).to_string())
             .collect();
         // One decision per distinct (type, group context) of the page (B485b).
+        // A comment's text has the one name: the other is no field of it, which
+        // is a name nobody is shown and says nothing of the text.
+        let mut names_of: HashMap<String, Vec<String>> = HashMap::new();
+        for r in &visible {
+            if !names_of.contains_key(&r.item_type) {
+                let gone = self
+                    .undeclared_on_a_comment(&r.item_type, &body_names)
+                    .await;
+                let mut names = body_names.clone();
+                names.retain(|name| !gone.contains(name));
+                names_of.insert(r.item_type.clone(), names);
+            }
+        }
         let rows: Vec<(Uuid, String, Vec<String>)> = visible
             .iter()
-            .map(|r| (r.id, r.item_type.clone(), body_names.clone()))
+            .map(|r| {
+                let names = names_of.get(&r.item_type).unwrap_or(&body_names);
+                (r.id, r.item_type.clone(), names.clone())
+            })
             .collect();
         let decisions = self
             .field_access_decisions_page(viewer, &rows, "view", &ProfileRows::default())
             .await;
-        let redact: HashSet<Uuid> = visible
+        // By the names asked for that row: one that was not asked denies nothing.
+        let redact: HashSet<Uuid> = rows
             .iter()
             .zip(&decisions)
-            .filter(|(_, decisions)| {
-                body_names
+            .filter(|((_, _, asked), decisions)| {
+                asked
                     .iter()
                     .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(false))
             })
-            .map(|(r, _)| r.id)
+            .map(|((id, ..), _)| *id)
             .collect();
         for r in &mut visible {
             if redact.contains(&r.id) {
@@ -8258,6 +8302,47 @@ impl ItemService {
         }
     }
 
+    /// Those of `names` that a limit of the type `item_type` keeps `user` from, whatever
+    /// a plugin says: every one they hold no grant for when the type cannot be read.
+    pub(crate) async fn limited_from(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        names: &[String],
+        operation: &str,
+    ) -> Vec<String> {
+        if user.is_admin() || user.is_background() {
+            return Vec::new();
+        }
+        let limits = self.limits_of(item_type, operation).await;
+        let granted = |name: &str| {
+            let grant = crate::content::field_limits::permission(operation, item_type, name);
+            user.has_permission(&grant)
+        };
+        names
+            .iter()
+            .filter(|name| limits.as_ref().is_none_or(|limited| limited.contains(name)))
+            .filter(|name| !granted(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Those of `names` that are no field of the comment type `item_type`, whose
+    /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
+    /// none for an item of another kind.
+    ///
+    /// [`ContentTypeRegistry::undeclared_on_a_comment`]: super::type_registry::ContentTypeRegistry::undeclared_on_a_comment
+    pub(super) async fn undeclared_on_a_comment(
+        &self,
+        item_type: &str,
+        names: &[String],
+    ) -> Vec<String> {
+        match self.inner.content_types.get() {
+            Some(types) => types.undeclared_on_a_comment(item_type, names).await,
+            None => Vec::new(),
+        }
+    }
+
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
     fn field_access_is_decided(&self) -> bool {
@@ -8527,7 +8612,8 @@ impl ItemService {
     /// them all, uncached (B663). `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
-    /// Admin bypasses entirely. Cache-hit fields are served from the cache;
+    /// Admin bypasses entirely, but for what a comment holds under a name its type
+    /// has no field of, which nobody may view. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// and allows the rest, and **every** missed field's decision is written
@@ -8570,7 +8656,7 @@ impl ItemService {
     /// [`Self::field_access_decisions_on`], or `None` when a plugin that guards
     /// fields did not load, or did not answer now or earlier in this request:
     /// nobody but an administrator may then view or edit any of them.
-    async fn answered_field_decisions(
+    pub(super) async fn answered_field_decisions(
         &self,
         user: &UserContext,
         item_type: &str,
@@ -8584,11 +8670,17 @@ impl ItemService {
         if operation == "view" && !super::profile_kind::shows_fields_to(item_type, user, own) {
             return Some(hidden_fields(field_names));
         }
+        // What a comment holds under a name its type has no field of is shown to
+        // nobody, an administrator included.
+        if operation == "view" {
+            let gone = self.undeclared_on_a_comment(item_type, field_names).await;
+            decisions.extend(gone.into_iter().map(|name| (name, false)));
+        }
 
         // Admin bypass — every field is visible, no dispatch, no cache traffic.
         if user.is_admin() {
             for name in field_names {
-                decisions.insert(name.clone(), true);
+                decisions.entry(name.clone()).or_insert(true);
             }
             return Some(decisions);
         }
@@ -8605,11 +8697,9 @@ impl ItemService {
         // cache or plugin: a limited field the viewer holds no grant for is
         // denied whatever a plugin would say, and a plugin may still deny the
         // rest.
-        let limits = if user.is_background() {
-            Some(Vec::new())
-        } else {
-            self.limits_of(item_type, operation).await
-        };
+        let limited = self
+            .limited_from(user, item_type, field_names, operation)
+            .await;
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
         // Read before the dispatch, the epoch of the plugins each site runs
@@ -8624,12 +8714,10 @@ impl ItemService {
         );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
-            if limits.as_ref().is_none_or(|limited| limited.contains(name))
-                && !user.is_background()
-                && !user.has_permission(&crate::content::field_limits::permission(
-                    operation, item_type, name,
-                ))
-            {
+            if decisions.contains_key(name) {
+                continue;
+            }
+            if limited.contains(name) {
                 decisions.insert(name.clone(), false);
                 continue;
             }
@@ -8836,7 +8924,9 @@ impl ItemService {
     /// - submitted with the identical value ⇒ accepted, so a form that
     ///   round-tripped a value is not an error;
     /// - **absent** ⇒ copied back from `stored`, because a JSON update replaces
-    ///   the whole object and leaving a field out would otherwise erase it;
+    ///   the whole object and leaving a field out would otherwise erase it. The
+    ///   same, whoever writes, for what a comment holds under a name its type has
+    ///   no field of;
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
@@ -8927,10 +9017,18 @@ impl ItemService {
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
+        // What a comment holds under a name its type has no field of was not
+        // shown to whoever wrote this, so that they do not send it says nothing.
+        let unsent: Vec<String> = names
+            .iter()
+            .filter(|name| !submitted_obj.contains_key(*name))
+            .cloned()
+            .collect();
+        let unshown = self.undeclared_on_a_comment(item_type, &unsent).await;
         for name in &names {
             // Every name has a decision when the plugins answered; one without is
             // not editable.
-            if decisions.get(name).copied().unwrap_or(false) {
+            if decisions.get(name).copied().unwrap_or(false) && !unshown.contains(name) {
                 continue;
             }
             match (
@@ -8954,6 +9052,35 @@ impl ItemService {
             return Err(WriteDenied::Fields(refused));
         }
         Ok(Some(serde_json::Value::Object(out)))
+    }
+
+    /// The `Link` fields of the comment type `item_type` in which `user` is shown
+    /// nothing: `stored` has no value there, or a link to an item they may not open or
+    /// that is gone. An empty value they send for one says nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the type cannot be read.
+    pub(super) async fn unshown_links(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        stored: &serde_json::Value,
+    ) -> Result<Vec<String>> {
+        use crate::display::link_targets::{hidden_in, link_fields};
+        let Some(types) = self.inner.content_types.get() else {
+            return Ok(Vec::new());
+        };
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(Vec::new());
+        };
+        let mut unshown = hidden_in(self, user, &definition.fields, stored).await;
+        unshown.extend(
+            link_fields(&definition.fields)
+                .filter(|name| stored.get(name).is_none())
+                .map(str::to_string),
+        );
+        Ok(unshown)
     }
 
     /// Decide the `status` an item write may store, refusing a published state
@@ -10059,7 +10186,8 @@ impl ItemService {
     /// Every revision's `fields` is cut to what `accessible_fields(.., "view")`
     /// allows, in one batched decision over the names all of them carry. A field
     /// the user may not see is therefore absent from every snapshot, and a
-    /// comparison of two snapshots cannot report it even as removed.
+    /// comparison of two snapshots cannot report it even as removed. Nor can it a
+    /// comment's link to an item the user may not open.
     pub async fn load_revisions(
         &self,
         item_id: Uuid,
@@ -10116,8 +10244,40 @@ impl ItemService {
                 }
             }
         }
+        if item.kind == crate::content::kind::COMMENT_CODE {
+            self.drop_hidden_links(&item.item_type, &mut revisions, user)
+                .await
+                .map_err(RevisionAccess::Failed)?;
+        }
 
         Ok(ItemRevisions { item, revisions })
+    }
+
+    /// Take out of `revisions`, of a comment of the type `item_type`, every link to an
+    /// item `user` may not open, or to none, asking once about the items of all of them.
+    async fn drop_hidden_links(
+        &self,
+        item_type: &str,
+        revisions: &mut [ItemRevision],
+        user: &UserContext,
+    ) -> Result<()> {
+        use crate::display::link_targets::{drop_hidden, named, viewable};
+        let types = self.inner.content_types.get().context("no content types")?;
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(());
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for revision in &*revisions {
+            named(&revision.fields, &definition.fields, &mut ids);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let shown = viewable(self, user, &ids).await;
+        for revision in revisions {
+            drop_hidden(&mut revision.fields, &definition.fields, &shown);
+        }
+        Ok(())
     }
 
     /// The Live history of item `item_id`, or the versions of it that are asked
@@ -10410,11 +10570,9 @@ impl ItemService {
     /// Clear this server's cached items of one site, and no other site's:
     /// what another server's [`bump_tenant`] does here.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
-        // Infallible: the cache is built with invalidation closures.
-        let _ = self
-            .inner
-            .cache
-            .invalidate_entries_if(move |_, (_, entry_tenant)| *entry_tenant == tenant);
+        drop_entries(&self.inner.cache, |_, (_, entry_tenant)| {
+            *entry_tenant == tenant
+        });
     }
 
     /// Every stage and the resolved workflow, read from Postgres.

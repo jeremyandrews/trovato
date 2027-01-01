@@ -151,7 +151,7 @@ fn front_page_in_a_second_language() {
             visits.push(visit.await);
         }
         undo().await;
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // The menu is drawn, its translated post at its Italian address.
@@ -298,7 +298,7 @@ fn page_with_media_references() {
             app.cleanup_content_type_on_exit(name);
             let pool = app.db.clone();
             let name = name.to_string();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(&name)
                     .execute(&pool)
@@ -373,7 +373,7 @@ fn page_with_media_references() {
                 .unwrap();
             let file_id = up.id;
             let store = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = store.delete(file_id).await;
             });
             files.push(file_id);
@@ -430,7 +430,7 @@ fn page_with_media_references() {
         for id in files {
             app.state.files().delete(id).await.unwrap();
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         for visit in &visits {
@@ -483,7 +483,7 @@ fn page_with_item_references() {
             app.cleanup_content_type_on_exit(name);
             let pool = app.db.clone();
             let name = name.to_string();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(&name)
                     .execute(&pool)
@@ -557,7 +557,7 @@ fn page_with_item_references() {
                 .unwrap();
             let file_id = up.id;
             let store = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = store.delete(file_id).await;
             });
             files.push(file_id);
@@ -653,7 +653,7 @@ fn page_with_item_references() {
         for id in files {
             app.state.files().delete(id).await.unwrap();
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         for visit in &visits {
@@ -716,7 +716,7 @@ fn pages_with_media_fields() {
         // A fallback should the setup itself fail, as in the test above.
         {
             let (pool, gather) = (app.db.clone(), app.state.gather().clone());
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 for name in ["perf_album", "perf_photo"] {
                     let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                         .bind(name)
@@ -828,7 +828,7 @@ fn pages_with_media_fields() {
                 .unwrap()
                 .id;
             let store = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = store.delete(file).await;
             });
             files.push(file);
@@ -893,7 +893,7 @@ fn pages_with_media_fields() {
         for id in files {
             app.state.files().delete(id).await.unwrap();
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         for (visit, images) in visits.iter().zip([11, 11, 5, 5, 20, 20]) {
@@ -1075,7 +1075,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
                 .unwrap()
                 .id;
             let files = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = files.delete(file).await;
             });
             let fields = serde_json::json!({ "file": file.to_string(), "alt": alts[0] });
@@ -1138,7 +1138,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
             }
         }
         undo().await;
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         for (path, both) in &visits {
@@ -1408,7 +1408,7 @@ fn admin_media_library() {
         }
         // Remove everything before any other test may visit.
         clear().await;
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         for visit in &visits {
@@ -1670,8 +1670,7 @@ const COMMENT_DIGEST: &str = "e6ec1a320125e00c01e046c88cd65dd6";
 #[test]
 fn generate_refuses_a_database_it_did_not_generate() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("genrefuse").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("genrefuse").await;
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status) \
              VALUES (gen_random_uuid(), 'someone', 'x', 'someone@example.invalid', 1)",
@@ -2533,7 +2532,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
         app.cleanup_content_type_on_exit(PHOTO_TYPE);
         {
             let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(PHOTO_TYPE)
                     .execute(&pool)
@@ -2570,7 +2569,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
                 .unwrap();
             let file_id = up.id;
             let store = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = store.delete(file_id).await;
             });
             files.push(file_id);
@@ -2652,7 +2651,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
         for id in files {
             app.state.files().delete(id).await.unwrap();
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // carousel 5 cold, warm; carousel 20 cold, warm; gallery 5 cold, warm;
@@ -2765,7 +2764,7 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
         app.cleanup_content_type_on_exit(CHAIN_TYPE);
         {
             let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                     .bind(CHAIN_TOPICS)
                     .execute(&pool)
@@ -2954,7 +2953,7 @@ fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
             .await
             .unwrap();
         app.state.content_types().invalidate(CHAIN_TYPE);
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // ribbon 5 cold, warm; ribbon 20 cold, warm; chain 5 cold, warm;
@@ -3229,7 +3228,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
         for item_type in [B547_PHOTO, B547_PLACE] {
             app.cleanup_content_type_on_exit(item_type);
             let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(item_type)
                     .execute(&pool)
@@ -3238,7 +3237,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
         }
         {
             let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = trovato_kernel::display::store::delete(&pool, B547_PLACE, "summary").await;
             });
         }
@@ -3307,7 +3306,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
                 .unwrap();
             let file_id = up.id;
             let store = app.state.files().clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = store.delete(file_id).await;
             });
             files.push(file_id);
@@ -3409,13 +3408,13 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
                 .expect("create tile");
                 let pool = app.db.clone();
                 let id = tile.id;
-                common::defer_cleanup(move || async move {
+                common::perf::defer_cleanup_alone(move || async move {
                     let _ = Tile::delete(&pool, id).await;
                 });
                 tiles.push(id);
             }
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
 
         let mut visits = Vec::new();
         for (page, path) in [
@@ -3455,7 +3454,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
         for id in files {
             app.state.files().delete(id).await.unwrap();
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // 5 cold, warm; 20 cold, warm.
@@ -3517,7 +3516,7 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
         app.cleanup_content_type_on_exit(B627_PLACE);
         {
             let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(B627_PLACE)
                     .execute(&pool)
@@ -3598,7 +3597,7 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
                 .await
                 .expect("register the gather");
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
 
         let mut visits = Vec::new();
         for (page, path) in [
@@ -3630,7 +3629,7 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
             .await
             .unwrap();
         app.state.content_types().invalidate(B627_PLACE);
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // 5 cold, warm; 20 cold, warm. Each page attaches the map module and
@@ -3718,7 +3717,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
         app.cleanup_content_type_on_exit(kind);
         {
             let (pool, kind) = (app.db.clone(), kind.to_string());
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                     .bind(&kind)
                     .execute(&pool)
@@ -3811,7 +3810,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
                 .await
                 .expect("register the gather");
         }
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
 
         let mut visits = Vec::new();
         for (page, query) in pages.into_iter().zip(&queries) {
@@ -3841,7 +3840,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
             .await
             .unwrap();
         app.state.content_types().invalidate(kind);
-        common::settle_cache_generations().await;
+        common::perf::settle().await;
         drop(alone);
 
         // 5 cold, warm; 20 cold, warm: one map a page, one card a row.
@@ -3890,11 +3889,8 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
 #[test]
 fn generate_seeds_media_items_that_own_their_files() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("genmedia").await;
+        let db = common::migrated_db::migrated_scratch_db("genmedia").await;
         let pool = db.pool();
-        trovato_kernel::db::run_migrations(pool)
-            .await
-            .expect("migrate");
         // The `blog` type the generator writes posts of, and the media types
         // `trovato_media` installs through its migrations.
         sqlx::query(
@@ -3928,10 +3924,15 @@ fn generate_seeds_media_items_that_own_their_files() {
             batch: 7,
             parallel: 2,
         };
+        // The generator writes site settings, and says so to every server on
+        // this process's Redis, the performance site among them.
+        let alone = shared_site().alone().await;
         let report =
             trovato_kernel::generate::generate(pool, &options, "bg15cb-password-0", |_| {})
                 .await
                 .expect("generate");
+        common::perf::settle().await;
+        drop(alone);
         assert!(!report.already_present);
 
         let count = |sql: &'static str| async move {

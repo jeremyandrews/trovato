@@ -1205,10 +1205,7 @@ async fn trovato(database_url: &str, args: &[&str]) -> Ran {
 #[test]
 fn the_cli_reviews_publishes_and_discards() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b429_stage_cli").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        let db = common::migrated_db::migrated_scratch_db("b429_stage_cli").await;
         let url = db.url();
         let seed = seed(db.pool(), "b429cli").await;
         let machine: String =

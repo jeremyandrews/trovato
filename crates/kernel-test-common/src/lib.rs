@@ -112,7 +112,20 @@ fn new_pagefind_dir() -> std::path::PathBuf {
 /// The app is lazily initialized on first call and reused thereafter.
 /// Initialization runs on a dedicated multi-thread Tokio runtime (via
 /// `SHARED_RT`) so that async resources survive across tests.
+///
+/// # Panics
+///
+/// When the caller does not run on the shared runtime, as the body of
+/// [`run_test`] does. Its pool opens connections as they are asked for, and one
+/// opened on a `#[tokio::test]` runtime would die with that test, in the pool
+/// every later test draws from.
 pub async fn shared_app() -> &'static TestApp {
+    assert_eq!(
+        tokio::runtime::Handle::current().id(),
+        SHARED_RT.handle().id(),
+        "shared_app() belongs to the shared runtime: use #[test] with common::run_test, \
+         not #[tokio::test]"
+    );
     SHARED_APP.get_or_init(|| {
         // Use the shared runtime's handle to initialize inside a
         // separate OS thread (avoiding nested block_on).
@@ -943,26 +956,14 @@ impl TestApp {
             ))
             .with_state(state.clone());
 
-        // Pre-warm all pool connections on SHARED_RT so that no connection
-        // is ever first created on a per-test #[tokio::test] runtime.
-        // Without this, connections lazily opened on test runtimes become
-        // invalid when those runtimes shut down, causing "Tokio context
-        // is being shutdown" errors in later tests that reuse them.
-        //
-        // Until the pool is fully open, not until this task holds all of it: the
-        // field index builds an app starts hold connections while they ask for
-        // one more, and the two then waited for each other until the acquire
-        // timed out, five seconds a site.
-        {
-            let mut conns = Vec::new();
-            while db.size() < config.database_max_connections {
-                match db.acquire().await {
-                    Ok(c) => conns.push(c),
-                    Err(_) => break,
-                }
-            }
-            drop(conns);
-        }
+        // The pool opens a connection when a test asks for one, up to its
+        // maximum. This used to open all of them here, one after another, which
+        // was the largest part of an app start on CI (587 ms of 1.35 s, B686) for
+        // programs that mostly use two or three. It did so because a connection
+        // belongs to the runtime it is opened on and dies with it, so none may
+        // be opened on a `#[tokio::test]` runtime: `shared_app` refuses to be
+        // used from one instead. A test that needs warm connections acquires
+        // them itself.
 
         // Note: We don't do global cleanup here because it interferes with parallel tests.
         // Each test should use unique identifiers and clean up its own data if needed.
@@ -2000,11 +2001,17 @@ pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, S
     } else {
         app.create_and_login_user(&name, password, &mail).await
     };
-    let (db, owned) = (app.db.clone(), name.clone());
-    defer_cleanup(move || async move {
-        let _ = remove_account(&db, &owned).await;
-    });
+    remove_account_on_exit(app, &name);
     (name, cookies)
+}
+
+/// Remove the account `name`, and with it its credentials, when the current test
+/// ends. For a name made with [`username`], which no later run uses again.
+pub fn remove_account_on_exit(app: &TestApp, name: &str) {
+    let (db, name) = (app.db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        let _ = remove_account(&db, &name).await;
+    });
 }
 
 /// Remove the account `name`, which may be an administrator's: under the lock

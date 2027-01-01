@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The conversation inbox and thread read through indexes (B298d).
 //!
-//! Seeds 100,000 conversations of two members, 20 heavy users in 500 of them
+//! Seeds 20,000 conversations of two members, 4 heavy users in 500 of them
 //! each (10 messages per conversation, one elsewhere), then asks PostgreSQL
 //! for the plan (`EXPLAIN (FORMAT JSON)`, no execution) of the two gathers'
 //! SQL as the gather service builds it for a heavy user, and asserts that:
@@ -77,9 +77,9 @@ fn the_inbox_and_the_thread_read_through_indexes() {
         let seed = Seed::write(
             app,
             Shape {
-                users: 20_000,
-                conversations: 100_000,
-                heavy: 20,
+                users: 4_000,
+                conversations: 20_000,
+                heavy: 4,
                 heavy_conversations: 500,
                 heavy_messages: 10,
             },

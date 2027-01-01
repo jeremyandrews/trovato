@@ -150,6 +150,7 @@ fn new_tag(category: &str, label: &str, parents: &[Uuid]) -> NewTag {
         weight: None,
         parent_ids: parents.to_vec(),
         owner_key: None,
+        fields: Default::default(),
     }
 }
 

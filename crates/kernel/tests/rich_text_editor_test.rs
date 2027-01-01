@@ -383,8 +383,7 @@ fn an_administrator_chooses_the_editor_on_the_field_page() {
 #[test]
 fn a_fresh_install_has_the_editor_and_a_running_site_does_not() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b529a_install").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("b529a_install").await;
         let editor = |item_type: &'static str, field: &'static str| {
             let pool = db.pool().clone();
             async move {

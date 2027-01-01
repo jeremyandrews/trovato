@@ -10,7 +10,14 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']
 
 useProjectLanguage(test);
 
-for (const route of routes) {
+// The screens of a comment type are the content types' own, drawn for comments:
+// they have the same routes, so the inventory does not name them apart.
+const COMMENT_TYPE_PAGES = ['add?kind=comment', 'comment/edit', 'comment/fields', 'comment/access'].map((page) => ({
+  path: `/admin/structure/types/${page}`,
+  group: 'Structure, a comment type',
+}));
+
+for (const route of [...routes, ...COMMENT_TYPE_PAGES]) {
   test(`${route.path} (${route.group})`, async ({ page }, info) => {
     const address = await addressFor(page, route);
     const unseeded = EXPECTED_UNSEEDED.get(route.path);

@@ -675,6 +675,7 @@ async fn draw_promoted(
                     }),
                 type_label: None,
                 excerpt: None,
+                comment: false,
             },
             item_type: item.item_type,
             title: item.title,

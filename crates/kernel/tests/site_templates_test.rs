@@ -1167,8 +1167,7 @@ async fn start_on(db: &trovato_test_utils::ScratchDb, plugins: &std::path::Path)
 #[test]
 fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg57s4_catalogue").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("bg57s4_catalogue").await;
         // Installed as `trovato install` and the install form install a site:
         // that step ships a definition too (the `page` body's editor).
         assert!(

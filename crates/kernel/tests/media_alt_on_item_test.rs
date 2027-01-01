@@ -14,7 +14,6 @@
 
 mod common;
 
-use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -314,36 +313,17 @@ fn the_accessibility_report_links_to_the_media_item() {
 const DROP: &str = "incompatible_drop_file_reference";
 const LIVE: Uuid = LIVE_STAGE_ID;
 
-/// The kernel's migrations, those that sort before the drop alone when
-/// `before`.
-async fn migrations(before: bool) -> Migrator {
+/// The kernel's migrations.
+async fn migrations() -> Migrator {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = Migrator::new(dir.as_path()).await.unwrap();
-    if before {
-        let first = migrator
-            .migrations
-            .iter()
-            .find(|m| m.description.replace(' ', "_").contains(DROP))
-            .map(|m| m.version)
-            .expect("the migration that drops file_reference");
-        migrator.migrations = Cow::Owned(
-            migrator
-                .migrations
-                .iter()
-                .filter(|m| m.version < first)
-                .cloned()
-                .collect(),
-        );
-    }
-    migrator
+    Migrator::new(dir.as_path()).await.unwrap()
 }
 
 /// A database as the release before left it, with the default media types.
 async fn before_the_drop(label: &str) -> ScratchDb {
     trovato_test_utils::env::load_dotenv();
-    let db = ScratchDb::create(label).await;
+    let db = common::migrated_db::scratch_db_migrated_before(label, DROP).await;
     let pool = db.pool();
-    migrations(true).await.run(pool).await.unwrap();
     for file in ["005_media_types.sql", "006_image_alt_text_rule.sql"] {
         let path = common::project_root()
             .join("plugins/trovato_media/migrations")
@@ -532,7 +512,7 @@ async fn the_upgrade_gives_every_permanent_file_a_media_item_and_its_uses() {
     let unused = old_file(pool, "unused.mp4", "video/mp4", 1, None).await;
     let temporary = old_file(pool, "temporary.png", "image/png", 0, None).await;
 
-    migrations(false).await.run(pool).await.expect("upgrade");
+    migrations().await.run(pool).await.expect("upgrade");
 
     let (media, kind, status, fields) = owner(pool, embedded).await.expect("a media item");
     assert_eq!((kind.as_str(), status), ("image", 1));
@@ -639,7 +619,7 @@ async fn the_upgrade_copies_alt_text_a_media_item_lacks() {
         .await
         .unwrap();
 
-    migrations(false).await.run(pool).await.expect("upgrade");
+    migrations().await.run(pool).await.expect("upgrade");
 
     let mut found = Vec::new();
     for item in &media {

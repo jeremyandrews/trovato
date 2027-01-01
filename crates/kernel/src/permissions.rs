@@ -9,6 +9,7 @@ use moka::sync::Cache;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::cache::drop_entries::drop_entries;
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::role::well_known;
@@ -63,7 +64,7 @@ struct PermissionServiceInner {
     /// query each. The site is [`crate::tenant_scope::tenant`], `None`
     /// outside a `host` mode request, so what a user was found to hold on one
     /// site is never answered on another (hosted tenancy part 4).
-    user_cache: Cache<(Option<Uuid>, Option<Uuid>), UserAccess>,
+    user_cache: Cache<(Option<Uuid>, Option<Uuid>), Arc<UserAccess>>,
 
     /// Database pool for cache misses.
     pool: PgPool,
@@ -80,7 +81,6 @@ impl PermissionService {
                 user_cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
-                    .support_invalidation_closures()
                     .build(),
                 pool,
                 metrics,
@@ -191,7 +191,7 @@ impl PermissionService {
             .metrics
             .cache_lookup(CacheName::Permissions, self.inner.user_cache.get(&key))
         {
-            return Ok(cached);
+            return Ok((*cached).clone());
         }
 
         self.load_access(account).await
@@ -275,7 +275,7 @@ impl PermissionService {
             is_admin,
             site_admin,
         };
-        self.inner.user_cache.insert(key, access.clone());
+        self.inner.user_cache.insert(key, Arc::new(access.clone()));
         Ok(access)
     }
 
@@ -434,11 +434,9 @@ impl PermissionService {
     /// commits. Every site's entry for the user goes. Other servers clear
     /// their whole permission cache.
     pub fn invalidate_user(&self, user_id: Uuid) {
-        // Infallible: the cache is built with invalidation closures.
-        let _ = self
-            .inner
-            .user_cache
-            .invalidate_entries_if(move |(_, user), _| *user == Some(user_id));
+        drop_entries(&self.inner.user_cache, |(_, user), _| {
+            *user == Some(user_id)
+        });
         bump(CacheKind::Permissions);
     }
 
@@ -462,13 +460,9 @@ impl PermissionService {
     /// from the site's.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
         crate::services::system_account::clear_cached_tenant(tenant);
-        // Infallible: the cache is built with invalidation closures.
-        let _ = self
-            .inner
-            .user_cache
-            .invalidate_entries_if(move |(entry_tenant, _), _| {
-                entry_tenant.is_none_or(|t| t == tenant)
-            });
+        drop_entries(&self.inner.user_cache, |(entry_tenant, _), _| {
+            entry_tenant.is_none_or(|t| t == tenant)
+        });
     }
 
     /// Get the number of cached entries (for monitoring).

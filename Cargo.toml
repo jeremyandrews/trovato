@@ -119,6 +119,9 @@ members = [
     # B74 navigation fixture: account menu entries with a parent, one gated,
     # one per viewer, one unfollowable; built with --target wasm32-wasip1.
     "plugins/test_menu_entries",
+    # BG15v navigation fixture: main navigation entries, one gated, one under it,
+    # one kept out of menus, each served; built with --target wasm32-wasip1.
+    "plugins/test_main_entries",
     "plugins/test_item_tabs",
     # A13 page builder fixture: ships two page builder components (files, no
     # code) and a landing page type to compose them on; built with
@@ -341,10 +344,16 @@ semicolon_if_nothing_returned = "warn"
 # Tera and pest, its parser, belong on the list too: every `TestApp` and every
 # CLI command parses all the templates at start, and since the admin passes
 # its words through `t()` that parse is most of a debug start (ThemeEngine::new
-# 1.29 s unoptimized, 0.29 s with these, measured locally 2026-11-25).
+# 1.29 s unoptimized, 0.29 s with these, measured locally 2026-11-25). pest asks
+# stacker how much stack is left at every rule it enters: unoptimized, stacker
+# and psm were 60% of what the parse still took (B686).
 [profile.dev.package.tera]
 opt-level = 3
 [profile.dev.package.pest]
+opt-level = 3
+[profile.dev.package.stacker]
+opt-level = 3
+[profile.dev.package.psm]
 opt-level = 3
 [profile.dev.package.cranelift-codegen]
 opt-level = 3
@@ -385,6 +394,26 @@ opt-level = 3
 [profile.dev.package.password-hash]
 opt-level = 3
 [profile.dev.package.base64ct]
+opt-level = 3
+# Opening a database connection (B686): the server asks for a password by SCRAM,
+# 4096 rounds of HMAC-SHA-256, generic code that compiles in sqlx-postgres. The
+# tests open tens of thousands of connections. SHA-256 also hashes every static
+# file at each start.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.rand_core]
+opt-level = 3
+[profile.dev.package.sqlx-core]
+opt-level = 3
+[profile.dev.package.sqlx-postgres]
 opt-level = 3
 # The search index (B218): tokenizing (the vendored fossick over lol_html), CBOR,
 # gzip and SHA-1 run for every page the index and gate tests build. Unoptimized

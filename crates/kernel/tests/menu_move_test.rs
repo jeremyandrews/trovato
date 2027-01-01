@@ -99,12 +99,7 @@ async fn before_the_move(label: &str) -> ScratchDb {
 
 /// The database [`before_the_move`] copies.
 async fn make_before_the_move(label: &str) -> ScratchDb {
-    let db = ScratchDb::create(label).await;
-    migrations_before(move_versions().first().copied())
-        .await
-        .run(db.pool())
-        .await
-        .unwrap();
+    let db = common::migrated_db::scratch_db_migrated_before(label, MOVE).await;
     sqlx::raw_sql(
         "DELETE FROM menu_link; \
          INSERT INTO language (id, label, weight, is_default, direction) \
@@ -1953,13 +1948,14 @@ async fn a_new_site_gets_its_first_menu() {
         .unwrap();
     let links = tenant_scope::scope(scope_of(new), MenuLink::find_by_stage(pool, LIVE))
         .await
-        .unwrap();
+        .unwrap()
+        .links;
     assert!(
         links.iter().any(|l| l.id == home && l.path == "/"),
         "{links:?}"
     );
     // Outside a site's scope they are not listed with the network's.
-    let unscoped = MenuLink::find_by_stage(pool, LIVE).await.unwrap();
+    let unscoped = MenuLink::find_by_stage(pool, LIVE).await.unwrap().links;
     assert!(!unscoped.iter().any(|l| l.id == home));
     let storage = DirectConfigStorage::new(pool.clone());
     let exported = storage.list("menu_link", None).await.unwrap();
