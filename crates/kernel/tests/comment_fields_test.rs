@@ -1275,7 +1275,7 @@ fn a_comment_type_never_has_pages() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert!(!found, "a comment's field is in the search");
+        assert!(found, "a comment is searched by an entry of its own");
     });
 }
 

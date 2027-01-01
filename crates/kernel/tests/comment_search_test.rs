@@ -439,11 +439,12 @@ fn a_thread_too_large_for_one_write_is_hidden_at_once() {
         let top = comment(app, host, None, &w("top")).await;
         comment(app, host, Some(top), &w("leaf")).await;
         let beside = comment(app, host, None, &w("beside")).await;
-        // One more than a write makes again, without a word.
+        // With the leaf one more than a write makes again. They wait for a moderator, which
+        // is quicker to store.
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
                                stage_id, tenant_id, item_group_id, language, host_id, thread) \
-             SELECT md5(t.id::text || n)::uuid, t.type, '', t.author_id, 1, t.created, t.changed, \
+             SELECT md5(t.id::text || n)::uuid, t.type, '', t.author_id, 2, t.created, t.changed, \
                     '{}', t.stage_id, t.tenant_id, md5(t.id::text || n)::uuid, t.language, \
                     t.host_id, t.thread || '.zz' || lpad(n::text, 6, '0') \
              FROM item t, generate_series(1, 10000) n WHERE t.id = $1",

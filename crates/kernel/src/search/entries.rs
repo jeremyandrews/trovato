@@ -305,12 +305,13 @@ impl Asked {
 }
 
 /// The rows of `alias` a search finds, by literals the indexes' own conditions are
-/// proved by; without the comments, whose index is another, unless `comments`.
+/// proved by; without the comments, whose index is another, unless `comments`. What hangs
+/// on no other item is neither a comment nor a translation.
 fn own_kinds(alias: &str, finds: Finds, comments: bool) -> String {
     match finds {
         Finds::Content => format!("{alias}.kind = 0"),
         Finds::EveryKind if comments => format!("{alias}.kind <> 8"),
-        Finds::EveryKind => format!("{alias}.kind NOT IN (1, 8)"),
+        Finds::EveryKind => format!("{alias}.host_id IS NULL"),
     }
 }
 
@@ -489,7 +490,7 @@ mod tests {
             assert!(found.contains(&bare), "{bare}\nin {found}");
         }
         let every = sql(&one, Finds::EveryKind, &CommentsRead::default());
-        assert!(every.contains("e.kind NOT IN (1, 8)"), "{every}");
+        assert!(every.contains("e.host_id IS NULL"), "{every}");
         assert!(
             every.contains("UNION ALL SELECT c.id FROM item c"),
             "{every}"

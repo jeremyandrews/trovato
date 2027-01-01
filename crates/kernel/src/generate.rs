@@ -37,9 +37,10 @@
 //!
 //! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
 //! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
-//! item trigger as each post is written. Comments are written with the
-//! triggers that fold a comment into its post off: their text is not in the
-//! posts' search vectors.
+//! item trigger as each post is written. A comment has its search
+//! entry from the same trigger, so a search finds a post by what its comments
+//! say. The triggers that queue the post of a written comment for the static
+//! index are off.
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not

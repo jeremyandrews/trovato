@@ -1312,9 +1312,9 @@ fn the_search_vector_is_empty_for_form_tag_profile_and_comment_items() {
                     .unwrap();
             match kind {
                 "content" => assert!(len > 0, "{kind} must be searchable"),
-                // Every comment type is stored with `has_page` off, whatever its
-                // writer says (this one says nothing).
-                "comment" => assert_eq!(len, 0, "no comment type has pages to find"),
+                // Its words are in an entry of its own, which its own trigger writes
+                // (comment_search_test).
+                "comment" => assert_eq!(len, 0, "a comment is no item that is found"),
                 // For the media library's words filter. Search still returns none:
                 // media_library_test asks it.
                 "media" => assert!(len > 0, "a media item has its words"),

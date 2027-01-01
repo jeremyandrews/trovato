@@ -3360,6 +3360,16 @@ impl GatherService {
                 && let Some(items) = self.item_access.get()
             {
                 comments = items.comments_read(viewer, every_site).await;
+                // A listing over every site shows nobody else what the types of other
+                // sites add, and finds nothing by it.
+                if every_site
+                    && !viewer.is_network_admin()
+                    && let crate::search::CommentsRead::Without(hidden) = &mut comments
+                {
+                    for (name, fields) in self.added_comment_fields(true).await?.0 {
+                        hidden.entry(name).or_default().extend(fields);
+                    }
+                }
             }
             let words = super::full_text_words(&value);
             let pieces = words.into_iter().map(|w| (w.to_string(), false)).collect();
@@ -4031,9 +4041,13 @@ impl GatherService {
         }
 
         // The search vector is the words of every field in one column, which no
-        // decision about one of them can take apart.
-        if items.fields_may_be_hidden(viewer) {
-            for row in page.rows.iter_mut().filter_map(|row| row.as_object_mut()) {
+        // decision about one of them can take apart. A comment's is never given: it is
+        // the site's search that reads it.
+        let hides = items.fields_may_be_hidden(viewer);
+        for (row, item) in page.rows.iter_mut().zip(&page.items) {
+            if (hides || item.kind == crate::content::kind::COMMENT_CODE)
+                && let Some(row) = row.as_object_mut()
+            {
                 row.remove("search_vector");
             }
         }

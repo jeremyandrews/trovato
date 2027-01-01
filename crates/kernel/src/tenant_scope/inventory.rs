@@ -1382,6 +1382,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "template_origin",
     "scheduled_timer",
     "search_chunk",
+    "comment_search_pending",
     "search_daily",
     "search_index_file",
     "search_index_incomplete",

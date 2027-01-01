@@ -50,8 +50,9 @@ pub fn normalize_query(query: &str) -> String {
 /// Both default to on: a type with no `search` key, which is every type on a
 /// site that never opened the screen, is searched with its comments. Only an
 /// explicit `false` turns one off. Both backends honour them: the Pagefind
-/// export leaves the type's items (or their comments) out, and the
-/// `item_search_vector` SQL function reads the same two keys.
+/// export leaves the type's items (or their comments) out, the
+/// `item_search_vector` SQL function gives an item of a type left out no words,
+/// and a search reads both keys for the comments (`entries`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSwitches {
     /// Whether the type's items are in search at all.
