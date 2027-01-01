@@ -827,7 +827,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
         if event.metadata().target() == "sqlx::query" {
             let mut text = StatementText::default();
             event.record(&mut text);
-            self.0.lock().unwrap().push(text.0);
+            // Who refers to the item is asked once for each reference field of every type
+            // in the database, which other tests add to and take from meanwhile.
+            if !text
+                .0
+                .contains("WHERE (fields @> $1::jsonb OR fields @> $2::jsonb)")
+            {
+                self.0.lock().unwrap().push(text.0);
+            }
         }
     }
 }
