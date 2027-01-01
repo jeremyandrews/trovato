@@ -1149,37 +1149,61 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .execute(&app().db)
         .await
         .unwrap();
-        for args in [
-            vec!["site", "domain", "add", &machine, &hostname],
-            vec!["site", "domain", "primary", &machine, &hostname],
-            vec![
-                "site", "member", "add", &machine, &member, "--role", "author",
-            ],
-            vec!["site", "disable", &machine],
-            vec!["site", "enable", &machine],
-            // It is already.
-            vec!["site", "enable", &machine],
-            vec!["site", "plugin", "enable", &machine, &plugin],
-            // It is already.
-            vec!["site", "plugin", "enable", &machine, &plugin],
-            vec!["site", "plugin", "disable", &machine, &plugin],
-            vec!["site", "limits", &machine, "--requests", "500"],
-            // Only shows them.
-            vec!["site", "limits", &machine],
-            vec!["site", "limits", &machine, "--clear"],
-        ] {
-            trovato(&args).await;
-        }
         let first = sqlx::query_scalar::<_, String>(
-            "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND hostname <> $2",
+            "SELECT hostname FROM tenant_domain WHERE tenant_id = $1",
         )
         .bind(tenant)
-        .bind(&hostname)
         .fetch_one(&app().db)
         .await
         .expect("its first address");
-        trovato(&["site", "domain", "remove", &machine, &first]).await;
-        let rows: Vec<(String, String, String, bool, Option<Uuid>)> = sqlx::query_as(
+        // A command that changes a site waits a second for the running servers,
+        // so what does not depend on each other runs at once. Each list's own
+        // commands run in order.
+        let lists: [Vec<Vec<&str>>; 4] = [
+            vec![
+                vec!["site", "domain", "add", &machine, &hostname],
+                vec!["site", "domain", "primary", &machine, &hostname],
+                vec!["site", "domain", "remove", &machine, &first],
+            ],
+            vec![
+                vec!["site", "disable", &machine],
+                vec!["site", "enable", &machine],
+                // It is already.
+                vec!["site", "enable", &machine],
+            ],
+            vec![
+                vec!["site", "plugin", "enable", &machine, &plugin],
+                // It is already.
+                vec!["site", "plugin", "enable", &machine, &plugin],
+                vec!["site", "plugin", "disable", &machine, &plugin],
+            ],
+            vec![
+                vec![
+                    "site", "member", "add", &machine, &member, "--role", "author",
+                ],
+                vec!["site", "limits", &machine, "--requests", "500"],
+                // Only shows them.
+                vec!["site", "limits", &machine],
+                vec!["site", "limits", &machine, "--clear"],
+            ],
+        ];
+        let in_order = |list: Vec<Vec<String>>| async move {
+            for args in list {
+                trovato(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+            }
+        };
+        let lists = lists.map(|list| {
+            tokio::spawn(in_order(
+                list.into_iter()
+                    .map(|args| args.into_iter().map(String::from).collect())
+                    .collect(),
+            ))
+        });
+        for list in lists {
+            list.await.expect("the commands of one list");
+        }
+        type Row = (String, String, String, bool, Option<Uuid>);
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT action, entity_type, entity_id, by_network, user_id FROM audit_log \
              WHERE tenant_id = $1 ORDER BY id",
         )
@@ -1187,23 +1211,58 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .fetch_all(&app().db)
         .await
         .unwrap();
-        let expected: Vec<(String, String, String, bool, Option<Uuid>)> = [
-            ("create", "site", &machine),
-            ("create", "domain", &hostname),
-            ("update", "domain", &hostname),
-            ("add_member", "site", &machine),
-            ("update", "site", &machine),
-            ("update", "site", &machine),
-            ("enable", "plugin", &plugin),
-            ("disable", "plugin", &plugin),
-            ("update", "site", &machine),
-            ("update", "site", &machine),
-            ("delete", "domain", &first),
-        ]
-        .into_iter()
-        .map(|(action, kind, id)| (action.into(), kind.into(), id.clone(), true, None))
-        .collect();
-        assert_eq!(rows, expected);
+        let expected = |rows: &[(&str, &str, &str)]| -> Vec<Row> {
+            rows.iter()
+                .map(|(action, kind, id)| {
+                    (
+                        (*action).into(),
+                        (*kind).into(),
+                        (*id).into(),
+                        true,
+                        None,
+                    )
+                })
+                .collect()
+        };
+        // Each kind's rows in the order of its commands, and no row of another.
+        let of = |kind: &str| -> Vec<Row> {
+            let of_kind = rows.iter().filter(|row| row.1 == kind);
+            of_kind.cloned().collect()
+        };
+        assert_eq!(
+            of("domain"),
+            expected(&[
+                ("create", "domain", &hostname),
+                ("update", "domain", &hostname),
+                ("delete", "domain", &first),
+            ])
+        );
+        assert_eq!(
+            of("plugin"),
+            expected(&[
+                ("enable", "plugin", &plugin),
+                ("disable", "plugin", &plugin),
+            ])
+        );
+        let mut of_site = of("site");
+        assert_eq!(
+            of_site[..1],
+            expected(&[("create", "site", &machine)]),
+            "{rows:?}"
+        );
+        of_site.sort();
+        assert_eq!(
+            of_site,
+            expected(&[
+                ("add_member", "site", &machine),
+                ("create", "site", &machine),
+                ("update", "site", &machine),
+                ("update", "site", &machine),
+                ("update", "site", &machine),
+                ("update", "site", &machine),
+            ])
+        );
+        assert_eq!(rows.len(), 11, "{rows:?}");
     });
 }
 

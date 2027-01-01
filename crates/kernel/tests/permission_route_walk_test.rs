@@ -215,17 +215,45 @@ async fn send(app: &TestApp, write: &Write, bearer: Option<&str>) -> Answer {
     }
 }
 
+/// How many requests of a walk are on their way at once: a CI runner's
+/// processors. No write has to wait for another: each comes from an address and
+/// a session of its own, and none may change anything.
+const AT_ONCE: usize = 4;
+
 async fn walk(
-    app: &TestApp,
+    app: &'static TestApp,
     writes: &[Write],
     bearer: Option<&str>,
 ) -> BTreeMap<(String, String), Answer> {
-    let mut out = BTreeMap::new();
-    for write in writes {
-        let answer = send(app, write, bearer).await;
-        out.insert((write.method.clone(), write.path.clone()), answer);
+    let writes: std::sync::Arc<[Write]> = writes.into();
+    let bearer = bearer.map(str::to_string);
+    let mut lanes = tokio::task::JoinSet::new();
+    for lane in 0..AT_ONCE {
+        let (writes, bearer) = (writes.clone(), bearer.clone());
+        lanes.spawn(async move {
+            let mut answers = Vec::new();
+            for write in writes.iter().skip(lane).step_by(AT_ONCE) {
+                let answer = send(app, write, bearer.as_deref()).await;
+                answers.push(((write.method.clone(), write.path.clone()), answer));
+            }
+            answers
+        });
     }
+    let out: BTreeMap<_, _> = lanes.join_all().await.into_iter().flatten().collect();
+    assert_eq!(out.len(), writes.len(), "every write was sent");
     out
+}
+
+/// Whether the next anonymous request holds `permission`. A change of the
+/// anonymous role clears this server's own cache before it returns, so the walk
+/// that follows needs this and no wait for the other servers' watchers.
+async fn anonymous_holds(app: &TestApp, permission: &str) -> bool {
+    app.state
+        .permissions()
+        .anonymous_permissions()
+        .await
+        .expect("read the anonymous role's permissions")
+        .contains(permission)
 }
 
 fn assert_all_refused(who: &str, writes: &[Write], answers: &BTreeMap<(String, String), Answer>) {
@@ -315,7 +343,6 @@ fn configuration_not_principal_kind_decides_every_write_route() {
         common::defer_cleanup(move || async move {
             let _ = ApiToken::delete(&pool, token_id, user).await;
         });
-        common::settle_cache_generations().await;
         let with_token = walk(app, &writes, Some(&raw)).await;
         assert_all_refused("read only token", &writes, &with_token);
 
@@ -353,12 +380,14 @@ fn configuration_not_principal_kind_decides_every_write_route() {
                 .await
                 .expect("grant the anonymous role");
             app.state.permissions().invalidate_all();
-            common::settle_cache_generations().await;
+            assert!(anonymous_holds(app, permission).await, "{permission}");
             let granted = walk(app, &writes, None).await;
+            assert!(anonymous_holds(app, permission).await, "{permission}");
             Role::remove_permission(&app.db, ANONYMOUS_ROLE_ID, permission)
                 .await
                 .expect("take the grant away");
             app.state.permissions().invalidate_all();
+            assert!(!anonymous_holds(app, permission).await, "{permission}");
 
             let subject = subject_of(permission);
             for w in writes.iter().filter(|w| !is_public(&w.path)) {

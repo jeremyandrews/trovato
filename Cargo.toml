@@ -341,10 +341,16 @@ semicolon_if_nothing_returned = "warn"
 # Tera and pest, its parser, belong on the list too: every `TestApp` and every
 # CLI command parses all the templates at start, and since the admin passes
 # its words through `t()` that parse is most of a debug start (ThemeEngine::new
-# 1.29 s unoptimized, 0.29 s with these, measured locally 2026-11-25).
+# 1.29 s unoptimized, 0.29 s with these, measured locally 2026-11-25). pest asks
+# stacker how much stack is left at every rule it enters: unoptimized, stacker
+# and psm were 60% of what the parse still took (B686).
 [profile.dev.package.tera]
 opt-level = 3
 [profile.dev.package.pest]
+opt-level = 3
+[profile.dev.package.stacker]
+opt-level = 3
+[profile.dev.package.psm]
 opt-level = 3
 [profile.dev.package.cranelift-codegen]
 opt-level = 3
@@ -399,6 +405,8 @@ opt-level = 3
 [profile.dev.package.hybrid-array]
 opt-level = 3
 [profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.rand_core]
 opt-level = 3
 [profile.dev.package.sqlx-core]
 opt-level = 3
