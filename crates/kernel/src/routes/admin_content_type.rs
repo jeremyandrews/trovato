@@ -3240,8 +3240,6 @@ async fn render_field_edit(
     context.insert("field", field);
     context.insert("form", &form_html);
     context.insert("unique_check", &panel);
-    // A page that shows a refused form is not loaded again over what was typed.
-    context.insert("refreshes", &errors.is_empty());
     context.insert("path", &path);
     render_admin_template(state, &viewer, "admin/field-edit.html", context).await
 }

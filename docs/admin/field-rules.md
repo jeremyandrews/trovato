@@ -42,13 +42,13 @@ are compared with each other only. A value in a version that waits in a stage co
 You can tick the box on a field that is in use. If no item has a value in it, the field is
 unique at once. Otherwise the rest of what you changed is saved, and the site checks the
 values in the background, a thousand items at a time, starting when cron runs next. The
-field's page shows how many items it has checked, and loads itself again until it is done. Until then the field is
-not unique. A save is already refused when it changes the field to a value that
+field's page shows how many items it has checked; "Show how far it is now" loads it again.
+Until the check is done the field is not unique. A save is already refused when it changes the field to a value that
 another item is known to have; an item whose value you leave alone always saves.
 
 When no two items have the same value, the field becomes unique by itself. Otherwise the
 page lists the values that several items have, at most the first 100, with a link to each
-item. Change the values, then press "Check again". "Cancel" ends the check, or forgets the
+item. Change the values, then press "Check again". "Cancel the check" ends the check, or forgets the
 list, and the field stays as it was. So does clearing the box while the check runs.
 Deleting the field does too. Values and items you may not see are counted, not shown.
 

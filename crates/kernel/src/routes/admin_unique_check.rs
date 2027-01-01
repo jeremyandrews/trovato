@@ -144,7 +144,7 @@ pub(super) async fn panel(
             .action(format!("{path}/check-cancel"))
             .element(
                 "op",
-                FormElement::submit("Cancel").attribute("class", "button--secondary"),
+                FormElement::submit("Cancel the check").attribute("class", "button--secondary"),
             );
         panel.cancel_form = Some(admin_form::render(state, session, user, form, &[]).await?);
     }

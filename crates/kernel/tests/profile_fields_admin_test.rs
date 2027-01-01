@@ -1,4 +1,4 @@
-#![allow(if check().await.is_some_and(|c| c.state() == State::Duplicates)lippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Setting who sees a field of a site's profiles: on the field's form, and by a
 //! config file (BG11 part 14). What nobody opened is the person's own.
 //!
@@ -599,7 +599,7 @@ fn a_field_being_checked_stays_open() {
         for _ in 0..200 {
             if check()
                 .await
-                .is_some_and(|c| c.found(None) > 0 && c.ended.is_some())
+                .is_some_and(|c| c.state() == State::Duplicates)
             {
                 break;
             }

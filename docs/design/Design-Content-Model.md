@@ -664,7 +664,7 @@ plugin that declares the same at each boot does neither.
 - *The end.* Nothing held twice: one transaction takes the type's row, the check
   and the exclusive lock, stores `unique` and deletes the check. Values held
   twice: the check stops, its claims are deleted in batches, and the field's page
-  lists them until "Check again" or "Cancel".
+  lists them until "Check again" or "Cancel the check".
 - *The list.* `item_unique_duplicate` names the items of the first 100 values of
   each site, by id. Neither table holds a value: the page reads it from the items,
   as its viewer may see them. A value the viewer may not see, a field whose guard

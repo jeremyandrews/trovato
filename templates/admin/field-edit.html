@@ -6,7 +6,6 @@
 
 {% block content %}
 {% if unique_check %}
-{% if unique_check.checking and refreshes %}<meta http-equiv="refresh" content="5">{% endif %}
 <section class="admin-card" id="unique-check" aria-labelledby="unique-check-heading">
     {% if unique_check.checking %}
     <h2 id="unique-check-heading">{{ t(s="This field is being checked") }}</h2>
@@ -14,6 +13,7 @@
         {% if unique_check.ours %}<p>{{ t(s="Items checked so far: {count}", count=unique_check.checked) }}</p>{% endif %}
         <p>{{ t(s="When every item is checked and no two have the same value, the field becomes unique. Until then a save is refused only when it changes the field to a value another item is known to have.") }}</p>
     </div>
+    <p><a href="/admin/structure/types/{{ type_name }}/fields/{{ field.field_name }}/edit">{{ t(s="Show how far it is now") }}</a></p>
     {% else %}
     <h2 id="unique-check-heading">{{ t(s="Some items have the same value") }}</h2>
     <p>{{ t(s="{count} value is held by more than one item.", plural="{count} values are held by more than one item.", count=unique_check.total) }} {{ t(s="The field is not unique, and items may still have the same value. Change the values below, then check again.") }}</p>
