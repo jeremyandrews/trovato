@@ -787,6 +787,7 @@ pub async fn seed(
                         hidden: false,
                         plugin: crate::plugin::names::CORE.to_string(),
                         stage_id: crate::models::stage::LIVE_STAGE_ID,
+                        follows_page: false,
                         created: 0,
                         changed: 0,
                     })

@@ -2099,6 +2099,19 @@ store), BG11u (stages for non content kinds).
     **Split if needed**: the menu admin and the item form first; deletion with
     children promoted, old config import and overrides second.
     Waits on: BG15u. Unblocks: mega menu rendering, BG15zb.
+    As built:
+    - The menu screens and tools save a link through `ItemService`. The permission stays
+      `administer menus`, or `administer site menus` on a site's own host: no
+      permission on items lets somebody in or keeps somebody out.
+    - The link form is built by `FormBuilder` for the fields a site added. The page a
+      link leads to is picked by its title, and `max_depth` is on the menu's form.
+      [menus.md](menus.md#where-a-link-leads-to-the-people-who-edit-it) has the rules.
+    - The menu settings of an item's form stay on `MenuLinkService`: they write
+      a link beside the item's own save, on the item's stage.
+    - Deleting a page with its links, the children lifted, and the import of old
+      `menu_link.*.yml` came with BG15u. Overrides of plugin entries are a change of
+      their own.
+    - The weight of a link is edited on its form, and not in the list.
 
 ### Aliases and redirects
 

@@ -361,7 +361,7 @@ impl FormBuilder {
         }
         let mut form = Form::new(form_id).action(action).element("title", title);
 
-        form = form.elements(self.build_fields(item.map(|i| &i.fields)));
+        form = form.elements(self.field_inputs(item));
 
         // The published checkbox and the marker that says it was rendered:
         // an unchecked box posts nothing, so without the marker "unchecked"
@@ -431,6 +431,12 @@ impl FormBuilder {
             }
         }
         built
+    }
+
+    /// The controls of the type's fields alone, holding `item`'s values, for a form
+    /// that has controls of its own for the rest of the item ([`Self::build_fields`]).
+    pub fn field_inputs(&self, item: Option<&Item>) -> Vec<(String, FormElement)> {
+        self.build_fields(item.map(|i| &i.fields))
     }
 
     /// The element(s) one field renders as, under its own name.

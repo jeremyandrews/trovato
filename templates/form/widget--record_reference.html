@@ -1,9 +1,18 @@
+{#- An error is at the field or, so that a list of errors can lead to a control one
+    can use, at its box. -#}
+{%- set_global shown_error = field_error | default(value="") -%}
+{%- if errors is defined and element.attributes['data-search-name'] %}{% for e in errors %}{% if e is object and e.field is defined and e.field == element.attributes['data-search-name'] %}{% set_global shown_error = e.message %}{% endif %}{% endfor %}{% endif -%}
 <div class="form-item form-item--record-reference record-reference-field">
     {% if element.title %}
     <label for="{{ name }}_autocomplete" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">{{ element.title }}</label>
     {% endif %}
+    {% if element.description %}<p id="description-{{ name }}" class="form-item__description">{{ element.description }}</p>{% endif %}
     <input type="hidden" id="{{ name }}" name="{{ name }}" value="{{ element.default_value | default(value='') }}"{% if element.disabled %} disabled{% endif %}>
     <input type="text" id="{{ name }}_autocomplete"
+           {% if element.attributes['data-search-name'] %}name="{{ element.attributes['data-search-name'] }}"{% endif %}
+           {% if element.attributes['data-listed'] %}data-listed="{{ element.attributes['data-listed'] }}"{% endif %}
+           {% if element.description or shown_error %}aria-describedby="{% if element.description %}description-{{ name }}{% endif %}{% if element.description and shown_error %} {% endif %}{% if shown_error %}error-{{ name }}{% endif %}"{% endif %}
+           {% if shown_error %}aria-invalid="true"{% endif %}
            class="form-text record-ref-autocomplete"
            data-target-type="{{ element.attributes['data-target-type'] | default(value='') }}"
            data-autocomplete-url="{% if element.attributes['data-autocomplete-url'] %}{{ element.attributes['data-autocomplete-url'] }}{% else %}/api/v1/items/autocomplete?type={% endif %}"
@@ -19,5 +28,5 @@
            {% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% elif element.attributes['aria-describedby'] %}aria-describedby="{{ element.attributes['aria-describedby'] }}" aria-invalid="true"{% endif %}
            {% if element.required %}required{% endif %}{% if element.disabled %} disabled{% endif %}>
     <div class="record-ref-results" id="{{ name }}_results"></div>
-    {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}
+    {% if shown_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=shown_error) }}</div>{% endif %}
 </div>

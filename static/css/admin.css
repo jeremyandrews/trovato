@@ -1175,7 +1175,8 @@
        same way. */
     .form-item,
     .form-group,
-    .field {
+    .field,
+    .form-container[data-visible-when-field] {
         margin-block-end: var(--space-5);
     }
 

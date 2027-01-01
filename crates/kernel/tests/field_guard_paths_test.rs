@@ -488,6 +488,53 @@ fn field_lookups(app: &TestApp) -> u64 {
         .sum()
 }
 
+/// Who may change the menus changes the text and the address of a link while the
+/// guard is missing: they are what every link has, no field a site added.
+#[test]
+fn a_menu_link_is_still_changed_by_who_may_change_the_menus() {
+    run_test(async {
+        let site = Site::guarded("bg15v_guard_link").await;
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        let link = trovato_kernel::models::MenuLink::create(
+            &app.db,
+            serde_json::from_value(json!({
+                "menu_name": "main", "title": "Before", "path": "/before"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("make a link");
+        // The permission of this host, and no role that holds every one.
+        let keeper = ["access administration pages", "administer menus"];
+        let cookies = common::user_holding(&app, "keeper", &keeper).await.1;
+        let path = format!("/admin/structure/menus/main/{}/edit", link.id);
+        let form = page(&app, &path, &cookies).await;
+        let mut body = url::form_urlencoded::Serializer::new(String::new());
+        for hidden in ["_token", "revision", "path_shown"] {
+            let value = common::input_value_in(&form, hidden).unwrap_or_default();
+            body.append_pair(hidden, &value);
+        }
+        body.append_pair(
+            "_form_build_id",
+            &common::form_build_id(&form, "menu_link_form"),
+        )
+        .append_pair("title", "After")
+        .append_pair("path", "/after")
+        .append_pair("weight", "9");
+        let request = Request::post(&path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.finish()))
+            .unwrap();
+        let answer = app.request_with_cookies(request, &cookies).await;
+        assert_eq!(answer.status(), axum::http::StatusCode::SEE_OTHER);
+        let after = Item::find_by_id(&app.db, link.id).await.unwrap().unwrap();
+        assert_eq!(after.title, "After");
+        assert_eq!(after.fields["link"], json!({ "uri": "/after" }));
+        assert_eq!(after.fields["weight"], json!(9));
+    });
+}
+
 /// Send the edit form of `note` as `cookies`' account gets it, retitled, with
 /// `more` after it.
 async fn submit_form(

@@ -91,12 +91,20 @@ http_requests_total{method="POST",path="/comment/{id}",status="303"} 3
 http_requests_total{method="GET",path="/admin/content",status="200"} 5
 http_requests_total{method="GET",path="/administrators",status="200"} 7
 http_requests_total{method="GET",path="/item/{id}",status="200"} 9
+http_requests_total{method="POST",path="/cron/{key}",status="200"} 11
+http_requests_total{method="POST",path="/cron/status",status="403"} 13
+http_requests_total{method="GET",path="/cron/status",status="200"} 15
+http_requests_total{method="POST",path="/admin/reports/cron",status="303"} 17
 # TYPE http_request_duration_seconds histogram
 http_request_duration_seconds_bucket{method="POST",path="/x",status="303",le="0.512"} 1
 http_request_duration_seconds_bucket{method="POST",path="/x",status="303",le="1.024"} 2
 http_request_duration_seconds_bucket{method="POST",path="/x",status="303",le="+Inf"} 3
 http_request_duration_seconds_sum{method="POST",path="/x",status="303"} 2.5
 http_request_duration_seconds_count{method="POST",path="/x",status="303"} 3
+http_request_duration_seconds_bucket{method="POST",path="/cron/{key}",status="200",le="1.024"} 6
+http_request_duration_seconds_bucket{method="POST",path="/cron/{key}",status="200",le="+Inf"} 7
+http_request_duration_seconds_sum{method="POST",path="/cron/{key}",status="200"} 9.5
+http_request_duration_seconds_count{method="POST",path="/cron/{key}",status="200"} 7
 # TYPE trovato_write_probe_ok gauge
 trovato_write_probe_ok{store="files"} 1
 # TYPE trovato_db_pool_size gauge
@@ -118,8 +126,8 @@ for _ in $(seq 60); do
     sleep 1
 done
 all='[.data.result[] | "\(.metric.__name__) \(.metric.method // "")\(.metric.path // "") \(.metric.le // "")\(.metric.slo // "")"] | sort | join("; ")'
-is "only what the rules read is sent, writes and the admin marked" "$(ask '{job="trovato",__name__!="up",__name__!~"scrape_.+"}' "$all")" \
-    "http_request_duration_seconds_bucket POST/x +Infwrite; http_request_duration_seconds_bucket POST/x 1.024write; http_requests_total GET/admin/content write; http_requests_total POST/comment/{id} write; trovato_write_probe_ok  "
+is "only what the rules read is sent, writes and the admin marked, and cron as itself" "$(ask '{job="trovato",__name__!="up",__name__!~"scrape_.+"}' "$all")" \
+    "http_request_duration_seconds_bucket POST/cron/{key} +Infcron; http_request_duration_seconds_bucket POST/cron/{key} 1.024cron; http_request_duration_seconds_bucket POST/x +Infwrite; http_request_duration_seconds_bucket POST/x 1.024write; http_requests_total GET/admin/content write; http_requests_total POST/admin/reports/cron write; http_requests_total POST/comment/{id} write; http_requests_total POST/cron/status cron; http_requests_total POST/cron/{key} cron; trovato_write_probe_ok  "
 is "and whether the server answered" "$(ask 'up{job="trovato"}' '.data.result[0].value[1]')" 1
 ((FAILS == 0)) || { docker logs "$RUN-alloy" 2>&1 | tail -20; echo "$FAILS check(s) failed"; exit 1; }
 echo "all observability checks passed"

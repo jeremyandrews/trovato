@@ -2568,6 +2568,7 @@ impl ItemService {
             expected,
             None,
             None,
+            None,
         )
         .await?;
         if !found {

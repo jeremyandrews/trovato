@@ -1609,7 +1609,9 @@ impl ContentTypeRegistry {
         // every other field lookup in the kernel compares a machine name.
         // `is_valid_machine_name` confines admin-supplied names to lowercase
         // ASCII before they get here, so there is no case to fold.
-        if def.fields.iter().any(|f| f.field_name == field_name) {
+        if def.fields.iter().any(|f| f.field_name == field_name)
+            || super::menu_link_kind::takes_name(type_name, field_name)
+        {
             return Err(AddFieldError::DuplicateFieldName {
                 field_name: field_name.to_string(),
             });
