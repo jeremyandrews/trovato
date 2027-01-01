@@ -356,6 +356,138 @@ fn a_value_in_an_old_shape_stays_when_nobody_touched_it() {
     });
 }
 
+/// A field that is opened to the person between the form and its answer is shown again as
+/// it is stored: a box, a list and a text nobody was offered were not emptied. What was on
+/// the form is shown as it was typed.
+#[test]
+fn a_field_that_opens_meanwhile_is_shown_again_as_it_is_stored() {
+    run_test(async {
+        let site = ProfileSite::new("pfopens").await;
+        let days = json!({ "allowed_values": [{ "key": "mon", "label": "Monday" },
+            { "key": "tue", "label": "Tuesday" }] });
+        let kinds = [
+            ("field_fast", json!({ "field_type": "Boolean" }), json!({})),
+            (
+                "field_days",
+                json!({ "field_type": "List", "cardinality": -1 }),
+                days,
+            ),
+            ("field_races", json!({ "cardinality": -1 }), json!({})),
+        ];
+        let with = |patch: &Value, settings: &Value, closed: bool| {
+            let mut patch = patch.clone();
+            patch["settings"] = settings.clone();
+            patch["settings"]["visibility"] = json!("private");
+            if closed {
+                patch["settings"]["access"] = json!({ "edit": true });
+            }
+            patch
+        };
+        for (name, patch, settings) in &kinds {
+            site.add_field(name, "private").await;
+            site.redefine(name, with(patch, settings, true)).await;
+        }
+        let ada = site.person("pfopens").await;
+        let held = json!({ "field_fast": true, "field_days": ["tue", "mon"],
+            "field_races": ["Assen", "Rome"] });
+        hold(&site, &ada, held).await;
+        let before = site.stored(&ada).await;
+        let html = tab(&site, &ada).await;
+        for (name, patch, settings) in &kinds {
+            site.redefine(name, with(patch, settings, false)).await;
+        }
+        let typed = [
+            ("timezone", Some("no zone!")),
+            ("field_town", Some("Assen")),
+            ("notify_email", None),
+        ];
+        let html = post(&site, &ada, &html, &typed).await;
+        assert!(html.contains("valid timezone"), "{html}");
+        let html = post(&site, &ada, &html, &[("timezone", Some("Europe/Rome"))]).await;
+        assert!(html.contains(SAVED), "{html}");
+        let stored = site.stored(&ada).await;
+        for (name, ..) in &kinds {
+            assert_eq!(stored[name], before[name], "{name}");
+        }
+        assert_eq!(stored["field_town"], "Assen");
+        assert_eq!(stored["notify_email"], false);
+    });
+}
+
+/// A value the input of its field cannot hold is posted as nothing, and a moment at a
+/// whole minute without its seconds: nobody typed that either.
+#[test]
+fn a_value_its_input_cannot_hold_is_no_change() {
+    run_test(async {
+        let site = ProfileSite::new("pfinput").await;
+        let when =
+            |value: &str, utc: &str| json!({ "value": value, "zone": "Europe/Rome", "utc": utc });
+        let kinds = [
+            ("field_shoes", "Integer", json!("abc"), json!(4)),
+            ("field_height", "Float", json!("1,75"), json!(1.8)),
+            (
+                "field_since",
+                "Date",
+                json!("12 May 2020"),
+                json!("2021-01-01"),
+            ),
+            (
+                "field_when",
+                "DateTime",
+                when("2026-12-01T22:00:00", "2026-12-01T21:00:00Z"),
+                when("2026-12-03T08:00", "2026-12-03T07:00:00Z"),
+            ),
+            (
+                "field_mail",
+                "Email",
+                json!(" ada@example.org "),
+                json!("ada@example.com"),
+            ),
+        ];
+        for (name, kind, ..) in &kinds {
+            site.add_field(name, "private").await;
+        }
+        let ada = site.person("pfinput").await;
+        let mut who = 0;
+        for required in [false, true] {
+            for (name, kind, ..) in &kinds {
+                site.redefine(name, json!({ "field_type": kind, "required": required }))
+                    .await;
+            }
+            for changed in [false, true] {
+                who += 1;
+                let by = format!("Ada {who}");
+                let all = |changed: bool| {
+                    let of = |(name, _, old, new): &(&str, &str, Value, Value)| {
+                        ((*name).to_string(), if changed { new } else { old }.clone())
+                    };
+                    Value::Object(kinds.iter().map(of).collect())
+                };
+                hold(&site, &ada, all(false)).await;
+                let html = tab(&site, &ada).await;
+                hold(&site, &ada, all(changed)).await;
+                let before = site.stored(&ada).await;
+                let html = post(&site, &ada, &html, &[("display_name", Some(&by))]).await;
+                let what = format!("required: {required}, changed meanwhile: {changed}");
+                assert!(html.contains(SAVED), "{what}: {html}");
+                assert_eq!(site.stored(&ada).await, before, "{what}");
+                assert_eq!(display_name(&site, &ada).await, by, "{what}");
+            }
+        }
+
+        // Emptied by the person, such a value is taken away.
+        for (name, kind, ..) in &kinds {
+            site.redefine(name, json!({ "field_type": kind, "required": false }))
+                .await;
+        }
+        hold(&site, &ada, json!({ "field_shoes": 42 })).await;
+        let html = tab(&site, &ada).await;
+        let html = post(&site, &ada, &html, &[("field_shoes", Some(""))]).await;
+        assert!(html.contains(SAVED), "{html}");
+        assert!(site.stored(&ada).await["field_shoes"].is_null());
+    });
+}
+
 /// A laid out page with no component on it still has what its settings say.
 #[test]
 fn the_settings_of_a_page_without_content_are_saved() {

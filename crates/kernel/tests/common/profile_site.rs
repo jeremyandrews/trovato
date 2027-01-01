@@ -410,6 +410,47 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     Some(unescaped(&tag[at..end]))
 }
 
+/// What an input of the type `kind` holds of `value`, as the HTML standard says: nothing
+/// of one it cannot show.
+fn held_by_input(kind: &str, value: String) -> String {
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+    let value = match kind {
+        "hidden" | "checkbox" | "radio" => return value,
+        _ => value.replace(['\r', '\n'], ""),
+    };
+    match kind {
+        "email" | "url" => value.trim().to_string(),
+        "number" => {
+            let last = value.chars().last();
+            let is_one = last.is_some_and(|c| c.is_ascii_digit())
+                && value.starts_with(|c: char| c == '-' || c == '.' || c.is_ascii_digit())
+                && value.parse::<f64>().is_ok_and(f64::is_finite);
+            if is_one { value } else { String::new() }
+        }
+        "date" => match NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
+            Ok(date) if date.to_string() == value => value,
+            _ => String::new(),
+        },
+        "time" => {
+            let read = ["%H:%M", "%H:%M:%S"];
+            let known = read
+                .iter()
+                .any(|f| value.len() >= 5 && NaiveTime::parse_from_str(&value, f).is_ok());
+            if known { value } else { String::new() }
+        }
+        "datetime-local" => {
+            let read = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"];
+            let at = read
+                .iter()
+                .find_map(|f| NaiveDateTime::parse_from_str(&value, f).ok());
+            at.map(|at| at.format(read[0]).to_string())
+                .map(|at| at.strip_suffix(":00").unwrap_or(&at).to_string())
+                .unwrap_or_default()
+        }
+        _ => value,
+    }
+}
+
 /// What a browser posts of `form` as it was served.
 pub fn values_of(form: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
@@ -427,7 +468,8 @@ pub fn values_of(form: &str) -> Vec<(String, String)> {
                 if kind != "submit" && (!ticks || tag.contains(" checked")) {
                     let value = attribute(tag, "value");
                     let default = if ticks { "on" } else { "" };
-                    found.push((name, value.unwrap_or_else(|| default.to_string())));
+                    let value = value.unwrap_or_else(|| default.to_string());
+                    found.push((name, held_by_input(&kind, value)));
                 }
             } else if tag.starts_with("<textarea") {
                 let close = after.find("</textarea>").unwrap_or(0);

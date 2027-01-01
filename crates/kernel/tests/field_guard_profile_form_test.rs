@@ -197,6 +197,44 @@ fn a_form_posted_across_a_failure_loses_nothing() {
     });
 }
 
+/// A form drawn while the guard fails has no field of the profile. Posted once it is back,
+/// and shown again for something of the account, it shows the fields as they are stored:
+/// nobody unticked a box they never saw.
+#[test]
+fn a_field_that_was_not_on_the_form_is_shown_as_it_is_stored() {
+    run_test(async {
+        let (site, mut app) = profile_site("b663_unseen").await;
+        let to = (PROFILE_FORM, PROFILE_PAGE);
+        let (id, profile, _, cookies) = person(&app, "unseen").await;
+        sqlx::query("UPDATE item SET fields = fields || '{\"notify_email\": true}' WHERE id = $1")
+            .bind(profile)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(profile);
+        let before = stored(&app, profile).await;
+        app = Box::pin(guard_is(&site, app, Guard::Traps)).await;
+        let html = page(&app, PROFILE_PAGE, &cookies).await;
+        assert_eq!(held(&html, FLAG), None, "the control");
+        app = Box::pin(guard_is(&site, app, Guard::Whole)).await;
+        let typed = [("display_name", "Ada"), ("timezone", "no zone!")];
+        let said = post_form(&app, &cookies, &html, to, &typed).await;
+        assert!(said.contains("valid timezone"), "{said}");
+        assert_eq!(held(&said, FLAG).as_deref(), Some("1"), "{said}");
+        assert_eq!(held(&said, "notify_email").as_deref(), Some("1"), "{said}");
+        let typed = [("timezone", "Europe/Amsterdam")];
+        let said = post_form(&app, &cookies, &said, to, &typed).await;
+        assert!(said.contains("Profile updated successfully."), "{said}");
+        assert_eq!(stored(&app, profile).await, before);
+        let name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(name, "Ada");
+    });
+}
+
 /// The sentence that says who sees a field promises no more than the site gives once
 /// the plugin is back: to an administrator, who is shown the fields all the while.
 #[test]

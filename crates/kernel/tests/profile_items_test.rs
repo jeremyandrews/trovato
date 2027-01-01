@@ -23,8 +23,8 @@ use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
 use profiles::{
     HEAL, PASSWORD, SHIPPED, admin, change, forget, forget_heard, heard_naming, input, menu_with,
-    nothing_left, on, one_profile, owner, person, profile_type, profiles, remove_site, save_at,
-    unhealed,
+    nothing_left, on, one_profile, open_form, owner, person, profile_type, profiles, remove_site,
+    save_at, unhealed,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -225,6 +225,7 @@ fn an_import_makes_the_profile_and_its_delete_removes_it() {
         import(line, false).await.expect("import it again");
         assert_eq!(one_profile(&app.db, id, "a second import").await, profile);
 
+        open_form(app, id).await;
         let delete = json!({ "type": "delete", "kind": "user", "id": id }).to_string();
         import(delete, false).await.expect("delete the account");
         nothing_left(&app.db, id, profile).await;
@@ -1281,8 +1282,12 @@ where
         let released = app.state.users().release_preview(id).await.unwrap();
         assert_eq!(released.unwrap().items, 1, "{turn}: the post alone");
 
+        open_form(app, id).await;
+        let others = open_form(app, editor).await;
         delete(app, id).await;
         nothing_left(&app.db, id, profile).await;
+        let theirs = app.state.forms().load_state(&others).await.unwrap();
+        assert!(theirs.is_some(), "{turn}: the form of somebody else");
         let links: Vec<String> = sqlx::query_scalar(
             "SELECT COALESCE(fields->>'_path', fields->'link'->>'uri') FROM item \
              WHERE kind = 7 AND menu_name = $1",
