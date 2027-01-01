@@ -551,11 +551,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
     }
 }
 
-/// The rows of `marker`'s gather on `app`, read with every cache of `app`
-/// emptied first, and the `sqlx::query` statements the gather issued.
-///
-/// Panics if it saw none: every gather reads the database, so none means the
-/// capture missed the statements, not that there were none.
+/// The rows of `marker`'s gather on `app`, and the `sqlx::query` statements
+/// the gather issued. Every cache of `app` is cleared first, or read again
+/// where a clear reloads it (the content types), so each call starts alike.
 async fn cold_gather(app: &TestApp, marker: &str) -> (Vec<serde_json::Value>, Vec<String>) {
     common::scoped_subscribers_see_every_callsite();
     app.state.clear_local_caches().await;
@@ -565,11 +563,6 @@ async fn cold_gather(app: &TestApp, marker: &str) -> (Vec<serde_json::Value>, Ve
         .with_subscriber(subscriber)
         .await;
     let statements = std::mem::take(&mut *seen.lock().unwrap());
-    assert!(
-        !statements.is_empty(),
-        "setup: the scoped subscriber saw no sqlx::query statement for a gather that \
-         reads the database, so it is not capturing"
-    );
     (rows, statements)
 }
 
@@ -578,10 +571,9 @@ async fn cold_gather(app: &TestApp, marker: &str) -> (Vec<serde_json::Value>, Ve
 /// wrote every row or each row has its own.
 ///
 /// Counted on `host_app`, which no other test of this file uses, and not on
-/// the shared app: an author a neighbour's gather had put in the shared user
-/// cache cost the first gather no lookup, 5 statements against 6.
-/// `includes_nest_three_deep` takes any account there is for its author, this
-/// test's among them.
+/// the shared app: an author a neighbour's gather has put in the user cache
+/// costs no lookup, and `includes_nest_three_deep` takes any account there is
+/// for its author, which can be this test's.
 #[test]
 fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
     run_test(async {
@@ -605,7 +597,6 @@ fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
         }
 
         let (one_rows, one) = cold_gather(app, &one_marker).await;
-        assert_eq!(one_rows.len(), 20);
 
         let many_marker = format!("rowauthorcount{}", Uuid::now_v7().simple());
         for n in 1..=20 {
@@ -621,15 +612,24 @@ fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
         }
 
         let (many_rows, many) = cold_gather(app, &many_marker).await;
-        assert_eq!(many_rows.len(), 20);
-
+        // Checked after both gathers, so that any failure shows both.
+        let both = format!(
+            "one author:\n{}\ntwenty distinct authors:\n{}",
+            one.join("\n"),
+            many.join("\n"),
+        );
+        // Every gather reads the database, so no statement means the capture
+        // missed them, not that there were none.
+        assert!(
+            !one.is_empty() && !many.is_empty(),
+            "setup: the scoped subscriber saw no sqlx::query statement for a gather that \
+             reads the database, so it is not capturing\n{both}"
+        );
+        assert_eq!((one_rows.len(), many_rows.len()), (20, 20), "{both}");
         assert_eq!(
             one.len(),
             many.len(),
-            "a gather's queries must not grow with its authors\none author:\n{}\n\
-             twenty distinct authors:\n{}",
-            one.join("\n"),
-            many.join("\n"),
+            "a gather's queries must not grow with its authors\n{both}"
         );
     });
 }
