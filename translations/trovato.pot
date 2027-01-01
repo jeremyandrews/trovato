@@ -590,6 +590,14 @@ msgstr ""
 msgid "Account recovery"
 msgstr ""
 
+#: crates/kernel/src/services/account_proof.rs:655
+msgid "Account temporarily locked due to too many failed attempts."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:633
+msgid "Account temporarily locked. Try again in {minutes} minutes."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_search_index.rs:456
 msgid "Account, {mail}"
 msgstr ""
@@ -1520,7 +1528,7 @@ msgstr ""
 #: templates/user/connected-apps.html:43
 #: templates/user/delete-confirm.html:14
 #: templates/user/delete.html:22
-#: templates/user/passkeys.html:130
+#: templates/user/passkeys.html:158
 #: templates/user/sessions.html:77
 #: ...
 msgid "Back to my account"
@@ -2078,12 +2086,14 @@ msgstr ""
 msgid "Code"
 msgstr ""
 
-#: crates/kernel/src/routes/sign_in.rs:959
-#: crates/kernel/src/routes/two_factor.rs:103
+#: crates/kernel/src/routes/sign_in.rs:966
+#: crates/kernel/src/routes/two_factor.rs:97
+#: crates/kernel/src/services/account_proof.rs:1000
+#: templates/user/passkeys.html:107
 msgid "Code from your app, or a recovery code"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:87
+#: crates/kernel/src/routes/two_factor.rs:81
 msgid "Code from your authenticator app"
 msgstr ""
 
@@ -2399,6 +2409,10 @@ msgstr ""
 msgid "Correct a comment's subject or text, or change whether it is shown on the site."
 msgstr ""
 
+#: crates/kernel/src/routes/webauthn.rs:456
+msgid "Could not start passkey verification."
+msgstr ""
+
 #: templates/admin/gather-builder.html:88
 msgid "Count {parameter} from 0 (keeps older links working)"
 msgstr ""
@@ -2553,7 +2567,8 @@ msgid "Current Usage"
 msgstr ""
 
 #: crates/kernel/src/routes/auth.rs:1981
-#: crates/kernel/src/routes/two_factor.rs:72
+#: crates/kernel/src/services/account_proof.rs:1010
+#: templates/user/passkeys.html:115
 msgid "Current password"
 msgstr ""
 
@@ -3423,7 +3438,7 @@ msgstr ""
 msgid "Email service is not configured. Set the SMTP_HOST environment variable and restart the server."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1007
+#: crates/kernel/src/routes/recovery.rs:1025
 msgid "Emailed recovery code"
 msgstr ""
 
@@ -3873,6 +3888,10 @@ msgstr ""
 
 #: templates/admin/categories.html:41
 msgid "Flat"
+msgstr ""
+
+#: templates/script-text.html:184
+msgid "Follow your device's prompt…"
 msgstr ""
 
 #: templates/script-text.html:75
@@ -5531,7 +5550,7 @@ msgstr ""
 msgid "Name it gives itself"
 msgstr ""
 
-#: templates/user/passkeys.html:101
+#: templates/user/passkeys.html:129
 msgid "Name this device (optional)"
 msgstr ""
 
@@ -5877,6 +5896,10 @@ msgstr ""
 msgid "No page not found has been recorded yet."
 msgstr ""
 
+#: templates/script-text.html:183
+msgid "No passkey was used. Try again."
+msgstr ""
+
 #: templates/user/passkeys.html:95
 msgid "No passkeys registered yet."
 msgstr ""
@@ -5885,7 +5908,7 @@ msgstr ""
 msgid "No permissions assigned."
 msgstr ""
 
-#: crates/kernel/src/routes/sign_in.rs:960
+#: crates/kernel/src/routes/sign_in.rs:967
 msgid "No phone? Enter one of the recovery codes you saved when you turned two-factor authentication on. If you have none left, contact the site's administrator."
 msgstr ""
 
@@ -6537,6 +6560,14 @@ msgstr ""
 msgid "Optional. When set, pager links and filter form actions use this URL instead of {path}, for example {example}."
 msgstr ""
 
+#: templates/user/passkeys.html:120
+msgid "Or leave it empty, and your device asks for one of your existing passkeys first."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:1014
+msgid "Or leave it empty, and your device asks for one of your passkeys first."
+msgstr ""
+
 #: templates/user/delete.html:30
 msgid "Or verify with your passkey instead:"
 msgstr ""
@@ -6794,6 +6825,10 @@ msgstr ""
 msgid "Parent tag"
 msgstr ""
 
+#: templates/script-text.html:186
+msgid "Passkey registered."
+msgstr ""
+
 #: templates/user/login.html:33
 msgid "Passkey sign-in isn't available on this site — it needs a secure address (HTTPS or a hostname), not a bare IP address."
 msgstr ""
@@ -6802,6 +6837,10 @@ msgstr ""
 #: templates/user/passkeys.html:7
 #: templates/user/two-factor.html:110
 msgid "Passkeys"
+msgstr ""
+
+#: crates/kernel/src/routes/webauthn.rs:464
+msgid "Passkeys are not available on this site."
 msgstr ""
 
 #: templates/user/passkeys.html:27
@@ -6820,7 +6859,7 @@ msgstr ""
 #: crates/kernel/src/routes/auth.rs:242
 #: crates/kernel/src/routes/auth.rs:1033
 #: crates/kernel/src/routes/install.rs:238
-#: templates/user/passkeys.html:112
+#: templates/user/passkeys.html:140
 msgid "Password"
 msgstr ""
 
@@ -7442,7 +7481,7 @@ msgstr ""
 msgid "Recovery lets you set a new password and nothing else."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1020
+#: crates/kernel/src/routes/recovery.rs:1038
 msgid "Recovery paths offered"
 msgstr ""
 
@@ -7498,7 +7537,8 @@ msgstr ""
 msgid "Region: {region}"
 msgstr ""
 
-#: templates/user/passkeys.html:105
+#: templates/user/passkeys.html:104
+#: templates/user/passkeys.html:133
 #: templates/user/two-factor.html:112
 msgid "Register a passkey"
 msgstr ""
@@ -7513,6 +7553,10 @@ msgstr ""
 
 #: templates/user/passkeys.html:34
 msgid "Registering a passkey needs JavaScript, because the browser performs the cryptographic ceremony itself."
+msgstr ""
+
+#: templates/script-text.html:185
+msgid "Registration failed."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3565
@@ -7572,8 +7616,8 @@ msgstr ""
 msgid "Remove model {number}"
 msgstr ""
 
-#: templates/user/passkeys.html:120
-#: templates/user/passkeys.html:124
+#: templates/user/passkeys.html:148
+#: templates/user/passkeys.html:152
 msgid "Remove my password"
 msgstr ""
 
@@ -8036,7 +8080,7 @@ msgstr ""
 msgid "Runs on this site"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1014
+#: crates/kernel/src/routes/recovery.rs:1032
 msgid "SMTP is not configured, so this path is inert regardless of this setting."
 msgstr ""
 
@@ -8147,7 +8191,7 @@ msgstr ""
 msgid "Save queue runner setting"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1045
+#: crates/kernel/src/routes/recovery.rs:1063
 msgid "Save recovery settings"
 msgstr ""
 
@@ -8205,7 +8249,7 @@ msgstr ""
 msgid "Saved in {stage}. Not on Live until the stage is published."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1026
+#: crates/kernel/src/routes/recovery.rs:1044
 msgid "Saved recovery codes"
 msgstr ""
 
@@ -8469,7 +8513,7 @@ msgstr ""
 msgid "Send test email"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1011
+#: crates/kernel/src/routes/recovery.rs:1029
 msgid "Sends a one-time code to the address on the account. Phishable."
 msgstr ""
 
@@ -8730,7 +8774,7 @@ msgid "Sidebar"
 msgstr ""
 
 #: crates/kernel/src/routes/auth.rs:261
-#: crates/kernel/src/routes/sign_in.rs:972
+#: crates/kernel/src/routes/sign_in.rs:979
 #: templates/admin/user-form.html:21
 msgid "Sign in"
 msgstr ""
@@ -8916,7 +8960,7 @@ msgstr ""
 msgid "Some fields this gather filters or sorts on are not indexed. The gather works, but on a large site it reads every item of its type to answer, and will be slow."
 msgstr ""
 
-#: crates/kernel/src/routes/webauthn.rs:1250
+#: crates/kernel/src/routes/webauthn.rs:1438
 msgid "Some of your passkeys were made for the site's old domain and no longer work here."
 msgstr ""
 
@@ -9285,6 +9329,10 @@ msgstr ""
 
 #: crates/kernel/src/middleware/error_page.rs:259
 msgid "That is too large"
+msgstr ""
+
+#: templates/script-text.html:182
+msgid "That passkey was not accepted. Try again."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_network.rs:1231
@@ -9699,6 +9747,10 @@ msgstr ""
 msgid "The region must be a region's machine name."
 msgstr ""
 
+#: crates/kernel/src/services/account_proof.rs:925
+msgid "The request is not one this site understands."
+msgstr ""
+
 #: templates/admin/who-can.html:7
 msgid "The roles whose members may open an administration page. Change them on the Permissions page."
 msgstr ""
@@ -9747,7 +9799,7 @@ msgstr ""
 msgid "The site {name} has been created."
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:88
+#: crates/kernel/src/routes/two_factor.rs:82
 msgid "The six digits the app shows for this site."
 msgstr ""
 
@@ -9950,7 +10002,7 @@ msgstr ""
 msgid "This account has neither a password nor a passkey, so there is nothing to verify against."
 msgstr ""
 
-#: templates/user/passkeys.html:127
+#: templates/user/passkeys.html:155
 msgid "This account has no password."
 msgstr ""
 
@@ -9979,6 +10031,7 @@ msgstr ""
 msgid "This app registered itself, so nobody at this site has checked its name."
 msgstr ""
 
+#: templates/script-text.html:181
 #: templates/user/passkeys.html:39
 msgid "This browser does not support passkeys."
 msgstr ""
@@ -10303,6 +10356,15 @@ msgstr ""
 msgid "To"
 msgstr ""
 
+#: crates/kernel/src/services/account_proof.rs:477
+#: templates/user/passkeys.html:126
+msgid "To confirm that this is your account, sign out, sign in again, and come back here within 10 minutes."
+msgstr ""
+
+#: templates/user/passkeys.html:120
+msgid "To confirm that this is your account."
+msgstr ""
+
 #: templates/admin/gather-builder.html:51
 msgid "To show hand picked items in the order you list them, filter on id with \"in\", list the items, then sort by id with the direction \"In the order listed\"."
 msgstr ""
@@ -10518,11 +10580,11 @@ msgstr ""
 msgid "Turn off all AI?"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:112
+#: crates/kernel/src/routes/two_factor.rs:106
 msgid "Turn off two-factor authentication"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:94
+#: crates/kernel/src/routes/two_factor.rs:88
 msgid "Turn on"
 msgstr ""
 
@@ -10870,7 +10932,7 @@ msgstr ""
 msgid "Users"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1027
+#: crates/kernel/src/routes/recovery.rs:1045
 msgid "Users generate codes and keep them. No email, no second device."
 msgstr ""
 
@@ -11379,7 +11441,7 @@ msgstr ""
 msgid "You can register more than one, so losing a single device does not lock you out."
 msgstr ""
 
-#: templates/user/passkeys.html:116
+#: templates/user/passkeys.html:144
 msgid "You can remove it and sign in with passkeys alone — but only once you also have a recovery method, so a lost device cannot lock you out permanently."
 msgstr ""
 
@@ -11445,7 +11507,7 @@ msgstr[1] ""
 msgid "You need an authenticator app, such as the one in your password manager or on your phone."
 msgstr ""
 
-#: templates/user/passkeys.html:127
+#: templates/user/passkeys.html:155
 msgid "You sign in with passkeys."
 msgstr ""
 
@@ -11473,6 +11535,14 @@ msgstr ""
 msgid "Your API tokens."
 msgstr ""
 
+#: crates/kernel/src/routes/webauthn.rs:535
+msgid "Your account changed while the passkey was being made. Start again."
+msgstr ""
+
+#: templates/user/passkeys.html:111
+msgid "Your account has an authenticator app, so a passkey is added only with one of its codes."
+msgstr ""
+
 #: templates/user/login-verify.html:15
 msgid "Your account has two-factor authentication. Enter the code your authenticator app shows now."
 msgstr ""
@@ -11481,7 +11551,7 @@ msgstr ""
 msgid "Your account has {items} authored items and {files} uploaded files. The archive includes these along with your profile, roles, comments and session details."
 msgstr ""
 
-#: templates/user/passkeys.html:115
+#: templates/user/passkeys.html:143
 msgid "Your account still has a password."
 msgstr ""
 
@@ -11511,6 +11581,14 @@ msgstr ""
 
 #: templates/elements/comments.html:13
 msgid "Your comment was submitted and is awaiting review."
+msgstr ""
+
+#: templates/user/passkeys.html:124
+msgid "Your device asks for one of your existing passkeys first, then makes the new one."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:1038
+msgid "Your device asks for one of your existing passkeys first."
 msgstr ""
 
 #: plugins/trovato_contact/src/lib.rs:276
@@ -11715,7 +11793,7 @@ msgstr ""
 msgid "e.g. Deploy script"
 msgstr ""
 
-#: templates/user/passkeys.html:103
+#: templates/user/passkeys.html:131
 msgid "e.g. Work laptop"
 msgstr ""
 
@@ -12010,7 +12088,7 @@ msgstr ""
 msgid "waiting for another index build"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1088
+#: crates/kernel/src/routes/recovery.rs:1106
 msgid "which ways back into an account the sign-in page offers to everyone who has lost access."
 msgstr ""
 
