@@ -29,7 +29,9 @@ Created by BG33 on 2026-12-11.
   created; the new base applies to sites created after it, and an existing
   site is recreated, or its stored domain row is rewritten by the operator,
   to move to `<site>.trovato.site`.
-- **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
+- **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY`,
+  `ENCRYPTION_KEY` (`openssl rand -hex 32`; the network administrator and every
+  site owner need a second factor, and an authenticator app needs the key) and
   the network administrator `operator`'s password. Never print or commit it.
 - **Site plugins:** `plugins-extra/` (mounted read only, appended to
   `PLUGINS_DIR`; a name the image has needs `PLUGIN_OVERRIDES`), one directory per plugin (`<name>/<name>.info.toml`,
