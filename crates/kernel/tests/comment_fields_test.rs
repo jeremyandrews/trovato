@@ -1682,16 +1682,12 @@ fn a_page_reads_the_tags_of_an_item_only_to_draw_them() {
                 .unwrap();
         };
         hold(outer, json!({ "quote": inner })).await;
-        let (pool, both) = (app.db.clone(), [quoting.clone(), quoted.clone()]);
-        defer_cleanup(move || async move {
-            for name in both {
-                let _ = store::delete(&pool, &name, "full").await;
-            }
-        });
+        // A lens is its own site's, and goes with it.
         let shown = async |item_type: &str, fields: Value| {
             let config: LensConfig = serde_json::from_value(json!({ "fields": fields })).unwrap();
             let definitions = types.get(item_type).unwrap().fields;
-            store::save(&app.db, item_type, "full", &config, &definitions)
+            let stored = store::save(&app.db, item_type, "full", &config, &definitions);
+            site.within(stored)
                 .await
                 .expect("store the lens")
                 .expect("a lens the fields allow");

@@ -1074,6 +1074,56 @@ fn a_new_site_and_an_adopted_type_bring_both() {
     });
 }
 
+/// A comment type comes to a site with the content type that names it, and its weights
+/// and lenses with it: by adoption, and where a network group type gives every site the content
+/// type.
+#[test]
+fn a_comment_type_brings_both_however_it_comes() {
+    run_test(async {
+        let (adopting, given) = (seed_site("s11cad").await, seed_site("s11cgiv").await);
+        let network = main_site();
+        let (host, comments) = (type_name("talk"), type_name("said"));
+        let types = app().state.content_types();
+        types
+            .create_comment_type(&comments, "Said", None)
+            .await
+            .expect("the main site writes a comment type");
+        for field in ["first", "second"] {
+            types
+                .add_field(&comments, field, field, "text")
+                .await
+                .expect("a field of it");
+        }
+        let mut naming = settings();
+        naming["comment_type"] = json!(comments);
+        types
+            .create(&host, "Talk", None, naming)
+            .await
+            .expect("a content type that names it");
+        set_weight(&network, &comments, "second", 'B').await;
+        set_lens(&network, &comments, "full", "second").await;
+
+        site_templates::adopt(&app().db, &adopting.machine, "item_type", &host, false)
+            .await
+            .expect("adopt the template");
+        let copies = site_templates::give_item_types(&app().db, std::slice::from_ref(&host))
+            .await
+            .expect("give every site the template");
+        assert!(copies >= 2, "the comment type is a copy too: {copies}");
+        let has = async |tenant: Uuid| {
+            let weights = count(OWN_WEIGHTS, tenant, &comments).await;
+            (weights, count(OWN_LENSES, tenant, &comments).await)
+        };
+        let main = has(network.tenant).await;
+        assert!(main.0 > 0 && main.1 == 1, "{main:?}");
+        for site in [&adopting, &given] {
+            assert_eq!(has(site.tenant).await, main, "{}", site.machine);
+        }
+        types.reload_from_db().await.unwrap();
+        store::reload(&app().db).await.unwrap();
+    });
+}
+
 /// A site's weights and lenses go with the type, and with the site; no other
 /// site's do. A shipped type put back as shipped keeps them: the site has it.
 #[test]
