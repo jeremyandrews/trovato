@@ -24,6 +24,7 @@ use trovato_kernel::menu::{MenuTreeLink, SiteMenus};
 use trovato_kernel::models::UpdateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
+use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope;
 use trovato_kernel::tools::ToolError;
@@ -34,8 +35,27 @@ const FORM: &str = "content_translation_form";
 /// What a title that the database cannot hold is refused with.
 const NUL: &str = "This holds a character that cannot be stored. Type it again.";
 
+/// Held by every test, and alone by one that changes for all of them where the plugin runs
+/// or which language is the default.
+static EVERY_SITE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Run `test` with the languages and the plugin there.
 fn translated<F: std::future::Future<Output = ()>>(test: F) {
+    ready(async {
+        common::hold_until_cleanup(EVERY_SITE.read().await);
+        test.await;
+    });
+}
+
+/// [`translated`] while no other test of this file runs.
+fn translated_alone<F: std::future::Future<Output = ()>>(test: F) {
+    ready(async {
+        common::hold_until_cleanup(EVERY_SITE.write().await);
+        test.await;
+    });
+}
+
+fn ready<F: std::future::Future<Output = ()>>(test: F) {
     static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     common::ensure_translation_table(app());
     common::run_test(async {
@@ -919,6 +939,58 @@ fn every_change_of_the_words_reaches_every_server() {
             }),
         )
         .await;
+    });
+}
+
+/// A site that switches the plugin off is drawn the original links at once, and its words
+/// again when it switches it on: on the server it did so on, and on every other.
+#[test]
+fn switching_the_plugin_is_drawn_at_once() {
+    use trovato_kernel::cache::generation::{self, CacheKind};
+    translated_alone(async {
+        let db = app().db.clone();
+        common::defer_cleanup(move || async move {
+            site_plugins::set_policy(&db, PLUGIN, SitePolicy::Required)
+                .await
+                .expect("put the policy back");
+        });
+        let db = &app().db;
+        let a = seed_site("bg15wswitch").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let page = a.page("Silo", "/silo", 1).await;
+        a.link("farm", "Silo", "/silo", None).await;
+        a.say(barn, "it", "Fienile").await;
+        a.say(page, "it", "Granaio").await;
+        let with = ["0 Fienile /it/barn", "0 Granaio /it/silo"];
+        let without = ["0 Barn /it/barn", "0 Silo /silo"];
+        assert_eq!(a.drawn("farm", "it").await, with);
+
+        // The policy alone takes it from a site that has not chosen it.
+        site_plugins::set_policy(db, PLUGIN, SitePolicy::SiteChoice)
+            .await
+            .unwrap();
+        assert_eq!(a.drawn("farm", "it").await, without, "offered");
+        for (on, drawn) in [(true, with), (false, without)] {
+            site_plugins::set_for_site(db, &a.machine, PLUGIN, on)
+                .await
+                .unwrap();
+            assert_eq!(a.drawn("farm", "it").await, drawn, "switched here: {on}");
+        }
+        // Another server stored the switch, and this one is told.
+        for (on, drawn) in [(true, with), (false, without)] {
+            sqlx::query(
+                "UPDATE plugin_tenant SET enabled = $1 WHERE plugin = $2 AND tenant_id = $3",
+            )
+            .bind(on)
+            .bind(PLUGIN)
+            .bind(a.tenant)
+            .execute(db)
+            .await
+            .unwrap();
+            generation::clear_then_bump(&[CacheKind::SitePlugins]).await;
+            assert_eq!(a.drawn("farm", "it").await, drawn, "switched there: {on}");
+        }
     });
 }
 
