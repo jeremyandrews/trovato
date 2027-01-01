@@ -503,7 +503,7 @@ impl<'a> Placed<'a> {
     }
 
     /// The [`order`](Node::order) of each place, other than an entry's own, that is under
-    /// that entry itself: drawn, it would have no end.
+    /// that entry itself by way of entries that are drawn: it would have no end.
     fn further_under_themselves(&self) -> HashSet<usize> {
         let round = |node: &&Node<'a>| {
             let mut seen: HashSet<&str> = HashSet::new();
@@ -515,13 +515,15 @@ impl<'a> Placed<'a> {
                 if at == node.entry.path {
                     return true;
                 }
-                let places = self.nodes.iter().filter(|other| other.entry.path == at);
+                let drawn = self.nodes.iter().filter(|other| can_be_drawn(other));
+                let places = drawn.filter(|other| other.entry.path == at);
                 waiting.extend(places.map(|other| other.parent.as_deref()));
             }
             false
         };
         let further = self.nodes.iter().filter(|node| !node.is_own());
-        further.filter(round).map(|node| node.order).collect()
+        let drawn = further.filter(|node| can_be_drawn(node));
+        drawn.filter(round).map(|node| node.order).collect()
     }
 
     /// Hide the entries at `hidden`, and everything of their menu under them.
@@ -1214,6 +1216,25 @@ mod tests {
         assert_eq!(under(&placed, "/b"), ["/x"]);
         assert!(under(&placed, "/x").is_empty());
         assert_eq!(levels(&placed, roots(&placed), 20), Some(4));
+
+        // A round by way of an entry its plugin keeps out of menus is not drawn, so it is
+        // neither one the plugins drew before nor one a move makes.
+        let registry = self::registry(json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/h", "title": "H", "parent": "/x", "visible": false },
+            { "path": "/b", "title": "B", "parent": "/h" },
+            { "path": "/c", "title": "C" }
+        ]));
+        let said = overrides(json!({ "/b": { "parent": "/x" } }));
+        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+        assert_eq!(under(&placed, "/x"), ["/b"]);
+        assert!(under(&placed, "/b").is_empty());
+        assert_eq!(levels(&placed, roots(&placed), 20), Some(3));
+        let said = overrides(json!({ "/c": { "parent": "/a" } }));
+        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
+        assert_eq!(under(&placed, "/b"), ["/x"]);
     }
 
     /// What the plugins themselves put under itself is drawn as it was, whatever else moves.
