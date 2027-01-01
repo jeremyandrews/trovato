@@ -1127,19 +1127,6 @@ mod tests {
         }
     }
 
-    /// How many levels a tree drawn from `placed` has, as a theme draws it: under each entry
-    /// those under its path. None when it has no end.
-    fn levels(placed: &Placed<'_>, paths: Vec<String>, left: usize) -> Option<usize> {
-        if paths.is_empty() {
-            return Some(0);
-        }
-        let left = left.checked_sub(1)?;
-        paths
-            .iter()
-            .map(|path| levels(placed, under(placed, path), left))
-            .try_fold(0, |most, deep| Some(most.max(deep? + 1)))
-    }
-
     /// Parents that lead round among themselves can be stored by moves that were each in
     /// order, so a file with them is taken, and they are told of.
     #[test]

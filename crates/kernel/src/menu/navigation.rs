@@ -868,14 +868,18 @@ mod tests {
         let requested = RequestedPage::new("/none", "en", &[], false);
         let (roots, by_parent) = plugin_trees(&placed, &viewer, &requested);
         for (parent, tree) in &by_parent {
-            let (own, drawn) = (format!("{parent}("), text(tree));
-            assert!(!drawn.contains(&own), "{parent} is under itself: {drawn}");
+            let drawn = text(tree);
+            let mut paths = drawn.split(['(', ')', ' ']);
+            assert!(
+                paths.all(|path| path != parent),
+                "{parent} is under itself: {drawn}"
+            );
         }
         text(&roots)
     }
 
     /// An entry a plugin registered at two places can be above and under another when that
-    /// one is moved. It is never drawn under itself, and nowhere else is it left out.
+    /// one is moved. It is never drawn under itself, and where that is not so it stays.
     #[test]
     fn no_entry_is_drawn_under_itself() {
         use serde_json::json;
