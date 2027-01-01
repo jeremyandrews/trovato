@@ -159,6 +159,41 @@ fn the_shared_form_templates_render_on_the_front_end_exactly_as_before() {
     }
 }
 
+/// An input that names what describes it, and has a note as well, says both in one
+/// attribute: of two of one name a browser reads the first alone.
+#[test]
+fn an_input_with_a_note_names_what_describes_it_once() {
+    let templates = root().join("templates");
+    for template in ["textfield", "input", "checkbox", "textarea", "select"] {
+        let context = json!({
+            "name": "town",
+            "element": {
+                "title": "Town", "description": "Where you live.", "input_type": "number",
+                "options": [], "attributes": { "aria-describedby": "more", "data-kept": "yes" },
+                "note": { "id": "who-town", "text": "Everybody sees this." }
+            }
+        });
+        for admin in [false, true] {
+            let draw = || render(&templates, &format!("form/{template}.html"), &context);
+            let html = if admin {
+                trovato_kernel::i18n::scope("en", draw)
+            } else {
+                draw()
+            };
+            let at = html.find(r#"name="town""#).expect("the input");
+            let from = html[..at].rfind('<').unwrap();
+            let tag = &html[from..at + html[at..].find('>').unwrap()];
+            assert_eq!(tag.matches("aria-describedby").count(), 1, "{tag}");
+            let named = tag.split(r#"aria-describedby=""#).nth(1).unwrap();
+            let named = named.split('"').next().unwrap();
+            let mut ids: Vec<&str> = named.split_whitespace().collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["description-town", "more", "who-town"], "{template}");
+            assert!(tag.contains(r#"data-kept="yes""#), "{tag}");
+        }
+    }
+}
+
 /// And on an admin page the file widget's label names its file chooser, the
 /// fix the front end does not get.
 #[test]

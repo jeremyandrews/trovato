@@ -477,6 +477,22 @@ async fn send_to_user(
         return host_errors::ERR_MAIL_OPTED_OUT;
     }
 
+    match crate::content::profile_kind::wants_mail(db, user_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                plugin = %plugin,
+                user_id = %user_id,
+                "member mail refused: the member wants no notifications by mail"
+            );
+            return host_errors::ERR_MAIL_OPTED_OUT;
+        }
+        Err(e) => {
+            warn!(plugin = %plugin, error = %e, "failed to read the member's profile");
+            return host_errors::ERR_MAIL_SEND_FAILED;
+        }
+    }
+
     let unsubscribe_url = format!(
         "{}/user/mail/unsubscribe/{}",
         email.link_base(),

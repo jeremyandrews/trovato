@@ -19,6 +19,7 @@ use super::item_checks::{LinkTargets, LockedCheck, Titles};
 use super::kind::{MENU_LINK_CODE, PROFILE_CODE};
 use super::media_uploads::{self, MediaUpload, NewMedia, ReadyMedia};
 use super::moderation::{self, ModerationWorkflow};
+use super::profile_kind::AccountWrite;
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
 use super::translation_drafts::{self, Asked};
@@ -205,6 +206,9 @@ pub(super) struct ItemServiceInner {
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
     /// cache these read paths consult (amendment α).
     field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
+    /// How often `field_access_cache` was flushed: an answer read before a flush is not
+    /// kept after it ([`ItemService::lists_translated_profiles`]).
+    field_access_flushes: std::sync::atomic::AtomicU64,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
     /// The page builder registry saved pages are validated against: the
@@ -292,9 +296,28 @@ pub(crate) struct ViewedThrough {
 pub struct ProfileRows {
     /// The viewer's own profile, whose fields they are all shown.
     own: HashSet<Uuid>,
-    /// The translations of somebody else's profile, of which they are shown no
-    /// field.
+    /// The translations of a profile, and whether it is the viewer's own: of each field
+    /// they are shown what the profile itself would show them, at most.
+    translated: HashMap<Uuid, bool>,
+    /// Those of which they are shown no field: on another site than the one whose
+    /// types are read, or the words of nobody knows what.
     closed: HashSet<Uuid>,
+    /// The site of each, for who administers the network and reads every site's: its own
+    /// type says which fields there are.
+    sites: HashMap<Uuid, Uuid>,
+}
+
+impl ProfileRows {
+    /// Whether the item `id` is a translation of a profile.
+    pub(crate) fn is_translated(&self, id: Uuid) -> bool {
+        self.translated.contains_key(&id)
+    }
+
+    /// The site whose profile type decides the fields of the item `id`, in a read of
+    /// every site by who administers the network.
+    pub(crate) fn site_of(&self, id: Uuid) -> Option<Uuid> {
+        self.sites.get(&id).copied()
+    }
 }
 
 /// What the writer of a translation may not view, for
@@ -1194,6 +1217,7 @@ impl ItemService {
                     .time_to_live(ttl)
                     .build(),
                 field_access_cache,
+                field_access_flushes: std::sync::atomic::AtomicU64::new(0),
                 metrics,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
@@ -2874,7 +2898,7 @@ impl ItemService {
     /// forms, never on a read; a type that cannot be read is not moderated.
     pub async fn is_moderated(&self, item_type: &str) -> bool {
         match crate::models::ItemType::find_by_type(&self.inner.pool, item_type).await {
-            Ok(Some(row)) => moderation::is_moderated(&row.settings),
+            Ok(Some(row)) => moderation::is_moderated(item_type, &row.settings),
             Ok(None) => false,
             Err(e) => {
                 warn!(error = %e, item_type, "reading whether the type is moderated failed");
@@ -2934,7 +2958,7 @@ impl ItemService {
         item_type: &str,
     ) -> Result<Option<(String, Option<serde_json::Value>)>> {
         let row = crate::models::ItemType::find_by_type(&mut *conn, item_type).await?;
-        let Some(row) = row.filter(|row| moderation::is_moderated(&row.settings)) else {
+        let Some(row) = row.filter(|row| moderation::is_moderated(item_type, &row.settings)) else {
             return Ok(None);
         };
         let value = SiteConfig::get(conn, moderation::WORKFLOWS_KEY).await?;
@@ -2974,7 +2998,7 @@ impl ItemService {
         let mut pairs = Vec::new();
         for t in types
             .iter()
-            .filter(|t| moderation::is_moderated(&t.settings))
+            .filter(|t| moderation::is_moderated(&t.type_name, &t.settings))
         {
             let id = moderation::workflow_of(&t.settings);
             let workflow = by_id
@@ -3451,6 +3475,20 @@ impl ItemService {
         Ok(item.filter(|item| crate::content::kind::shown_alone(item.kind)))
     }
 
+    /// Load the item a form of `user`'s is of: any [`Self::load_shown`] finds, and their
+    /// own profile, which `/user/profile` holds. Whether they may edit it is the
+    /// caller's to ask.
+    pub(crate) async fn load_on_a_form(
+        &self,
+        id: Uuid,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let item = self.load(id).await?;
+        Ok(item.filter(|item| {
+            crate::content::kind::shown_alone(item.kind) || super::profile_kind::is_own(item, user)
+        }))
+    }
+
     /// Load an item for something that shows or changes its translations: any
     /// item of a kind that is translated.
     ///
@@ -3819,6 +3857,11 @@ impl ItemService {
             if !refused.is_empty() {
                 return Err(super::InvalidFieldValues(refused).into());
             }
+        }
+        // Copied words too: the type may have changed since they were stored.
+        if !removes && held.original.kind == PROFILE_CODE {
+            let was = before.map_or(&held.fields, |b| &b.fields);
+            super::profile_kind::refuse_a_link_elsewhere(&definitions, Some(was), &fields)?;
         }
         let now = write.at.unwrap_or_else(|| chrono::Utc::now().timestamp());
         let row = |created, changed| ItemTranslation {
@@ -4331,6 +4374,9 @@ impl ItemService {
             .context("the saved translation was not stored")?;
         let mut details = serde_json::json!({ "language": row.language });
         let kind = original.map_or(PROFILE_CODE, |original| original.kind);
+        if kind == PROFILE_CODE {
+            self.profile_translated();
+        }
         Self::audit_title(&mut details, kind, &row.title);
         self.audit("translate", row.item_id, Some(user), details)
             .await;
@@ -4545,6 +4591,9 @@ impl ItemService {
         let Some(item) = Item::find_by_id(&self.inner.pool, item_id).await? else {
             return Ok(());
         };
+        if item.kind == PROFILE_CODE {
+            self.profile_translated();
+        }
         let user = crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         self.translation_written(&item, &user).await
     }
@@ -4695,7 +4744,7 @@ impl ItemService {
             let rows_of = originals
                 .values()
                 .map(|item| (item.id, item.item_type.as_str(), item.author_id));
-            let profiles = Self::profile_rows(&self.inner.pool, rows_of, user).await;
+            let profiles = Self::profile_rows(&self.inner.pool, rows_of, user, false).await;
             let decisions = self
                 .field_access_decisions_page(user, &asked, "view", &profiles)
                 .await;
@@ -4970,11 +5019,92 @@ impl ItemService {
             stage,
             None,
             crate::content::item_alias::AliasWrite::Keep,
+            None,
             &LinkWrite::default(),
             user,
             Vec::new(),
         )
         .await
+    }
+
+    /// Save the profile `id` and what `account` writes of the account it is of, as one:
+    /// both or neither. The fields of `input` are those the person changed, null for one
+    /// that is taken away; the others stay as they are when the save is written, whoever
+    /// saved them meanwhile, so two saves of different fields keep both. Plugins hear of it
+    /// as of any change of an account, once.
+    /// `None` when there is no such profile.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update`], and what the account's own update is refused by, with
+    /// nothing written in either half.
+    pub async fn update_with_account(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        account: &AccountWrite<'_>,
+    ) -> Result<Option<crate::models::User>> {
+        let saved = self
+            .update_checked(
+                id,
+                input,
+                None,
+                None,
+                None,
+                crate::content::item_alias::AliasWrite::Keep,
+                Some(account),
+                &LinkWrite::default(),
+                account.actor,
+                Vec::new(),
+            )
+            .await?;
+        match (saved, account.written()) {
+            (Some(_), Some(written)) => {
+                account.users.updated(&written, account.actor).await;
+                Ok(Some(written.user))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// What a save of the changes `fields` of the profile `id` would refuse of them
+    /// ([`Self::update_with_account`]), for a form that has something else to refuse and
+    /// says it all at once; `None` when nothing.
+    /// The save decides again.
+    ///
+    /// # Errors
+    ///
+    /// A failed statement.
+    pub(crate) async fn profile_problems(
+        &self,
+        id: Uuid,
+        fields: serde_json::Value,
+        user: &UserContext,
+    ) -> Result<Option<super::InvalidFieldValues>> {
+        let stored = self.load(id).await?;
+        let Some(stored) = stored.filter(|i| i.kind == PROFILE_CODE) else {
+            return Ok(None);
+        };
+        let mut fields = super::profile_kind::lay_over(&stored.fields, Some(fields));
+        let checked = self
+            .checked_file_references(
+                &stored.item_type,
+                Some(id),
+                Some(&mut fields),
+                Some(&stored.fields),
+                Titles {
+                    input: &stored.title,
+                    stored: Some(&stored.title),
+                    status: Some(stored.status),
+                    stored_status: Some(stored.status),
+                },
+                LinkTargets::Now(Some(user)),
+            )
+            .await;
+        match checked {
+            Ok(_) => Ok(None),
+            Err(e) => e.downcast::<super::InvalidFieldValues>().map(Some),
+        }
     }
 
     /// [`Self::update_moderated_in`] at the address `alias` asks for, written in
@@ -5018,6 +5148,7 @@ impl ItemService {
             None,
             expected,
             keep,
+            None,
             write,
             user,
             Vec::new(),
@@ -5052,6 +5183,7 @@ impl ItemService {
             stage,
             None,
             alias,
+            None,
             &LinkWrite::default(),
             user,
             uploads,
@@ -5083,6 +5215,7 @@ impl ItemService {
             None,
             Some(expected),
             crate::content::item_alias::AliasWrite::Keep,
+            None,
             &LinkWrite::default(),
             user,
             Vec::new(),
@@ -5145,6 +5278,7 @@ impl ItemService {
         stage: Option<Uuid>,
         expected: Option<Uuid>,
         alias: crate::content::item_alias::AliasWrite,
+        account: Option<&AccountWrite<'_>>,
         write: &LinkWrite,
         user: &UserContext,
         uploads: Vec<MediaUpload>,
@@ -5185,6 +5319,7 @@ impl ItemService {
                 stage,
                 expected,
                 &alias,
+                account,
                 write,
                 user,
                 &mut presaved,
@@ -5224,6 +5359,7 @@ impl ItemService {
         stage: Option<Uuid>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
+        account: Option<&AccountWrite<'_>>,
         write: &LinkWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
@@ -5275,11 +5411,28 @@ impl ItemService {
         let link = existing.kind == MENU_LINK_CODE;
         let held_first = match existing.kind {
             MENU_LINK_CODE => HeldFirst::Menu,
-            PROFILE_CODE => HeldFirst::Account(existing.author_id),
+            PROFILE_CODE => HeldFirst::Account(existing.author_id, account),
             _ => HeldFirst::Nothing,
         };
+        // Only a profile's save writes the account it is of.
+        if account.is_some_and(|a| existing.kind != PROFILE_CODE || a.id != existing.author_id) {
+            anyhow::bail!("item {id} is no profile of the account the save is of");
+        }
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
+        }
+        // A form of a person's own page says what they changed: it is laid over the fields
+        // this attempt read, and all of that is checked and written.
+        let mut emptied: Vec<String> = Vec::new();
+        if account.is_some() && input.fields.is_some() {
+            let changes = input.fields.iter().filter_map(|f| f.as_object()).flatten();
+            let taken = changes
+                .filter(|(name, to)| to.is_null() && existing.fields.get(name.as_str()).is_some());
+            emptied.extend(taken.map(|(name, _)| name.clone()));
+            input.fields = Some(super::profile_kind::lay_over(
+                &existing.fields,
+                input.fields.take(),
+            ));
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
@@ -5405,6 +5558,12 @@ impl ItemService {
             )
             .await?;
         input.fields = gated_fields;
+        // One that was emptied is no longer there, so the gate put back what the person may
+        // not change: refused as any other change of it is.
+        emptied.retain(|name| input.fields.as_ref().is_some_and(|f| f.get(name).is_some()));
+        if !emptied.is_empty() {
+            return Err(WriteDenied::Fields(emptied).into());
+        }
 
         // Invoke tap_item_presave — plugins can modify fields before save.
         let presave_json = serde_json::json!({
@@ -5655,6 +5814,11 @@ impl ItemService {
         // save keeps the address.
         let alias = &self.address_of_update(&existing, &input, alias).await?;
         let moves = input.stage_id.is_some();
+        // Changes laid over the fields as read are written over no others. What a
+        // moderated save was decided on says that already.
+        let laid_over = (account.is_some() && decided_on.is_none())
+            .then_some(base)
+            .flatten();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -5666,12 +5830,18 @@ impl ItemService {
             decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
-            expected,
+            expected.or(laid_over),
             held_first,
             uploads,
             link.then_some(write),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            match laid_over.is_some() && e.is::<crate::models::item::RevisionChanged>() {
+                true => MovedSinceRead.into(),
+                false => e,
+            }
+        })?;
 
         if let Some(ref i) = item {
             if i.kind == crate::content::kind::MEDIA_CODE && row_status == 1 && i.status != 1 {
@@ -5684,7 +5854,10 @@ impl ItemService {
                     }
                 }
             }
-            self.profile_saved(i, user).await;
+            // A save of the account too is told of by `update_with_account`.
+            if account.is_none() {
+                self.profile_saved(i, user).await;
+            }
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = told(i).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
@@ -6788,9 +6961,7 @@ impl ItemService {
         let mut names_of: HashMap<String, Vec<String>> = HashMap::new();
         for r in &visible {
             if !names_of.contains_key(&r.item_type) {
-                let gone = self
-                    .undeclared_on_a_comment(&r.item_type, &body_names)
-                    .await;
+                let gone = self.undeclared_on(&r.item_type, &body_names).await;
                 let mut names = body_names.clone();
                 names.retain(|name| !gone.contains(name));
                 names_of.insert(r.item_type.clone(), names);
@@ -8185,6 +8356,156 @@ impl ItemService {
         }
     }
 
+    /// The fields of the site's profiles whose visibility opens them to `user` in
+    /// somebody else's: none when the type cannot be read.
+    async fn open_profile_fields(&self, user: &UserContext) -> HashSet<String> {
+        let Some(types) = self.inner.content_types.get() else {
+            return HashSet::new();
+        };
+        match types.open_profile_fields(user).await {
+            Ok(fields) => fields,
+            Err(e) => {
+                warn!(error = %e, "the profile type is unreadable; no field of a profile is shown");
+                HashSet::new()
+            }
+        }
+    }
+
+    /// The fields `user` is shown in somebody else's profile, on the request's site,
+    /// for a read that chooses among profiles by a field or decides whether to read one
+    /// at all; `None` when they are shown every field. No statement when no visibility
+    /// opens a field to them.
+    pub async fn shown_profile_fields(&self, user: &UserContext) -> Option<HashSet<String>> {
+        use crate::content::kind::PROFILE_TYPE;
+        if super::profile_kind::shows_fields_to(PROFILE_TYPE, user, false) {
+            return None;
+        }
+        let open: Vec<String> = self.open_profile_fields(user).await.into_iter().collect();
+        let decided = self
+            .field_access_decisions(user, PROFILE_TYPE, &open, "view")
+            .await;
+        let shown = decided.into_iter().filter(|(_, shown)| *shown);
+        Some(shown.map(|(name, _)| name).collect())
+    }
+
+    /// The fields of a profile that a limit or a plugin keeps from `user` in every profile,
+    /// their own too, whatever its visibility opens: of `among`, or of all there are. No
+    /// gather is steered by one for them, as no row shows it. `None` is every field: a
+    /// plugin that guards fields does not answer, or the type cannot be read.
+    ///
+    /// A name the type has no field for is not among them: it reads as empty.
+    pub(crate) async fn refused_profile_fields(
+        &self,
+        user: &UserContext,
+        among: Option<&HashSet<String>>,
+    ) -> Option<HashSet<String>> {
+        if user.is_admin() {
+            return Some(HashSet::new());
+        }
+        if self.hides_every_field(user) {
+            return None;
+        }
+        let of = crate::content::kind::PROFILE_TYPE;
+        let read = match self.inner.content_types.get() {
+            Some(types) => types.get_or_load(of).await,
+            None => Ok(None),
+        };
+        let fields = match read {
+            Ok(Some(profile)) => profile.fields,
+            Ok(None) if !self.fields_may_be_hidden(user) => return Some(HashSet::new()),
+            Ok(None) => return None,
+            Err(e) => {
+                warn!(error = %e, "the type of the site's profiles could not be read");
+                return None;
+            }
+        };
+        let names: Vec<String> = fields
+            .into_iter()
+            .map(|f| f.field_name)
+            .filter(|name| among.is_none_or(|among| among.contains(name)))
+            .collect();
+        if names.is_empty() {
+            return Some(HashSet::new());
+        }
+        // As of their own, so the visibility is not asked.
+        let decided = self
+            .answered_field_decisions(user, of, &names, "view", None, true)
+            .await?;
+        let refused = decided.into_iter().filter(|(_, shown)| !shown);
+        Some(refused.map(|(name, _)| name).collect())
+    }
+
+    /// Whether a list of translations, on this site or (`everywhere`) on any, may have one
+    /// of a profile, so that who sees a profile's fields matters to it. Read only when a
+    /// plugin may hide a field from `user`; without one nobody is asked anything.
+    ///
+    /// Remembered with the answers about fields, and dropped with them when somebody
+    /// translates a profile ([`Self::profile_translated`]): no index tells the
+    /// translations of profiles from those of everything else, so the read looks at all.
+    pub(crate) async fn lists_translated_profiles(
+        &self,
+        user: &UserContext,
+        everywhere: bool,
+    ) -> bool {
+        if !self.fields_may_be_hidden(user) {
+            return true;
+        }
+        let site = (!everywhere).then(crate::tenant_scope::write_tenant);
+        // No answer about a field has this key: theirs say of which type and field.
+        let key = (site, "any translated profile".to_string());
+        if let Some(known) = self.inner.field_access_cache.get(&key) {
+            return known;
+        }
+        let flushes = || {
+            let count = &self.inner.field_access_flushes;
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = flushes();
+        match super::profile_kind::any_translated(&self.inner.pool, site).await {
+            Ok(any) => {
+                self.inner.field_access_cache.insert(key.clone(), any);
+                if flushes() != before {
+                    self.inner.field_access_cache.invalidate(&key);
+                }
+                any
+            }
+            Err(e) => {
+                warn!(error = %e, "the translations of profiles could not be read");
+                true
+            }
+        }
+    }
+
+    /// A translation of a profile was written and committed: what was remembered of there
+    /// being none is dropped, here and on every other server.
+    fn profile_translated(&self) {
+        self.flush_field_access_cache();
+        bump(CacheKind::FieldAccess);
+    }
+
+    /// Whether `user` may change nothing of their profile `profile` now: a plugin that
+    /// guards fields did not load, or does not answer about `names`. For the form that
+    /// must save the account all the same. In memory when the answers are kept or no
+    /// plugin guards fields.
+    pub(crate) async fn withholds_profile_fields(
+        &self,
+        user: &UserContext,
+        names: &[String],
+        profile: Uuid,
+    ) -> bool {
+        if !self.fields_may_be_hidden(user) {
+            return false;
+        }
+        if self.hides_every_field(user) {
+            return true;
+        }
+        let block = self.field_access_block(profile, user).await;
+        let of = crate::content::kind::PROFILE_TYPE;
+        self.answered_field_decisions(user, of, names, "edit", block.as_ref(), true)
+            .await
+            .is_none()
+    }
+
     /// Those of `names` that a limit of the type `item_type` keeps `user` from, whatever
     /// a plugin says: every one they hold no grant for when the type cannot be read.
     pub(crate) async fn limited_from(
@@ -8210,25 +8531,21 @@ impl ItemService {
             .collect()
     }
 
-    /// Those of `names` that are no field of the comment type `item_type`, whose
-    /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
+    /// Those of `names` that are no field of `item_type`, the type of a comment or a
+    /// profile, whose values nobody is shown ([`ContentTypeRegistry::undeclared_on`]):
     /// none for an item of another kind.
     ///
-    /// [`ContentTypeRegistry::undeclared_on_a_comment`]: super::type_registry::ContentTypeRegistry::undeclared_on_a_comment
-    pub(super) async fn undeclared_on_a_comment(
-        &self,
-        item_type: &str,
-        names: &[String],
-    ) -> Vec<String> {
+    /// [`ContentTypeRegistry::undeclared_on`]: super::type_registry::ContentTypeRegistry::undeclared_on
+    pub(super) async fn undeclared_on(&self, item_type: &str, names: &[String]) -> Vec<String> {
         match self.inner.content_types.get() {
-            Some(types) => types.undeclared_on_a_comment(item_type, names).await,
+            Some(types) => types.undeclared_on(item_type, names).await,
             None => Vec::new(),
         }
     }
 
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
-    fn field_access_is_decided(&self) -> bool {
+    pub(crate) fn field_access_is_decided(&self) -> bool {
         self.inner.dispatcher.registry().has_tap("tap_field_access")
     }
 
@@ -8342,9 +8659,13 @@ impl ItemService {
         // The words of a profile are a translation's too.
         if operation == "view" && item.kind == crate::content::kind::TRANSLATION_CODE {
             let row = (item.id, item.item_type.as_str(), item.author_id);
-            let rows = Self::profile_rows(&self.inner.pool, [row], user).await;
-            if rows.closed.contains(&item.id) {
-                return field_names.iter().map(|n| (n.clone(), false)).collect();
+            let rows = Self::profile_rows(&self.inner.pool, [row], user, false).await;
+            if !rows.closed.is_empty() || !rows.translated.is_empty() {
+                let asked = [(item.id, item.item_type.clone(), field_names.to_vec())];
+                let decided = self
+                    .field_access_decisions_page(user, &asked, operation, &rows)
+                    .await;
+                return decided.into_iter().next().unwrap_or_default();
             }
         }
         let block = self.field_access_block(item.id, user).await;
@@ -8359,48 +8680,83 @@ impl ItemService {
         .await
     }
 
+    /// [`Self::field_access_decisions_of`] about `item` for the form that edits it:
+    /// the fields its editor may view, and those they may edit. One read of the group
+    /// facts serves both, so they agree on one membership snapshot.
+    pub(crate) async fn field_access_to_edit(
+        &self,
+        user: &UserContext,
+        item: &Item,
+        names: &[String],
+    ) -> (HashMap<String, bool>, HashMap<String, bool>) {
+        let block = self.field_access_block(item.id, user).await;
+        let own = super::profile_kind::is_own(item, user);
+        let (item_type, block) = (item.item_type.as_str(), block.as_ref());
+        (
+            self.field_access_decisions_on(user, item_type, names, "view", block, own)
+                .await,
+            self.field_access_decisions_on(user, item_type, names, "edit", block, own)
+                .await,
+        )
+    }
+
     /// What of a page's `rows`, each an item's id, type and author, is a profile
     /// or in the words of one: for [`Self::field_access_decisions_page`]. Asks
-    /// the database only about translations, which are read on `db`, and only for
-    /// a viewer who is not shown every profile.
+    /// the database, on `db`, only about translations, for every viewer: a deleted
+    /// field, a limit and a plugin keep the words of a profile from who administers
+    /// accounts as well. About profiles too when the rows are of every site
+    /// (`crosses_sites`), as the types that are read are of one.
     pub(crate) async fn profile_rows<'e>(
         db: impl sqlx::PgExecutor<'e>,
         rows: impl IntoIterator<Item = (Uuid, &str, Uuid)>,
         user: &UserContext,
+        crosses_sites: bool,
     ) -> ProfileRows {
         use crate::content::kind::{PROFILE_TYPE, TRANSLATION_KIND};
         let mut found = ProfileRows::default();
-        if super::profile_kind::shows_fields_to(PROFILE_TYPE, user, false) {
-            return found;
-        }
-        let mut translations = Vec::new();
+        let sees_all = super::profile_kind::shows_every_profile_to(user, crosses_sites);
+        let mut asked = Vec::new();
         for (id, item_type, author) in rows {
-            if item_type == PROFILE_TYPE && user.authenticated && author == user.id {
+            let own = user.authenticated && author == user.id;
+            if item_type == PROFILE_TYPE && own && !sees_all {
                 found.own.insert(id);
-            } else if item_type == TRANSLATION_KIND {
-                translations.push(id);
+            } else if item_type == TRANSLATION_KIND || (crosses_sites && item_type == PROFILE_TYPE)
+            {
+                asked.push(id);
             }
         }
-        if translations.is_empty() {
+        if asked.is_empty() {
             return found;
         }
-        let of_others: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(
-            "SELECT t.id FROM item t JOIN item o ON o.id = t.host_id \
-             WHERE t.id = ANY($1) AND t.kind = 8 AND o.kind = 4 \
-               AND NOT ($2 AND o.author_id = $3)",
+        let of_profiles: sqlx::Result<Vec<(Uuid, bool, Uuid, Uuid)>> = sqlx::query_as(
+            "SELECT t.id, t.kind = 8, t.tenant_id, COALESCE(o.author_id, t.author_id) \
+             FROM item t LEFT JOIN item o ON o.id = t.host_id AND t.kind = 8 \
+             WHERE t.id = ANY($1) AND (t.kind = 4 OR o.kind = 4)",
         )
-        .bind(&translations)
-        .bind(user.authenticated)
-        .bind(user.id)
+        .bind(&asked)
         .fetch_all(db)
         .await;
-        found.closed = match of_others {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(e) => {
-                warn!(error = %e, "what translations are of could not be read; no field of them is shown");
-                translations.into_iter().collect()
+        match of_profiles {
+            Ok(rows) => {
+                // The site whose types are read.
+                let here = crate::tenant_scope::write_tenant();
+                for (id, translation, site, person) in rows {
+                    let own = user.authenticated && person == user.id;
+                    if translation {
+                        found.translated.insert(id, own);
+                    }
+                    if crosses_sites && sees_all {
+                        found.sites.insert(id, site);
+                    } else if site != here && !own {
+                        found.closed.insert(id);
+                    }
+                }
             }
-        };
+            Err(e) => {
+                warn!(error = %e, "what rows are of could not be read; no field of them is shown");
+                found.closed.extend(asked);
+            }
+        }
         found
     }
 
@@ -8414,8 +8770,8 @@ impl ItemService {
     /// one is not answered, every field of the page is hidden.
     ///
     /// `profiles` says which rows are of profiles (`Self::profile_rows`); a
-    /// caller that shows none gives the default, and the fields of a profile are
-    /// then nobody's but who administers accounts'.
+    /// caller that shows none gives the default, and no profile is then the
+    /// viewer's own.
     pub async fn field_access_decisions_page(
         &self,
         user: &UserContext,
@@ -8463,6 +8819,25 @@ impl ItemService {
             }
             context_of_row.push(at);
         }
+        // The words of a profile are decided as the profile's fields are, and then as
+        // any translation's: somebody else's first, and then the viewer's own.
+        let mut of_profile = [HashMap::new(), HashMap::new()];
+        for (own, decided) in [false, true].into_iter().zip(&mut of_profile) {
+            let mut names: Vec<String> = rows
+                .iter()
+                .filter(|(id, _, _)| profiles.translated.get(id) == Some(&own))
+                .flat_map(|(_, _, names)| names.iter().cloned())
+                .collect();
+            if operation != "view" || names.is_empty() {
+                continue;
+            }
+            names.sort_unstable();
+            names.dedup();
+            let profile = crate::content::kind::PROFILE_TYPE;
+            *decided = self
+                .field_access_decisions_on(user, profile, &names, operation, None, own)
+                .await;
+        }
         let mut decided: Vec<HashMap<String, bool>> = Vec::with_capacity(contexts.len());
         for (item_type, block, own, names) in &contexts {
             let answered = self
@@ -8482,6 +8857,18 @@ impl ItemService {
             .map(|(at, (id, _, names))| {
                 if operation == "view" && profiles.closed.contains(id) {
                     names.iter().map(|name| (name.clone(), false)).collect()
+                } else if operation == "view"
+                    && let Some(own) = profiles.translated.get(id)
+                {
+                    let of_profile = &of_profile[usize::from(*own)];
+                    let also = |name: &str| of_profile.get(name).copied().unwrap_or(false);
+                    names
+                        .iter()
+                        .map(|name| {
+                            let own = decided[at].get(name).copied().unwrap_or(false);
+                            (name.clone(), own && also(name))
+                        })
+                        .collect()
                 } else {
                     decided[at].clone()
                 }
@@ -8495,8 +8882,8 @@ impl ItemService {
     /// them all, uncached (B663). `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
-    /// Admin bypasses entirely, but for what a comment holds under a name its type
-    /// has no field of, which nobody may view. Cache-hit fields are served from the cache;
+    /// Admin bypasses entirely, but for what a comment or a profile holds under a name
+    /// its type has no field of, which nobody may view. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// and allows the rest, and **every** missed field's decision is written
@@ -8518,10 +8905,10 @@ impl ItemService {
     }
 
     /// [`Self::field_access_decisions_for`], where `own` says the item is the
-    /// viewer's own profile. The fields of anybody else's are shown to who
-    /// administers accounts alone
-    /// ([`crate::content::profile_kind::shows_fields_to`]), decided before any
-    /// cache or plugin, as a limit is.
+    /// viewer's own profile. Of anybody else's they are shown the fields whose
+    /// visibility opens them ([`crate::content::profile_kind::Visibility`]), decided
+    /// before any limit, cache or plugin, each of which may still deny one and none
+    /// of which can open one.
     async fn field_access_decisions_on(
         &self,
         user: &UserContext,
@@ -8550,13 +8937,29 @@ impl ItemService {
     ) -> Option<HashMap<String, bool>> {
         let mut decisions = HashMap::with_capacity(field_names.len());
 
-        if operation == "view" && !super::profile_kind::shows_fields_to(item_type, user, own) {
-            return Some(hidden_fields(field_names));
+        let open: Vec<String>;
+        let field_names =
+            if operation == "view" && !super::profile_kind::shows_fields_to(item_type, user, own) {
+                let opened = self.open_profile_fields(user).await;
+                let shut = |name: &&String| !opened.contains(*name);
+                decisions.extend(field_names.iter().filter(shut).map(|n| (n.clone(), false)));
+                open = field_names
+                    .iter()
+                    .filter(|name| opened.contains(*name))
+                    .cloned()
+                    .collect();
+                open.as_slice()
+            } else {
+                field_names
+            };
+        // Nothing of the profile is open to them, so nobody is asked.
+        if field_names.is_empty() && !decisions.is_empty() {
+            return Some(decisions);
         }
-        // What a comment holds under a name its type has no field of is shown to
-        // nobody, an administrator included.
+        // What a comment or a profile holds under a name its type has no field of is
+        // shown to nobody, an administrator included.
         if operation == "view" {
-            let gone = self.undeclared_on_a_comment(item_type, field_names).await;
+            let gone = self.undeclared_on(item_type, field_names).await;
             decisions.extend(gone.into_iter().map(|name| (name, false)));
         }
 
@@ -8808,8 +9211,8 @@ impl ItemService {
     ///   round-tripped a value is not an error;
     /// - **absent** ⇒ copied back from `stored`, because a JSON update replaces
     ///   the whole object and leaving a field out would otherwise erase it. The
-    ///   same, whoever writes, for what a comment holds under a name its type has
-    ///   no field of;
+    ///   same, whoever writes, for what a comment or a profile holds under a name
+    ///   its type has no field of;
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
@@ -8900,14 +9303,14 @@ impl ItemService {
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
-        // What a comment holds under a name its type has no field of was not
-        // shown to whoever wrote this, so that they do not send it says nothing.
+        // What a comment or a profile holds under a name its type has no field of was
+        // not shown to whoever wrote this, so that they do not send it says nothing.
         let unsent: Vec<String> = names
             .iter()
             .filter(|name| !submitted_obj.contains_key(*name))
             .cloned()
             .collect();
-        let unshown = self.undeclared_on_a_comment(item_type, &unsent).await;
+        let unshown = self.undeclared_on(item_type, &unsent).await;
         for name in &names {
             // Every name has a decision when the plugins answered; one without is
             // not editable.
@@ -9496,6 +9899,8 @@ impl ItemService {
     /// and bumps. Blunt whole-cache invalidation is acceptable: config writes
     /// are rare admin actions and moka coalesces the refill.
     pub fn flush_field_access_cache(&self) {
+        let count = &self.inner.field_access_flushes;
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.field_access_cache.invalidate_all();
     }
 
@@ -9780,7 +10185,7 @@ impl ItemService {
         let rows_of = visible
             .iter()
             .map(|item| (item.id, item.item_type.as_str(), item.author_id));
-        let profiles = Self::profile_rows(&self.inner.pool, rows_of, user).await;
+        let profiles = Self::profile_rows(&self.inner.pool, rows_of, user, false).await;
         let decisions = self
             .field_access_decisions_page(user, &rows, operation, &profiles)
             .await;

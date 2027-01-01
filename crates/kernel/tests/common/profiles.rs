@@ -206,7 +206,9 @@ pub async fn nothing_left(db: &PgPool, id: Uuid, profile: Uuid) {
          UNION ALL SELECT 'its counts', count(*) FROM item_aggregate \
            WHERE key IN ($1::text, $2::text) \
          UNION ALL SELECT 'its place in the search queue', count(*) FROM search_index_queue \
-           WHERE item_id = $2",
+           WHERE item_id = $2 \
+         UNION ALL SELECT 'forms it has open', count(*) FROM form_state_cache \
+           WHERE state->>'user_id' = $1::text",
     )
     .bind(id)
     .bind(profile)
@@ -215,6 +217,18 @@ pub async fn nothing_left(db: &PgPool, id: Uuid, profile: Uuid) {
     .unwrap();
     let left: Vec<_> = left.into_iter().filter(|(_, n)| *n > 0).collect();
     assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// A form the account `id` has open: what the kernel keeps of it, which says what it
+/// showed of the profile. Its build id.
+pub async fn open_form(app: &trovato_kernel_test_common::TestApp, id: Uuid) -> String {
+    let build = format!("bg11p14-{}", Uuid::now_v7());
+    let mut state = trovato_kernel::form::FormState::new("user_profile_form", &build);
+    state.user_id = Some(id);
+    let shown = serde_json::json!({ "notify_email": "digest" });
+    state.extra.insert("profile_shown".to_string(), shown);
+    app.state.forms().save_state(&build, &state).await.unwrap();
+    build
 }
 
 /// A database of its own with a second site and, as the previous release writes
