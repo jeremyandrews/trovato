@@ -247,8 +247,10 @@ publishes a release. Today those are `docker-publish.yml`, `ci-image-mirror.yml`
 `scripts/ci-check-pinned-actions.sh` fails CI on one that is not pinned. Every
 other workflow keeps its movable references.
 
-Nothing moves the pins by itself. To move one, ask for the commit its new
-release names, here `actions/checkout` at `v4.4.0`:
+Nothing moves the pins by itself. Move one pin at a time, to a newer release of
+the major version its comment names: two workflows may pin different majors of one
+action on purpose, and a new major is a change of its own. Ask for the commit
+that release names, here `actions/checkout` at `v4.4.0`:
 
 ```sh
 git ls-remote https://github.com/actions/checkout 'refs/tags/v4.4.0' 'refs/tags/v4.4.0^{}'
@@ -258,11 +260,13 @@ One line is the commit. With two, the tag is annotated: take the line that ends
 in `^{}`, since the other is the tag itself. For `dtolnay/rust-toolchain`, which
 is followed by branch, ask for `refs/heads/master` and write `master` and the
 commit's date in the comment. Read what changed between the two commits
-(`https://github.com/<owner>/<repo>/compare/<old>...<new>`), then replace the SHA
-and the comment on every line that names the action, and check:
+(`https://github.com/<owner>/<repo>/compare/<old>...<new>`), then replace the old
+SHA and its comment wherever that SHA stands, and nowhere else. Searching for the
+old SHA, not for the action's name, leaves the other majors and the workflows with
+movable references alone:
 
 ```sh
-grep -n 'uses: actions/checkout@' .github/workflows/*.yml
+grep -n '<old SHA>' .github/workflows/*.yml    # the lines to change
 ./scripts/ci-check-pinned-actions.sh
 ```
 
