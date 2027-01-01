@@ -82,6 +82,7 @@
             if (addBtn.disabled) return;
             if (allowedTypes.length === 1) {
                 addSectionDOM(allowedTypes[0], {}, nextWeight());
+                touched = true;
                 sync();
                 updateAddButton();
             } else {
@@ -117,6 +118,7 @@
                 btn.addEventListener('click', function () {
                     addSectionDOM(typeName, {}, nextWeight());
                     closeDropdown();
+                    touched = true;
                     sync();
                     updateAddButton();
                 });
@@ -170,6 +172,8 @@
 
         function addSectionDOM(typeName, data, weight) {
             var schema = sectionSchemas[typeName];
+            // One that is stored without its data holds nothing.
+            data = data || {};
             var section = document.createElement('div');
             section.className = 'compound-section-editor';
             section.dataset.type = typeName;
@@ -191,6 +195,7 @@
                 var prev = section.previousElementSibling;
                 if (prev) {
                     sectionsEl.insertBefore(section, prev);
+                    touched = true;
                     sync();
                 }
             });
@@ -200,6 +205,7 @@
                 var next = section.nextElementSibling;
                 if (next) {
                     sectionsEl.insertBefore(section, next.nextSibling);
+                    touched = true;
                     sync();
                 }
             });
@@ -208,6 +214,7 @@
             header.querySelector('.compound-section-editor__remove').addEventListener('click', function () {
                 if (confirm('Remove this section?')) {
                     section.remove();
+                    touched = true;
                     sync();
                     updateAddButton();
                 }
@@ -270,10 +277,12 @@
                     if (e.clientY < midY) {
                         // Only move if not already in position (avoids excessive reflows)
                         if (section.previousElementSibling !== dragging) {
+                            touched = true;
                             sectionsEl.insertBefore(dragging, section);
                         }
                     } else {
                         if (section.nextElementSibling !== dragging) {
+                            touched = true;
                             sectionsEl.insertBefore(dragging, section.nextSibling);
                         }
                     }
@@ -371,7 +380,8 @@
             return val;
         }
 
-        function sync() {
+        // What the sections say, as a submission has it.
+        function serialised() {
             var sections = [];
             var items = sectionsEl.querySelectorAll('.compound-section-editor');
             items.forEach(function (el, idx) {
@@ -400,7 +410,38 @@
                     data: data
                 });
             });
-            hiddenInput.value = JSON.stringify({ sections: sections });
+            return JSON.stringify({ sections: sections });
+        }
+
+        // The value the form came with, what the sections made of it say, and what was
+        // last written here. Sections say a value in a shape of their own (a number is
+        // text, a subfield nobody gave is empty), so written back unchanged they would
+        // look changed to the server.
+        var given = hiddenInput.value;
+        var saidOfGiven = isReadable(given) ? serialised() : null;
+        var written = null;
+        // Whether a section was added, removed or moved here. Two may say the same and
+        // differ in what the page does not show, so from then on the value is written.
+        var touched = false;
+
+        function isReadable(value) {
+            try {
+                return Array.isArray(JSON.parse(value).sections);
+            } catch (e) {
+                return false;
+            }
+        }
+
+        // Write what the sections say, by whatever hand they changed: a person's, a drag,
+        // a script's. While they say what they said at first, the value stays as it came,
+        // and one that a script wrote into the input itself stays too.
+        function sync() {
+            var now = serialised();
+            if (touched || now !== saidOfGiven) {
+                hiddenInput.value = written = now;
+            } else if (hiddenInput.value === written) {
+                hiddenInput.value = given;
+            }
         }
 
         // Sync on form submit (single authoritative sync point)

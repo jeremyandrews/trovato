@@ -771,6 +771,14 @@ pub(crate) async fn erase(
         "DELETE FROM ai_proposal WHERE user_id=$1",
         "UPDATE group_relationship SET owner_id=NULL WHERE owner_id=$1",
         "DELETE FROM ai_usage_log WHERE user_id=$1",
+        // The forms the account had open. What is kept of its own profile's is a digest of
+        // each value, which whoever reads the table could guess at. No index serves this:
+        // the table holds the forms of the last six hours. One that is locked is skipped:
+        // the cleanup of old forms is deleting it, and the two could wait for each other.
+        // What is missed here, such as a form drawn by a request that still runs, goes with
+        // that cleanup after six hours.
+        "DELETE FROM form_state_cache WHERE form_build_id IN (SELECT form_build_id FROM form_state_cache
+         WHERE state->>'user_id'=$1::text FOR UPDATE SKIP LOCKED)",
         "UPDATE security_audit_log SET ip_address=NULL WHERE user_id=$1 OR actor_id=$1",
         "DELETE FROM mail_outbox m USING users u WHERE u.id=$1 AND u.mail<>'' AND lower(m.recipient)=lower(u.mail)
          AND m.status IN ('queued','sending') AND m.dedupe_key IS DISTINCT FROM 'account-deleted:' || u.id",

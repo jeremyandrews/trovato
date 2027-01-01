@@ -662,6 +662,111 @@ fn the_profile_page_lists_opt_outs_and_resubscribes() {
     });
 }
 
+/// A member who wants no notifications by mail gets none from a plugin, which is told so;
+/// one whose profile says nothing of it, or who has no profile, is mailed as before.
+#[test]
+fn a_member_who_wants_no_mail_is_sent_none() {
+    common::run_test(async {
+        let fixture = capable();
+        let app = &fixture.app;
+        BUCKET_LOCK.hold().await;
+        let (user, _) = member(app, "bg11-notify").await;
+        sqlx::query("SELECT create_profiles(ARRAY[$1::uuid])")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let say = async |fields: serde_json::Value| {
+            let written =
+                sqlx::query("UPDATE item SET fields = $2 WHERE author_id = $1 AND kind = 4")
+                    .bind(user)
+                    .bind(fields)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(written.rows_affected(), 1, "the member's profile");
+        };
+        for (fields, sent) in [
+            (serde_json::json!({ "notify_email": true }), 1),
+            (serde_json::json!({ "notify_email": false }), 0),
+            (serde_json::json!({}), 1),
+            (serde_json::json!({ "notify_email": null }), 1),
+        ] {
+            reset_buckets(app, user).await;
+            say(fields.clone()).await;
+            let about = subject("Notify");
+            let (json, text) = mail_user(app, &user.to_string(), &about, "body").await;
+            assert_eq!(
+                messages_for(&fixture.sink, &about).len(),
+                sent,
+                "{fields}: {text}"
+            );
+            assert_eq!(json["sent"], sent == 1, "{fields}: {text}");
+        }
+        reset_buckets(app, user).await;
+        sqlx::query("DELETE FROM item WHERE author_id = $1 AND kind = 4")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let about = subject("Notify");
+        mail_user(app, &user.to_string(), &about, "body").await;
+        assert_eq!(messages_for(&fixture.sink, &about).len(), 1, "no profile");
+    });
+}
+
+/// A program that posts the account's elements of `/user/profile` alone says nothing of
+/// mail, and the member is mailed as before.
+#[test]
+fn a_post_of_the_account_alone_turns_no_mail_off() {
+    common::run_test(async {
+        let fixture = capable();
+        let app = &fixture.app;
+        BUCKET_LOCK.hold().await;
+        let name = common::username("bg11-alone");
+        let mail = format!("{name}@member.bl94.example.test");
+        let cookies = app
+            .create_and_login_user(&name, "bl94-Password-123", &mail)
+            .await;
+        let user = common::user_id_of(app, &name).await;
+        let page = app
+            .request_with_cookies(
+                Request::get("/user/profile").body(Body::empty()).unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(page).await;
+        let form = common::form_in(&html, "user_profile_form").expect("the form");
+        let of = |name: &str| common::input_value_in(form, name).expect("its value");
+        let body = [
+            ("_token", of("_token")),
+            ("_form_build_id", of("_form_build_id")),
+            ("name", name.clone()),
+            ("mail", mail.clone()),
+            ("timezone", "Europe/Rome".to_string()),
+            ("current_password", String::new()),
+        ]
+        .map(|(n, v)| format!("{n}={}", urlencoding::encode(&v)))
+        .join("&");
+        let saved = app
+            .request_with_cookies(
+                Request::post("/user/profile")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(saved).await;
+        assert!(html.contains("Profile updated successfully."), "{html}");
+        reset_buckets(app, user).await;
+        let about = subject("Alone");
+        let (json, text) = mail_user(app, &user.to_string(), &about, "body").await;
+        assert_eq!(json["sent"], true, "{text}");
+        assert_eq!(messages_for(&fixture.sink, &about).len(), 1);
+    });
+}
+
 /// Deleting a user deletes their preference rows.
 #[test]
 fn deleting_the_user_deletes_their_rows() {
