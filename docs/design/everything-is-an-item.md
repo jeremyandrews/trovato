@@ -867,16 +867,36 @@ host and of its comments together:
 - a piece of stop words alone asks nothing.
 
 ```sql
--- shape only: $1 is every piece, as the text of a tsquery
-SELECT ... FROM item WHERE kind = 0 AND <the viewer's SearchVisibility>
-  AND id IN (SELECT id FROM item WHERE kind = 0 AND search_vector @@ $1[2]
-             UNION ALL
-             SELECT host_id FROM item WHERE kind = 1 AND status = 1 AND search_vector @@ $1[2])
-  AND ... -- the same for every further word
-  AND (<its comments are searched> OR <its own words hold every piece>)
-  AND NOT search_vector @@ $1[4]                         -- an excluded one
-  AND NOT EXISTS (SELECT 1 FROM item WHERE host_id = ... AND search_vector @@ $1[4])
+-- shape only: $1 is the texts of the pieces, each once, and all that are wanted
+WITH found AS MATERIALIZED (
+  SELECT id, type, <rank>, <the viewer's SearchVisibility> AS shown FROM item
+  WHERE kind = 0 AND (id, <its comments are searched>) IN (
+    SELECT h, with_comments FROM (
+      SELECT h, bit_or(own) AS own, bit_or(said) AS said FROM (
+        SELECT id AS h, <a bit for each piece it has> AS own, 0 AS said
+        FROM item WHERE kind = 0 AND search_vector @@ <any wanted>
+        UNION ALL
+        SELECT host_id, 0, <a bit for each piece it has>
+        FROM item WHERE kind = 1 AND status = 1 AND search_vector @@ <any wanted>
+      ) rows GROUP BY h) f, (VALUES (TRUE), (FALSE)) v(with_comments)
+    WHERE <own, or own | said if with_comments, holds every piece of a group>))
+SELECT <the total>, <the types>, <the page> FROM found
 ```
+
+The posts and the comments are read once each, however many words are typed and however
+often one is repeated. The first form of this part asked a subquery for each word: the planner
+guessed 200 rows for each, and the same common word typed five times took a minute.
+The total, the types to choose from, the page and the posts a plugin may decide are all
+of the one set that was found.
+
+An excluded piece is looked for after that: in the comments of each post while the posts found are
+2,000 or fewer, else by the index in every comment. Which of the two it is, the database
+knows when it has counted them, and it does not begin the other.
+
+**Limits.** A search takes 32 different words and phrases. One with more is refused with a
+sentence that says so (400), not made without some of them. A statement of a search may
+take 10 seconds, as a gather's may, and is given up then with a page that says so (503):
+it holds one of the few connections every page waits for.
 
 Each side has a partial GIN index (`idx_item_words`, `idx_item_comment_words`). The host
 goes through the same `SearchVisibility` as in every search, in the page and the total
@@ -894,6 +914,15 @@ pages agree.
 entries under it made again in the same transaction, up to 10,000. Above that the thread
 is written down in `comment_search_pending`, whose replies no search reads, and cron makes their
 entries in batches (`CronService::drain_comment_entries`).
+
+**A comment type that changes** says something else of its comments: a field is limited, goes,
+or has other labels. The save writes no comment, however many there are. It notes the
+type and the fields in `comment_search_fields`, and from its commit on a search reads the
+words of a comment that holds one of those fields from the fields themselves, by what the
+type says now. Cron makes the entries again in batches and then removes the note. What
+becomes visible is found once its entry is made; what is hidden is not found from the
+commit on. A comment that is being written while the type changes is waited for (the lock
+`comment_type_held` takes), so each entry is either noted or written by the new type.
 
 A gather with a full text filter asks the same question, so a listing of posts
 finds one by its comments, and a listing of comments each by its own entry.
