@@ -76,8 +76,12 @@ impl Encode<'_, Postgres> for InferredNull {
     }
 }
 
-/// `params` as Postgres arguments, and the name of the type each is sent as. A
-/// null is text, or [`InferredNull`] where `inferred` holds its position.
+/// `params` as Postgres arguments, and the name of the type each is sent as:
+/// an integer that fits `int8` is `int8`, any other number `float8`, a boolean
+/// `bool`, and a string, array or object text. A null is text, or
+/// [`InferredNull`] where `inferred` holds its position. Whatever sends the
+/// arguments sends its statement as [`typed_text`] of these names, so a value
+/// is never read as the type another call sent.
 fn json_arguments(
     params: &[serde_json::Value],
     inferred: &BTreeSet<usize>,
@@ -106,6 +110,28 @@ fn json_arguments(
     Ok((args, kinds))
 }
 
+/// The text `sql` is sent as, given the type each parameter is sent as
+/// (`kinds`, from [`json_arguments`]).
+///
+/// The connection caches a prepared statement by its text alone, with the
+/// parameter types of its first run, and reads the values of a later run with
+/// the same text as those types. `int8` and `float8` are both eight bytes, so
+/// 5.5 sent where 5 was first is read as an integer, with no error; an eight
+/// byte string is read as a number the same way. So a statement whose
+/// parameters are not all text names their types in a comment on a line of its
+/// own (the statement may end in a `--` comment), and two calls that send
+/// different types never share a cached statement. A statement whose
+/// parameters are all text, or that has none, keeps its bare text, unless it
+/// ends in a comment itself: then it is named too, so a plugin's text can
+/// never be one the host made for other types.
+fn typed_text<'a>(sql: &'a str, kinds: &[&str]) -> Cow<'a, str> {
+    if kinds.iter().all(|kind| *kind == "text") && !sql.trim_end().ends_with("*/") {
+        Cow::Borrowed(sql)
+    } else {
+        Cow::Owned([sql, "\n/* ", &kinds.join(" "), " */"].concat())
+    }
+}
+
 /// Run `sql` in a transaction of its own, left open for the caller to end, and
 /// return what `keep` asks of its rows and how many it affected. An error is
 /// logged and rolled back, more rows or bytes than the plugin's limits included.
@@ -115,11 +141,11 @@ fn json_arguments(
 /// it does not (`flag = $1`), the statement runs again with its nulls' types
 /// left to Postgres, but for one it can infer no type for (`$2 IS NULL`).
 ///
-/// The connection caches a statement by its text alone, with the parameter
-/// types of its first run. A null's type must not decide how a later value is
-/// read (`n = $1` infers `integer`, and the next call sends an `int8`), so a
-/// statement with a null names its parameters' types in its text. The types
-/// settled here are cached with it, and later calls run once.
+/// The statement is sent as [`typed_text`]: one whose parameters are not all
+/// text names each parameter's type in its text, so no value is read as the
+/// type another call sent for it (5.5 after 5 as an integer's bytes, a null's
+/// inferred `integer` where the next call sends an `int8`). The types settled
+/// here are cached with it, and later calls with the same kinds run once.
 async fn run_statement(
     session: &mut Session<'_>,
     sql: &str,
@@ -142,12 +168,7 @@ async fn run_statement(
     let mut may_infer = true;
     loop {
         let (args, kinds) = json_arguments(params, &inferred)?;
-        // On a line of its own: the statement may end in a `--` comment.
-        let text = if kinds.contains(&"null") {
-            Cow::Owned([sql, "\n/* ", &kinds.join(" "), " */"].concat())
-        } else {
-            Cow::Borrowed(sql)
-        };
+        let text = typed_text(sql, &kinds);
         session.begin(access, timeout_ms).await?;
         let error = match session.read(text.as_ref(), args, keep, max_bytes).await {
             Ok(answer) => return Ok(answer),
@@ -1866,7 +1887,8 @@ async fn run_batch(
 ) -> std::result::Result<String, i32> {
     let mut answers = String::from("[");
     for (i, Planned { stmt, answer }) in plan.iter().enumerate() {
-        let (args, _) = json_arguments(&stmt.params, &BTreeSet::new())?;
+        let (args, kinds) = json_arguments(&stmt.params, &BTreeSet::new())?;
+        let text = typed_text(&stmt.sql, &kinds);
         let (keep, guard) = match answer {
             OpAnswer::Row => (Keep::First, false),
             OpAnswer::Rows { guard } => (Keep::Nothing, *guard),
@@ -1883,7 +1905,7 @@ async fn run_batch(
         // What is left, less the closing bracket.
         let left = db.max_bytes().saturating_sub(answers.len() + 1);
         let done = session
-            .read(&stmt.sql, args, keep, left)
+            .read(text.as_ref(), args, keep, left)
             .await
             .map_err(|stop| match stop {
                 Stop::Failed(e) => batch_error(db, &stmt.sql, &e),
@@ -3486,6 +3508,29 @@ mod tests {
         assert_eq!(
             enforce_table(&policy, "secrets", TableAccess::Read).unwrap_err(),
             host_errors::ERR_TABLE_NOT_DECLARED
+        );
+    }
+
+    #[test]
+    fn a_statement_is_sent_as_a_text_of_its_parameters_types() {
+        let sql = "SELECT $1 -- why";
+        // All text, or none: the bare text.
+        assert_eq!(typed_text(sql, &["text", "text"]), sql);
+        assert_eq!(typed_text(sql, &[]), sql);
+        // Any other type names them all.
+        assert_eq!(typed_text(sql, &["int8"]), "SELECT $1 -- why\n/* int8 */");
+        assert_eq!(
+            typed_text(sql, &["text", "null"]),
+            "SELECT $1 -- why\n/* text null */"
+        );
+        assert_ne!(typed_text(sql, &["int8"]), typed_text(sql, &["float8"]));
+        // A plugin's text ending in a comment is named even when all text, so
+        // it is never a text made for another type.
+        let forged = "SELECT $1 -- why\n/* int8 */";
+        assert_ne!(typed_text(forged, &["text"]), typed_text(sql, &["int8"]));
+        assert_eq!(
+            typed_text(forged, &["text"]),
+            format!("{forged}\n/* text */")
         );
     }
 
