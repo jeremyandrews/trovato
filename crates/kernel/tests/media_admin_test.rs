@@ -894,7 +894,7 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
         let mut tx = pool.begin().await.expect("a transaction");
         let mut rows = Vec::new();
         {
-            let mut out = (&mut *tx)
+            let mut out = tx
                 .copy_out_raw("COPY item_reference TO STDOUT")
                 .await
                 .expect("copy the uses out");
@@ -906,7 +906,7 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
             .execute(&mut *tx)
             .await
             .expect("empty the uses");
-        let mut copy = (&mut *tx)
+        let mut copy = tx
             .copy_in_raw("COPY item_reference FROM STDIN WITH (FREEZE)")
             .await
             .expect("copy the uses in");
