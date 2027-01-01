@@ -20,7 +20,7 @@ use common::{TestApp, run_test};
 use field_guard_site::{OPEN, PRIVATE, SECRET, Site, visitor};
 use guarded_profiles::{
     Guard, TOWN, break_guard, guard_is, guard_traps_at_z, holds_no_field, page, person,
-    profile_site,
+    profile_site, profile_site_on,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -297,7 +297,9 @@ fn a_gather_asks_about_profiles_whose_type_is_not_in_memory() {
 #[test]
 fn a_gather_of_translations_asks_only_of_what_it_lists() {
     run_test(async {
-        let (site, app) = profile_site("b663_others").await;
+        // No other process empties what this one remembers.
+        let quiet = common::own_site::quiet_redis_url();
+        let (site, app) = profile_site_on("b663_others", Some(quiet)).await;
         let types = app.state.content_types();
         types
             .add_field("profile", "field_zoo", "Zoo", "text")

@@ -46,8 +46,19 @@ pub enum Guard {
 /// [`Site::guarded`], whose profiles have fields open to everybody, and may be read by
 /// everybody.
 pub async fn profile_site(label: &str) -> (Site, TestApp) {
+    profile_site_on(label, None).await
+}
+
+/// [`profile_site`] whose app has its sessions in and hears of other servers' writes by
+/// the Redis at `redis`.
+pub async fn profile_site_on(label: &str, redis: Option<String>) -> (Site, TestApp) {
     let site = Site::guarded(label).await;
-    let app = Box::pin(site.start()).await;
+    let app = Box::pin(site.start_with(|config| {
+        if let Some(redis) = redis {
+            config.redis_url = redis;
+        }
+    }))
+    .await;
     let types = app.state.content_types();
     for (name, kind) in [(TOWN, "text"), (PRIVATE, "text"), (FLAG, "boolean")] {
         types
