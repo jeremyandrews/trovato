@@ -1,11 +1,14 @@
 //! What this CI run needs of Coverage, the theme checks, the Test shards'
 //! second pass, the release image, the modes of the admin checks and the
 //! Pagefind Harness:
-//! `ci-changed-jobs EVENT [CHANGED_FILES]`, or `ci-changed-jobs --list FILE`.
+//! `ci-changed-jobs EVENT [CHANGED_FILES [second_pass]]`, or
+//! `ci-changed-jobs --list FILE`.
 //!
 //! EVENT is the workflow's event name and CHANGED_FILES the number of files
 //! the pull request says it changes, which the list read from git is held to.
 //! Any other event needs everything; `ci.yml` asks on pull requests alone.
+//! With `second_pass` that answer alone is printed, and no changed file is
+//! opened for the others: each Test shard asks for it.
 //! `--list` answers for a pull request that changes the paths in FILE, one a
 //! line, to try the rule by hand; the files are read at `HEAD`, and the Flake
 //! gate's selection, which needs the change itself, is not asked. Prints `coverage=true|false`,
@@ -20,8 +23,8 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use trovato_ci_tools::changed_jobs::{
-    Decision, Modes, Reading, Themes, changed_files, decide, profile_code, release_build,
-    selected_harness_test, themes_in,
+    Decision, Modes, Reading, Themes, changed_files, decide, decide_reading, profile_code,
+    release_build, selected_harness_test, themes_in,
 };
 use trovato_ci_tools::paths;
 
@@ -37,7 +40,10 @@ fn append(name: &str, text: &str) -> std::io::Result<()> {
     }
 }
 
-fn answer(args: &[String]) -> std::io::Result<Decision> {
+/// The third argument, which asks for one answer alone.
+const SECOND_PASS: &str = "second_pass";
+
+fn answer(args: &[String], the_second_pass_alone: bool) -> std::io::Result<Decision> {
     let root = paths::repo_root();
     // Themes that cannot be read are none, which the rule answers with all.
     let themes = themes_in(&root).unwrap_or_else(|e| {
@@ -49,12 +55,15 @@ fn answer(args: &[String]) -> std::io::Result<Decision> {
     {
         let text = std::fs::read_to_string(file)?;
         let files: Vec<String> = text.lines().map(String::from).collect();
-        return Ok(
-            decide("pull_request", Ok(&files), &themes).after_reading(&Reading {
-                profile_code: profile_code(&root, &files, &["HEAD"]),
-                harness_test: Ok(None),
-            }),
-        );
+        return Ok(decide_reading(
+            Ok(&files),
+            &themes,
+            false,
+            Reading {
+                profile_code: || profile_code(&root, &files, &["HEAD"]),
+                harness_test: || Ok(None),
+            },
+        ));
     }
     let event = args.first().map_or("", String::as_str);
     if event != "pull_request" {
@@ -65,13 +74,17 @@ fn answer(args: &[String]) -> std::io::Result<Decision> {
         .and_then(|n| n.parse::<usize>().ok())
         .ok_or_else(|| "the pull request's number of changed files is missing".to_string())
         .and_then(|expected| changed_files(&root, expected));
-    Ok(match &files {
-        Ok(files) => decide(event, Ok(files), &themes).after_reading(&Reading {
-            profile_code: profile_code(&root, files, &["HEAD^1", "HEAD"]),
-            harness_test: selected_harness_test(&root, "HEAD^1"),
-        }),
-        Err(why) => decide(event, Err(why), &themes),
-    })
+    // With no list every job runs, so nothing is read for one.
+    let list = files.as_deref().unwrap_or_default();
+    Ok(decide_reading(
+        files.as_deref().map_err(String::as_str),
+        &themes,
+        the_second_pass_alone,
+        Reading {
+            profile_code: || profile_code(&root, list, &["HEAD^1", "HEAD"]),
+            harness_test: || selected_harness_test(&root, "HEAD^1"),
+        },
+    ))
 }
 
 fn main() -> ExitCode {
@@ -81,7 +94,25 @@ fn main() -> ExitCode {
         Some("--list") => "pull_request",
         other => other.unwrap_or_default(),
     };
-    let written = answer(&args).and_then(|d| {
+    let the_second_pass_alone = match args.get(2).map(String::as_str) {
+        None => false,
+        Some(SECOND_PASS) => true,
+        Some(other) => {
+            eprintln!("ci-changed-jobs: `{other}` is not an answer to ask for alone");
+            return ExitCode::from(2);
+        }
+    };
+    let written = answer(&args, the_second_pass_alone).and_then(|d| {
+        if the_second_pass_alone {
+            println!(
+                "{SECOND_PASS}={}  ({})",
+                d.second_pass.run, d.second_pass.why
+            );
+            return append(
+                "GITHUB_OUTPUT",
+                &format!("{SECOND_PASS}={}\n", d.second_pass.run),
+            );
+        }
         let mut summary = String::new();
         let runs = |run: bool| if run { "runs" } else { "is skipped" }.to_string();
         for (jobs, output, value, verb, why) in [

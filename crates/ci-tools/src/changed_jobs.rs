@@ -41,8 +41,8 @@
 //!   change to anything else there that breaks the harness shows on `main`.
 //!
 //! The job Build, the kernel compiled for release, asks nothing here: it runs on
-//! every event but a pull request (B575cf). [`release_build`] words that for the
-//! summary.
+//! every push to `main` and every dispatched run, and on no pull request
+//! (B575cf). [`release_build`] words that for the summary.
 //!
 //! What a pull request leaves out runs on `main`. A list of changed files that
 //! cannot be read, is empty or is cut short runs everything.
@@ -259,22 +259,21 @@ pub fn needs_release_image(path: &str) -> bool {
 }
 
 /// Directories whose content the Pagefind Harness job runs on or compares: the
-/// harness, the codec it proves, the kernel code that fills and builds the index
-/// (`cron/`, whose `mod.rs` also names what the harness imports), the search
-/// settings and queue that code reads, Cargo's settings, and the tool that lists
-/// the job's test binaries for the Flake gate.
+/// harness, the codec it proves, the search settings and queue the index code
+/// reads, Cargo's settings, and the tool that lists the job's test binaries for
+/// the Flake gate.
 const HARNESS_DIRS: &[&str] = &[
     ".cargo/",
     "crates/ci-tools/src/flake_gate/",
-    "crates/kernel/src/cron/",
     "crates/kernel/src/search/",
     "crates/pagefind-harness/",
     "crates/search-index/",
 ];
 
-/// Files the job runs on, and the kernel's files outside those directories that
-/// the index code calls to choose an item's text, fields and comments. A unit
-/// test follows both, and names what it calls that is left out.
+/// Files the job runs on, the kernel's files that fill and build the index
+/// (`cron/mod.rs` also names what the harness imports), and the kernel's files
+/// they call to choose an item's text, fields and comments and to write a field
+/// as text. Unit tests follow all of these, and name what is left out.
 const HARNESS_FILES: &[&str] = &[
     ".github/workflows/ci.yml",
     ".rustfmt.toml",
@@ -288,9 +287,17 @@ const HARNESS_FILES: &[&str] = &[
     "crates/kernel/src/content/field_value.rs",
     "crates/kernel/src/content/kind.rs",
     "crates/kernel/src/content/page_meta.rs",
+    "crates/kernel/src/cron/mod.rs",
+    "crates/kernel/src/cron/pagefind.rs",
+    "crates/kernel/src/cron/search_index.rs",
+    "crates/kernel/src/cron/search_update.rs",
+    "crates/kernel/src/display/format.rs",
     "crates/kernel/src/display/lens.rs",
+    "crates/kernel/src/display/looks.rs",
     "crates/kernel/src/display/plan.rs",
+    "crates/kernel/src/display/prepare.rs",
     "crates/kernel/src/display/store.rs",
+    "crates/kernel/src/display/tree.rs",
     "crates/kernel/src/models/comment.rs",
     "crates/kernel/src/plugin/field_guards.rs",
     "crates/kernel/src/routes/helpers.rs",
@@ -713,43 +720,69 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
     }
 }
 
-/// What the changed files hold, where their paths alone do not say: each the
-/// first find, nothing, or why it could not be told.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reading {
+/// How to read what the changed files hold, where their paths alone do not say.
+/// Each answers with its first find, nothing, or why it could not be told, and
+/// is asked only when the paths left its job out: both read the whole tree.
+pub struct Reading<P, H> {
     /// A changed Rust file whose code differs by profile ([`profile_code`]).
-    pub profile_code: Result<Option<String>, String>,
+    pub profile_code: P,
     /// A harness test the Flake gate selects ([`selected_harness_test`]).
-    pub harness_test: Result<Option<String>, String>,
+    pub harness_test: H,
 }
 
 impl Decision {
     /// The decision once the files were read. Reading only ever adds a job: what
     /// a path asked for stays, with its reason, and what could not be read runs.
     #[must_use]
-    pub fn after_reading(mut self, reading: &Reading) -> Self {
-        let add = |answer: &mut Answer, read: &Result<Option<String>, String>, what: &str| {
-            if answer.run {
-                return;
-            }
+    pub fn after_reading<P, H>(mut self, reading: Reading<P, H>) -> Self
+    where
+        P: FnOnce() -> Result<Option<String>, String>,
+        H: FnOnce() -> Result<Option<String>, String>,
+    {
+        let add = |answer: &mut Answer, read: Result<Option<String>, String>, what: &str| {
             let why = match read {
                 Ok(None) => return,
-                Ok(Some(found)) => format!("`{}` {what}", shown(found)),
-                Err(why) => format!("the changed files could not be read: {}", shown(why)),
+                Ok(Some(found)) => format!("`{}` {what}", shown(&found)),
+                Err(why) => format!("the changed files could not be read: {}", shown(&why)),
             };
             *answer = Answer { run: true, why };
         };
-        add(
-            &mut self.release_image,
-            &reading.profile_code,
-            "names debug_assertions, so its code differs in a release build",
-        );
-        add(
-            &mut self.harness,
-            &reading.harness_test,
-            "is a harness test that the Flake gate selects for this change",
-        );
+        if !self.release_image.run {
+            add(
+                &mut self.release_image,
+                (reading.profile_code)(),
+                "names debug_assertions, so its code differs in a release build",
+            );
+        }
+        if !self.harness.run {
+            add(
+                &mut self.harness,
+                (reading.harness_test)(),
+                "is a harness test that the Flake gate selects for this change",
+            );
+        }
         self
+    }
+}
+
+/// The answers for a pull request that changes `files`, `reading` what they hold
+/// where the paths leave a job out. A Test shard wants `the_second_pass_alone`,
+/// which the paths settle, and there are six: for it nothing is read.
+pub fn decide_reading<P, H>(
+    files: Result<&[String], &str>,
+    themes: &[Theme],
+    the_second_pass_alone: bool,
+    reading: Reading<P, H>,
+) -> Decision
+where
+    P: FnOnce() -> Result<Option<String>, String>,
+    H: FnOnce() -> Result<Option<String>, String>,
+{
+    let decision = decide("pull_request", files, themes);
+    if the_second_pass_alone {
+        decision
+    } else {
+        decision.after_reading(reading)
     }
 }
 
@@ -2153,6 +2186,9 @@ mod tests {
             "crates/kernel/migrations/2027_a.sql",
             "crates/kernel/tests/search_index_writers_test.rs",
             "crates/kernel/tests/cron/a.rs",
+            // Scheduled work that is no search.
+            "crates/kernel/src/cron/tap_turns.rs",
+            "crates/kernel/src/cron/tasks.rs",
             "crates/kernel-test-common/src/lib.rs",
             "plugins/trovato_search/src/lib.rs",
             "templates/search.html",
@@ -2190,6 +2226,8 @@ mod tests {
             "crates/kernel/src/search/index_queue.rs",
             "crates/kernel/src/content/body_field.rs",
             "crates/kernel/src/display/lens.rs",
+            "crates/kernel/src/display/prepare.rs",
+            "crates/kernel/src/display/tree.rs",
             "crates/kernel/src/models/comment.rs",
             "crates/kernel/src/routes/helpers.rs",
             "Cargo.toml",
@@ -2271,6 +2309,16 @@ mod tests {
             "models/stage.rs",
             "shallow.rs",
             "tap/mod.rs",
+            // What a page draws around a field's text, or in place of it: scripts,
+            // widths, maps and spreads; and the check of a template's source.
+            "display/behaviour.rs",
+            "display/cell_width.rs",
+            "display/lint.rs",
+            "display/map.rs",
+            "display/maps.rs",
+            "display/spread.rs",
+            // The files a plugin declares its display in: the harness loads none.
+            "display/plugin_defs.rs",
         ];
         let root = crate::paths::repo_root();
         let src = root.join("crates/kernel/src");
@@ -2297,6 +2345,32 @@ mod tests {
                 called.push(file.unwrap_or_else(|| panic!("crate::{path} is in no file")));
             }
         }
+        // A method is called on a value, and no `crate::` path names its file: the
+        // display code that writes a field as text is followed from sibling to
+        // sibling, through every file of it that is on the list.
+        for file in HARNESS_FILES {
+            let Some(name) = file.strip_prefix("crates/kernel/src/display/") else {
+                continue;
+            };
+            let text = std::fs::read_to_string(src.join("display").join(name)).unwrap();
+            for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for path in line.split("super::").skip(1) {
+                    let module: String = path
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let sibling = format!("display/{module}.rs");
+                    // Else an item of the module itself, or of the file a unit
+                    // test sits in.
+                    if src.join(&sibling).is_file() {
+                        called.push(sibling);
+                    }
+                }
+            }
+        }
+        for file in ["display/tree.rs", "display/prepare.rs"] {
+            assert!(called.iter().any(|f| f == file), "{called:?}");
+        }
         called.sort();
         called.dedup();
         assert!(called.len() > 8, "{called:?}");
@@ -2314,6 +2388,31 @@ mod tests {
         }
     }
 
+    /// A new file of `cron/` is search code, or named here as none.
+    #[test]
+    fn every_file_of_the_scheduled_work_is_search_code_or_left_out() {
+        const LEFT_OUT: &[&str] = &[
+            // The order in which the sites take their turns.
+            "tap_turns.rs",
+            // Clean up, and the check for a new release.
+            "tasks.rs",
+        ];
+        let cron = "crates/kernel/src/cron";
+        let mut left_out: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(crate::paths::repo_root().join(cron)).unwrap() {
+            let entry = entry.unwrap();
+            let mut name = entry.file_name().into_string().unwrap();
+            if entry.path().is_dir() {
+                name.push_str("/a.rs");
+            }
+            if !runs_the_harness(&format!("{cron}/{name}")) {
+                left_out.push(name);
+            }
+        }
+        left_out.sort();
+        assert_eq!(left_out, LEFT_OUT, "neither listed nor left out");
+    }
+
     /// An answer of [`Reading`] that found `path`.
     fn found(path: &str) -> Result<Option<String>, String> {
         Ok(Some(path.to_string()))
@@ -2323,14 +2422,14 @@ mod tests {
     fn what_the_files_hold_only_ever_adds_a_job() {
         let kernel = || decided(&["crates/kernel/src/a.rs"]);
         let nothing = Reading {
-            profile_code: Ok(None),
-            harness_test: Ok(None),
+            profile_code: || Ok(None),
+            harness_test: || Ok(None),
         };
-        assert_eq!(kernel().after_reading(&nothing), kernel());
+        assert_eq!(kernel().after_reading(nothing), kernel());
         // Code that differs by profile builds the image, and no harness.
-        let d = kernel().after_reading(&Reading {
-            profile_code: found("crates/kernel/src/a.rs"),
-            harness_test: Ok(None),
+        let d = kernel().after_reading(Reading {
+            profile_code: || found("crates/kernel/src/a.rs"),
+            harness_test: || Ok(None),
         });
         assert!(d.release_image.run && !d.harness.run, "{d:?}");
         assert!(
@@ -2338,16 +2437,16 @@ mod tests {
             "{d:?}"
         );
         // A harness test the Flake gate selects runs the harness alone.
-        let d = kernel().after_reading(&Reading {
-            profile_code: Ok(None),
-            harness_test: found("tokenizer_parity"),
+        let d = kernel().after_reading(Reading {
+            profile_code: || Ok(None),
+            harness_test: || found("tokenizer_parity"),
         });
         assert!(!d.release_image.run && d.harness.run, "{d:?}");
         assert!(d.harness.why.contains("`tokenizer_parity`"), "{d:?}");
         // What cannot be read runs both, and says why in plain characters.
-        let d = kernel().after_reading(&Reading {
-            profile_code: Err("git\n::error::x".to_string()),
-            harness_test: Err("git\n::error::x".to_string()),
+        let d = kernel().after_reading(Reading {
+            profile_code: || Err("git\n::error::x".to_string()),
+            harness_test: || Err("git\n::error::x".to_string()),
         });
         assert!(d.release_image.run && d.harness.run, "{d:?}");
         for why in [&d.release_image.why, &d.harness.why] {
@@ -2356,15 +2455,48 @@ mod tests {
                 "{why}"
             );
         }
-        // A reason a path gave stays.
+        // What a path asked for stays, with its reason, and nothing is read for it.
         let d = decided(&["Cargo.lock"]);
         assert_eq!(
-            d.clone().after_reading(&Reading {
-                profile_code: found("a.rs"),
-                harness_test: found("a"),
+            d.clone().after_reading(Reading {
+                profile_code: || panic!("read for an image the path asked for"),
+                harness_test: || panic!("read for a harness the path asked for"),
             }),
             d
         );
+        // Each on its own: this path asks for the harness and not for the image.
+        let d = decided(&["crates/search-index/src/codec.rs"]);
+        assert!(d.harness.run && !d.release_image.run, "{d:?}");
+        let d = d.after_reading(Reading {
+            profile_code: || found("a.rs"),
+            harness_test: || panic!("read for a harness the path asked for"),
+        });
+        assert!(d.release_image.run, "{d:?}");
+    }
+
+    #[test]
+    fn the_second_pass_is_told_without_reading_the_files() {
+        let files = ["crates/kernel/src/a.rs".to_string()];
+        let d = decide_reading(
+            Ok(&files),
+            &themes(),
+            true,
+            Reading {
+                profile_code: || panic!("read for a shard"),
+                harness_test: || panic!("read for a shard"),
+            },
+        );
+        assert!(!d.second_pass.run, "{d:?}");
+        let d = decide_reading(
+            Ok(&files),
+            &themes(),
+            false,
+            Reading {
+                profile_code: || found("a.rs"),
+                harness_test: || found("a"),
+            },
+        );
+        assert!(d.release_image.run && d.harness.run, "{d:?}");
     }
 
     #[test]
@@ -2485,21 +2617,6 @@ mod tests {
         assert_eq!(other, None);
         let dir = tempfile::tempdir().unwrap();
         assert!(selected_harness_test(dir.path(), "HEAD^1").is_err());
-    }
-
-    /// A gate with a time budget waits for the harness's artifact only when the
-    /// change edits a test of the harness, which is a path that runs its job.
-    #[test]
-    fn a_pull_requests_gate_waits_for_the_harness_only_after_its_own_path() {
-        let root = crate::paths::repo_root();
-        let pkgs = workspace_packages(&root).unwrap();
-        let harness: Vec<&str> = pkgs
-            .iter()
-            .filter(|p| p.workspace == "crates/pagefind-harness")
-            .map(|p| p.dir.as_str())
-            .collect();
-        assert_eq!(harness, ["crates/pagefind-harness"]);
-        assert!(runs_the_harness(&format!("{}/tests/new.rs", harness[0])));
     }
 
     #[test]

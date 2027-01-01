@@ -1365,6 +1365,8 @@ fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 r
 cat > "$WORK/changed-stub" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+# A shard asks for this answer alone: the others read the whole tree.
+[ "$*" = "pull_request 7 second_pass" ] || exit 3
 printf '%b' "$ANSWER"
 exit "${STUB_EXIT:-0}"
 STUB
@@ -4300,6 +4302,10 @@ helper_left_nothing() {
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+# The real binary, asked as a Test shard asks: that answer and no other.
+expect "changed jobs: the second pass alone" 0 "$CI_CHANGED_JOBS" pull_request 7 second_pass
+if [ "$(grep -c "=" "$WORK/out")" = 1 ] && grep -q "^second_pass=" "$WORK/out"; then pass "changed jobs: and nothing else"; else fail "changed jobs: and nothing else"; fi
+expect "changed jobs: no other answer alone" 1 "$CI_CHANGED_JOBS" pull_request 7 harness
 expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR" -a -x "$CI_CHECK_SHARED_FILES"
 
 # ── ci-check-shared-files (B625), through scripts/changelog-check.sh ────────

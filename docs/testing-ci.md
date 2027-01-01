@@ -342,12 +342,15 @@ added to a struct in `cron/`. Each of the 20 changed a path that still runs it.
 runs when a changed path is one of these (`runs_the_harness` in the rule):
 
 - `crates/pagefind-harness/` and `crates/search-index/`;
-- `crates/kernel/src/cron/` and `crates/kernel/src/search/`, and the other kernel
-  files the index code calls to choose an item's text, fields and comments
-  (`HARNESS_FILES`). A unit test reads what that code calls and fails on a file
-  that is neither on the list nor named there as left out. Left out are the item
-  service, which decides what a visitor may see from a database the harness's
-  tests do not have, and plain types;
+- `crates/kernel/src/search/`, the files of `crates/kernel/src/cron/` that build
+  the index, and the other kernel files that code calls to choose an item's text,
+  fields and comments and to write a field as text (`HARNESS_FILES`). Unit tests
+  read what that code calls and what `cron/` holds, and fail on a file that is
+  neither on the list nor named there as left out. Left out are the item service,
+  which decides what a visitor may see from a database the harness's tests do not
+  have, plain types, what a page draws around a field's text (scripts, widths,
+  maps), the files a plugin declares its display in, and the scheduled work that
+  is no search (`cron/tasks.rs`, `cron/tap_turns.rs`);
 - any `Cargo.toml`, `Cargo.lock` or `build.rs`, `rust-toolchain.toml`,
   `clippy.toml`, `.rustfmt.toml`, `.cargo/` but its advisory pin. The harness has
   a lock file of its own, which a new dependency of the kernel makes stale;
