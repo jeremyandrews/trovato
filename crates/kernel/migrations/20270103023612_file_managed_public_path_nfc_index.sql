@@ -1,6 +1,6 @@
 -- no-transaction
 -- A file's public path, NFC normalized, within its site (BG83a): the second
--- half of the lookup `20270102193616_file_managed_uri_nfc_index.sql` serves,
+-- half of the lookup `20270103013927_file_managed_uri_nfc_index.sql` serves,
 -- for a file served at an address other than its storage key (hosted tenancy
 -- S16). It holds only rows where `public_path` is set.
 --
