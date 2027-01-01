@@ -14,12 +14,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::builtin::internal;
+use super::builtin::{internal, write_error};
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{Menu, MenuLink};
+use crate::models::{Item, Menu, MenuLink};
 use crate::services::menu_edit::{self, CORE_PLUGIN, LinkFields, MenuError, MenuFields};
 use crate::services::site_menu::{ADMINISTER_MENUS, ADMINISTER_SITE_MENUS};
 use crate::services::tile_edit::Problem;
@@ -79,7 +79,8 @@ fn menu_error(error: MenuError, missing: &str) -> ToolError {
         MenuError::Invalid(problems) => refused(&problems),
         MenuError::NotFound => ToolError::not_found(missing),
         MenuError::Refused(why) => ToolError::conflict(why.text(None, "en"), None),
-        MenuError::Failed(e) => internal(e),
+        // A gate of the item the link is.
+        MenuError::Failed(e) => write_error(e),
     }
 }
 
@@ -95,6 +96,8 @@ struct MenuOutput {
     label: String,
     /// What it is for.
     description: String,
+    /// How many levels its links may nest.
+    max_depth: i32,
 }
 
 impl From<Menu> for MenuOutput {
@@ -103,6 +106,7 @@ impl From<Menu> for MenuOutput {
             name: menu.name,
             label: menu.label,
             description: menu.description,
+            max_depth: menu.max_depth,
         }
     }
 }
@@ -267,8 +271,8 @@ fn menu_update() -> Tool {
     Tool::new(
         MENU_UPDATE,
         "Change a menu",
-        "Change the label or the description of a menu of this site. A field left out stays as \
-         it is. The machine name never changes.",
+        "Change the label, the description or the number of levels of a menu of this site. A \
+         field left out stays as it is. The machine name never changes.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: MenuInput| async move {
@@ -342,9 +346,10 @@ fn menu_link_create() -> Tool {
     Tool::new(
         MENU_LINK_CREATE,
         "Add a menu link",
-        "Add a link to a menu of this site, on the live site. The title and the path are \
-         required. The path is a path of this site beginning with one slash, or a whole address \
-         beginning with https://, http:// or mailto:.",
+        "Add a link to a menu of this site, on the live site. A title is required, and a path or \
+         a page. The path is a path of this site beginning with one slash, or a whole address \
+         beginning with https://, http://, mailto: or tel:. The link follows a page at \
+         whatever address it has.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: LinkCreateInput| async move {
@@ -363,17 +368,27 @@ fn menu_link_create() -> Tool {
         {
             return Err(ToolError::not_found(NO_MENU));
         }
-        let problems = menu_edit::link_problems(pool, &input.menu_name, None, &input.fields)
-            .await
-            .map_err(internal)?;
+        let problems =
+            menu_edit::link_problems(&ctx.state, &ctx.user, &input.menu_name, None, &input.fields)
+                .await
+                .map_err(internal)?;
         if !problems.is_empty() {
             return Err(refused(&problems));
         }
+        let leads = match &input.fields.page {
+            Some(page) => format!("the page {}", page.trim()),
+            None => input
+                .fields
+                .path
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        };
         Ok(Description {
             summary: format!(
-                "Add the link \"{}\" to {} in the menu {}.",
+                "Add the link \"{}\" to {leads} in the menu {}.",
                 input.fields.title.as_deref().unwrap_or_default().trim(),
-                input.fields.path.as_deref().unwrap_or_default().trim(),
                 input.menu_name,
             ),
             details: serde_json::to_value(&input).map_err(ToolError::internal)?,
@@ -387,6 +402,10 @@ struct LinkUpdateInput {
     id: Uuid,
     #[serde(flatten)]
     fields: LinkFields,
+    /// The revision the change was decided on: refused when the link was saved
+    /// since. Left out, the change is made to the link as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<Uuid>,
 }
 
 fn menu_link_update() -> Tool {
@@ -394,15 +413,23 @@ fn menu_link_update() -> Tool {
         MENU_LINK_UPDATE,
         "Change a menu link",
         "Change a link in a menu of this site: its text, where it leads, the link it nests \
-         under, its weight or whether it is hidden. A field left out stays as it is. The link \
+         under, its weight, whether it is hidden, or a field this site added. A field left out \
+         stays as it is, and so does where the link leads when the path is the one it has \
+         already, unless as_written is true. The link \
          stays in its menu. A link a plugin owns cannot be changed.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: LinkUpdateInput| async move {
-            menu_edit::update_link(&ctx.state, &ctx.user, input.id, &input.fields)
-                .await
-                .map(LinkOutput::from)
-                .map_err(|e| menu_error(e, NO_LINK))
+            menu_edit::update_link(
+                &ctx.state,
+                &ctx.user,
+                input.id,
+                &input.fields,
+                input.revision,
+            )
+            .await
+            .map(LinkOutput::from)
+            .map_err(|e| menu_error(e, NO_LINK))
         },
     )
     .idempotent(true)
@@ -412,9 +439,20 @@ fn menu_link_update() -> Tool {
         let link = menu_edit::editable_link(pool, input.id)
             .await
             .map_err(|e| menu_error(e, NO_LINK))?;
-        let problems = menu_edit::link_problems(pool, &link.menu_name, Some(&link), &input.fields)
+        let item = Item::find_by_id(pool, input.id)
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
+            .ok_or_else(|| ToolError::not_found(NO_LINK))?;
+        let before = Some((&link, &item));
+        let problems = menu_edit::link_problems(
+            &ctx.state,
+            &ctx.user,
+            &link.menu_name,
+            before,
+            &input.fields,
+        )
+        .await
+        .map_err(internal)?;
         if !problems.is_empty() {
             return Err(refused(&problems));
         }

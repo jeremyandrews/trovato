@@ -1,5 +1,6 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
+{% import "admin/macros/menu.html" as menus %}
 
 {#- A menu's links, in tree order. `list` is the filter and page
     (routes::admin_list); the tree's order is the render order, so it has
@@ -31,7 +32,8 @@
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Title") }}</th>
-                <th scope="col">{{ t(s="Path") }}</th>
+                <th scope="col">{{ t(s="Leads to") }}</th>
+                <th scope="col">{{ t(s="Parent link") }}</th>
                 <th scope="col">{{ t(s="Weight") }}</th>
                 <th scope="col">{{ t(s="Visibility") }}</th>
                 <th scope="col">{{ t(s="Owner") }}</th>
@@ -46,7 +48,8 @@
                     {%- if row.depth > 0 %}<span aria-hidden="true">&#8735;</span> {% endif -%}
                     <span id="row-{{ row.id }}">{{ row.title }}</span>
                 </th>
-                <td><code>{{ row.path }}</code></td>
+                <td>{{ menus::leads_to(path=row.path, page=row.page, unseen=row.unseen) }}</td>
+                <td>{% if row.parent %}{{ row.parent }}{% else %}{{ t(s="Top level") }}{% endif %}</td>
                 <td>{{ row.weight }}</td>
                 <td>{% if row.hidden %}{{ t(s="Hidden") }}{% else %}{{ t(s="Shown") }}{% endif %}</td>
                 <td>

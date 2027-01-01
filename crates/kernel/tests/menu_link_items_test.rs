@@ -2365,6 +2365,7 @@ fn an_import_of_many_links_costs_a_few_statements_each() {
                     hidden: false,
                     plugin: "core".to_string(),
                     stage_id: LIVE_STAGE_ID,
+                    follows_page: false,
                     created: 0,
                     changed: 0,
                 })

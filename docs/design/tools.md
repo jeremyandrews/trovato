@@ -312,10 +312,10 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `menu_list` | read | `administer menus`; on a site's own host `administer site menus`, that site's own menus only |
 | `menu_get` | read | as `menu_list` (a menu of another site is no such menu) |
 | `menu_create` | write | as `menu_list` |
-| `menu_update` | write | as `menu_list` (the label and the description; the name never changes) |
+| `menu_update` | write | as `menu_list` (the label, the description and `max_depth`, how many levels its links may nest; the name never changes) |
 | `menu_delete` | destructive | as `menu_list` (refused while the menu has a link or a tile shows it, and for the menus every site has) |
-| `menu_link_create` | write | as `menu_list` (a path of the site, or a whole `http`, `https` or `mailto` address) |
-| `menu_link_update` | write | as `menu_link_create` (a field left out stays as it is; never a link a plugin owns) |
+| `menu_link_create` | write | as `menu_list` (`path`: a path of the site, or a whole `http`, `https`, `mailto` or `tel` address; or `page`: the id of a page the caller may view, followed at whatever address it has; `fields`: values of the fields the site added to its links) |
+| `menu_link_update` | write | as `menu_link_create` (a field left out stays as it is; a path the link has already changes nothing without `as_written`; with `revision`, only while the link is at that revision; never a link a plugin owns) |
 | `menu_link_delete` | destructive | as `menu_list` (never a link a plugin owns) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
