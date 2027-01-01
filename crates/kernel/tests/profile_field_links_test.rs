@@ -264,7 +264,11 @@ fn no_filter_and_no_order_tells_of_a_link_to_an_item() {
             let found = by("field_site", "contains", AWAY);
             let definition = world.definition(&["profile"], json!({ "filters": [found] }));
             let found = ids(&world.rows(&viewer, &definition, json!({})).await, "id");
-            assert_eq!(found, [bert.clone()], "{who}: an address is found");
+            assert_eq!(
+                found,
+                std::slice::from_ref(&bert),
+                "{who}: an address is found"
+            );
             for field in ["field_site", "field_site.title", "field_sites"] {
                 let sorts = json!([{ "field": format!("fields.{field}"), "direction": "asc" }]);
                 let definition = world.definition(&["profile"], json!({ "sorts": sorts }));
