@@ -274,6 +274,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
 | `media_delete` | destructive | `access content` (the media rule's delete; refused while a published item or an open stage revision uses the media item, unless forced by `administer media`) |
 | `search_query` | read | `search content` (and `access content`) |
+| `search_weights_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types whose search weights that site set |
 | `content_type_list` | read | `access content` |
 | `content_type_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types that site changed |
 | `field_access_set` | write | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles, never `owner` or `system` (a non administrator may give only the access they hold; a role may not change a field it may not see) |

@@ -213,19 +213,11 @@ pub async fn item_types(
     for (tenant, item_type, limited) in &own {
         if *limited {
             divided.reindexed +=
-                crate::search::reindex_type_in(&mut tx, Some(*tenant), item_type).await?;
+                crate::search::reindex_type_in(&mut tx, *tenant, item_type).await?;
         }
     }
     for (tenant, item_type, _) in own.into_iter().filter(|(_, _, limited)| !limited) {
-        crate::host::enqueue_for_tenant(
-            &mut *tx,
-            tenant,
-            VECTORS_PLUGIN,
-            VECTORS_QUEUE,
-            &serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type }),
-        )
-        .await
-        .context("failed to queue the search vectors of a site's own type")?;
+        queue_vectors_in(&mut tx, tenant, &item_type).await?;
     }
     finish(tx, kind).await?;
     info!(
@@ -416,6 +408,47 @@ pub(crate) async fn copy_to_sites(
     .with_context(|| format!("failed to give the sites their own '{}'", source.type_name))
 }
 
+/// Queue a build of the search vectors of `tenant`'s items of `item_type`, in the
+/// transaction of the change they follow. A job that waits for the same already is
+/// enough: it is locked here, so that no worker takes it before the change is
+/// there to be read.
+///
+/// # Errors
+///
+/// When a statement fails.
+pub(crate) async fn queue_vectors_in(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    item_type: &str,
+) -> Result<()> {
+    let payload = serde_json::json!({ "v": crate::batch::JOB_FORMAT, "type": item_type });
+    let waiting: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM plugin_queue \
+         WHERE plugin_name = $1 AND queue_name = $2 AND status = 'ready' AND payload = $3 \
+           AND attempts < max_attempts AND tenant_id IS NOT DISTINCT FROM $4 \
+         LIMIT 1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(VECTORS_PLUGIN)
+    .bind(VECTORS_QUEUE)
+    .bind(&payload)
+    .bind((tenant != DEFAULT_TENANT_ID).then_some(tenant))
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to look for a waiting search vector job")?;
+    if waiting.is_none() {
+        crate::host::enqueue_for_tenant(
+            &mut *conn,
+            tenant,
+            VECTORS_PLUGIN,
+            VECTORS_QUEUE,
+            &payload,
+        )
+        .await
+        .context("failed to queue the search vectors of a site's type")?;
+    }
+    Ok(())
+}
+
 /// The item type a job of [`VECTORS_QUEUE`] names.
 pub(crate) fn vectors_job_type(payload: &serde_json::Value) -> Option<&str> {
     payload.get("type").and_then(serde_json::Value::as_str)
@@ -438,7 +471,7 @@ pub(crate) async fn rebuild_vectors(
         return Ok(());
     };
     let tenant = tenant.unwrap_or(DEFAULT_TENANT_ID);
-    crate::search::reindex_type(pool, Some(tenant), item_type)
+    crate::search::reindex_type(pool, tenant, item_type)
         .await
         .map(|_| ())
 }

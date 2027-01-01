@@ -347,7 +347,7 @@ fn saving_has_page_off_recomputes_vectors_and_queues_pagefind() {
 
         // The *stored* column, not a fresh call to `item_search_vector`: the
         // function always reflects the type's current settings regardless of
-        // whether `reindex_bundle` ran, so asserting on it would pass even if
+        // whether `reindex_own_type` ran, so asserting on it would pass even if
         // the save handler's recompute call were deleted entirely. The stored
         // column only changes when something writes it.
         let vector_empty: bool = sqlx::query_scalar(

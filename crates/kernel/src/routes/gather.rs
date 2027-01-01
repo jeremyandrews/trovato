@@ -784,6 +784,30 @@ pub async fn execute_query_only(
         .gather()
         .get_query(query_id)
         .ok_or_else(|| anyhow::anyhow!("query not found: {query_id}"))?;
+    execute_gather_only(
+        state,
+        query,
+        params,
+        language,
+        viewer,
+        per_page,
+        current_item,
+    )
+    .await
+}
+
+/// [`execute_query_only`] for a gather already in hand: a stored one, or a
+/// copy shaped from it, as a feed fetches its gather without the field list
+/// (`crate::routes::feed`). Authorized by what `query` itself requires.
+pub async fn execute_gather_only(
+    state: &AppState,
+    query: crate::gather::types::GatherQuery,
+    params: ExecuteParams,
+    language: Option<String>,
+    viewer: UserContext,
+    per_page: Option<u32>,
+    current_item: Option<&crate::models::Item>,
+) -> anyhow::Result<crate::gather::GatherResult> {
     authorize_gather(&viewer, &query)?;
     let user_id = viewer.authenticated.then_some(viewer.id);
     let query_context = QueryContext {
