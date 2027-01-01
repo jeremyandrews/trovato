@@ -933,23 +933,33 @@ and after it; the results and totals are the same in both:
 
 | Search | Posts found | Before | After |
 | --- | --- | --- | --- |
-| a rare word | 6 | 27 | 33 |
-| a word that a tenth of the comments hold | 61,313 | 550 | 1,829 |
-| two such words | 37,550 | 367 | 2,548 |
-| a rare word and a common one | 3 | 34 | 1,069 |
-| a common word without another | 23,763 | 297 | 5,628 |
-| either of two words | 61,316 | 554 | 2,477 |
-| a phrase | 8,652 | 1,035 | 331 |
+| a rare word | 6 | 65 | 64 |
+| a word that a tenth of the comments hold | 61,313 | 508 | 1,175 |
+| two such words | 37,550 | 420 | 1,221 |
+| a rare word and a common one | 3 | 94 | 506 |
+| a common word without another | 23,763 | 356 | 1,250 |
+| a rare word without a common one | 3 | 43 | 30 |
+| either of two words | 61,316 | 560 | 827 |
+| a phrase | 8,652 | 923 | 195 |
+| the same common word five times | 61,313 | 558 | 1,180 |
+| five short beginnings of words | 100,000 | 3,305 | 3,718 |
+| twenty of them | 91,824 | 4,071 | 6,157 |
 
-A search reads every comment that holds a word, three times: for the total, for the page
-and for what a plugin may say of the items found. Making one comment write cheap is paid
-for here. The write itself (a new comment, in milliseconds):
+A search reads every comment that holds a word once, where the release before read one row
+for a post with all its comments. Making one comment write cheap is paid for here. The
+database does not compile the statement (`jit`): it guesses a cost high enough to, and
+compiling took longer than finding a rare word many times over. A field that a plugin hides
+costs something only for the comments that hold a value in it, whose words are made
+again for that viewer: about 3.5 to 5.5 seconds for the 89,883 comments that hold the common word. The same
+holds for the fields of a changed type until cron has passed. The save of such a type took
+64 ms with a million comments, the longest wait of a comment posted beside it was 0.3
+seconds, and the pass took seven minutes. The write itself (a new comment, in milliseconds):
 
 | Comments on the post | Before | After |
 | --- | --- | --- |
-| 10 | 5 | 1 |
-| 1,000 | 31 | 1 |
-| 100,000 | 2,590 | 1 |
+| 10 | 2 | 1 |
+| 1,000 | 37 | 1 |
+| 100,000 | 2,668 | 1 |
 
 ## Tags as items
 
