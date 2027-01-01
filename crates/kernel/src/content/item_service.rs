@@ -5925,7 +5925,7 @@ impl ItemService {
         let (mut definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
         let conn = match links {
-            LinkTargets::Now(Some(writer))
+            LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _)
                 if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) =>
             {
                 // Not held while the decision takes one of its own.
