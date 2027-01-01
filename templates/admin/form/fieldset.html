@@ -18,7 +18,7 @@
     </div>
 </details>
 {%- else %}
-<fieldset class="fieldset"{{ attrs | safe }}> {# SAFE: escaped by admin/macros/builder.html #}
+<fieldset{% if element.attributes and element.attributes.id %} id="{{ element.attributes.id }}"{% endif %} class="fieldset"{{ attrs | safe }}> {# SAFE: escaped by admin/macros/builder.html #}
     {% if label %}<legend class="fieldset__legend">{{ label }}</legend>{% endif %}
     <div class="fieldset__content">
         {% if hint %}<p class="form-item__description">{{ hint }}</p>{% endif %}

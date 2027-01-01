@@ -169,6 +169,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/user/webauthn/proof/start",
+        "WebAuthn ceremony: the challenge for a passkey that proves the account is its owner's, answered by the authenticator; it changes no site data",
+    ),
+    (
+        "POST",
         "/user/webauthn/register/start",
         "WebAuthn registration ceremony: a challenge answered by the authenticator",
     ),

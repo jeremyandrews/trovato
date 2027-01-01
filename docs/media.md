@@ -80,9 +80,26 @@ The field's own page has two settings:
 
 **Number of values** says how many media items it holds.
 
-On an item's form the field is a list to choose from: what the item holds
-already comes first and stays chosen, then the newest 50 media items of those
-types that you may use. A media item older than those is not offered yet.
+On an item's form the field lists the media the item holds. It works without
+JavaScript, in three ways:
+
+- **Find media** lists more to choose from: the newest 50 media items of the
+  field's types that hold the words you typed and that you may use, or simply the
+  newest when you typed none. What you chose stays chosen, and the rest of the
+  form keeps what you typed. When there may be more, the form says so and
+  **Show older** goes on from there. One search looks through 5,000 media items at
+  most, so for a rare word it can list none and still offer to go on.
+- **Upload a file** makes a media item from a file on your computer when you save
+  the item, and adds it to the field. The file's type decides the type of the
+  media item, and it is published or not by the rules of that type, not by the
+  item's. It is offered to people who may create media.
+- **Alternative text of the uploaded image** is beside the upload, with a
+  checkbox for an image that is decoration. A published image needs one of the
+  two: without them the form comes back with the message beside the text, and
+  nothing is saved. Choose the file again then, as a browser never sends it back.
+
+To choose several, or to leave one out, hold Ctrl (Command on a Mac) and click.
+A field that is full refuses one more, chosen or uploaded: leave one out first.
 
 On the page, an image is shown with the alternative text of its media item
 (empty when it is marked decorative), a document as a link with its size, audio

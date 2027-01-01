@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::item::RevisionChanged;
 use super::menu_link::{MenuLink, ParentProblem};
 use super::stage::LIVE_STAGE_ID;
 use crate::content::item_write::{self, ItemRow, WriteStage};
@@ -95,6 +96,16 @@ macro_rules! links {
 }
 pub(crate) use links;
 
+/// The column `follows_page` of a row of `links!`: whether the link follows the item
+/// it leads to, written with no address. Apart, for the statements that ask: those of a
+/// visitor's page do not.
+macro_rules! follows_page {
+    () => {
+        "(target_id IS NOT NULL AND fields->>'_path' IS NULL) AS follows_page"
+    };
+}
+pub(crate) use follows_page;
+
 /// `links!`, for a statement of a test or a tool of the workspace.
 pub const LINK_ROWS: &str = links!();
 
@@ -129,6 +140,13 @@ pub(crate) struct StoredLink {
     fields: Value,
 }
 
+impl StoredLink {
+    /// The page it leads to.
+    pub(crate) fn target(&self) -> Option<Uuid> {
+        target_in(&self.fields)
+    }
+}
+
 /// Where a link leads: what its `link` field and its [`WRITTEN`] key hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadsTo {
@@ -136,6 +154,138 @@ pub(crate) struct LeadsTo {
     pub(crate) target: Option<Uuid>,
     /// The path it was written with. A link with neither leads nowhere.
     pub(crate) written: Option<String>,
+}
+
+/// Where a person asks a link to lead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leads {
+    /// To this address, and to whatever page has it.
+    Written(String),
+    /// To this page, at whatever address it has.
+    Page(Uuid),
+}
+
+impl Leads {
+    /// The value of the link's field that says so, until the link is stored.
+    pub fn value(&self) -> Value {
+        match self {
+            Self::Written(address) => json!({ "uri": address }),
+            Self::Page(id) => json!({ "target_item": id }),
+        }
+    }
+}
+
+/// What a person's save of a link asks for that the item's fields cannot say.
+#[derive(Debug, Clone, Default)]
+pub struct LinkWrite {
+    /// Where the link is to lead. `None` leads it where its fields say.
+    pub leads: Option<Leads>,
+    /// Whether an address the link has already is stored all the same.
+    pub as_written: bool,
+    /// Whether the save says what the link is under: no link of another menu
+    /// then, whatever it was under.
+    pub placed: bool,
+    /// Whether a new link's menu is given its record when it has none.
+    pub make_menu: bool,
+}
+
+impl LinkWrite {
+    /// Put what this asks for in the `fields` that are about to be stored: of a new
+    /// link, or of the link `id`, which holds `before` now. The caller holds the
+    /// link's menu, and its row. Says whether the link leads elsewhere than it did,
+    /// so that its path has to be free ([`refuse_drawn_path`]).
+    pub(crate) async fn settle(
+        &self,
+        conn: &mut PgConnection,
+        before: Option<(Uuid, &Value)>,
+        fields: &mut Value,
+    ) -> Result<bool> {
+        if self.placed {
+            set_or_remove(fields, UNDER, None);
+        }
+        let leads = match &self.leads {
+            None => return Ok(false),
+            Some(Leads::Page(id)) => LeadsTo {
+                target: Some(*id),
+                written: None,
+            },
+            Some(Leads::Written(address)) => {
+                if let Some((id, stored)) = before.filter(|_| !self.as_written)
+                    && (stored.get(WRITTEN).and_then(Value::as_str) == Some(address)
+                        || drawn(&mut *conn, id)
+                            .await?
+                            .is_some_and(|l| l.link.path == *address))
+                {
+                    // An address as it is drawn now, or as it was written, leaves where
+                    // the link leads as it is.
+                    for key in [LINK, WRITTEN] {
+                        set_or_remove(fields, key, stored.get(key).cloned());
+                    }
+                    return Ok(false);
+                }
+                leads_to(conn, crate::tenant_scope::write_tenant(), address).await?
+            }
+        };
+        leads.put(fields);
+        Ok(before.is_none_or(|(_, stored)| {
+            [LINK, WRITTEN]
+                .iter()
+                .any(|key| stored.get(key) != fields.get(key))
+        }))
+    }
+}
+
+/// The link `id` of the request's site as it is drawn.
+async fn drawn(conn: &mut PgConnection, id: Uuid) -> Result<Option<StoredLink>> {
+    sqlx::query_as(concat!(
+        "SELECT * FROM ",
+        links!(),
+        " menu_link WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)"
+    ))
+    .bind(id)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_optional(conn)
+    .await
+    .context("failed to read a menu link")
+}
+
+/// Refuse the link `id`, just stored, when another of its menu, on its stage, is
+/// drawn with its path: one that `checks` lets have the same does not count.
+///
+/// # Errors
+///
+/// [`PathTaken`], or a statement's failure.
+pub(crate) async fn refuse_drawn_path(
+    conn: &mut PgConnection,
+    id: Uuid,
+    checks: Checks<'_>,
+) -> Result<()> {
+    if let Some(stored) = drawn(&mut *conn, id).await?
+        && path_is_taken(
+            conn,
+            stored.tenant_id,
+            &stored.link,
+            target_in(&stored.fields),
+            checks,
+        )
+        .await?
+    {
+        return Err(PathTaken.into());
+    }
+    Ok(())
+}
+
+/// `fields` without the keys only this module writes, which no plugin and no
+/// person is shown.
+pub(crate) fn without_own_keys(fields: &Value) -> std::borrow::Cow<'_, Value> {
+    if OWN_KEYS.iter().all(|key| fields.get(key).is_none()) {
+        return std::borrow::Cow::Borrowed(fields);
+    }
+    let mut shown = fields.clone();
+    for key in OWN_KEYS {
+        set_or_remove(&mut shown, key, None);
+    }
+    std::borrow::Cow::Owned(shown)
 }
 
 /// How much of a write is checked with it.
@@ -234,7 +384,9 @@ pub(crate) async fn lock(
         menus.push(&menu);
         hold_menus(&mut *conn, site, &menus).await?;
         let stored: Option<StoredLink> = sqlx::query_as(concat!(
-            "SELECT * FROM ",
+            "SELECT *, ",
+            follows_page!(),
+            " FROM ",
             links!(),
             " menu_link WHERE id = $1 AND tenant_id = $2 FOR UPDATE"
         ))
@@ -248,6 +400,46 @@ pub(crate) async fn lock(
             Some(stored) if stored.link.menu_name != menu => {}
             stored => return Ok(stored),
         }
+    }
+}
+
+/// A link as a form showed it to who saves it.
+#[derive(Debug, Clone)]
+pub(crate) struct SeenLink {
+    pub(crate) id: Uuid,
+    pub(crate) menu_name: String,
+    pub(crate) revision: Option<Uuid>,
+}
+
+impl SeenLink {
+    /// Hold the link as [`lock`] does and refuse when it is no more what was seen. A move
+    /// to another menu is no revision, so the menu counts too. A caller that holds more
+    /// menus has them before.
+    ///
+    /// # Errors
+    ///
+    /// [`RevisionChanged`], or a statement's failure.
+    pub(crate) async fn hold(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Option<Uuid>,
+        beside: &[&str],
+    ) -> Result<()> {
+        let stored = lock(&mut *conn, self.id, tenant, beside).await?;
+        let stored = stored.ok_or(RevisionChanged)?;
+        // The row is held, so this is its last word.
+        let revision: Option<Uuid> = sqlx::query_scalar(
+            "SELECT current_revision_id FROM item WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(self.id)
+        .bind(stored.tenant_id)
+        .fetch_one(conn)
+        .await
+        .context("failed to read the revision of a menu link")?;
+        if stored.link.menu_name != self.menu_name || revision != self.revision {
+            return Err(RevisionChanged.into());
+        }
+        Ok(())
     }
 }
 
@@ -315,6 +507,11 @@ pub(crate) async fn lead_as_written(
 }
 
 impl LeadsTo {
+    /// Whether it is the page itself, at whatever address that has.
+    fn follows(&self) -> bool {
+        self.target.is_some() && self.written.is_none()
+    }
+
     /// Put it in `fields`.
     fn put(&self, fields: &mut Value) {
         let (link, written) = match (self.target, &self.written) {
@@ -517,7 +714,8 @@ fn refuse_too_long(link: &MenuLink) -> Result<()> {
 
 /// Store the new link `link` of `tenant`, whose menu the caller holds
 /// ([`hold_menus`]). It leads where its path does, or, when `leads` says so, where
-/// it did.
+/// it did. The path of one of a set that follows its page is judged by the caller, once
+/// it is drawn ([`refuse_drawn_path`]).
 ///
 /// # Errors
 ///
@@ -549,6 +747,7 @@ pub(crate) async fn insert(
         None => leads_to(&mut *conn, tenant, &link.path).await?,
     };
     if checks != Checks::Restoring
+        && !(checks.of_a_set() && leads.follows())
         && path_is_taken(&mut *conn, tenant, link, leads.target, checks).await?
     {
         return Err(PathTaken.into());
@@ -623,8 +822,9 @@ fn put_owner(fields: &mut Value, plugin: &str) {
 
 /// Store `link` over `before`, a link held by [`lock`], with the menu it goes to
 /// held too. It gets a revision when its text, its place or what it leads to
-/// changes. The links under one that goes to another menu stay under it. Answers
-/// whether anything was written.
+/// changes. The links under one that goes to another menu stay under it. It leads where
+/// its path does, or where `leads` says ([`insert`]). Answers whether anything was
+/// written.
 ///
 /// # Errors
 ///
@@ -633,6 +833,7 @@ pub(crate) async fn store(
     conn: &mut PgConnection,
     before: &StoredLink,
     link: &MenuLink,
+    leads: Option<LeadsTo>,
     checks: Checks<'_>,
 ) -> Result<bool> {
     let was = &before.link;
@@ -644,8 +845,12 @@ pub(crate) async fn store(
     }
     let placed =
         (&link.path, &link.menu_name, link.stage_id) != (&was.path, &was.menu_name, was.stage_id);
-    // An address as it is drawn now leaves where the link leads as it is.
-    let target = if link.path == was.path {
+    let follows = leads.as_ref().is_some_and(LeadsTo::follows);
+    let target = if let Some(leads) = leads {
+        leads.put(&mut fields);
+        leads.target
+    } else if link.path == was.path {
+        // An address as it is drawn now leaves where the link leads as it is.
         target_in(&fields)
     } else {
         refuse_too_long(link)?;
@@ -653,7 +858,7 @@ pub(crate) async fn store(
         leads.put(&mut fields);
         leads.target
     };
-    if placed && path_is_taken(&mut *conn, tenant, link, target, checks).await? {
+    if placed && !follows && path_is_taken(&mut *conn, tenant, link, target, checks).await? {
         return Err(PathTaken.into());
     }
     if link.weight != was.weight {
@@ -738,7 +943,7 @@ pub(crate) async fn store(
 }
 
 /// The item the `link` of `fields` names.
-fn target_in(fields: &Value) -> Option<Uuid> {
+pub(crate) fn target_in(fields: &Value) -> Option<Uuid> {
     crate::content::field_value::link_target(fields.get(LINK)?)
 }
 
