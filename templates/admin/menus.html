@@ -59,7 +59,7 @@
 
 <section class="admin-card" aria-labelledby="plugin-nav-heading">
     <h2 id="plugin-nav-heading">{{ t(s="Plugin-registered navigation") }}</h2>
-    <p>{{ t(s="These entries come from plugins, through {hook}, and are not rows in the menu table. They are listed so you can see the whole navigation in one place; they are not editable here. To change one, change the plugin that registers it.", hook="tap_menu") }}</p>
+    <p>{{ t(s="These entries come from plugins, through {hook}, and are not rows in the menu table. They are listed so you can see the whole navigation in one place; they are not editable here. To rename, move or hide one, open its menu.", hook="tap_menu") }}</p>
 
     {% if plugin_entries %}
     <div class="table-scroll" role="region" aria-labelledby="plugin-nav-caption" tabindex="0">
@@ -71,6 +71,7 @@
                     <th scope="col">{{ t(s="Title") }}</th>
                     <th scope="col">{{ t(s="Parent") }}</th>
                     <th scope="col">{{ t(s="Weight") }}</th>
+                    <th scope="col">{{ t(s="Menu") }}</th>
                     <th scope="col">{{ t(s="Owned by") }}</th>
                 </tr>
             </thead>
@@ -79,8 +80,9 @@
                 <tr>
                     <th scope="row"><code>{{ entry.path }}</code></th>
                     <td>{{ entry.title }}</td>
-                    <td>{% if entry.parent %}<code>{{ entry.parent }}</code>{% else %}&mdash;{% endif %}</td>
+                    <td>{% if entry.under_another %}{{ t(s="Another entry") }}{% elif entry.parent %}<code>{{ entry.parent }}</code>{% else %}&mdash;{% endif %}</td>
                     <td>{{ entry.weight }}</td>
+                    <td>{% if entry.menu %}<a href="/admin/structure/menus/{{ entry.menu }}#plugin-entries">{{ entry.menu }}</a>{% else %}&mdash;{% endif %}</td>
                     <td>{{ t(s="{plugin} (read-only)", plugin=entry.plugin) }}</td>
                 </tr>
                 {% endfor %}

@@ -15,7 +15,7 @@
 //! is drawn for nobody, the people who edit the menu included, who find it on
 //! its screen. A link that is not drawn takes the links under it with it. A link
 //! under one that is not in the menu is drawn at the top, as in
-//! [`super::navigation`], and the depth is bounded, so a circle ends.
+//! [`super::navigation`], and no link is drawn under itself, so a circle ends.
 //!
 //! # Addresses
 //!
