@@ -166,7 +166,7 @@ making a role asks it (`RoleService::create_role_requiring`, the site roles'
 It is off for `authenticated`, `anonymous`, `system` and the roles a new site
 is seeded with for its members (`author`, `moderator`). Giving an existing role
 `is_admin` turns it on too, unless the same change says otherwise. Migration
-`20270102192446_second_factor_by_default.sql` turned it on for the `is_admin`
+`20270102201924_second_factor_by_default.sql` turned it on for the `is_admin`
 and site `owner` roles that existed and left every other role as it was.
 
 `roles.second_factor_by_default` says the requirement came by default: from
