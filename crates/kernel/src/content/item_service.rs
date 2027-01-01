@@ -10219,9 +10219,11 @@ impl ItemService {
             if let Some(decisions) = by_id.get(&item.id) {
                 apply_field_decisions(&mut item.fields, decisions);
             }
-            let none = self.misplaced_links(item).await;
-            if let Some(fields) = item.fields.as_object_mut() {
-                fields.retain(|name, _| !none.contains(name));
+            if operation == "view" {
+                let none = self.misplaced_links(item).await;
+                if let Some(fields) = item.fields.as_object_mut() {
+                    fields.retain(|name, _| !none.contains(name));
+                }
             }
         }
     }
