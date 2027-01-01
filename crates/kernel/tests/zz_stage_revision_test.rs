@@ -724,7 +724,7 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 menu: None,
             },
             &[file],
-            &[],
+            &trovato_kernel::file::address::Named::default(),
             None,
             None,
         )

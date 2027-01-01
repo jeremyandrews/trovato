@@ -115,7 +115,7 @@ async fn serve_derivative(
         .into_response();
     };
 
-    let mut original_uri = format!("local://{file_path}");
+    let mut original_uri = crate::file::address::uri_of(&file_path);
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let mut theme_image = false;
     // The original by its storage key, or by its public path on its own site
@@ -192,10 +192,7 @@ async fn serve_derivative(
             &original_uri,
             &viewer,
             theme_image,
-            &format!(
-                "/files/styles/{current}/{}",
-                crate::services::image_style::encode_path(&file_path)
-            ),
+            &crate::file::address::derivative_address(&current, &file_path),
         )
         .await;
     }
@@ -231,9 +228,7 @@ async fn serve_derivative(
     // the originals (`styles/<style>.<version>/<path>`), so every server finds
     // it; one made with other effects is under another version, never read.
     let versioned = crate::services::image_style::segment(style_name, &style.version);
-    let original_key = original_uri
-        .strip_prefix("local://")
-        .unwrap_or(&original_uri);
+    let original_key = crate::file::address::key_or_uri(&original_uri);
     let derivative_uri = crate::services::image_style::placed_derivative_uri(
         &versioned,
         original_key,

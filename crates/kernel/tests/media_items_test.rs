@@ -848,7 +848,7 @@ fn adoption_does_not_wait_on_a_file_references_key_share_lock() {
                 menu: None,
             },
             &[file],
-            &[],
+            &trovato_kernel::file::address::Named::default(),
             None,
             None,
         )

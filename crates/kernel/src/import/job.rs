@@ -83,7 +83,7 @@ pub fn is_upload_name(component: &str) -> bool {
 
 /// Where a job's upload is stored.
 pub fn upload_uri(job: Uuid) -> String {
-    format!("local://{UPLOAD_PREFIX}{}.ndjson", job.simple())
+    crate::file::address::uri_of(&format!("{UPLOAD_PREFIX}{}.ndjson", job.simple()))
 }
 
 /// A job's state.
@@ -826,7 +826,7 @@ mod tests {
     fn an_upload_has_a_name_the_file_routes_refuse() {
         let id = Uuid::now_v7();
         let uri = upload_uri(id);
-        let path = uri.strip_prefix("local://").unwrap();
+        let path = crate::file::address::key_of(&uri).unwrap();
         assert!(is_upload_name(path));
         assert!(is_upload_name(&path.to_ascii_uppercase()));
         assert!(!crate::routes::file::is_original_upload_path(path));

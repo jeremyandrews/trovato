@@ -792,14 +792,44 @@ impl TileRow {
         Ok(())
     }
 
-    /// What every write of an item's fields does beside: the references they
-    /// hold.
+    /// What every write of an item's fields does beside: the files they use
+    /// get a media item each ([`crate::content::media::adopt_files`]), and
+    /// the references they hold are written. No statement more for a tile
+    /// whose values name no file by address and hold no id.
     async fn apply_fields(
         &self,
         conn: &mut PgConnection,
         tile: Uuid,
         was: Option<&Self>,
     ) -> Result<()> {
+        let named = crate::file::address::Named::in_value(&self.fields);
+        let may_hold_ids = self.fields.as_object().is_some_and(|map| {
+            map.values()
+                .any(|v| !crate::content::file_refs::uuid_values(Some(v)).is_empty())
+        });
+        if !named.is_empty() || may_hold_ids {
+            let refs = crate::content::file_refs::references_of(
+                &mut *conn,
+                tile,
+                &self.item_type,
+                &self.fields,
+            )
+            .await?;
+            crate::content::media::adopt_files(
+                &mut *conn,
+                ItemRow {
+                    id: tile,
+                    item_type: &self.item_type,
+                    fields: &self.fields,
+                    menu: None,
+                },
+                &refs.ids,
+                &refs.named,
+                None,
+                None,
+            )
+            .await?;
+        }
         let row = |of: &'_ Self| -> (String, Value) { (of.item_type.clone(), of.fields.clone()) };
         let old = was.map(row);
         item_write::apply_row_effects(

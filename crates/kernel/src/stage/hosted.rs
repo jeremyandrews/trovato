@@ -303,19 +303,19 @@ pub(crate) async fn restore_rows(
         .context("failed to put a deleted item's translation back")?;
         let (id, fields) = made;
         let refs = crate::content::file_refs::extract_file_references(&fields, &definitions);
-        if !refs.ids.is_empty() || !refs.uris.is_empty() {
+        if !refs.ids.is_empty() || !refs.named.is_empty() {
             let row = crate::content::item_write::ItemRow {
                 id,
                 item_type,
                 fields: &fields,
                 menu: None,
             };
-            crate::content::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None)
+            crate::content::media::adopt_files(conn, row, &refs.ids, &refs.named, None, None)
                 .await?;
         }
         ids.push(id);
     }
-    crate::content::references::rewrite(conn, &ids, false).await
+    crate::content::references::rewrite(conn, &ids, false, false).await
 }
 
 /// Refuse to put back `kept` when a row of one is there again, or when the site
@@ -469,7 +469,7 @@ pub(crate) async fn restore(
             .and_then(|r| r.get("fields"))
             .unwrap_or(&nothing);
         let refs = crate::content::file_refs::extract_file_references(fields, &definitions);
-        if refs.ids.is_empty() && refs.uris.is_empty() {
+        if refs.ids.is_empty() && refs.named.is_empty() {
             continue;
         }
         crate::content::media::adopt_files(
@@ -481,14 +481,14 @@ pub(crate) async fn restore(
                 menu: None,
             },
             &refs.ids,
-            &refs.uris,
+            &refs.named,
             None,
             None,
         )
         .await?;
     }
     let ids: Vec<Uuid> = kept.iter().filter_map(|k| uuid_at(k, "id")).collect();
-    crate::content::references::rewrite(conn, &ids, false).await
+    crate::content::references::rewrite(conn, &ids, false, false).await
 }
 
 /// Take account `user` out of the translations an undo keeps: `replacement` is

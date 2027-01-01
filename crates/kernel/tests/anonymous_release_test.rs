@@ -154,7 +154,7 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             menu: None,
         },
         &[file],
-        &[],
+        &trovato_kernel::file::address::Named::default(),
         None,
         None,
     )

@@ -599,7 +599,7 @@ async fn browse_media(
             let thumbnail_url = if f.filemime.starts_with("image/") {
                 crate::services::image_style::derivative_url(
                     "thumbnail",
-                    f.uri.strip_prefix("local://").unwrap_or(&f.uri),
+                    crate::file::address::key_or_uri(&f.uri),
                 )
             } else {
                 None

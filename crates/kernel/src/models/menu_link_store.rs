@@ -1006,9 +1006,12 @@ async fn keep_under(conn: &mut PgConnection, tenant: Uuid, ids: &[Uuid]) -> Resu
 
 /// Write the references of the links `ids` by their `link` and `parent` fields,
 /// as [`crate::content::references`] writes them one at a time: the items they
-/// name, and the media item whose file an address is.
+/// name, and the media item whose file an address is. One statement for links
+/// whose address holds no file address; a link that may name a file
+/// (`/files/...`, `local://...`) has it read by the one rule for addresses
+/// ([`crate::file::address`]) and its row written by a second.
 pub(crate) async fn write_references(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    sqlx::query(
+    let addressed: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "WITH links AS MATERIALIZED ( \
              SELECT i.id, i.tenant_id, i.stage_id, i.fields->'link'->>'uri' AS uri, \
                     i.stage_id = $2 AND i.status = 1 AS published, \
@@ -1022,31 +1025,60 @@ pub(crate) async fn write_references(conn: &mut PgConnection, ids: &[Uuid]) -> R
                     l.tenant_id \
              FROM links l CROSS JOIN LATERAL \
                   (VALUES ('link', l.target), ('parent', l.parent)) AS held(field, target_id) \
-             JOIN item t ON t.id = held.target_id AND t.tenant_id = l.tenant_id AND t.id <> l.id \
-           UNION \
-             SELECT t.id, l.id, 'link', l.stage_id, l.published, l.tenant_id \
-             FROM links l CROSS JOIN LATERAL \
-                  regexp_matches(l.uri, '(?:local://|/files/)([A-Za-z0-9/_.~-]+)', 'g') AS path \
-             JOIN file_managed f ON f.tenant_id = l.tenant_id \
-                  AND (f.uri = 'local://' || path[1] OR f.public_path = '/files/' || path[1]) \
-             JOIN item t ON t.id = f.media_id AND t.tenant_id = l.tenant_id \
-             WHERE left(path[1], 1) <> '/' AND strpos(path[1], '..') = 0), \
+             JOIN item t ON t.id = held.target_id AND t.tenant_id = l.tenant_id AND t.id <> l.id), \
          gone AS ( \
              DELETE FROM item_reference r USING links l \
              WHERE r.source_id = l.id AND r.stage_id = l.stage_id AND r.field IN ('link', 'parent') \
                AND NOT EXISTS (SELECT 1 FROM wanted w WHERE w.source_id = r.source_id \
-                               AND w.field = r.field AND w.target_id = r.target_id)) \
-         INSERT INTO item_reference (target_id, source_id, field, stage_id, \
-                                     source_live_published, tenant_id) \
-         SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
-         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
-             SET source_live_published = EXCLUDED.source_live_published",
+                               AND w.field = r.field AND w.target_id = r.target_id)), \
+         put AS ( \
+             INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
+             ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
+                 SET source_live_published = EXCLUDED.source_live_published) \
+         SELECT l.id, l.tenant_id, l.uri FROM links l \
+         WHERE strpos(l.uri, $3) > 0 OR strpos(l.uri, $4) > 0 ORDER BY l.id",
     )
     .bind(ids)
     .bind(LIVE_STAGE_ID)
-    .execute(conn)
+    .bind(crate::file::address::FILES_PATH)
+    .bind(crate::file::address::KEY_SCHEME)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to write the links' references")?;
+    if addressed.is_empty() {
+        return Ok(());
+    }
+    let (mut links, mut files) = (Vec::new(), Vec::new());
+    for (id, site, uri) in &addressed {
+        let named = crate::file::address::Named::in_text(uri);
+        for (file, _) in crate::file::address::resolve(&mut *conn, *site, &named)
+            .await?
+            .into_values()
+        {
+            links.push(*id);
+            files.push(file);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                     source_live_published, tenant_id) \
+         SELECT DISTINCT t.id, l.id, 'link', l.stage_id, l.stage_id = $3 AND l.status = 1, \
+                l.tenant_id \
+         FROM unnest($1::uuid[], $2::uuid[]) AS v(link, file) \
+         JOIN item l ON l.id = v.link \
+         JOIN file_managed f ON f.id = v.file AND f.tenant_id = l.tenant_id \
+         JOIN item t ON t.id = f.media_id AND t.tenant_id = l.tenant_id AND t.id <> l.id \
+         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
+             SET source_live_published = EXCLUDED.source_live_published",
+    )
+    .bind(&links)
+    .bind(&files)
+    .bind(LIVE_STAGE_ID)
+    .execute(&mut *conn)
+    .await
+    .context("failed to write the links' file references")?;
     Ok(())
 }
 

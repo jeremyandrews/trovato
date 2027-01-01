@@ -142,7 +142,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         Some(prefix) => format!("{prefix}/{path}"),
         None => path.to_string(),
     };
-    let mut uri = format!("local://{key}");
+    let mut uri = crate::file::address::uri_of(&key);
     let mut public_path = prefix
         .is_some()
         .then(|| crate::file::prefix::public_path_of(path));
@@ -162,7 +162,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     if stored.is_none() {
         refuse_other_site(run, SiteTable::File, r.id).await?;
     }
-    let legacy_uri = format!("local://{path}");
+    let legacy_uri = crate::file::address::uri_of(path);
     if let Some(stored) = &stored
         && stored.uri != uri
     {

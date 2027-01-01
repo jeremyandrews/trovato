@@ -51,7 +51,7 @@ pub fn split_prefix(key: &str) -> (&str, &str) {
 /// The address a file whose storage key is `key` would be served at by key:
 /// `/files/{key}`, the form `file_managed.public_path` holds.
 pub fn public_path_of(key: &str) -> String {
-    format!("/files/{key}")
+    crate::file::address::stored_public_path(key)
 }
 
 /// Whether `path` is a public path this kernel would store: `/files/`
@@ -61,7 +61,7 @@ pub fn public_path_of(key: &str) -> String {
 /// backslash or NUL, no derivative tree (`styles/`, `{site}/styles/`), no
 /// `data-export/` or site static tree, and no working file name.
 pub fn is_public_path(path: &str) -> bool {
-    path.strip_prefix("/files/")
+    crate::file::address::name_of_public_path(path)
         .is_some_and(|rest| crate::routes::file::is_requested_original(rest, true))
 }
 
@@ -73,13 +73,8 @@ pub fn is_public_path(path: &str) -> bool {
 /// empty, `.` or `..`, a backslash or NUL, or a key in a site's own
 /// derivative or static file tree.
 pub fn rebase_key(uri: &str, tenant: Option<Uuid>) -> Option<String> {
-    let key = uri.strip_prefix("local://")?;
-    if key.contains('\\')
-        || key.contains('\0')
-        || !key
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
-    {
+    let key = crate::file::address::key_of(uri)?;
+    if !crate::file::address::is_valid_key(key) {
         return None;
     }
     let (_, rest) = split_prefix(key);
@@ -90,8 +85,8 @@ pub fn rebase_key(uri: &str, tenant: Option<Uuid>) -> Option<String> {
         return None;
     }
     Some(match tenant.filter(|t| *t != DEFAULT_TENANT_ID) {
-        Some(site) => format!("local://{}/{rest}", site.simple()),
-        None => format!("local://{rest}"),
+        Some(site) => crate::file::address::uri_of(&format!("{}/{rest}", site.simple())),
+        None => crate::file::address::uri_of(rest),
     })
 }
 

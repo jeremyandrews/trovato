@@ -710,7 +710,7 @@ impl Comment {
             .await
             .context("failed to write the revision of erased comments")?;
             // The media an erased comment showed is no longer shown by it.
-            crate::content::references::rewrite(conn, &kept, false).await?;
+            crate::content::references::rewrite(conn, &kept, false, false).await?;
         }
         sqlx::query("DELETE FROM item WHERE author_id=$1 AND kind=1")
             .bind(author)

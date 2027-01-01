@@ -146,13 +146,12 @@ impl ImageSet {
     /// The address of `path`'s derivative `width` wide in `format`.
     pub fn url(&self, path: &str, width: u32, format: Format) -> String {
         let effects = self.effects(width, format);
-        format!(
-            "/files/styles/{}/{}",
-            image_style::segment(
+        crate::file::address::derivative_address(
+            &image_style::segment(
                 &self.style_name(width, format),
-                &image_style::version(&effects)
+                &image_style::version(&effects),
             ),
-            image_style::encode_path(path)
+            path,
         )
     }
 
@@ -606,11 +605,8 @@ pub fn responsive_image(
             // (`2026/12/photo.jpg`, the filter's older input) is one as it
             // is. Any other address, on this site or another, is drawn as it
             // is, never rewritten under `/files/styles/`.
-            let path = if let Some(rest) = url.strip_prefix("/files/") {
-                let rest = rest.split(['?', '#']).next().unwrap_or_default();
-                urlencoding::decode(rest)
-                    .ok()
-                    .map(std::borrow::Cow::into_owned)
+            let path = if url.starts_with(crate::file::address::FILES_PATH) {
+                crate::file::address::read_files_url(url)
             } else if url.starts_with('/') || url.contains("://") {
                 None
             } else {
@@ -634,7 +630,7 @@ pub fn responsive_image(
         image_style::serving()
             && crate::plugin::site_plugins::active_here(crate::plugin::names::IMAGE_STYLES)
             && crate::routes::file::is_original_upload_path(f.path)
-            && !f.path.contains("..")
+            && crate::file::address::is_valid_name(f.path)
     });
     let Some(file) = file else {
         if url.is_empty() {

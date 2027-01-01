@@ -642,7 +642,7 @@ pub async fn seed(
                     menu: None,
                 },
                 &refs.ids,
-                &refs.uris,
+                &refs.named,
                 Some(state.files().storage().as_ref()),
                 None,
             )

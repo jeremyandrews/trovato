@@ -1053,7 +1053,7 @@ async fn publish_revisions(
                 menu: None,
             },
             &refs.ids,
-            &refs.uris,
+            &refs.named,
             None,
             None,
         )

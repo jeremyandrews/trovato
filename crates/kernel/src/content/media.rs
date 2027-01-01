@@ -488,7 +488,7 @@ impl Adoption<'_> {
         item: ItemRow<'_>,
         refs: &crate::content::file_refs::FileReferences,
     ) -> Result<Vec<Uuid>> {
-        adopt_files(conn, item, &refs.ids, &refs.uris, self.storage, self.media).await
+        adopt_files(conn, item, &refs.ids, &refs.named, self.storage, self.media).await
     }
 }
 
@@ -860,9 +860,10 @@ pub async fn may_use_page(
 /// written and before its side effects
 /// ([`crate::content::item_write::apply_row_effects`]), which index the use.
 ///
-/// `file_ids` are the `File` values of the write and `file_uris` the storage
+/// `file_ids` are the `File` values of the write and `named` the file
 /// addresses its texts embed (what `file_refs::extract_file_references`
-/// found), and `media` the `settings.media` of the item's type when it is a
+/// found), each naming the longest of its candidates that is a file of the
+/// item's site ([`crate::file::address`]), and `media` the `settings.media` of the item's type when it is a
 /// media type. A file another site holds, or that a media item owns already, is
 /// left as it is: a file is owned once. On a media item, the files of its own
 /// source field become its own, and one another media item owns already refuses
@@ -904,13 +905,14 @@ pub async fn adopt_files(
     conn: &mut PgConnection,
     item: ItemRow<'_>,
     file_ids: &[Uuid],
-    file_uris: &[String],
+    named: &crate::file::address::Named,
     storage: Option<&dyn FileStorage>,
     media: Option<&MediaTypeSettings>,
 ) -> Result<Vec<Uuid>> {
-    if file_ids.is_empty() && file_uris.is_empty() {
+    if file_ids.is_empty() && named.is_empty() {
         return Ok(Vec::new());
     }
+    let addresses = named.params();
     // Locked, so a concurrent write of the same file waits here and then
     // finds it owned.
     //
@@ -920,16 +922,18 @@ pub async fn adopt_files(
     // they had then. An item without revisions is written again whenever it has
     // no reference to a file it names.
     let found: Vec<UsedFile> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH unowned AS MATERIALIZED ( \
+        "WITH used AS MATERIALIZED ( \
+             SELECT array_cat($2::uuid[], ARRAY(SELECT r.file_id FROM {resolved} r)) AS ids), \
+         unowned AS MATERIALIZED ( \
              SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
              FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-             WHERE (f.id = ANY($2) OR f.uri = ANY($3) OR f.public_path = ANY($4)) AND f.media_id IS NULL \
+             WHERE f.id = ANY((SELECT ids FROM used)) AND f.media_id IS NULL \
              ORDER BY f.id FOR NO KEY UPDATE OF f) \
          SELECT u.*, FALSE AS lost FROM unowned u \
          UNION ALL \
          SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri, TRUE \
          FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-         WHERE (f.id = ANY($2) OR f.uri = ANY($3) OR f.public_path = ANY($4)) \
+         WHERE f.id = ANY((SELECT ids FROM used)) \
            AND f.media_id IS DISTINCT FROM i.id \
            AND NOT EXISTS (SELECT 1 FROM unowned u WHERE u.id = f.id) \
            AND NOT EXISTS (SELECT 1 FROM item_reference r \
@@ -939,11 +943,18 @@ pub async fn adopt_files(
                            AND v.id <> i.current_revision_id AND {named})) \
          ORDER BY lost, id",
         named = crate::content::references::names_file("v", "f"),
+        resolved = crate::file::address::resolved_sql(
+            "(SELECT tenant_id FROM item WHERE id = $1)",
+            "$3",
+            "$4",
+            "$5"
+        ),
     )))
     .bind(item.id)
     .bind(file_ids)
-    .bind(file_uris)
-    .bind(crate::content::file_refs::public_addresses(file_uris))
+    .bind(&addresses.place)
+    .bind(&addresses.name)
+    .bind(&addresses.nfc)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the files the item uses")?;
@@ -997,7 +1008,7 @@ pub async fn adopt_files(
     }
     if unowned.is_empty() {
         if lost {
-            crate::content::references::rewrite(conn, &[item.id], false).await?;
+            crate::content::references::rewrite(conn, &[item.id], false, false).await?;
         }
         return Ok(Vec::new());
     }
@@ -1022,7 +1033,7 @@ pub async fn adopt_files(
     let others: Vec<&ManagedFile> = unowned.iter().filter(|f| !own.contains(&f.id)).collect();
     if others.is_empty() {
         if lost {
-            crate::content::references::rewrite(conn, &[item.id], false).await?;
+            crate::content::references::rewrite(conn, &[item.id], false, false).await?;
         }
         return Ok(Vec::new());
     }
@@ -1101,7 +1112,7 @@ pub async fn adopt_files(
     }
     if !made.is_empty() {
         debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
-        crate::content::references::rewrite(conn, &[item.id], false).await?;
+        crate::content::references::rewrite(conn, &[item.id], false, false).await?;
     }
     Ok(made)
 }

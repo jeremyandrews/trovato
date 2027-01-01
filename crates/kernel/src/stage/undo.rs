@@ -1089,7 +1089,7 @@ async fn restore_item_row(
         menu: None,
     };
     let refs = crate::content::file_refs::references_of(conn, id, &item_type, &fields).await?;
-    crate::content::media::adopt_files(conn, restored, &refs.ids, &refs.uris, None, None).await?;
+    crate::content::media::adopt_files(conn, restored, &refs.ids, &refs.named, None, None).await?;
     crate::content::item_write::apply_row_effects(
         conn,
         None,
@@ -1113,7 +1113,7 @@ async fn restore_item_row(
     if !referred.is_empty() {
         // An entry after this one may lock the original of one of these.
         super::hosted::lock_originals_of(conn, &referred).await?;
-        crate::content::references::rewrite(conn, &referred, false).await?;
+        crate::content::references::rewrite(conn, &referred, false, false).await?;
     }
     for alias in before
         .get("aliases")

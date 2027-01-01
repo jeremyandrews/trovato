@@ -789,7 +789,10 @@ pub(crate) async fn insert_tag_item(
         None,
         None,
         None,
-        None,
+        Some(crate::content::media::Adoption {
+            storage: None,
+            media: None,
+        }),
         Some(crate::models::item::Place::Category(category_id)),
     )
     .await
@@ -858,7 +861,10 @@ pub(crate) async fn edit_tag_item(
         None,
         None,
         check,
-        None,
+        Some(crate::content::media::Adoption {
+            storage: None,
+            media: None,
+        }),
         expected,
         None,
         None,

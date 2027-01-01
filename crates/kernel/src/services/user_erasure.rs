@@ -524,17 +524,18 @@ async fn remove_file_values(
         }
         last = rows.last().map(|r| (r.3, r.0));
         let ids: Vec<_> = rows.iter().map(|r| r.0).collect();
-        let refs: Vec<(uuid::Uuid, uuid::Uuid, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT i.id,used.id,used.uri FROM item i
-             CROSS JOIN LATERAL (SELECT f.id,f.uri,f.owner_id {}) used
+        // The owner's files each item may use; which of them its text names
+        // is read below, by the one rule for addresses.
+        let refs: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT i.id,used.id FROM item i
+             CROSS JOIN LATERAL (SELECT f.id,f.owner_id {}) used
              WHERE i.id=ANY($1) AND used.owner_id=$2",
-                crate::content::references::files_of("i")
-            )))
-            .bind(&ids)
-            .bind(owner)
-            .fetch_all(&mut **tx)
-            .await?;
+            crate::content::references::files_of("i")
+        )))
+        .bind(&ids)
+        .bind(owner)
+        .fetch_all(&mut **tx)
+        .await?;
         // By the site too: two sites may define a type of one name differently.
         let mut definitions = std::collections::HashMap::new();
         let mut updated = Vec::new();
@@ -546,12 +547,20 @@ async fn remove_file_values(
                     file_refs::load_field_definitions_on(tx, &of.1, site).await?,
                 );
             }
-            let (file_ids, uris) = refs
-                .iter()
-                .filter(|r| r.0 == id)
-                .map(|r| (r.1, r.2.clone()))
-                .unzip::<_, _, Vec<_>, _>();
-            file_refs::remove_erased_references(&mut fields, &definitions[&of], &file_ids, &uris);
+            let file_ids: Vec<uuid::Uuid> =
+                refs.iter().filter(|r| r.0 == id).map(|r| r.1).collect();
+            let named = crate::file::address::Named::in_value(&fields);
+            let resolved = if file_ids.is_empty() || named.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                crate::file::address::resolve(tx, site, &named).await?
+            };
+            file_refs::remove_erased_references(
+                &mut fields,
+                &definitions[&of],
+                &file_ids,
+                &resolved,
+            );
             updated.push(fields);
         }
         let changed: Vec<uuid::Uuid> = sqlx::query_scalar(
@@ -563,7 +572,7 @@ async fn remove_file_values(
         .bind(&updated)
         .fetch_all(&mut **tx)
         .await?;
-        crate::content::references::rewrite(tx, &changed, false).await?;
+        crate::content::references::rewrite(tx, &changed, false, false).await?;
     }
 }
 

@@ -916,7 +916,9 @@ enum WrittenPart {
 /// number, so a job that runs again writes the same file.
 fn part_uri(tenant: Option<Uuid>, export_id: Uuid, part: i32, extension: &str) -> String {
     let tenant = tenant.map_or_else(|| "network".to_string(), |t| t.to_string());
-    format!("local://data-export/gather/{tenant}/{export_id}/part-{part:05}.{extension}")
+    crate::file::address::uri_of(&format!(
+        "data-export/gather/{tenant}/{export_id}/part-{part:05}.{extension}"
+    ))
 }
 
 /// The URIs of the parts a `parts` column names, in order.

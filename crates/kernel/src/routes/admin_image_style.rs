@@ -221,7 +221,7 @@ async fn sample(
     .ok()?;
     let viewer = super::helpers::user_context_for(state, user).await;
     for row in rows {
-        let path = row.0.strip_prefix("local://").unwrap_or(&row.0);
+        let path = crate::file::address::key_or_uri(&row.0);
         if !crate::routes::file::is_original_upload_path(path) {
             continue;
         }
@@ -635,9 +635,9 @@ async fn render_style_form(
     context.insert("has_sample", &sample.is_some());
     // The saved style's own derivative of the sample, beside the live one.
     if let (Some(name), Some((uri, ..))) = (editing, &sample) {
-        let path = uri.strip_prefix("local://").unwrap_or(uri);
+        let path = crate::file::address::key_or_uri(uri);
         context.insert("saved_url", &image_style::derivative_url(name, path));
-        context.insert("original_url", &format!("/files/{path}"));
+        context.insert("original_url", &crate::file::address::files_address(path));
     }
     render_admin_template(state, &viewer, "admin/image-style-form.html", context).await
 }
@@ -1173,7 +1173,7 @@ async fn set_preview(
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, page_path).await;
     let alt = text.plain("A sample image", &[]);
-    let path = uri.strip_prefix("local://").unwrap_or(&uri).to_string();
+    let path = crate::file::address::key_or_uri(&uri).to_string();
     let file = image_set::PictureFile {
         path: &path,
         mime: &mime,

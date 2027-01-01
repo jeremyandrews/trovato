@@ -413,7 +413,7 @@ fn the_media_listing_takes_the_plugins_answers_in() {
                         menu: None,
                     },
                     &[up.id],
-                    &[],
+                    &trovato_kernel::file::address::Named::default(),
                     None,
                     None,
                 )

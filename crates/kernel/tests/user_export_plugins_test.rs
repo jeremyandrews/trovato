@@ -623,7 +623,7 @@ fn attachments_are_the_referenced_files_the_archive_holds() {
                     menu: None,
                 },
                 &[file],
-                &[],
+                &trovato_kernel::file::address::Named::default(),
                 None,
                 None,
             )

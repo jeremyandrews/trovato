@@ -520,7 +520,7 @@ pub(crate) async fn import_from<R: BufRead>(
     let batch = crate::content::references::REBUILD_BATCH_SIZE;
     let written = [&written_items, &written_translations];
     for chunk in written.into_iter().flat_map(|ids| ids.chunks(batch)) {
-        crate::content::references::rewrite(&mut run.tx, chunk, true)
+        crate::content::references::rewrite(&mut run.tx, chunk, true, false)
             .await
             .context("failed to write the imported items' references")?;
     }

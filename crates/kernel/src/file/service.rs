@@ -984,7 +984,7 @@ impl FileService {
         // of the site answers at it. The address of the storage key itself is
         // no public path.
         let own_address =
-            crate::file::prefix::public_path_of(uri.strip_prefix("local://").unwrap_or(&uri));
+            crate::file::prefix::public_path_of(crate::file::address::key_or_uri(&uri));
         let public_path = match place.public_path {
             Some(address) if is_new && address != own_address => {
                 self.free_address(tenant, file.id, address).await?
@@ -1128,7 +1128,7 @@ impl FileService {
         if !crate::file::prefix::is_public_path(address) {
             return Ok(None);
         }
-        let key = address.strip_prefix("/files/").unwrap_or(address);
+        let key = crate::file::address::name_of_public_path(address).unwrap_or(address);
         let held: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM file_managed WHERE tenant_id = $1 AND id <> $2 \
              AND (public_path = $3 OR uri = $4))",
@@ -1136,7 +1136,7 @@ impl FileService {
         .bind(tenant)
         .bind(id)
         .bind(address)
-        .bind(format!("local://{key}"))
+        .bind(crate::file::address::uri_of(key))
         .fetch_one(&self.pool)
         .await
         .context("failed to look up a kept address")?;
@@ -1680,7 +1680,7 @@ impl FileService {
         uri: &str,
         styles: &mut HashMap<String, Vec<String>>,
     ) -> Result<Vec<String>> {
-        let path = uri.strip_prefix("local://").unwrap_or(uri);
+        let path = crate::file::address::key_or_uri(uri);
         if !styles.contains_key("") {
             styles.insert(String::new(), self.storage.stored_styles().await?);
         }

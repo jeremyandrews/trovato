@@ -200,7 +200,7 @@ async fn copy_one(root: &Path, key: &str, dest: &dyn FileStorage) -> Result<Copi
         .context("the read task failed")?
         .context("failed to read the local file")?;
     let want = Sha256::digest(&data);
-    let uri = format!("local://{key}");
+    let uri = crate::file::address::uri_of(key);
     match dest.read(&uri).await {
         Ok(stored) if Sha256::digest(&stored) == want => return Ok(Copied::AlreadyThere),
         Ok(_) => {}

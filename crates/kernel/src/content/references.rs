@@ -145,8 +145,9 @@ const FIELD_MAX: usize = 64;
 pub(crate) struct Held {
     /// What its `RecordReference`, `Link` and `File` fields name ([`references_in`]).
     named: BTreeSet<Reference>,
-    /// `(field, storage URI)` of each file whose path a field's text embeds.
-    embedded: BTreeSet<(String, String)>,
+    /// `(field, address)` of each file address a field's text embeds, the
+    /// address as the candidates it may be ([`crate::file::address`]).
+    embedded: BTreeSet<(String, crate::file::address::Candidates)>,
     /// `(field, id)` of each uuid written anywhere in the value of a field of
     /// `named` or `embedded`: whether a use names the media item itself, not
     /// only its file ([`crate::aggregate::media_uses`]), turns on them.
@@ -160,9 +161,9 @@ impl Held {
         for (field, value) in fields.as_object().into_iter().flatten() {
             if field.chars().count() <= FIELD_MAX {
                 embedded.extend(
-                    crate::content::file_refs::extract_file_uris(value)
-                        .into_iter()
-                        .map(|uri| (field.clone(), uri)),
+                    crate::file::address::Named::in_value(value)
+                        .places()
+                        .map(|place| (field.clone(), place.clone())),
                 );
             }
         }
@@ -261,13 +262,12 @@ pub(crate) async fn write(
 ) -> Result<()> {
     let (fields, targets): (Vec<&str>, Vec<Uuid>) =
         held.named.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
-    // An embedded path names a file by its storage key or, for a file under
-    // its site's prefix, by its public path (`/files/{path}`, hosted tenancy S16).
-    let (embedded_in, uris): (Vec<&str>, Vec<&str>) = held
-        .embedded
-        .iter()
-        .map(|(f, uri)| (f.as_str(), uri.as_str()))
-        .unzip();
+    // An embedded address names the file its candidates resolve to among the
+    // source's site's files ([`crate::file::address::resolved_sql`]): by
+    // its public path (`/files/{name}`, hosted tenancy S16) or storage key.
+    let embedded_in: Vec<&str> = held.embedded.iter().map(|(f, _)| f.as_str()).collect();
+    let addresses = crate::file::address::Params::of(held.embedded.iter().map(|(_, c)| c));
+    let resolved = crate::file::address::resolved_sql("s.tenant_id", "$8", "$9", "$10");
     let public = crate::aggregate::media_uses::public_source("s");
     let named = crate::access::files::names_uuid("s.fields -> w.field", "t.id");
     let moved: Vec<(Uuid, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -288,11 +288,8 @@ pub(crate) async fn write(
                      ELSE n.target_id END AS target_id \
                  FROM unnest($3::text[], $4::uuid[]) AS n(field, target_id) \
                  UNION ALL \
-                 SELECT e.field, f.media_id \
-                 FROM unnest($7::text[], $8::text[]) AS e(field, uri) \
-                 JOIN file_managed f ON (f.uri = e.uri \
-                     OR f.public_path = '/files/' || substr(e.uri, 9)) \
-                     AND f.tenant_id = s.tenant_id \
+                 SELECT ($7::text[])[e.place], f.media_id \
+                 FROM {resolved} e JOIN file_managed f ON f.id = e.file_id \
              ) AS w(field, target_id) \
              JOIN item t ON t.id = w.target_id AND t.tenant_id = s.tenant_id \
              WHERE t.id <> s.id), \
@@ -330,7 +327,9 @@ pub(crate) async fn write(
     .bind(LIVE_STAGE_ID)
     .bind(file_fields)
     .bind(&embedded_in)
-    .bind(&uris)
+    .bind(&addresses.place)
+    .bind(&addresses.name)
+    .bind(&addresses.nfc)
     .fetch_all(&mut *conn)
     .await
     .context("failed to write the item's references")?;
@@ -435,21 +434,29 @@ pub struct RebuildReport {
 /// each stage it has an open revision on.
 struct Holder {
     id: Uuid,
+    /// Its type (its original's, for a translation).
+    item_type: String,
     /// The `File` fields of its type.
     files: Vec<String>,
-    /// The row's (`None`), then each open stage revision's, by its stage.
-    versions: Vec<(Option<Uuid>, Held)>,
+    /// The row's (`None`), then each open stage revision's, by its stage,
+    /// with the values each holds.
+    versions: Vec<(Option<Uuid>, Held, Value)>,
+    /// The files each version's values reference, when they are to be adopted
+    /// ([`rewrite`] with `adopt`), in the order of `versions`.
+    refs: Vec<crate::content::file_refs::FileReferences>,
 }
 
 /// What items `ids` hold, with the field definitions of each one's own site.
 /// The items' rows are locked first, a translation after its original
 /// (`stage::hosted`). A translation's fields are its original's, so it is read
 /// by the original's type. With `reference_types_only`, an item whose type has
-/// no field that names items and whose text embeds no file is left out.
+/// no field that names items and whose text embeds no file is left out. With
+/// `adopt`, the files each version references are read too.
 async fn holders(
     conn: &mut PgConnection,
     ids: &[Uuid],
     reference_types_only: bool,
+    adopt: bool,
 ) -> Result<Vec<Holder>> {
     let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
         "SELECT i.id, COALESCE(o.type, i.type), i.fields, i.tenant_id FROM item i \
@@ -486,7 +493,8 @@ async fn holders(
     let mut pending: HashMap<Uuid, Vec<(Uuid, Value)>> = HashMap::new();
     let revisions: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
         "SELECT p.item_id, p.stage_id, r.fields FROM stage_item_revision p \
-         JOIN item_revision r ON r.id = p.revision_id WHERE p.item_id = ANY($1)",
+         JOIN item_revision r ON r.id = p.revision_id WHERE p.item_id = ANY($1) \
+         ORDER BY p.item_id, p.stage_id",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
@@ -499,14 +507,26 @@ async fn holders(
         .into_iter()
         .map(|(id, item_type, fields, tenant)| {
             let defs = &definitions[&(*tenant, item_type.clone())];
-            let mut versions = vec![(None, Held::of(fields, defs))];
+            let mut versions = vec![(None, Held::of(fields, defs), fields.clone())];
             for (stage, fields) in pending.remove(id).unwrap_or_default() {
-                versions.push((Some(stage), Held::of(&fields, defs)));
+                versions.push((Some(stage), Held::of(&fields, defs), fields));
             }
+            let refs = if adopt {
+                versions
+                    .iter()
+                    .map(|(_, _, fields)| {
+                        crate::content::file_refs::extract_file_references(fields, defs)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Holder {
                 id: *id,
+                item_type: item_type.clone(),
                 files: file_fields(defs),
                 versions,
+                refs,
             }
         })
         .collect())
@@ -520,6 +540,13 @@ async fn holders(
 /// items and whose text embeds no file is left as it is (an import's second pass); otherwise its rows are
 /// rewritten too, so the rows of a field that no longer names items go.
 ///
+/// With `adopt`, every file a version of an item references that no media
+/// item owns is given one first ([`crate::content::media::adopt_files`], the
+/// media type's own settings for a media item), so the rows written name it:
+/// the repair of `trovato references rebuild`. The locks are taken in the
+/// order a save takes them: the item rows, then the files (`adopt_files`),
+/// then the item types' (`media_uses::lock_types`).
+///
 /// # Errors
 ///
 /// A statement's failure.
@@ -527,15 +554,46 @@ pub(crate) async fn rewrite(
     conn: &mut PgConnection,
     ids: &[Uuid],
     reference_types_only: bool,
+    adopt: bool,
 ) -> Result<()> {
-    let holders = holders(conn, ids, reference_types_only).await?;
+    let holders = holders(conn, ids, reference_types_only, adopt).await?;
+    if adopt {
+        for holder in &holders {
+            if holder
+                .refs
+                .iter()
+                .all(crate::content::file_refs::FileReferences::is_empty)
+            {
+                continue;
+            }
+            let media =
+                crate::content::media::type_settings(conn, &holder.item_type, holder.id).await?;
+            for ((_, _, fields), refs) in holder.versions.iter().zip(&holder.refs) {
+                // Boxed: `adopt_files` rewrites an item's rows through here.
+                Box::pin(crate::content::media::adopt_files(
+                    conn,
+                    crate::content::item_write::ItemRow {
+                        id: holder.id,
+                        item_type: &holder.item_type,
+                        fields,
+                        menu: None,
+                    },
+                    &refs.ids,
+                    &refs.named,
+                    None,
+                    media.as_ref(),
+                ))
+                .await?;
+            }
+        }
+    }
     if !holders.is_empty() {
         let ids: Vec<Uuid> = holders.iter().map(|h| h.id).collect();
         crate::aggregate::media_uses::lock_types(conn, &ids).await?;
     }
     for holder in holders {
         // Rows of a stage the item has no open revision on go.
-        let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _)| *s).collect();
+        let stages: Vec<Uuid> = holder.versions.iter().filter_map(|(s, _, _)| *s).collect();
         let gone: Vec<(Uuid, i64)> = sqlx::query_as(
             "WITH gone AS (DELETE FROM item_reference r USING item i \
                  WHERE r.source_id = $1 AND i.id = r.source_id \
@@ -549,38 +607,27 @@ pub(crate) async fn rewrite(
         .await
         .context("failed to delete the item's stale references")?;
         crate::aggregate::media_uses::apply_moves(conn, &gone).await?;
-        for (stage, held) in &holder.versions {
+        for (stage, held, _) in &holder.versions {
             write(conn, holder.id, *stage, held, &holder.files).await?;
         }
     }
     Ok(())
 }
 
-/// The values of the item row `item` name the file row `file`, by its id or its
-/// address, as SQL: which of the files of a media item it uses (a media item
-/// also owns the files of its earlier revisions). As `file_refs` reads them: the
-/// id in any form a uuid is written in, and the whole of the path after
-/// `local://` or `/files/`, so a path another one begins with, or ends with, is
-/// not named by it. The path is the file's storage key or, for a file a site
-/// serves at another address, its public path (hosted tenancy S16). Constant
-/// SQL.
+/// Whether the values of the item row `item` may name the file row `file`,
+/// by its id or its address, as SQL: which of the files of a media item it
+/// uses (a media item also owns the files of its earlier revisions). By the
+/// id in any form a uuid is written in; by address, as
+/// [`crate::file::address::may_name_sql`] narrows it: never false where the
+/// item's text names the file. A row it lets through whose text holds an
+/// address but names another of the media item's files is counted as used;
+/// where that matters the caller decides with
+/// [`crate::file::address::resolve`]. Constant SQL.
 pub(crate) fn names_file(item: &str, file: &str) -> String {
-    let named_at = |path: &str| {
-        format!(
-            "CASE WHEN strpos({item}.fields::text, {path}) > 0 \
-                  AND {path} ~ '^[A-Za-z0-9/_.~-]+$' \
-              THEN {item}.fields::text ~ ('(local://|/files/)' || replace({path}, '.', '\\.') \
-                                          || '([^A-Za-z0-9/_.~-]|$)') \
-              ELSE FALSE END"
-        )
-    };
-    let key = named_at(&format!("substr({file}.uri, length('local://') + 1)"));
-    let public = named_at(&format!(
-        "substr({file}.public_path, length('/files/') + 1)"
-    ));
     format!(
-        "({by_id} OR {key} OR ({file}.public_path IS NOT NULL AND {public}))",
+        "({by_id} OR {by_address})",
         by_id = crate::access::files::names_uuid(&format!("{item}.fields"), &format!("{file}.id")),
+        by_address = crate::file::address::may_name_sql(&format!("{item}.fields"), file),
     )
 }
 
@@ -608,7 +655,7 @@ pub(crate) fn files_of(item: &str) -> String {
 pub async fn refresh(pool: &PgPool, ids: &[Uuid]) -> Result<()> {
     for chunk in ids.chunks(REBUILD_BATCH_SIZE) {
         let mut tx = pool.begin().await.context("failed to start a refresh")?;
-        rewrite(&mut tx, chunk, true).await?;
+        rewrite(&mut tx, chunk, true, false).await?;
         tx.commit().await.context("failed to commit a refresh")?;
     }
     Ok(())
@@ -649,7 +696,7 @@ pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
                 .begin()
                 .await
                 .context("failed to start a rebuild batch")?;
-            rewrite(&mut tx, &ids, false).await?;
+            rewrite(&mut tx, &ids, false, true).await?;
             let written: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM item_reference WHERE source_id = ANY($1)")
                     .bind(&ids)
@@ -776,14 +823,16 @@ mod tests {
             &definitions(),
         );
         assert!(held.named.is_empty());
+        let longest: BTreeSet<(String, String)> = held
+            .embedded
+            .iter()
+            .map(|(field, place)| (field.clone(), place.names()[0].clone()))
+            .collect();
         assert_eq!(
-            held.embedded,
+            longest,
             BTreeSet::from([
-                ("blocks".to_string(), "local://b.pdf".to_string()),
-                (
-                    "field_plain".to_string(),
-                    "local://2026/12/a.png".to_string()
-                ),
+                ("blocks".to_string(), "b.pdf".to_string()),
+                ("field_plain".to_string(), "2026/12/a.png".to_string()),
             ])
         );
         assert!(held.embeds_files());

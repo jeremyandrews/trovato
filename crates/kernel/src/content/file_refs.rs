@@ -6,9 +6,12 @@
 //! - a **File field** stores the bare `file_managed.id` uuid (a string, or an
 //!   array of strings when the field's cardinality is not 1); only the item
 //!   type's field definitions say which values those are;
-//! - any string may embed the canonical `local://{path}` storage URI or the
-//!   `/files/{path}` public URL (block-editor images, rich-text `<img src>`,
-//!   page-builder content). Both forms carry the same `{path}`.
+//! - any string may embed a file's address, `local://{name}` or
+//!   `/files/{name}` (block-editor images, rich-text `<img src>`,
+//!   page-builder content), read by the one rule for file addresses
+//!   ([`crate::file::address`]): any valid name, plain, percent encoded or
+//!   with HTML entities, the longest candidate that is a stored file of the
+//!   item's site winning.
 //!
 //! [`extract_file_references`] collects both. Every item write gives the ones
 //! no media item owns an owner ([`crate::content::media::adopt_files`]), which
@@ -30,62 +33,25 @@ use sqlx::PgConnection;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
-/// Characters permitted inside a file storage path. Scanning stops at the first
-/// character outside this set — quotes, angle brackets, whitespace, JSON/HTML
-/// punctuation — which cleanly bounds a URI embedded in markup or JSON.
-fn is_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '~')
-}
+use crate::file::address::{Candidates, Named};
 
-/// Extract every `local://{path}` and `/files/{path}` reference from `s`,
-/// pushing each as a normalized `local://{path}` URI into `out`.
-fn scan_string(s: &str, out: &mut BTreeSet<String>) {
-    for (marker, keep_prefix) in [("local://", true), ("/files/", false)] {
-        let mut rest = s;
-        while let Some(pos) = rest.find(marker) {
-            let after = &rest[pos + marker.len()..];
-            let path: String = after.chars().take_while(|c| is_path_char(*c)).collect();
-            // Advance past this marker occurrence regardless of match outcome.
-            rest = &after[path.len()..];
-            if path.is_empty() || path.starts_with('/') || path.contains("..") {
-                continue;
-            }
-            if keep_prefix {
-                out.insert(format!("local://{path}"));
-            } else {
-                // `/files/{path}` public URL → the canonical storage URI.
-                out.insert(format!("local://{path}"));
-            }
-        }
-    }
-}
-
-fn walk(value: &serde_json::Value, out: &mut BTreeSet<String>) {
-    match value {
-        serde_json::Value::String(s) => scan_string(s, out),
-        serde_json::Value::Array(arr) => arr.iter().for_each(|v| walk(v, out)),
-        serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, out)),
-        _ => {}
-    }
-}
-
-/// Return the distinct set of files referenced by an item's `fields`, as
-/// normalized `local://{path}` URIs (sorted, deduplicated).
-pub(crate) fn extract_file_uris(fields: &serde_json::Value) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    walk(fields, &mut out);
-    out.into_iter().collect()
-}
-
-/// The files an item's field values reference: storage URIs found in strings,
-/// and `file_managed` ids held by File fields. Either may name a file that
-/// does not exist; resolution against `file_managed` drops those.
+/// The files an item's field values reference: the addresses its strings
+/// embed, each as the candidates it may be, and `file_managed` ids held by
+/// File fields. Either may name a file that does not exist; resolution
+/// against `file_managed` drops those.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FileReferences {
-    /// `local://{path}` URIs, sorted and deduplicated.
-    pub uris: Vec<String>,
+    /// The addresses the strings embed ([`Named::in_value`]).
+    pub named: Named,
     /// File field values, sorted and deduplicated.
     pub ids: Vec<Uuid>,
+}
+
+impl FileReferences {
+    /// Whether it references no file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.named.is_empty()
+    }
 }
 
 /// Every file `fields` references, given the item type's field definitions.
@@ -97,7 +63,7 @@ pub(crate) fn extract_file_references(
     definitions: &[FieldDefinition],
 ) -> FileReferences {
     FileReferences {
-        uris: extract_file_uris(fields),
+        named: Named::in_value(fields),
         ids: file_field_ids_in(fields, definitions),
     }
 }
@@ -323,16 +289,6 @@ pub(crate) async fn load_type_checks(
     Ok((definitions, type_rules, media, Some(kind)))
 }
 
-/// The `/files/...` addresses `uris` (the URIs a write names) are, as
-/// `file_managed.public_path` holds them: a text names a site's file by the
-/// address it is served at (hosted tenancy S16), and both the write's file
-/// check and the media items it adopts (`media::adopt_files`) match a file by it.
-pub(crate) fn public_addresses(uris: &[String]) -> Vec<String> {
-    uris.iter()
-        .map(|uri| crate::file::prefix::public_path_of(uri.strip_prefix("local://").unwrap_or(uri)))
-        .collect()
-}
-
 /// What `fields`, the values of the stored item `item` of `item_type`, reference,
 /// with the type's field definitions read on `conn` as the item's own site has
 /// them: for a writer that has not already extracted them.
@@ -347,42 +303,35 @@ pub(crate) async fn references_of(
 }
 
 /// Remove stored references to files whose bytes are being erased. Resolve
-/// bare UUIDs only in File fields. Embedded links use the same path grammar
-/// as the reference index, including its endpoint at HTML punctuation.
+/// bare UUIDs only in File fields. An address in a text is taken out when
+/// the file it names (`resolved`, what [`crate::file::address::resolve`]
+/// gave for the item's addresses) is one of `ids`: its marker and the text of
+/// the candidate that named the file, and nothing around it.
 pub(crate) fn remove_erased_references(
     fields: &mut serde_json::Value,
     definitions: &[FieldDefinition],
     ids: &[Uuid],
-    uris: &BTreeSet<String>,
+    resolved: &std::collections::HashMap<Candidates, (Uuid, String)>,
 ) {
-    fn clean(value: &mut serde_json::Value, uris: &BTreeSet<String>) {
+    fn clean(
+        value: &mut serde_json::Value,
+        ids: &[Uuid],
+        resolved: &std::collections::HashMap<Candidates, (Uuid, String)>,
+    ) {
         match value {
-            serde_json::Value::Object(map) => map.values_mut().for_each(|v| clean(v, uris)),
-            serde_json::Value::Array(array) => array.iter_mut().for_each(|v| clean(v, uris)),
+            serde_json::Value::Object(map) => {
+                map.values_mut().for_each(|v| clean(v, ids, resolved));
+            }
+            serde_json::Value::Array(array) => {
+                array.iter_mut().for_each(|v| clean(v, ids, resolved));
+            }
             serde_json::Value::String(text) => {
-                for marker in ["local://", "/files/"] {
-                    let mut pos = 0;
-                    while let Some(offset) = text[pos..].find(marker) {
-                        let start = pos + offset;
-                        let path_start = start + marker.len();
-                        let len = text[path_start..]
-                            .chars()
-                            .take_while(|c| is_path_char(*c))
-                            .count();
-                        let end = path_start + len;
-                        if uris.contains(&format!("local://{}", &text[path_start..end])) {
-                            text.replace_range(start..end, "");
-                            pos = start;
-                        } else {
-                            pos = end;
-                        }
-                    }
-                }
+                crate::file::address::remove_addresses(text, resolved, ids);
             }
             _ => {}
         }
     }
-    clean(fields, uris);
+    clean(fields, ids, resolved);
     let Some(map) = fields.as_object_mut() else {
         return;
     };
@@ -409,6 +358,17 @@ pub(crate) fn remove_erased_references(
 mod tests {
     use super::*;
 
+    /// The longest candidate of each address, as a storage URI, sorted.
+    fn uris(fields: &serde_json::Value) -> Vec<String> {
+        let mut out: Vec<String> = Named::in_value(fields)
+            .places()
+            .filter_map(|c| c.names().first().map(|n| format!("local://{n}")))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     #[test]
     fn distinct_uuids_keeps_the_first_of_each_in_order() {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
@@ -427,7 +387,7 @@ mod tests {
             "field_attachment": { "uri": "local://tenant/2026/02/abc123_report.pdf" }
         });
         assert_eq!(
-            extract_file_uris(&fields),
+            uris(&fields),
             vec!["local://tenant/2026/02/abc123_report.pdf".to_string()]
         );
     }
@@ -440,7 +400,7 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_file_uris(&fields),
+            uris(&fields),
             vec!["local://2026/02/def456_photo.jpg".to_string()]
         );
     }
@@ -458,7 +418,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            extract_file_uris(&fields),
+            uris(&fields),
             vec![
                 "local://2026/02/a_1.png".to_string(),
                 "local://2026/02/b_2.png".to_string(),
@@ -475,7 +435,7 @@ mod tests {
             "c": "local://../etc/passwd",
             "d": "/files/../secret",
         });
-        assert!(extract_file_uris(&fields).is_empty());
+        assert!(uris(&fields).is_empty());
     }
 
     #[test]
@@ -499,7 +459,7 @@ mod tests {
         let mut expected = vec![a, b];
         expected.sort();
         assert_eq!(refs.ids, expected);
-        assert!(refs.uris.is_empty());
+        assert!(refs.named.is_empty());
     }
 
     #[test]
@@ -529,8 +489,8 @@ mod tests {
 
     #[test]
     fn empty_or_scalar_fields_yield_nothing() {
-        assert!(extract_file_uris(&serde_json::json!({})).is_empty());
-        assert!(extract_file_uris(&serde_json::Value::Null).is_empty());
-        assert!(extract_file_uris(&serde_json::json!(42)).is_empty());
+        assert!(uris(&serde_json::json!({})).is_empty());
+        assert!(uris(&serde_json::Value::Null).is_empty());
+        assert!(uris(&serde_json::json!(42)).is_empty());
     }
 }

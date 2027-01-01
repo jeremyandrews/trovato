@@ -42,8 +42,7 @@ pub fn item_tag(id: Uuid) -> String {
 /// each of its derivatives': the path of its address, percent encoded, so it
 /// holds no space or comma to be read as two tags.
 pub fn file_tag(uri: &str) -> String {
-    let path = uri.strip_prefix("local://").unwrap_or(uri);
-    format!("/files/{}", crate::services::image_style::encode_path(path))
+    crate::file::address::files_address_of_uri(uri)
 }
 
 tokio::task_local! {

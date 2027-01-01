@@ -228,7 +228,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         &mut run.tx,
         item(&fields),
         &refs.ids,
-        &refs.uris,
+        &refs.named,
         Some(run.state.files().storage().as_ref()),
         None,
     )

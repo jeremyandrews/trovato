@@ -243,15 +243,13 @@ pub fn split_segment(segment: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// `path` as it is written in an address: each segment percent encoded, the
+/// `path` as it is written in an address ([`crate::file::address::encode`]):
+/// each segment percent encoded, the
 /// `/` between them kept, so a file named with a space, a comma, `#` or `?`
 /// is one address in a `srcset` and a `Location`, and the route reads the
 /// same path back.
 pub fn encode_path(path: &str) -> String {
-    path.split('/')
-        .map(|segment| urlencoding::encode(segment).into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+    crate::file::address::encode(path)
 }
 
 /// The style segment of `name` at `version`: `<name>.<version>`.
@@ -274,7 +272,7 @@ pub fn segment(name: &str, version: &str) -> String {
 pub fn placed_derivative_uri(segment: &str, original_path: &str, hosted: bool) -> String {
     match crate::file::prefix::split_prefix(original_path) {
         (site, rest) if hosted && !site.is_empty() => {
-            format!("local://{site}/styles/{segment}/{rest}")
+            crate::file::address::uri_of(&format!("{site}/styles/{segment}/{rest}"))
         }
         _ => derivative_uri(segment, original_path),
     }
@@ -284,7 +282,7 @@ pub fn placed_derivative_uri(segment: &str, original_path: &str, hosted: bool) -
 /// derivative is on a single site, and where a site's were before S16. Those
 /// are still removed with their original, never written or read again.
 pub fn derivative_uri(segment: &str, original_path: &str) -> String {
-    format!("local://styles/{segment}/{original_path}")
+    crate::file::address::uri_of(&format!("styles/{segment}/{original_path}"))
 }
 
 /// The address `original_path` is served at in the style `style_name`, or
@@ -300,12 +298,11 @@ pub fn derivative_url(style_name: &str, original_path: &str) -> Option<String> {
         return None;
     }
     Some(match resolve(style_name) {
-        Some(resolved) => format!(
-            "/files/styles/{}/{}",
-            segment(style_name, &resolved.version),
-            encode_path(original_path)
+        Some(resolved) => crate::file::address::derivative_address(
+            &segment(style_name, &resolved.version),
+            original_path,
         ),
-        None => format!("/files/styles/{style_name}/{}", encode_path(original_path)),
+        None => crate::file::address::derivative_address(style_name, original_path),
     })
 }
 

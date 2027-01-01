@@ -127,7 +127,7 @@ pub fn is_object_key(path: &str) -> bool {
 /// A new object's URI, under `tenant`'s prefix.
 fn new_object_uri(tenant: Uuid) -> String {
     let id = Uuid::now_v7().simple();
-    format!("local://{}/{OBJECT_DIR}/{id}", tenant.simple())
+    crate::file::address::uri_of(&format!("{}/{OBJECT_DIR}/{id}", tenant.simple()))
 }
 
 /// `tenant`'s file at `path`: one query, or none for a path no site can have.
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn a_stored_object_is_known_by_its_key() {
         let uri = new_object_uri(crate::models::tenant::DEFAULT_TENANT_ID);
-        assert!(is_object_key(uri.strip_prefix("local://").unwrap()));
+        assert!(is_object_key(crate::file::address::key_of(&uri).unwrap()));
         assert!(!is_object_key("2026/12/a_site-static.png"));
         assert!(!is_object_key("notes/site-static/a.png"));
     }

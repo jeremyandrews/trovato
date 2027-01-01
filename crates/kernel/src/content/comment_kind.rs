@@ -1847,7 +1847,7 @@ impl ItemService {
             None,
             None,
             None,
-            None,
+            Some(self.adoption(None)),
             Some(crate::models::item::Place::Host(host, &key)),
         )
         .await?;
@@ -2170,7 +2170,7 @@ impl ItemService {
             None,
             None,
             Some(&check),
-            None,
+            Some(self.adoption(None)),
             expected,
             None,
             None,

@@ -439,7 +439,8 @@ pub trait FileStorage: Send + Sync {
     /// Check if a file exists.
     async fn exists(&self, uri: &str) -> Result<bool>;
 
-    /// Get the public URL for a file.
+    /// Get the public URL for a file: its name percent encoded segment by
+    /// segment under the store's base URL ([`crate::file::address::under`]).
     fn public_url(&self, uri: &str) -> String;
 
     /// Get the storage scheme (e.g., "local", "s3").
@@ -471,20 +472,12 @@ pub trait FileStorage: Send + Sync {
     fn describe(&self) -> String;
 }
 
-/// Reject a storage key that could name something outside the store: a `..`
-/// or `.` component, an empty component, a leading `/`, a backslash or NUL.
+/// Reject a storage key that could name something outside the store: one
+/// that is not a valid key ([`crate::file::address::is_valid_key`]).
 fn checked_key(uri: &str) -> Result<&str> {
-    let key = uri
-        .strip_prefix("local://")
+    let key = crate::file::address::key_of(uri)
         .context("invalid storage URI, must start with local://")?;
-    if key.is_empty()
-        || key.starts_with('/')
-        || key.contains('\\')
-        || key.contains('\0')
-        || key
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-    {
+    if !crate::file::address::is_valid_key(key) {
         anyhow::bail!("directory traversal not allowed in storage URI");
     }
     Ok(key)
@@ -648,7 +641,7 @@ impl S3FileStorage {
     /// `{site}/styles`).
     async fn styles_under(&self, root: &str) -> Result<Vec<String>> {
         use object_store::ObjectStore;
-        let root = self.object_path(&format!("local://{root}"))?;
+        let root = self.object_path(&crate::file::address::uri_of(root))?;
         let listed = self.store.list_with_delimiter(Some(&root)).await?;
         Ok(listed
             .common_prefixes
@@ -664,7 +657,7 @@ impl S3FileStorage {
         if !is_style_dir_name(style) {
             anyhow::bail!("not a style directory: {style}");
         }
-        let root = self.object_path(&format!("local://{root}/{style}"))?;
+        let root = self.object_path(&crate::file::address::uri_of(&format!("{root}/{style}")))?;
         let mut listed = self.store.list(Some(&root));
         while let Some(meta) = listed.next().await {
             let meta = meta?;
@@ -805,8 +798,7 @@ impl FileStorage for S3FileStorage {
     }
 
     fn public_url(&self, uri: &str) -> String {
-        let path = uri.strip_prefix("local://").unwrap_or(uri);
-        format!("{}/{}", self.base_url.trim_end_matches('/'), path)
+        crate::file::address::under(&self.base_url, crate::file::address::key_or_uri(uri))
     }
 
     fn scheme(&self) -> &'static str {
@@ -838,7 +830,8 @@ impl FileStorage for S3FileStorage {
     }
 
     async fn check_usable(&self) -> Result<()> {
-        let uri = format!("local://.trovato-write-check-{}", uuid::Uuid::now_v7());
+        let uri =
+            crate::file::address::uri_of(&format!(".trovato-write-check-{}", uuid::Uuid::now_v7()));
         self.check_credentials().await?;
         let fail = |step: &str, e: &anyhow::Error| {
             let message = format!(
@@ -1089,8 +1082,7 @@ impl FileStorage for LocalFileStorage {
     }
 
     fn public_url(&self, uri: &str) -> String {
-        let path = uri.strip_prefix("local://").unwrap_or(uri);
-        format!("{}/{}", self.base_url.trim_end_matches('/'), path)
+        crate::file::address::under(&self.base_url, crate::file::address::key_or_uri(uri))
     }
 
     fn scheme(&self) -> &'static str {
@@ -1211,7 +1203,7 @@ mod tests {
         const REMOVERS: usize = 8;
         let mut failures = Vec::new();
         for round in 0..200 {
-            let uri = format!("local://race-{round}.json");
+            let uri = crate::file::address::uri_of(&format!("race-{round}.json"));
             storage.write(&uri, b"{}\n").await.unwrap();
             let start = std::sync::Arc::new(tokio::sync::Barrier::new(REMOVERS));
             let removers: Vec<_> = (0..REMOVERS)

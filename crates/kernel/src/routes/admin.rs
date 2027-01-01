@@ -398,7 +398,7 @@ async fn list_files(
     if state.is_plugin_enabled(crate::plugin::names::IMAGE_STYLES) && state.image_styles().is_some()
     {
         for file in &files {
-            if let Some(path) = file.uri.strip_prefix("local://")
+            if let Some(path) = crate::file::address::key_of(&file.uri)
                 && file.filemime.starts_with("image/")
                 // The versioned address: an edit to the style changes it.
                 && let Some(url) = crate::services::image_style::derivative_url("thumbnail", path)

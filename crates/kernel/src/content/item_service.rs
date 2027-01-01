@@ -972,6 +972,9 @@ struct ManagedFile {
     /// Whether the item being saved is the media item that owns it. `false`
     /// outside a save.
     held: bool,
+    /// Whether an address of the version a save continues names it (the
+    /// `before` of [`ItemService::managed_files`]). `false` outside a save.
+    named_before: bool,
     /// The type of the media item that owns it, and the words of its published
     /// translation, where the read was in a language ([`FILE_WORDS`]).
     #[sqlx(default)]
@@ -1004,7 +1007,7 @@ impl ManagedFile {
         serde_json::json!({
             "id": self.id,
             "url": public_url(&self.uri),
-            "path": self.uri.strip_prefix("local://"),
+            "path": crate::file::address::key_of(&self.uri),
             "filename": self.filename,
             "mime": self.filemime,
             "size": self.filesize,
@@ -1028,7 +1031,7 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| managed_files_sql(false));
 
 /// [`MANAGED_FILES_SQL`] with the alternative text of the media items in the
-/// language `$6` ([`FILE_WORDS`]).
+/// language `$13` ([`FILE_WORDS`]).
 static MANAGED_FILES_TRANSLATED_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| managed_files_sql(true));
 
@@ -1038,7 +1041,7 @@ fn managed_files_sql(translated: bool) -> String {
     let (words, translation) = if translated {
         (
             FILE_WORDS,
-            " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $6",
+            " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $13",
         )
     } else {
         ("", "")
@@ -1057,10 +1060,13 @@ fn managed_files_sql(translated: bool) -> String {
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
-          THEN {public} END, FALSE) AS public{words} \
+          THEN {public} END, FALSE) AS public, \
+     f.id = ANY(ARRAY(SELECT r.file_id FROM {before} r)) AS named_before{words} \
      FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id{translation} \
-     WHERE f.uri = ANY($1) OR f.id = ANY($2) \
-        OR (f.public_path = ANY($4) AND f.tenant_id = $5)"
+     WHERE f.uri = ANY($1) OR f.id = ANY(array_cat($2::uuid[], ARRAY(SELECT r.file_id FROM {named} r))) \
+        OR (f.public_path = ANY($4) AND f.tenant_id = $5)",
+        named = crate::file::address::resolved_sql("$6", "$7", "$8", "$9"),
+        before = crate::file::address::resolved_sql("$6", "$10", "$11", "$12"),
     )
 }
 
@@ -1316,7 +1322,7 @@ impl ItemService {
     /// What a model write needs to give the files its `File` values attach a
     /// media item each ([`crate::content::media::adopt_files`]), for an item
     /// whose type's media settings are `media`.
-    fn adoption<'a>(
+    pub(super) fn adoption<'a>(
         &'a self,
         media: Option<&'a crate::content::media::MediaTypeSettings>,
     ) -> crate::content::media::Adoption<'a> {
@@ -4029,7 +4035,7 @@ impl ItemService {
                 fields: &fields,
                 menu: None,
             };
-            super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
+            super::media::adopt_files(conn, row, &refs.ids, &refs.named, None, None).await?;
         }
         if decided.forward {
             return Ok(TranslationWritten {
@@ -4047,7 +4053,7 @@ impl ItemService {
                 .as_ref()
                 .is_some_and(|s| !named(&s.row.fields).is_empty())
         {
-            super::references::rewrite(conn, &[id], false).await?;
+            super::references::rewrite(conn, &[id], false, false).await?;
         }
         Self::queue_translated_page(conn, write.item_id).await?;
 
@@ -4292,7 +4298,7 @@ impl ItemService {
                 if let Some(stored) = &stored {
                     let own = named(stored);
                     had.ids.extend(own.ids);
-                    had.uris.extend(own.uris);
+                    had.named.extend(own.named);
                 }
                 self.authorize_new_file_references(Some((item.id, &had)), &named(saved), user)
                     .await?;
@@ -6138,30 +6144,25 @@ impl ItemService {
         refs: &FileReferences,
         user: &UserContext,
     ) -> Result<()> {
-        if user.is_admin() || (refs.uris.is_empty() && refs.ids.is_empty()) {
+        if user.is_admin() || (refs.named.is_empty() && refs.ids.is_empty()) {
             return Ok(());
         }
         // A file of another site is a file that does not exist here: it is
         // neither refused nor attached (`media::adopt_files` skips it),
-        // so a write answers the same whichever site owns the file.
-        // A text names a site's file by its public path as well as by its
-        // storage key, as `sync_item_file_references` reads it, so a file
-        // named either way is decided here.
-        let addresses = file_refs::public_addresses(&refs.uris);
-        let stored_addresses = stored.map(|(_, refs)| file_refs::public_addresses(&refs.uris));
+        // so a write answers the same whichever site owns the file. A text
+        // names a file of the writer's site by the one rule for addresses
+        // (`crate::file::address`), as the reference index reads it, so a
+        // file named either way is decided here.
+        let before = stored.map(|(_, refs)| &refs.named);
         let has = |f: &ManagedFile| {
-            f.held
-                || stored
-                    .is_some_and(|(_, refs)| refs.ids.contains(&f.id) || refs.uris.contains(&f.uri))
-                || f.public_path
-                    .as_ref()
-                    .is_some_and(|p| stored_addresses.as_ref().is_some_and(|a| a.contains(p)))
+            f.held || f.named_before || stored.is_some_and(|(_, refs)| refs.ids.contains(&f.id))
         };
         let new: Vec<ManagedFile> = self
             .managed_files(
-                &refs.uris,
+                &[],
                 &refs.ids,
-                &addresses,
+                &[],
+                Some((&refs.named, before)),
                 stored.map(|(id, _)| id),
                 None,
             )
@@ -6181,7 +6182,9 @@ impl ItemService {
     }
 
     /// The managed files named by `uris` or `ids`, or that the request's site
-    /// serves at one of `addresses` (`/files/...` public paths), each with its
+    /// serves at one of `addresses` (`/files/...` public paths), or that the
+    /// addresses of `named` name among the files of the writer's site (with,
+    /// for each file, whether the addresses of its `before` do), each with its
     /// owner and what `saving`, the item being saved, already has, in one
     /// query.
     async fn managed_files(
@@ -6189,6 +6192,10 @@ impl ItemService {
         uris: &[String],
         ids: &[Uuid],
         addresses: &[String],
+        named: Option<(
+            &crate::file::address::Named,
+            Option<&crate::file::address::Named>,
+        )>,
         saving: Option<Uuid>,
         language: Option<&str>,
     ) -> Result<Vec<ManagedFile>> {
@@ -6196,12 +6203,22 @@ impl ItemService {
             Some(_) => &MANAGED_FILES_TRANSLATED_SQL,
             None => &MANAGED_FILES_SQL,
         };
+        let (now, before) = named.map_or_else(Default::default, |(now, before)| {
+            (now.params(), before.map(|b| b.params()).unwrap_or_default())
+        });
         let query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
             .bind(addresses)
-            .bind(crate::tenant_scope::tenant());
+            .bind(crate::tenant_scope::tenant())
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(now.place)
+            .bind(now.name)
+            .bind(now.nfc)
+            .bind(before.place)
+            .bind(before.name)
+            .bind(before.nfc);
         let query = match language {
             Some(language) => query.bind(language),
             None => query,
@@ -6367,27 +6384,42 @@ impl ItemService {
     /// other file as `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self
-            .managed_files(&[uri.to_string()], &[], &[], None, None)
+            .managed_files(&[uri.to_string()], &[], &[], None, None, None)
             .await?;
         self.access_to(managed.into_iter().next(), viewer).await
     }
 
-    /// [`Self::file_access`] for the file a `/files/{path}` request names: the
-    /// file stored at `local://{path}`, or the request's site's file served at
-    /// `/files/{path}` (`file_managed.public_path`, hosted tenancy S16), the
-    /// second first. One statement either way, so a request costs what it
-    /// did. [`FileAccess::Allowed`] carries the storage key to read.
+    /// [`Self::file_access`] for the file a `/files/{path}` request names
+    /// (`path` the name, decoded by [`crate::file::address::read_request_path`]):
+    /// the request's site's file served at `/files/{path}`
+    /// (`file_managed.public_path`, hosted tenancy S16), else the file stored at
+    /// `local://{path}`; and when neither is, the one file of the site whose
+    /// name is `path` once both are NFC normalized, as the reference index
+    /// reads a text ([`crate::file::address`]). One statement for a file found
+    /// exactly, so a request costs what it did. [`FileAccess::Allowed`]
+    /// carries the storage key to read.
     pub async fn file_access_at(&self, path: &str, viewer: &UserContext) -> Result<FileAccess> {
-        let address = crate::file::prefix::public_path_of(path);
+        let address = crate::file::address::stored_public_path(path);
         let mut files = self
             .managed_files(
-                &[format!("local://{path}")],
+                &[crate::file::address::uri_of(path)],
                 &[],
                 std::slice::from_ref(&address),
                 None,
                 None,
+                None,
             )
             .await?;
+        if files.is_empty() {
+            let mut conn = self.inner.pool.acquire().await?;
+            let site = crate::tenant_scope::write_tenant();
+            if let Some(id) = crate::file::address::resolve_name(&mut conn, site, path).await? {
+                drop(conn);
+                files = self
+                    .managed_files(&[], &[id], &[], None, None, None)
+                    .await?;
+            }
+        }
         // The site's own file at that address answers before any file whose
         // storage key it is.
         let at = files
@@ -6457,7 +6489,9 @@ impl ItemService {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_files(&[], ids, &[], None, language).await?;
+        let files = self
+            .managed_files(&[], ids, &[], None, None, language)
+            .await?;
         let servable = self.servable_files(&files, viewer).await?;
         Ok(files
             .iter()

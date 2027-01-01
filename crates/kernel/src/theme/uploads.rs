@@ -245,9 +245,7 @@ impl ThemeImage {
     /// Its address on the site's own host, whatever public address the file
     /// store has: a theme image is never linked on another origin.
     pub fn src(&self) -> String {
-        let path = self.uri.strip_prefix("local://").unwrap_or(&self.uri);
-        let encoded: Vec<_> = path.split('/').map(urlencoding::encode).collect();
-        format!("/files/{}", encoded.join("/"))
+        crate::file::address::files_address_of_uri(&self.uri)
     }
 
     fn printed(&self) -> Value {
@@ -1030,7 +1028,7 @@ async fn create_media(
         log: Some("Uploaded for the site's theme".to_string()),
     };
     let refs = FileReferences {
-        uris: Vec::new(),
+        named: crate::file::address::Named::default(),
         ids: vec![file],
     };
     let adoption = Adoption {

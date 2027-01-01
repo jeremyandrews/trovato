@@ -418,41 +418,49 @@ async fn get_file_info(
     }
 }
 
-/// Whether `/files/{path}` (the path after `/files/`, its leading slashes
-/// trimmed) is one the original file route answers on an install that is
-/// `hosted` or not: no traversal or path injection (axum's `Path` extractor
-/// URL-decodes, so `%2e%2e` is `..` here), and an original upload's path
+/// Whether `/files/{path}` (`path` the name after `/files/`, decoded) is one
+/// the original file route answers on an install that is `hosted` or not: a
+/// valid name ([`crate::file::address::is_valid_name`]: no `..` or `.`
+/// segment, leading `/`, NUL, control character or `\`), and an original
+/// upload's path
 /// ([`is_served_original_path`]). A public path a file is given is held to
 /// the same rule ([`crate::file::prefix::is_public_path`]), so every address
 /// stored is one this route reaches.
 pub(crate) fn is_requested_original(path: &str, hosted: bool) -> bool {
-    !(path.is_empty()
-        || path.contains("..")
-        || path.contains('\0')
-        || path.contains('\\')
-        || path.starts_with('/'))
-        && is_served_original_path(path, hosted)
+    crate::file::address::is_valid_name(path) && is_served_original_path(path, hosted)
 }
 
 /// Serve an uploaded file from the uploads directory.
 ///
 /// GET /files/{*path}
 ///
-/// Path segments map to the storage URI after the `local://` prefix.
-/// Rejects directory traversal attempts.
+/// The path after `/files/`, as the request line holds it, is read by the
+/// one rule for file addresses ([`crate::file::address::read_request_path`]):
+/// decoded once, and a name no file can have (a `..` segment however it is
+/// spelled, a leading `/`, NUL, `\`) answers 404, as a path that is not UTF-8
+/// once decoded names only a file stored under that literal name.
 async fn serve_uploaded_file(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
-    Path(path): Path<String>,
+    request_uri: axum::http::Uri,
 ) -> Response {
-    let path = path.trim_start_matches('/');
+    let raw = request_uri.path();
+    let raw = raw
+        .find(crate::file::address::FILES_PATH)
+        .map_or(raw, |at| {
+            &raw[at + crate::file::address::FILES_PATH.len()..]
+        });
+    let Some(path) = crate::file::address::read_request_path(raw) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path = path.as_str();
 
     if !is_requested_original(path, state.files().hosted()) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let mut uri = format!("local://{path}");
+    let mut uri = crate::file::address::uri_of(path);
 
     // FR-8 Story 3.5 — enforce access before streaming bytes (any-referencing
     // policy, D-29). A denied or unresolvable file returns 404, matching this

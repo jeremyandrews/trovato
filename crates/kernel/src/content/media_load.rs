@@ -155,7 +155,7 @@ impl MediaRow {
     fn entry(self, public_url: &impl Fn(&str) -> String) -> Option<Value> {
         let source = self.source.as_deref().unwrap_or_default();
         let (url, path) = match &self.uri {
-            Some(uri) => (public_url(uri), uri.strip_prefix("local://")),
+            Some(uri) => (public_url(uri), crate::file::address::key_of(uri)),
             None => {
                 let address = self.held.as_ref()?.get("uri")?.as_str()?;
                 if !crate::content::field_value::is_valid_link_uri(address) {

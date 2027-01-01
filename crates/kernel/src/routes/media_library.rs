@@ -606,13 +606,12 @@ impl Pictures {
             return None;
         }
         let styled = image_style::Format::of_mime(&file.filemime).is_some();
-        file.uri
-            .strip_prefix("local://")
+        crate::file::address::key_of(&file.uri)
             .filter(|path| styled && !path.is_empty())
             .zip(self.thumbnail.as_deref())
             // The versioned address: an edit to the style changes it.
             .map(|(path, segment)| {
-                format!("/files/styles/{segment}/{}", image_style::encode_path(path))
+                crate::file::address::derivative_address(segment, path)
             })
             .or_else(|| Some(original()))
     }

@@ -595,7 +595,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             menu: None,
         },
         &refs.ids,
-        &refs.uris,
+        &refs.named,
         Some(run.state.files().storage().as_ref()),
         media.as_ref(),
     )
@@ -729,7 +729,7 @@ async fn import_pending_revision(
             menu: None,
         },
         &refs.ids,
-        &refs.uris,
+        &refs.named,
         Some(run.state.files().storage().as_ref()),
         None,
     )

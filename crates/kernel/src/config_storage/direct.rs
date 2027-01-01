@@ -543,7 +543,7 @@ impl DirectConfigStorage {
         let address = file.public_path.clone().or_else(|| {
             file.uri
                 .as_deref()
-                .and_then(|uri| uri.strip_prefix("local://"))
+                .and_then(|uri| crate::file::address::key_of(uri))
                 .map(crate::file::prefix::public_path_of)
         });
         let place = crate::file::KeptPlace {
@@ -1870,14 +1870,14 @@ impl DirectConfigStorage {
                 menu: None,
             },
             &refs.ids,
-            &refs.uris,
+            &refs.named,
             self.files.as_ref().map(|files| files.storage().as_ref()),
             media.as_ref(),
         )
         .await?;
         // The media items take the words the set's files came with.
         // A media item says its own, in the set or none.
-        let words = if media.is_none() && !(refs.ids.is_empty() && refs.uris.is_empty()) {
+        let words = if media.is_none() && !refs.is_empty() {
             self.file_alts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1888,14 +1888,25 @@ impl DirectConfigStorage {
         if !words.is_empty() {
             let described: Vec<Uuid> = words.keys().copied().collect();
             // Attached, or in a text by its address.
-            let used: Vec<Uuid> = sqlx::query_scalar(
+            let addresses = refs.named.params();
+            let used: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT f.id FROM file_managed f JOIN item i ON i.id = $1 AND i.tenant_id = f.tenant_id \
-                 WHERE f.id = ANY($2) AND (f.id = ANY($3) OR f.uri = ANY($4)) ORDER BY f.id",
-            )
+                 WHERE f.id = ANY($2) \
+                   AND f.id = ANY(array_cat($3::uuid[], ARRAY(SELECT r.file_id FROM {} r))) \
+                 ORDER BY f.id",
+                crate::file::address::resolved_sql(
+                    "(SELECT tenant_id FROM item WHERE id = $1)",
+                    "$4",
+                    "$5",
+                    "$6"
+                ),
+            )))
             .bind(item.id)
             .bind(&described)
             .bind(&refs.ids)
-            .bind(&refs.uris)
+            .bind(&addresses.place)
+            .bind(&addresses.name)
+            .bind(&addresses.nfc)
             .fetch_all(&mut *tx)
             .await
             .context("failed to read the described files the item uses")?;

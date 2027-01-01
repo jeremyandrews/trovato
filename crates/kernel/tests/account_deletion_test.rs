@@ -1228,7 +1228,7 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
                 menu: None,
             },
             &[upload.id],
-            &[],
+            &trovato_kernel::file::address::Named::default(),
             None,
             None,
         )

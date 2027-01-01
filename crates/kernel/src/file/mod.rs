@@ -2,6 +2,7 @@
 //!
 //! Provides file upload, storage, and cleanup functionality.
 
+pub mod address;
 pub mod limits;
 pub mod metadata;
 pub mod migrate;

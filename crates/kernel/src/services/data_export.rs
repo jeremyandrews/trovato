@@ -556,7 +556,10 @@ impl ArchiveWorker {
         let prefix = hex::encode(rand::random::<[u8; 32]>());
         let parts: Vec<_> = (0..length.div_ceil(cap))
             .map(|n| Part {
-                uri: format!("local://data-export/{prefix}/part-{}.zip", n + 1),
+                uri: crate::file::address::uri_of(&format!(
+                    "data-export/{prefix}/part-{}.zip",
+                    n + 1
+                )),
                 size: (length - n * cap).min(cap),
             })
             .collect();
