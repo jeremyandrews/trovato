@@ -1072,9 +1072,13 @@ Built as follows.
   choices of a filter, an include matched by it, and in the words a translation has for it.
   So it is for comments, by the same code (`gather/item_links.rs`), for everybody. A row
   shows the link to who may open the item. A filter or an order on the whole of the fields
-  reads a profile that holds such a link as one without fields. A value shaped as such a
-  link under a field that is no `Link`, as of a field made again with another type, is as
-  none on a page and in a row, for everybody.
+  reads a profile that holds such a link as one without fields. No other field holds one:
+  a write of the profile type is refused when a field that is no `Link`, and is new, of
+  another type than before or open to more than the person, has a name under which a
+  profile, a translation of one or what a stage holds of either has such a link
+  (`profile_kind::refuse_links_left`). It holds the type's row and then, for a new or
+  changed field, those of the profiles, so a save that is under way is waited for, and a
+  later one is held to the type as it then is.
 - **What is left of a deleted field** in a profile is shown to nobody and chooses nobody, by
   the same code: with the field went who may see it. It stays stored, and in the person's
   own download, and a new field of the name shows it to those that field is open to.
