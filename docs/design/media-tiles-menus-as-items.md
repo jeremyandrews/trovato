@@ -565,17 +565,18 @@ BG11a's Kind step requires.
   `/admin/content/media/add/{type}`), edit (`/admin/content/media/{id}/edit`)
   and delete use the ordinary item form built by `FormBuilder` from the media
   type, with the file upload as the source field's widget.
-- `/api/v1/media/browse` requires `access media overview` (as it requires a
-  signed in viewer with the file permission today), keeps its path and each
-  entry's keys (`id` stays the file id, an image's `url` stays the file URL)
-  and lists the media the viewer may use; it adds `media_id`, `type`, `alt`,
-  `decorative`, `thumbnail_url` and a `next` cursor, takes `after`, and
-  answers 400 for `page` above 1. It feeds the picker.
-  As built (BG15i), it still admits any signed in caller, so no editor's
-  picker stops working: a holder of `access media overview`, `edit any media`
-  or `administer media` gets every media item's file, published or not, and
-  anyone else what it listed for them before (their own uploads and the
-  media an item they may view uses).
+- `/api/v1/media/browse` keeps its path and each entry's keys (`id` stays the
+  file id, an image's `url` stays the file URL) and lists the media the viewer
+  may use; it adds `media_id`, `type`, `alt`, `decorative`, `thumbnail_url`
+  and a `next` cursor, takes `after`, and answers 400 for `page` above 1. It
+  feeds the picker. It admits any signed in caller, so no editor's picker
+  stops working (the plan had it require `access media overview`; BG15i kept
+  today's admission instead): a holder of `access media overview`, `edit any
+  media` or `administer media` gets every media item's file, published or
+  not, and anyone else what it listed for them before (their own uploads and
+  the media an item they may view uses). An entry carries its media item's
+  keys only where the caller may view that media item, so a file
+  administrator without the media permissions sees the file alone.
 
 ## The Media field and the media picker
 
@@ -1692,8 +1693,14 @@ store), BG11u (stages for non content kinds).
    `idx_item_media_author_created`, read newest or oldest first without a type.
    Any other filter is a column of the page's one statement: the sort's index
    is walked under `LIMIT 5000`, each row tested and numbered, and the page is
-   the first 51 matches, or the 5,000th row when it got that far (the
-   "continue searching" cursor). Words are `@@` against kind 5's vector with
+   its first 50 matches (a 51st says that more follow), or the 5,000th row
+   when it got that far (the "continue searching" cursor). A page is one such
+   walk: one back to the start shows the matches it found there rather than
+   walking again from the start, and a page with no match links to the pages
+   on either side through the first row it examined. "Missing alt text" lists
+   a row only to a viewer who may read its alternative text and decorative
+   mark, and "mine" with another author's name is nobody's media. Words are
+   `@@` against kind 5's vector with
    `plainto_tsquery`, tested per row the same way; no hint replaces the
    results. The author field offers, through a `datalist`, the names that
    start with what was typed and the authors the page names, so it needs no
