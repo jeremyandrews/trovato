@@ -171,6 +171,9 @@ pub(super) struct ItemServiceInner {
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
     /// cache these read paths consult (amendment α).
     field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
+    /// How often `field_access_cache` was flushed: an answer read before a flush is not
+    /// kept after it ([`ItemService::lists_translated_profiles`]).
+    field_access_flushes: std::sync::atomic::AtomicU64,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
     /// The page builder registry saved pages are validated against: the
@@ -1137,6 +1140,7 @@ impl ItemService {
                     .support_invalidation_closures()
                     .build(),
                 field_access_cache,
+                field_access_flushes: std::sync::atomic::AtomicU64::new(0),
                 metrics,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
@@ -4059,6 +4063,9 @@ impl ItemService {
             .context("the saved translation was not stored")?;
         let mut details = serde_json::json!({ "language": row.language });
         let kind = original.map_or(PROFILE_CODE, |original| original.kind);
+        if kind == PROFILE_CODE {
+            self.profile_translated();
+        }
         Self::audit_title(&mut details, kind, &row.title);
         self.audit("translate", row.item_id, Some(user), details)
             .await;
@@ -4273,6 +4280,9 @@ impl ItemService {
         let Some(item) = Item::find_by_id(&self.inner.pool, item_id).await? else {
             return Ok(());
         };
+        if item.kind == PROFILE_CODE {
+            self.profile_translated();
+        }
         let user = crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         self.translation_written(&item, &user).await
     }
@@ -7859,6 +7869,10 @@ impl ItemService {
     /// Whether a list of translations, on this site or (`everywhere`) on any, may have one
     /// of a profile, so that who sees a profile's fields matters to it. Read only when a
     /// plugin may hide a field from `user`; without one nobody is asked anything.
+    ///
+    /// Remembered with the answers about fields, and dropped with them when somebody
+    /// translates a profile ([`Self::profile_translated`]): no index tells the
+    /// translations of profiles from those of everything else, so the read looks at all.
     pub(crate) async fn lists_translated_profiles(
         &self,
         user: &UserContext,
@@ -7868,12 +7882,36 @@ impl ItemService {
             return true;
         }
         let site = (!everywhere).then(crate::tenant_scope::write_tenant);
-        super::profile_kind::any_translated(&self.inner.pool, site)
-            .await
-            .unwrap_or_else(|e| {
+        // No answer about a field has this key: theirs say of which type and field.
+        let key = (site, "any translated profile".to_string());
+        if let Some(known) = self.inner.field_access_cache.get(&key) {
+            return known;
+        }
+        let flushes = || {
+            let count = &self.inner.field_access_flushes;
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = flushes();
+        match super::profile_kind::any_translated(&self.inner.pool, site).await {
+            Ok(any) => {
+                self.inner.field_access_cache.insert(key.clone(), any);
+                if flushes() != before {
+                    self.inner.field_access_cache.invalidate(&key);
+                }
+                any
+            }
+            Err(e) => {
                 warn!(error = %e, "the translations of profiles could not be read");
                 true
-            })
+            }
+        }
+    }
+
+    /// A translation of a profile was written and committed: what was remembered of there
+    /// being none is dropped, here and on every other server.
+    fn profile_translated(&self) {
+        self.flush_field_access_cache();
+        bump(CacheKind::FieldAccess);
     }
 
     /// Whether `user` is shown, or may change (`operation`), nothing of their own profile
@@ -9166,6 +9204,8 @@ impl ItemService {
     /// and bumps. Blunt whole-cache invalidation is acceptable: config writes
     /// are rare admin actions and moka coalesces the refill.
     pub fn flush_field_access_cache(&self) {
+        let count = &self.inner.field_access_flushes;
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.field_access_cache.invalidate_all();
     }
 
