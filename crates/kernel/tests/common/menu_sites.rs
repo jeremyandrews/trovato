@@ -1,6 +1,7 @@
 //! Hosted sites with menus, and somebody at a browser on each: what the tests of the menu
-//! screens share. Included with `#[path]` by `menu_admin_items_test` and
-//! `menu_admin_statements_test`.
+//! screens share. Included with `#[path]` by `menu_admin_items_test`,
+//! `menu_admin_statements_test`, `menu_override_test` and `menu_override_sites_test`. The last
+//! two start [`APP`] themselves, with plugins.
 //!
 //! Everything runs on a scratch database of the test process, dropped when it ends.
 
@@ -380,7 +381,8 @@ pub async fn statements_of<T>(run: impl Future<Output = T>) -> (T, usize) {
 
 /// The page at `path` for `browser`, and the fewest statements of a few reads of it.
 /// The first reads fill the caches, and another process may clear them, so that is what
-/// the page itself costs. Only of a test that runs alone ([`run_alone`]).
+/// the page itself costs. Only in a test that runs with no other beside it, as each of
+/// `menu_admin_statements_test` does.
 pub async fn fewest(browser: &Browser, path: &str) -> (String, usize) {
     let (mut page, mut fewest) = (String::new(), usize::MAX);
     for _ in 0..12 {
@@ -410,6 +412,8 @@ pub async fn max_depth(tenant: Uuid, menu: &str) -> i32 {
 pub struct Browser {
     pub host: String,
     pub cookies: String,
+    /// The server asked.
+    pub on: &'static TestApp,
 }
 
 pub struct Answer {
@@ -422,6 +426,7 @@ impl Browser {
         Self {
             host: host.to_string(),
             cookies: String::new(),
+            on: app(),
         }
     }
 
@@ -445,11 +450,13 @@ impl Browser {
         Self {
             host: host.to_string(),
             cookies: extract_cookies(&response),
+            on: app(),
         }
     }
 
     pub async fn send(&self, request: axum::http::request::Builder, body: String) -> Answer {
-        let response = app()
+        let response = self
+            .on
             .request_with_cookies(
                 request
                     .header(header::HOST, &self.host)

@@ -538,6 +538,7 @@ it.
 | test_item_background, test_item_deny, test_item_grant, test_item_taps, test_item_writer: item-api fixtures. Not taught: test plugins | internal | `plugins/test_item_writer` | no | not taught: test plugin |
 | test_members: user directory and mail by id. Not taught: test plugin | internal | `plugins/test_members` | no | not taught: test plugin |
 | test_menu_entries: /user menu entries. Not taught: test plugin | internal | `plugins/test_menu_entries` | no | not taught: test plugin |
+| test_main_entries: main navigation entries. Not taught: test plugin | internal | `plugins/test_main_entries` | no | not taught: test plugin |
 | test_item_tabs: two tabs beside an item's own. Not taught: test plugin | internal | `plugins/test_item_tabs` | no | not taught: test plugin |
 | test_owned_vocabulary: clubs owning vocabularies. Not taught: test plugin | internal | `plugins/test_owned_vocabulary` | no | not taught: test plugin |
 | test_page_builder_components: plugin components and root fields. Not taught: test plugin | internal | `plugins/test_page_builder_components` | no | not taught: test plugin |

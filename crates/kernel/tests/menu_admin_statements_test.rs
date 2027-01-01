@@ -159,3 +159,69 @@ fn the_form_of_a_page_names_the_links_written_with_its_address() {
         let _ = other;
     });
 }
+
+/// What a site says of the entries of plugins is read with its links: a page costs the same
+/// with 50 overrides as with none, whether its menus are cached or read again, and whether
+/// the site has no link or a thousand. So does the page of the menu that lists them.
+#[test]
+fn overrides_of_plugin_entries_cost_no_statement() {
+    run_alone(async {
+        let set = async |tenant: Uuid, overrides: i32| {
+            sqlx::query(
+                "INSERT INTO menu (tenant_id, name, label, settings) \
+                 SELECT $1, name, name, CASE WHEN $2 = 0 THEN '{}'::jsonb ELSE \
+                        jsonb_build_object('overrides', (SELECT jsonb_object_agg('/entry-' || n, \
+                            jsonb_build_object('title', 'Entry ' || n, 'weight', n)) \
+                          FROM generate_series(1, $2) n)) END \
+                 FROM unnest(ARRAY['main', 'account']) name \
+                 ON CONFLICT (tenant_id, name) DO UPDATE SET settings = EXCLUDED.settings",
+            )
+            .bind(tenant)
+            .bind(overrides)
+            .execute(&app().db)
+            .await
+            .expect("store the overrides");
+            trovato_kernel::menu::invalidate_config_menus();
+        };
+        for links in [0, 1000] {
+            let site = seed_site("bg15vover").await;
+            sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND kind = 7")
+                .bind(site.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
+            if links > 0 {
+                site.many_links("main", links).await;
+            }
+            let (visitor, owner) = (Browser::anonymous(&site.host), site.owner().await);
+            // The fewest of a few reads, as `fewest` has it: another process may clear the caches.
+            let few = async |who: &Browser, path: &str, cold: bool| {
+                let mut few = usize::MAX;
+                for _ in 0..6 {
+                    if cold {
+                        trovato_kernel::menu::clear_local_config_menus();
+                    }
+                    let (answer, statements) = statements_of(who.get(path)).await;
+                    assert_eq!(answer.status, axum::http::StatusCode::OK);
+                    few = few.min(statements);
+                }
+                few
+            };
+            let menu = format!("{MENUS}/main");
+            let cost = async || {
+                (
+                    few(&visitor, "/", false).await,
+                    few(&visitor, "/", true).await,
+                    few(&owner, &menu, false).await,
+                )
+            };
+            set(site.tenant, 0).await;
+            let none = cost().await;
+            set(site.tenant, 50).await;
+            let fifty = cost().await;
+            println!("{links} links: (warm, cold, menu page) {none:?}, with overrides {fifty:?}");
+            assert!(none.0 > 0 && none.1 > none.0, "statements are counted");
+            assert_eq!(none, fifty, "{links} links");
+        }
+    });
+}

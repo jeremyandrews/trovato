@@ -1,0 +1,17 @@
+[package]
+name = "test_main_entries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BG15v test fixture: entries of the main navigation, one gated, one under it, one kept out of menus"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
