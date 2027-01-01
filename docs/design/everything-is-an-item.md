@@ -1062,21 +1062,29 @@ Built as follows.
   by them. When one is closed, or the gather reads something that may hold any
   field (a search, a ranking, a plugin's operator), it leaves out every profile but the
   viewer's own, and that one too while a plugin that guards fields is missing or does not
-  answer. A joined profile is reached by nobody, whatever its fields say. A list of
+  answer. A field that a limit or a plugin refuses the viewer lists no profile at all when
+  it steers, their own neither, and who administers accounts is held to that as well
+  (`ItemService::refused_profile_fields`). One who is refused any field finds only their
+  own profile by what may be any. An administrator is refused none, as for content. A joined profile is reached by nobody, whatever its fields say. A list of
   translations asks only when a profile has one.
 - **A link to an item** in a profile reads as empty wherever a gather reads the field
   without asking who may open the item: in a filter, an order, a part of the link, the
   choices of a filter, an include matched by it, and in the words a translation has for it.
   So it is for comments, by the same code (`gather/item_links.rs`), for everybody. A row
   shows the link to who may open the item. A filter or an order on the whole of the fields
-  reads a profile that holds such a link as one without fields.
+  reads a profile that holds such a link as one without fields. A value shaped as such a
+  link under a field that is no `Link`, as of a field made again with another type, is as
+  none on a page and in a row, for everybody.
 - **What is left of a deleted field** in a profile is shown to nobody and chooses nobody, by
   the same code: with the field went who may see it. It stays stored, and in the person's
   own download, and a new field of the name shows it to those that field is open to.
 - **The values a filter offers** come from the fields the viewer is shown, and those of an
   open field are read each time and never kept, so a closed field, a changed value and a
   blocked person are gone from them at once.
-- **A translation of a profile** shows a field when the profile does.
+- **A translation of a profile** shows a field when the profile does, to every viewer and
+  whoever wrote it: it is decided as the profile it translates, with the person it is about
+  and the site it is on (`ItemService::profile_rows`). So nobody sees the words of a deleted
+  field, and a limit holds for them.
 - **A kept page** names the profile it shows, and a change of the type empties the cache of
   its site, so closing a field takes it off every kept page.
 - **The audit trail and stored proposals** still keep no word of a profile, whatever its

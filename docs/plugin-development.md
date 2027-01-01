@@ -790,7 +790,8 @@ Every content and profile form goes through these taps: `item_add_{type}` and
 
 **`tap_form_alter`** receives the whole form and returns it. Plugins run in
 weight order and each receives what the previous one returned, so alterations
-compose. The form is `{form_id, action, method, elements, libraries, ...}`;
+compose. The Save button of these forms has the weight 1000: give an element a lower one to
+have it above the button. The form is `{form_id, action, method, elements, libraries, ...}`;
 `elements` is an object keyed by input name, and each element has a `type`
 (`textfield`, `textarea`, `select`, `checkbox`, `hidden`, `markup`, `input`,
 `widget`, `container`, ...), `weight`, and optional `title`, `description`,
