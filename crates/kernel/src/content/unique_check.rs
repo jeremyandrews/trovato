@@ -114,7 +114,7 @@ pub(crate) async fn changed(conn: &mut PgConnection) -> Result<bool> {
 pub(crate) fn asked_sql(own: &str, site: &str) -> String {
     format!(
         "(SELECT jsonb_object_agg(c.field, c.asked) FROM item_unique_check c \
-          WHERE c.item_type = $1 AND c.state = 'checking' \
+          WHERE c.item_type = $1 AND c.state = 'checking' AND NOT c.clearing \
             AND c.tenant_id IS NOT DISTINCT FROM CASE WHEN {own} THEN {site} END)"
     )
 }
@@ -324,7 +324,8 @@ impl UniqueCheck {
         let held = self.lock_ended(&mut tx).await?;
         if held {
             sqlx::query(
-                "UPDATE item_unique_check SET state = 'checking', clearing = TRUE, \
+                "UPDATE item_unique_check SET state = 'checking', \
+                    clearing = item_unique_claimed(tenant_id, item_type, field), \
                     at_site = NULL, at_item = NULL, walked = FALSE, checked = 0, found = '{}', \
                     started = now(), ended = NULL \
                  WHERE id = $1",
@@ -624,6 +625,10 @@ async fn clear(conn: &mut PgConnection, check: &UniqueCheck) -> Result<Step> {
             break;
         }
         site = next_site(conn, check, Some(of)).await?;
+    }
+    if site.is_none() && check.state() == State::Checking {
+        // From here on saves claim: those under way commit first, and are walked.
+        lock_type(conn, &check.item_type).await?;
     }
     let (sql, at) = match (site, check.state()) {
         (Some(site), _) => (

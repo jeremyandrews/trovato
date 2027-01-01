@@ -660,7 +660,8 @@ plugin that declares the same at each boot does neither.
   what a save changes, and refuses a value another item has claimed. What the
   walk has not reached is not looked for. A save that leaves the value alone is
   never refused, nor is a stage publish of a value nobody changed: the walk finds
-  it. With no check running a save runs no statement more.
+  it. With no check running a save runs no statement more. Claims an earlier check
+  left are deleted first; the saves claim from the moment they are gone.
 - *The end.* Nothing held twice: one transaction takes the type's row, the check
   and the exclusive lock, stores `unique` and deletes the check. Values held
   twice: the check stops, its claims are deleted in batches, and the field's page

@@ -122,7 +122,8 @@ async fn set(app: &TestApp, id: Uuid, values: Value) -> anyhow::Result<()> {
 
 /// Items 1 to `n` of `item_type`, written beside the kernel as they stood before the
 /// field was unique, `code` giving the SQL of each one's value. Their ids come before any
-/// the kernel makes, so the items other tests have on the site change no batch.
+/// the kernel makes, so the items other tests have on the site change no batch. Those of this
+/// file stay until it ends: together they are fewer than one transaction looks at (10,000).
 async fn seed(app: &TestApp, item_type: &str, n: i32, code: &str) -> Vec<Uuid> {
     let first = format!("0000{}", &Uuid::new_v4().simple().to_string()[..16]);
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -170,7 +171,9 @@ async fn import(
     app.config_storage()
         .save(&ConfigEntity::ItemType(row))
         .await?;
-    app.state.content_types().invalidate(item_type);
+    let types = app.state.content_types();
+    types.invalidate(item_type);
+    types.get_or_load(item_type).await?;
     Ok(())
 }
 
@@ -360,12 +363,12 @@ fn a_used_field_becomes_unique_in_batches_with_two_workers() {
     run_test(async {
         let app = shared_app().await;
         let t = content_type(app, "walk").await;
-        let ids = seed(app, &t, 2_500, "'code ' || n").await;
+        let ids = seed(app, &t, 2_100, "'code ' || n").await;
         ask(app, &t).await;
         assert!(!is_unique(app, &t).await, "not unique before it is checked");
 
         // Held short of the end, so what was walked can be read.
-        let held = hold(app, ids[2_499]).await;
+        let held = hold(app, ids[2_099]).await;
         for _ in 0..200 {
             tokio::join!(work(app), work(app));
             if check(app, &t).await.is_some_and(|(_, n)| n >= 2_000) {
@@ -384,9 +387,9 @@ fn a_used_field_becomes_unique_in_batches_with_two_workers() {
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert_eq!(batches, [500, 1_000, 1_000], "one transaction a batch");
+        assert_eq!(batches, [100, 1_000, 1_000], "one transaction a batch");
         assert_taken(create(app, &t, "code 1700").await, "a taken value");
-        create(app, &t, "code 2501").await.expect("a new value");
+        create(app, &t, "code 2101").await.expect("a new value");
     });
 }
 
@@ -442,9 +445,9 @@ fn cancel_removes_the_check_and_its_claims() {
     run_test(async {
         let app = shared_app().await;
         let t = content_type(app, "cancel").await;
-        let ids = seed(app, &t, 1_200, "'code ' || n").await;
+        let ids = seed(app, &t, 1_001, "'code ' || n").await;
         ask(app, &t).await;
-        let held = hold(app, ids[1_199]).await;
+        let held = hold(app, ids[1_000]).await;
         walk_to(app, &t, 1_000).await;
         assert_eq!(claims(app, &t).await.len(), 1_000);
         let cookies = signed_in(app, "bg11b-cancel").await;
@@ -471,12 +474,12 @@ fn a_save_during_the_check_claims_and_is_refused_a_claimed_value() {
         let ids = seed(
             app,
             &t,
-            1_100,
+            1_060,
             "CASE WHEN n IN (1, 2, 1050) THEN 'twice' ELSE 'code ' || n END",
         )
         .await;
         ask(app, &t).await;
-        let held = hold(app, ids[1_099]).await;
+        let held = hold(app, ids[1_059]).await;
         walk_to(app, &t, 1_000).await;
 
         let made = create(app, &t, "made").await.expect("a new value saves");
@@ -509,6 +512,37 @@ fn a_save_during_the_check_claims_and_is_refused_a_claimed_value() {
             !settle(app, &t).await,
             "the value held three times is found"
         );
+    });
+}
+
+/// Asked for again while the claims of a stopped check are still there: no old claim
+/// refuses a save, none hides a duplicate, and a value saved meanwhile is found.
+#[test]
+fn claims_an_earlier_check_left_count_for_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "left").await;
+        let ids = seed(app, &t, 1_001, "'code ' || n").await;
+        ask(app, &t).await;
+        let held = hold(app, ids[1_000]).await;
+        walk_to(app, &t, 1_000).await;
+        import(app, &t, &t, None).await.expect("turned off");
+        // Another test's pass of the jobs may have deleted them already.
+        set(app, ids[2], json!({ "field_code": "moved" }))
+            .await
+            .unwrap();
+        ask(app, &t).await;
+        create(app, &t, "moved").await.ok();
+        create(app, &t, "code 3").await.expect("held by nobody now");
+        held.rollback().await.unwrap();
+        let twice: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) - COUNT(DISTINCT fields ->> 'field_code') FROM item WHERE type = $1",
+        )
+        .bind(&t)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(settle(app, &t).await, twice == 0, "{twice} held twice");
     });
 }
 
@@ -663,9 +697,9 @@ fn a_check_whose_job_died_goes_on_where_it_stopped() {
     run_test(async {
         let app = shared_app().await;
         let t = content_type(app, "died").await;
-        let ids = seed(app, &t, 1_500, "'code ' || n").await;
+        let ids = seed(app, &t, 1_100, "'code ' || n").await;
         ask(app, &t).await;
-        let held = hold(app, ids[1_499]).await;
+        let held = hold(app, ids[1_099]).await;
         walk_to(app, &t, 1_000).await;
         let gone = sqlx::query(
             "DELETE FROM plugin_queue WHERE payload->>'check' = \
@@ -694,7 +728,7 @@ fn a_check_whose_job_died_goes_on_where_it_stopped() {
         .unwrap();
         assert_eq!(
             batches,
-            [500, 1_000],
+            [100, 1_000],
             "the first thousand were not walked again"
         );
     });

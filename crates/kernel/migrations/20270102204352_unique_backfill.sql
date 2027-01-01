@@ -24,6 +24,7 @@ CREATE TABLE item_unique_check (
     state      TEXT        NOT NULL DEFAULT 'checking'
                CHECK (state IN ('checking', 'duplicates', 'stopping')),
     -- Claims of an earlier check, or of this one once it ended, are still to be deleted.
+    -- Until they are, a check that is to start claims nothing, nor does a save for it.
     clearing   BOOLEAN     NOT NULL DEFAULT TRUE,
     -- The walk: the site and item it reached, and whether it reached the end.
     at_site    UUID,
@@ -60,6 +61,16 @@ LANGUAGE sql STABLE AS $$
              AND (p_tenant = '0193a5a0-0001-7000-8000-000000000001'
                   OR NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = p_type AND t.template))
         END
+$$;
+
+-- Whether the field `p_field` of that type still has claims.
+CREATE FUNCTION item_unique_claimed(p_own UUID, p_type TEXT, p_field TEXT) RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM tenant t
+        WHERE (p_own IS NULL OR t.id = p_own)
+          AND EXISTS (SELECT 1 FROM item_unique u
+                      WHERE u.tenant_id = t.id AND u.item_type = p_type AND u.field = p_field)
+          AND item_unique_reads(p_own, p_type, t.id))
 $$;
 
 -- `settings` with `constraints.unique` of the field `p_field` set to `p_unique`, or taken
@@ -117,6 +128,7 @@ DECLARE
     chk item_unique_check;
     changed BOOLEAN := FALSE;
     asked TEXT[] := '{}';
+    newly TEXT[] := '{}';
 BEGIN
     IF of_site THEN
         IF TG_OP = 'DELETE' THEN
@@ -249,6 +261,7 @@ BEGIN
                     (SELECT x #> '{settings,constraints,unique}'
                      FROM jsonb_array_elements(NEW.settings -> 'fields') x
                      WHERE x ->> 'field_name' = f LIMIT 1));
+            newly := newly || f;
             changed := TRUE;
         END IF;
         NEW.settings := item_unique_set(NEW.settings, f, NULL);
@@ -270,6 +283,10 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
     END IF;
+    -- With nothing left to delete the check starts at once, and so do the claims of saves.
+    UPDATE item_unique_check c SET clearing = FALSE
+        WHERE c.item_type = name AND c.tenant_id IS NOT DISTINCT FROM site
+          AND c.field = ANY (newly) AND NOT item_unique_claimed(site, name, c.field);
 
     -- Done: the field is unique.
     DELETE FROM item_unique_check c
