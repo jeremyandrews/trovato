@@ -159,8 +159,8 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change
 /// every one of its pages, or take them all out. `site`: that site's items
-/// alone, for a change to its type; every site's when `None`, for what is kept
-/// by the type's name alone (the search weights).
+/// alone, for a change to its type or to its weights; every site's when `None`,
+/// for a change to what more than one site reads.
 /// A type of another kind has no page in the index, so it queues nothing. One
 /// statement.
 pub async fn enqueue_type<'e, E: PgExecutor<'e>>(

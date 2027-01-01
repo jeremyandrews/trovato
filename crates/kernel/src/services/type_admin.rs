@@ -11,8 +11,8 @@
 //!   ship, of which the first change makes the site a copy
 //!   ([`crate::models::ItemType::open_for_write`]).
 //!
-//! What applies to a type by its name on every site, its search weights and its
-//! lenses, stays with `administer site`.
+//! The type's search weights are the site's own as the type is
+//! ([`crate::search::weights`]).
 
 use crate::state::AppState;
 

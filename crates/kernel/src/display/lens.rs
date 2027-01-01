@@ -58,6 +58,15 @@ pub fn lens_names() -> BTreeSet<String> {
     names
 }
 
+/// The lens names to choose from on the request's site: the kernel's, and those
+/// of the configurations it draws with, shipped or its own. A stored setting may
+/// name more ([`lens_names`]).
+pub fn offered_lens_names() -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = KERNEL_LENSES.iter().map(|s| (*s).to_string()).collect();
+    names.extend(super::store::drawn_lens_names());
+    names
+}
+
 /// The pseudo fields a lens may list beside the type's fields, each with
 /// the type name its looks accept. Their values come from the item itself,
 /// not its fields, so field access does not apply to them; a type that
@@ -845,6 +854,17 @@ pub fn is_lens_name(name: &str) -> bool {
 /// names that is not declared; two groups of one name; a group entry its
 /// schema refuses; a region the layout does not have.
 pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> Vec<LensError> {
+    validate_beside(lens, config, fields, &BTreeSet::new())
+}
+
+/// [`validate`], where `config` may also name one of `coming`: the lenses an
+/// import brings with it, which need not be stored yet.
+pub fn validate_beside(
+    lens: &str,
+    config: &LensConfig,
+    fields: &[FieldDefinition],
+    coming: &BTreeSet<String>,
+) -> Vec<LensError> {
     let mut errors = Vec::new();
     let mut fail = |path: String, message: String| errors.push(LensError { path, message });
     if !is_lens_name(lens) {
@@ -892,7 +912,8 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         }
     }
     let look_types = looks::accepted_types();
-    let lens_names = lens_names();
+    let mut lens_names = lens_names();
+    lens_names.extend(coming.iter().cloned());
 
     let mut group_names = HashSet::new();
     for (i, group) in config.groups.iter().enumerate() {

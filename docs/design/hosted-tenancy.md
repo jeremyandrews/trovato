@@ -141,10 +141,10 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 139 tables: 93 site, 22 both, 24 operator (search_index_incomplete, B663; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 50 of them carry an
+**Counts.** 139 tables: 91 site, 22 both, 26 operator (search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 49 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
+S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, so 23 are open.
 
 ### Tables
 
@@ -215,7 +215,7 @@ S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
 | `item_type` | operator | none (catalogue) | catalogue hash | - | the catalogue, which every site reads until it changes a type; `template` marks the main site's own types, which no other site reads (S5) |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
 | `language` | both | none | `tenant_id` | V18 | one language set per install |
-| `lens_config` | site | none | `tenant_id` | V15 | keyed by type name |
+| `lens_config` | operator | none (catalogue) | catalogue hash | - | the lenses plugins ship, which every site draws until it has its own (S11) |
 | `locale_string` | both | none | `tenant_id` | V18 | plugin `trovato_locale` |
 | `mail_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `mail_suppression` | operator | none | - | - | deliverability, by address |
@@ -246,7 +246,7 @@ S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
 | `scheduled_timer` | both | none | `tenant_id` | V27 | unique per (owner, name) |
 | `search_chunk` | site | none | rebuilt | V16 | static index ledger |
 | `search_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
-| `search_field_config` | site | none | `tenant_id` | V14 | keyed by bundle, FK `item_type(type)` |
+| `search_field_config` | operator | none (catalogue) | catalogue hash | - | the search weights plugins ship, which every site reads for a type until it sets one (S11) |
 | `search_index_file` | site | none | rebuilt | V16 | static index ledger |
 | `search_index_incomplete` | site | none | rebuilt | V16 | static index ledger |
 | `search_index_queue` | site | none | rebuilt | V16 | static index queue |
@@ -256,6 +256,8 @@ S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
 | `search_query_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `security_audit_log` | operator | none | - | - | operator log; kept on the source |
 | `site_config` | both | `tenant_id`; falls back to network | `tenant_id` | V19 | network rows hold infrastructure |
+| `site_lens_config` | site | `tenant_id` | `tenant_id` | - | a site's own lenses (S11) |
+| `site_search_field_config` | site | `tenant_id` | `tenant_id` | - | a site's own search weights, a type's whole set (S11) |
 | `site_static_file` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | - | a site's own files under `/static/` (BG85h); a deleted row queues its object for removal |
 | `stage_config` | site | stage tag | via stage | V12 | no `tenant_id` |
 | `stage_deletion` | site | `stage_id` | via stage | V12 | no `tenant_id` |
@@ -517,13 +519,10 @@ within each group by what breaks a move.
 - **V13. Group types.** `group/service.rs` reads `tenant_id IS NULL OR
   tenant_id = $2`; `group_type_no_shadow` refuses the name. Part S10 (with
   BG52c and BG65).
-- **V14. Search field configurations.** `search_field_config` is keyed
-  `(bundle, field_name)` with `bundle REFERENCES item_type(type)`, so a
-  site's own type can have none, and `config import --site` refuses them
-  (`config_storage/site.rs` `network_only`). Part S11.
-- **V15. Display lenses.** `lens_config` is keyed `(item_type, lens)` with
-  no site (`display/store.rs`); two sites with a type of one name share rows.
-  Part S11.
+- **V14. Search field configurations.** Closed by S11: a site's own weights
+  are rows of `site_search_field_config`, and `config import --site` takes them.
+- **V15. Display lenses.** Closed by S11: a site's own lenses are rows of
+  `site_lens_config`.
 - **V16. Static search index.** One Pagefind bundle and one ledger
   (`search_page`, `search_page_terms`, `search_index_*`, `search_chunk`,
   `pagefind_index_status`) for the install; off in `host` mode. Part S12
@@ -613,9 +612,8 @@ within each group by what breaks a move.
 - **V32. No way to move a site.** `trovato site` (`SiteAction` in
   `main.rs`) has `create`, `member`, `role`, `domain`, `disable`, `enable`
   and `plugin`; no read only window, export, import or delete.
-  `trovato config export --site` leaves out roles, stages, lenses, search
-  configurations, vote kinds, accounts, comments, groups and logs, and
-  remaps nothing; it is a site's configuration, not the whole site. Parts S28 to S30.
+  `trovato config export --site` leaves out roles, stages, vote kinds,
+  accounts, comments, groups and logs, and remaps nothing; it is a site's configuration, not the whole site. Parts S28 to S30.
 
 ## Catalogue definitions, templates and a site's own
 
@@ -1193,7 +1191,7 @@ written work it continues, replaces or must merge beside.
 | S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
 | S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their site; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
 | S10 | Group types are site data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the site owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a site's own types) |
-| S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | 1.5 h | - |
+| S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | landed | the static index per site (S12) |
 | S12 | Each site's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
 | S13 | Votes: `vote_kind` per site, `vote`, `vote_aggregate`, `vote_reaction_count` name their site, taken from the item or comment they target (V17) | migration, `votes/` | S4 | 1 h | - |
 | S14 | Languages and translations per site: a site's language set, `locale_string` and `config_translation` declared per site, `LanguageSet` per site (V18) | migration, `models/language.rs`, `middleware/language.rs`, `services/locale.rs`, `trovato_locale` and `trovato_config_translation` manifests | S4, S20 | under 2 h | - |
@@ -1281,9 +1279,29 @@ V7 is closed: every site has its own item types. A site changes any type it uses
 
 **For the next kind.** S6, S7 and S10 do the same for text formats, gathers and group types: an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of gathers and text formats are in the catalogue files already.
 
-**What stays by name.** Search field weights and display lenses are keyed by the type's name and apply to that type on every site until S11 (the weights go when the last site's type of the name does), so their screens stay with the network's administrators. Group types are S10's.
+**What stayed by name.** Search field weights and display lenses applied to a type's name on every site until S11, below. Group types are S10's.
 
 **Measured.** On a database of 100 sites, 30 item types (20 shipped, 5 of them changed by an administrator, 5 the main site wrote, 5 of sites' own) and 100,597 items, on a shared developer machine under load, a debug build: `trovato migrate` took 6.9 s in all; the first start answered after 4.9 s and the second after 3.8 s. The first start wrote 995 copies (5 changed types for 100 sites, 5 templates for the other 99) and changed no item; what each site reads of its types, 2,505 rows, was the same before and after. The item's type is one lookup in `site_item_type_pkey` and one of the 25 rows of `item_type`, which PostgreSQL reads whole because the table fits a page or two and by `item_type_pkey` where sequential scans are off. A page asks no statement more than before.
+
+## What S11 built
+
+V14 and V15 are closed: every site weights its own search and draws its items through its own lenses. A change on one site, the main site included, reaches no other.
+
+- **Two tables beside the two there were.** `site_search_field_config` holds the search weights a site set, keyed `(tenant_id, item_type, field_name)`, and `site_lens_config` its lenses, keyed `(tenant_id, item_type, lens)`. `search_field_config` and `lens_config` keep their keys, because released plugin migrations write them; what is in them is what the code ships, and every site reads it until it sets its own.
+- **What a site owns.** The whole set of weights of one type: its first change copies the shipped set (`search/weights.rs`, `open_in`), so the other fields keep their weights, and from then on only its own set counts. A row with no field name stands for the set, so a set may be empty and two changes at once have one row to take turns at. A lens is owned one by one.
+- **The rule is written once for each.** `search_weights_of(site, type)` in SQL answers for the weights, and the search vector (`item_search_vector`), the screens, config export and the static index job all ask it. `display/store.rs` answers for the lenses, from memory: the shipped ones held once and each site's own beside them, so no page asks a statement more. `definitions_read_by_site_test` fails when other code reads the four tables.
+- **The live search reads the weights.** An earlier section of this document said only the static index job did. `item_search_vector` builds every item's search data from them.
+- **What a change does.** A weight's change queues the site's items of that type for the static index and one job that builds their search vectors again at the next cron run; until S11 the vectors waited for somebody to press "Reindex". When they are built, the site's cached search pages go (`search:<site>`). A lens's change clears the pages drawn through it, by a tag that names the site (`lens:<site>/<type>.<lens>`; the main site's stays `lens:<type>.<lens>`), and reloads that site's lenses alone on every server.
+- **Screens.** `/admin/structure/types/{type}/search` and what is under it ask for what the type itself does: `administer site`, and on a site's own host `administer site item types`. Once a site has its own weights the page offers to go back to the shipped ones, after a question (`/search/restore`, the tool `search_weights_restore`). There is no screen for lenses, before or after: a site's come with `trovato config import --site`.
+- **Configuration.** `trovato config export --site` and `import --site` carry both. A shipped weight a site took away is a file with `weight: none`, so that it stays away on import. A file that says what the site reads already writes nothing, so importing an export makes nothing the site's own. An import whose lens names a type that neither the set nor the site has, or a field the type lacks, is refused before anything is written, in a dry run too; before, the dry run passed and the import stopped halfway. A lens that is stored as its file says is not judged, for its type may have changed since: such a lens of a type the site does not have is passed over with a warning. A lens may name another of the set, in any order, or one stored. The command loads the stored lenses and the looks of the enabled plugins first, which only a server did.
+- **Lists of lenses.** A setting is checked against every name stored, those an operator had used included. The gather editor and the page builder offer the kernel's lenses, the shipped ones and the site's own.
+- **Templates.** The weights and lenses the main site has of its own for a template come with it, to a new site and with `trovato site adopt-template <site> item_type <type>`; with `--replace` the site's become the template's.
+- **The audit log.** A change of a site's weights or lenses, going back to the shipped weights, and what `adopt-template` brings are in that site's audit log (`search_weights`, `lens`, and the item type's own row), whoever made them and from wherever (S26).
+- **They go with the type.** Triggers refuse a weight or a lens for a type the site does not have, and delete both when the site has no type of the name left. Putting a type back as shipped keeps them.
+- **The upgrade** (`20270102190531_search_weights_and_lenses_per_site`) only adds, and needs no planned downtime of its own (v0.107.0 cannot run on the database, for other changes of its release; a later build of `main` can). What an operator had set was read by every site, so each site that has the type gets its own copy of it, under the same config id, and finds and draws what it did. The operator's rows stay where they were, marked `superseded`, those of a type no site has too; only an old server reads them, and a later release drops them and the mark. The two lenses that plugins of this repository ship are recognised by what they say, also when an old `config import` had filled the defaults in, and copied to nobody. For a plugin outside it nothing says what it shipped: a lens of a type it brings, and any other lens or weight that may be its own, is copied, and stays shipped too.
+- **An old server beside this one, or after a rollback.** It shows and writes the two shared tables, and the search vectors come from `item_search_vector` in the database, which reads each site's copy. So a weight changed on its search page does nothing to search for a type that had weights at the upgrade, and a lens it imports is drawn by old servers alone. What it writes counts as shipped, so after upgrading again it stays hidden behind the copies and only a site without one reads it: the change has to be made again on the new release. Telling such a write from a plugin's or the kernel's migration would need a mark on every migration's run, and a mark forgotten once would put a shipped setting over an operator's.
+
+**Left for later.** One static index per site is S12. Dropping the superseded rows and the columns `superseded` and `shipped` waits for a release after this one.
 
 ## Design decisions
 
@@ -2796,8 +2814,8 @@ network's. In `host` mode cron empties the search index change queue
 rather than draining it, and requests a full rebuild for an install that
 later leaves `host` mode. The browser search's facet filters go with the
 static index; the server search has none.
-The MCP server binary runs its tools outside any site scope. `reindex_bundle`
-recomputes every site's items of a type, as types are shared.
+The MCP server binary runs its tools outside any site scope. The reindex
+of a type recomputes the items of one site, the request's (S11).
 
 ## What part 7 built (BG4k)
 
@@ -2950,8 +2968,9 @@ these places, and the code was followed:
   deleted).
 - The kernel has no per type tables for field storage; fields live in the
   type's `settings` JSON, so they follow the type. `search_field_config` (read
-  by the static index job only) and `lens_config` (display lenses) are keyed
-  by type name alone and were not widened; see "Left for later".
+  by the live search, in `item_search_vector`, and by the static index job)
+  and `lens_config` (display lenses) were keyed by type name alone and were
+  not widened here; S11 did it.
 
 **What changed.** Migration `20261231001000` (expand only) creates
 `site_item_type`, the shadowing triggers (a site's type never takes a network
@@ -2985,8 +3004,8 @@ shadowing triggers.
 **Left for later.** The same `query_id` on two sites; a record kind for item
 types in the importer (an import into a site uses the site's own types, and
 a site's own types are created at its admin screens or through its scope);
-`lens_config`, `search_field_config` and the static index job, which read the
-network's types only; pathauto patterns and display settings keyed by type
+the static index job, which read the network's types only (search weights and
+lenses are each site's own since S11); pathauto patterns and display settings keyed by type
 name read the site's own `site_config`, which is already per site. A site's
 own roles for a format are granted on the site's Permissions page (BG145) or
 with `trovato site role add`.
@@ -3263,10 +3282,10 @@ writes the scope's tenant. Without `--site` nothing changed.
 | `text_format` | per site (`site_text_format`) | `content::text_format::save` |
 | `role` | network only (a site's own roles: `trovato site role add`) | `direct.rs` `save_role` |
 | `item_type` | per site (`site_item_type`), fields in its settings | `ItemType::upsert` |
-| `lens` | network only (keyed by type name) | `display::store::save` |
+| `lens` | per site (`site_lens_config`, S11) | `display::store::save` |
 | `vote_kind` | network only | `votes::kinds::save` |
 | `category`, `tag` | per site | `Category::create`/`update`, `direct.rs` `save_tag` |
-| `search_field_config` | network only (keyed by type name) | `direct.rs` |
+| `search_field_config` | per site (`site_search_field_config`, S11) | `search::weights::configure` |
 | `gather_query` | per site (`tenant_id`; `NULL` is shared) | `direct.rs` `save_gather_query` |
 | `stage` | network only | `direct.rs` `save_stage` |
 | `url_alias` | per site | `direct.rs` `save_url_alias` |

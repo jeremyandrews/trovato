@@ -66,6 +66,7 @@ After changing search configuration, you may want to reindex existing content:
 | POST | `/admin/structure/types/{type}/search/add` | Add field to index |
 | POST | `/admin/structure/types/{type}/search/{field}/delete` | Remove field |
 | POST | `/admin/structure/types/{type}/search/reindex` | Trigger reindex |
+| GET, POST | `/admin/structure/types/{type}/search/restore` | Go back to the shipped weights |
 
 ---
 
@@ -310,7 +311,7 @@ cargo test --test integration_test
 ### Search Field Configuration
 
 Each bundle's field weights are rows the kernel keeps for itself, one per
-`(bundle, field_name)` pair, each carrying a weight letter (A to D, see the User
+`(bundle, field_name)` pair on each site, each carrying a weight letter (A to D, see the User
 Guide above). Nothing reads or writes them but the admin form at
 `/admin/structure/types/{type}/search` and `trovato config import`, which
 accepts the same settings as a `search_field_config.<id>.yml` file (`bundle`,

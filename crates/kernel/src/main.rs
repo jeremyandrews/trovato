@@ -2873,6 +2873,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .with_files(files)
         .with_plugins(plugins)
         .with_themes(config.themes_dirs.clone())
+        .for_command()
         // Feed paths are compared per site only where sites are served apart.
         .with_host_mode(matches!(
             config.runtime.tenant_resolution,
@@ -3458,7 +3459,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             use services::site_templates::{Adopted, TemplateKind};
             let is_type = kind == TemplateKind::ItemType.as_str();
             let (parts, caches): (&str, &[CacheKind]) = if is_type {
-                ("fields", &[CacheKind::ContentTypes, CacheKind::Permissions])
+                (
+                    "fields",
+                    &[
+                        CacheKind::ContentTypes,
+                        CacheKind::Permissions,
+                        CacheKind::Lenses,
+                    ],
+                )
             } else {
                 ("permissions", &[CacheKind::Permissions])
             };
@@ -3557,7 +3565,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             }
             println!(
                 "{}",
-                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+                bump_from_cli(
+                    &config,
+                    // Its copies of the main site's templates come with it.
+                    &[
+                        CacheKind::TenantDomains,
+                        CacheKind::ContentTypes,
+                        CacheKind::Lenses
+                    ]
+                )
+                .await
             );
         }
         SiteAction::Member {
