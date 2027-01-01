@@ -54,8 +54,8 @@ checks).
 A pull request skips these checks when every file it changes is on a list of
 paths proven unable to affect them: tests, changelog fragments, `deploy/`,
 `verification/`, and `docs/` but for `docs/admin/`, whose inventory names the pages
-to open. One that changes a stylesheet, or a file these checks run on, is checked
-in all four modes, and so is every push to `main`, every dispatched run and the
+to open. Any other that changes a stylesheet, or a file these checks run on, is
+checked in all four modes, and so is every push to `main`, every dispatched run and the
 nightly run. Every other pull request is checked in `light` and `rtl`, on
 every page, and leaves `dark` and `narrow` to `main`
 ([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip) has the rule, the

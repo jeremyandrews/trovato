@@ -256,10 +256,11 @@ decided is in which of its four modes (`light`, `dark`, `narrow`, `rtl`;
 
 - *None*, when every changed path is on the list below, which is the themes' list
   without `plugins/*/src/` and `docs/admin/`.
-- *All four*, when a changed path is a stylesheet anywhere (`.css`, `.scss`,
-  `.sass`, `.less`) or one these checks run on: `tests/admin-a11y/`,
-  `parts.mjs`, `costs.json` and `unpack-kernel.sh` in `tests/theme-a11y/scripts/`
-  (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
+- *All four*, when not every path is on that list and a changed one is a
+  stylesheet anywhere (`.css`, `.scss`, `.sass`, `.less`) or one these checks
+  run on: `tests/admin-a11y/`, `parts.mjs`, `costs.json` and `unpack-kernel.sh`
+  in `tests/theme-a11y/scripts/` (the dealing of the parts and what unpacks the
+  kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
 - *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in two

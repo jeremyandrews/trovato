@@ -1568,7 +1568,11 @@ skip_wiring() { # skip_wiring <ci.yml>
   if ! job_has admin-a11y-modes -F './scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "admin-a11y-modes does not run ci-admin-a11y-modes.sh"; ok=1; fi
   if ! job_has admin-a11y -xF '      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}'; then echo "the administration's parts are not told the modes"; ok=1; fi
   if ! job_has admin-a11y -xF "    if: \${{ !cancelled() && needs.admin-a11y-modes.result == 'success' && needs.a11y-kernel.result == 'success' }}"; then echo "admin-a11y's if: is not the expected one"; ok=1; fi
-  if ! job_has admin-a11y-all -xF '          RULE: ${{ needs.changes.outputs.admin_modes }}' || ! job_has admin-a11y-all -xF '          CHANGES: ${{ needs.changes.result }}'; then echo "admin-a11y-all is not told the answer"; ok=1; fi
+  # In the step that gives the verdict and in the one that works the modes out.
+  local input
+  for input in 'RULE: ${{ needs.changes.outputs.admin_modes }}' 'CHANGES: ${{ needs.changes.result }}'; do
+    if [ "$(grep -cxF "          $input" "$WORK/jobs/admin-a11y-all")" != 2 ]; then echo "a step of admin-a11y-all is not told the answer: $input"; ok=1; fi
+  done
   if [ "$(grep -cxF "        if: \${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}" "$WORK/jobs/admin-a11y-all")" != 3 ]; then echo "admin-a11y-all counts tests on a skip, or not otherwise"; ok=1; fi
   if ! job_has admin-a11y-all -F './scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"'; then echo "admin-a11y-all does not run ci-admin-a11y-result.sh"; ok=1; fi
   if ! job_has admin-a11y-all -xF '          MODES: ${{ steps.modes.outputs.modes }}'; then echo "admin-a11y-all does not hold the reports to the modes it worked out itself"; ok=1; fi
@@ -1615,6 +1619,10 @@ skip_wiring_edit "the administration's kernel waiting for the changes job fails"
 skip_wiring_edit "the administration's modes skipped when the changes job is fail" "/^  admin-a11y-modes:\$/,/^  admin-a11y:\$/s/if: .*/if: needs.changes.result == 'success'/"
 skip_wiring_edit "the administration's checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none')/needs.changes.outputs.admin_modes != 'none'/"
 skip_wiring_edit "the administration's parts starting when their kernel failed fail" "/^  admin-a11y:\$/,/^  admin-a11y-all:\$/s/ && needs.a11y-kernel.result == 'success'//"
+for input in RULE CHANGES; do
+  skip_wiring_edit "a verdict on the administration that is not told $input fails" "/^      - name: Every part passed\$/,/^        run:/{/^          $input: /d;}"
+  skip_wiring_edit "a last job whose modes step is not told $input fails" "/^        id: modes\$/,/^        run:/{/^          $input: /d;}"
+done
 skip_wiring_edit "a last job that leaves the count of the tests out for another reason fails" "s/steps.modes.outputs.skip != 'true'/steps.modes.outputs.skip == 'false'/"
 skip_wiring_edit "parts of the administration that are not told the modes fail" '/^      MODES: /d'
 skip_wiring_edit "a last job that takes the administration's modes from the parts' job fails" 's/steps.modes.outputs.modes/needs.admin-a11y-modes.outputs.modes/'

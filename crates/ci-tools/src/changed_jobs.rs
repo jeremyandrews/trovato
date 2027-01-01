@@ -1459,13 +1459,39 @@ mod tests {
             .join("\n")
     }
 
+    /// `text` with the strings that only a comma stands between made one path:
+    /// `'a', 'b'` is `'a/b'`.
+    fn joined(text: &str) -> String {
+        let quote = |c: char| "'\"`".contains(c);
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(quote) {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 1..];
+            let next = after
+                .trim_start()
+                .strip_prefix(',')
+                .map(str::trim_start)
+                .filter(|next| next.starts_with(quote));
+            if let Some(next) = next {
+                out.push('/');
+                rest = &next[1..];
+            } else {
+                out.push_str(&rest[at..=at]);
+                rest = after;
+            }
+        }
+        out + rest
+    }
+
     /// The words of `text`, comments aside, that name a path of the list that
     /// skips the administration's checks, or a directory of it: from the root,
-    /// from anywhere below it (`../../docs/a.md`, `$ROOT/docs/a.md`), or as one
-    /// piece of a path put together (`join(root, 'docs')`). It takes no file to
-    /// exist, and a word that only looks like such a path counts.
+    /// from anywhere below it (`../../docs/a.md`, `$ROOT/docs/a.md`), or as the
+    /// pieces of a path put together (`join(root, 'docs', 'a.md')`), which are
+    /// read as one. It takes no file to exist, and a word that only looks like
+    /// such a path counts.
     fn safe_paths_in(text: &str) -> Vec<String> {
-        code_of(text)
+        joined(&code_of(text))
             .split(|c: char| c.is_whitespace() || "\"'`;()<>|&=,:{}[]".contains(c))
             .filter(|word| {
                 let parts: Vec<&str> = word
@@ -1500,7 +1526,20 @@ mod tests {
                 "readFileSync(join(here, '../../docs/design/a.md'))",
                 "../../docs/design/a.md",
             ),
-            ("join(root, 'docs', 'design')", "docs"),
+            ("join(root, 'docs')", "docs"),
+            ("join(root, 'docs', 'design')", "docs/design"),
+            (
+                "join(root, 'crates', 'kernel', 'tests', 'fixtures', 'a.json')",
+                "crates/kernel/tests/fixtures/a.json",
+            ),
+            (
+                "join(\n  root,\n  \"crates\",\n  \"kernel-test-common\",\n  \"src\",\n)",
+                "crates/kernel-test-common/src",
+            ),
+            (
+                "join('.cargo', 'advisory-db-pin')",
+                ".cargo/advisory-db-pin",
+            ),
             ("  cp -r \"$ROOT/deploy\" .", "$ROOT/deploy"),
             ("source \"${ROOT}/verification/a.sh\"", "/verification/a.sh"),
             ("cat changelog.d/*.md", "changelog.d/*.md"),
@@ -1524,6 +1563,7 @@ mod tests {
             "  # docs/groups.md",
             "// see docs/design/display.md",
             "readFileSync('../../docs/admin/inventory.md')",
+            "join(root, 'docs', 'admin', 'inventory.md')",
             "goto('/admin/content')",
             "cat tests/admin-a11y/fixtures/b629/README.md",
             "cargo build -p trovato-kernel --bin trovato",
@@ -1547,24 +1587,75 @@ mod tests {
             .collect()
     }
 
+    /// The files among `next` and every module they import, in turn, each
+    /// found to name no path that skips the administration's checks; or the
+    /// first that does, with what it names.
+    fn read_by_the_checks(
+        root: &Path,
+        mut next: Vec<String>,
+    ) -> Result<Vec<String>, (String, Vec<String>)> {
+        // The rule names the paths to list them; the modes job takes one line of
+        // it, and a change to it checks every mode.
+        const RULE: &str = "crates/ci-tools/src/changed_jobs.rs";
+        assert!(checks_every_mode(RULE));
+        let mut read: Vec<String> = Vec::new();
+        while let Some(file) = next.pop() {
+            // A compiled plugin is what a build wrote.
+            if file.ends_with(".wasm") || file == RULE || read.contains(&file) {
+                continue;
+            }
+            let bytes = std::fs::read(root.join(&file)).unwrap();
+            let found = safe_paths_in(&String::from_utf8_lossy(&bytes));
+            if !found.is_empty() {
+                return Err((file, found));
+            }
+            if file.ends_with(".mjs") || file.ends_with(".js") {
+                next.extend(imports_of(root, &file));
+            }
+            read.push(file);
+        }
+        Ok(read)
+    }
+
+    #[test]
+    fn a_read_is_found_through_every_module_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("a.spec.mjs", "import { b } from './b.js';\n");
+        write(
+            "b.js",
+            "import { c } from './c.js';\nimport './a.spec.mjs';\n",
+        );
+        write("c.js", "");
+        let read = || read_by_the_checks(dir.path(), vec!["a.spec.mjs".to_string()]);
+        assert_eq!(read().unwrap(), ["a.spec.mjs", "b.js", "c.js"]);
+        write("c.js", "readFileSync('../docs/groups.md');\n");
+        let found = vec!["../docs/groups.md".to_string()];
+        assert_eq!(read().unwrap_err(), ("c.js".to_string(), found));
+    }
+
+    /// The administration's jobs in `ci.yml`, the kernel's among them.
+    fn administrations_jobs(root: &Path) -> String {
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let start = workflow
+            .find("\n  admin-a11y-modes:\n")
+            .expect("the admin-a11y-modes job");
+        let jobs = &workflow[start..];
+        let end = jobs
+            .find("\n  theme-a11y-themes:\n")
+            .expect("the job after them");
+        jobs[..end].to_string()
+    }
+
     /// The list that skips the administration's checks holds while nothing
     /// they run reads a path on it: their jobs, every script those run, and the
     /// specs with what they import. If this fails, take the path off the list
     /// (`cannot_change_the_administration`), or do not read it.
     #[test]
     fn nothing_the_administrations_checks_run_reads_a_path_that_skips_them() {
-        const RULE: &str = "crates/ci-tools/src/changed_jobs.rs";
-        assert!(checks_every_mode(RULE));
         let root = crate::paths::repo_root();
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-        let start = workflow
-            .find("\n  admin-a11y-modes:\n")
-            .expect("the admin-a11y-modes job");
-        let jobs = &workflow[start..];
-        let jobs = &jobs[..jobs
-            .find("\n  theme-a11y-themes:\n")
-            .expect("the job after them")];
-        assert_eq!(safe_paths_in(jobs), Vec::<String>::new(), "the jobs");
+        let jobs = administrations_jobs(&root);
+        assert_eq!(safe_paths_in(&jobs), Vec::<String>::new(), "the jobs");
         // Their kernel is the program alone: with the tests or every target, the
         // directories of tests would be compiled into what they run.
         for line in jobs.lines().filter(|l| l.contains("cargo ")) {
@@ -1573,32 +1664,18 @@ mod tests {
             }
         }
 
-        let mut next = files_run(&root, jobs, &[]);
+        let mut files = files_run(&root, &jobs, &[]);
         for name in ["global-setup.mjs", "playwright.config.mjs", "package.json"] {
-            next.push(format!("tests/admin-a11y/{name}"));
+            files.push(format!("tests/admin-a11y/{name}"));
         }
         for dir in ["tests/admin-a11y/scripts", "tests/admin-a11y/specs"] {
             for entry in std::fs::read_dir(root.join(dir)).unwrap() {
                 let name = entry.unwrap().file_name().into_string().unwrap();
-                next.push(format!("{dir}/{name}"));
+                files.push(format!("{dir}/{name}"));
             }
         }
-        let mut read: Vec<String> = Vec::new();
-        while let Some(file) = next.pop() {
-            // A compiled plugin is what a build wrote. The rule names the paths
-            // to list them; the modes job takes one line of it, and a change to it
-            // checks every mode.
-            if file.ends_with(".wasm") || file == RULE || read.contains(&file) {
-                continue;
-            }
-            let bytes = std::fs::read(root.join(&file)).unwrap();
-            let text = String::from_utf8_lossy(&bytes);
-            assert_eq!(safe_paths_in(&text), Vec::<String>::new(), "{file}");
-            if file.ends_with(".mjs") {
-                next.extend(imports_of(&root, &file));
-            }
-            read.push(file);
-        }
+        let read = read_by_the_checks(&root, files)
+            .unwrap_or_else(|(file, found)| panic!("{file} reads {found:?}"));
         for file in [
             "scripts/ci-database-role.sh",
             "tests/admin-a11y/routes.mjs",
@@ -1682,15 +1759,7 @@ mod tests {
     #[test]
     fn every_script_of_the_administrations_jobs_checks_every_mode() {
         let root = crate::paths::repo_root();
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-        let start = workflow
-            .find("\n  admin-a11y-modes:\n")
-            .expect("the admin-a11y-modes job");
-        let jobs = &workflow[start..];
-        let jobs = &jobs[..jobs
-            .find("\n  theme-a11y-themes:\n")
-            .expect("the job after them")];
-        let run = files_run(&root, jobs, &[]);
+        let run = files_run(&root, &administrations_jobs(&root), &[]);
         assert!(run.len() >= 5, "{run:?}");
         // A compiled plugin is what a build wrote: there on one machine and not on
         // the next.
