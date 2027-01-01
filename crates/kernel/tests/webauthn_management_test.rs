@@ -550,8 +550,9 @@ fn a_self_service_password_change_is_audited() {
         TURN.hold().await;
         // The password-lifecycle emitter this story owns.
         let app = common::shared_app().await;
-        let username = "wa_mgmt_pwchange";
-        let (user_id, cookies) = fresh_user(app, username).await;
+        // An account of its own: one may change its password five times a minute.
+        let username = common::username("wa_mgmt_pwchange");
+        let (user_id, cookies) = fresh_user(app, &username).await;
 
         // The profile page carries its own CSRF token for the password form.
         let profile = app
@@ -592,12 +593,5 @@ fn a_self_service_password_change_is_audited() {
             audited >= 1,
             "a password change must land in the security audit stream"
         );
-
-        // Put the password back so the shared fixture user stays usable.
-        sqlx::query("UPDATE users SET pass = pass WHERE id = $1")
-            .bind(user_id)
-            .execute(&app.db)
-            .await
-            .unwrap();
     });
 }
