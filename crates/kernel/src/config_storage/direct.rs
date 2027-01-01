@@ -764,13 +764,13 @@ impl DirectConfigStorage {
         };
 
         // The tag, menu link and translation types are the kernel's own, seeded
-        // on every site. Comment types are the site's too: it gives them fields,
-        // the seeded one included.
+        // on every site. The profile type and the comment types are the site's too:
+        // it gives them fields, and says who sees those of a profile.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
             .filter(|t| {
-                t.kind == crate::content::kind::COMMENT_KIND
-                    || !crate::content::kind::is_kernels_own(&t.kind)
+                use crate::content::kind::{COMMENT_KIND, PROFILE_KIND, is_kernels_own};
+                [PROFILE_KIND, COMMENT_KIND].contains(&t.kind.as_str()) || !is_kernels_own(&t.kind)
             })
             .map(config_item_type)
             .map(ConfigEntity::ItemType)
@@ -1022,9 +1022,13 @@ impl DirectConfigStorage {
     }
 
     async fn fetch_all_tags(&self) -> Result<Vec<Tag>> {
-        sqlx::query_as::<_, Tag>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag_rows ORDER BY category_id, weight, label, id"
-        )
+        // Of one site, as the categories: outside a site's import or export the
+        // main site's, whose tags name its categories.
+        sqlx::query_as::<_, Tag>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed \
+             FROM category_tag_rows WHERE TRUE{} ORDER BY category_id, weight, label, id",
+            crate::tenant_scope::sql_filter_tag_of_category("")
+        )))
         .fetch_all(&self.pool)
         .await
         .context("failed to list all tags")
@@ -2008,7 +2012,8 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
@@ -2126,9 +2131,9 @@ impl DirectConfigStorage {
             role.id,
             role.name
         );
-        let old: Option<(Uuid, String, bool)> = sqlx::query_as(
-            "SELECT id, name, requires_second_factor FROM roles WHERE machine_name = $1 AND id <> $2 \
-             AND tenant_id IS NULL FOR UPDATE",
+        let old: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, name, requires_second_factor, second_factor_by_default FROM roles \
+             WHERE machine_name = $1 AND id <> $2 AND tenant_id IS NULL FOR UPDATE",
         )
         .bind(&machine_name)
         .bind(role.id)
@@ -2136,9 +2141,20 @@ impl DirectConfigStorage {
         .await
         .context("failed to look up the role by machine name")?;
         let mut moved: (Vec<String>, Vec<Uuid>) = (Vec::new(), Vec::new());
+        // A file that does not say leaves the stored role as it is. A role the
+        // import makes gets what any new role gets, and a requirement it is
+        // made with is one by default (B676), as is one carried over unchanged
+        // from the row it replaces. A file that turns it on turns it on as if
+        // by hand.
         let mut requires_factor = role.requires_second_factor;
-        if let Some((old, old_label, old_requires)) = old {
+        let mut new_requires = requires_factor.unwrap_or_else(|| {
+            crate::models::role::requires_factor_by_default(&machine_name, role.is_admin, false)
+        });
+        let mut new_by_default = new_requires;
+        if let Some((old, old_label, old_requires, old_by_default)) = old {
             requires_factor = requires_factor.or(Some(old_requires));
+            new_requires = requires_factor.unwrap_or(old_requires);
+            new_by_default = new_requires && old_requires && old_by_default;
             // A file from before machine names derives its machine name from
             // the label; two labels can derive the same one, and the second
             // is a different role, not the first under a new id.
@@ -2173,11 +2189,13 @@ impl DirectConfigStorage {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor) \
-             VALUES ($1, $2, $3, $4, $5, COALESCE($6, FALSE)) \
+            "INSERT INTO roles (id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default) VALUES ($1, $2, $3, $4, $5, $7, $8) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
              is_admin = EXCLUDED.is_admin, \
-             requires_second_factor = COALESCE($6, roles.requires_second_factor) \
+             requires_second_factor = COALESCE($6, roles.requires_second_factor), \
+             second_factor_by_default = roles.second_factor_by_default \
+               AND COALESCE($6, roles.requires_second_factor) = roles.requires_second_factor \
              WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
@@ -2186,6 +2204,8 @@ impl DirectConfigStorage {
         .bind(role.created)
         .bind(role.is_admin)
         .bind(requires_factor)
+        .bind(new_requires)
+        .bind(new_by_default)
         .execute(&mut *tx)
         .await
         .context("failed to save role")?;
@@ -2229,7 +2249,8 @@ impl DirectConfigStorage {
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)

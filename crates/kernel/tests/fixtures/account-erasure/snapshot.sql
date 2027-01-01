@@ -57,4 +57,6 @@ SELECT 'category' AS name, to_jsonb(t) AS data FROM category t, account WHERE ow
 UNION ALL
 SELECT 'security_audit_log' AS name, to_jsonb(t) AS data FROM security_audit_log t, account WHERE id=u
 UNION ALL
+SELECT 'form_state_cache', to_jsonb(t) FROM form_state_cache t, account WHERE form_build_id=u::text
+UNION ALL
 SELECT 'group_relationship', to_jsonb(t) FROM group_relationship t, account WHERE id=u

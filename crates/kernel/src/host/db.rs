@@ -598,24 +598,29 @@ fn enforce_table(
     })
 }
 
-/// A raw statement as it will run: unchanged off a site host, scoped to the
-/// site on one.
+/// A raw statement as it will run: scoped to the site on a site host; off one
+/// unchanged, but for the categories it names, which are the main site's.
 ///
 /// On a site's own host in `host` resolution mode, `sql` is rewritten by
 /// [`sql_scope::scope`] so it reads only that site's rows and writes only that
 /// site; a statement whose shape cannot be scoped is refused with
 /// `table-not-declared`, the code a refused table has always returned (the SDK
 /// is unchanged), and logged with the statement and the reason. It never runs
-/// unscoped. Outside a `host` mode request, and on the network host, the
-/// statement is returned byte for byte.
+/// unscoped. Outside a `host` mode request, and on the network host, a statement
+/// that names no category is returned byte for byte
+/// ([`sql_scope::scope_categories`]).
 fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
     let refuse = |reason: sql_scope::ScopeRefusal| {
         warn!(sql = sql, reason = %reason, "plugin raw SQL refused: it cannot be scoped to the site");
         host_errors::ERR_TABLE_NOT_DECLARED
     };
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
+        let categories = sql_scope::scope_categories(sql, crate::tenant_scope::write_tenant());
         return Ok(ScopedRaw {
-            sql: std::borrow::Cow::Borrowed(sql),
+            sql: match categories.map_err(refuse)? {
+                sql_scope::Scoped::Unchanged => std::borrow::Cow::Borrowed(sql),
+                sql_scope::Scoped::Rewritten { sql, .. } => std::borrow::Cow::Owned(sql),
+            },
             stamped: Vec::new(),
             site: None,
         });
@@ -1110,7 +1115,8 @@ fn binds_as_text(value: &serde_json::Value) -> bool {
 
 /// How a structured call over `table` is confined, given the table's shape.
 ///
-/// Off a site's own host nothing is. On one, a table that holds site rows
+/// Off a site's own host only `category` is, to the main site, which a
+/// category's machine name means there. On one, a table that holds site rows
 /// ([`crate::tenant_scope::is_scoped_on_site_host`], or declared per site by
 /// this plugin) is confined to the request's site, the network's `NULL` rows
 /// readable where its `tenant_id` may be `NULL`. A table the kernel alone
@@ -1126,6 +1132,12 @@ fn scoping_for(
     shape: Option<&Arc<TableShape>>,
 ) -> std::result::Result<Scoping, i32> {
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
+        if table.eq_ignore_ascii_case("category") {
+            return Ok(Scoping::Site {
+                site: crate::tenant_scope::write_tenant(),
+                shared: false,
+            });
+        }
         return Ok(Scoping::Open);
     };
     // PostgreSQL folds an unquoted name: `Item` is `item`.
@@ -3410,6 +3422,17 @@ mod tests {
         })
         .await;
         assert_eq!(outcome, Ok((SIBLINGS.to_string(), None)));
+        // A category's machine name is the main site's there.
+        let topics = "SELECT c.label FROM category AS c WHERE c.id = 'topics'";
+        let main = scope_raw(topics).expect("not refused");
+        assert_eq!(main.site, None);
+        assert_eq!(
+            main.sql,
+            format!(
+                "SELECT c.label FROM category AS c WHERE c.tenant_id = '{}'::UUID AND (c.id = 'topics')",
+                crate::models::tenant::DEFAULT_TENANT_ID
+            )
+        );
         // A plugin's own table passes on a site host too, as written.
         let own = crate::tenant_scope::scope(on_site(), async {
             scope_raw("SELECT * FROM series_entry").map(|s| s.sql.into_owned())

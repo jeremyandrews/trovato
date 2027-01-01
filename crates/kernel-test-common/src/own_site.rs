@@ -43,13 +43,31 @@ pub const NETWORK_HOST: &str = "network.own-site.invalid";
 /// generations from. Nothing bumps a generation there: every write in the
 /// process bumps those of the shared Redis, which [`host_app`] makes the
 /// process's choice before it is built. `token_scopes_test`'s quiet server
-/// reads this one for the same reason. Kept for these readers alone
+/// reads this one for the same reason, and so does an app given [`quiet_redis_url`].
+/// Kept for these readers alone
 /// (`scripts/test-all.sh` lists who has each database): no lane uses it, and
 /// `zz_operator_cli_test`, which empties the databases it claims and runs
 /// `trovato cache clear` against them, claims only 6 to 9.
 pub const QUIET_REDIS_DB: u32 = 10;
 
 static APP: OnceLock<TestApp> = OnceLock::new();
+
+/// The address of the quiet Redis ([`QUIET_REDIS_DB`]), for an app that hears no cache
+/// generation bump: none of another process, and none of this one's, which go to the
+/// shared Redis from here on.
+///
+/// # Panics
+///
+/// Panics if `REDIS_URL` is no Redis address.
+pub fn quiet_redis_url() -> String {
+    // The first state built in a process chooses where every bump of the process
+    // goes. The shared Redis, before an app is built: a bump sent to the quiet
+    // database would reach a second copy of a target's own app.
+    let shared = redis::Client::open(trovato_test_utils::env::redis_url())
+        .expect("REDIS_URL is a Redis URL");
+    trovato_kernel::cache::generation::init(&shared);
+    crate::perf::perf_redis_url(QUIET_REDIS_DB)
+}
 
 /// The `host` mode app every [`own_site`] in this binary is served by, built
 /// on first use on the shared runtime. It hears no other process's cache
@@ -61,14 +79,7 @@ static APP: OnceLock<TestApp> = OnceLock::new();
 /// Panics if the app cannot be built.
 pub fn host_app() -> &'static TestApp {
     APP.get_or_init(|| {
-        // The first state built in a process chooses where every bump of the
-        // process goes. The shared Redis, before this app is built: a bump
-        // sent to the quiet database would reach a second copy of this
-        // target's own app.
-        let shared = redis::Client::open(trovato_test_utils::env::redis_url())
-            .expect("REDIS_URL is a Redis URL");
-        trovato_kernel::cache::generation::init(&shared);
-        let quiet = crate::perf::perf_redis_url(QUIET_REDIS_DB);
+        let quiet = quiet_redis_url();
         let handle = crate::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(TestApp::with_config(|config| {
@@ -145,6 +156,7 @@ pub async fn own_site(label: &str) -> OwnSite {
     .await
     .expect("create a site of the test's own");
     let tenant = created.tenant.id;
+    crate::owner_role_without_second_factor(&app.db, tenant).await;
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in SITE_ROWS {

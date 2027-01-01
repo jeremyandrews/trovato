@@ -396,5 +396,141 @@ fn a_read_of_the_item_types_is_the_sites() {
     assert_eq!(types_table("item", SITE), None);
     // A column of the name is no read of the table.
     assert_eq!(read("SELECT item_type FROM doc_ingest_mapping"), Ok(None));
-    assert!(read("WITH item_type AS (SELECT 1) SELECT * FROM item_type").is_err());
+}
+
+/// What [`scope_categories`] makes of `sql`.
+fn of_categories(sql: &str) -> Option<String> {
+    match scope_categories(sql, SITE) {
+        Ok(Scoped::Unchanged) => None,
+        Ok(Scoped::Rewritten { sql, .. }) => Some(sql),
+        Err(_) => panic!("refused: {sql}"),
+    }
+}
+
+/// [`of_categories`] of a statement that names the table.
+fn limited(sql: &str) -> String {
+    of_categories(sql).unwrap_or_else(|| panic!("left as it was: {sql}"))
+}
+
+#[test]
+fn off_a_site_host_only_the_categories_are_one_sites() {
+    let main = format!("'{SITE}'::UUID");
+    // Any other table is left as it was, whatever it is called.
+    for other in [
+        "SELECT id FROM item WHERE category_id = 'topics'",
+        "SELECT label FROM category_tag WHERE category_id = 'topics'",
+        "UPDATE item SET title = 'category' WHERE id = $1",
+        "TABLE item",
+    ] {
+        assert_eq!(of_categories(other), None, "{other}");
+    }
+    let joined =
+        limited("SELECT i.id FROM item AS i LEFT JOIN category AS c ON c.id = i.category_id");
+    assert!(
+        joined.contains(&format!("AND c.tenant_id = {main}")),
+        "{joined}"
+    );
+    assert!(!joined.contains("i.tenant_id"), "{joined}");
+    let inserted =
+        limited("INSERT INTO category (id, label) VALUES ('a', 'A') ON CONFLICT (id) DO NOTHING");
+    assert!(inserted.contains("(id, label, tenant_id)"), "{inserted}");
+    assert!(inserted.contains(&main), "{inserted}");
+    assert!(
+        inserted.contains("ON CONFLICT(id, tenant_id)"),
+        "{inserted}"
+    );
+    for write in [
+        "UPDATE category SET label = 'A' WHERE id = 'a'",
+        "DELETE FROM category WHERE id = 'a'",
+    ] {
+        let write = limited(write);
+        assert!(
+            write.contains(&format!("category.tenant_id = {main}")),
+            "{write}"
+        );
+    }
+    for refused in ["TABLE category", "UPDATE category SET tenant_id = $1"] {
+        assert!(scope_categories(refused, SITE).is_err(), "{refused}");
+    }
+}
+
+/// A name a visible `WITH` query defines is that query, for every table this
+/// module hides: it is neither scoped nor replaced nor refused. PostgreSQL's
+/// rules say where it is visible, and everywhere else the name is the table.
+#[test]
+fn a_name_a_with_query_defines_is_not_the_table() {
+    let moved = |sql: &str| match super::super::sql_guard::moved_relations(sql) {
+        Ok(sql) => sql.into_owned(),
+        Err(e) => panic!("refused ({e}): {sql}"),
+    };
+    let types = |sql: &str| match read_types_of(sql, SITE) {
+        Ok(sql) => sql,
+        Err(e) => panic!("refused ({e}): {sql}"),
+    };
+    let scoped = |sql: &str| match scope(sql, SITE) {
+        Ok(Scoped::Unchanged) => None,
+        Ok(Scoped::Rewritten { sql, .. }) => Some(sql),
+        Err(e) => panic!("refused ({e}): {sql}"),
+    };
+    for name in [
+        "category",
+        "category_tag",
+        "item_type",
+        "item",
+        "group_stats",
+    ] {
+        for shape in [
+            "WITH NAME AS (SELECT 1 AS id) SELECT id FROM NAME",
+            "WITH NAME AS (SELECT 1 AS id) SELECT n.id FROM (SELECT id FROM NAME) AS n",
+            "WITH NAME AS (SELECT 1 AS id), b AS (SELECT id FROM NAME) SELECT id FROM b",
+            "WITH RECURSIVE b AS (SELECT id FROM NAME), NAME AS (SELECT 1 AS id) SELECT id FROM b",
+            "WITH Name_Is AS (SELECT 1), NAME AS (SELECT 1 AS id) \
+             SELECT id FROM NAME UNION SELECT id FROM NAME",
+        ] {
+            let sql = shape.replace("NAME", name);
+            assert_eq!(of_categories(&sql), None, "{sql}");
+            assert_eq!(scoped(&sql), None, "{sql}");
+            assert_eq!(types(&sql), None, "{sql}");
+            assert_eq!(moved(&sql), sql, "{sql}");
+        }
+        // Where the query is not visible, the name is the table's: in the query
+        // itself, before it, beside it, with a schema, and in quotes that spell
+        // another name.
+        for shape in [
+            "WITH NAME AS (SELECT id FROM NAME) SELECT id FROM NAME",
+            "WITH b AS (SELECT id FROM NAME), NAME AS (SELECT 1 AS id) SELECT id FROM b",
+            "SELECT id FROM NAME WHERE id IN (WITH NAME AS (SELECT 1 AS id) SELECT id FROM NAME)",
+            "WITH NAME AS (SELECT 1 AS id) SELECT id FROM public.NAME",
+            "WITH \"NAME_\" AS (SELECT 1 AS id) SELECT id FROM NAME",
+        ] {
+            let sql = shape.replace("NAME", name);
+            // One predicate, one view or one function: the visible name is left.
+            match name {
+                "category" => {
+                    let text = limited(&sql);
+                    assert_eq!(text.matches("tenant_id =").count(), 1, "{text}");
+                }
+                "category_tag" => {
+                    let text = moved(&sql);
+                    assert_eq!(text.matches("category_tag_rows").count(), 1, "{text}");
+                }
+                "item_type" => {
+                    let text = types(&sql).unwrap_or_default();
+                    assert_eq!(text.matches("item_types_of").count(), 1, "{sql}: {text}");
+                }
+                "item" => {
+                    let text = scoped(&sql).unwrap_or_default();
+                    assert_eq!(text.matches("tenant_id =").count(), 1, "{sql}: {text}");
+                }
+                _ => assert!(scope(&sql, SITE).is_err(), "{sql}"),
+            }
+        }
+    }
+    // A write's target is never a `WITH` query, whatever it reads.
+    let write = limited(
+        "INSERT INTO category (id, label) WITH category AS (SELECT 'a' AS id) \
+         SELECT id, id FROM category",
+    );
+    assert!(write.contains("(id, label, tenant_id)"), "{write}");
+    assert!(!write.contains("category.tenant_id"), "{write}");
 }

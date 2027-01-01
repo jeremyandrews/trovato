@@ -272,6 +272,12 @@ pub async fn apply_row_effects_listed(
     )
     .await?;
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
+    // Against the type as it is now: the save may have been checked before a field went
+    // and another of its name was made.
+    if kind == crate::content::kind::PROFILE_CODE {
+        let was = old.map(|o| o.fields);
+        crate::content::profile_kind::refuse_a_link_elsewhere(&definitions, was, new.fields)?;
+    }
     // A tag row's parents, judged and indexed before anything else of it.
     if kind == crate::content::kind::TAG_CODE && stage == WriteStage::Row {
         crate::content::tag_kind::row_effects(conn, old, new).await?;

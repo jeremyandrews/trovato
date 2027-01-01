@@ -1163,7 +1163,18 @@ fn a_with_query_named_as_the_tag_table_reads_no_tag() {
             &json!([]),
         )
         .await;
-        assert_eq!(answer.code, i64::from(ERR_TABLE_NOT_DECLARED), "{answer:?}");
+        assert_eq!(answer.body, json!([{ "weight": 1 }]), "{answer:?}");
+        // Where the query is not visible yet the name is the table's, which it did
+        // not declare.
+        let answer = raw(
+            app,
+            None,
+            false,
+            "WITH category_tag AS (SELECT weight FROM category_tag) SELECT weight FROM category_tag",
+            &json!([]),
+        )
+        .await;
+        assert_ne!(answer.code, 0, "{answer:?}");
         assert_eq!(answer.body, Value::Null);
     });
 }

@@ -286,6 +286,10 @@ pub async fn wait_for_key(conn: &mut sqlx::PgConnection, key: i64) {
 /// [`wait_for_key`], for the transaction open on `conn`: its end gives the
 /// lock back.
 ///
+/// Not for a lock held while an index is built with `CREATE INDEX
+/// CONCURRENTLY`: a build that meets the snapshot of one ask waits for the end
+/// of the transaction the ask was in, long after the snapshot is gone (B575cs).
+///
 /// # Panics
 ///
 /// When the database cannot be asked.
@@ -443,12 +447,59 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        admin_role_without_second_factor(&pool).await;
         if std::env::var("DATABASE_URL").is_ok_and(|shared| shared == database_url) {
             know_the_projects_plugins(&pool).await;
         }
         pool.close().await;
     }
     migrated.push(database_url.to_string());
+}
+
+/// Turn off, on the database `pool` reaches, the second factor that the
+/// network's `administrator` role requires by default (B676), with an explicit
+/// `false` as an administrator would set it.
+///
+/// Why: hundreds of tests sign in as an administrator ([`TestApp::create_test_admin`])
+/// with a password alone, to test something other than signing in, and every
+/// one of them would be held on the setup pages. The tests about the default
+/// itself (`second_factor_default_test`) make their own database or their own
+/// role through the code that makes roles, so they see the real default.
+/// The end to end and accessibility suites seed theirs the same way
+/// (`tests/admin-a11y/scripts/admin-without-second-factor.sh`). This is never
+/// a setting a server reads.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn admin_role_without_second_factor(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE machine_name = 'administrator' AND tenant_id IS NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the administrator role's second factor: {e}"));
+}
+
+/// Turn off the second factor that the site `tenant`'s owner role requires by
+/// default (B676), with an explicit `false`, for the same reason as
+/// [`admin_role_without_second_factor`]: the tests that make a site and sign in
+/// as its owner test something else. `second_factor_default_test` checks a new
+/// site's owner role with the real default.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn owner_role_without_second_factor(pool: &PgPool, tenant: Uuid) {
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE tenant_id = $1 AND machine_name = 'owner'",
+    )
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("turn off the site owner role's second factor: {e}"));
 }
 
 /// The project's plugins and whether each guards fields, as its manifest says and
@@ -1767,8 +1818,8 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
     let db = app.db.clone();
     let handle = shared_runtime_handle();
 
-    // One at a time in this process: every caller that waits below holds a
-    // connection of the pool, and the migration needs one more of the same pool.
+    // One at a time in this process: every caller that waits below has a
+    // connection beyond the pool's, so a process opens one and not one a test.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME
         .lock()
@@ -1776,14 +1827,24 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
 
     std::thread::spawn(move || {
         handle.block_on(async move {
-            // Held for the length of the transaction; the migration runs on its
-            // own connection meanwhile, and any concurrent caller waits here.
-            let mut guard = db.begin().await.expect("begin migration lock");
-            wait_for_key_in(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
+            // The migration runs on a connection of its own meanwhile, and any
+            // concurrent caller waits here. Detached, so that a panic below
+            // closes the session and with it gives the lock back.
+            let mut guard = db
+                .acquire()
+                .await
+                .expect("a connection for the migration lock")
+                .detach();
+            wait_for_key(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
             let result =
                 trovato_kernel::plugin::migration::run_plugin_migrations(&db, plugin, &info, &dir)
                     .await;
-            guard.commit().await.expect("release migration lock");
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(TRANSLATION_MIGRATION_LOCK)
+                .execute(&mut guard)
+                .await
+                .expect("release the migration lock");
+            let _ = sqlx::Connection::close(guard).await;
             result.expect("run the plugin migrations");
         });
     })

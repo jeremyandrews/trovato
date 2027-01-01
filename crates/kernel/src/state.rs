@@ -2444,6 +2444,11 @@ impl AppState {
                 tokio::task::yield_now().await;
                 true
             }
+            Invalidation::Tenant(CacheKind::Categories, tenant) => {
+                self.categories().clear_local_tenant(tenant);
+                tokio::task::yield_now().await;
+                true
+            }
             Invalidation::Tenant(CacheKind::ContentTypes, tenant) => {
                 let reloaded = self.content_types().reload_site(tenant).await;
                 if let Err(e) = &reloaded {

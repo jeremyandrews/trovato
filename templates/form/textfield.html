@@ -17,8 +17,8 @@
         {% if element.required %}required{% endif %}
         {% if element.disabled %}disabled{% endif %}
         {% if element.max_length %}maxlength="{{ element.max_length }}"{% endif %}
-        {% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% endif %}
-        {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
+        {% if element.note %}aria-describedby="{% if element.description %}description-{{ name }} {% endif %}{{ element.note.id }}{% if element.attributes and element.attributes["aria-describedby"] %} {{ element.attributes["aria-describedby"] }}{% endif %}{% if field_error %} error-{{ name }}{% endif %}"{% if field_error %} aria-invalid="true"{% endif %}{% elif field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% endif %}
+        {% if element.attributes %}{% for key, value in element.attributes %}{% if element.note and key == "aria-describedby" %}{% else %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
         {% if element.ajax %}data-ajax-trigger="{{ element.ajax.callback }}" data-ajax-event="{{ element.ajax.event | default(value='change') }}"{% endif %}
     >
 
@@ -29,6 +29,6 @@
     {% endif %}
 
     {% if element.description %}
-    <p class="form-item__description">{{ t(s=element.description) }}</p>
-    {% endif %}
+    <p{% if element.note %} id="description-{{ name }}"{% endif %} class="form-item__description">{{ t(s=element.description) }}</p>
+    {% endif %}{% if element.note %}{% include "form/note.html" %}{% endif %}
 </div>

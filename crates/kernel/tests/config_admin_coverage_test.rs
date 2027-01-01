@@ -153,7 +153,7 @@ fn every_claimed_screen_actually_serves() {
         sqlx::query(
             "INSERT INTO category (id, label, description, hierarchy, weight) \
              VALUES ('cfgaudit_topics', 'Audit Topics', NULL, 0, 0) \
-             ON CONFLICT (id) DO NOTHING",
+             ON CONFLICT (tenant_id, id) DO NOTHING",
         )
         .execute(&app.db)
         .await

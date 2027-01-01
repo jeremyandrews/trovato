@@ -450,6 +450,24 @@ pub(crate) struct RowItem {
     pub(crate) author_id: Uuid,
     /// The code of the item's kind.
     pub(crate) kind: i16,
+    /// Whether it is a translation of a profile, known once the fields of the row are
+    /// decided: its values are then the profile's in every rule.
+    pub(crate) of_profile: bool,
+}
+
+impl RowItem {
+    /// Whether what it holds is a profile's.
+    pub(crate) fn holds_a_profile(&self) -> bool {
+        self.of_profile || self.kind == crate::content::kind::PROFILE_CODE
+    }
+
+    /// The type whose fields it holds.
+    pub(crate) fn fields_of(&self) -> &str {
+        match self.of_profile {
+            true => crate::content::kind::PROFILE_TYPE,
+            false => &self.item_type,
+        }
+    }
 }
 
 impl From<&Item> for RowItem {
@@ -459,6 +477,7 @@ impl From<&Item> for RowItem {
             item_type: item.item_type.clone(),
             author_id: item.author_id,
             kind: item.kind,
+            of_profile: false,
         }
     }
 }
