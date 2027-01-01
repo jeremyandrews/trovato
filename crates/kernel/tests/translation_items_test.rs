@@ -739,10 +739,6 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
                 "ORDER BY lower(title) COLLATE trovato_natural",
             ),
             ("idx_item_listed_fields", "AND fields @> '{\"a\": 1}'"),
-            (
-                "idx_item_listed_search",
-                "AND search_vector @@ to_tsquery('english', 'word')",
-            ),
         ] {
             sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
             leave_only(&mut conn, index).await;
@@ -757,6 +753,20 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
                 let plan = plan(&mut conn, &format!("{kind} {rest}")).await;
                 assert!(plan.contains(index), "{kind} {rest}:\n{plan}");
             }
+            sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+        }
+        // A search asks for the items' own words, of content or of any kind, and for the
+        // comments' entries.
+        for (index, kinds) in [
+            ("idx_item_words", "kind = 0"),
+            ("idx_item_words", "host_id IS NULL"),
+            ("idx_item_comment_words", "kind = 1"),
+        ] {
+            sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+            leave_only(&mut conn, index).await;
+            let words = "search_vector @@ to_tsquery('english', 'word')";
+            let plan = plan(&mut conn, &format!("{kinds} AND {words}")).await;
+            assert!(plan.contains(index), "{kinds}:\n{plan}");
             sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
         }
         leave_only(&mut conn, "idx_item_content_created").await;

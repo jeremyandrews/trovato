@@ -673,7 +673,7 @@ would have done.
 
 The database triggers keep everything derived current inside that
 transaction, as they do for a form save: an item's `search_vector`
-(`trg_item_search`, comments included through `trg_comment_search`), the
+(`trg_item_search`, and `trg_item_search_comment` for a comment), the
 static search index queue (`item_search_index_queue_*`,
 `comment_search_index_queue_*`, `url_alias_search_index_queue`), comment depth
 and an item's comment count.

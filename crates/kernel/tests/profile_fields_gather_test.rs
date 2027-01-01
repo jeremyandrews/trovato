@@ -332,3 +332,80 @@ fn a_limited_field_steers_nothing_for_who_is_refused_it() {
         assert!(told.is_empty(), "{told:#?}");
     });
 }
+
+/// A search of everything at once finds an item by its comments for everybody,
+/// and of the profiles the viewer's own alone: one that is found says what its fields
+/// hold. No profile has words to find unless another release left some.
+#[test]
+fn a_search_of_every_kind_finds_no_profile_of_somebody_else() {
+    run_test(async {
+        let world = World::new("pggwords").await;
+        let [ada, bert, _] = &world.people;
+        let db = &world.site.app.db;
+        let word = format!("harbour{}", &Uuid::now_v7().simple().to_string()[16..]);
+        let page = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id) \
+             VALUES ($1, 'page', 'A page', $2, 1, 1, 1, $3)",
+        )
+        .bind(page)
+        .bind(ada.id)
+        .bind(world.site.site.tenant)
+        .execute(db)
+        .await
+        .unwrap();
+        trovato_kernel_test_common::comments::Seed::new(page, bert.id, &word)
+            .store(db)
+            .await;
+        sqlx::query(
+            "UPDATE item SET search_vector = to_tsvector('english', $2) WHERE id = ANY($1)",
+        )
+        .bind([ada.profile, bert.profile])
+        .bind(&word)
+        .execute(db)
+        .await
+        .unwrap();
+        let listed = async |viewer: &UserContext, search: bool| {
+            let mut asked = json!({ "base_table": "item", "filters": [],
+                "kinds": ["content", "profile"] });
+            if search {
+                asked["filters"] = json!([{ "field": "search_vector",
+                    "operator": "full_text_search", "value": word }]);
+            }
+            let context = QueryContext {
+                current_user_id: Some(viewer.id),
+                viewer: Some(viewer.clone()),
+                ..Default::default()
+            };
+            let gather = world.site.app.state.gather();
+            let result = world
+                .site
+                .within(gather.execute_definition(
+                    &serde_json::from_value(asked).unwrap(),
+                    &serde_json::from_value(json!({ "items_per_page": 50 })).unwrap(),
+                    1,
+                    HashMap::new(),
+                    LIVE_STAGE_ID,
+                    &context,
+                ))
+                .await
+                .unwrap();
+            let id = |row: &Value| row["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+            let mut ids: Vec<Uuid> = result.items.iter().map(id).collect();
+            ids.sort();
+            (ids, result.total)
+        };
+        for (who, viewer, own) in [
+            ("a visitor", visitor(), None),
+            ("a member", member(), None),
+            ("Ada", ada.context(), Some(ada.profile)),
+        ] {
+            let (all, _) = listed(&viewer, false).await;
+            assert!(all.contains(&bert.profile), "{who} may read it");
+            let mut expected: Vec<Uuid> = [page].into_iter().chain(own).collect();
+            expected.sort();
+            let total = expected.len() as u64;
+            assert_eq!(listed(&viewer, true).await, (expected, total), "{who}");
+        }
+    });
+}

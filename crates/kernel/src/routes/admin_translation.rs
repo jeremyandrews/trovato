@@ -398,7 +398,7 @@ async fn translation_list(
 
     // What is not on the site is named only to who may translate the item, by
     // the state it is in.
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let workflow = translation_home::workflow_of(&state, &item).await;
     let standings = state
         .items()
         .translation_standings(id, workflow.as_ref())
@@ -642,7 +642,7 @@ async fn render_translation_edit(
             .map(&translated),
     );
     // Whether readers get the words: by the type's workflow, or by a box.
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let workflow = translation_home::workflow_of(state, &item).await;
     let drafted = stored.is_some_and(|words| words.is_draft(workflow.as_ref()));
     let publishing = match &workflow {
         Some(workflow) => {
@@ -878,6 +878,13 @@ async fn translation_save(
             "A translation needs a title.",
         ));
     }
+    let content_type = state.content_types().get(&item.item_type);
+    let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
+    errors.extend(translation_home::refuse_shared_values(
+        item.kind,
+        definitions,
+        posted.0.iter().map(|(name, _)| name.as_str()),
+    ));
     let form_state = match admin_form::check(
         &state,
         &session,
@@ -916,9 +923,7 @@ async fn translation_save(
     // one this editor may use, and the filter of that format runs when the
     // translation is shown, whether the text was typed or came from a
     // machine draft.
-    let content_type = state.content_types().get(&item.item_type);
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
-    let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
     // What this language has that the form does not ask for stays: of a draft
     // that waits, and of a translation that was removed, too.
     let stored = match state.items().translation_in_work(id, &lang).await {
