@@ -3372,7 +3372,8 @@
 }
 
 .notice--status + .admin-card,
-.notice--warning + .admin-card {
+.notice--warning + .admin-card,
+.empty-state + .admin-card {
     margin-block-start: var(--space-5);
 }
 

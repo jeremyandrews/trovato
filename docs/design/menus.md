@@ -15,7 +15,7 @@ The `menu` table holds one row per menu of a site.
 | `description` | what it is for, shown to the people who edit menus |
 | `max_depth` | how deep its links may nest, 9 unless set, 16 at the most: **Most levels** on the menu's form, `max_depth` for the tool `menu_update`. A link is not saved deeper than that, and the number is not made smaller than its links need |
 | `link_types` | the link types its links may be, empty for any. Stored and exported for the later step |
-| `settings` | anything else, empty today |
+| `settings` | anything else. `overrides` is what the site says of the [entries plugins put in the menu](#entries-of-plugins) |
 
 The links are items that name their menu in `item.menu_name`. There is no
 foreign key; three rules keep the two together:
@@ -238,6 +238,77 @@ that link's own form.
 On a hosted site the owner sets this for the site's own types. A type the
 network shares is the network's to change.
 
+## Entries of plugins
+
+A plugin's navigation entries (`tap_menu`) are not rows: the kernel holds them in memory
+and builds them again at every start. An entry with no parent is in the menu `main`, one
+under `/user` is in `account`, and one under another entry is in that one's menu. An entry
+under anything else, such as a page of the admin area, is in no menu.
+
+The page of each of the two menus lists its entries under **Entries from plugins**, with an
+**Override** for each: another title, another weight, another place in the same menu, or
+hidden. The tool is `menu_override_set`. Each takes the permission that edits the menu. It
+is kept in the menu's record, by the path the plugin registered:
+
+```yaml
+settings:
+  overrides:
+    /blog:
+      title: News
+      weight: 5
+      parent: /about    # the path of another entry of this menu, or "" for the top level
+      shown: false
+```
+
+- **What is left out is as the plugin says.** An override that says nothing is removed.
+  Where there was none, nothing is written. A path that is no entry of the menu and has no
+  override is refused, since it was mistyped.
+- **It changes the menu and nothing else.** Hiding an entry does not close its page, and who
+  may open the page, its breadcrumbs, its tabs and its address stay the plugin's. A hidden
+  entry takes the entries of its menu under it along. An entry is drawn only for who may
+  open its page, and not under one the person may not see. An entry `/user` of `main` is
+  the top of `account` too: hidden in `main`, it leaves the account links as they are.
+- **The title is the same in every language**, and it is text: markup in it is shown as it
+  was typed.
+- **An entry its plugin keeps out of menus stays out.** To show such a page, add a link to it.
+- **Moving is within the menu.** An entry of `main` is not put under `/user`, whose entries
+  are the account links. An entry is not put under itself or under one of its own, nor
+  deeper than the menu's **Most levels**. Both are checked under the lock on the menu, so
+  two moves at once make no loop.
+- **An override outlives its entry.** When the site cannot change the entry, for example
+  because the plugin is off, gone, or given to the site by the operator, the override is
+  kept, listed under **Overrides that are not used**, and can be removed there. It counts
+  again as soon as the site can change the entry.
+- **An entry may be registered twice**, as the page and the post of a form are, with another
+  parent each time. Without an override it is drawn under both. What counts on the menu's
+  page, and for what may go under what, is the place of its page. Moved, it is at the new
+  place only. No entry is drawn under itself, wherever its places are.
+
+An override is exported and imported with its menu. An import refuses a file by name when
+an override in it is not of the shape above, an unknown key among them, and writes nothing
+of the set. It refuses the same way `settings` that are no map. It keeps an override of an
+entry this server does not have, and it keeps parents that lead round among the overrides of
+the file, with a warning: moves that were each in order can store such a round while a plugin
+was off, and a site's own export is always taken back.
+Since a menu's file holds all of the menu, importing one without overrides removes those of
+the site, and the import warns with how many it removed.
+
+A parent that leads round to the entry itself, or deeper than 16 levels, can still come from
+a statement, from a file, or from a move made while a plugin was off. It loses no entry: the
+last such parent by path is passed over until the rest is a tree, and what else that override
+says counts. Until it is taken away, which parent is passed over can change with the next move.
+
+Each site says this for itself. On a hosted site the entries of `main` are not drawn at all
+([Who draws a menu](#who-draws-a-menu)), so there only `account` has entries. The screens of
+a hosted site do not name the entries of a plugin the operator gave it. An entry of another
+plugin under one of those is listed with "Another entry" as its place, and `menu_get` leaves
+its `parent` out.
+
+The overrides are read in the statement that reads the links of a page, and cached with
+them, so they cost a page no statement. Entries of one weight are drawn in the order the
+plugins registered them: by the weight of the plugin's taps, then by its name, then as the
+plugin lists them.
+
 ## What other systems ship
 
 | System | Menus or menu places it ships | Source |
@@ -325,8 +396,9 @@ already shows, nor for `social`, `legal` or `utility` where the site has links i
 that menu and no tile was ever given for it: publishing them is the owner's choice. Saving the settings of the theme a site already uses does not
 move its header into tiles.
 
-A single site with no `main` menu keeps the plugins' entries: a
-`main_nav` tile shows those until the site has a link of its own.
+A single site with no link in `main` keeps the plugins' entries, as the site
+[renamed, moved or hid them](#entries-of-plugins): a `main_nav` tile shows those until the
+site has a link of its own. From then on visitors see the links only, and the menu's page says so.
 
 **The guard.** `theme::menus_tests` fails when a theme under `themes/` does not
 place each of the six once, in a region its page draws, or draws one itself. The

@@ -6588,6 +6588,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_main_entries"
+version = "0.108.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_members"
 version = "0.108.0"
 dependencies = [

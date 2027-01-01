@@ -2353,6 +2353,12 @@ fn tap_menu() -> Vec<MenuDefinition> {
 
 A path with a parameter (`:slug`, `*path` or `{slug}`) is a route only and never shows in navigation; only `{uid}`, filled with the viewer's id, becomes a link.
 
+An entry with no parent is in the main menu and one under `/user` is in the account menu. A
+site can [rename, move or hide it there](design/menus.md#entries-of-plugins), by the path you
+register, so keep that path from release to release. Your routes, their permissions, tabs and
+breadcrumbs stay as you declare them. Entries of one weight are drawn in the order you list
+them.
+
 ### Defining Permissions
 
 ```rust
