@@ -179,6 +179,7 @@
             tools: tools,
             placeholder: tr('Start writing or click + to add a block...'),
             onChange: function () {
+                editor._told = true;
                 // Debounce save
                 if (editor._saveTimer) clearTimeout(editor._saveTimer);
                 editor._saveTimer = setTimeout(function () {
@@ -189,6 +190,49 @@
 
         // Store reference for form submission
         container._editorInstance = editor;
+        if (isListOfBlocks(hiddenInput.value)) {
+            rememberFirst(editor);
+        }
+    }
+
+    /**
+     * Whether `value` is a stored list of blocks. Anything else is replaced by
+     * what the editor says, an empty value among them.
+     */
+    function isListOfBlocks(value) {
+        try {
+            return Array.isArray(JSON.parse(value));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /**
+     * Remember what `editor` says of the blocks it was given. It says them in a
+     * way of its own (without the ones it finds empty, with what a tool adds),
+     * so written back unchanged they would look changed to the server.
+     */
+    function rememberFirst(editor) {
+        Promise.resolve(editor.isReady).then(function () {
+            return editor.save();
+        }).then(function (outputData) {
+            editor._first = JSON.stringify(editorJsToTrovato(outputData));
+        }).catch(function () {
+            // Without it every submission writes, as for a field that held nothing.
+        });
+    }
+
+    /**
+     * Write what the editor says into its hidden input, unless that is what it
+     * said of the blocks it was given: then the value stays as it is. Once the
+     * editor has told of a change it is always written: the change may have been
+     * made before the first answer, or be undone by now.
+     */
+    function writeBlocks(editor, hiddenInput, outputData) {
+        var now = JSON.stringify(editorJsToTrovato(outputData));
+        if (now !== editor._first || editor._told) {
+            hiddenInput.value = now;
+        }
     }
 
     /**
@@ -265,8 +309,7 @@
      */
     function saveEditorData(editor, hiddenInput) {
         editor.save().then(function (outputData) {
-            var blocks = editorJsToTrovato(outputData);
-            hiddenInput.value = JSON.stringify(blocks);
+            writeBlocks(editor, hiddenInput, outputData);
         }).catch(function (err) {
             console.error('Block editor save failed:', err);
         });
@@ -428,8 +471,7 @@
                     e.preventDefault();
                     Promise.all(editors.map(function (entry) {
                         return entry.editor.save().then(function (outputData) {
-                            var blocks = editorJsToTrovato(outputData);
-                            entry.input.value = JSON.stringify(blocks);
+                            writeBlocks(entry.editor, entry.input, outputData);
                         });
                     })).then(resubmit).catch(function (err) {
                         console.error('Block editor save failed on submit:', err);

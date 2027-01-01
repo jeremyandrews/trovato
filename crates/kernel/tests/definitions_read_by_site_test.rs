@@ -52,6 +52,12 @@ const KINDS: &[Kind] = &[
                  the comment types of every site for a listing over all of them among them",
             ),
             (
+                "crates/kernel/src/content/profile_kind.rs",
+                1,
+                "which sites read the shared type of profiles: a write of it asks about the people \
+                 of each site without a type of its own",
+            ),
+            (
                 "crates/kernel/migrations/20270102195908_comment_link_names.sql",
                 7,
                 "the trigger on both tables: each row is held to its own site's names of links, and a \

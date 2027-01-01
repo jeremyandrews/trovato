@@ -200,6 +200,13 @@ pub enum AddFieldError {
         category: String,
     },
 
+    /// The type does not take such a field, or not this change of one.
+    #[error("{problem}")]
+    Refused {
+        /// Why, as the form shows it.
+        problem: String,
+    },
+
     /// A comment type cannot have a field of this name: a comment, or its form,
     /// has something called so.
     #[error("{problem}")]
@@ -217,7 +224,17 @@ pub enum AddFieldError {
 
     /// Loading the content type, or writing the new field list, failed.
     #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for AddFieldError {
+    fn from(e: anyhow::Error) -> Self {
+        match e.downcast::<CreateContentTypeError>() {
+            Ok(CreateContentTypeError::InvalidRules { problem }) => Self::Refused { problem },
+            Ok(other) => Self::Other(other.into()),
+            Err(e) => Self::Other(e),
+        }
+    }
 }
 
 /// Why a content type could not be created.
@@ -1083,29 +1100,28 @@ impl ContentTypeRegistry {
         types
     }
 
-    /// Those of `names` that are no field of the comment type `type_name`; none
-    /// for a type of another kind, whose items show what they hold whether or not
-    /// a field says so. A comment holds the values of a field that was deleted
-    /// from its type, and with the field went the rules on who may see them. Read
-    /// as [`Self::limited_fields`] is; of a type that cannot be read every name is
-    /// one, but a comment's own fields.
-    pub(crate) async fn undeclared_on_a_comment(
-        &self,
-        type_name: &str,
-        names: &[String],
-    ) -> Vec<String> {
-        if self.kind_of(type_name) != crate::content::kind::COMMENT_KIND {
-            return Vec::new();
-        }
+    /// Those of `names` that are no field of `type_name`, the type of a comment or a
+    /// profile; none for a type of another kind, whose items show what they hold
+    /// whether or not a field says so. A comment or a profile holds the values of a
+    /// field that was deleted from its type, and with the field went the rules on who
+    /// may see them. Read as [`Self::limited_fields`] is; of a type that cannot be read
+    /// every name is one, but those the kernel gives each of the kind.
+    pub(crate) async fn undeclared_on(&self, type_name: &str, names: &[String]) -> Vec<String> {
+        use crate::content::kind::{COMMENT_KIND, PROFILE_KIND};
+        let of_the_kernel: fn(&str) -> bool = match self.kind_of(type_name) {
+            kind if kind == COMMENT_KIND => |name| comment_fields::OWN.contains(&name),
+            kind if kind == PROFILE_KIND => crate::content::profile_kind::is_the_kernels,
+            _ => return Vec::new(),
+        };
         let def = match self.cached(type_name) {
             Some(cached) => Some(cached),
             None => self.get_or_load(type_name).await.unwrap_or_else(|e| {
-                warn!(error = %e, type_name, "comment type unreadable; its added fields withheld");
+                warn!(error = %e, type_name, "type unreadable; its added fields withheld");
                 None
             }),
         };
         let declared = |name: &String| {
-            comment_fields::OWN.contains(&name.as_str())
+            of_the_kernel(name)
                 || def
                     .iter()
                     .flat_map(|d| &d.fields)
@@ -1136,6 +1152,23 @@ impl ContentTypeRegistry {
             })
             .map(|f| f.field_name)
             .collect())
+    }
+
+    /// The fields of the site's profile type whose visibility opens them to `viewer` in
+    /// somebody else's profile, read as [`Self::limited_fields`] reads the limits: from
+    /// the loaded definition, without counting a lookup.
+    pub(crate) async fn open_profile_fields(
+        &self,
+        viewer: &crate::tap::UserContext,
+    ) -> Result<HashSet<String>> {
+        let name = crate::content::kind::PROFILE_TYPE;
+        let def = match self.cached(name) {
+            Some(cached) => Some(cached),
+            None => self.get_or_load(name).await?,
+        };
+        Ok(def.map_or_else(HashSet::new, |def| {
+            crate::content::profile_kind::open_to(&def.fields, viewer)
+        }))
     }
 
     /// Get a content type by machine name with DB fallback on cache miss.
@@ -1468,6 +1501,9 @@ impl ContentTypeRegistry {
     /// `settings` over the whole column, so saving the edit form deleted every
     /// field the type declared, and the cache, rebuilt from the previous cache
     /// entry, hid the loss until the next reload from the database.
+    ///
+    /// The type of a site's profiles is refused moderation
+    /// (`profile_kind::refuse_moderation`).
     pub async fn update(
         &self,
         machine_name: &str,
@@ -1521,6 +1557,10 @@ impl ContentTypeRegistry {
         let opened = ItemType::open_for_write(&mut tx, machine_name)
             .await?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
+        let patch = serde_json::Value::Object(patch);
+        if opened.row.kind == crate::content::kind::PROFILE_KIND {
+            crate::content::profile_kind::refuse_moderation(&opened.row.settings, &patch)?;
+        }
         let target = WriteTarget::of(&opened);
         let sql = format!(
             "UPDATE {table} SET \
@@ -1541,7 +1581,7 @@ impl ContentTypeRegistry {
             .bind(label)
             .bind(description)
             .bind(title_label)
-            .bind(serde_json::Value::Object(patch));
+            .bind(patch);
         if let Some(site) = target.site {
             query = query.bind(site);
         }
@@ -1663,7 +1703,7 @@ impl ContentTypeRegistry {
         self.persist_fields(type_name, &def).await.map_err(
             |e| match comment_fields::used_for_links(&e) {
                 Some(problem) => AddFieldError::NameNotForComments { problem },
-                None => AddFieldError::Other(e),
+                None => e.into(),
             },
         )?;
 
@@ -1711,10 +1751,20 @@ impl ContentTypeRegistry {
             .await?
             .with_context(|| format!("content type '{type_name}' not found"))?;
         if opened.row.kind == crate::content::kind::PROFILE_KIND {
-            crate::content::profile_kind::refuse_changing_own_fields(&opened.row.settings, &patch)
-                .map_err(|e| CreateContentTypeError::InvalidRules {
-                    problem: format!("{e}."),
-                })?;
+            use crate::content::profile_kind;
+            let stored = &opened.row.settings;
+            let refused = |e: anyhow::Error| CreateContentTypeError::InvalidRules {
+                problem: format!("{e}."),
+            };
+            profile_kind::refuse_changing_own_fields(stored, &patch).map_err(refused)?;
+            if let Err(e) =
+                profile_kind::refuse_links_left(&mut tx, opened.site, stored, &patch).await
+            {
+                return Err(match e.is::<profile_kind::LinksLeft>() {
+                    true => refused(e).into(),
+                    false => e,
+                });
+            }
         }
         let target = WriteTarget::of(&opened);
         let patch_sql = format!(

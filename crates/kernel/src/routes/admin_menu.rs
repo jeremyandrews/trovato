@@ -1873,8 +1873,16 @@ async fn render_form(
     let mut form = link_form(&action, editing, parents, values, found, search_url, links);
     let mut media = FormMedia::default();
     if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
-        let fields =
-            item_form::field_builder(state, session, &viewer, &added, item, posted, None, &action);
+        let fields = item_form::field_builder(
+            state,
+            session,
+            &viewer,
+            &added,
+            item,
+            posted,
+            None,
+            Some(action.as_str()),
+        );
         match fields.await {
             Ok((builder, listed)) => {
                 media = listed;
