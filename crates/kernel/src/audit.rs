@@ -289,6 +289,14 @@ pub enum SecurityEventKind {
     /// `details.codes_left` is how many are unused now. Never the code.
     TotpRecoveryCodeUsed,
 
+    // ── Proof of the account (B674) ─────────────────────────────────────────
+    /// A proof that the account is its owner's, asked before a passkey, an
+    /// app, recovery codes or a linked provider is added, was refused.
+    /// `details.reason` says why, `details.purpose` what it was for and
+    /// `details.proof` what kind was given (`none` when nothing was). Never
+    /// the password, the code or the assertion.
+    AccountProofRefused,
+
     // ── Files (B321a) ───────────────────────────────────────────────────────
     /// A file was refused before it was stored. `details` holds the file's
     /// `filename`, `sha256` and `size`, the `reason` (`infected`, `scan_error`,
@@ -348,6 +356,7 @@ impl SecurityEventKind {
             Self::TotpEnrolled => "totp.enrolled",
             Self::TotpRemoved => "totp.removed",
             Self::TotpRecoveryCodeUsed => "totp.recovery_code_used",
+            Self::AccountProofRefused => "account.proof_refused",
 
             Self::FileUploadRefused => "file.upload_refused",
         }
@@ -967,6 +976,7 @@ mod tests {
             SecurityEventKind::TotpEnrolled,
             SecurityEventKind::TotpRemoved,
             SecurityEventKind::TotpRecoveryCodeUsed,
+            SecurityEventKind::AccountProofRefused,
             SecurityEventKind::FileUploadRefused,
         ];
         let mut seen = std::collections::HashSet::new();

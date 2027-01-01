@@ -2146,3 +2146,76 @@ async fn save_item_holds_a_comment_to_its_types_rules() {
     assert!(edited > 0, "{edited}");
     assert_eq!(stored, "Something else");
 }
+
+/// What a plugin is told of a menu link has none of the keys only the kernel reads,
+/// whichever function it asks, the answer to its own save among them.
+#[test]
+fn no_answer_has_the_kernels_own_keys_of_a_menu_link() {
+    common::run_test(async {
+        let pool = probe_pool().await;
+        let items = items_for(&pool);
+        let link = items
+            .create_menu_link(
+                trovato_kernel::content::menu_link_kind::NewMenuLink::new(
+                    "main",
+                    "Told by the host",
+                    json!({ "uri": format!("/told-{}", Uuid::now_v7().simple()) }),
+                ),
+                &admin(),
+            )
+            .await
+            .expect("a menu link");
+        let id = link.id;
+        let cleanup = pool.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&cleanup)
+                .await
+                .expect("remove the link");
+        });
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('_path', '/told', \
+         '_plugin', 'trovato_blog', '_under', $1::text) WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("give it the kernel's keys");
+        items.invalidate(id);
+
+        let told = [
+            ("get-item", id.to_string()),
+            (
+                "save-item",
+                json!({ "id": id, "title": "Told again" }).to_string(),
+            ),
+            (
+                "save-item",
+                json!({ "id": id, "comment_mode": "closed" }).to_string(),
+            ),
+        ];
+        let mut answers = Vec::new();
+        for (function, payload) in &told {
+            let answer = run(&pool, admin(), &items, function, payload, true, false).await;
+            answers.push((*function, answer.code, answer.body));
+        }
+        let kept: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        for (function, code, body) in answers {
+            assert!(
+                code > 0 && body.contains(&id.to_string()),
+                "{function}: {code} {body}"
+            );
+            for key in ["_path", "_plugin", "_under"] {
+                assert!(!body.contains(&format!("\"{key}\"")), "{function}: {body}");
+            }
+        }
+        for key in ["_path", "_plugin", "_under"] {
+            assert!(kept.get(key).is_some(), "{key} is still stored: {kept}");
+        }
+    });
+}
