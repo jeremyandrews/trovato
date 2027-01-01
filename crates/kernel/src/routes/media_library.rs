@@ -32,7 +32,7 @@ use super::helpers::{
 use crate::access::media::ACCESS_MEDIA_OVERVIEW;
 use crate::content::file_refs::file_field_values;
 use crate::content::media::{self, MediaTypeSettings, SourceField};
-use crate::content::media_library::{Cursor, LibraryPage, LibrarySort, Turn, page};
+use crate::content::media_library::{Cursor, Filters, LibraryPage, LibrarySort, Turn, page};
 use crate::file::FileInfo;
 use crate::form::{Form, FormElement};
 use crate::models::Item;
@@ -77,7 +77,7 @@ async fn front_library(
 /// GET /admin/media, the library's address before it listed media items: moved
 /// for good, with what the address asked for where it still means something.
 async fn old_library(Query(params): Query<HashMap<String, String>>) -> Response {
-    moved_to(Asked::of(&params).address(ADMIN_PATH, &[]))
+    moved_to(Asked::of_old(&params).address(ADMIN_PATH, &[]))
 }
 
 /// A permanent redirect to `address`.
@@ -123,11 +123,29 @@ struct Asked<'a> {
     item_type: Option<&'a str>,
     sort: LibrarySort,
     display: Option<Display>,
+    /// Published (1) or unpublished (0).
+    status: Option<i16>,
+    /// One language, by its code.
+    language: Option<&'a str>,
+    /// Another author, by the account's name.
+    author: Option<&'a str>,
+    /// The viewer's own media.
+    mine: bool,
+    /// Images with no alternative text that are not marked decorative.
+    missing_alt: bool,
+    /// Words of the name, alternative text, caption or file name.
+    words: Option<&'a str>,
 }
+
+/// The longest text filter the library reads; anything longer is no filter.
+const MAX_FILTER_TEXT: usize = 200;
 
 impl<'a> Asked<'a> {
     fn of(params: &'a HashMap<String, String>) -> Self {
         let word = |name: &str| params.get(name).map(|value| value.trim());
+        let text = |name: &str| {
+            word(name).filter(|t| !t.is_empty() && t.chars().count() <= MAX_FILTER_TEXT)
+        };
         Self {
             // `all` is how older addresses say no type.
             item_type: word("type").filter(|t| !t.is_empty() && *t != "all"),
@@ -135,10 +153,51 @@ impl<'a> Asked<'a> {
                 .and_then(LibrarySort::of_word)
                 .unwrap_or_default(),
             display: word("display").and_then(Display::of_word),
+            status: word("status").and_then(|s| match s {
+                "0" => Some(0),
+                "1" => Some(1),
+                _ => None,
+            }),
+            // A language code: letters, digits and dashes.
+            language: word("language").filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 12
+                    && code
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            }),
+            author: text("author"),
+            mine: word("mine") == Some("1"),
+            // The checkbox sends `1`; an address writes `missing`.
+            missing_alt: matches!(word("alt"), Some("missing" | "1")),
+            words: text("q"),
         }
     }
 
-    /// `path` asking for the same type, sort and display, and for `more`.
+    /// Only what an address of the old file library still means: its type,
+    /// sort and display.
+    fn of_old(params: &'a HashMap<String, String>) -> Self {
+        let asked = Self::of(params);
+        Self {
+            item_type: asked.item_type,
+            sort: asked.sort,
+            display: asked.display,
+            ..Self::default()
+        }
+    }
+
+    /// Whether any filter is asked for.
+    fn filtered(&self) -> bool {
+        self.item_type.is_some()
+            || self.status.is_some()
+            || self.language.is_some()
+            || self.author.is_some()
+            || self.mine
+            || self.missing_alt
+            || self.words.is_some()
+    }
+
+    /// `path` asking for the same filters, sort and display, and for `more`.
     fn address(&self, path: &str, more: &[(&str, &str)]) -> String {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if let Some(item_type) = self.item_type {
@@ -149,6 +208,24 @@ impl<'a> Asked<'a> {
         }
         if let Some(display) = self.display {
             query.append_pair("display", display.word());
+        }
+        if let Some(status) = self.status {
+            query.append_pair("status", if status == 0 { "0" } else { "1" });
+        }
+        if let Some(language) = self.language {
+            query.append_pair("language", language);
+        }
+        if let Some(author) = self.author {
+            query.append_pair("author", author);
+        }
+        if self.mine {
+            query.append_pair("mine", "1");
+        }
+        if self.missing_alt {
+            query.append_pair("alt", "missing");
+        }
+        if let Some(words) = self.words {
+            query.append_pair("q", words);
         }
         for (name, value) in more {
             query.append_pair(name, value);
@@ -175,8 +252,11 @@ struct Library {
     /// The pages beside this one; empty when there is none.
     previous_url: String,
     next_url: String,
-    /// Whether one type is asked for, and the address that asks for none.
+    /// Whether a filter is asked for, and the address that asks for none.
     filtered: bool,
+    /// Whether `next_url` continues a search that met its bound with fewer
+    /// than a page of matches ("continue searching").
+    searching: bool,
     clear_url: String,
     /// Whether this is an admin page, which writes times its own way.
     in_admin: bool,
@@ -271,8 +351,37 @@ async fn library(
     let known = asked
         .item_type
         .is_none_or(|t| types.iter().any(|(def, _)| def.machine_name == t));
-    let listed = if known {
-        page(state.db(), asked.sort, asked.item_type, turn.clone()).await
+    // Another author is found by name; one nobody has authors nothing.
+    let author = if asked.mine {
+        Some(Some(user.id))
+    } else if let Some(name) = asked.author {
+        match crate::models::User::find_by_name(state.db(), name).await {
+            Ok(found) => Some(found.map(|account| account.id)),
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "failed to find a media author");
+                return render_server_error("Failed to load media library.");
+            }
+        }
+    } else {
+        None
+    };
+    let filters = Filters {
+        item_type: asked.item_type.map(str::to_string),
+        status: asked.status,
+        language: asked.language.map(str::to_string),
+        author: author.flatten(),
+        // The image types: those whose source is an image.
+        missing_alt: asked.missing_alt.then(|| {
+            types
+                .iter()
+                .filter(|(_, settings)| settings.as_ref().is_some_and(|s| s.source == "image"))
+                .map(|(def, _)| def.machine_name.clone())
+                .collect()
+        }),
+        words: asked.words.map(str::to_string),
+    };
+    let listed = if known && author != Some(None) {
+        page(state.db(), asked.sort, &filters, turn.clone()).await
     } else {
         Ok(LibraryPage::default())
     };
@@ -292,8 +401,22 @@ async fn library(
         }
     };
 
+    // The names the author field offers: those that start with what was
+    // typed, else the authors the page names.
+    let mut suggested: Vec<String> = match asked.author {
+        Some(typed) => authors_starting(state, typed).await,
+        None => Vec::new(),
+    };
+    for row in &rows {
+        if let Some(name) = &row.author
+            && !suggested.contains(name)
+        {
+            suggested.push(name.clone());
+        }
+    }
+
     let mut context = tera::Context::new();
-    let form = filter_form(state, session, &viewer, &path, &asked, &types).await;
+    let form = filter_form(state, session, &viewer, &path, &asked, &types, &suggested).await;
     match form {
         Ok(form) => context.insert("filter_form", &form),
         Err(refusal) => return refusal,
@@ -342,7 +465,8 @@ async fn library(
             displays,
             previous_url: link("before", &listed.previous),
             next_url: link("after", &listed.next),
-            filtered: asked.item_type.is_some(),
+            filtered: asked.filtered(),
+            searching: listed.searching,
             clear_url: path,
             in_admin: shell == Shell::Admin,
         },
@@ -373,7 +497,10 @@ async fn library(
     }
 }
 
-/// The type select, as a GET form that keeps the sort.
+/// The filters, as a GET form that keeps the sort: type, status, language on
+/// a site of more than one, author (offered from `suggested`), "mine",
+/// missing alternative text and words.
+#[allow(clippy::too_many_arguments)] // The page's parts, each read once here.
 async fn filter_form(
     state: &AppState,
     session: &Session,
@@ -384,9 +511,10 @@ async fn filter_form(
         trovato_sdk::types::ContentTypeDefinition,
         Option<MediaTypeSettings>,
     )],
+    suggested: &[String],
 ) -> Result<String, Response> {
     let text = AdminText::for_page(state, viewer, path).await;
-    let clear = if asked.item_type.is_some() {
+    let clear = if asked.filtered() {
         format!(
             r#"<a class="filter-clear" href="{}">{}</a>"#,
             tera::escape_html(path),
@@ -399,6 +527,15 @@ async fn filter_form(
         .iter()
         .map(|(def, _)| (def.machine_name.clone(), def.label.clone()))
         .collect();
+    let statuses = vec![
+        ("1".to_string(), text.plain("Published", &[])),
+        ("0".to_string(), text.plain("Unpublished", &[])),
+    ];
+    // The names the browser offers as the author is typed.
+    let authors: String = suggested
+        .iter()
+        .map(|name| format!(r#"<option value="{}">"#, tera::escape_html(name)))
+        .collect();
     let mut form = Form::new("list-filter")
         .method("get")
         .action(path)
@@ -406,14 +543,88 @@ async fn filter_form(
         .attribute("role", "search")
         .attribute("aria-label", text.plain("Filter media", &[]))
         .element(
+            "q",
+            FormElement::textfield()
+                .title("Words")
+                .attribute("type", "search")
+                .max_length(MAX_FILTER_TEXT)
+                .default_value(asked.words.unwrap_or_default())
+                .weight(0),
+        )
+        .element(
             "type",
             FormElement::select(options)
                 .data_options()
                 .title("Type")
                 .placeholder("All files")
                 .default_value(asked.item_type.unwrap_or_default())
-                .weight(0),
+                .weight(1),
+        )
+        .element(
+            "status",
+            FormElement::select(statuses)
+                .data_options()
+                .title("Status")
+                .placeholder("Any status")
+                .default_value(match asked.status {
+                    Some(0) => "0",
+                    Some(_) => "1",
+                    None => "",
+                })
+                .weight(2),
+        )
+        .element(
+            "author",
+            FormElement::textfield()
+                .title("Author")
+                .attribute("list", "media-authors")
+                .attribute("autocomplete", "off")
+                .max_length(MAX_FILTER_TEXT)
+                .default_value(asked.author.unwrap_or_default())
+                .suffix(format!(
+                    r#"<datalist id="media-authors">{authors}</datalist>"#
+                ))
+                .weight(4),
+        )
+        .element(
+            "mine",
+            FormElement::checkbox()
+                .title("Mine")
+                .default_value(asked.mine)
+                .weight(5),
+        )
+        .element(
+            "alt",
+            FormElement::checkbox()
+                .title("Missing alt text")
+                .default_value(asked.missing_alt)
+                .weight(6),
         );
+    let languages = state.known_languages();
+    if languages.len() > 1 {
+        let names: HashMap<String, String> = crate::models::Language::list_all(state.db())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|language| (language.id, language.label))
+            .collect();
+        let options = languages
+            .iter()
+            .map(|code| {
+                let label = names.get(code).cloned().unwrap_or_else(|| code.clone());
+                (code.clone(), label)
+            })
+            .collect();
+        form = form.element(
+            "language",
+            FormElement::select(options)
+                .data_options()
+                .title("Language")
+                .placeholder("Any language")
+                .default_value(asked.language.unwrap_or_default())
+                .weight(3),
+        );
+    }
     if asked.sort != LibrarySort::default() {
         form = form.element(
             "sort",
@@ -430,6 +641,31 @@ async fn filter_form(
             .weight(99),
     );
     super::admin_form::render_in(state, session, viewer, &text, form, &[]).await
+}
+
+/// Up to ten names of the site's accounts that start with `typed`, ignoring
+/// case, by name: what the author field offers. None when the read fails.
+async fn authors_starting(state: &AppState, typed: &str) -> Vec<String> {
+    let mut pattern = String::with_capacity(typed.len() + 1);
+    for c in typed.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    sqlx::query_scalar(
+        "SELECT name FROM users WHERE tenant_id = $1 AND LOWER(name) LIKE LOWER($2) ESCAPE '\\' \
+         ORDER BY LOWER(name) LIMIT 10",
+    )
+    .bind(crate::tenant_scope::write_tenant())
+    .bind(pattern)
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to offer media authors");
+        Vec::new()
+    })
 }
 
 /// What a page shows of the media items `ids`, in their order, drawn as
@@ -636,9 +872,27 @@ mod tests {
     fn an_address_keeps_only_what_the_library_reads() {
         assert_eq!(address(&[]), ADMIN_PATH);
         assert_eq!(
-            address(&[("q", "boat"), ("page", "2"), ("type", "all")]),
+            address(&[
+                ("page", "2"),
+                ("type", "all"),
+                ("status", "2"),
+                ("mine", "yes")
+            ]),
             ADMIN_PATH
         );
+        // The filters are kept, in one order, the checkbox's `1` as `missing`.
+        assert_eq!(
+            address(&[
+                ("q", " red boat "),
+                ("alt", "1"),
+                ("mine", "1"),
+                ("author", "ann"),
+                ("language", "fr"),
+                ("status", "0"),
+            ]),
+            "/admin/content/media?status=0&language=fr&author=ann&mine=1&alt=missing&q=red+boat"
+        );
+        assert_eq!(address(&[("language", "f r"), ("q", "")]), ADMIN_PATH);
         assert_eq!(
             address(&[("sort", "name"), ("type", "a b"), ("display", "table")]),
             "/admin/content/media?type=a+b&sort=name&display=table"
