@@ -18,7 +18,8 @@
 
   var modal = null;
   var callback = null;
-  var currentPage = 1;
+  // The `next` of the last page loaded: where "Load more" goes on from.
+  var currentAfter = null;
   var currentType = '';
   var currentSearch = '';
 
@@ -100,7 +101,7 @@
     // Type filter
     overlay.querySelector('.media-picker-type-filter').addEventListener('change', function() {
       currentType = this.value;
-      currentPage = 1;
+      currentAfter = null;
       loadMedia(true);
     });
 
@@ -111,14 +112,13 @@
       var val = this.value;
       searchTimeout = setTimeout(function() {
         currentSearch = val;
-        currentPage = 1;
+        currentAfter = null;
         loadMedia(true);
       }, 300);
     });
 
     // Load more
     overlay.querySelector('.media-picker-load-more').addEventListener('click', function() {
-      currentPage++;
       loadMedia(false);
     });
 
@@ -176,7 +176,7 @@
     }
 
     var params = new URLSearchParams();
-    params.set('page', currentPage);
+    if (!replace && currentAfter) params.set('after', currentAfter);
     params.set('per_page', '24');
     if (currentType) params.set('type', currentType);
     if (currentSearch) params.set('q', currentSearch);
@@ -185,7 +185,7 @@
       .then(function(data) {
         if (replace) grid.innerHTML = '';
 
-        if (data.data.length === 0 && currentPage === 1) {
+        if (data.data.length === 0 && replace) {
           grid.innerHTML =
             '<p class="media-picker-grid-message">' + escapeHtml(tr('No media found.')) + '</p>';
           return;
@@ -227,7 +227,8 @@
 
         // Show/hide "Load more" button
         var loadMore = modal.querySelector('.media-picker-load-more');
-        loadMore.hidden = data.data.length < 24;
+        currentAfter = data.next || null;
+        loadMore.hidden = !currentAfter;
       })
       .catch(function() {
         if (replace) {
@@ -252,7 +253,7 @@
       document.getElementById('media-picker-grid').style.display = '';
       document.getElementById('media-picker-upload').hidden = true;
       modal.querySelector('.media-picker-toolbar').style.display = '';
-      currentPage = 1;
+      currentAfter = null;
       loadMedia(true);
     }
 
@@ -316,7 +317,7 @@
       callback = opts.onSelect || function() {};
       currentType = opts.type || '';
       currentSearch = '';
-      currentPage = 1;
+      currentAfter = null;
 
       // Reset UI state
       modal.querySelector('.media-picker-type-filter').value = currentType;
