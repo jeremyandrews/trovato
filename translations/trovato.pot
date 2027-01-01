@@ -4233,7 +4233,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_menu.rs:1744
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:123
-#: templates/admin/menu-links.html:156
+#: templates/admin/menu-links.html:157
 #: templates/admin/menu-override.html:18
 msgid "Hidden"
 msgstr ""
@@ -6695,6 +6695,10 @@ msgstr ""
 msgid "Override “{entry}” in menu “{menu}”"
 msgstr ""
 
+#: templates/admin/menu-links.html:139
+msgid "Overrides in the {name} menu that are not used"
+msgstr ""
+
 #: templates/admin/menu-links.html:135
 msgid "Overrides that are not used"
 msgstr ""
@@ -6972,7 +6976,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_menu.rs:1709
 #: crates/kernel/src/routes/admin_search.rs:370
 #: templates/admin/menu-links.html:97
-#: templates/admin/menu-links.html:141
+#: templates/admin/menu-links.html:142
 #: templates/admin/menu-override.html:14
 #: ...
 msgid "Path"
@@ -10627,7 +10631,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_menu.rs:1286
 #: templates/admin/menu-links.html:52
 #: templates/admin/menu-links.html:116
-#: templates/admin/menu-links.html:154
+#: templates/admin/menu-links.html:155
 #: templates/admin/menu-override.html:16
 msgid "Top level"
 msgstr ""
@@ -10892,7 +10896,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_menu.rs:1336
 #: templates/admin/menu-links.html:98
-#: templates/admin/menu-links.html:143
+#: templates/admin/menu-links.html:144
 #: templates/admin/menu-override.html:16
 msgid "Under"
 msgstr ""
@@ -11207,7 +11211,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_stage.rs:272
 #: templates/admin/menu-links.html:38
 #: templates/admin/menu-links.html:100
-#: templates/admin/menu-links.html:145
+#: templates/admin/menu-links.html:146
 #: ...
 msgid "Visibility"
 msgstr ""
@@ -13180,7 +13184,7 @@ msgctxt "row action"
 msgid "Redeliver"
 msgstr ""
 
-#: templates/admin/menu-links.html:158
+#: templates/admin/menu-links.html:159
 #: templates/admin/reports/mail-suppressions.html:46
 msgctxt "row action"
 msgid "Remove"

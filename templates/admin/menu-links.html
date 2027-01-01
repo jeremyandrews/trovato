@@ -136,6 +136,7 @@
     <p>{{ t(s="The plugin that had this entry is off, gone, or no longer has it. The override counts again when the entry comes back.") }}</p>
     <div class="table-scroll" role="region" aria-labelledby="unused-overrides-heading" tabindex="0">
         <table class="table table--stack">
+            <caption class="visually-hidden">{{ t(s="Overrides in the {name} menu that are not used", name=menu.label) }}</caption>
             <thead>
                 <tr>
                     <th scope="col">{{ t(s="Path") }}</th>
