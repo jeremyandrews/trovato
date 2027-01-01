@@ -906,6 +906,10 @@ pub enum TranslationRefused {
     LongTitle,
     /// The fields are not an object of values by field name.
     Fields,
+    /// The title holds a character the database cannot.
+    UnstorableTitle,
+    /// A value or a name in the fields holds one.
+    UnstorableFields,
 }
 
 impl std::fmt::Display for TranslationRefused {
@@ -923,6 +927,9 @@ impl std::fmt::Display for TranslationRefused {
             Self::Title => "a translation needs a title",
             Self::LongTitle => "a title has at most 255 characters",
             Self::Fields => "a translation gives its fields by name",
+            Self::UnstorableTitle | Self::UnstorableFields => {
+                "This holds a character that cannot be stored. Type it again."
+            }
         })
     }
 }
@@ -10770,6 +10777,8 @@ impl ItemService {
     /// indexers refresh its entry.
     pub(crate) async fn grouping_changed(&self, item_id: Uuid, event_json: &str) {
         self.invalidate(item_id);
+        // The menus hold which groups a page is in, for who may read its title.
+        crate::menu::invalidate_config_menus();
         self.group_event(event_json).await;
         let background =
             crate::services::system_account::context_or_unloaded(&self.inner.pool).await;

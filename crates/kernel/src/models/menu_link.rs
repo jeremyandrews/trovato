@@ -27,6 +27,9 @@ pub struct StageMenus {
     pub links: Vec<MenuLink>,
     /// What the site says of the entries plugins put in a menu, by the menu's name.
     pub overrides: std::collections::BTreeMap<String, crate::menu::entries::Overrides>,
+    /// The published words of the links in the language asked for, by the link
+    /// ([`MenuLink::find_by_stage_in`]).
+    pub words: std::collections::HashMap<Uuid, String>,
 }
 
 /// Menu link record.
@@ -322,6 +325,24 @@ impl MenuLink {
     ///
     /// Each half is ordered by itself, so that the links are read as they would be alone.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<StageMenus> {
+        Self::read_stage(pool, stage_id, None).await
+    }
+
+    /// [`Self::find_by_stage`] with what each link says in `language`, in the same one
+    /// query. The order is that of the links as written, in every language.
+    pub async fn find_by_stage_in(
+        pool: &PgPool,
+        stage_id: Uuid,
+        language: &str,
+    ) -> Result<StageMenus> {
+        Self::read_stage(pool, stage_id, Some(language)).await
+    }
+
+    async fn read_stage(
+        pool: &PgPool,
+        stage_id: Uuid,
+        language: Option<&str>,
+    ) -> Result<StageMenus> {
         /// A link, or with `of_menu` the overrides of the menu whose name is the link's.
         #[derive(sqlx::FromRow)]
         struct Row {
@@ -329,11 +350,13 @@ impl MenuLink {
             link: MenuLink,
             of_menu: bool,
             overrides: Option<serde_json::Value>,
+            #[sqlx(default)]
+            words: Option<String>,
         }
-        let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
+        let sql = own_links(concat!(
             r#"
             (SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
-                    FALSE AS of_menu, NULL::jsonb AS overrides
+                    FALSE AS of_menu, NULL::jsonb AS overrides/*WORDS*/
             FROM "#,
             links!(),
             r#" menu_link
@@ -341,18 +364,32 @@ impl MenuLink {
             ORDER BY menu_name ASC, weight ASC, title ASC, id ASC)
             UNION ALL
             (SELECT '00000000-0000-0000-0000-000000000000'::uuid, name, '', '', NULL, 0, FALSE, '', $1, 0, 0,
-                    TRUE, settings->'overrides'
+                    TRUE, settings->'overrides'/*NONE*/
             FROM menu
             WHERE tenant_id = $2 AND name IN ('main', 'account')
               AND jsonb_typeof(settings->'overrides') = 'object')
             ORDER BY menu_name ASC, weight ASC, title ASC, id ASC
             "#,
-        ))))
-        .bind(stage_id)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_all(pool)
-        .await
-        .context("failed to fetch menu links by stage")?;
+        ));
+        let (words, none) = match language {
+            Some(_) => (
+                ", (SELECT t.title::text FROM item t WHERE t.host_id = menu_link.id \
+                    AND t.language = $3 AND t.kind = 8 AND t.status = 1) AS words",
+                ", NULL::text",
+            ),
+            None => ("", ""),
+        };
+        let sql = sql.replace("/*WORDS*/", words).replace("/*NONE*/", none);
+        let mut query = sqlx::query_as::<_, Row>(AssertSqlSafe(sql))
+            .bind(stage_id)
+            .bind(crate::tenant_scope::write_tenant());
+        if let Some(language) = language {
+            query = query.bind(language);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .context("failed to fetch menu links by stage")?;
 
         let mut menus = StageMenus::default();
         for row in rows {
@@ -362,6 +399,9 @@ impl MenuLink {
                     .overrides
                     .insert(row.link.menu_name, overrides.unwrap_or_default());
             } else {
+                if let Some(words) = row.words {
+                    menus.words.insert(row.link.id, words);
+                }
                 menus.links.push(row.link);
             }
         }

@@ -247,6 +247,12 @@ async fn site(count: usize) -> Site {
 /// cleanups have run. The test that made them removes them, once no test is left
 /// that waits for them.
 async fn sites() -> Arc<[Site; 2]> {
+    // Another process on the same Redis clears the caches whenever it likes, and what it
+    // cleared within a count would be counted. This server, which no other test uses, is
+    // not to hear of it: each count clears what it must find cold itself.
+    trovato_kernel::cache::generation::set_poll_interval_for_tests(std::time::Duration::from_secs(
+        24 * 60 * 60,
+    ));
     USERS.fetch_add(1, Ordering::SeqCst);
     // The turn the removal is made in, given back when it is done.
     let removal = Arc::new(Mutex::new(None));

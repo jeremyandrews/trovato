@@ -189,13 +189,15 @@ fn save_error(e: anyhow::Error, id: Uuid) -> ToolError {
         Some(TranslationRefused::Denied | TranslationRefused::NoItem) => {
             ToolError::not_found(format!("item not found: {id}"))
         }
-        Some(refused @ (TranslationRefused::Title | TranslationRefused::LongTitle)) => {
-            ToolError::invalid("/title", refused.to_string())
-        }
+        Some(
+            refused @ (TranslationRefused::Title
+            | TranslationRefused::LongTitle
+            | TranslationRefused::UnstorableTitle),
+        ) => ToolError::invalid("/title", refused.to_string()),
         Some(refused @ (TranslationRefused::Language | TranslationRefused::OwnLanguage)) => {
             ToolError::invalid("/language", refused.to_string())
         }
-        Some(refused @ TranslationRefused::Fields) => {
+        Some(refused @ (TranslationRefused::Fields | TranslationRefused::UnstorableFields)) => {
             ToolError::invalid("/fields", refused.to_string())
         }
         Some(refused) => ToolError::invalid("/id", refused.to_string()),

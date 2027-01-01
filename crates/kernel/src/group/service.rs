@@ -210,7 +210,11 @@ impl GroupService {
             self.rules().clear();
         }
         bump(CacheKind::GroupTypes);
-        crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_string()]);
+        // Any page may hold a menu, which shows the title of a page in a group or not.
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::ITEMS,
+            crate::edge_cache::tags::SITE,
+        ]);
         // The static search index is built as the anonymous visitor, and the
         // change can show or hide the type's groups and content to them:
         // queue those items, after the reload, so the drain renders them

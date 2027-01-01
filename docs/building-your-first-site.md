@@ -113,8 +113,9 @@ they are, what comes next, and what is on the page.
 Each tile shows only on a page its menu links to, by the page's address or
 its `/item/...` path, so every other page looks as it did. The labels
 ("Documentation", "On this page", "Previous", "Next") come from the
-interface translations, and on a translated page the menu shows the pages'
-translated titles. Everything works without scripts: the sections of the
+interface translations, and on a translated page the menu shows the words you gave
+its links in that language, or the pages' translated titles. Everything works
+without scripts: the sections of the
 tree are `<details>` a reader opens and closes.
 
 Every second and third level heading of a page gets an `id` from its words
