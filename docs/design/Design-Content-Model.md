@@ -227,8 +227,8 @@ A site may give comments fields of its own
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments
-were in, is a view with its columns that refuses every write. The search vector
-of an item holds the words of the comments a visitor of it sees. See part 9 of
+were in, is a view with its columns that refuses every write. Each
+comment has a search entry of its own, by which a search finds its item. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
 
 ### Tag items

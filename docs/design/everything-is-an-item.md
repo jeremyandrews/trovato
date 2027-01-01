@@ -151,9 +151,10 @@ or were wrong are marked **changed**.
 - **Changed**: form encoded comment posts (new, edit, delete, moderation) do go
   through `FormService::process` and `tap_form_validate`. JSON posts and the
   JSON `PUT` and `DELETE` do not.
-- Search folds the published comments' subject and body into the host item's
-  search vector at weight D; feeds ignore comments; gathers may use `comment`
-  as an admin only base table.
+- When this was written, search folded the published comments' subject and
+  body into the host item's search vector at weight D (gone
+  since part 11); feeds ignore comments; gathers may use `comment` as an admin only
+  base table.
 - Erasure (`services/user_erasure.rs`) turns an erased account's comments that
   have replies into tombstones and deletes the rest.
 
@@ -840,31 +841,62 @@ reads a page of a million comment thread from an index in order.
 
 ### Search
 
-The fold of every published comment into the host's search vector stops: it
-rebuilds the host's vector over the whole thread on every comment write
-(quadratic over a 1,000,000 comment thread) and a `tsvector` cannot exceed
-1 MB. Instead each comment item keeps its own `search_vector` (the item
-trigger already writes one per row), which is empty unless the comment is
-visible in the thread: published and every ancestor published. When a
-comment's status changes, the search index queue recomputes its subtree's
-vectors (one range read), so hiding a parent removes its replies' text from
-search and publishing it again restores it. A search whose type has
-`search.comments` on matches a content item either directly or through a
-matching published comment of it:
+An item's search vector holds its own words alone. Each comment item has an entry of its
+own in `search_vector`, and a comment write writes that one row: it neither locks nor
+rewrites the host's. Before, every comment write rebuilt the host's vector over the whole
+thread, which grew with the thread, and a `tsvector` cannot exceed 1 MB: a thread
+whose words came to more took no comment any more.
+
+**What an entry holds**: what every reader of the comment may see, all at weight D. The
+title, the body and the added `Text`, `TextLong`, `List` and `Link` fields; no field limited
+to roles, no link to an item (neither id nor text), no value of a field the type does
+not have, nothing of a tombstone. It is empty unless the comment is published and every
+comment above it is. A field that an enabled plugin may guard is in the entry, and a
+search for a viewer that plugin hides it from reads the words of the comment without it.
+
+**The query** (`crates/kernel/src/search/entries.rs`) goes word by word, not comment by
+comment. A single `tsquery` asked of the host or of one comment would miss a post that says
+one word and is answered with the other. So every piece of what was typed is asked of the
+host and of its comments together:
+
+- a word (as a prefix) is there when the host or any visible comment has it;
+- a quoted phrase is whole in one entry, the host's or one comment's;
+- an excluded word or phrase removes the post when the host or any visible comment
+  has it;
+- `or` divides what was typed into groups, `(a and b) or c`, and a post is found by any;
+- a piece of stop words alone asks nothing.
 
 ```sql
--- shape only; the part writes it with SeaQuery
-SELECT ... FROM item i WHERE i.kind = 0 AND i.search_vector @@ $q
-UNION
-SELECT ... FROM item c JOIN item i ON i.id = c.host_id
- WHERE c.kind = 1 AND c.status = 1 AND c.search_vector @@ $q
-   AND i.kind = 0
+-- shape only: $1 is every piece, as the text of a tsquery
+SELECT ... FROM item WHERE kind = 0 AND <the viewer's SearchVisibility>
+  AND id IN (SELECT id FROM item WHERE kind = 0 AND search_vector @@ $1[2]
+             UNION ALL
+             SELECT host_id FROM item WHERE kind = 1 AND status = 1 AND search_vector @@ $1[2])
+  AND (<its comments are searched> OR search_vector @@ $1[2])
+  AND ... -- the same for every further word
+  AND NOT search_vector @@ $1[4]                         -- an excluded one
+  AND NOT EXISTS (SELECT 1 FROM item WHERE host_id = ... AND search_vector @@ $1[4])
 ```
 
-Each branch uses its own partial GIN index; the host rows then go through
-the same `SearchVisibility` predicate as every search, so a comment never
-surfaces a host the viewer may not see, and a comment is never a result of
-its own.
+Each side has a partial GIN index (`idx_item_words`, `idx_item_comment_words`). The host
+goes through the same `SearchVisibility` as in every search, in the page and the total
+alike, so a comment never surfaces a host its viewer may not see, and is never a result
+of its own. Whether comments count is asked of the host as it is: the switch
+`search.comments`, a comment mode that is hidden on the item or its type, and a type left out
+of search take effect at once and rewrite no comment.
+
+**The order.** A post that holds every searched word itself comes before one that needs its
+comments. Then the rank: that of the post's own words, and at least that of one word at
+weight D, times the type's boost. Then the newer post. It depends on no page, so the
+pages agree.
+
+**Hiding** is immediate. A comment that is unpublished, marked as spam or published again has the
+entries under it made again in the same transaction, up to 10,000. Above that the thread
+is written down in `comment_search_pending`, whose replies no search reads, and cron makes their
+entries in batches (`CronService::drain_comment_entries`).
+
+A gather with a full text filter asks the same question, so a listing of posts
+finds one by its comments, and a listing of comments each by its own entry.
 
 ## Tags as items
 
@@ -1276,7 +1308,7 @@ observe them on the scale fixture.
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
 | Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
-| Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
+| Comment search | GIN `(search_vector) WHERE kind = 1` (`idx_item_comment_words`) beside the one of the items, `WHERE kind = 0 OR host_id IS NULL` (`idx_item_words`) | for every word two Bitmap Index Scans, then the hosts by primary key. The work is proportional to the entries that hold the word, so a word in very many comments costs more than it did |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content
 kind shows the maintained count.
@@ -1821,6 +1853,18 @@ every kind is an item.
     Depends on: 3, 9.
 
 11. **Comment search entries (BG11l).**
+    **Built (BG11p11):** `crates/kernel/src/search/entries.rs` and eight migrations from
+    `20270102202604_search_index_without_comments.sql`. Differs from the scope below in six
+    ways. A search goes word by word over the post and its comments together
+    ([Search](#search)): the union of two searches this part first drew missed a post whose
+    words are divided between the two. The static index still queues the host once
+    for a comment write, because a page of the static index holds its comments; only the
+    database search stops touching the host. The entries of the replies to a hidden
+    comment are made in its own transaction, and by cron above 10,000 of them,
+    not by the search index queue. Everything in a comment weighs D, and
+    a post with every word itself comes first. A comment mode that a type hides leaves its
+    comments out of search now, as it did only on the item itself. And a comment type
+    has no search settings screen.
     Scope: the host fold removed from `item_search_vector`; the comment
     branch of the search union with its partial GIN; the incremental index
     queue entries for a comment write limited to the comment.

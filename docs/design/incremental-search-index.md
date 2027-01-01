@@ -810,10 +810,10 @@ How to read the table:
     * An item write (`item`) queues the item when it was or is published on
       Live: a create, an edit, a publish, an unpublish, a move off Live, and a
       delete (op 2). An update that changes only `comment_count` or
-      `search_vector`, which the comment table's own triggers rewrite for
-      every comment, queues nothing.
-    * A comment write (`comment`) queues the comment's item when the comment
-      was or is published.
+      `search_vector` queues nothing.
+    * A comment write (`comment`) queues the comment's item, once however many are
+      written, when the comment was or is published. The search in the database does not
+      touch the item for it: a comment has a search entry of its own there.
     * An alias write (`url_alias`) queues the item its source names
       (`/item/<uuid>`), before and after, because the alias is the result's
       link.
