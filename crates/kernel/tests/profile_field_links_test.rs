@@ -805,6 +805,9 @@ fn what_is_left_of_a_deleted_field_is_shown_to_nobody() {
         world.stores(&world.ada, left).await;
         let other = json!({ "field_gone": "mmmm", "field_ref": world.secret("mmmm") });
         world.stores(&world.bert, other).await;
+        // Another site has a field of the name still, for its own people alone.
+        let elsewhere = ProfileSite::plain("pflhas").await;
+        elsewhere.add_field("field_gone", "public").await;
         let says = |text: &str| text.contains(GONE) || text.contains(LOST);
         let gather = site.app.state.gather();
         let mut told = Vec::new();

@@ -58,6 +58,23 @@ fn a_site_sets_who_sees_a_field_on_its_form() {
         site.tell(&ada, json!({ "field_town": TOWN })).await;
         let page = format!("/user/{}", ada.id);
 
+        // The screen that deletes it says that nobody is shown what stays stored.
+        for limited in [false, true] {
+            if limited {
+                let only = json!({ "settings": { "access": { "view": true } } });
+                site.redefine("field_town", only).await;
+            }
+            let ask = format!("{FIELDS}/field_town/delete");
+            let (_, _, html) = site.get(&owner.cookies, &ask).await;
+            assert!(html.contains("nobody is shown them"), "{limited}: {html}");
+            assert!(
+                !html.contains("everybody who may see the item"),
+                "{limited}: {html}"
+            );
+            assert_eq!(html.contains("that limit goes with it"), limited, "{html}");
+        }
+        site.redefine("field_town", json!({ "settings": {} })).await;
+
         let (status, _, html) = site.get(&owner.cookies, &edit("field_town")).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(choice(&html).as_deref(), Some("private"), "{html}");
