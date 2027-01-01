@@ -382,7 +382,7 @@ Every config menu reaches templates, by name, as a tree:
 | Variable | What it holds |
 |---|---|
 | `menus_by_name` | Menu name to the menu's links as a tree. Each link is `{title, path, active, children}`, weight ordered, filtered for the viewer, localized. Every menu the stage has is present, empty when the viewer may follow none of its links. |
-| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. |
+| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. A site may have renamed, moved or hidden an entry ([menus.md](menus.md#entries-of-plugins)); each is where the site puts it. |
 | `account_in_tiles` | True when a tile draws the account links, so the template draws none. A page template that never reads it is taken to draw the main, footer and account menus itself ([menus.md](menus.md#who-draws-a-menu)). |
 | `menus_tree` | The plugin root entries as a tree of the same shape. Empty on a hosted network, where they are never a site's navigation. |
 | `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat (none on a hosted network). Where a tile draws the main menu, `main_menu`, `menus` and `menus_tree` are empty and `main_menu_owned` is false, so a header draws none; `menus_by_name.main` has the links. Where a tile draws the footer menu, `footer_menu` is empty. `menus_by_name.user` is another name for the `account` menu. |
@@ -654,7 +654,8 @@ as navigation.
 ### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
-menu link of the stage (an item of kind `menu_link`), one resolves every link path's alias source, and
+menu link of the stage (an item of kind `menu_link`) and what the site says of the
+entries of plugins (`menu.settings`), one resolves every link path's alias source, and
 for a non-default language one more reads the translated and default titles. The
 result is held in a `moka` cache with a five-minute TTL, keyed by stage and
 language. A warm render runs no menu link, `url_alias` or `item_translation`

@@ -1,0 +1,23 @@
+{% extends "page--admin.html" %}
+
+{#- How one entry a plugin put in a menu looks on this site (menu::entries). `title` is
+    absent for an entry the menu does not have here: then the form only takes away what
+    is stored of it. -#}
+
+{% block page_title %}{{ t(s="Override “{entry}” in menu “{menu}”", entry=title | default(value=entry), menu=menu.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{% if title %}{{ t(s="The plugin {plugin} put this entry in the menu, leading to {path}. What is left blank is as the plugin says.", plugin=plugin, path=entry) }}{% else %}{{ t(s="This site cannot change this entry now, for example because its plugin is off or gone. The override counts again as soon as it can.") }}{% endif %}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="admin-card">
+    {% if says and not title %}
+    <dl class="file-info">
+        <dt>{{ t(s="Path") }}</dt><dd><code>{{ entry }}</code></dd>
+        {% if says.title %}<dt>{{ t(s="Title") }}</dt><dd>{{ says.title }}</dd>{% endif %}
+        {% if says.parent is defined %}<dt>{{ t(s="Under") }}</dt><dd>{% if says.parent %}<code>{{ says.parent }}</code>{% else %}{{ t(s="Top level") }}{% endif %}</dd>{% endif %}
+        {% if says.weight is defined %}<dt>{{ t(s="Weight") }}</dt><dd>{{ says.weight }}</dd>{% endif %}
+        {% if hides %}<dt>{{ t(s="Visibility") }}</dt><dd>{{ t(s="Hidden") }}</dd>{% endif %}
+    </dl>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

@@ -5497,6 +5497,7 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                      {LABEL_MAX} and a max_depth of at least 1"
                 );
             }
+            crate::menu::entries::check(&menu.settings).map_err(|why| anyhow::anyhow!(why))?;
             Ok(ParsedFile::plain(ConfigEntity::Menu(menu)))
         }
         entity_types::MENU_LINK => {
