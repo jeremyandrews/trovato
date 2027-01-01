@@ -27,13 +27,14 @@ use crate::tap::UserContext;
 /// language, as the fields that are.
 const TILE_FACTS: [&str; 3] = ["Region", "Weight", "Visibility"];
 
-/// What a menu link has beside its fields: the same in every language, as its address, its
-/// parent and its weight are.
-const LINK_FACTS: [&str; 2] = ["Menu", "Shown in the menu"];
-
 /// What the forms and the tools of a link name besides its fields, none of which a
 /// translation has.
 const LINK_NAMES: [&str; 4] = ["menu_name", "hidden", "parent_id", "path"];
+
+/// Why such a value is refused.
+const SHARED_VALUE_MESSAGE: &str = "A translation has words only. The menu, the parent link, \
+     the weight, where the link leads and whether it is shown are the same in every language. \
+     Change them on the original.";
 
 /// Whether this site translates at all: the plugin that serves the screen is
 /// on, and there is a language to translate into.
@@ -153,12 +154,15 @@ impl Home {
 /// What is the same in every language of an item of kind `kind` and is no field
 /// of it, as English labels.
 pub(super) fn shared_facts(kind: i16) -> Vec<UiMessage> {
-    let facts: &[&'static str] = match kind {
-        TILE_CODE => &TILE_FACTS,
-        MENU_LINK_CODE => &LINK_FACTS,
-        _ => &[],
-    };
-    facts.iter().map(|label| UiMessage::new(*label)).collect()
+    match kind {
+        TILE_CODE => TILE_FACTS
+            .iter()
+            .map(|label| UiMessage::new(*label))
+            .collect(),
+        // Its address, its parent and its weight are fields.
+        MENU_LINK_CODE => vec![UiMessage::new("Menu"), UiMessage::new("Shown in the menu")],
+        _ => Vec::new(),
+    }
 }
 
 /// Why the values `posted` for the translation of an item of kind `kind` are refused: for a
@@ -173,13 +177,8 @@ pub(super) fn refuse_shared_values<'a>(
         Some(field) => Part::of(field) != Part::Whole,
         None => LINK_NAMES.contains(&name),
     };
-    (kind == MENU_LINK_CODE && posted.any(shared)).then(|| {
-        ValidationError::form(
-            "A translation has words only. The menu, the parent link, the weight, where the \
-             link leads and whether it is shown are the same in every language. Change them on \
-             the original.",
-        )
-    })
+    (kind == MENU_LINK_CODE && posted.any(shared))
+        .then(|| ValidationError::form(SHARED_VALUE_MESSAGE))
 }
 
 /// The workflow the translations of `item` go through. A menu link has none, whatever its
