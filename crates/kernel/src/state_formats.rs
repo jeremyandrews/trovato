@@ -87,6 +87,11 @@ mod tests {
         Ok(())
     }
 
+    fn unique_check_job(sample: &str) -> Result<(), String> {
+        kernel_job(sample, |p| {
+            crate::content::unique_check::check_of(p).is_some()
+        })
+    }
     fn comment_delete_job(sample: &str) -> Result<(), String> {
         kernel_job(sample, |p| {
             serde_json::from_value::<crate::content::comment_kind::DeleteJob>(p.clone()).is_ok()
@@ -214,6 +219,7 @@ mod tests {
             "stage-publish-record.json",
             json::<crate::stage::review::StagePublishRecord>,
         ),
+        ("unique-check-job.json", unique_check_job),
         (
             "webauthn-authentication.json",
             json::<crate::services::webauthn::PendingAuthentication>,

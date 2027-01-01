@@ -36,8 +36,8 @@ use uuid::Uuid;
 
 use super::ContentTypeRegistry;
 use super::unique::UniqueField;
-use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::{Item, ItemType};
 use crate::tap::UserContext;
 
 /// Reserved `plugin_queue.plugin_name` of the checks' jobs.
@@ -196,6 +196,11 @@ pub(crate) async fn with_asked(
 // A check
 // =============================================================================
 
+/// A field of a profile that not everybody sees any more, which no check may start for.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", super::profile_kind::UNIQUE_AND_CLOSED)]
+pub struct ClosedField;
+
 /// Where a check is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -282,13 +287,40 @@ impl UniqueCheck {
         .context("failed to read the checks of unique fields")
     }
 
-    /// Check again from the start.
+    /// The checks that run now for the types the request's site reads, by type and field.
     ///
     /// # Errors
     ///
-    /// A statement's failure.
+    /// A failed read.
+    pub async fn running(pool: &PgPool) -> Result<Vec<Self>> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM item_unique_check c, LATERAL item_type_of($1, c.item_type) t \
+             WHERE c.state = 'checking' \
+               AND c.tenant_id IS NOT DISTINCT FROM CASE WHEN t.own THEN $1 END \
+             ORDER BY c.item_type, c.field"
+        )))
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_all(pool)
+        .await
+        .context("failed to read the checks of unique fields")
+    }
+
+    /// Check again from the start; `false` when it is none that found duplicates.
+    ///
+    /// # Errors
+    ///
+    /// [`ClosedField`], or a statement's failure.
     pub async fn again(&self, pool: &PgPool) -> Result<bool> {
         let mut tx = pool.begin().await.context("failed to begin")?;
+        // A profile's field may have been closed since it was asked for.
+        if self.item_type == super::kind::PROFILE_TYPE {
+            ItemType::wait_for_site_deletions(&mut tx).await?;
+            ItemType::lock_settings(&mut tx, self.tenant_id, &self.item_type).await?;
+            let now = definition_of(&mut tx, self).await?;
+            if now.is_some_and(|f| super::profile_kind::makes_closed_unique(None, &f.settings)) {
+                return Err(ClosedField.into());
+            }
+        }
         let held = self.lock_ended(&mut tx).await?;
         if held {
             sqlx::query(

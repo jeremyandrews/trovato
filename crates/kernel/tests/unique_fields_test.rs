@@ -1081,12 +1081,22 @@ async fn import_type_with_unique(
         .await
 }
 
-/// Until the backfill (BG11p4b), `unique` cannot be turned on for a field
-/// that already holds values, whatever writes the definition; on a type with
-/// no items it saves; turning it off deletes the field's claims. Only the six
-/// kinds of field take it.
+/// The fields of `item_type` being checked, with the state of each check.
+async fn checks(app: &TestApp, item_type: &str) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT field, state FROM item_unique_check WHERE item_type = $1 ORDER BY 1")
+        .bind(item_type)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+/// `unique` turned on for a field that already holds values starts a check, whatever
+/// writes the definition, and the field is not unique before it ends (BG11p4b; what the
+/// check does is in `unique_backfill_test`). A writer that knows of no check is refused.
+/// On a type with no items it saves at once; turning it off deletes the field's claims.
+/// Only the six kinds of field take it.
 #[test]
-fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claims() {
+fn unique_on_a_field_with_values_starts_a_check_and_turning_it_off_deletes_the_claims() {
     run_test(async {
         let app = shared_app().await;
         let plain = json!([
@@ -1094,8 +1104,8 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
             { "field_name": "field_body", "field_type": "TextLong", "label": "Body" }
         ]);
 
-        // A type with values: refused through config import and through the
-        // registry's own setting write, and nothing changes.
+        // A type with values: a check starts through config import and through the
+        // registry's own setting write, and the field is not unique yet.
         let held = content_type(app, "held", plain.clone()).await;
         create(
             app,
@@ -1104,13 +1114,26 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
         )
         .await
         .unwrap();
-        let error = import_type_with_unique(app, &held, "field_email", Some(json!(true)))
-            .await
-            .expect_err("config import refuses unique on a field with values");
+        // As the previous release writes it.
+        let error = sqlx::query(
+            "UPDATE item_type SET settings = jsonb_set(settings, '{fields,0,settings}', \
+             '{\"constraints\": {\"unique\": true}}') WHERE type = $1",
+        )
+        .bind(&held)
+        .execute(&app.db)
+        .await
+        .expect_err("a writer that knows of no check is refused");
         assert!(
-            format!("{error:#}").contains("backfill"),
-            "the refusal says the backfill comes later: {error:#}"
+            error.to_string().contains("already holds values"),
+            "{error}"
         );
+        assert!(checks(app, &held).await.is_empty());
+
+        import_type_with_unique(app, &held, "field_email", Some(json!(true)))
+            .await
+            .expect("config import starts a check");
+        let started = [("field_email".to_string(), "checking".to_string())];
+        assert_eq!(checks(app, &held).await, started);
         app.state
             .content_types()
             .set_field_setting(
@@ -1120,28 +1143,44 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
                 json!({ "unique": true }),
             )
             .await
-            .expect_err("a settings write refuses it too");
-        assert!(claims(app, &held).await.is_empty());
+            .expect("a settings write leaves the check going");
+        assert_eq!(checks(app, &held).await, started);
+        let stored = trovato_kernel::models::ItemType::find_by_type(&app.db, &held)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored.settings["fields"].to_string().contains("unique"),
+            "not unique before it is checked: {}",
+            stored.settings
+        );
 
-        // Changing the rule of a unique field with values changes their keys:
-        // refused the same way, and its claims stay as they were.
+        // Changing the rule of a unique field with values changes their keys: it is
+        // checked the same way, and the keys of the old rule go.
         let rule = content_type(app, "rule", unique_fields()).await;
         create(app, &rule, json!({ "field_code": "ABC" }))
             .await
             .unwrap();
-        let error = import_type_with_unique(
+        import_type_with_unique(
             app,
             &rule,
             "field_code",
             Some(json!({ "case_insensitive": true })),
         )
         .await
-        .expect_err("a rule change on a field with values is refused");
-        assert!(
-            format!("{error:#}").contains("backfill"),
-            "the refusal says the backfill comes later: {error:#}"
+        .expect("a rule change on a field with values starts a check");
+        assert_eq!(
+            checks(app, &rule).await,
+            [("field_code".to_string(), "checking".to_string())]
         );
-        assert_eq!(keys(app, &rule, "field_code").await, vec!["v:ABC"]);
+        for _ in 0..100 {
+            if checks(app, &rule).await.is_empty() {
+                break;
+            }
+            app.state.cron().drain_unique_checks().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(keys(app, &rule, "field_code").await, vec!["v:abc"]);
 
         // A type with no items: it saves, and from then on writes claim.
         let empty = content_type(app, "empty", plain.clone()).await;

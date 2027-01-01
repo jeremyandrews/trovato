@@ -197,6 +197,8 @@ fn the_kernel_registers_every_operation() {
         "tile_update",
         "undo_stage_publish",
         "undo_stage_publish_review",
+        "unique_check_again",
+        "unique_check_cancel",
         "user_password_reset_send",
         "user_second_factor_reset",
         "user_unlock",

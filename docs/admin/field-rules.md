@@ -31,6 +31,35 @@ then says how many items hold a value it now refuses. Those items keep their
 values, and an edit that leaves the value as it is still saves; an edit that
 changes it must meet the rule.
 
+### No two items may have the same value
+
+A Text, Email, Integer, Link, Telephone or Date field has the box "No two items may have
+the same value" (stored as `unique`). A Text field has "Ignore upper and lower case"
+under it: with both ticked, `Red` and `red` are the same value. A save of an item with a
+value another item of the type has is then refused beside the field. Each site's items
+are compared with each other only. A value in a version that waits in a stage counts.
+
+You can tick the box on a field that is in use. If no item has a value in it, the field is
+unique at once. Otherwise the rest of what you changed is saved, and the site checks the
+values in the background, a thousand items at a time, starting when cron runs next. The
+field's page shows how many items it has checked, and loads itself again until it is done. Until then the field is
+not unique. A save is already refused when it changes the field to a value that
+another item is known to have; an item whose value you leave alone always saves.
+
+When no two items have the same value, the field becomes unique by itself. Otherwise the
+page lists the values that several items have, at most the first 100, with a link to each
+item. Change the values, then press "Check again". "Cancel" ends the check, or forgets the
+list, and the field stays as it was. So does clearing the box while the check runs.
+Deleting the field does too. Values and items you may not see are counted, not shown.
+
+Changing "Ignore upper and lower case" on a field that is unique checks it again in the
+same way, and the field is not unique until that is done.
+
+A configuration file that turns `unique` on for a field in use starts the same check, and
+`trovato config import` names the fields being checked. So does a plugin that declares it.
+On a site's own host, a type the site has not changed is checked by whoever runs the
+network, and the page says so.
+
 ## Who sees a field of a profile
 
 The fields of the content type Profile have a choice more, "Who sees this", on the

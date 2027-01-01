@@ -121,9 +121,10 @@ async fn set(app: &TestApp, id: Uuid, values: Value) -> anyhow::Result<()> {
 }
 
 /// Items 1 to `n` of `item_type`, written beside the kernel as they stood before the
-/// field was unique, `code` giving the SQL of each one's value.
+/// field was unique, `code` giving the SQL of each one's value. Their ids come before any
+/// the kernel makes, so the items other tests have on the site change no batch.
 async fn seed(app: &TestApp, item_type: &str, n: i32, code: &str) -> Vec<Uuid> {
-    let first = Uuid::now_v7().simple().to_string()[..20].to_string();
+    let first = format!("0000{}", &Uuid::new_v4().simple().to_string()[..16]);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
          SELECT ($1 || lpad(to_hex(n), 12, '0'))::uuid, $2, 'bg11b seeded ' || n, $3, 1, n, n, \
@@ -805,6 +806,29 @@ fn a_config_import_stores_the_rest_and_starts_one_check() {
         import(app, &t, "Renamed again", Some(json!(true)))
             .await
             .expect("imported");
+        assert_eq!(id(app, t.clone()).await, started, "the same check goes on");
+
+        // The command says what is being checked.
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = ItemType::find_by_type(&app.db, &t).await.unwrap().unwrap();
+        row.settings["fields"][0]["settings"] = json!({ "constraints": { "unique": true } });
+        std::fs::write(
+            dir.path().join(format!("item_type.{t}.yml")),
+            serde_json::to_string(&row).unwrap(),
+        )
+        .unwrap();
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+            .args(["config", "import"])
+            .arg(dir.path())
+            .output()
+            .await
+            .expect("run trovato config import");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains(&format!("{t}.field_code: /admin/")),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(id(app, t.clone()).await, started, "the same check goes on");
         held.rollback().await.unwrap();
         assert!(settle(app, &t).await);

@@ -613,9 +613,11 @@ CREATE INDEX item_unique_item ON item_unique (item_id);
   fields.
 - Turning `unique` on for a field with data queues a batched backfill
   (1,000 rows per transaction, the upgrade rule's size) that claims every
-  value; the field shows "unique: being checked" until it finishes, saves
-  are judged against the claims already written plus a query for the rest
-  during that time, and duplicates found are listed on the field's page
+  value; the field's page says it is being checked until it finishes, and the
+  definition says `unique` only then. Saves are judged meanwhile against the
+  claims already written: a value the walk has not reached is not looked for,
+  which a save could only do by reading every item, and is found by the walk.
+  Duplicates found are listed on the field's page
   and leave the field not unique until resolved. Turning it off deletes the
   claims.
 - Stages: a claim row carries the `stage_id` it was made in (NULL for Live;
@@ -1649,10 +1651,11 @@ every kind is an item.
    transaction (`ItemService`, `trovato import`, config import of items,
    `trovato generate`, stage publish and discard), stage claims, the `unique`
    error code; `unique` turned on only for a field with no values yet, and
-   claims deleted when it is turned off. **4b (BG11p4b):** the batched backfill
-   when `unique` is turned on for a field with values, "unique: being checked",
-   the duplicate list on the field page and the `unique` checkbox in the field
-   UI. The text below is the part as first planned.
+   claims deleted when it is turned off. **4b (BG11p4b, done):** the batched
+   backfill when `unique` is turned on for a field with values
+   (`content::unique_check`), its progress and the duplicate list on the field's
+   page, and the box "No two items may have the same value" on the field form.
+   The text below is the part as first planned.
    Scope: `item_unique` as specified; claims written and released in the item
    write transaction; `unique` in the field UI and config; turning it on queues
    the batched backfill with a duplicate report; stage claims and release on

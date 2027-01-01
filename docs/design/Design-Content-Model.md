@@ -628,15 +628,62 @@ Live's and releases the keys the published values dropped; it cannot fail on
 uniqueness, because the stage's values were claimed when they were saved. A
 discard releases what only the discarded revision held.
 
-**Turning it on and off.** Until the backfill that claims existing values
-lands (BG11p4b), `unique` can be turned on, or its rule changed (its
-`case_insensitive`, or the field's kind), only for a field that holds no
-value on any item of the type (or any stage revision of one); a trigger on
-`item_type` and `site_item_type` refuses it otherwise, whatever writes the
-definition (the admin, a plugin's declaration, a config import). It takes the
-type's unique lock exclusively first, so an item write that read the
-definitions before the change waits or is waited for. Turning it off, or
-removing the field, deletes the field's claims in the same statement.
+**Turning it on and off.** A definition says `unique` only when the database
+enforces it. A trigger on `item_type` and `site_item_type`
+(`item_unique_definition_guard`) sees to it, whatever writes the definition. It
+takes the type's unique lock exclusively first, so an item write that read the
+definitions before the change waits or is waited for. `unique` is turned on, or
+its rule changed (its `case_insensitive`, or the field's kind), at once for a
+field that holds no value on any item of the type or any stage revision of one.
+Turning it off, or removing the field, deletes the field's claims in the same
+statement.
+
+**A field that holds values is checked first** (`content::unique_check`). The
+trigger stores the definition without `unique` and starts a check, one row of
+`item_unique_check` per type, site and field. A writer says first that it knows
+of checks (`unique_check::may_start`); the previous release does not, and is
+refused. `Writer::Replace` is a whole definition (config import, a template), in
+which a missing `unique` stops a check; `Writer::Keep` changes a part (the admin,
+a plugin's declaration) and leaves one alone. An import that says the same again
+goes on with the check that runs, and starts one that found duplicates over; a
+plugin that declares the same at each boot does neither.
+
+- *The walk.* Jobs of the kernel's queue `__kernel_unique_check`, run by cron and
+  the queue runner. Each takes the items of the type in the order of
+  `(tenant_id, id)`, 1,000 in a transaction, their stage revisions with them, and
+  claims what they hold. The position is stored with the claims, so a job that
+  died loses nothing: the next pass queues another. A job runs for 5 seconds and
+  queues the next. It waits at most 100 milliseconds for a lock a save holds,
+  then gives way and tries again.
+- *Saves meanwhile.* `apply_row_effects` reads the checks in the statement that
+  reads the definitions, and treats a checked field as a unique one: it claims
+  what a save changes, and refuses a value another item has claimed. What the
+  walk has not reached is not looked for. A save that leaves the value alone is
+  never refused, nor is a stage publish of a value nobody changed: the walk finds
+  it. With no check running a save runs no statement more.
+- *The end.* Nothing held twice: one transaction takes the type's row, the check
+  and the exclusive lock, stores `unique` and deletes the check. Values held
+  twice: the check stops, its claims are deleted in batches, and the field's page
+  lists them until "Check again" or "Cancel".
+- *The list.* `item_unique_duplicate` names the items of the first 100 values of
+  each site, by id. Neither table holds a value: the page reads it from the items,
+  as its viewer may see them. A value the viewer may not see, a field whose guard
+  fails among them, is counted.
+- *Whose type.* A check of a site's own type walks that site. One of the shared row
+  walks every site that reads it, and compares each site's items with each other.
+  A site that makes its first change to the type meanwhile gets a check of its own.
+
+Every kind of item whose type has fields may have one: content, comments, tags,
+forms, profiles, media, tiles and menu links are walked alike. A translation makes
+no claims, so its values are not compared. A profile's field must be one that
+everybody who may see the profile sees (`profile_kind::makes_closed_unique`); that
+holds from the start of a check, and is asked once more at its end.
+
+*Locks*, each taken before the next: the deletions of sites (advisory `(96, 1)`),
+the type's rows, the rows of its checks, `item_unique:<type>` exclusively. An item
+write takes its item and then `item_unique:<type>` shared. So a write of a type that
+also writes items, as the one that builds their search vectors again, locks those
+items before it writes the type.
 
 ### Item references
 

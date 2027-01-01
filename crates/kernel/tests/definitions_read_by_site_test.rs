@@ -52,6 +52,17 @@ const KINDS: &[Kind] = &[
                  the comment types of every site for a listing over all of them among them",
             ),
             (
+                "crates/kernel/migrations/20270102204352_unique_backfill.sql",
+                8,
+                "which of the two tables a unique field and its check are of, and the sites that \
+                 read the shared row",
+            ),
+            (
+                "crates/kernel/src/content/unique_check.rs",
+                2,
+                "the definition a check is of: of the one site whose own type it is, or the shared row",
+            ),
+            (
                 "crates/kernel/src/content/profile_kind.rs",
                 1,
                 "which sites read the shared type of profiles: a write of it asks about the people \

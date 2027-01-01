@@ -2960,6 +2960,9 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 };
                 let verb = if dry_run { "Would import" } else { "Imported" };
                 print_config_summary(verb, &dir, &result);
+                if !dry_run && result.counts.contains_key("item_type") {
+                    print_unique_checks(&pool).await?;
+                }
                 Ok((!dry_run).then_some(result))
             }
         }
@@ -5339,6 +5342,21 @@ async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
              They see this change when their caches expire."
         ),
     }
+}
+
+/// Name each field that is being checked before no two items may have the same value in it,
+/// and where its page says how far the check is.
+async fn print_unique_checks(pool: &sqlx::PgPool) -> Result<()> {
+    let checks = content::unique_check::UniqueCheck::running(pool).await?;
+    if checks.is_empty() {
+        return Ok(());
+    }
+    println!("Fields being checked, unique once no two items have the same value:");
+    for check in checks {
+        let (item_type, field) = (check.item_type, check.field);
+        println!("  {item_type}.{field}: /admin/structure/types/{item_type}/fields/{field}/edit");
+    }
+    Ok(())
 }
 
 fn print_config_summary(

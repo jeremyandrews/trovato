@@ -256,6 +256,11 @@ async fn answer(
         }
         // It ended, or somebody else was first: the page says how it is.
         Err(crate::tools::ToolError::NotFound { .. }) => {}
+        // A field of a profile that was closed since.
+        Err(crate::tools::ToolError::InvalidInput { .. }) => {
+            let why = crate::content::profile_kind::UNIQUE_AND_CLOSED;
+            flash::set(session, flash::Level::Warning, why).await;
+        }
         Err(error @ crate::tools::ToolError::Internal) => {
             return super::web_tool::failure(&error, "The check could not be changed.");
         }

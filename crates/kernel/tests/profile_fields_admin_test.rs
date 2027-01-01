@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(if check().await.is_some_and(|c| c.state() == State::Duplicates)lippy::unwrap_used, clippy::expect_used)]
 //! Setting who sees a field of a site's profiles: on the field's form, and by a
 //! config file (BG11 part 14). What nobody opened is the person's own.
 //!
@@ -549,6 +549,92 @@ fn with_unique(file: &mut serde_yml::Value, field: &str, to: Option<serde_yml::V
         }
         None => settings.remove("constraints"),
     };
+}
+
+/// A field whose values are being checked before it is unique is held to what a unique one
+/// is: it stays open to everybody. Closed once the check ended, it is not checked again,
+/// and what people said in it is listed for who administers accounts alone.
+#[test]
+fn a_field_being_checked_stays_open() {
+    use trovato_kernel::content::unique_check::{State, UniqueCheck, duplicates};
+    use trovato_kernel::tap::UserContext;
+    run_test(async {
+        let site = ProfileSite::plain("pfcheck").await;
+        let types = site.app.state.content_types();
+        let db = &site.app.db;
+        site.add_field("field_badge", "public").await;
+        for label in ["pfcheck-a", "pfcheck-b"] {
+            let person = site.newcomer(label).await;
+            site.tell(&person, json!({ "field_badge": TOWN })).await;
+        }
+        let set = async |setting: &str, to: Value| {
+            let done = types.set_field_setting("profile", "field_badge", setting, to);
+            site.within(done).await.map_err(|e| format!("{e:#}"))
+        };
+        let check = async || {
+            site.within(UniqueCheck::find(db, "profile", "field_badge"))
+                .await
+                .unwrap()
+        };
+        set("constraints", json!({ "unique": true }))
+            .await
+            .expect("a check starts");
+        assert!(check().await.is_some());
+        for (setting, to) in [
+            ("visibility", json!("members")),
+            ("access", json!({ "view": true })),
+        ] {
+            let why = set(setting, to).await.expect_err(setting);
+            assert!(why.contains("unique"), "{why}");
+        }
+        let owner = site.owner().await;
+        let at = edit("field_badge");
+        let typed = [("visibility", "private")];
+        let (status, _, html) = site
+            .submit(&owner.cookies, &at, EDIT_FORM, &at, &typed)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(r#"id="visibility-error""#), "{html}");
+
+        for _ in 0..200 {
+            if check()
+                .await
+                .is_some_and(|c| c.found(None) > 0 && c.ended.is_some())
+            {
+                break;
+            }
+            site.app.state.cron().drain_unique_checks().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let ended = check().await.expect("two people said the same");
+        let of = async |permissions: &[&str]| {
+            let held = permissions.iter().map(ToString::to_string).collect();
+            let viewer = UserContext::authenticated(uuid::Uuid::now_v7(), held);
+            let found = duplicates(&site.app.state, &viewer, &ended);
+            let list = site.within(found).await.unwrap();
+            (list.total, list.values.len(), list.hidden)
+        };
+        let may = ["administer site item types", "access user profiles"];
+        assert_eq!(of(&may).await, (1, 0, 1), "counted, not shown");
+        let may = ["administer users", "access user profiles"];
+        assert_eq!(of(&may).await, (1, 1, 0));
+
+        set("visibility", json!("private"))
+            .await
+            .expect("nothing is being checked");
+        let form = "unique_check_again";
+        let to = format!("{at}/check-again");
+        let (status, ..) = site.submit(&owner.cookies, &at, form, &to, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let after = check().await.expect("still there");
+        assert_eq!(
+            after.state(),
+            State::Duplicates,
+            "no check of a closed field"
+        );
+        let html = site.get(&owner.cookies, &at).await.2;
+        assert!(html.contains("can be unique"), "it says why: {html}");
+    });
 }
 
 /// A rule that no two people have one value answers whoever guesses it, so only a field

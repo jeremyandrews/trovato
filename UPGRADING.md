@@ -3124,11 +3124,12 @@ on `item_type` and `site_item_type`; the previous release never reads the
 table. No field is unique until one is set, and while none is, a rollback
 needs nothing. Once one is, the previous release writes items without
 claiming their values: before rolling back, turn `unique` off on every field
-(which deletes its claims), and turn it on again after upgrading once more,
-when the backfill allows it on a field with values (until then, only on a
-field with none). Until the backfill lands, `unique` is refused on a
-field that already holds values: a config import, or a plugin declaration,
-that turns it on for such a field fails with a message saying so. See
+(which deletes its claims), and turn it on again after upgrading once more.
+Before BG11 part 4b, `unique` is refused on a field that already holds
+values: a config import, or a plugin declaration, that turns it on for such a
+field fails with a message saying so. From that part on, the values are
+checked first and the field becomes unique when no two items have the same
+one. See
 [docs/design/Design-Content-Model.md](docs/design/Design-Content-Model.md#unique-fields).
 
 ### The item reference index: a new table; run `trovato references rebuild` once

@@ -32,7 +32,7 @@ use super::role_ops::{as_caller, changed_here};
 use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::content::profile_kind;
-use crate::content::unique_check::UniqueCheck;
+use crate::content::unique_check::{ClosedField, UniqueCheck};
 use crate::models::ItemType;
 use crate::search::{FieldConfig, weights};
 use crate::services::people;
@@ -942,7 +942,13 @@ fn unique_check_again() -> Tool {
         ADMINISTER_SITE,
         |ctx: ToolContext, input: UniqueCheckInput| async move {
             let check = unique_check_of(&ctx, &input).await?;
-            if !check.again(ctx.state.db()).await.map_err(internal)? {
+            let again = check.again(ctx.state.db()).await.map_err(|e| {
+                if e.is::<ClosedField>() {
+                    return ToolError::invalid("/field", e.to_string());
+                }
+                internal(e)
+            })?;
+            if !again {
                 return Err(no_unique_check(&input));
             }
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, field = %input.field, "a field's values are checked again");
