@@ -126,6 +126,66 @@ fn a_site_sets_who_sees_a_field_on_its_form() {
     });
 }
 
+/// No profile is searched, so its fields have no search weights to set: no screen offers
+/// them, and one that is stored all the same brings no word of a profile, nor of its
+/// translation, into the search, whoever sees the field.
+#[test]
+fn a_search_weight_brings_no_profile_into_the_search() {
+    run_test(async {
+        let site = ProfileSite::shared("pfweight").await;
+        let ada = site.person("pfweight").await;
+        let owner = site.owner().await;
+        let (_, _, list) = site.get(&owner.cookies, FIELDS).await;
+        assert!(list.contains("/field_town/edit"), "{list}");
+        let search = "/admin/structure/types/profile/search";
+        assert!(!list.contains(search), "{list}");
+        let (status, _, page) = site.get(&owner.cookies, search).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{page}");
+
+        let engine = site.app.state.search();
+        for name in ["field_town", "field_phone", "field_diary", "notify_email"] {
+            site.within(engine.configure_field("profile", name, 'A'))
+                .await
+                .unwrap();
+        }
+        site.tell(&ada, json!({ "field_town": TOWN, "field_diary": TOWN }))
+            .await;
+        let words = json!({ "field_town": TOWN });
+        common::translate(&site.app.db, ada.profile, "it", TOWN, words).await;
+        site.within(engine.reindex_own_type("profile"))
+            .await
+            .unwrap();
+        let (rows, silent, queued): (i64, bool, i64) = sqlx::query_as(
+            "SELECT count(*), bool_and(COALESCE(search_vector, ''::tsvector) = ''::tsvector), \
+                    (SELECT count(*) FROM search_index_queue q JOIN item i ON i.id = q.item_id \
+                     WHERE $1 IN (i.id, i.host_id)) \
+             FROM item WHERE $1 IN (id, host_id)",
+        )
+        .bind(ada.profile)
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!((rows, silent, queued), (2, true, 0));
+        for viewer in [
+            profile_site::visitor(),
+            ada.context(),
+            profile_site::manager(),
+        ] {
+            let found = site
+                .within(async {
+                    let items = site.app.state.items();
+                    let sees = items
+                        .search_visibility(&viewer, &[trovato_kernel::models::stage::LIVE_STAGE_ID])
+                        .await;
+                    engine.search_unrecorded(TOWN, &sees, 50, 0).await
+                })
+                .await
+                .unwrap();
+            assert_eq!(found.total, 0, "{viewer:?}");
+        }
+    });
+}
+
 /// How an account is told of things is its own, whoever asks: the form of such a field
 /// says so and offers no choice, and a post that names one is refused with a reason.
 #[test]
