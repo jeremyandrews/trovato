@@ -262,19 +262,24 @@ fn a_gather_of_every_site_shows_no_field_its_own_site_keeps() {
         .await;
         let theirs = one_profile(&app.db, made.owner_id, "the owner").await;
         let them = [made.owner_id, theirs];
+
         tell(app, site, them, json!({ "field_town": "Gieten" })).await;
         for (id, words) in [(ada[1], "Assen IT"), (theirs, "Gieten IT")] {
             common::translate(&app.db, id, "it", "P", json!({ "field_town": words })).await;
         }
-        let viewer = UserContext::authenticated(
-            Uuid::now_v7(),
-            vec!["access content".into(), "access user profiles".into()],
-        );
+        let holds = |more: &[&str]| -> Vec<String> {
+            let all = ["access content", "access user profiles"];
+            all.iter().chain(more).map(|p| (*p).to_string()).collect()
+        };
+        let viewer = UserContext::authenticated(Uuid::now_v7(), holds(&[]));
+        // Who administers the accounts of the network's own site, and who the network.
+        let manager = UserContext::authenticated(Uuid::now_v7(), holds(&["administer users"]));
+        let network_admin = UserContext::administrator(Uuid::now_v7(), holds(&[]));
         let network = Scope {
             tenant: DEFAULT_TENANT_ID,
             network_host: true,
         };
-        let run = async |more: Value| {
+        let run = async |viewer: &UserContext, more: Value| {
             let mut definition = json!({ "base_table": "item", "network_wide": true,
                 "kinds": ["profile", "translation"] });
             for (key, value) in more.as_object().unwrap() {
@@ -300,21 +305,47 @@ fn a_gather_of_every_site_shows_no_field_its_own_site_keeps() {
             .unwrap();
             (json!(result.items).to_string(), result.total)
         };
-        let (rows, _) = run(json!({})).await;
-        assert!(rows.contains("Assen"), "{rows}");
-        assert!(!rows.contains("Gieten"), "{rows}");
-        for (value, found) in [
-            ("Assen", 1),
-            ("Gieten", 0),
-            ("Assen IT", 1),
-            ("Gieten IT", 0),
+        let mut told = Vec::new();
+        // A member is listed nobody of another site, whose accounts are not known here;
+        // and only who administers the network the translation of a profile there.
+        for (who, viewer, listed, theirs_too) in [
+            ("a member", &viewer, 2, false),
+            ("who administers accounts", &manager, 3, false),
+            ("who administers the network", &network_admin, 4, true),
         ] {
-            let filter = json!({ "filters": [{ "field": "fields.field_town",
-                "operator": "equals", "value": value }] });
-            assert_eq!(run(filter).await.1, found, "{value}");
+            let (rows, total) = run(viewer, json!({})).await;
+            assert!(rows.contains("Assen"), "{who}: {rows}");
+
+            assert_eq!(total, listed, "{who}: {rows}");
+            if rows.contains("Gieten") != theirs_too {
+                told.push(format!("{who}: {rows}"));
+            }
+            let columns = json!({ "fields": [{ "field_name": "id" },
+                { "field_name": "fields.field_town", "label": "town" }] });
+            let (rows, total) = run(viewer, columns).await;
+            assert_eq!(total, listed, "{who}");
+            if rows.contains("Gieten") != theirs_too {
+                told.push(format!("{who}, a column: {rows}"));
+            }
+            for (value, found) in [
+                ("Assen", 1),
+                ("Gieten", u64::from(theirs_too)),
+                ("Assen IT", 1),
+                ("Gieten IT", u64::from(theirs_too)),
+            ] {
+                let filter = json!({ "filters": [{ "field": "fields.field_town",
+                    "operator": "equals", "value": value }] });
+                let total = run(viewer, filter).await.1;
+                if total != found {
+                    told.push(format!("{who}: {total} found by {value}"));
+                }
+            }
+            let sort = json!({ "sorts": [{ "field": "fields.field_town", "direction": "asc" }] });
+            if run(viewer, sort).await.0.contains(&theirs.to_string()) != theirs_too {
+                told.push(format!("{who}: the order"));
+            }
         }
-        let sort = json!({ "sorts": [{ "field": "fields.field_town", "direction": "asc" }] });
-        assert!(!run(sort).await.0.contains(&theirs.to_string()));
+        assert!(told.is_empty(), "{told:#?}");
         let wide = json!({ "base_table": "item", "network_wide": true, "kinds": ["profile"] });
         let options = tenant_scope::scope(
             network,

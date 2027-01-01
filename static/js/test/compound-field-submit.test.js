@@ -258,3 +258,22 @@ test('a value that cannot be read is replaced by what the form shows, as it was'
   page.submit();
   assert.deepEqual(page.said(), []);
 });
+
+test('a section that is stored without its data is drawn, and those after it', () => {
+  for (const data of [{}, { data: null }]) {
+    const all = [
+      { type: 'run', weight: 0, ...data },
+      { type: 'run', weight: 1, data: { where: 'Rome' } },
+    ];
+    const page = load(JSON.stringify({ sections: all }));
+    assert.equal(page.sections.children.length, 2);
+    page.submit();
+    assert.deepEqual(page.said(), all, 'as it came');
+    page.input(1, 'where').value = 'Assen';
+    page.submit();
+    assert.deepEqual(
+      page.said().map((s) => s.data.where),
+      ['', 'Assen']
+    );
+  }
+});

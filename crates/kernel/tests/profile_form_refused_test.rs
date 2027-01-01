@@ -14,7 +14,7 @@ mod profile_site;
 
 use common::run_test;
 use form::{FORM, PAGE, SAVED, account, error_beside, holds, post_only, save};
-use profile_site::{DIARY, ProfileSite, values_of};
+use profile_site::{DIARY, ProfileSite, TOWN, values_of};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -581,6 +581,63 @@ fn a_refused_form_leaves_a_place_after_the_last_value_typed() {
         assert_eq!(holds(&html, "field_langs[0]").as_deref(), Some("Dutch"));
         assert_eq!(holds(&html, "field_langs[1]").as_deref(), Some(""));
         assert_eq!(holds(&html, "field_langs[2]"), None);
+    });
+}
+
+/// A form shown again after a post without the fields of the profile shows them as they
+/// are stored: with the one that a stored value opens, which nobody could reach without a
+/// script otherwise.
+#[test]
+fn a_form_shown_again_opens_the_fields_a_stored_value_opens() {
+    run_test(async {
+        let site = ProfileSite::new("pfexpired").await;
+        site.add_field("field_runs", "private").await;
+        site.redefine("field_runs", json!({ "field_type": "Boolean" }))
+            .await;
+        for (field, when, equals) in [
+            ("field_phone", "field_town", TOWN),
+            ("field_diary", "field_runs", "1"),
+        ] {
+            site.redefine(
+                field,
+                json!({ "settings": { "visibility": "private",
+                    "visible_when": { "field": when, "equals": equals } } }),
+            )
+            .await;
+        }
+        let ada = site.person("pfexpired").await;
+        site.tell(&ada, json!({ "field_runs": true })).await;
+        let open = |html: &str| {
+            ["field_town", "field_runs"].map(|when| {
+                let condition = format!("data-visible-when-field=\"{when}\"");
+                let at = html
+                    .find(&condition)
+                    .unwrap_or_else(|| panic!("{when}: {html}"));
+                let tag = &html[html[..at].rfind('<').unwrap()..];
+                !tag[..tag.find('>').unwrap()].contains("hidden=")
+            })
+        };
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        assert_eq!(open(&html), [true, true], "a new form: {html}");
+        let mail = format!("{}@example.com", ada.name);
+        let refused = [
+            ("name", &*ada.name),
+            ("mail", &mail),
+            ("timezone", "no zone!"),
+        ];
+        let again = post_only(&site, &ada, &html, &refused).await;
+        assert!(again.contains("valid timezone"), "{again}");
+        assert_eq!(open(&again), [true, true], "shown again: {again}");
+        // What was typed in decides, where it was.
+        let typed = [&refused[..], &[("field_town", "Assen")]].concat();
+        let again = post_only(&site, &ada, &html, &typed).await;
+        assert!(again.contains("valid timezone"), "{again}");
+        assert_eq!(open(&again), [false, true], "Assen: {again}");
+        // A box that was there and is not ticked.
+        let typed = [&refused[..], &[("_shown_field_runs", "1")]].concat();
+        let again = post_only(&site, &ada, &html, &typed).await;
+        assert!(again.contains("valid timezone"), "{again}");
+        assert_eq!(open(&again), [true, false], "not ticked: {again}");
     });
 }
 
