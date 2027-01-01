@@ -90,6 +90,10 @@ test -s "$DUMP" && echo "dumped to $DUMP"
    (`docker buildx imagetools inspect ghcr.io/jeremyandrews/trovato:nightly-<sha7>`).
 2. Record every site's front page status and `<title>` (`curl --resolve`).
 3. Dump (above).
+   Coming from an image that ran as root (0.107.0 and older, and builds of `main` from before 2027), hand
+   over the uploads first, with the new digest already in `compose.yaml`:
+   `dc stop trovato cron`, then `dc run --rm --no-deps --user 0:0 --entrypoint chown
+   trovato -R 10001:10001 /data/uploads`. The old image still reads them if you go back.
 4. Change the digest (and its comment) in `compose.yaml`, then
    `dc up -d --wait`. Migrations run at start.
 5. Check every site's front page answers as in 2; append one line to

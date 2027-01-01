@@ -40,6 +40,8 @@ docker compose --profile full up
 
 Open http://localhost:3001 and follow the installer. The `full` profile is what starts the Trovato container; without it, `docker compose up` brings up PostgreSQL and Redis alone, which is what you want when running the server natively on port 3000.
 
+This runs the newest release. For the newest build of `main` instead, put `TROVATO_TAG=nightly` in `.env`. PostgreSQL and Redis answer on this machine only; [Docker development](docs/docker-development.md#opening-a-database-port) says how to open one on purpose.
+
 To build from source, see [INSTALL.md](INSTALL.md).
 
 ## Download your account data

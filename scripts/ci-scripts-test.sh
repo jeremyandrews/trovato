@@ -2840,46 +2840,98 @@ rm -rf "$WORK/sht-empty" && mkdir "$WORK/sht-empty"
 expect "self hosted: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/sht-empty"
 
 # ── ci-check-image-contents.sh (B412) ───────────────────────────────────────
-# A stub docker: `image inspect` answers a size (or fails for a missing
-# image), and `run` runs the in-image check under sh with /app rewritten to
-# a made-up tree, so each requirement can be taken away in turn. The tree's
-# path has a space in it, so the rewrite must quote it.
+# A stub docker: `image inspect` answers a size or the image's user (or fails
+# for a missing image), and `run` runs the in-image check under sh with /app,
+# /data and /shared rewritten to a made-up tree, so each requirement can be taken
+# away in turn. The tree's path has a space in it, so the rewrite must quote it.
+# Whoever runs this owns the whole tree, so what is root's in the image is told
+# apart by a stand-in for `[ -O ]`, and a shipped directory by being read only.
+# `run` with no entrypoint is the server on a volume of root's.
 
 mkdir -p "$WORK/img/bin"
 cat > "$WORK/img/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
-  "image inspect") [ "${IMG_MISSING:-0}" = 1 ] && exit 1; echo 104857600; exit 0 ;;
+  "image inspect")
+    [ "${IMG_MISSING:-0}" = 1 ] && exit 1
+    case "$4" in *User*) echo "${IMG_USER-10001:10001}" ;; *) echo 104857600 ;; esac
+    exit 0 ;;
 esac
+if [ "$3" != --entrypoint ]; then
+  echo "${IMG_REFUSAL-  chown -R 10001:10001 /app/uploads}"
+  exit "${IMG_STARTS:-1}"
+fi
 # run --rm --entrypoint sh <image> -c <script>
 script=${!#}
-exec sh -c "${script//\/app\//\"\$IMG_ROOT\"/}"
+script=${script//\/app\//\"\$IMG_ROOT\"/}
+script=${script//\/data\//\"\$IMG_ROOT\"/data/}
+script=${script//\/shared/\"\$IMG_ROOT\"/shared}
+script=${script//\[ -O \"\$f\" \]/[ \"\$f\" = \"\$IMG_OWNED\" ]}
+# macOS find has no -readable.
+script=${script//! -readable/! -perm -400}
+exec sh -c "$script"
 STUB
 chmod +x "$WORK/img/bin/docker"
 img_tree() {
-  rm -rf "$WORK/img/with space/app"
-  local p
+  local p app="$WORK/img/with space/app"
+  [ ! -d "$app" ] || chmod -R u+rwX "$app"
+  rm -rf "$app"
+  mkdir -p "$app/uploads" "$app/static/pagefind" "$app/static/css" "$app/config" \
+    "$app/data/uploads" "$app/data/pagefind" "$app/shared" "$app/templates" "$app/themes" "$app/plugins"
   for p in trovato_field_access_ref trovato_mail_postmark; do
     mkdir -p "$WORK/img/with space/app/plugins/$p"
     touch "$WORK/img/with space/app/plugins/$p/$p.wasm" "$WORK/img/with space/app/plugins/$p/$p.info.toml"
   done
+  touch "$app/trovato"
+}
+# The shipped files read only, as they are to the image's user. What it may not
+# rename is so because of the sticky bit, which the stub shows as a directory
+# that is not there.
+img_ship() {
+  local app="$WORK/img/with space/app"
+  rm -rf "$app/static/css"
+  chmod a-w "$app/trovato" "$app/templates" "$app/themes" "$app/plugins"
 }
 img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
-img_tree
+img_tree; img_ship
 expect "image: a complete image passes" 0 img x:local
 has "image: and its size is printed" "$WORK/out" "image x:local: 104857600 bytes (100 MiB)"
 expect "image: no image argument fails" 1 img
 IMG_MISSING=1 expect "image: a missing image fails" 1 img x:local
-rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"; img_ship
 expect "image: no field access module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"; img_ship
 expect "image: no field access manifest fails" 1 img x:local
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"; img_ship
 expect "image: no Postmark module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.wasm"
-img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"; img_ship
 expect "image: no Postmark manifest fails" 1 img x:local
+img_tree; img_ship
+has "image: its user is printed" <(img x:local) "image x:local runs as user 10001:10001"
+IMG_USER="" expect "image: one with no user fails" 1 img x:local
+has "image: and says it would run as root" "$WORK/out" "::error::image x:local runs as 'root, because it names no user': the Dockerfile must end with USER 10001:10001"
+for u in root 0 0:0 root:root 00:10001; do
+  IMG_USER=$u expect "image: user $u fails" 1 img x:local
+done
+IMG_USER=trovato expect "image: a user by name fails, Kubernetes cannot check it" 1 img x:local
+IMG_OWNED="$WORK/img/with space/app/plugins" expect "image: plugins that are the server's own fail" 1 img x:local
+has "image: and are named" "$WORK/out" "the server could change it: $WORK/img/with space/app/plugins"
+chmod u+w "$WORK/img/with space/app/trovato"
+expect "image: a program the server can write fails" 1 img x:local
+img_tree; rmdir "$WORK/img/with space/app/static/pagefind"; img_ship
+expect "image: no directory for the search index fails" 1 img x:local
+has "image: and names it" "$WORK/out" "not writable, and the server writes it: $WORK/img/with space/app/static/pagefind"
+img_tree; touch "$WORK/img/with space/app/templates/page.html"; chmod 0 "$WORK/img/with space/app/templates/page.html"; img_ship
+expect "image: a template nobody can read fails" 1 img x:local
+img_tree; img_ship; mkdir "$WORK/img/with space/app/static/css"; chmod a-w "$WORK/img/with space/app/static/css"
+expect "image: shipped files the server could replace fail" 1 img x:local
+img_tree; img_ship
+IMG_STARTS=0 expect "image: starting on a volume of root's fails" 1 img x:local
+IMG_REFUSAL="Permission denied" expect "image: a refusal without the chown fails" 1 img x:local
+has "image: and prints what it said" "$WORK/out" "Permission denied"
+chmod -R u+rwX "$WORK/img/with space/app"
 
 # ── the Cluster job's image (B575by) ─────────────────────────────────────────
 # ci-cluster-source.sh: `prebuilt` only when everything says so, and an error

@@ -2,14 +2,17 @@
 #
 # The release image carries what a site is told it carries (B412): the field
 # access reference plugin and the Postmark mail transport, each with its module
-# and its manifest, under /app/plugins.
+# and its manifest, under /app/plugins. It runs as user 10001, never as root
+# (B682): that user may write the directories the server writes and nothing else
+# of the image, can read all of it, and is told what to do with a volume that
+# belongs to root.
 # Prints the image's size
 # first, so a change to what the image ships shows what it cost.
 #
 #   ./scripts/ci-check-image-contents.sh trovato-cluster:local
 #
-# The image is run with its entrypoint replaced by sh, so nothing starts and
-# no database or Redis is needed. DOCKER names the docker command (the scripts
+# The image is run with its entrypoint replaced by sh, and once as it is, when
+# it stops before it would connect to anything, so no database or Redis is needed. DOCKER names the docker command (the scripts
 # test feeds it a stub).
 set -euo pipefail
 
@@ -26,6 +29,20 @@ if ! bytes=$("$DOCKER" image inspect --format '{{.Size}}' "$IMAGE"); then
 fi
 echo "image $IMAGE: $bytes bytes ($((bytes / 1024 / 1024)) MiB)"
 
+# By number, or Kubernetes cannot check runAsNonRoot; an image with no user runs
+# as root.
+if ! user=$("$DOCKER" image inspect --format '{{.Config.User}}' "$IMAGE"); then
+  echo "::error::could not read the user of $IMAGE"
+  exit 1
+fi
+case "${user%%:*}" in
+  '' | root | *[!0-9]* | 0*)
+    echo "::error::image $IMAGE runs as '${user:-root, because it names no user}': the Dockerfile must end with USER 10001:10001"
+    exit 1
+    ;;
+esac
+echo "image $IMAGE runs as user $user"
+
 # Each line is one requirement, checked inside the image; every failure is
 # named before the script exits.
 # shellcheck disable=SC2016 # expanded by the shell inside the image, on purpose
@@ -37,11 +54,35 @@ for f in /app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm \
          /app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml; do
   if [ -f "$f" ]; then echo "present: $f"; else echo "missing: $f"; bad=1; fi
 done
+for d in /app/uploads /app/static /app/static/pagefind /app/config /data/uploads /data/pagefind /shared; do
+  if [ -w "$d" ]; then echo "writable: $d"; else echo "not writable, and the server writes it: $d"; bad=1; fi
+done
+for f in /app/trovato /app/plugins /app/templates /app/themes /app/static/css; do
+  if [ -w "$f" ] || [ -O "$f" ]; then echo "the server could change it: $f"; bad=1; else echo "read only: $f"; fi
+done
+if mv /app/static/css /app/static/moved 2>/dev/null; then echo "the server could replace it: /app/static/css"; bad=1; fi
+unreadable=$(find /app/ ! -readable)
+if [ -n "$unreadable" ]; then echo "not readable: $unreadable"; bad=1; fi
 exit $bad
 '
 if "$DOCKER" run --rm --entrypoint sh "$IMAGE" -c "$CHECK"; then
-  echo "image $IMAGE carries the field access reference and Postmark mail plugins"
+  echo "image $IMAGE carries the field access reference and Postmark mail plugins, and its user can write what it must and no more"
 else
-  echo "::error::image $IMAGE lacks a plugin it must carry (see above)"
+  echo "::error::image $IMAGE lacks a plugin it must carry, or its files have the wrong owner (see above)"
   exit 1
 fi
+
+# A volume an image that ran as root wrote. The server looks at it before it
+# connects to the database, so the address here is never used.
+if out=$("$DOCKER" run --rm --tmpfs /app/uploads:mode=755 -e DATABASE_URL=postgres://nobody@127.0.0.1:1/none "$IMAGE" 2>&1); then
+  echo "::error::image $IMAGE started on an uploads volume that belongs to root"
+  exit 1
+fi
+case "$out" in
+  *"chown -R 10001:10001 /app/uploads"*) echo "image $IMAGE refuses a volume of root's and names the chown" ;;
+  *)
+    printf '%s\n' "$out"
+    echo "::error::image $IMAGE did not name the chown for an uploads volume that belongs to root (above)"
+    exit 1
+    ;;
+esac

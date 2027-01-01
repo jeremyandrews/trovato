@@ -10,7 +10,8 @@ defaults to `$DATA_DIR/uploads` and `PAGEFIND_OUTPUT_DIR` to
 wins. When `DATA_DIR` is unset every default is what it has always been.
 
 To run a container with a read only root, mount a volume for the data and a
-tmpfs for `/tmp`:
+tmpfs for `/tmp`. The server runs as user 10001, and a new volume on `/data` is
+that user's:
 
 ```sh
 docker run --read-only --tmpfs /tmp \
@@ -20,4 +21,7 @@ docker run --read-only --tmpfs /tmp \
 
 At startup the server checks that each directory it writes exists or can be
 created and is writable, and logs one warning per failure naming the setting
-to change (`UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR`).
+to change (`UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR`). It refuses to start when it cannot
+write the uploads, or when a search index already there belongs to another user. A
+volume that an image running as root wrote is
+[handed over once](container-user.md#handing-over-a-volume).
