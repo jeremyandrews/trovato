@@ -1087,7 +1087,7 @@ async fn publish_revisions(
         let id: Uuid = row.get("id");
         let item_type: String = row.get("type");
         let fields: serde_json::Value = row.get("fields");
-        crate::content::item_write::apply_row_effects(
+        crate::content::item_write::publish_row_effects(
             tx,
             before
                 .get(&id)
@@ -1097,13 +1097,12 @@ async fn publish_revisions(
                     fields: old,
                     menu: None,
                 }),
-            Some(crate::content::item_write::ItemRow {
+            crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
                 fields: &fields,
                 menu: None,
-            }),
-            crate::content::item_write::WriteStage::Row,
+            },
         )
         .await?;
     }

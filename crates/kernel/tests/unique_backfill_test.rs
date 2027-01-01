@@ -218,7 +218,11 @@ async fn claims(app: &TestApp, item_type: &str) -> Vec<(String, Uuid)> {
 
 /// Run the checks' jobs once.
 async fn work(app: &TestApp) {
-    let _ = Box::pin(app.state.cron().run()).await;
+    app.state
+        .cron()
+        .drain_unique_checks()
+        .await
+        .expect("run the checks");
 }
 
 /// Run the checks' jobs until the one of `item_type` has ended: `true` when the field
@@ -226,10 +230,7 @@ async fn work(app: &TestApp) {
 async fn settle(app: &TestApp, item_type: &str) -> bool {
     for _ in 0..200 {
         match check(app, item_type).await {
-            None => {
-                app.state.content_types().invalidate(item_type);
-                return is_unique(app, item_type).await;
-            }
+            None => return is_unique(app, item_type).await,
             Some((state, _)) if state == "duplicates" => {
                 // The claims the check made go after it.
                 if claims(app, item_type).await.is_empty() {
@@ -412,7 +413,7 @@ fn duplicates_are_listed_and_a_second_check_succeeds_once_they_are_fixed() {
 
         let cookies = signed_in(app, "bg11b-again").await;
         let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
-        let (_, html) = page(app, &cookies, &path).await;
+        let html = page(app, &cookies, &path).await.1.replace("&#x2F;", "/");
         for id in &ids[4..6] {
             assert!(html.contains(&format!("/item/{id}")), "links {id}: {html}");
         }
@@ -679,7 +680,7 @@ fn a_check_whose_job_died_goes_on_where_it_stopped() {
             if check(app, &t).await.is_none() {
                 break;
             }
-            let _ = Box::pin(app.state.cron().run()).await;
+            work(app).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(settle(app, &t).await);
@@ -991,7 +992,7 @@ fn the_field_form_turns_it_on_and_shows_the_progress() {
             &cookies,
             &path,
             "field_edit_form",
-            "&label=Article+number&cardinality=1&unique=1",
+            "&label=Article+number&cardinality=1&unique_offered=1&unique=1",
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{html}");

@@ -1090,6 +1090,43 @@ async fn run_gather_export_job(
     }
 }
 
+/// Run one job of a check that makes a field unique ([`crate::content::unique_check`]). A
+/// job that is delivered twice finds the check where the first left it.
+async fn run_unique_check_job(
+    pool: PgPool,
+    executor: Arc<crate::content::unique_check::UniqueCheckExecutor>,
+    job: ClaimedJob,
+) -> Result<JobOutcome> {
+    if crate::batch::is_later_job(&job.payload) {
+        return leave_job(&pool, &job).await;
+    }
+    let Some(check) = crate::content::unique_check::check_of(&job.payload) else {
+        // A kernel-produced payload is always well-formed; discard the rest.
+        warn!(
+            row_id = job.id,
+            "malformed unique check job payload; discarding"
+        );
+        mark_job_succeeded(&pool, job.id).await?;
+        return Ok(JobOutcome::Succeeded);
+    };
+    match executor.run(check).await {
+        Ok(()) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Succeeded)
+        }
+        Err(e) => {
+            let err = format!("unique check job failed: {e:#}");
+            mark_job_failed(
+                &pool,
+                &job,
+                crate::content::unique_check::QUEUE_PLUGIN,
+                &err,
+            )
+            .await
+        }
+    }
+}
+
 /// Run one job of a comment's delete ([`crate::content::comment_kind`]). A
 /// job that is delivered twice finds nothing left the second time.
 async fn run_comment_delete_job(
@@ -1277,6 +1314,8 @@ pub struct CronService {
     /// Runs the gather export jobs of the kernel queue
     /// ([`crate::batch::KERNEL_GATHER_EXPORT_PLUGIN`]).
     gather_export_executor: Option<Arc<crate::batch::GatherExportExecutor>>,
+    /// Runs the checks that make a field with values unique.
+    unique_checks: Option<Arc<crate::content::unique_check::UniqueCheckExecutor>>,
     /// The gather service the background dispatch services carry for the
     /// `query` host interface. `None` only in a harness that builds a
     /// `CronService` on its own; a `query` call from `tap_cron` or
@@ -1357,6 +1396,7 @@ impl CronService {
             groups: None,
             batch_executor: None,
             gather_export_executor: None,
+            unique_checks: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1395,6 +1435,7 @@ impl CronService {
             groups: None,
             batch_executor: None,
             gather_export_executor: None,
+            unique_checks: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1545,6 +1586,14 @@ impl CronService {
     /// Set the executor the kernel batch queue is drained with.
     pub fn set_batch_executor(&mut self, executor: Arc<crate::batch::BatchExecutor>) {
         self.batch_executor = Some(executor);
+    }
+
+    /// Wire what runs the checks that make a field with values unique.
+    pub fn set_unique_checks(
+        &mut self,
+        executor: Arc<crate::content::unique_check::UniqueCheckExecutor>,
+    ) {
+        self.unique_checks = Some(executor);
     }
 
     /// Set the executor the kernel gather export queue is drained with.
@@ -2335,6 +2384,22 @@ impl CronService {
                     }
                 }
                 Some(Err(e)) => warn!(error = %e, "gather export queue drain failed"),
+                None => {}
+            }
+            match bounded(
+                "unique_checks",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_unique_checks(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
+                    if stats.total() > 0 || stats.errors > 0 {
+                        tasks_run.push(format!("unique_checks: {}", stats.total()));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "unique check queue drain failed"),
                 None => {}
             }
             match bounded(
@@ -3158,6 +3223,47 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Run the checks that make a field with values unique (BG11 part 4b): the native
+    /// consumer arm for [`crate::content::unique_check::QUEUE_PLUGIN`]. A check with no
+    /// job, just started or left by a job that died, gets one first. It stops taking jobs
+    /// when the drain budget is spent, and the next pass goes on.
+    ///
+    /// A no-op when no executor is wired.
+    ///
+    /// # Errors
+    ///
+    /// A failed claim. A failed job is retried by the queue.
+    pub async fn drain_unique_checks(&self) -> Result<QueueDrainStats> {
+        use crate::content::unique_check::{QUEUE_NAME, QUEUE_PLUGIN};
+        let mut stats = QueueDrainStats::default();
+        let Some(executor) = self.unique_checks.clone() else {
+            return Ok(stats);
+        };
+        if let Err(e) = self.reap_exhausted_jobs(QUEUE_PLUGIN).await {
+            warn!(error = %e, "failed to reap exhausted unique check queue items");
+        }
+        executor.queue_waiting().await?;
+        let deadline = std::time::Instant::now() + self.drain_budget;
+        while std::time::Instant::now() < deadline {
+            let claimed = self.claim_batch(QUEUE_PLUGIN, QUEUE_NAME, 1).await?;
+            if claimed.is_empty() {
+                break;
+            }
+            for job in claimed {
+                // A check is of a site by its own row, or of every one.
+                let run = run_unique_check_job(self.pool.clone(), executor.clone(), job);
+                match Box::pin(run).await {
+                    Ok(outcome) => stats.record(outcome),
+                    Err(e) => {
+                        warn!(error = %e, "unique check job bookkeeping failed");
+                        stats.errors += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Drain the deletes of comments with more replies than one request
     /// deletes (BG11 part 8): the native consumer arm for
     /// [`crate::content::comment_kind::QUEUE_PLUGIN`], claimed as the gather
@@ -3635,6 +3741,10 @@ impl CronService {
             // And the gather export queue (BG11 part 15).
             if let Err(e) = self.drain_gather_export_jobs().await {
                 warn!(error = %e, "queue-runner gather export drain failed");
+            }
+            // And the checks that make a field with values unique (BG11 part 4b).
+            if let Err(e) = self.drain_unique_checks().await {
+                warn!(error = %e, "queue-runner unique check drain failed");
             }
             // And the deletes of large comment threads (BG11 part 8).
             if let Err(e) = self.drain_comment_deletes().await {

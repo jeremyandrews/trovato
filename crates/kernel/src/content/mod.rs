@@ -71,6 +71,7 @@ pub mod type_import;
 pub mod type_permissions;
 pub(crate) mod type_registry;
 pub mod unique;
+pub mod unique_check;
 pub mod view_counter;
 
 pub use block_render::render_blocks;

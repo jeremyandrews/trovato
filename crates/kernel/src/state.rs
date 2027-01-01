@@ -1816,6 +1816,12 @@ impl AppState {
             db.clone(),
         ));
         cron.set_gather_export_executor(gather_export.clone());
+        cron.set_unique_checks(Arc::new(
+            crate::content::unique_check::UniqueCheckExecutor::new(
+                db.clone(),
+                content_types.clone(),
+            ),
+        ));
 
         // Create stage service
         let stage = Arc::new(

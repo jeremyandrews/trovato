@@ -82,6 +82,25 @@ const HELD_TRANSLATED: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.va
 const LOCK_ITEMS: &str =
     "SELECT i.id FROM item i WHERE i.type = $1 AND i.tenant_id = $2 ORDER BY i.id FOR UPDATE";
 
+/// Lock the items of `item_type` of `site` until `conn`'s transaction ends.
+///
+/// # Errors
+///
+/// A failed lock.
+pub(crate) async fn lock_items(
+    conn: &mut sqlx::PgConnection,
+    site: Uuid,
+    item_type: &str,
+) -> Result<()> {
+    sqlx::query(LOCK_ITEMS)
+        .bind(item_type)
+        .bind(site)
+        .execute(&mut *conn)
+        .await
+        .context("failed to lock the type's items")?;
+    Ok(())
+}
+
 /// Add each item of `rows` that holds a value in a field to that field's
 /// set.
 async fn gather_held(
@@ -218,12 +237,7 @@ pub async fn refuse_dropping_held(
     if removed.is_empty() {
         return Ok(());
     }
-    sqlx::query(LOCK_ITEMS)
-        .bind(&stored.type_name)
-        .bind(site)
-        .execute(&mut *conn)
-        .await
-        .context("failed to lock the type's items")?;
+    lock_items(&mut *conn, site, &stored.type_name).await?;
     let counts = count_holding(&mut *conn, site, &stored.type_name, &removed).await?;
     for field in &removed {
         let count = counts.get(field).copied().unwrap_or(0);

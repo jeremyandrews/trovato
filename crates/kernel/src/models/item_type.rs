@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use crate::content::unique_check;
+
 /// Content type record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ItemType {
@@ -157,14 +159,35 @@ impl ItemType {
     /// Whether an item's search vector (`item_search_vector`) is the same under
     /// `other` as under this: only then may a change from one to the other
     /// leave the vectors stored as they are. A field newly limited to see is in
-    /// them until they are built again.
+    /// them until they are built again. What a field's value must be (its
+    /// `constraints`) is not read for them.
     pub(crate) fn indexed_as(&self, other: &Self) -> bool {
-        let read = |row: &Self| {
-            let mut settings = row.settings.clone();
+        self.kind == other.kind && Self::indexed_alike(&self.settings, &other.settings)
+    }
+
+    /// [`Self::indexed_as`] for two settings of one type.
+    fn indexed_alike(one: &serde_json::Value, other: &serde_json::Value) -> bool {
+        let read = |settings: &serde_json::Value| {
+            let mut settings = settings.clone();
             crate::content::declared::strip_type_settings(&mut settings);
+            let fields = settings
+                .get_mut("fields")
+                .and_then(serde_json::Value::as_array_mut);
+            for field in fields.into_iter().flatten() {
+                let Some(field) = field.as_object_mut() else {
+                    continue;
+                };
+                let own = field.get_mut("settings");
+                if let Some(own) = own.and_then(serde_json::Value::as_object_mut) {
+                    own.remove("constraints");
+                    if own.is_empty() {
+                        field.remove("settings");
+                    }
+                }
+            }
             ["fields", "search", "has_page", "media"].map(|key| settings.get(key).cloned())
         };
-        self.kind == other.kind && read(self) == read(other)
+        read(one) == read(other)
     }
 
     /// The SHA-256 of the definition, without what is recorded of a plugin's
@@ -542,6 +565,7 @@ impl ItemType {
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
         Self::wait_for_site_deletions(&mut tx).await?;
+        unique_check::may_start(&mut tx, unique_check::Writer::Replace).await?;
         if input.type_name == crate::content::kind::PROFILE_TYPE {
             let shared = Self::lock_shared(&mut tx, &input.type_name).await?;
             let own = match site {
@@ -598,6 +622,7 @@ impl ItemType {
             .unwrap_or_else(|| serde_json::json!({}));
         crate::content::declared::strip_type_settings(&mut settings);
         let opened = Self::open_for_write(&mut tx, &input.type_name).await?;
+        unique_check::may_start(&mut tx, unique_check::Writer::Replace).await?;
         let site = match &opened {
             Some(opened) => opened.site,
             None => crate::tenant_scope::site_host_tenant(),
@@ -618,6 +643,16 @@ impl ItemType {
             )
             .await?;
             crate::content::declared::carry_records(&opened.row.settings, &mut settings);
+            // The search vectors will be built again: the items are locked before
+            // the write, which may take the lock of a unique field, as a save does.
+            if !Self::indexed_alike(&opened.row.settings, &settings) {
+                crate::content::type_import::lock_items(
+                    &mut tx,
+                    crate::tenant_scope::write_tenant(),
+                    &input.type_name,
+                )
+                .await?;
+            }
         }
         input.settings = Some(settings);
         // What the kind of an own type may be is what it was opened as; a new
@@ -633,7 +668,7 @@ impl ItemType {
                 .context("failed to commit the type write")?;
             return Ok(row);
         };
-        if opened.unchanged_by(&row) {
+        if opened.unchanged_by(&row) && !unique_check::changed(&mut tx).await? {
             tx.rollback().await.context("failed to undo a type write")?;
             return Ok(opened.row);
         }
@@ -680,6 +715,7 @@ impl ItemType {
     ) -> Result<Option<OpenedItemType>> {
         let tenant = crate::tenant_scope::write_tenant();
         Self::wait_for_site_deletions(conn).await?;
+        unique_check::may_start(conn, unique_check::Writer::Keep).await?;
         let shared = Self::hold_for_site(conn, tenant, type_name).await?;
         if let Some(row) = Self::lock_own(conn, tenant, type_name).await? {
             return Ok(Some(OpenedItemType {
@@ -745,6 +781,7 @@ impl ItemType {
         site: Uuid,
         template: &Self,
     ) -> Result<()> {
+        unique_check::may_start(conn, unique_check::Writer::Replace).await?;
         let result = sqlx::query(
             "UPDATE site_item_type SET label = $3, description = $4, has_title = $5, \
                 title_label = $6, plugin = $7, settings = $8 \
@@ -778,6 +815,67 @@ impl ItemType {
             .fetch_all(&mut *conn)
             .await
             .context("failed to read the main site's templates")
+    }
+
+    /// The settings of the type `type_name` of `site` (the row of `item_type` for `None`),
+    /// its row locked for a change until `conn`'s transaction ends.
+    pub(crate) async fn lock_settings(
+        conn: &mut sqlx::PgConnection,
+        site: Option<Uuid>,
+        type_name: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let query = match site {
+            Some(site) => {
+                Self::hold_shared(conn, type_name).await?;
+                sqlx::query_scalar(
+                    "SELECT settings FROM site_item_type WHERE type = $1 AND tenant_id = $2 \
+                     FOR NO KEY UPDATE",
+                )
+                .bind(type_name)
+                .bind(site)
+            }
+            None => sqlx::query_scalar(
+                "SELECT settings FROM item_type WHERE type = $1 FOR NO KEY UPDATE",
+            )
+            .bind(type_name),
+        };
+        query
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to lock the item type")
+    }
+
+    /// Store `unique` as `check` was asked for it, on the row [`Self::lock_settings`]
+    /// locked, if the check still stands and has walked every item: the row, and whether
+    /// it is a template. The database compares the check with the definition, and removes it.
+    pub(crate) async fn store_unique(
+        conn: &mut sqlx::PgConnection,
+        check: &unique_check::UniqueCheck,
+    ) -> Result<Option<(Self, bool)>> {
+        let (table, template, of_site) = match check.tenant_id {
+            Some(_) => ("site_item_type", "FALSE AS template", "tenant_id = $2"),
+            None => ("item_type", "template", "$2::uuid IS NULL"),
+        };
+        let of_check = |column: &str| {
+            format!(
+                "(SELECT c.{column} FROM item_unique_check c \
+                  WHERE c.id = $1 AND c.state = 'checking' AND c.walked)"
+            )
+        };
+        let sql = format!(
+            "UPDATE {table} SET settings = item_unique_set(settings, {field}, {asked}) \
+             WHERE type = {item_type} AND {of_site} RETURNING {template}, {ITEM_TYPE_COLS}",
+            field = of_check("field"),
+            asked = of_check("asked"),
+            item_type = of_check("item_type"),
+        );
+        let row: Option<SharedItemType> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(check.id)
+            .bind(check.tenant_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to make the field unique")?;
+        Ok(row.map(|row| (row.item_type, row.template)))
     }
 
     /// `tenant`'s own type `type_name`, its row locked until `conn`'s

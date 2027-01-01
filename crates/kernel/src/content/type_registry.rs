@@ -29,6 +29,7 @@ use crate::content::comment_settings::{CommentMode, CommentSettings};
 use crate::content::declared;
 use crate::content::rules::{self, TypeRules};
 use crate::content::translation::Parts;
+use crate::content::unique_check;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item_type::{ITEM_TYPE_COLS, OpenedItemType};
 use crate::models::tenant::DEFAULT_TENANT_ID;
@@ -611,6 +612,7 @@ impl ContentTypeRegistry {
             .await
             .context("failed to start the plugin type write")?;
         ItemType::wait_for_site_deletions(&mut tx).await?;
+        unique_check::may_start(&mut tx, unique_check::Writer::Keep).await?;
         let mut stored = ItemType::lock_shared(&mut tx, &def.machine_name).await?;
         if stored.is_none() {
             let input = CreateItemType {
@@ -1593,7 +1595,7 @@ impl ContentTypeRegistry {
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
         row.refuse_invalid_media()?;
-        if opened.unchanged_by(&row) {
+        if opened.unchanged_by(&row) && !unique_check::changed(&mut tx).await? {
             // It says what the shipped type says: the site needs no copy.
             return tx.rollback().await.context("failed to undo a type write");
         }
@@ -1752,7 +1754,11 @@ impl ContentTypeRegistry {
             .with_context(|| format!("content type '{type_name}' not found"))?;
         if opened.row.kind == crate::content::kind::PROFILE_KIND {
             use crate::content::profile_kind;
-            let stored = &opened.row.settings;
+            // A field being checked is held to what a unique one is.
+            let of = opened.site;
+            let stored =
+                &unique_check::with_asked(&mut tx, of, type_name, &opened.row.settings).await?;
+            let patch = unique_check::with_asked(&mut tx, of, type_name, &patch).await?;
             let refused = |e: anyhow::Error| CreateContentTypeError::InvalidRules {
                 problem: format!("{e}."),
             };
@@ -1791,7 +1797,7 @@ impl ContentTypeRegistry {
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{type_name}' not found"))?;
         row.refuse_invalid_media()?;
-        if opened.unchanged_by(&row) {
+        if opened.unchanged_by(&row) && !unique_check::changed(&mut tx).await? {
             // It says what the shipped type says: the site needs no copy.
             return tx.rollback().await.context("failed to undo a type write");
         }
@@ -1800,6 +1806,69 @@ impl ContentTypeRegistry {
             .context("failed to commit the type write")?;
 
         self.cache_written(&row, target.site, target.site.is_none());
+        Ok(())
+    }
+
+    /// Store `unique` on the field of `check`, whose every value is claimed once, and
+    /// remove the check, in one transaction. Writes of the type's items wait for it, and
+    /// it for them no longer than `patience` milliseconds. A profile's field that not
+    /// everybody sees any more stays as it is, and the check is stopped.
+    ///
+    /// # Errors
+    ///
+    /// When a lock was not free in time, which changes nothing, or a statement fails.
+    pub(crate) async fn finish_unique(
+        &self,
+        check: &unique_check::UniqueCheck,
+        patience: u64,
+    ) -> Result<()> {
+        // Held from the read to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{patience}ms'"
+        )))
+        .execute(&mut *tx)
+        .await
+        .context("failed to bound the wait for a lock")?;
+        ItemType::wait_for_site_deletions(&mut tx).await?;
+        let Some(stored) =
+            ItemType::lock_settings(&mut tx, check.tenant_id, &check.item_type).await?
+        else {
+            return Ok(());
+        };
+        let asked =
+            unique_check::with_asked(&mut tx, check.tenant_id, &check.item_type, &stored).await?;
+        let of_profiles = check.item_type == crate::content::kind::PROFILE_TYPE;
+        let field = |settings: &serde_json::Value| {
+            settings
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|f| f["field_name"] == check.field.as_str())
+                .map(|f| f["settings"].clone())
+        };
+        if of_profiles
+            && let Some(next) = field(&asked)
+            && crate::content::profile_kind::makes_closed_unique(None, &next)
+        {
+            unique_check::stop(&mut tx, check.id, &check.item_type).await?;
+            return tx.commit().await.context("failed to stop the check");
+        }
+        let row = ItemType::store_unique(&mut tx, check).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
+        if let Some((row, template)) = row {
+            self.cache_written(&row, check.tenant_id, template);
+            info!(type_name = %check.item_type, field = %check.field, "the field is unique now");
+        }
         Ok(())
     }
 

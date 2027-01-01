@@ -808,6 +808,10 @@ async fn adopt_item_type(
         if !drawn.weights && drawn.lenses.is_empty() && own.same_definition(&template) {
             return Ok(Adopted::Unchanged);
         }
+        // Before the write, as a save takes an item and then the lock of a unique field.
+        if !own.indexed_as(&template) {
+            crate::content::type_import::lock_items(&mut tx, tenant, name).await?;
+        }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.

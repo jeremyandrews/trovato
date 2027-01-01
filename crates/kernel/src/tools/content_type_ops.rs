@@ -32,6 +32,7 @@ use super::role_ops::{as_caller, changed_here};
 use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::content::profile_kind;
+use crate::content::unique_check::UniqueCheck;
 use crate::models::ItemType;
 use crate::search::{FieldConfig, weights};
 use crate::services::people;
@@ -46,6 +47,12 @@ pub const FIELD_ACCESS_SET: &str = "field_access_set";
 /// The name of the tool that puts a changed type back as shipped.
 pub const CONTENT_TYPE_RESTORE: &str = "content_type_restore";
 
+/// The tool that checks a field again that is to be unique.
+pub const UNIQUE_CHECK_AGAIN: &str = "unique_check_again";
+
+/// The tool that cancels the check of a field that is to be unique.
+pub const UNIQUE_CHECK_CANCEL: &str = "unique_check_cancel";
+
 /// The name of the tool that goes back to a type's shipped search weights.
 pub const SEARCH_WEIGHTS_RESTORE: &str = "search_weights_restore";
 
@@ -56,6 +63,8 @@ pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(field_access_set())?;
     registry.register(content_type_restore())?;
+    registry.register(unique_check_again())?;
+    registry.register(unique_check_cancel())?;
     registry.register(search_weights_restore())?;
     Ok(())
 }
@@ -584,10 +593,15 @@ fn field_access_set() -> Tool {
                 })
                 .collect();
             if type_name == crate::content::kind::PROFILE_TYPE {
+                // A field being checked is held to what a unique one is.
+                let checks = UniqueCheck::of_type(ctx.state.db(), &type_name)
+                    .await
+                    .map_err(internal)?;
                 for (field, (_, limit)) in fields.iter().zip(&limits) {
-                    let mut next = field.settings.clone();
+                    let held = crate::content::unique_check::asking(field, &checks);
+                    let mut next = held.clone();
                     limit.store(&mut next);
-                    if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+                    if profile_kind::makes_closed_unique(Some(&held), &next) {
                         let why = profile_kind::UNIQUE_AND_CLOSED;
                         return Err(ToolError::invalid(
                             "/rules",
@@ -870,6 +884,122 @@ fn content_type_restore() -> Tool {
             details: serde_json::json!({
                 "content_type": input.content_type,
                 "fields_removed": changes.fields_lost,
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// The check of a field that is to be unique
+// =============================================================================
+
+/// What `unique_check_again` and `unique_check_cancel` take.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UniqueCheckInput {
+    /// The machine name of the content type.
+    pub content_type: String,
+    /// The machine name of the field.
+    pub field: String,
+}
+
+/// What both answer.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct UniqueCheckOutput {
+    /// The machine name of the content type.
+    pub content_type: String,
+    /// The machine name of the field.
+    pub field: String,
+}
+
+/// The check `input` names, which the request may change.
+async fn unique_check_of(
+    ctx: &ToolContext,
+    input: &UniqueCheckInput,
+) -> Result<UniqueCheck, ToolError> {
+    UniqueCheck::find(ctx.state.db(), &input.content_type, &input.field)
+        .await
+        .map_err(internal)?
+        .filter(UniqueCheck::is_ours)
+        .ok_or_else(|| no_unique_check(input))
+}
+
+fn no_unique_check(input: &UniqueCheckInput) -> ToolError {
+    ToolError::not_found(format!(
+        "no check of the field {} of {} is there to change",
+        input.field, input.content_type
+    ))
+}
+
+fn unique_check_again() -> Tool {
+    Tool::new(
+        UNIQUE_CHECK_AGAIN,
+        "Check again whether a field can be unique",
+        "Check the stored values of a field again, after a check found values that more than \
+         one item holds and those were changed. When every value is held once, the field \
+         becomes unique: no two items may then have the same value in it.",
+        Effect::Write,
+        ADMINISTER_SITE,
+        |ctx: ToolContext, input: UniqueCheckInput| async move {
+            let check = unique_check_of(&ctx, &input).await?;
+            if !check.again(ctx.state.db()).await.map_err(internal)? {
+                return Err(no_unique_check(&input));
+            }
+            tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, field = %input.field, "a field's values are checked again");
+            Ok(UniqueCheckOutput {
+                content_type: input.content_type,
+                field: input.field,
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
+    .with_describe(|ctx: ToolContext, input: UniqueCheckInput| async move {
+        unique_check_of(&ctx, &input).await?;
+        Ok(Description {
+            summary: format!(
+                "Check the values of the field {} of {} again, and make it unique when no two \
+                 items have the same one.",
+                input.field, input.content_type
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "field": input.field,
+            }),
+        })
+    })
+}
+
+fn unique_check_cancel() -> Tool {
+    Tool::new(
+        UNIQUE_CHECK_CANCEL,
+        "Cancel making a field unique",
+        "Cancel the check of a field that is to be unique, or forget the values it found that \
+         more than one item holds. The field stays as it is: items may have the same value.",
+        Effect::Write,
+        ADMINISTER_SITE,
+        |ctx: ToolContext, input: UniqueCheckInput| async move {
+            let check = unique_check_of(&ctx, &input).await?;
+            if !check.cancel(ctx.state.db()).await.map_err(internal)? {
+                return Err(no_unique_check(&input));
+            }
+            tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, field = %input.field, "the check of a field is cancelled");
+            Ok(UniqueCheckOutput {
+                content_type: input.content_type,
+                field: input.field,
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
+    .with_describe(|ctx: ToolContext, input: UniqueCheckInput| async move {
+        unique_check_of(&ctx, &input).await?;
+        Ok(Description {
+            summary: format!(
+                "Cancel making the field {} of {} unique.",
+                input.field, input.content_type
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "field": input.field,
             }),
         })
     })
