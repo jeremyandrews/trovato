@@ -1149,9 +1149,9 @@ fn a_site_restores_its_exported_menu() {
     });
 }
 
-/// The network's own export holds no other site's seeded menu, which no
-/// database could load beside its own, and loading it back takes nothing from
-/// the main site for another site's links.
+/// The network's own export holds no other site's menu, seeded or not: it is the
+/// main site's. Loading a set with another site's links takes nothing from the main
+/// site for them.
 #[test]
 fn a_network_export_leaves_out_the_sites_seeded_menus() {
     run_test(async {
@@ -1185,20 +1185,28 @@ fn a_network_export_leaves_out_the_sites_seeded_menus() {
                 })
                 .count()
         };
-        // The main site's seeded link and the one the site's owner made; the main
-        // site's own tiles, the main menu's and those of the menus every site has
+        // The main site's seeded link, and not the one the other site's owner made; the
+        // main site's own tiles, the main menu's and those of the menus every site has
         // a tile for.
-        assert_eq!((count("menu_link."), count("tile.")), (2, 4));
+        assert_eq!((count("menu_link."), count("tile.")), (1, 4));
 
         // A set with that site's link alone replaces nothing of the main site's.
+        let own = tempfile::tempdir().unwrap();
+        tenant_scope::scope(
+            scope_of(site),
+            config_yaml::export_config(&storage, pool, own.path(), false),
+        )
+        .await
+        .expect("export the site");
         let only = tempfile::tempdir().unwrap();
-        for file in std::fs::read_dir(dir.path()).unwrap() {
+        for file in std::fs::read_dir(own.path()).unwrap() {
             let file = file.unwrap().path();
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             if text.contains("/made-by-hand") {
                 std::fs::copy(&file, only.path().join(file.file_name().unwrap())).unwrap();
             }
         }
+        assert_eq!(std::fs::read_dir(only.path()).unwrap().count(), 1);
         config_yaml::import_config(&storage, pool, only.path(), false)
             .await
             .expect("import it back");

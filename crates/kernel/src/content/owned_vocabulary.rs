@@ -298,7 +298,7 @@ impl std::error::Error for CreateRefused {}
 pub struct CreateOwned {
     pub owner_type: String,
     pub owner_id: String,
-    /// The vocabulary's machine name, unique across the site.
+    /// The vocabulary's machine name, unique on the site.
     pub id: String,
     pub label: String,
     #[serde(default)]
@@ -338,9 +338,17 @@ pub async fn create(pool: &PgPool, input: CreateOwned) -> Result<Category> {
     .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *tx)
     .await
-    .context("failed to create owned category")?;
+    .map_err(|e| {
+        // The site got one of the name since the check above.
+        let e = crate::models::CategoryRefused::on_insert(e, &input.id);
+        if e.is::<crate::models::CategoryRefused>() {
+            CreateRefused::Exists.into()
+        } else {
+            e
+        }
+    })?;
     tx.commit().await.context("failed to commit")?;
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+    crate::gather::category_service::bump_site();
     Category::find_by_id(pool, &input.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("failed to fetch created category"))
@@ -722,6 +730,27 @@ pub async fn visible_terms<T>(
         .collect())
 }
 
+/// The labels of the tags in `ids` whose vocabulary `user` may read, by id: the rule
+/// of [`visible_terms`] in one query, for a page that prints labels and nothing else.
+pub async fn visible_labels(
+    state: &crate::state::AppState,
+    user: &UserContext,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>> {
+    let tags = crate::models::Tag::labels_with_owners(state.db(), ids).await?;
+    let owners = tags
+        .iter()
+        .filter_map(|(_, _, owner_type, owner)| owner_type.clone().zip(owner.clone()));
+    let visible = visibility(state, user, owners).await;
+    Ok(tags
+        .into_iter()
+        .filter(|(_, _, owner_type, owner)| {
+            visible.sees(owner_type.as_deref().zip(owner.as_deref()))
+        })
+        .map(|(id, label, ..)| (id, label))
+        .collect())
+}
+
 /// An item reference field limited to vocabularies its item's owner owns,
 /// from the field's `settings.vocabulary_owner`:
 ///
@@ -870,7 +899,7 @@ pub async fn check_item_terms(
     let rows: Vec<(Uuid, Option<String>, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT t.id, c.owner_type, c.owner_id FROM category_tag_rows t \
-         JOIN category c ON c.id = t.category_id WHERE t.id = ANY($1){}",
+         JOIN category c ON c.id = t.category_id AND c.tenant_id = t.tenant_id WHERE t.id = ANY($1){}",
             crate::tenant_scope::sql_filter_tag("t.")
         )))
         .bind(&ids)
