@@ -153,7 +153,9 @@ The kernel's own per site tables (items, comments, categories, aliases,
 menus, tiles, files, redirects, group types and the rest) are scoped the
 same way on a site's host without being listed, where a group type or a
 gather whose `tenant_id` is `NULL` is the network's: read by every site,
-written by none.
+written by none. The table `category` is closed to every plugin: the host
+functions for vocabularies answer with the request's site's, and off a site's own
+host with the main site's.
 
 An operator whose plugin ran on one site before it listed a table moves the
 network's rows onto that site with

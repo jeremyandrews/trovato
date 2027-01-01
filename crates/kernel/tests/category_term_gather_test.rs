@@ -644,6 +644,16 @@ async fn create_site(pool: &sqlx::PgPool) -> Uuid {
     id
 }
 
+/// Give `site` its own category of the name the main site has.
+async fn give_category(pool: &sqlx::PgPool, id: &str, site: Uuid) {
+    sqlx::query("INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, $1, 0, $2)")
+        .bind(id)
+        .bind(site)
+        .execute(pool)
+        .await
+        .expect("give the site a category");
+}
+
 async fn move_term_to(pool: &sqlx::PgPool, term: Uuid, site: Uuid) {
     sqlx::query("UPDATE item SET tenant_id = $2 WHERE id = $1")
         .bind(term)
@@ -660,10 +670,11 @@ fn on_a_site_host_a_term_gather_lists_that_sites_terms_only() {
         let site_a = create_site(&pool).await;
         let site_b = create_site(&pool).await;
 
-        // A vocabulary of the network, which every site shares, holding one
-        // term of each site.
+        // A vocabulary each site has of one name, holding one term of each.
         let shared = fresh_category_id();
         create_category(&pool, &shared).await;
+        give_category(&pool, &shared, site_a).await;
+        give_category(&pool, &shared, site_b).await;
         let a_term = create_term(&pool, &shared, "A's own", 0).await;
         move_term_to(&pool, a_term, site_a).await;
         let b_term = create_term(&pool, &shared, "B's own", 1).await;
@@ -672,14 +683,15 @@ fn on_a_site_host_a_term_gather_lists_that_sites_terms_only() {
         // A vocabulary of site B alone.
         let private_b = fresh_category_id();
         create_category(&pool, &private_b).await;
-        sqlx::query("UPDATE category SET tenant_id = $2 WHERE id = $1")
+        give_category(&pool, &private_b, site_b).await;
+        let b_private = create_term(&pool, &private_b, "B's private", 0).await;
+        move_term_to(&pool, b_private, site_b).await;
+        sqlx::query("DELETE FROM category WHERE id = $1 AND tenant_id <> $2")
             .bind(&private_b)
             .bind(site_b)
             .execute(&pool)
             .await
-            .expect("give the vocabulary to site B");
-        let b_private = create_term(&pool, &private_b, "B's private", 0).await;
-        move_term_to(&pool, b_private, site_b).await;
+            .expect("site B alone has the vocabulary");
 
         let gather = wire(pool.clone());
         let on_a = trovato_kernel::tenant_scope::Scope {

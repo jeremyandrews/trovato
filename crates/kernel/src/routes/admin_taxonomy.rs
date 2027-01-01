@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use crate::content::submission::PostedForm;
 use crate::content::tag_kind;
 use crate::form::{Form, FormElement, ValidationError};
-use crate::models::{Category, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag, User};
+use crate::models::{
+    Category, CategoryRefused, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag, User,
+};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -288,6 +290,11 @@ async fn list_categories(
         "administers",
         &holds_any(&state, &user, &[ADMINISTER]).await,
     );
+    // The category of the workflow stages is the main site's to change.
+    context.insert(
+        "changes_stages",
+        &CategoryRefused::if_stages_of_a_site(STAGES_CATEGORY).is_ok(),
+    );
     context.insert("path", CATEGORIES);
 
     render_admin_template(
@@ -314,6 +321,15 @@ struct CategoryValues {
     label: String,
     description: String,
     hierarchy: String,
+    /// The place in lists. Asked for only where several sites run
+    /// ([`offers_weight`]).
+    weight: String,
+}
+
+/// Whether the category form asks for the category's place: where each site
+/// keeps its own order.
+fn offers_weight() -> bool {
+    crate::tenant_scope::tenant().is_some()
 }
 
 impl Default for CategoryValues {
@@ -323,6 +339,7 @@ impl Default for CategoryValues {
             label: String::new(),
             description: String::new(),
             hierarchy: "0".to_string(),
+            weight: String::new(),
         }
     }
 }
@@ -335,7 +352,23 @@ impl CategoryValues {
             label: posted.get("label").unwrap_or_default().to_string(),
             description: posted.get("description").unwrap_or_default().to_string(),
             hierarchy: posted.get("hierarchy").unwrap_or_default().to_string(),
+            weight: posted.get("weight").unwrap_or_default().to_string(),
         }
+    }
+
+    /// The weight to store: `None` to leave it, where the form asks for none or
+    /// it was left empty.
+    fn weight(&self) -> Result<Option<i16>, ValidationError> {
+        let weight = self.weight.trim();
+        if !offers_weight() || weight.is_empty() {
+            return Ok(None);
+        }
+        weight.parse().map(Some).map_err(|_| {
+            ValidationError::field(
+                "weight",
+                "Weight must be a whole number from -32768 to 32767.",
+            )
+        })
     }
 }
 
@@ -361,49 +394,62 @@ fn category_form(action: &str, values: &CategoryValues, editing: bool, cancel: S
     if editing {
         machine_name = machine_name.attribute("readonly", "readonly");
     }
-    Form::new(CATEGORY_FORM_ID)
-        .action(action)
-        .element(
-            "label",
-            FormElement::textfield()
-                .title("Name")
-                .description("The human-readable name of this category.")
-                .default_value(values.label.clone())
-                .attribute("data-machine-name-source", "id")
-                .required()
-                .weight(0),
-        )
-        .element("id", machine_name)
-        .element(
-            "description",
-            FormElement::textarea(3)
-                .title("Description")
-                .default_value(values.description.clone())
-                .weight(2),
-        )
-        .element(
-            "hierarchy",
-            FormElement::select(hierarchy_options)
-                .title("Hierarchy type")
-                .description("Whether tags can have parent tags.")
-                .default_value(if values.hierarchy.is_empty() {
+    let mut form = Form::new(CATEGORY_FORM_ID).action(action);
+    if offers_weight() {
+        form = form.element(
+            "weight",
+            FormElement::input("number")
+                .title("Weight")
+                .description("Lower weights appear first in listings.")
+                .default_value(if values.weight.is_empty() {
                     "0".to_string()
                 } else {
-                    values.hierarchy.clone()
+                    values.weight.clone()
                 })
-                .required()
-                .weight(3),
-        )
-        .element(
-            "op",
-            FormElement::submit(if editing {
-                "Save changes"
+                .weight(4),
+        );
+    }
+    form.element(
+        "label",
+        FormElement::textfield()
+            .title("Name")
+            .description("The human-readable name of this category.")
+            .default_value(values.label.clone())
+            .attribute("data-machine-name-source", "id")
+            .required()
+            .weight(0),
+    )
+    .element("id", machine_name)
+    .element(
+        "description",
+        FormElement::textarea(3)
+            .title("Description")
+            .default_value(values.description.clone())
+            .weight(2),
+    )
+    .element(
+        "hierarchy",
+        FormElement::select(hierarchy_options)
+            .title("Hierarchy type")
+            .description("Whether tags can have parent tags.")
+            .default_value(if values.hierarchy.is_empty() {
+                "0".to_string()
             } else {
-                "Create category"
+                values.hierarchy.clone()
             })
-            .suffix(cancel)
-            .weight(10),
-        )
+            .required()
+            .weight(3),
+    )
+    .element(
+        "op",
+        FormElement::submit(if editing {
+            "Save changes"
+        } else {
+            "Create category"
+        })
+        .suffix(cancel)
+        .weight(10),
+    )
 }
 
 /// Render the add category form, or the edit form of the category
@@ -489,6 +535,11 @@ async fn add_category_submit(
         errors.push(ValidationError::field("label", "Name is required."));
     }
 
+    let weight = values.weight().unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+
     // Check if category already exists
     if state
         .categories()
@@ -516,7 +567,7 @@ async fn add_category_submit(
         label: values.label.clone(),
         description: posted.get("description").map(str::to_string),
         hierarchy: values.hierarchy.parse().ok(),
-        weight: None,
+        weight,
     };
 
     match state.categories().create_category(input).await {
@@ -525,6 +576,8 @@ async fn add_category_submit(
             tracing::info!(id = %values.id, "category created");
             Redirect::to(CATEGORIES).into_response()
         }
+        // Another request made it since the check above.
+        Err(e) if e.is::<CategoryRefused>() => render_error(&e.to_string()),
         Err(e) => {
             tracing::error!(error = %e, "failed to create category");
             render_server_error("Failed to create category.")
@@ -543,6 +596,13 @@ async fn load_category(state: &AppState, id: &str) -> Result<Category, Response>
         .ok_or_else(render_not_found)
 }
 
+/// The category `id` for a screen that changes it: 404, or a refusal of the
+/// workflow stages' category on a site's own host.
+async fn load_own_category(state: &AppState, id: &str) -> Result<Category, Response> {
+    CategoryRefused::if_stages_of_a_site(id).map_err(|e| render_forbidden(&e.to_string()))?;
+    load_category(state, id).await
+}
+
 /// Show edit category form.
 ///
 /// GET /admin/structure/categories/{id}/edit
@@ -555,7 +615,7 @@ async fn edit_category_form(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let category = match load_category(&state, &category_id).await {
+    let category = match load_own_category(&state, &category_id).await {
         Ok(category) => category,
         Err(response) => return response,
     };
@@ -564,6 +624,7 @@ async fn edit_category_form(
         label: category.label,
         description: category.description.unwrap_or_default(),
         hierarchy: category.hierarchy.to_string(),
+        weight: category.weight.to_string(),
     };
     render_category_form(&state, &session, &user, Some(&category_id), &values, &[]).await
 }
@@ -590,6 +651,10 @@ async fn edit_category_submit(
     if values.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
+    let weight = values.weight().unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, CATEGORY_FORM_ID, errors).await {
@@ -612,7 +677,7 @@ async fn edit_category_submit(
         label: Some(values.label.clone()),
         description: posted.get("description").map(str::to_string),
         hierarchy: values.hierarchy.parse().ok(),
-        weight: None,
+        weight,
     };
 
     match state
@@ -626,6 +691,7 @@ async fn edit_category_submit(
             Redirect::to(CATEGORIES).into_response()
         }
         Ok(None) => render_not_found(),
+        Err(e) if e.is::<CategoryRefused>() => render_forbidden(&e.to_string()),
         Err(e) => {
             tracing::error!(error = %e, "failed to update category");
             render_server_error("Failed to update category.")
@@ -645,7 +711,7 @@ async fn delete_category_form(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let category = match load_category(&state, &category_id).await {
+    let category = match load_own_category(&state, &category_id).await {
         Ok(category) => category,
         Err(response) => return response,
     };
@@ -700,6 +766,7 @@ async fn delete_category(
             Redirect::to(CATEGORIES).into_response()
         }
         Ok(false) => render_not_found(),
+        Err(e) if e.is::<CategoryRefused>() => render_forbidden(&e.to_string()),
         Err(e) => {
             tracing::error!(error = %e, "failed to delete category");
             render_server_error("Failed to delete category.")
@@ -1208,9 +1275,10 @@ fn term_form(
     form
 }
 
-/// The fields of `category`'s tag type beyond a tag's own
-/// ([`tag_kind::OWN_FIELDS`]), as the request's site reads the type: the
-/// type with only those. `None` when the type has none.
+/// The fields a tag's type has beyond a tag's own ([`tag_kind::OWN_FIELDS`]), as
+/// the request's site reads the type: the type with only those. `None` when the
+/// type has none. The type is the one of the tag edited (`item`), which its save is
+/// judged by, and for a new tag the one `category` gives.
 ///
 /// # Errors
 ///
@@ -1219,9 +1287,14 @@ fn term_form(
 async fn added_fields(
     state: &AppState,
     category: &Category,
+    item: Option<&crate::models::Item>,
 ) -> anyhow::Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
-    let Some(tag_type) = state.items().tag_type_of(&category.id).await? else {
-        return Ok(None);
+    let tag_type = match item {
+        Some(item) => item.item_type.clone(),
+        None => match state.items().tag_type_of(&category.id).await? {
+            Some(tag_type) => tag_type,
+            None => return Ok(None),
+        },
     };
     // A site's own type a cache let go of is read again.
     let Some(mut definition) = state.content_types().get_or_load(&tag_type).await? else {
@@ -1318,12 +1391,15 @@ async fn media_search(
         tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
         render_server_error("Failed to load the tag.")
     };
-    let Some(added) = added_fields(state, category).await.map_err(&failed)? else {
-        return Ok(false);
-    };
     let item = match tag_id {
         Some(id) => state.items().load(id).await.map_err(&failed)?,
         None => None,
+    };
+    let Some(added) = added_fields(state, category, item.as_ref())
+        .await
+        .map_err(&failed)?
+    else {
+        return Ok(false);
     };
     let viewer = super::helpers::user_context_for(state, user).await;
     super::item_media::searches(state, session, &viewer, &added, item.as_ref(), posted)
@@ -1413,18 +1489,18 @@ async fn render_term_form(
         None => urls.add.clone(),
     };
     let viewer = super::helpers::user_context_for(state, user).await;
-    let added = match added_fields(state, category).await {
+    let item = match tag_id {
+        Some(id) => match state.items().load(id).await {
+            Ok(item) => item,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load the tag item");
+                return render_server_error("Failed to load the tag.");
+            }
+        },
+        None => None,
+    };
+    let added = match added_fields(state, category, item.as_ref()).await {
         Ok(Some(added)) => {
-            let item = match tag_id {
-                Some(id) => match state.items().load(id).await {
-                    Ok(item) => item,
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to load the tag item");
-                        return render_server_error("Failed to load the tag.");
-                    }
-                },
-                None => None,
-            };
             let built = added_elements(
                 state,
                 session,
@@ -1615,7 +1691,7 @@ pub(crate) async fn term_add_submit(
     }
 
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let fields = match added_fields(state, category).await {
+    let fields = match added_fields(state, category, None).await {
         Ok(Some(added)) => {
             match added_values(
                 state,
@@ -1851,20 +1927,20 @@ pub(crate) async fn term_edit_submit(
     }
 
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let fields = match added_fields(state, category).await {
+    let item = match state.items().load(tag_id).await {
+        Ok(item) => item,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the tag item");
+            return render_server_error("Failed to update tag.");
+        }
+    };
+    let fields = match added_fields(state, category, item.as_ref()).await {
         Ok(Some(added)) => {
-            let stored = match state.items().load(tag_id).await {
-                Ok(item) => item.map(|i| i.fields),
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to load the tag item");
-                    return render_server_error("Failed to update tag.");
-                }
-            };
             match added_values(
                 state,
                 &viewer,
                 &added,
-                stored.as_ref(),
+                item.as_ref().map(|i| &i.fields),
                 &form_state.rendered_fields,
                 &posted,
             ) {

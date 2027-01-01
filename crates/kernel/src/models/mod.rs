@@ -35,8 +35,8 @@ pub mod workflow;
 pub use ai_provider_key::AiProviderKey;
 pub use assistant::{Conversation, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry};
 pub use category::{
-    Category, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode, TagWithDepth,
-    UpdateCategory, UpdateTag,
+    Category, CategoryRefused, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode,
+    TagWithDepth, UpdateCategory, UpdateTag,
 };
 pub use comment::{Comment, CommentStatus, CreateComment, UpdateComment};
 pub use email_verification::EmailVerificationToken;
