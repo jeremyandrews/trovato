@@ -1033,6 +1033,13 @@ fn is_comments_own(state: &AppState, type_name: &str, field_name: &str) -> bool 
     crate::content::comment_fields::OWN.contains(&field_name) && is_comment_type(state, type_name)
 }
 
+/// Whether the type does not let the field go: one the kernel keeps on every comment, or
+/// in every profile (`profile_kind::refuse_changing_own_fields`).
+fn is_kept(state: &AppState, type_name: &str, field_name: &str) -> bool {
+    is_comments_own(state, type_name, field_name)
+        || (type_name == PROFILE_TYPE && profile_kind::is_the_kernels(field_name))
+}
+
 /// What the add page is asked for.
 #[derive(Debug, serde::Deserialize)]
 struct AddTypeQuery {
@@ -1818,6 +1825,13 @@ async fn render_field_list(
     context.insert("content_type", &content_type);
     context.insert("fields", &content_type.fields);
     context.insert("of_comments", &of_comments);
+    let kept: Vec<&str> = content_type
+        .fields
+        .iter()
+        .map(|f| f.field_name.as_str())
+        .filter(|name| is_kept(state, type_name, name))
+        .collect();
+    context.insert("kept_fields", &kept);
     field_index_context(
         state,
         &content_type.machine_name,
@@ -3694,7 +3708,7 @@ async fn delete_field_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    if is_comments_own(&state, &type_name, &field_name) {
+    if is_kept(&state, &type_name, &field_name) {
         return render_not_found();
     }
     let Some(content_type) = state.content_types().get(&type_name) else {
@@ -3747,7 +3761,7 @@ async fn delete_field_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    if is_comments_own(&state, &type_name, &field_name) {
+    if is_kept(&state, &type_name, &field_name) {
         return render_not_found();
     }
 
