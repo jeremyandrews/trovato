@@ -2,7 +2,8 @@
 //! What a site says of the entries of plugins outlives a restart, and a plugin that is gone
 //! for a while (BG15 part 21, decision 5).
 //!
-//! Apart from `menu_override_test`, whose tests would wait for these servers to start. The
+//! Apart from `menu_override_test`, whose tests would wait for these servers to start. Each
+//! starts when the test has said something, since what a start keeps is the question. The
 //! site is that of `common/menu_entries.rs`. Requires Postgres (a user allowed to create a
 //! database), Redis, and the plugins built (`./scripts/ci-build-plugins.sh`).
 
@@ -12,37 +13,16 @@ mod menu_entries;
 #[path = "common/menu_sites.rs"]
 mod menu_sites;
 
-use std::sync::OnceLock;
-
 use common::TestApp;
 use menu_entries::*;
 use menu_sites::*;
 use serde_json::json;
 
-/// A second server on the site's database, which has the blog and none of the other
-/// plugins. It reads what the site says when it is asked, so one does for every test.
-fn without_a_plugin() -> &'static TestApp {
-    static WITHOUT: OnceLock<TestApp> = OnceLock::new();
-    WITHOUT.get_or_init(|| {
-        site();
-        let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(server(&["trovato_blog"])))
-            .join()
-            .expect("the second server's init thread panicked")
-    })
-}
-
-/// [`on_site`], with [`without_a_plugin`] started before the test holds the site.
-fn with_another_server<F: std::future::Future<Output = ()>>(test: F) {
-    without_a_plugin();
-    on_site(test);
-}
-
 /// An override is there after a restart. While its plugin is gone it is kept and listed as
 /// unused, where it can be taken away, and when the plugin is back it counts.
 #[test]
 fn an_override_outlives_a_restart_and_its_plugin() {
-    with_another_server(async {
+    on_site(async {
         let (_, editor) = editor().await;
         let on = |server: &'static TestApp, who: &Browser| Browser {
             host: who.host.clone(),
@@ -61,7 +41,7 @@ fn an_override_outlives_a_restart_and_its_plugin() {
         ];
         assert_eq!(plain(&header(&on(restarted, &visitor())).await), expected);
 
-        let without = without_a_plugin();
+        let without: &'static TestApp = Box::leak(Box::new(server(&["trovato_blog"]).await));
         assert_eq!(
             plain(&header(&on(without, &visitor())).await),
             [(0, "/", "Home"), (0, "/blog", "Blog")],
@@ -123,7 +103,7 @@ fn an_override_outlives_a_restart_and_its_plugin() {
 /// one of them. The site's own export is still imported as it is, and the import says so.
 #[test]
 fn a_sites_own_export_is_imported_when_its_parents_lead_round() {
-    with_another_server(async {
+    on_site(async {
         let (_, editor) = editor().await;
         saved(&say(&editor, "main", "/blog", &[("parent", LAST)]).await);
         saved(&say(&editor, "main", LAST, &[("parent", "/")]).await);
@@ -131,7 +111,7 @@ fn a_sites_own_export_is_imported_when_its_parents_lead_round() {
         assert!(refused.body.contains(LOOP), "{}", refused.body);
 
         // Without the plugin of the one between them, nothing leads round.
-        let without = without_a_plugin();
+        let without: &'static TestApp = Box::leak(Box::new(server(&["trovato_blog"]).await));
         let there = Browser {
             host: editor.host.clone(),
             cookies: editor.cookies.clone(),
