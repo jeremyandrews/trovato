@@ -161,8 +161,8 @@ Four pieces of work take more than half of a full run's job minutes: Theme
 accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
 pass of the Test shards (about 45), and the release image the Cluster job
 tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
-change can affect it (B575bv, B575bx). The fifth answer is the modes the
-administration is checked in (B575ce). The job *Which checks this change needs*
+change can affect it (B575bv, B575bx). The fifth answer is whether the
+administration is checked (B575cd) and in which modes (B575ce). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
@@ -177,7 +177,8 @@ the accessibility checks included.
 
 What a pull request leaves out can therefore fail on `main` first. That is
 accepted: it is a break in a theme or in a mode of the administration the pull
-request did not check, a test that passes once and fails on a used database, what
+request did not check, a break in the administration from a path wrongly on the
+list that skips its checks, a test that passes once and fails on a used database, what
 only instrumentation brings out, and what only the optimised release build does.
 
 **Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
@@ -249,19 +250,43 @@ cannot read, or that names a theme that does not exist, is every theme. The job
 It works the list out again itself, and fails when a part failed, was cancelled,
 was skipped for any other reason, or did not run on the themes it should have.
 
-**Admin accessibility** runs on every pull request and opens every page of the
-administration. What is decided is in which of its four modes (`light`, `dark`,
-`narrow`, `rtl`; [accessibility.md](admin/accessibility.md#in-ci)):
+**Admin accessibility** opens every page of the administration, or none. What is
+decided is in which of its four modes (`light`, `dark`, `narrow`, `rtl`;
+[accessibility.md](admin/accessibility.md#in-ci)):
 
-- *All four*, when a changed path is a stylesheet anywhere (`.css`, `.scss`,
-  `.sass`, `.less`) or one these checks run on: `tests/admin-a11y/`,
-  `parts.mjs`, `costs.json` and `unpack-kernel.sh` in `tests/theme-a11y/scripts/`
-  (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
+- *None*, when every changed path is on the list below, which is the themes' list
+  without `plugins/*/src/` and `docs/admin/`.
+- *All four*, when not every path is on that list and a changed one is a
+  stylesheet anywhere (`.css`, `.scss`, `.sass`, `.less`) or one these checks
+  run on: `tests/admin-a11y/`, `parts.mjs`, `costs.json` and `unpack-kernel.sh`
+  in `tests/theme-a11y/scripts/` (the dealing of the parts and what unpacks the
+  kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
 - *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in two
   parts as for all four, each about half as long. In one part they took 14 to 22
   minutes and were often the last job a pull request waited for.
+
+This is the list that skips the checks whole (`cannot_change_the_administration`
+in the rule). What it shares with the themes' list is written once there
+(`cannot_change_a_site`):
+
+| Path | Why it cannot change the administration or its checks |
+|---|---|
+| `crates/*/tests/` | Integration tests and their fixtures. None is among the inputs Cargo lists for the `trovato` binary (`target/debug/trovato.d`) or for the eleven plugins the seeded site installs (`target/wasm32-wasip1/release/<plugin>.d`). The specs name two such files in comments and read none. |
+| `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among those inputs. |
+| `verification/`, `deploy/`, `docs/` but `docs/admin/`, `changelog.d/`, `upgrading.d/` | Not among those inputs (a unit test of the kernel includes `verification/schema.txt`, the binary does not), and neither the jobs, their scripts, the seed scripts and their fixtures nor the specs read them. |
+| `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
+| `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
+
+Two entries of the themes' list are not here. The seeded site installs compiled
+plugins (`tests/admin-a11y/scripts/seed-plugins.txt`), so `plugins/*/src/` can
+change it. `tests/admin-a11y/routes.mjs` takes the pages to open from
+`docs/admin/inventory.md`, and `aria.spec.mjs` names `docs/admin/screen-reader/`,
+so nothing under `docs/admin/` skips the checks. A unit test follows the jobs,
+every script they run and the specs with their imports, and fails when one of them
+names a path on the list outside a comment. To add a path, bring what the themes'
+list asks for, with the plugins' inputs too.
 
 `light` stays because many of the specs run in it alone. `rtl` was chosen on
 2026-12-30 by reading every run of a pull request or `main` in which these checks
@@ -280,7 +305,13 @@ stylesheet can no longer show is mostly a page that scrolls sideways at 320 px,
 the menu of a narrow screen, and a contrast that only dark colors break. `main`
 and the nightly run show it.
 
-`admin-a11y-modes` takes the answer and names the parts
+The job `admin-a11y-modes` and the parts are skipped only on the answer `none` of a
+`changes` job that succeeded. `a11y-kernel` is built all the same, and the job
+`Admin accessibility` still runs: it passes then only when that kernel passed and
+both the others were skipped, and its summary says that nothing was checked, and
+why. A part that was skipped for any other reason fails it.
+
+Otherwise `admin-a11y-modes` takes the answer and names the parts
 (`scripts/ci-admin-a11y-modes.sh`); one it cannot read, that names a mode the
 checks do not have, or that lacks `light` or `rtl`, is every mode. It is a job of its own so that `a11y-kernel`,
 which the theme checks and the Cluster job wait for too, never waits for
