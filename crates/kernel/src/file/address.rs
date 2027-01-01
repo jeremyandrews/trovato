@@ -649,12 +649,15 @@ pub fn remove_addresses(
 /// reader finds the name, so a caller that must be exact decides with
 /// [`resolve`] among the rows it narrows to. Constant SQL.
 pub fn may_name_sql(fields: &str, file: &str) -> String {
+    // The text of the values is made once per row (`OFFSET 0` keeps the
+    // planner from folding it back into each test), not once per test.
     format!(
-        "((strpos({fields}::text, '{FILES_PATH}') > 0 OR strpos({fields}::text, '{KEY_SCHEME}') > 0) \
-          AND (strpos({fields}::text, '%') > 0 OR strpos({fields}::text, '&#') > 0 \
-               OR strpos({fields}::text, COALESCE((SELECT m[1] FROM regexp_matches( \
-                      regexp_replace({file}.uri, '^.*/', ''), '[A-Za-z0-9]+', 'g') AS m \
-                      ORDER BY length(m[1]) DESC LIMIT 1), '')) > 0))"
+        "EXISTS (SELECT 1 FROM (SELECT {fields}::text AS t OFFSET 0) named_text \
+          WHERE (strpos(named_text.t, '{FILES_PATH}') > 0 OR strpos(named_text.t, '{KEY_SCHEME}') > 0) \
+            AND (strpos(named_text.t, '%') > 0 OR strpos(named_text.t, '&#') > 0 \
+                 OR strpos(named_text.t, COALESCE((SELECT m[1] FROM regexp_matches( \
+                        regexp_replace({file}.uri, '^.*/', ''), '[A-Za-z0-9]+', 'g') AS m \
+                        ORDER BY length(m[1]) DESC LIMIT 1), '')) > 0))"
     )
 }
 

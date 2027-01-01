@@ -865,3 +865,65 @@ fn the_sql_narrowing_never_misses_a_name_the_reader_finds() {
         );
     });
 }
+
+/// The cost of a save and of a rebuild of one item whose body is 1 MB with
+/// 5,000 file addresses, printed for a body of ordinary names only and for
+/// one where half the names have a space: a timing, not a check, so it
+/// asserts no time and runs by hand
+/// (`cargo test --test file_names_test the_cost -- --ignored --nocapture`).
+#[test]
+#[ignore = "a timing, not a check: run by hand on a quiet machine"]
+fn the_cost_of_a_megabyte_with_five_thousand_addresses() {
+    run_test(async {
+        let app = plain_site();
+        for (what, spaced) in [("ordinary names", false), ("half with a space", true)] {
+            let dir = dir();
+            let mut files = Vec::new();
+            for n in 0..50 {
+                files.push(stored(app, &dir, &format!("photo-{n}.jpg")).await);
+                let other = if spaced {
+                    format!("photo ({n}).jpg")
+                } else {
+                    format!("photo_{n}.jpg")
+                };
+                files.push(stored(app, &dir, &other).await);
+            }
+            let mut body = String::with_capacity(1 << 20);
+            for n in 0..5_000 {
+                let file = &files[n % files.len()];
+                body.push_str(&format!(
+                    "<p>Paragraph {n} of the long read, with words around the picture so the \
+                     text is as long as a real one. <img src=\"/files/{}\" alt=\"picture {n}\"> \
+                     And more words after it, to the end of the paragraph.</p>\n",
+                    file.key
+                ));
+            }
+            while body.len() < (1 << 20) {
+                body.push_str("<p>Filler words of the long read.</p>\n");
+            }
+            let started = std::time::Instant::now();
+            let item = page(app, true, &body).await;
+            let created = started.elapsed();
+            let started = std::time::Instant::now();
+            save(app, item, &format!("{body}<p>edited</p>")).await;
+            let saved = started.elapsed();
+            let started = std::time::Instant::now();
+            trovato_kernel::content::references::rebuild_sites(&app.db, None)
+                .await
+                .expect("rebuild");
+            let rebuilt = started.elapsed();
+            let owned: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM file_managed WHERE id = ANY($1) AND media_id IS NOT NULL",
+            )
+            .bind(files.iter().map(|f| f.id).collect::<Vec<_>>())
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            eprintln!(
+                "{what}: body {} bytes, 5000 addresses, 100 files, {owned} owned after: \
+                 create {created:?}, save {saved:?}, rebuild of the site {rebuilt:?}",
+                body.len()
+            );
+        }
+    });
+}
