@@ -817,6 +817,9 @@ fn a_config_import_gives_a_new_role_the_default_and_keeps_an_explicit_false() {
     run_test(async {
         // The shared app: its roles have names of the test's own, removed when it ends.
         let app = app();
+        // An import keeps an active administrator on the site, and the shared
+        // database may have none of another test's: this one is the test's own.
+        let _admin = Account::on(app, "b676_importer", true).await;
         let (unsaid_name, plain_name) = (
             common::owned_name("b676unsaid"),
             common::owned_name("b676plain"),
