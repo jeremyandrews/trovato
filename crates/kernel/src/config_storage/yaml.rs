@@ -5409,6 +5409,53 @@ parents:
         );
     }
 
+    /// B664: a feed's full text choice is written by `trovato config export`
+    /// and read back by import, both ways, and a file without it reads as
+    /// the full text.
+    #[test]
+    fn a_feeds_full_text_choice_survives_export_and_import() {
+        for (stored, read) in [(Some(true), true), (Some(false), false), (None, true)] {
+            let mut feed = serde_json::json!({ "path": "/rss/b664.xml" });
+            if let Some(full) = stored {
+                feed["full_content"] = serde_json::json!(full);
+            }
+            let query: GatherQuery = serde_json::from_value(serde_json::json!({
+                "query_id": "b664_feed",
+                "label": "Feed",
+                "description": null,
+                "definition": {},
+                "display": { "feed": feed },
+                "plugin": "core"
+            }))
+            .unwrap();
+            let mut warnings = Vec::new();
+            let yaml = serialize_entity(&ConfigEntity::GatherQuery(Box::new(query)), &mut warnings)
+                .expect("a gather query exports");
+            assert!(
+                yaml.contains(&format!("full_content: {read}")),
+                "{stored:?} exported:\n{yaml}"
+            );
+            let ConfigEntity::GatherQuery(imported) =
+                deserialize_entity("gather_query", &yaml).unwrap().entity
+            else {
+                panic!("a gather_query file imports as a gather query");
+            };
+            assert_eq!(
+                imported.display.feed.map(|f| f.full_content),
+                Some(read),
+                "{stored:?} from:\n{yaml}"
+            );
+        }
+        // A file written before the setting was always exported.
+        let old = "query_id: b664_old\nlabel: Old\ndefinition: {}\ndisplay:\n  feed:\n    path: /rss/old.xml\nplugin: core\n";
+        let ConfigEntity::GatherQuery(imported) =
+            deserialize_entity("gather_query", old).unwrap().entity
+        else {
+            panic!("a gather_query file imports as a gather query");
+        };
+        assert!(imported.display.feed.unwrap().full_content);
+    }
+
     // ── Serialize helper tests ─────────────────────────────────────
 
     #[test]
