@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::access::ListedKinds;
 use super::gather_service::GatherService;
 use super::handlers::is_safe_identifier;
+use super::item_links::{ItemLinkFields, MayHold};
 use super::types::{FilterOperator, QueryDefinition};
 use crate::access::ViewerFacts;
 use crate::access::decide::{ACCESS_CONTENT, has_permission};
@@ -33,12 +34,74 @@ pub struct FacetAccess {
     rows: String,
     /// Whether an option list read under this rule may be cached.
     shareable: bool,
+    /// The links to items that no option says anything of
+    /// (`GatherQueryBuilder::with_item_link_fields`), and the rows that may hold one.
+    links: (ItemLinkFields, MayHold),
+    /// What else holds where profiles or translations are listed to a viewer who is not
+    /// shown every field of them.
+    profiles: Option<ProfileFacets>,
+}
+
+/// The rows of profiles, and of translations, an option may come from: by which fields
+/// the list reads, as the results of a gather do
+/// (`GatherQueryBuilder::add_profile_field_rule`).
+#[derive(Debug, Clone)]
+struct ProfileFacets {
+    /// The fields of somebody else's profile the viewer is shown.
+    shown: std::collections::HashSet<String>,
+    /// Those a limit or a plugin keeps from the viewer in any profile; `None` is all.
+    refused: Option<std::collections::HashSet<String>>,
+    /// ` AND ...` for a list that reads none of these, and only what they are shown.
+    open: String,
+    /// ` AND ...` for any other that reads none of these.
+    closed: String,
+    /// ` AND ...` for one that reads one of them: nobody's gives a value.
+    none: String,
 }
 
 impl FacetAccess {
-    /// The conditions an option query adds, each led by ` AND `.
-    pub(super) fn rows(&self) -> &str {
-        &self.rows
+    /// The conditions an option query that reads `fields`, by their paths below
+    /// `fields.`, adds, each led by ` AND `; and whether its list may be kept.
+    ///
+    /// One drawn from somebody else's profile is not: it would offer a value the person
+    /// changed, or one of an account that was blocked, until it ran out.
+    pub(super) fn rows_by<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> (String, bool) {
+        let Some(profiles) = &self.profiles else {
+            return (self.rows.clone(), self.shareable);
+        };
+        let fields: Vec<&str> = fields
+            .into_iter()
+            .map(super::access::governing_field)
+            .collect();
+        let refused = match &profiles.refused {
+            Some(refused) => fields.iter().any(|name| refused.contains(*name)),
+            None => true,
+        };
+        let open = !refused && fields.iter().all(|name| profiles.shown.contains(*name));
+        let rule = if refused {
+            &profiles.none
+        } else if open {
+            &profiles.open
+        } else {
+            &profiles.closed
+        };
+        (format!("{}{rule}", self.rows), self.shareable && !open)
+    }
+
+    /// The conditions an option query that reads `fields` adds: [`Self::rows_by`], and no
+    /// row that holds a link to an item in one of them, as the rows of a gather are not
+    /// chosen by one.
+    pub(super) fn option_rows<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> String {
+        let fields: Vec<&str> = fields.into_iter().collect();
+        let (mut rows, _) = self.rows_by(fields.iter().copied());
+        let (links, may) = &self.links;
+        for name in fields.into_iter().map(super::access::governing_field) {
+            if let Some(linking) = links.hold("item", name, *may) {
+                let linking = crate::group::rules::render(linking);
+                rows.push_str(&format!(" AND NOT ({linking})"));
+            }
+        }
+        rows
     }
 
     /// This rule without the items of `types`: those on which a field an
@@ -108,7 +171,8 @@ impl GatherService {
     ///
     /// # Errors
     ///
-    /// When the stages cannot be read for a gather that is not stage aware.
+    /// When the stages cannot be read for a gather that is not stage aware, or the type
+    /// of a comment or a profile for one that lists them.
     pub async fn facet_access(
         &self,
         definition: &QueryDefinition,
@@ -122,6 +186,8 @@ impl GatherService {
             return Ok(FacetAccess {
                 rows: " AND FALSE".to_string(),
                 shareable: false,
+                links: Default::default(),
+                profiles: None,
             });
         }
         let mut visibility = match self.item_service() {
@@ -225,13 +291,49 @@ impl GatherService {
         }
         rows.push_str(&format!(" AND ({rule})"));
         // An option is the value of a field: a profile gives its own only to
-        // who is shown its fields, and so do the translations of it.
-        if (lists.profiles || lists.translations)
-            && let Some(shown) = crate::content::profile_kind::shown_fields(Some(viewer))
-        {
-            rows.push_str(&format!(" AND ({})", crate::group::rules::render(shown)));
-        }
-        Ok(FacetAccess { rows, shareable })
+        // who is shown that field, and so do the translations of it.
+        let profiles = if lists.profiles || lists.translations {
+            use crate::content::profile_kind::{shown_fields, shown_open_fields};
+            // Translations of other content alone are nobody's profile to ask about.
+            let everywhere = definition.network_wide;
+            let (shown, refused) = match self.item_service() {
+                Some(items)
+                    if lists.profiles
+                        || items.lists_translated_profiles(viewer, everywhere).await =>
+                {
+                    (
+                        items.shown_profile_fields(viewer).await,
+                        items.refused_profile_fields(viewer, None).await,
+                    )
+                }
+                _ => (None, Some(Default::default())),
+            };
+            let rule = |sql: Option<_>| {
+                let sql = sql.map(|sql| format!(" AND ({})", crate::group::rules::render(sql)));
+                sql.unwrap_or_default()
+            };
+            // Options are the site's own, also of a gather of every site.
+            let closed = shown_fields(Some(viewer), false);
+            let every = closed.is_none() && refused.as_ref().is_some_and(|r| r.is_empty());
+            (!every).then(|| ProfileFacets {
+                shown: shown.unwrap_or_default(),
+                refused,
+                open: rule(shown_open_fields(Some(viewer), false)),
+                closed: rule(closed),
+                none: rule(shown_fields(None, false)),
+            })
+        } else {
+            None
+        };
+        // Of the site's own types, as above.
+        let comments = self.comment_type_fields(definition, false).await?;
+        let links = self.item_link_fields(definition, &comments, false).await?;
+        Ok(FacetAccess {
+            rows,
+            shareable,
+            links: (links, MayHold::base_of(definition)),
+            profiles,
+        })
     }
 }
 
@@ -252,14 +354,17 @@ mod tests {
         let access = FacetAccess {
             rows: " AND TRUE".to_string(),
             shareable: true,
+            links: Default::default(),
+            profiles: None,
         };
-        assert_eq!(access.without_types(&[]).rows(), " AND TRUE");
+        let rows = |access: FacetAccess| access.rows_by(["topic"]).0;
+        assert_eq!(rows(access.without_types(&[])), " AND TRUE");
         assert_eq!(
-            access.without_types(&["page", "post"]).rows(),
+            rows(access.without_types(&["page", "post"])),
             " AND TRUE AND item.type NOT IN ('page', 'post')"
         );
         assert_eq!(
-            access.without_types(&["page", "x' OR 'a"]).rows(),
+            rows(access.without_types(&["page", "x' OR 'a"])),
             " AND TRUE AND FALSE"
         );
     }

@@ -83,6 +83,14 @@ fn is_on(value: &Value) -> bool {
     matches!(value, Value::Bool(true) | Value::Object(_))
 }
 
+/// Whether a field's `settings` declare it unique.
+pub(crate) fn is_declared(settings: &Value) -> bool {
+    settings
+        .get("constraints")
+        .and_then(|constraints| constraints.get("unique"))
+        .is_some_and(is_on)
+}
+
 /// One unique field of a type, as its values are keyed.
 #[derive(Debug, Clone)]
 pub struct UniqueField<'a> {

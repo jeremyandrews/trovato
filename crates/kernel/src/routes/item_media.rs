@@ -339,7 +339,13 @@ impl FormMedia {
     }
 }
 
-/// What each `Media` field of the form for `item` shows, for a form at `action`.
+/// What a `Media` field's select says on a form with no search.
+const NEWEST_HELP: &str = "The media chosen already come first, then only the newest 50 media \
+                           items you may use.";
+
+/// What each `Media` field of the form for `item` shows, for a form at `action`. A form
+/// that reads neither a search nor an upload gives `None`: what may be chosen on it is
+/// listed from the start, the media chosen and the newest others.
 ///
 /// A form shown for the first time lists the media the item holds. One shown
 /// again, for `posted`, lists what is chosen now and what it listed before, but
@@ -357,7 +363,7 @@ pub(crate) async fn form_media(
     item: Option<&Item>,
     posted: Option<&PostedForm>,
     modes: &HashMap<String, FieldMode>,
-    action: &str,
+    action: Option<&str>,
 ) -> anyhow::Result<FormMedia> {
     let mode = |field: &FieldDefinition| modes.get(&field.field_name).copied().unwrap_or_default();
     let fields: Vec<&FieldDefinition> = content_type
@@ -369,7 +375,7 @@ pub(crate) async fn form_media(
     if fields.is_empty() {
         return Ok(out);
     }
-    let text = AdminText::for_page(state, user, action).await;
+    let text = AdminText::for_page(state, user, action.unwrap_or_default()).await;
     let before_state = match posted {
         Some(posted) => recall(state, user, content_type, item, posted).await,
         None => None,
@@ -418,6 +424,11 @@ pub(crate) async fn form_media(
                 older: older.map(|place| place.token()),
             };
             named.extend(media.into_iter().map(|m| (m.id, m)));
+        } else if action.is_none() && mode(field) == FieldMode::Editable {
+            let types = media_field::allowed_types(field);
+            let newest = state.items().find_media(user, &types, "", None).await?;
+            listed.offered.extend(newest.media.iter().map(|m| m.id));
+            named.extend(newest.media.into_iter().map(|m| (m.id, m)));
         }
         chosen.insert(name, selected);
         out.listed.insert(name.to_string(), listed);
@@ -474,7 +485,8 @@ pub(crate) async fn form_media(
         } else {
             out.editable = true;
         }
-        let upload = offers.for_field(field, &text).map(|mut upload| {
+        let offer = offers.for_field(field, &text).filter(|_| action.is_some());
+        let upload = offer.map(|mut upload| {
             upload.again = posted.is_some_and(|p| p.get(&media_parts::upload(name)).is_some());
             upload
         });
@@ -483,13 +495,16 @@ pub(crate) async fn form_media(
         out.widgets.insert(
             name.clone(),
             MediaWidget {
-                help: help(
-                    &listed,
-                    none_found,
-                    options.is_empty(),
-                    field,
-                    upload.is_some(),
-                ),
+                help: match action {
+                    Some(_) => help(
+                        &listed,
+                        none_found,
+                        options.is_empty(),
+                        field,
+                        upload.is_some(),
+                    ),
+                    None => Some(NEWEST_HELP),
+                },
                 older: listed.older.is_some().then(|| {
                     let line = if none_found {
                         "There may be more, older ones: not all of the media were looked through."
@@ -501,7 +516,7 @@ pub(crate) async fn form_media(
                 options,
                 words: listed.words,
                 upload,
-                action: action.to_string(),
+                action: action.map(str::to_string),
             },
         );
     }

@@ -21,17 +21,27 @@ use sqlx::PgPool;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::tap::UserContext;
+use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 /// Run the kernel's migrations, those before `limit` alone when given one, as
 /// `trovato migrate` does: on a connection of its own.
 async fn migrate(db: &PgPool, limit: Option<i64>) -> Result<(), sqlx::migrate::MigrateError> {
-    let dir = common::project_root().join("crates/kernel/migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await?;
-    if let Some(limit) = limit {
-        let before = migrator.migrations.iter().filter(|m| m.version < limit);
-        migrator.migrations = before.cloned().collect();
-    }
+    // Read once: there are hundreds of files.
+    static ALL: tokio::sync::OnceCell<Vec<sqlx::migrate::Migration>> =
+        tokio::sync::OnceCell::const_new();
+    let all = ALL
+        .get_or_try_init(|| async {
+            let dir = common::project_root().join("crates/kernel/migrations");
+            let read = sqlx::migrate::Migrator::new(dir.as_path()).await?;
+            Ok::<_, sqlx::migrate::MigrateError>(read.migrations.to_vec())
+        })
+        .await?;
+    let wanted = all.iter().filter(|m| limit.is_none_or(|l| m.version < l));
+    let migrator = sqlx::migrate::Migrator {
+        migrations: wanted.cloned().collect(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
     let own = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect_with((*db.connect_options()).clone())
@@ -42,9 +52,9 @@ async fn migrate(db: &PgPool, limit: Option<i64>) -> Result<(), sqlx::migrate::M
 }
 
 /// A scratch database with the kernel's migrations before the version `limit`, as the
-/// release before left it. Each `limit` is migrated once in a process and copied for
-/// every test, which runs the upgrade itself on its copy.
-async fn the_kernel_before(label: &str, limit: i64) -> trovato_test_utils::ScratchDb {
+/// release before left it. Each `limit` there is migrated once in a process and copied
+/// for every test, which runs the upgrade itself on its copy.
+async fn the_kernel_before(label: &str, limit: i64) -> ScratchDb {
     static RUN: tokio::sync::OnceCell<trovato_test_utils::ScratchRun> =
         tokio::sync::OnceCell::const_new();
     static BEFORE: tokio::sync::Mutex<BTreeMap<i64, String>> =
@@ -54,20 +64,30 @@ async fn the_kernel_before(label: &str, limit: i64) -> trovato_test_utils::Scrat
         .await;
     let template = {
         let mut made = BEFORE.lock().await;
-        match made.get(&limit) {
-            Some(template) => template.clone(),
-            None => {
-                let db = trovato_test_utils::ScratchDb::create(&run.scratch_label("before")).await;
-                migrate(db.pool(), Some(limit))
-                    .await
-                    .expect("the kernel before");
-                let template = db.keep_until_exit().await;
-                made.insert(limit, template.clone());
-                template
+        // The earliest first, whichever is asked for first: each goes on from the last.
+        let earlier = [
+            "_item_kinds.sql",
+            TRANSLATIONS,
+            PROFILES,
+            "_tool_proposal_profile.sql",
+        ];
+        for at in earlier.map(version_of) {
+            if at > limit || made.contains_key(&at) {
+                continue;
             }
+            let name = run.scratch_label("before");
+            let db = match made.last_key_value() {
+                Some((_, from)) => ScratchDb::create_from_template(&name, from).await,
+                None => ScratchDb::create(&name).await,
+            };
+            migrate(db.pool(), Some(at))
+                .await
+                .expect("the kernel before");
+            made.insert(at, db.keep_until_exit().await);
         }
+        made[&limit].clone()
     };
-    trovato_test_utils::ScratchDb::create_from_template(&run.scratch_label(label), &template).await
+    ScratchDb::create_from_template(&run.scratch_label(label), &template).await
 }
 
 /// The upgrade itself: it stops at a type of the name `profile`, the network's
@@ -683,7 +703,7 @@ fn check_query(old: &str) -> String {
 
 /// A scratch database with the kernel before the migration `before`, and two
 /// sites, `one` and `two`.
-async fn two_sites(before: &str) -> (trovato_test_utils::ScratchDb, Uuid, Uuid) {
+async fn two_sites(before: &str) -> (ScratchDb, Uuid, Uuid) {
     let scratch = the_kernel_before("bg11p14_two", version_of(before)).await;
     let db = scratch.pool();
     let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
@@ -1453,11 +1473,9 @@ fn the_script_works_on_the_first_release_it_is_for() {
 #[test]
 fn a_proposal_the_build_before_stored_is_marked() {
     run_test(async {
-        let scratch = trovato_test_utils::ScratchDb::create("bg11_p14_stored").await;
+        let before = version_of("_tool_proposal_profile.sql");
+        let scratch = the_kernel_before("bg11p14_pro", before).await;
         let db = scratch.pool();
-        migrate(db, Some(version_of("_tool_proposal_profile.sql")))
-            .await
-            .expect("the kernel before the column");
         let person = Uuid::now_v7();
         sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, 'ada', 'x', 'a@b.test')")
             .bind(person)

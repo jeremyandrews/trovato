@@ -2581,6 +2581,9 @@ impl ThemeEngine {
         element.title = element.title.as_deref().map(mark);
         element.description = element.description.as_deref().map(mark);
         element.placeholder = element.placeholder.as_deref().map(mark);
+        if let Some(note) = &mut element.note {
+            note.text = note.text.as_deref().map(mark);
+        }
         match &mut element.element_type {
             ElementType::Submit { value } => *value = mark(value),
             ElementType::Select { options, .. }
@@ -2599,7 +2602,8 @@ impl ThemeEngine {
 
     /// `element`, the titled container `name`, as a group for assistive
     /// technology: named by its title, which has the id `label`, and described by
-    /// what is wrong with it. A control in it that has no label of its own, a
+    /// its help text and its note, where it has a note, and by what is wrong with it.
+    /// A control in it that has no label of its own, a
     /// place of a repeating field, is named by the title too, and each is
     /// described by the group's `error` unless it has one of its own.
     fn group(
@@ -2615,8 +2619,16 @@ impl ThemeEngine {
             .clone()
             .attribute("role", "group")
             .attribute("aria-labelledby", label);
-        if error.is_some() {
-            group = group.attribute("aria-describedby", described.as_str());
+        let noted = element.note.as_ref();
+        let help = noted.filter(|_| element.description.is_some());
+        let by: Vec<String> = help
+            .map(|_| format!("description-{name}"))
+            .into_iter()
+            .chain(noted.map(|note| note.id.clone()))
+            .chain(error.map(|_| described.clone()))
+            .collect();
+        if !by.is_empty() {
+            group = group.attribute("aria-describedby", by.join(" "));
         }
         for (child_name, child) in &mut group.children {
             if matches!(
