@@ -795,6 +795,9 @@ mod tests {
             true
         ));
         assert!(!is_requested_original("a/../b", false));
-        assert!(!is_requested_original("file..name.txt", false));
+        // Two dots inside a segment are an ordinary name (BG83a); only a
+        // segment that is `..` is refused.
+        assert!(is_requested_original("file..name.txt", false));
+        assert!(!is_requested_original("a/..", false));
     }
 }

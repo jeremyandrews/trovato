@@ -215,7 +215,11 @@ fn unescape_html(raw: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+        let Some(semi) = tail
+            .char_indices()
+            .take_while(|(i, _)| *i < 12)
+            .find_map(|(i, c)| (c == ';').then_some(i))
+        else {
             out.push('&');
             rest = &tail[1..];
             continue;

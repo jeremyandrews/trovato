@@ -765,6 +765,11 @@ pub(crate) async fn insert_tag_item(
     {
         fields[SLUG] = json!(free);
     }
+    let owned = match refs {
+        Some(_) => None,
+        None => own_refs(&mut tx, &tag_type, &fields).await?,
+    };
+    let refs = refs.or(owned.as_ref());
     let input = CreateItem {
         item_type: tag_type,
         title: label,
@@ -840,6 +845,11 @@ pub(crate) async fn edit_tag_item(
     if current.fields != item.fields {
         fields = edited(&current.fields);
     }
+    let owned = match refs {
+        Some(_) => None,
+        None => own_refs(&mut tx, &item.item_type, &fields).await?,
+    };
+    let refs = refs.or(owned.as_ref());
     let input = UpdateItem {
         title: Some(title),
         status: None,
@@ -1114,6 +1124,26 @@ pub(crate) async fn create_kernel_tag(
         choose_slug,
     )
     .await
+}
+
+/// The files the values `fields` of a tag of `tag_type` reference, for a
+/// kernel writer that passed none (a config import, [`crate::models::Tag`]):
+/// `None`, with no statement, when no text of them holds a file address;
+/// otherwise read with the type's field definitions (one statement), so the
+/// files get their media items as any item's do.
+async fn own_refs(
+    conn: &mut sqlx::PgConnection,
+    tag_type: &str,
+    fields: &Value,
+) -> Result<Option<super::file_refs::FileReferences>> {
+    if crate::file::address::Named::in_value(fields).is_empty() {
+        return Ok(None);
+    }
+    let definitions = super::file_refs::load_field_definitions(conn, tag_type).await?;
+    Ok(Some(super::file_refs::extract_file_references(
+        fields,
+        &definitions,
+    )))
 }
 
 /// One parent a tag gains or loses, the others as they are.

@@ -927,13 +927,13 @@ pub async fn adopt_files(
          unowned AS MATERIALIZED ( \
              SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
              FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-             WHERE f.id = ANY((SELECT ids FROM used)) AND f.media_id IS NULL \
+             WHERE f.id = ANY((SELECT ids FROM used)::uuid[]) AND f.media_id IS NULL \
              ORDER BY f.id FOR NO KEY UPDATE OF f) \
          SELECT u.*, FALSE AS lost FROM unowned u \
          UNION ALL \
          SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri, TRUE \
          FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-         WHERE f.id = ANY((SELECT ids FROM used)) \
+         WHERE f.id = ANY((SELECT ids FROM used)::uuid[]) \
            AND f.media_id IS DISTINCT FROM i.id \
            AND NOT EXISTS (SELECT 1 FROM unowned u WHERE u.id = f.id) \
            AND NOT EXISTS (SELECT 1 FROM item_reference r \

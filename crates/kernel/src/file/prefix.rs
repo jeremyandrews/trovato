@@ -167,10 +167,12 @@ mod tests {
             "/files/STYLES/x.png",
             "/files/data-export/x.zip",
             "/files/a/.trovato-tmp-0197abc",
-            "/files/a..b/x.png",
+            "/files/a/../x.png",
         ] {
             assert!(!is_public_path(bad), "{bad}");
         }
+        // Two dots inside a segment are an ordinary name (BG83a).
+        assert!(is_public_path("/files/a..b/x.png"));
         let site = Uuid::now_v7().simple().to_string();
         assert!(!is_public_path(&format!(
             "/files/{site}/styles/w400.v1/x.png"

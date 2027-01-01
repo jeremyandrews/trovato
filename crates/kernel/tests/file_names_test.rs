@@ -507,7 +507,7 @@ fn refusals_name_nothing_and_answer_404() {
         );
 
         let sneaky = [
-            format!("/files/{dir}/sub/../x y.jpg"),
+            format!("/files/{dir}/sub/../x%20y.jpg"),
             format!("/files/{dir}/sub/%2e%2e/x%20y.jpg"),
             format!("/files/{dir}/sub/%2E%2E/x%20y.jpg"),
             format!("/files/{dir}/sub/%252e%252e/x%20y.jpg"),
