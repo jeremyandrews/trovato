@@ -1073,6 +1073,9 @@ impl FileService {
         if bytes_changed && (!is_new || kept_at) {
             self.remove_derivatives(&uri).await;
         }
+        // A page showing the file, or a derivative of it, renders again (B644):
+        // its bytes, or what its address answers, may have changed.
+        crate::edge_cache::purge([crate::edge_cache::tags::file_tag(&uri)]);
 
         let url = self.storage.public_url(&uri);
 

@@ -297,14 +297,23 @@ pub async fn maybe_rebuild_index(
     compaction_percent: f64,
 ) -> Result<bool> {
     let source = ItemDocuments { pool, items };
-    maybe_rebuild(
+    let published = maybe_rebuild(
         pool,
         output_dir,
         &source,
         compaction_percent,
         Some(items.field_guard_missing()),
     )
-    .await
+    .await?;
+    // What a search page finds, or in which order, may have changed, on every
+    // site: the index is one for all of them (B644).
+    if published {
+        crate::edge_cache::purge_in(
+            crate::edge_cache::PurgeScope::Network,
+            [crate::edge_cache::tags::SEARCH],
+        );
+    }
+    Ok(published)
 }
 
 /// [`maybe_rebuild_index`] over any document source.

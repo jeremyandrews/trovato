@@ -113,6 +113,10 @@ pub async fn load_users_json<'e>(
         warn!(error = %e, "load-users query failed");
         host_errors::ERR_SQL_FAILED
     })?;
+    // A page may show what the plugin read of these accounts (B644).
+    for user in &users {
+        crate::edge_cache::tags::record_user(user.id);
+    }
 
     serde_json::to_string(&users).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
 }
@@ -175,6 +179,9 @@ pub async fn find_user_by_name_json<'e>(
         warn!(error = %e, "find-user-by-name query failed");
         host_errors::ERR_SQL_FAILED
     })?;
+    if let Some(user) = &user {
+        crate::edge_cache::tags::record_user(user.id);
+    }
 
     serde_json::to_string(&user).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
 }
@@ -215,6 +222,9 @@ pub async fn find_users_by_name_prefix_json<'e>(
         warn!(error = %e, "find-users-by-name-prefix query failed");
         host_errors::ERR_SQL_FAILED
     })?;
+    for user in &users {
+        crate::edge_cache::tags::record_user(user.id);
+    }
 
     serde_json::to_string(&users).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
 }

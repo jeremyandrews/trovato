@@ -228,7 +228,7 @@ async fn save_robots(
     tx.commit().await?;
     for (key, _) in &writes {
         crate::models::site_config::bump_for_key(key);
-        crate::models::site_config::purge_for_key(key);
+        crate::models::site_config::purge_for_key_in(key, DEFAULT_TENANT_ID);
     }
     Ok(())
 }

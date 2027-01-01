@@ -30,11 +30,7 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
 }
 
 fn show(request: &ApiRequest) -> ApiResponse {
-    let prefix = request
-        .query
-        .get("prefix")
-        .cloned()
-        .unwrap_or_default();
+    let prefix = request.query.get("prefix").cloned().unwrap_or_default();
     let greeting = host::variables_get(GREETING, "none").unwrap_or_else(|_| "error".into());
     let rows = host::query_raw(
         "SELECT slug, body FROM tpc_row WHERE starts_with(slug, $1) ORDER BY slug",
@@ -81,8 +77,9 @@ pub fn tap_tool(request: ToolRequest) -> ToolResponse {
         "insert" => host::db::insert(TABLE, &row).map(|_| ()),
         "update" => host::db::update(TABLE, &serde_json::json!({ "body": body }), &key).map(|_| ()),
         "delete" => host::db::delete(TABLE, &key).map(|_| ()),
-        "upsert" => host::db::upsert(TABLE, &row, &serde_json::json!({ "target": ["slug"] }))
-            .map(|_| ()),
+        "upsert" => {
+            host::db::upsert(TABLE, &row, &serde_json::json!({ "target": ["slug"] })).map(|_| ())
+        }
         "insert_many" => host::db::insert_many(TABLE, &[row]).map(|_| ()),
         "batch" => host::db::batch(&[serde_json::json!({
             "op": "upsert", "table": TABLE, "data": row, "conflict": { "target": ["slug"] }

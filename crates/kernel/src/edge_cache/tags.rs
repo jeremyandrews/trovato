@@ -39,6 +39,47 @@ pub fn item_tag(id: Uuid) -> String {
     format!("item:{id}")
 }
 
+/// The tag for one account: a page that shows its name or picture carries
+/// it, and a write that changes either purges it.
+pub fn user_tag(id: Uuid) -> String {
+    format!("user:{id}")
+}
+
+/// The tag for one plugin: a page built by calling into it, or from its
+/// tables or variables, carries it, and a committed write to its tables or
+/// variables purges it.
+pub fn plugin_tag(name: &str) -> String {
+    format!("plugin:{name}")
+}
+
+/// Every page of search results carries this beside its site's
+/// [`search_tag`]: the index they are found in is one for every site, so its
+/// rebuild purges this on every site.
+pub const SEARCH: &str = "search";
+
+/// The site form of `tag`: the tag scoped to the site `site`. A purge of a
+/// write on one site names this form, so it reaches that site's pages alone.
+pub fn site_form(site: Uuid, tag: &str) -> String {
+    format!("{site}/{tag}")
+}
+
+/// What a page of the site `site` built from `tags` is stored and sent under:
+/// each tag in its site form ([`site_form`]), which a write on that site
+/// purges, and as it is (its network form), which a write whose effect
+/// crosses sites purges. Both, so the page cache's stored fields and the CDN
+/// tag header name the same strings a drain sends.
+pub fn scoped<'a, I>(site: Uuid, tags: I) -> std::collections::BTreeSet<String>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut out = std::collections::BTreeSet::new();
+    for tag in tags {
+        out.insert(site_form(site, tag));
+        out.insert(tag.clone());
+    }
+    out
+}
+
 /// The tag of a page of search results of the site `site`: what its items are
 /// found by, or in which order, changed.
 pub fn search_tag(site: Uuid) -> String {
@@ -79,6 +120,23 @@ pub fn record_item(id: Uuid) {
 /// Record that this response ran a gather query.
 pub fn record_items() {
     record(ITEMS);
+}
+
+/// Record that this response showed the name or picture of the account `id`.
+pub fn record_user(id: Uuid) {
+    record(user_tag(id));
+}
+
+/// Record that this response was built by calling into the plugin `name`, or
+/// from its tables or variables.
+pub fn record_plugin(name: &str) {
+    record(plugin_tag(name));
+}
+
+/// Whether a tag collector is open on this task: a page may be stored from
+/// what it records.
+pub fn collecting() -> bool {
+    COLLECTOR.try_with(|_| ()).is_ok()
 }
 
 /// Record that this response ran a gather query that lists profiles.

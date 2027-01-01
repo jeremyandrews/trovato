@@ -534,6 +534,8 @@ async fn run_execute_checked(
 /// that fails is logged and left to the watcher's retry; until then this server
 /// may still serve what it held before.
 async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
+    let tables: Vec<&str> = tables.into_iter().collect();
+    purge_written(tables.iter().copied());
     let mut kinds: Vec<CacheKind> = tables
         .into_iter()
         .filter_map(CacheKind::for_table)
@@ -547,6 +549,34 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
     kinds.dedup();
     if !kinds.is_empty() {
         crate::cache::generation::clear_then_bump(&kinds).await;
+    }
+}
+
+/// After a plugin write has committed, purge the pages built from what it
+/// wrote (B644): a table a plugin's migration creates purges that plugin's
+/// tag, on the site whose rows it wrote when the table is declared per site
+/// and the write was made on that site's host, on every site otherwise (a
+/// shared table is read by every site). A write to a kernel table, or to one
+/// no plugin's migration creates, purges what a kernel write there may:
+/// every page of the site it is made on. A write that rolled back never
+/// reaches this.
+fn purge_written<'a>(tables: impl IntoIterator<Item = &'a str>) {
+    use crate::edge_cache::{PurgeScope, purge_in, tags};
+    let site = crate::tenant_scope::site_host_tenant();
+    for table in tables {
+        let table = table.to_ascii_lowercase();
+        match crate::edge_cache::table_owner(&table) {
+            Some(owner) => {
+                let scope = match site {
+                    Some(site) if crate::tenant_scope::is_declared_site_table(&table) => {
+                        PurgeScope::Site(site)
+                    }
+                    _ => PurgeScope::Network,
+                };
+                purge_in(scope, [tags::plugin_tag(&owner)]);
+            }
+            None => purge_in(PurgeScope::current(), [tags::SITE]),
+        }
     }
 }
 
@@ -972,7 +1002,10 @@ async fn do_store_embedding(
          embedding = EXCLUDED.embedding, created_at = EXTRACT(EPOCH FROM now())::BIGINT \
          RETURNING item_id"
     );
-    fetch_rows_within(db, &sql, &params, Access::ReadWrite, SIMILARITY_TIMEOUT_MS).await
+    let rows =
+        fetch_rows_within(db, &sql, &params, Access::ReadWrite, SIMILARITY_TIMEOUT_MS).await?;
+    purge_written([request.table.as_str()]);
+    Ok(rows)
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values

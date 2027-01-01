@@ -4025,6 +4025,9 @@ impl GatherService {
         let Some(def) = def else {
             anyhow::bail!("gather references unknown lightweight-record type '{record_name}'");
         };
+        // A page listing a plugin's records carries the plugin's tag (B644),
+        // which a write to its table purges.
+        crate::edge_cache::tags::record_plugin(&def.plugin);
 
         definition.base_table = def.table.clone();
         definition.item_type = None;
@@ -6006,6 +6009,15 @@ impl GatherService {
         definition: &QueryDefinition,
         viewer: &UserContext,
     ) -> Result<Option<&'static super::types::GatherEntityTable>> {
+        // A gather that reads a plugin's table, as its base or through a join,
+        // carries the plugin's tag (B644).
+        for table in std::iter::once(&definition.base_table)
+            .chain(definition.relationships.iter().map(|rel| &rel.target_table))
+        {
+            if let Some(owner) = crate::edge_cache::table_owner(table) {
+                crate::edge_cache::tags::record_plugin(&owner);
+            }
+        }
         if let Some(entity) = super::types::gather_entity_table(definition) {
             if let Some(rel) = definition
                 .relationships

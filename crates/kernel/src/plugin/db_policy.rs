@@ -526,7 +526,13 @@ impl DbPolicy {
         for file in &info.migrations.files {
             let path = plugin_dir.join(file);
             match std::fs::read_to_string(&path) {
-                Ok(sql) => tables.extend(extract_created_tables(&sql)),
+                Ok(sql) => {
+                    let created = extract_created_tables(&sql);
+                    // A write to one of these purges this plugin's pages
+                    // (B644), whichever plugin makes it.
+                    crate::edge_cache::declare_table_owner(&info.name, &created);
+                    tables.extend(created);
+                }
                 Err(e) => debug!(
                     plugin = %info.name,
                     file = %file,

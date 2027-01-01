@@ -204,6 +204,10 @@ pub struct Metrics {
     /// Values written to the Redis cache, by cache name.
     pub cache_sets: Family<CacheLabels, Counter>,
 
+    /// Pages the page cache did not store because Redis was at its memory
+    /// ceiling, or its memory could not be read (B644).
+    pub page_cache_stores_refused: Counter,
+
     /// Database statements per request, by route template.
     pub http_request_db_queries: Family<RouteLabels, Histogram>,
 
@@ -330,6 +334,13 @@ impl Metrics {
             cache_sets.clone(),
         );
 
+        let page_cache_stores_refused = Counter::default();
+        registry.register(
+            "page_cache_stores_refused",
+            "Pages not stored because Redis was at its memory ceiling or its memory could not be read",
+            page_cache_stores_refused.clone(),
+        );
+
         let http_request_db_queries =
             Family::<RouteLabels, Histogram>::new_with_constructor(|| {
                 Histogram::new(exponential_buckets(1.0, 2.0, 10))
@@ -454,6 +465,7 @@ impl Metrics {
             cache_hits,
             cache_misses,
             cache_sets,
+            page_cache_stores_refused,
             http_request_db_queries,
             hit_series,
             miss_series,
@@ -533,6 +545,16 @@ impl Metrics {
             counter.inc();
         }
         crate::telemetry::profile::count_cache_set();
+    }
+
+    /// Count one page the page cache refused to store at its memory ceiling.
+    pub fn count_page_store_refused(&self) {
+        self.page_cache_stores_refused.inc();
+    }
+
+    /// How many pages the page cache refused to store at its memory ceiling.
+    pub fn page_cache_stores_refused(&self) -> u64 {
+        self.page_cache_stores_refused.get()
     }
 
     /// Count a hit (`hit = true`) or a miss in `cache`.

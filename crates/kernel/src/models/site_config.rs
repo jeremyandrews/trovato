@@ -161,18 +161,6 @@ impl RegistrationMode {
     }
 }
 
-/// Purge the CDN for a `site_config` write to `key`, unless it is state
-/// rather than configuration ([`crate::config_storage::RUNTIME_STATE_KEYS`])
-/// or a plugin variable (`plugin.<name>.<key>`, often written from cron: out
-/// of scope for B303, see the prompt's "Out of scope").
-///
-/// Every other key renders on every page (the front page path, a feature
-/// flag read while building chrome, and so on), so it purges `site`.
-///
-/// `pub(crate)` so a caller that writes through [`SiteConfig::set_in`] on its
-/// own transaction (one that must purge only after its own commit, as
-/// [`crate::timer::save_settings_recorded`] does) can call this directly
-/// rather than duplicate the same exclusion rule.
 /// Tell every server a `site_config` row changed: each drops its in-memory
 /// site config (the front page path), and for a key the theme map is built
 /// from, rebuilds that map too (`theme::choice::is_theme_key`).
@@ -194,11 +182,54 @@ pub(crate) fn bump_for_key(key: &str) {
     }
 }
 
+/// The runtime state keys no page shows (B644, reviewed): whether the site is
+/// installed, the update check and its answer (admin pages only), and whether
+/// this deployment runs the queue runner. Every other key, the other runtime
+/// state keys included (the main menu seeded once, where files are stored),
+/// purges.
+pub(crate) const KEYS_NO_PAGE_SHOWS: &[&str] = &[
+    "installed",
+    crate::update_status::UPDATE_STATUS_KEY,
+    crate::update_status::UPDATE_CHECK_KEY,
+    "queue_runner",
+];
+
+/// The plugin whose variable `key` is (`plugin.<name>.<variable>`).
+pub(crate) fn plugin_of_key(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("plugin.")?;
+    let (plugin, variable) = rest.split_once('.')?;
+    (!plugin.is_empty() && !variable.is_empty()).then_some(plugin)
+}
+
+/// Purge the pages a `site_config` write to `key` changes, for a write made
+/// on the current site ([`crate::tenant_scope::write_tenant`]); see
+/// [`purge_for_key_in`].
+///
+/// `pub(crate)` so a caller that writes through [`SiteConfig::set_in`] on its
+/// own transaction (one that must purge only after its own commit, as
+/// [`crate::timer::save_settings_recorded`] does) can call this directly
+/// rather than duplicate the same rule.
 pub(crate) fn purge_for_key(key: &str) {
-    if key.starts_with("plugin.") || crate::config_storage::RUNTIME_STATE_KEYS.contains(&key) {
+    purge_for_key_in(key, crate::tenant_scope::write_tenant());
+}
+
+/// Purge the pages a `site_config` write to `key`, stored for `tenant`,
+/// changes (B644): a plugin variable (`plugin.<name>.<key>`) purges that
+/// plugin's tag, every other key `site` (it renders on every page: the front
+/// page path, a feature flag read while building chrome, and so on), except
+/// the state no page shows ([`KEYS_NO_PAGE_SHOWS`]). A site's own row purges
+/// that site; the network's purges every site, which falls back to it.
+pub(crate) fn purge_for_key_in(key: &str, tenant: uuid::Uuid) {
+    if KEYS_NO_PAGE_SHOWS.contains(&key) {
         return;
     }
-    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    let scope = crate::edge_cache::PurgeScope::of_tenant(tenant);
+    match plugin_of_key(key) {
+        Some(plugin) => {
+            crate::edge_cache::purge_in(scope, [crate::edge_cache::tags::plugin_tag(plugin)]);
+        }
+        None => crate::edge_cache::purge_in(scope, [crate::edge_cache::tags::SITE]),
+    }
 }
 
 /// The per site keys a site role may write (`docs/design/hosted-tenancy.md`,
@@ -280,6 +311,10 @@ impl SiteConfig {
         tenant_id: uuid::Uuid,
     ) -> Result<Option<serde_json::Value>> {
         let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        // A page built from a plugin's variable carries the plugin's tag (B644).
+        if let Some(plugin) = plugin_of_key(key) {
+            crate::edge_cache::tags::record_plugin(plugin);
+        }
         if tenant_id == default {
             return sqlx::query_scalar::<_, serde_json::Value>(
                 "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
@@ -320,7 +355,7 @@ impl SiteConfig {
             crate::models::AiProviderKey::keep_only_used(pool, tenant_id, &providers).await?;
         }
         bump_for_key(key);
-        purge_for_key(key);
+        purge_for_key_in(key, tenant_id);
 
         Ok(())
     }
@@ -450,7 +485,7 @@ impl SiteConfig {
                 .await?;
         }
         bump_for_key(key);
-        purge_for_key(key);
+        purge_for_key_in(key, crate::models::tenant::DEFAULT_TENANT_ID);
 
         Ok(deleted)
     }

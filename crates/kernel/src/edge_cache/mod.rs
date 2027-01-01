@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use tracing::{info, warn};
+use uuid::Uuid;
 
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::state::AppState;
 use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
@@ -37,9 +39,52 @@ pub const MAX_PENDING_TAGS: usize = 500;
 /// The tap plugins implement to receive a purge.
 const TAP_CACHE_PURGE: &str = "tap_cache_purge";
 
-#[derive(Default)]
+/// Where a purge reaches (B644): one site's pages, or every site's.
+///
+/// A page of a site is stored and sent under each of its tags twice
+/// ([`tags::scoped`]): in the site's form, which a purge of that site names,
+/// and as it is, which a purge of every site names. So a write on one site
+/// empties that site's pages alone, and one whose effect crosses sites (a
+/// network setting, a network plugin variable, a write made outside any
+/// site's scope) reaches every site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeScope {
+    /// The pages of this site.
+    Site(Uuid),
+    /// The pages of every site.
+    Network,
+}
+
+impl PurgeScope {
+    /// The scope of a write made now: the site of the request or job it is
+    /// made in, or every site outside one (the command line, a network wide
+    /// job, a single site install, where every page is the one site's and
+    /// both forms reach it).
+    pub fn current() -> Self {
+        crate::tenant_scope::tenant().map_or(Self::Network, Self::Site)
+    }
+
+    /// The scope of a write to what is stored for `tenant`: that site, or
+    /// every site for the network's own (the default tenant), whose settings,
+    /// plugin variables and accounts every site may fall back to or show.
+    pub fn of_tenant(tenant: Uuid) -> Self {
+        if tenant == DEFAULT_TENANT_ID {
+            Self::Network
+        } else {
+            Self::Site(tenant)
+        }
+    }
+}
+
+/// What writes recorded and no drain has sent yet: the tags, already in the
+/// form each write's scope names, the sites whose purge counter each raises,
+/// and whether a purge of every site (`network`), or of everything (`all`),
+/// is among them.
+#[derive(Default, Clone)]
 struct Pending {
     tags: BTreeSet<String>,
+    sites: BTreeSet<Uuid>,
+    network: bool,
     all: bool,
 }
 
@@ -47,32 +92,80 @@ impl Pending {
     const fn new() -> Self {
         Self {
             tags: BTreeSet::new(),
+            sites: BTreeSet::new(),
+            network: false,
             all: false,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.tags.is_empty() && !self.all
+        self.tags.is_empty() && self.sites.is_empty() && !self.network && !self.all
     }
 
-    /// Add `tags`, or everything; past [`MAX_PENDING_TAGS`] named tags this
-    /// becomes everything.
-    fn add<I, S>(&mut self, tags: I, all: bool)
+    /// Add `tags` in `scope`'s form, or (`everything`) everything `scope`
+    /// reaches; past [`MAX_PENDING_TAGS`] named tags this becomes everything
+    /// of every site.
+    fn add<I, S>(&mut self, scope: PurgeScope, tags: I, everything: bool)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if all {
-            self.all = true;
-        }
         if self.all {
-            self.tags.clear();
             return;
         }
-        self.tags.extend(tags.into_iter().map(Into::into));
+        match (scope, everything) {
+            (PurgeScope::Network, true) => {
+                self.set_all();
+                return;
+            }
+            (PurgeScope::Site(site), true) => {
+                self.tags.insert(tags::site_form(site, tags::SITE));
+                self.sites.insert(site);
+            }
+            (PurgeScope::Site(site), false) => {
+                let before = self.tags.len();
+                self.tags.extend(
+                    tags.into_iter()
+                        .map(|tag| tags::site_form(site, &tag.into())),
+                );
+                if self.tags.len() > before {
+                    self.sites.insert(site);
+                }
+            }
+            (PurgeScope::Network, false) => {
+                let before = self.tags.len();
+                self.tags.extend(tags.into_iter().map(Into::into));
+                if self.tags.len() > before {
+                    self.network = true;
+                }
+            }
+        }
         if self.tags.len() > MAX_PENDING_TAGS {
-            self.all = true;
-            self.tags.clear();
+            self.set_all();
+        }
+    }
+
+    /// Everything of every site.
+    fn set_all(&mut self) {
+        self.all = true;
+        self.network = true;
+        self.tags.clear();
+        self.sites.clear();
+    }
+
+    /// Fold `other` in, as recorded.
+    fn merge(&mut self, other: Pending) {
+        if other.all {
+            self.set_all();
+        }
+        if self.all {
+            return;
+        }
+        self.tags.extend(other.tags);
+        self.sites.extend(other.sites);
+        self.network |= other.network;
+        if self.tags.len() > MAX_PENDING_TAGS {
+            self.set_all();
         }
     }
 }
@@ -88,13 +181,48 @@ static PAGE_RETRY: Mutex<Pending> = Mutex::new(Pending::new());
 /// the next drain sends it again to that plugin and to no other.
 static RETRY: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
 
+/// The plugin each plugin table belongs to: the plugin whose migration creates
+/// it (B644). A write to the table purges that plugin's tag, whichever
+/// plugin makes it.
+static TABLE_OWNERS: std::sync::RwLock<BTreeMap<String, String>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Record that `plugin`'s migrations create `tables`.
+pub fn declare_table_owner<S: AsRef<str>>(plugin: &str, tables: impl IntoIterator<Item = S>) {
+    let mut owners = TABLE_OWNERS.write().unwrap_or_else(|e| e.into_inner());
+    for table in tables {
+        owners.insert(table.as_ref().to_ascii_lowercase(), plugin.to_string());
+    }
+}
+
+/// The plugin whose migration creates `table`, if a loaded plugin's does.
+pub fn table_owner(table: &str) -> Option<String> {
+    TABLE_OWNERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&table.to_ascii_lowercase())
+        .cloned()
+}
+
 /// Plugins whose last purge failed, so one that keeps failing warns once
 /// rather than once a second.
 static FAILING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// Record that `tags` changed: call it right after the write that changed
-/// them commits.
+/// Record that `tags` changed, on the site the write is made on
+/// ([`PurgeScope::current`]): call it right after the write that changed them
+/// commits.
 pub fn purge<I, S>(tags: I)
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    purge_in(PurgeScope::current(), tags);
+}
+
+/// Record that `tags` changed on the pages `scope` reaches: for a write whose
+/// site is not the one it is made on (an account of another site, a network
+/// setting).
+pub fn purge_in<I, S>(scope: PurgeScope, tags: I)
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -102,23 +230,31 @@ where
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .add(tags, false);
+        .add(scope, tags, false);
 }
 
-/// Record that everything changed: a stage publish, or an explicit "purge
-/// everything" from the admin.
+/// Record that everything changed on the site the write is made on
+/// ([`PurgeScope::current`]), or on every site outside one: a stage publish,
+/// a change to a site's roles or plugins.
 pub fn purge_everything() {
+    purge_everything_in(PurgeScope::current());
+}
+
+/// Record that everything `scope` reaches changed.
+pub fn purge_everything_in(scope: PurgeScope) {
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .add(Vec::<String>::new(), true);
+        .add(scope, Vec::<String>::new(), true);
 }
 
-/// Whether a purge of everything is pending: for a test that must see a
-/// change queue one before any drain sends it.
+/// Whether a purge of everything, of every site or of one, is pending: for a
+/// test that must see a change queue one before any drain sends it.
 #[doc(hidden)]
 pub fn everything_pending() -> bool {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).all
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let site_everything = format!("/{}", tags::SITE);
+    pending.all || pending.tags.iter().any(|t| t.ends_with(&site_everything))
 }
 
 /// Take whatever is pending, leaving the set empty.
@@ -186,15 +322,20 @@ async fn drain_to_the_end(
     // it twice.
     if let Some(redis) = redis {
         let mut batch = std::mem::take(&mut *PAGE_RETRY.lock().unwrap_or_else(|e| e.into_inner()));
-        batch.add(fresh.tags.iter().cloned(), fresh.all);
+        batch.merge(fresh.clone());
         if !batch.is_empty() {
-            let tags: Vec<String> = batch.tags.iter().cloned().collect();
-            if let Err(e) = crate::cache::page::invalidate(redis, &tags, batch.all).await {
+            let purge = crate::cache::page::Purge {
+                tags: batch.tags.iter().cloned().collect(),
+                sites: batch.sites.iter().copied().collect(),
+                network: batch.network,
+                all: batch.all,
+            };
+            if let Err(e) = crate::cache::page::invalidate(redis, &purge).await {
                 warn!(error = %e, "could not invalidate the page cache; the next drain tries again");
                 PAGE_RETRY
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .add(tags, batch.all);
+                    .merge(batch);
             }
         }
     }
@@ -229,7 +370,7 @@ async fn drain_to_the_end(
     let mut failed = false;
     for plugin in &plugins {
         let mut batch = retry.remove(plugin).unwrap_or_default();
-        batch.add(fresh.tags.iter().cloned(), fresh.all);
+        batch.merge(fresh.clone());
         if batch.is_empty() {
             continue;
         }
@@ -247,7 +388,7 @@ async fn drain_to_the_end(
             if failing.remove(plugin) {
                 info!(plugin = %plugin, "the CDN purge plugin takes purges again");
             }
-            sent.add(batch.tags, batch.all);
+            sent.merge(batch);
         } else {
             failed = true;
             if failing.insert(plugin.clone()) {
@@ -262,7 +403,7 @@ async fn drain_to_the_end(
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(plugin.clone())
                 .or_default()
-                .add(batch.tags, batch.all);
+                .merge(batch);
         }
     }
 
@@ -294,6 +435,16 @@ pub fn spawn_drain(state: AppState) {
 /// the page cache is on, so a site that leaves it off keeps no version hash.
 fn page_redis(state: &AppState) -> Option<&redis::Client> {
     state.runtime().page_cache.enabled().then(|| state.redis())
+}
+
+/// The last drain of a server that is stopping: called once it takes no more
+/// requests and its background work has stopped, before the database closes,
+/// so a purge recorded in the last second before a clean stop still reaches
+/// the page cache and every purge plugin. A crash or a kill still loses what
+/// was recorded since the last tick, at most about a second of purges; a page
+/// stored before them lives no longer than `PAGE_CACHE_TTL`.
+pub async fn drain_at_shutdown(state: &AppState) -> DrainOutcome {
+    drain(state.tap_dispatcher(), state.db(), page_redis(state)).await
 }
 
 /// Drain at once, ignoring the interval: for the admin's manual purge, and

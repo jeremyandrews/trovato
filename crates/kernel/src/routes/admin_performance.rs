@@ -213,7 +213,10 @@ async fn handle_post(
         }
         Ok((_, PostOutcome::Purge(request))) => {
             match &request {
-                PurgeRequest::Everything => crate::edge_cache::purge_everything(),
+                // The site the admin is on; the network's reaches every site.
+                PurgeRequest::Everything => crate::edge_cache::purge_everything_in(
+                    crate::edge_cache::PurgeScope::of_tenant(crate::tenant_scope::write_tenant()),
+                ),
                 PurgeRequest::Tags(tags) => crate::edge_cache::purge(tags.clone()),
             }
             tracing::info!(user_id = %user.id, "a CDN purge was requested from the admin");

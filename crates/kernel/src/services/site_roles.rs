@@ -511,7 +511,7 @@ async fn role_by_id_in(conn: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) ->
 /// page cached for a visitor the role no longer lets see it included.
 pub(crate) fn roles_changed(tenant: Uuid) {
     bump_tenant(CacheKind::Permissions, tenant);
-    crate::edge_cache::purge_everything();
+    crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::of_tenant(tenant));
 }
 
 /// Seed [`SEEDED_ROLES`] on a new site and make `owner` a member holding

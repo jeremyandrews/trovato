@@ -265,6 +265,16 @@ fn actor_of(acting_user: &UserContext) -> Option<Uuid> {
     }
 }
 
+/// Purge every page that shows `user`'s name or picture: any write that may
+/// change either (the account form, the admin form, the API and tools all
+/// reach [`UserService::updated`]; an import purges everything).
+pub(crate) fn account_shown_changed(user: &User) {
+    crate::edge_cache::purge_in(
+        crate::edge_cache::PurgeScope::of_tenant(user.tenant_id),
+        [crate::edge_cache::tags::user_tag(user.id)],
+    );
+}
+
 impl UserService {
     /// Create a new user service.
     pub fn new(
@@ -641,6 +651,9 @@ impl UserService {
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
         bump(CacheKind::Users);
+        // Every page that shows the account's name or picture (B644): the
+        // account's site, or every site for an account of the network's own.
+        account_shown_changed(user);
         // What lists or shows the account's profile follows the account's state;
         // no other listing does. (The options of a filter do not: they hold a
         // profile's values for the person and who administers accounts alone,

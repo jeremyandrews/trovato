@@ -89,7 +89,7 @@ return 1
 /// so no generation reaches it and it would otherwise wait out its TTL.
 pub async fn clear_everywhere(redis: &RedisClient, kinds: &[CacheKind]) -> anyhow::Result<()> {
     // Every stored page too (B313): `site` is a tag each of them carries.
-    page::invalidate(redis, &[], true).await?;
+    page::invalidate(redis, &page::Purge::everything()).await?;
     generation::bump_now(redis, kinds).await?;
     if kinds.contains(&CacheKind::SiteConfig) {
         let mut conn = redis.bounded_connection().await?;
@@ -100,7 +100,7 @@ pub async fn clear_everywhere(redis: &RedisClient, kinds: &[CacheKind]) -> anyho
     // Again after every server has settled: a page rendered from a value read
     // before a server saw the generation bump was stored under the first
     // increment's versions, and this one evicts it.
-    page::invalidate(redis, &[], true).await?;
+    page::invalidate(redis, &page::Purge::everything()).await?;
     Ok(())
 }
 

@@ -23,7 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::cache::page::{self, Lookup, MAX_BODY_BYTES, PageCache};
+use crate::cache::page::{self, Lookup, MAX_BODY_BYTES, PageCache, Purges};
 use crate::edge_cache::tags::{self, SITE};
 use crate::middleware::edge_cache::{DecisionInput, request_facts, request_may_be_shared};
 use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
@@ -44,11 +44,18 @@ pub struct PageCacheHit;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FieldsWithheld;
 
+/// Response extension: the site a response was made for (the request's
+/// tenant, or the default one), which the `edge_cache` layer scopes the tag
+/// header to (B644).
+#[derive(Debug, Clone, Copy)]
+pub struct PageSite(pub uuid::Uuid);
+
 /// Response extension a miss carries to the `edge_cache` layer.
 #[derive(Debug, Clone)]
 struct PendingStore {
     key: String,
-    purges: u64,
+    site: uuid::Uuid,
+    purges: Purges,
     head: bool,
     /// The path, kept only while a test gate is installed.
     path: Option<String>,
@@ -101,10 +108,7 @@ pub fn lookup_key(request: &Request<Body>, https: impl FnOnce() -> bool) -> Opti
         return None;
     }
     let host = host_of(request)?;
-    let tenant = request
-        .extensions()
-        .get::<TenantContext>()
-        .map_or(DEFAULT_TENANT_ID, |t| t.id);
+    let tenant = request_site(request);
     // A tenant chosen by a request header, not by the host in the key, is
     // never shared.
     if tenant != DEFAULT_TENANT_ID && request.headers().contains_key("x-tenant-id") {
@@ -124,17 +128,27 @@ pub fn lookup_key(request: &Request<Body>, https: impl FnOnce() -> bool) -> Opti
     page::entry_key(tenant, https(), &host, &key_path, uri.query().unwrap_or(""))
 }
 
+/// The site a request is for: its resolved tenant, or the default one.
+pub fn request_site(request: &Request<Body>) -> uuid::Uuid {
+    request
+        .extensions()
+        .get::<TenantContext>()
+        .map_or(DEFAULT_TENANT_ID, |t| t.id)
+}
+
 /// The lookup middleware; see the module docs.
 pub async fn page_cache_lookup(
     State(state): State<AppState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let site = PageSite(request_site(&request));
     // A page made while a guard of fields is missing lacks fields the repaired
     // site shows, and an entry from before must not stand in for it (B663).
     if state.plugin_runtime().guard_missing_here() {
         let mut response = next.run(request).await;
         response.extensions_mut().insert(FieldsWithheld);
+        response.extensions_mut().insert(site);
         return response;
     }
     let ttl = state.runtime().page_cache.ttl_secs;
@@ -150,6 +164,7 @@ pub async fn page_cache_lookup(
         response.extensions_mut().remove::<PendingStore>();
         response.extensions_mut().insert(FieldsWithheld);
     }
+    response.extensions_mut().insert(site);
     response
 }
 
@@ -181,18 +196,20 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
         crate::display::map::cache_version(state.runtime().map_tiles.as_ref())
     );
     let head = *request.method() == Method::HEAD;
+    let site = request_site(&request);
     let path = STORE_GATE_ACTIVE
         .load(Ordering::Relaxed)
         .then(|| uri.path().to_string());
 
     let cache = PageCache::new(state.redis().clone(), state.metrics().clone(), ttl);
-    match cache.lookup(&key).await {
+    match cache.lookup(&key, site).await {
         Lookup::Hit(entry) => hit_response(entry, head),
         Lookup::Miss { purges } => {
             let mut response = next.run(request).await;
             if let Some(purges) = purges {
                 response.extensions_mut().insert(PendingStore {
                     key,
+                    site,
                     purges,
                     head,
                     path,
@@ -397,11 +414,21 @@ pub(crate) async fn store_after_render(
         gate.proceed.notified().await;
     }
 
+    // Near a full Redis, no page is stored: the sessions beside the pages
+    // must never be refused a write (B644). What is stored is still served.
+    if !state.page_cache_memory().allows_store(state.redis()).await {
+        state.metrics().count_page_store_refused();
+        response
+            .headers_mut()
+            .insert(PAGE_CACHE_HEADER, HeaderValue::from_static("miss"));
+        return;
+    }
     let ttl = state.runtime().page_cache.ttl_secs;
     let cache = PageCache::new(state.redis().clone(), state.metrics().clone(), ttl);
     cache
         .store(
             &pending.key,
+            pending.site,
             pending.purges,
             page.status,
             &page.content_type,

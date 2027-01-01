@@ -2378,6 +2378,20 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Give background tasks a moment to finish their current iteration.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
+    // The last purge drain (B644): what writes recorded since the drain's last
+    // tick, the background work's included, reaches the page cache and every
+    // purge plugin before the database closes. A kill skips this and loses at
+    // most that second of purges; `PAGE_CACHE_TTL` bounds what it leaves.
+    let drain_by = deadline.max(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+    if tokio::time::timeout_at(drain_by, async {
+        trovato_kernel::edge_cache::drain_at_shutdown(&state).await
+    })
+    .await
+    .is_err()
+    {
+        warn!("The last purge drain did not finish before the shutdown deadline");
+    }
+
     // Close external connections with a timeout.
     info!("Closing external connections...");
     // With a drain, what is left of the one budget, but at least a second.
@@ -4463,6 +4477,7 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
             match outcome {
                 Ok(()) => {
                     println!("Revision '{revision}' of item '{item}' deleted.");
+                    settle_cli_writes(&config, &state, &[CacheKind::Items]).await;
                 }
                 Err(content::RevisionDeleted::NotFound) => {
                     anyhow::bail!(
@@ -4517,18 +4532,7 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                 // the generation bumps are sent in the background and the
                 // edge cache purge waits for a drain, and both would be lost
                 // when the command exits. Send them now and wait for both.
-                println!(
-                    "{}",
-                    bump_from_cli(&config, &[CacheKind::Items, CacheKind::Menus]).await
-                );
-                if trovato_kernel::edge_cache::drain_now(&state).await
-                    == trovato_kernel::edge_cache::DrainOutcome::Failed
-                {
-                    eprintln!(
-                        "A purge plugin could not take the edge cache purge; a CDN may serve \
-                         the deleted items until their pages expire."
-                    );
-                }
+                settle_cli_writes(&config, &state, &[CacheKind::Items, CacheKind::Menus]).await;
             }
             if failed > 0 {
                 anyhow::bail!("{failed} of {} item(s) not deleted.", ids.len());
@@ -4577,11 +4581,28 @@ async fn item_site(state: &AppState, id: Uuid) -> Result<Option<tenant_scope::Sc
 /// acts with the database access whoever runs it already has, as the other
 /// commands that administer the install do.
 async fn run_stage_command(action: StageAction) -> Result<()> {
-    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
     let config = Config::from_env().context("failed to load configuration")?;
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
+    // A publish or an undo records a purge of everything and bumps the item
+    // and menu generations in the background; this process ends before a
+    // server's drain would send them (B644).
+    let writes = matches!(
+        action,
+        StageAction::Publish { .. } | StageAction::Undo { .. }
+    );
+    let outcome = stage_command(action, &state).await;
+    if writes {
+        settle_cli_writes(&config, &state, &[CacheKind::Items, CacheKind::Menus]).await;
+    }
+    outcome
+}
+
+/// The body of [`run_stage_command`], on its state.
+async fn stage_command(action: StageAction, state: &AppState) -> Result<()> {
+    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
+    let state = state.clone();
     let resolved = services::operator::resolve(&state).await?;
     let operator = resolved.context(&state).await?;
     if resolved.is_person() && !operator.can("publish stages") {
@@ -4811,6 +4832,7 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
             }
         }
         StageAction::PrunePublishes { older_than } => {
+            // Only records of past publishes: no page shows them.
             let pruned = stages.prune_publishes(older_than).await?;
             println!(
                 "Deleted {pruned} publish records older than {older_than} days. They can no longer be undone."
@@ -5164,9 +5186,23 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
                     report.items, report.references
                 );
             }
+            repaired_from_cli(&config).await;
         }
     }
     Ok(())
+}
+
+/// After a repair from the command line (`references rebuild`, `aggregates
+/// rebuild`): what it changed may show on any page of the sites it repaired,
+/// whose purge it recorded in this process (B644). Tell the running servers
+/// and send the purge now, as the command ends before any drain.
+async fn repaired_from_cli(config: &Config) {
+    if let Err(e) = clear_caches(config, &[CacheKind::Items, CacheKind::Gather]).await {
+        eprintln!("Running servers were NOT told: Redis could not be reached ({e:#}).");
+    }
+    if let Err(e) = purge_edge_from_cli(config).await {
+        eprintln!("The stored pages were NOT purged: {e:#}");
+    }
 }
 
 /// `trovato aggregates rebuild`.
@@ -5187,6 +5223,7 @@ async fn run_aggregates_command(action: AggregatesAction) -> Result<()> {
             if report.orphans > 0 {
                 println!("Deleted {} counts of deleted tags.", report.orphans);
             }
+            repaired_from_cli(&config).await;
         }
     }
     Ok(())
@@ -5276,7 +5313,7 @@ async fn purge_edge_from_cli(config: &Config) -> Result<()> {
 /// fit for the terminal: the write has happened either way, so a Redis that
 /// cannot be reached is reported rather than turned into a failure.
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
-    match clear_caches(config, kinds).await {
+    let said = match clear_caches(config, kinds).await {
         Ok(()) => {
             "Running servers have dropped their cached copies; the next request reads the database."
                 .to_string()
@@ -5285,6 +5322,43 @@ async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
             "Running servers were NOT told: Redis could not be reached ({e:#}). \
              They see this change when their caches expire."
         ),
+    };
+    // The page cache is cleared everywhere above; a CDN keeps pages only where
+    // shared caches may (`EDGE_CACHE_S_MAXAGE`), and is told the same (B644).
+    if config.runtime.edge_cache.s_maxage > 0 {
+        trovato_kernel::edge_cache::purge_everything_in(
+            trovato_kernel::edge_cache::PurgeScope::Network,
+        );
+        if let Err(e) = purge_edge_from_cli(config).await {
+            eprintln!("The CDN was NOT told of the change: {e:#}");
+        }
+    }
+    said
+}
+
+/// What a command that wrote through its [`AppState`] leaves to its process:
+/// the generation bumps are sent in the background and the recorded purges
+/// wait for a drain, and both would be lost when the command exits (B644).
+/// Send them now: every running server drops its copies of `kinds` and every
+/// stored page, and the page cache and every purge plugin take what the
+/// command recorded.
+async fn settle_cli_writes(config: &Config, state: &AppState, kinds: &[CacheKind]) {
+    match clear_caches(config, kinds).await {
+        Ok(()) => println!(
+            "Running servers have dropped their cached copies; the next request reads the database."
+        ),
+        Err(e) => println!(
+            "Running servers were NOT told: Redis could not be reached ({e:#}). \
+             They see this change when their caches expire."
+        ),
+    }
+    if trovato_kernel::edge_cache::drain_now(state).await
+        == trovato_kernel::edge_cache::DrainOutcome::Failed
+    {
+        eprintln!(
+            "A purge plugin could not take the edge cache purge; a CDN may serve pages \
+             from before the change until they expire."
+        );
     }
 }
 

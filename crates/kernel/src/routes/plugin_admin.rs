@@ -876,7 +876,10 @@ async fn save_settings(
     // once the writes above are visible to a fresh read.
     for full_key in &written {
         crate::models::site_config::bump_for_key(full_key);
-        crate::models::site_config::purge_for_key(full_key);
+        crate::models::site_config::purge_for_key_in(
+            full_key,
+            crate::models::tenant::DEFAULT_TENANT_ID,
+        );
     }
     Ok(SaveOutcome {
         changed,

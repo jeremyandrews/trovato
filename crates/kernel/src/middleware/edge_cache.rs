@@ -794,26 +794,37 @@ fn tag_separator(tag_header: &str) -> &'static str {
     }
 }
 
-/// The tag header's value: every collected tag plus [`SITE`], joined with
-/// [`tag_separator`], or (over [`MAX_TAG_HEADER_BYTES`]) `items` and `site`
-/// alone.
+/// The tag header's value: every collected tag plus [`SITE`], each in its
+/// site form for `site` and as it is (`edge_cache::tags::scoped`, the strings
+/// a purge names, B644), joined with [`tag_separator`], or (over
+/// [`MAX_TAG_HEADER_BYTES`]) the same without the `item:` tags, `items` kept.
 ///
 /// `items` is always kept in the overflow case, whether or not a gather ran:
 /// once the per-item tags are dropped, the page's dependency on individual
 /// items can no longer be named, so it falls back to depending on all of
 /// them, the same fallback an actual gather-listed page already carries.
-pub(crate) fn tags_header_value(collected: &BTreeSet<String>, tag_header: &str) -> String {
+pub(crate) fn tags_header_value(
+    collected: &BTreeSet<String>,
+    tag_header: &str,
+    site: uuid::Uuid,
+) -> String {
     let separator = tag_separator(tag_header);
     let mut tags = collected.clone();
     tags.insert(SITE.to_string());
-    let joined = tags.iter().cloned().collect::<Vec<_>>().join(separator);
+    let joined = crate::edge_cache::tags::scoped(site, &tags)
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(separator);
     if joined.len() <= MAX_TAG_HEADER_BYTES {
         return joined;
     }
     tags.insert(crate::edge_cache::tags::ITEMS.to_string());
-    tags.iter()
+    let kept: BTreeSet<String> = tags
+        .into_iter()
         .filter(|t| !t.starts_with("item:"))
-        .cloned()
+        .collect();
+    crate::edge_cache::tags::scoped(site, &kept)
+        .into_iter()
         .collect::<Vec<_>>()
         .join(separator)
 }
@@ -877,7 +888,11 @@ pub async fn set_cache_headers(
 
     if write_decision(decision, &facts, response.headers_mut()) {
         let collected = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let header_value = tags_header_value(&collected, &settings.tag_header);
+        let site = response
+            .extensions()
+            .get::<crate::middleware::page_cache::PageSite>()
+            .map_or(crate::models::tenant::DEFAULT_TENANT_ID, |s| s.0);
+        let header_value = tags_header_value(&collected, &settings.tag_header, site);
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(settings.tag_header.as_bytes()),
             HeaderValue::from_str(&header_value),
@@ -1088,16 +1103,36 @@ mod tests {
         }
     }
 
+    /// The site a header is scoped to in these tests.
+    const S: uuid::Uuid = uuid::Uuid::nil();
+
     #[test]
     fn tags_header_includes_site_always() {
         let collected = BTreeSet::new();
-        assert_eq!(tags_header_value(&collected, "Cache-Tag"), "site");
+        assert_eq!(
+            tags_header_value(&collected, "Cache-Tag", S),
+            format!("{S}/site,site")
+        );
+    }
+
+    /// Every tag is sent in its site form and as it is (B644), the strings a
+    /// purge of the site and a purge of every site name.
+    #[test]
+    fn tags_header_names_each_tag_in_the_sites_form_and_as_it_is() {
+        let other = uuid::Uuid::from_u128(7);
+        let collected = BTreeSet::from(["item:abc".to_string()]);
+        let value = tags_header_value(&collected, "Cache-Tag", other);
+        let parts: BTreeSet<&str> = value.split(',').collect();
+        let site_form = format!("{other}/item:abc");
+        assert!(parts.contains(site_form.as_str()), "{value}");
+        assert!(parts.contains("item:abc"), "{value}");
+        assert!(!value.contains(&S.to_string()), "{value}");
     }
 
     #[test]
     fn tags_header_joins_every_collected_tag() {
         let collected = BTreeSet::from(["items".to_string(), "item:abc".to_string()]);
-        let value = tags_header_value(&collected, "Cache-Tag");
+        let value = tags_header_value(&collected, "Cache-Tag", S);
         assert!(value.contains("site"));
         assert!(value.contains("items"));
         assert!(value.contains("item:abc"));
@@ -1106,7 +1141,7 @@ mod tests {
     #[test]
     fn the_default_surrogate_key_header_is_space_separated() {
         let collected = BTreeSet::from(["item:abc".to_string()]);
-        let value = tags_header_value(&collected, DEFAULT_TAG_HEADER);
+        let value = tags_header_value(&collected, DEFAULT_TAG_HEADER, S);
         // Fastly and Varnish split a `Surrogate-Key` value on whitespace, not
         // commas: joining with a comma would make every tag part of one
         // single, unpurgeable key.
@@ -1119,8 +1154,8 @@ mod tests {
     #[test]
     fn a_configured_cloudflare_style_header_is_comma_separated() {
         let collected = BTreeSet::from(["item:abc".to_string()]);
-        let value = tags_header_value(&collected, "Cache-Tag");
-        assert_eq!(value, "item:abc,site");
+        let value = tags_header_value(&collected, "Cache-Tag", S);
+        assert_eq!(value, format!("{S}/item:abc,{S}/site,item:abc,site"));
     }
 
     #[test]
@@ -1130,7 +1165,7 @@ mod tests {
             collected.insert(format!("item:{n:032}"));
         }
         collected.insert("items".to_string());
-        let value = tags_header_value(&collected, "Cache-Tag");
+        let value = tags_header_value(&collected, "Cache-Tag", S);
         assert!(
             value.len() <= MAX_TAG_HEADER_BYTES,
             "dropping item: tags must bring it under the cap"
@@ -1151,7 +1186,7 @@ mod tests {
         for n in 0..2000 {
             collected.insert(format!("item:{n:032}"));
         }
-        let value = tags_header_value(&collected, "Cache-Tag");
+        let value = tags_header_value(&collected, "Cache-Tag", S);
         assert!(value.len() <= MAX_TAG_HEADER_BYTES);
         assert!(
             value.contains("items"),

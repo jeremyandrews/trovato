@@ -8595,6 +8595,21 @@ impl ItemService {
             crate::plugin::site_plugins::epoch(),
             Self::block_digest(item)
         );
+        // A decision read from the cache was a plugin's: the page it shapes
+        // carries the tag of each plugin that decides field access (B644), as
+        // the call that made the decision did, so a change to that plugin's
+        // rules purges it.
+        if crate::edge_cache::tags::collecting() {
+            for handler in self
+                .inner
+                .dispatcher
+                .registry()
+                .get_handlers("tap_field_access")
+                .iter()
+            {
+                crate::edge_cache::tags::record_plugin(&handler.plugin.info.name);
+            }
+        }
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
             if decisions.contains_key(name) {

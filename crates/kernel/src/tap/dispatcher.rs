@@ -540,6 +540,9 @@ pub(crate) async fn instantiate_and_call_export(
 ) -> std::result::Result<String, ExportCallError> {
     // The telemetry plugin choke point: every tap and every plugin-to-plugin call
     // is one span and one count here, and feeds `tap_duration_seconds`.
+    // A page built by calling into the plugin carries its tag (B644), which a
+    // write to the plugin's tables or variables purges.
+    crate::edge_cache::tags::record_plugin(&plugin.info.name);
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,
         "plugin.tap",

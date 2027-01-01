@@ -697,6 +697,8 @@ pub async fn rebuild_sites(
         let report = rebuild(pool, tenant)
             .await
             .with_context(|| format!("failed to rebuild the references of site '{name}'"))?;
+        // What a page lists or shows by reference may change (B644).
+        crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::of_tenant(tenant));
         reports.push((name, report));
     }
     Ok(reports)

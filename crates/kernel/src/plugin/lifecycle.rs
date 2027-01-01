@@ -347,9 +347,20 @@ pub async fn enable(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycle
     let scope = tenant_scope::current();
     let actor = crate::services::audit::AuditActor::current();
     let run = async move { locked(&state, &[plugin.as_str()], enable_held(&state, &plugin)).await };
-    tokio::spawn(tenant_scope::within(scope, actor.scope(run)))
-        .await
-        .context("the enable did not finish")?
+    purged_if_changed(
+        tokio::spawn(tenant_scope::within(scope, actor.scope(run)))
+            .await
+            .context("the enable did not finish")?,
+    )
+}
+
+/// A plugin enabled, disabled or uninstalled network wide changes what every
+/// page of every site may render (B644): purge them all once it is stored.
+fn purged_if_changed(result: Result<Outcome, LifecycleError>) -> Result<Outcome, LifecycleError> {
+    if result.as_ref().is_ok_and(|outcome| outcome.changed) {
+        crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::Network);
+    }
+    result
 }
 
 async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
@@ -481,7 +492,7 @@ pub async fn enable_at_start(state: &AppState, plugin: &str) {
 /// becomes disabled whatever the taps said. Disabling a disabled plugin
 /// changes nothing and calls nothing.
 pub async fn disable(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
-    locked(state, &[plugin], disable_held(state, plugin)).await
+    purged_if_changed(locked(state, &[plugin], disable_held(state, plugin)).await)
 }
 
 async fn disable_held(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
@@ -525,7 +536,7 @@ async fn disable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecyc
 /// installed, or uninstalled already) changes nothing and calls nothing.
 /// Its files stay where they are.
 pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
-    locked(state, &[plugin], uninstall_held(state, plugin)).await
+    purged_if_changed(locked(state, &[plugin], uninstall_held(state, plugin)).await)
 }
 
 async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {

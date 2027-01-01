@@ -613,7 +613,14 @@ pub async fn rebuild_site(
         Some(site) => Some(crate::tenant_scope::of_site(pool, site).await?.tenant),
         None => None,
     };
-    rebuild(pool, name, tenant).await
+    let report = rebuild(pool, name, tenant).await?;
+    // A repair may change any count a page shows (B644): every page of the
+    // site, or of every site.
+    crate::edge_cache::purge_everything_in(tenant.map_or(
+        crate::edge_cache::PurgeScope::Network,
+        crate::edge_cache::PurgeScope::of_tenant,
+    ));
+    Ok(report)
 }
 
 #[cfg(test)]

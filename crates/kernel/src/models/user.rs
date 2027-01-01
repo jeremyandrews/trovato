@@ -872,7 +872,12 @@ impl User {
     /// The name to show a reader for this account: `display_name` (trimmed),
     /// when set, else `name`. Never the identifier: sign in, admin lists and
     /// `/user/<name>` style paths use `name` directly, not this.
+    ///
+    /// The one place a name is resolved for a reader, so the page it is shown
+    /// on records the account's tag (B644), which a change to its name or
+    /// picture purges.
     pub fn shown_name(&self) -> &str {
+        crate::edge_cache::tags::record_user(self.id);
         let trimmed = self.display_name.trim();
         if trimmed.is_empty() {
             &self.name

@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::i18n::UiMessage;
 use crate::models::SiteConfig;
-use crate::models::site_config::{LLMS_TXT_KEY, bump_for_key, purge_for_key};
+use crate::models::site_config::{LLMS_TXT_KEY, bump_for_key};
 use crate::models::tenant::DEFAULT_TENANT_ID;
 // These values reach the headers of the site's mail.
 use crate::services::email::has_control;
@@ -483,7 +483,7 @@ pub async fn save(
 
     for key in &changed {
         bump_for_key(key);
-        purge_for_key(key);
+        crate::models::site_config::purge_for_key_in(key, site);
     }
     state.clear_site_config_caches();
     Ok(changed)

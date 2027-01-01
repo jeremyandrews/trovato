@@ -560,6 +560,8 @@ async fn search_page(
     crate::edge_cache::tags::record_tag(&crate::edge_cache::tags::search_tag(
         crate::tenant_scope::write_tenant(),
     ));
+    // The index is one for every site; its rebuild purges this (B644).
+    crate::edge_cache::tags::record_tag(crate::edge_cache::tags::SEARCH);
 
     // FR-8 Story 3.7 — route result rows through the shared access seam: drop
     // items the viewer cannot see and redact restricted-field snippets.

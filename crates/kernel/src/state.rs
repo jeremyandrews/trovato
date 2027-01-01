@@ -218,6 +218,10 @@ struct AppStateInner {
     /// Prometheus metrics.
     metrics: Arc<Metrics>,
 
+    /// Whether Redis has room for pages (B644): the page cache stores nothing
+    /// at its memory ceiling.
+    page_cache_memory: Arc<crate::cache::page::MemoryGauge>,
+
     /// Rate limiter.
     rate_limiter: Arc<RateLimiter>,
 
@@ -2205,6 +2209,7 @@ impl AppState {
                 cron,
                 timers,
                 metrics,
+                page_cache_memory: Arc::new(crate::cache::page::MemoryGauge::new()),
                 rate_limiter,
                 batch,
                 batch_executor,
@@ -2959,6 +2964,11 @@ impl AppState {
     /// Get the metrics registry.
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
+    }
+
+    /// Whether Redis has room for pages: the page cache's memory ceiling.
+    pub fn page_cache_memory(&self) -> &Arc<crate::cache::page::MemoryGauge> {
+        &self.inner.page_cache_memory
     }
 
     /// Get the rate limiter.
