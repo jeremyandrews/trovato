@@ -497,7 +497,7 @@ pub fn feed_path_conflicts(
 ) -> Vec<String> {
     feed_path_collisions(query_id, display, others)
         .iter()
-        .map(|collision| collision.message(""))
+        .map(FeedPathCollision::message)
         .collect()
 }
 
@@ -535,35 +535,28 @@ pub struct FeedPathCollision<'a> {
 }
 
 impl FeedPathCollision<'_> {
-    /// The refusal, with `place` written after the other gather's name
-    /// (`" on this site"`, `" on site 'x'"`, or empty for a shared gather,
-    /// whose message reads as it always has).
-    pub fn message(&self, place: &str) -> String {
+    /// The refusal, as the form and an import show it.
+    pub fn message(&self) -> String {
         let (path, other) = (&self.path, &self.other.query_id);
         match &self.clash {
             FeedPathClash::SamePath => format!(
-                "Feed path {path} is already the feed path of gather '{other}'{place}. Rename \
+                "Feed path {path} is already the feed path of gather '{other}'. Rename \
                  one of the two."
             ),
             FeedPathClash::SameAtom { atom, theirs } => format!(
-                "Feed path {path} gives the Atom path {atom}, which gather '{other}'{place} \
+                "Feed path {path} gives the Atom path {atom}, which gather '{other}' \
                  already gives from its feed path {theirs}. Rename one of the two paths."
             ),
-            FeedPathClash::Crossed { theirs } if place.is_empty() => format!(
+            FeedPathClash::Crossed { theirs } => format!(
                 "Feed path {path} collides with gather '{other}''s feed path {theirs}. Rename \
                  one of the two."
-            ),
-            FeedPathClash::Crossed { theirs } => format!(
-                "Feed path {path} collides with the feed path {theirs} of gather \
-                 '{other}'{place}. Rename one of the two."
             ),
         }
     }
 }
 
 /// The collisions behind [`feed_path_conflicts`], each once, in the other
-/// gathers' query id order: what a caller that says where each other gather
-/// lives formats itself.
+/// gathers' query id order.
 pub fn feed_path_collisions<'a>(
     query_id: &str,
     display: &QueryDisplay,
@@ -626,6 +619,15 @@ pub fn feed_path_collisions<'a>(
         }
     }
     collisions
+}
+
+/// The paths `query`'s feeds are served at, each with its Atom path: those a
+/// router can serve ([`usable_paths`]).
+pub(crate) fn served_paths(query: &GatherQuery) -> Vec<String> {
+    usable_paths(query, false)
+        .into_iter()
+        .flat_map(|feed| [feed.path.clone(), feed.atom])
+        .collect()
 }
 
 /// Whether two route keys can answer one URL: the same number of segments,
@@ -2330,10 +2332,8 @@ mod tests {
         );
     }
 
-    /// BG55: a message says where the other gather lives, when it is a
-    /// site's own; a shared one reads as before.
     #[test]
-    fn a_collision_message_says_where_the_other_gather_lives() {
+    fn a_collision_message_names_the_other_gather_and_the_paths() {
         let own = query("own", "Own", Some(feed("/own/feed")));
         let display = |f: GatherFeed| QueryDisplay {
             feed: Some(f),
@@ -2342,20 +2342,13 @@ mod tests {
         let same = feed_path_collisions("mine", &display(feed("/own/feed")), [&own]);
         assert_eq!(same.len(), 1, "{same:?}");
         assert_eq!(
-            same[0].message(""),
+            same[0].message(),
             "Feed path /own/feed is already the feed path of gather 'own'. Rename one of the two."
-        );
-        assert_eq!(
-            same[0].message(" on this site"),
-            "Feed path /own/feed is already the feed path of gather 'own' on this site. Rename \
-             one of the two."
         );
         let atom = feed_path_collisions("mine", &display(feed("/own/feed.xml")), [&own]);
         assert_eq!(atom.len(), 1, "{atom:?}");
         assert!(
-            atom[0]
-                .message(" on site 'one'")
-                .contains("gather 'own' on site 'one' already gives"),
+            atom[0].message().contains("gather 'own' already gives"),
             "{atom:?}"
         );
         let crossed = FeedPathCollision {
@@ -2366,13 +2359,8 @@ mod tests {
             },
         };
         assert_eq!(
-            crossed.message(""),
+            crossed.message(),
             "Feed path /x collides with gather 'own''s feed path /own/feed. Rename one of the two."
-        );
-        assert_eq!(
-            crossed.message(" on site 'one'"),
-            "Feed path /x collides with the feed path /own/feed of gather 'own' on site 'one'. \
-             Rename one of the two."
         );
         let feedless = QueryDisplay::default();
         assert!(feed_path_collisions("mine", &feedless, [&own]).is_empty());

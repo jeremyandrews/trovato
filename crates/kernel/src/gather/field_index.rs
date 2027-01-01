@@ -83,11 +83,11 @@ pub fn has_own_setting(def: &FieldDefinition) -> bool {
         .is_some()
 }
 
-/// Every `(item type, field)` a registered gather filters or sorts on,
+/// Every `(item type, field)` a gather of any site filters or sorts on,
 /// including exposed and contextual filters and filter groups.
 pub fn fields_used_by_gathers(gather: &GatherService) -> HashSet<(String, String)> {
     let mut used = HashSet::new();
-    for query in gather.list_queries() {
+    for query in gather.every_query() {
         let def = &query.definition;
         let Some(item_type) = def.item_type.as_deref() else {
             continue;

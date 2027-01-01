@@ -1453,6 +1453,17 @@ impl AppState {
             Some(ai_providers.clone()),
             metrics.clone(),
         );
+        // Once, at the first start after the upgrade to it: which gathers are the
+        // catalogue's, and which every site has of its own from now on (hosted
+        // tenancy part S7). Before they are loaded and any request is answered.
+        if writes {
+            let behind = crate::plugin::migration::with_pending(&db, discovered)
+                .await
+                .context("failed to read which plugins are behind")?;
+            crate::services::catalogue_split::gathers(&db, &behind)
+                .await
+                .context("failed to give every site its own gathers")?;
+        }
         gather
             .load_queries()
             .await
@@ -2443,6 +2454,14 @@ impl AppState {
                 let reloaded = self.content_types().reload_site(tenant).await;
                 if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload a site's content types after a bump");
+                }
+                self.reconcile_field_indexes();
+                reloaded.is_ok()
+            }
+            Invalidation::Tenant(CacheKind::Gather, tenant) => {
+                let reloaded = self.gather().reload_site(tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's gathers after a bump");
                 }
                 self.reconcile_field_indexes();
                 reloaded.is_ok()

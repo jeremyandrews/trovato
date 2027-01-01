@@ -3458,7 +3458,10 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 .context("failed to load the text formats")?;
             use services::site_templates::{Adopted, TemplateKind};
             let is_type = kind == TemplateKind::ItemType.as_str();
-            let (parts, caches): (&str, &[CacheKind]) = if is_type {
+            let is_gather = kind == TemplateKind::Gather.as_str();
+            let (parts, caches): (&str, &[CacheKind]) = if is_gather {
+                ("addresses", &[CacheKind::Gather])
+            } else if is_type {
                 (
                     "fields",
                     &[
@@ -3475,7 +3478,7 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 Adopted::Copied { holds } => {
                     println!(
                         "{machine_name} now has its own copy of the network's {kind} {id:?}{}",
-                        if is_type {
+                        if is_type || is_gather {
                             "."
                         } else {
                             ", given to nobody until its owner gives it."
@@ -3483,6 +3486,10 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     );
                     println!("{parts}: {}", listed(&holds));
                     println!("{}", bump_from_cli(&config, caches).await);
+                    if is_gather {
+                        // An address of it may have been another page's.
+                        purge_edge_from_cli(&config).await?;
+                    }
                 }
                 Adopted::Unchanged => {
                     println!(
