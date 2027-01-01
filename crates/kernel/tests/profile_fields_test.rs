@@ -48,6 +48,44 @@ async fn listing(site: &ProfileSite, people: &[&Person], filter: Option<Value>) 
     id
 }
 
+/// A field that says it refers to profiles suggests none: a profile has no title to be
+/// found by, and whether there is one is not told.
+#[test]
+fn no_profile_is_suggested_to_a_field_that_refers_to_items() {
+    run_test(async {
+        let site = ProfileSite::new("pdsuggest").await;
+        let ada = site.person("pdsuggest").await;
+        site.add_field("field_friend", "public").await;
+        let friend = json!({ "field_type": { "RecordReference": "profile" } });
+        site.redefine("field_friend", friend).await;
+        let boss = site.owner().await;
+        let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(ada.profile)
+            .fetch_one(&site.app.db)
+            .await
+            .unwrap();
+        for (who, cookies) in [
+            ("a visitor", ""),
+            ("Ada", &ada.cookies),
+            ("the owner", &boss.cookies),
+        ] {
+            for asked in [title.as_str(), ada.name.as_str(), TOWN] {
+                for field in ["", "&item_type=profile&field=field_friend"] {
+                    let path = format!(
+                        "/api/v1/items/autocomplete?type=profile&q={}{field}",
+                        urlencoding::encode(asked)
+                    );
+                    let (status, _, body) = site.get(cookies, &path).await;
+                    assert_eq!(status, StatusCode::OK, "{who}: {body}");
+                    let found: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(found["data"], json!([]), "{who}: {asked}{field}");
+                    assert_eq!(found["total"], json!(0), "{who}: {asked}{field}");
+                }
+            }
+        }
+    });
+}
+
 /// A file named in the text of a profile opens for whoever added it and for who manages
 /// media, and for nobody else, whoever sees the text: what `docs/admin/field-rules.md`
 /// says of it, until files have a rule for profiles.

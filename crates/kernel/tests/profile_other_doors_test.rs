@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Three ways to somebody else's profile beside its own page and form: the form of their
-//! account, the suggestions of a field that refers to items, and a save that brings a
-//! picture with it (BG11 part 14).
+//! Two ways to somebody else's profile beside its own page and form: the form of their
+//! account, and a save that brings a picture with it (BG11 part 14). That no field is
+//! suggested one is in `profile_fields_test`.
 //!
 //! Requires Postgres and Redis.
 
@@ -27,7 +27,7 @@ use waits::{backend, waits_for};
 #[test]
 fn the_form_of_an_account_leaves_its_profile_alone() {
     run_test(async {
-        let site = ProfileSite::new("pdadmin").await;
+        let site = ProfileSite::shared("pdadmin").await;
         let ada = site.person("pdadmin").await;
         let before = site.stored(&ada).await;
         let boss = site.owner().await;
@@ -54,44 +54,6 @@ fn the_form_of_an_account_leaves_its_profile_alone() {
             .unwrap();
         assert_eq!(name, "Ada L.");
         assert_eq!(site.stored(&ada).await, before);
-    });
-}
-
-/// A field that says it refers to profiles suggests none: a profile has no title to be
-/// found by, and whether there is one is not told.
-#[test]
-fn no_profile_is_suggested_to_a_field_that_refers_to_items() {
-    run_test(async {
-        let site = ProfileSite::new("pdsuggest").await;
-        let ada = site.person("pdsuggest").await;
-        site.add_field("field_friend", "public").await;
-        let friend = json!({ "field_type": { "RecordReference": "profile" } });
-        site.redefine("field_friend", friend).await;
-        let boss = site.owner().await;
-        let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
-            .bind(ada.profile)
-            .fetch_one(&site.app.db)
-            .await
-            .unwrap();
-        for (who, cookies) in [
-            ("a visitor", ""),
-            ("Ada", &ada.cookies),
-            ("the owner", &boss.cookies),
-        ] {
-            for asked in [title.as_str(), ada.name.as_str(), profile_site::TOWN] {
-                for field in ["", "&item_type=profile&field=field_friend"] {
-                    let path = format!(
-                        "/api/v1/items/autocomplete?type=profile&q={}{field}",
-                        urlencoding::encode(asked)
-                    );
-                    let (status, _, body) = site.get(cookies, &path).await;
-                    assert_eq!(status, StatusCode::OK, "{who}: {body}");
-                    let found: Value = serde_json::from_str(&body).unwrap();
-                    assert_eq!(found["data"], json!([]), "{who}: {asked}{field}");
-                    assert_eq!(found["total"], json!(0), "{who}: {asked}{field}");
-                }
-            }
-        }
     });
 }
 

@@ -11,7 +11,7 @@ use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::{CreateUser, UpdateItem};
 use trovato_kernel::services::tenant_service;
 use trovato_kernel::tap::UserContext;
-use trovato_kernel_test_common::own_site::OwnSite;
+use trovato_kernel_test_common::own_site::{self, OwnSite};
 use trovato_kernel_test_common::{TestApp, migrated_db};
 use uuid::Uuid;
 
@@ -131,6 +131,26 @@ impl ProfileSite {
         Self::on(app, label).await
     }
 
+    /// The same as [`Self::new`] on the database the suite shares, which is there
+    /// already: for a test that asks no page of somebody else's profile as a visitor or
+    /// a member, who may read none there. A viewer a test hands to a service holds what
+    /// the test gives them.
+    pub async fn shared(label: &str) -> Self {
+        let site = Self::shared_plain(label).await;
+        for (name, visibility) in FIELDS {
+            site.add_field(name, visibility).await;
+        }
+        site
+    }
+
+    /// [`Self::shared`] with the profile type as shipped.
+    pub async fn shared_plain(label: &str) -> Self {
+        Self {
+            app: own_site::host_app(),
+            site: own_site::own_site(label).await,
+        }
+    }
+
     /// The same where nobody but who administers accounts may read profiles.
     pub async fn shut(label: &str) -> Self {
         let site = Self::on(own_app(Vec::new()).await, label).await;
@@ -244,6 +264,23 @@ impl ProfileSite {
             name,
             cookies,
         }
+    }
+
+    /// Let every member of this site, and of no other, do what `permissions` name.
+    pub async fn members_may(&self, permissions: &[&str]) {
+        let given = sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, p FROM roles r, unnest($2::text[]) p \
+             WHERE r.tenant_id = $1 AND r.machine_name = 'authenticated' \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(self.site.tenant)
+        .bind(permissions)
+        .execute(&self.app.db)
+        .await
+        .unwrap();
+        assert_eq!(given.rows_affected(), permissions.len() as u64);
+        self.app.state.permissions().invalidate_all();
     }
 
     /// The owner of the site, who administers it, signed in.

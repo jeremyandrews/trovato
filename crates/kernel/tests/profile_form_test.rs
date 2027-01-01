@@ -22,7 +22,7 @@ use uuid::Uuid;
 #[test]
 fn the_form_holds_the_account_and_the_profile() {
     run_test(async {
-        let site = ProfileSite::new("pform").await;
+        let site = ProfileSite::shared("pform").await;
         let ada = site.person("pform").await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         for (name, value) in [
@@ -53,7 +53,7 @@ fn the_form_holds_the_account_and_the_profile() {
 #[test]
 fn one_save_writes_the_account_and_the_profile() {
     run_test(async {
-        let site = ProfileSite::new("pfsave").await;
+        let site = ProfileSite::shared("pfsave").await;
         let ada = site.person("pfsave").await;
         // What the type no longer has a field for is the person's still.
         sqlx::query("UPDATE item SET fields = fields || '{\"field_old\": \"kept\"}' WHERE id = $1")
@@ -105,7 +105,7 @@ fn one_save_writes_the_account_and_the_profile() {
 #[test]
 fn a_save_leaves_alone_what_the_form_did_not_show() {
     run_test(async {
-        let site = ProfileSite::new("pfopen").await;
+        let site = ProfileSite::shared("pfopen").await;
         let ada = site.person("pfopen").await;
         let types = site.app.state.content_types();
         site.within(types.set_field_setting(
@@ -138,7 +138,7 @@ fn a_save_leaves_alone_what_the_form_did_not_show() {
 #[test]
 fn a_field_cannot_take_the_name_of_the_forms_own() {
     run_test(async {
-        let site = ProfileSite::plain("pfname").await;
+        let site = ProfileSite::shared_plain("pfname").await;
         let types = site.app.state.content_types();
         for name in [
             "name",
@@ -164,7 +164,7 @@ fn a_field_cannot_take_the_name_of_the_forms_own() {
 #[test]
 fn a_field_of_several_values_takes_one_more() {
     run_test(async {
-        let site = ProfileSite::new("pfmany").await;
+        let site = ProfileSite::shared("pfmany").await;
         let types = site.app.state.content_types();
         site.within(types.add_field("profile", "field_langs", "Languages", "text"))
             .await
@@ -309,7 +309,7 @@ fn a_save_of_both_is_told_once() {
 #[test]
 fn what_is_not_posted_of_the_profile_stays_as_it_is() {
     run_test(async {
-        let site = ProfileSite::new("pfpart").await;
+        let site = ProfileSite::shared("pfpart").await;
         site.add_field("field_langs", "private").await;
         site.redefine("field_langs", json!({ "cardinality": -1 }))
             .await;
@@ -387,7 +387,7 @@ fn what_is_not_posted_of_the_profile_stays_as_it_is() {
 #[test]
 fn two_saves_at_once_of_two_fields_keep_both() {
     run_test(async {
-        let site = ProfileSite::new("pftwo").await;
+        let site = ProfileSite::shared("pftwo").await;
         let ada = site.person("pftwo").await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         let db = &site.app.db;
@@ -457,7 +457,7 @@ fn two_saves_at_once_of_two_fields_keep_both() {
 #[test]
 fn a_part_that_is_not_posted_stays_as_it_is() {
     run_test(async {
-        let site = ProfileSite::new("pfbits").await;
+        let site = ProfileSite::shared("pfbits").await;
         for (name, kind) in [
             ("field_site", "Link"),
             ("field_when", "DateTime"),
@@ -594,7 +594,7 @@ fn a_part_a_plugin_declares_stays_when_it_is_not_posted() {
 #[test]
 fn a_form_from_before_the_profile_was_on_it_leaves_it() {
     run_test(async {
-        let site = ProfileSite::new("pfold").await;
+        let site = ProfileSite::shared("pfold").await;
         let ada = site.person("pfold").await;
         let before = site.stored(&ada).await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;

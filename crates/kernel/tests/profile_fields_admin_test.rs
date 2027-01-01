@@ -131,7 +131,7 @@ fn a_site_sets_who_sees_a_field_on_its_form() {
 #[test]
 fn the_kernels_own_fields_offer_no_choice() {
     run_test(async {
-        let site = ProfileSite::plain("pfown").await;
+        let site = ProfileSite::shared_plain("pfown").await;
         let owner = site.owner().await;
         let at = edit("notify_email");
         let (status, _, html) = site.get(&owner.cookies, &at).await;
@@ -301,7 +301,7 @@ fn a_file_carries_a_fields_visibility_to_another_site() {
 #[test]
 fn a_unique_field_gets_no_limit_on_who_views_it() {
     run_test(async {
-        let site = ProfileSite::new("pflimit").await;
+        let site = ProfileSite::shared("pflimit").await;
         let owner = site.owner().await;
         let types = site.app.state.content_types();
         site.show_to("field_town", json!("public")).await.unwrap();
@@ -368,7 +368,7 @@ fn a_unique_field_gets_no_limit_on_who_views_it() {
 #[test]
 fn a_profile_takes_no_new_field_with_a_file() {
     run_test(async {
-        let site = ProfileSite::new("pffile").await;
+        let site = ProfileSite::shared("pffile").await;
         let types = site.app.state.content_types();
         let owner = site.owner().await;
         let why = |said: &str| said.contains("profile") && said.contains("picture or file");
@@ -482,7 +482,7 @@ fn with_unique(file: &mut serde_yml::Value, field: &str, to: Option<serde_yml::V
 #[test]
 fn a_closed_field_cannot_be_unique() {
     run_test(async {
-        let site = ProfileSite::new("pfuni").await;
+        let site = ProfileSite::shared("pfuni").await;
         let types = site.app.state.content_types();
         let rule = |on: Value| json!({ "unique": on });
         let set = async |name: &str, setting: &str, to: Value| {
@@ -630,7 +630,7 @@ fn a_profile_is_never_moderated() {
     const EDIT: &str = "/admin/structure/types/profile/edit";
     const TYPE_FORM: &str = "content_type_form";
     run_test(async {
-        let site = ProfileSite::new("pfmod").await;
+        let site = ProfileSite::shared("pfmod").await;
         let types = site.app.state.content_types();
         let owner = site.owner().await;
         let why = |said: &str| said.contains("profile") && said.contains("moderated");

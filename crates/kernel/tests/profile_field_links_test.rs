@@ -50,7 +50,7 @@ fn link(name: &str, many: i64, shown: &str) -> Value {
 
 impl World {
     async fn new(label: &str) -> Self {
-        let site = ProfileSite::plain(label).await;
+        let site = ProfileSite::shared_plain(label).await;
         for (name, many) in [("field_site", 1), ("field_sites", -1), ("field_topics", -1)] {
             site.add_field(name, "public").await;
             if name != "field_topics" {
@@ -806,7 +806,7 @@ fn what_is_left_of_a_deleted_field_is_shown_to_nobody() {
         let other = json!({ "field_gone": "mmmm", "field_ref": world.secret("mmmm") });
         world.stores(&world.bert, other).await;
         // Another site has a field of the name still, for its own people alone.
-        let elsewhere = ProfileSite::plain("pflhas").await;
+        let elsewhere = ProfileSite::shared_plain("pflhas").await;
         elsewhere.add_field("field_gone", "public").await;
         let says = |text: &str| text.contains(GONE) || text.contains(LOST);
         let gather = site.app.state.gather();

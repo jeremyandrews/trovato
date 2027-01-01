@@ -22,7 +22,7 @@ use uuid::Uuid;
 #[test]
 fn a_refused_form_shows_the_boxes_as_they_were_ticked() {
     run_test(async {
-        let site = ProfileSite::new("pftick").await;
+        let site = ProfileSite::shared("pftick").await;
         site.add_field("field_days", "private").await;
         site.redefine(
             "field_days",
@@ -69,7 +69,7 @@ fn a_refused_form_shows_the_boxes_as_they_were_ticked() {
 #[test]
 fn a_refused_field_value_changes_nothing_and_loses_nothing_typed() {
     run_test(async {
-        let site = ProfileSite::new("pfbad").await;
+        let site = ProfileSite::shared("pfbad").await;
         let ada = site.person("pfbad").await;
         let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
         let html = save(
@@ -121,7 +121,7 @@ fn a_refused_field_value_changes_nothing_and_loses_nothing_typed() {
 #[test]
 fn a_refused_account_value_changes_nothing_and_loses_nothing_typed() {
     run_test(async {
-        let site = ProfileSite::new("pfacc").await;
+        let site = ProfileSite::shared("pfacc").await;
         let ada = site.person("pfacc").await;
         let bert = site.newcomer("pfacc").await;
         let (before, stored) = (account(&site, &ada).await, site.stored(&ada).await);
@@ -158,7 +158,7 @@ fn a_refused_account_value_changes_nothing_and_loses_nothing_typed() {
 #[test]
 fn a_value_refused_by_the_save_leaves_the_account_as_it_was() {
     run_test(async {
-        let site = ProfileSite::new("pfuniq").await;
+        let site = ProfileSite::shared("pfuniq").await;
         site.add_field("field_badge", "public").await;
         let types = site.app.state.content_types();
         site.within(types.set_field_setting(
@@ -236,7 +236,7 @@ const NOTIFICATIONS: &str =
 #[test]
 fn the_form_says_who_sees_each_field() {
     run_test(async {
-        let site = ProfileSite::new("pfsays").await;
+        let site = ProfileSite::shared("pfsays").await;
         // One that a site had before the profile stopped taking new ones.
         site.add_field("field_photo", "private").await;
         site.redefine("field_photo", json!({ "field_type": "Media" }))
@@ -320,7 +320,7 @@ fn the_form_says_who_sees_each_field() {
 #[test]
 fn a_limited_field_says_who_sees_it_at_most() {
     run_test(async {
-        let site = ProfileSite::new("pfmost").await;
+        let site = ProfileSite::shared("pfmost").await;
         let types = site.app.state.content_types();
         for name in ["field_town", "field_phone", "field_diary"] {
             let limit = json!({ "view": true });
@@ -330,17 +330,9 @@ fn a_limited_field_says_who_sees_it_at_most() {
         }
         let ada = site.person("pfmost").await;
         // Who may see a limited field is given by its own permission.
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id, permission) \
-             SELECT r.id, 'view field profile ' || f FROM roles r, \
-               unnest(ARRAY['field_town', 'field_phone', 'field_diary']) f \
-             WHERE r.machine_name = 'authenticated' \
-             ON CONFLICT DO NOTHING",
-        )
-        .execute(&site.app.db)
-        .await
-        .unwrap();
-        site.app.state.permissions().invalidate_all();
+        let sees = ["field_town", "field_phone", "field_diary"]
+            .map(|name| format!("view field profile {name}"));
+        site.members_may(&sees.each_ref().map(String::as_str)).await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         for (name, says) in [
             (
@@ -363,7 +355,7 @@ fn a_limited_field_says_who_sees_it_at_most() {
 #[test]
 fn a_refused_group_says_who_sees_it_beside_its_error() {
     run_test(async {
-        let site = ProfileSite::new("pfgroup").await;
+        let site = ProfileSite::shared("pfgroup").await;
         for (name, kind, settings) in [
             (
                 "field_days",
@@ -428,7 +420,7 @@ fn a_refused_group_says_who_sees_it_beside_its_error() {
 #[test]
 fn a_field_of_sections_nobody_filled_in_stops_no_other_change() {
     run_test(async {
-        let site = ProfileSite::new("pfsect").await;
+        let site = ProfileSite::shared("pfsect").await;
         site.add_field("field_runs", "private").await;
         site.redefine(
             "field_runs",
@@ -479,7 +471,7 @@ fn a_field_of_sections_nobody_filled_in_stops_no_other_change() {
 #[test]
 fn a_required_field_never_filled_in_stops_no_other_change() {
     run_test(async {
-        let site = ProfileSite::new("pfreq").await;
+        let site = ProfileSite::shared("pfreq").await;
         site.add_field("field_langs", "private").await;
         site.redefine(
             "field_langs",
@@ -530,7 +522,7 @@ fn a_required_field_never_filled_in_stops_no_other_change() {
 #[test]
 fn a_required_field_never_filled_in_does_not_stop_a_new_password() {
     run_test(async {
-        let site = ProfileSite::new("pfpass").await;
+        let site = ProfileSite::shared("pfpass").await;
         site.redefine("field_town", json!({ "required": true }))
             .await;
         let bert = site.newcomer("pfpass").await;
@@ -566,7 +558,7 @@ fn a_required_field_never_filled_in_does_not_stop_a_new_password() {
 #[test]
 fn a_refused_form_leaves_a_place_after_the_last_value_typed() {
     run_test(async {
-        let site = ProfileSite::new("pfplace").await;
+        let site = ProfileSite::shared("pfplace").await;
         site.add_field("field_langs", "private").await;
         site.redefine("field_langs", json!({ "cardinality": -1 }))
             .await;
@@ -590,7 +582,7 @@ fn a_refused_form_leaves_a_place_after_the_last_value_typed() {
 #[test]
 fn a_form_shown_again_opens_the_fields_a_stored_value_opens() {
     run_test(async {
-        let site = ProfileSite::new("pfexpired").await;
+        let site = ProfileSite::shared("pfexpired").await;
         site.add_field("field_runs", "private").await;
         site.redefine("field_runs", json!({ "field_type": "Boolean" }))
             .await;
@@ -646,35 +638,17 @@ fn a_form_shown_again_opens_the_fields_a_stored_value_opens() {
 #[test]
 fn an_old_media_field_is_a_list_to_choose_from() {
     run_test(async {
-        let site = ProfileSite::new("pfphoto").await;
+        let site = ProfileSite::shared("pfphoto").await;
         site.add_field("field_photo", "private").await;
         site.redefine("field_photo", json!({ "field_type": "Media" }))
             .await;
         let ada = site.person("pfphoto").await;
         let other = site.person("pfphotob").await;
-        sqlx::query(
-            "INSERT INTO item_type (type, label, plugin, kind) \
-             VALUES ('pfphoto', 'Photo', 'core', 'media')",
-        )
-        .execute(&site.app.db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) \
-             SELECT $1, type, label, plugin, settings, kind FROM item_type WHERE type = 'pfphoto'",
-        )
-        .bind(site.site.tenant)
-        .execute(&site.app.db)
-        .await
-        .unwrap();
-        let types = site.app.state.content_types();
-        let read = types.reload_site(site.site.tenant);
-        site.within(read).await.unwrap();
         let picture = async |title: &str, by: Uuid| -> Uuid {
             sqlx::query_scalar(
                 "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, \
                                    fields, item_group_id, stage_id, tenant_id) \
-                 SELECT i, 'pfphoto', 5, $1, $2, 1, 1, 1, '{\"decorative\": true}', i, $3, $4 \
+                 SELECT i, 'image', 5, $1, $2, 1, 1, 1, '{\"decorative\": true}', i, $3, $4 \
                  FROM gen_random_uuid() i RETURNING id",
             )
             .bind(title)

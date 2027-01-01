@@ -68,17 +68,9 @@ async fn hold(site: &ProfileSite, person: &Person, fields: Value) {
         .await;
 }
 
-/// Let every member lay out a page, on each site of this process.
+/// Let every member of `site` lay out a page.
 async fn may_lay_out_pages(site: &ProfileSite) {
-    sqlx::query(
-        "INSERT INTO role_permissions (role_id, permission) \
-         SELECT id, 'use page builder' FROM roles \
-         WHERE machine_name = 'authenticated' ON CONFLICT DO NOTHING",
-    )
-    .execute(&site.app.db)
-    .await
-    .unwrap();
-    site.app.state.permissions().invalidate_all();
+    site.members_may(&["use page builder"]).await;
 }
 
 async fn display_name(site: &ProfileSite, person: &Person) -> String {
@@ -92,7 +84,7 @@ async fn display_name(site: &ProfileSite, person: &Person) -> String {
 #[test]
 fn a_form_left_open_puts_no_old_value_back() {
     run_test(async {
-        let site = ProfileSite::new("pftabs").await;
+        let site = ProfileSite::shared("pftabs").await;
         let ada = site.person("pftabs").await;
         let (one, two, three) = (
             tab(&site, &ada).await,
@@ -125,7 +117,7 @@ fn a_form_left_open_puts_no_old_value_back() {
 #[test]
 fn a_corrected_form_saves_everything_that_was_typed() {
     run_test(async {
-        let site = ProfileSite::new("pfagain").await;
+        let site = ProfileSite::shared("pfagain").await;
         let ada = site.person("pfagain").await;
         let (one, two) = (tab(&site, &ada).await, tab(&site, &ada).await);
         let html = post(&site, &ada, &two, &[("field_phone", Some("555-0100"))]).await;
@@ -163,7 +155,7 @@ fn a_corrected_form_saves_everything_that_was_typed() {
 #[test]
 fn a_form_that_does_not_say_what_it_showed_is_read_as_before() {
     run_test(async {
-        let site = ProfileSite::new("pfbefore").await;
+        let site = ProfileSite::shared("pfbefore").await;
         let ada = site.person("pfbefore").await;
         let html = tab(&site, &ada).await;
         let form = common::form_in(&html, FORM).unwrap();
@@ -194,7 +186,7 @@ fn a_form_that_does_not_say_what_it_showed_is_read_as_before() {
 #[test]
 fn no_kind_of_field_is_put_back() {
     run_test(async {
-        let site = ProfileSite::new("pfkinds").await;
+        let site = ProfileSite::shared("pfkinds").await;
         let choices = json!({ "visibility": "private", "allowed_values": [
             { "key": "mon", "label": "Monday" }, { "key": "tue", "label": "Tuesday" },
             { "key": "wed", "label": "Wednesday" }] });
@@ -326,7 +318,7 @@ fn no_kind_of_field_is_put_back() {
 #[test]
 fn a_value_in_an_old_shape_stays_when_nobody_touched_it() {
     run_test(async {
-        let site = ProfileSite::new("pfshape").await;
+        let site = ProfileSite::shared("pfshape").await;
         for (name, kind) in [("field_site", "Link"), ("field_when", "DateTime")] {
             site.add_field(name, "private").await;
             site.redefine(name, json!({ "field_type": kind, "required": true }))
@@ -362,7 +354,7 @@ fn a_value_in_an_old_shape_stays_when_nobody_touched_it() {
 #[test]
 fn a_field_that_opens_meanwhile_is_shown_again_as_it_is_stored() {
     run_test(async {
-        let site = ProfileSite::new("pfopens").await;
+        let site = ProfileSite::shared("pfopens").await;
         let days = json!({ "allowed_values": [{ "key": "mon", "label": "Monday" },
             { "key": "tue", "label": "Tuesday" }] });
         let kinds = [
@@ -419,7 +411,7 @@ fn a_field_that_opens_meanwhile_is_shown_again_as_it_is_stored() {
 #[test]
 fn a_value_its_input_cannot_hold_is_no_change() {
     run_test(async {
-        let site = ProfileSite::new("pfinput").await;
+        let site = ProfileSite::shared("pfinput").await;
         let when =
             |value: &str, utc: &str| json!({ "value": value, "zone": "Europe/Rome", "utc": utc });
         let kinds = [
@@ -492,7 +484,7 @@ fn a_value_its_input_cannot_hold_is_no_change() {
 #[test]
 fn the_settings_of_a_page_without_content_are_saved() {
     run_test(async {
-        let site = ProfileSite::new("pfroot").await;
+        let site = ProfileSite::shared("pfroot").await;
         site.add_field("field_layout", "private").await;
         site.redefine("field_layout", json!({ "field_type": "PageBuilder" }))
             .await;
@@ -518,7 +510,7 @@ fn the_settings_of_a_page_without_content_are_saved() {
 #[test]
 fn a_field_shown_on_a_condition_is_saved_as_the_form_had_it() {
     run_test(async {
-        let site = ProfileSite::new("pfcond").await;
+        let site = ProfileSite::shared("pfcond").await;
         site.redefine(
             "field_phone",
             json!({ "settings": { "visibility": "members",
@@ -541,7 +533,7 @@ fn a_field_shown_on_a_condition_is_saved_as_the_form_had_it() {
 #[test]
 fn emptying_a_field_that_was_closed_meanwhile_is_refused() {
     run_test(async {
-        let site = ProfileSite::new("pfclosed").await;
+        let site = ProfileSite::shared("pfclosed").await;
         site.add_field("field_shoes", "public").await;
         let ada = site.person("pfclosed").await;
         hold(&site, &ada, json!({ "field_shoes": 42 })).await;

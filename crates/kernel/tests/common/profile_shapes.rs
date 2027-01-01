@@ -573,26 +573,23 @@ fn shows(shape: &Shape) -> bool {
     shape.reaches.is_none() && every_kind && named.is_none_or(|name| COMMON.contains(&name))
 }
 
-/// The [`answer`] of each of `shapes` to a reader of profiles, and to who
-/// administers accounts, for those that show that the shapes do read the fields
-/// ([`shows`]).
-async fn answers(
-    app: &TestApp,
-    shapes: &[Shape],
-    places: &[&str],
-    reader: &UserContext,
-    manager: &UserContext,
-) -> Vec<(Result<Value, String>, Option<Value>)> {
-    let mut all = Vec::new();
-    for shape in shapes {
-        let read = answer(app, shape, reader).await;
-        let control = match places.contains(&shape.place) && shows(shape) {
-            true => answer(app, shape, manager).await.ok(),
-            false => None,
-        };
-        all.push((read, control));
-    }
-    all
+/// What `ask` is answered of each of `all`, in their order. Four at a time: there are
+/// thousands, and beside the other tests more of them wait for a connection until they
+/// give up.
+async fn each<S, A>(all: &[S], ask: impl AsyncFn(&S) -> A) -> Vec<A> {
+    let next = std::cell::Cell::new(0);
+    let some = async || {
+        let mut answered = Vec::new();
+        while let Some(one) = all.get(next.replace(next.get() + 1)) {
+            let at = next.get() - 1;
+            answered.push((at, ask(one).await));
+        }
+        answered
+    };
+    let (a, b, c, d) = tokio::join!(some(), some(), some(), some());
+    let mut answered: Vec<_> = [a, b, c, d].into_iter().flatten().collect();
+    answered.sort_by_key(|(at, _)| *at);
+    answered.into_iter().map(|(_, answer)| answer).collect()
 }
 
 /// The options `viewer` is offered of a filter on each field, drawn from the
@@ -751,11 +748,8 @@ async fn seen_to_read(
     let mut given = Vec::new();
     for state in &states[..2] {
         hide(&app.db, pages, state).await;
-        let mut answers = Vec::new();
-        for shape in &asked {
-            answers.push(answer(app, shape, viewer).await.ok());
-        }
-        given.push(answers);
+        let read = async |shape: &&Shape| answer(app, shape, viewer).await.ok();
+        given.push(each(&asked, read).await);
     }
     let mut ways: BTreeMap<&str, bool> = BTreeMap::new();
     for (i, shape) in asked.iter().enumerate() {
@@ -884,23 +878,15 @@ pub fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static s
             // The options are kept for a while, and a kept one tells nothing.
             app.state.gather().refresh_local().await.unwrap();
             on(tenant, async {
-                // Two at a time: there are thousands, and beside the other tests more
-                // of them wait for a connection until they give up.
-                let part = |n: usize| {
-                    let size = shapes.len().div_ceil(2);
-                    let shapes = &shapes[(n * size).min(shapes.len())..];
-                    answers(
-                        app,
-                        &shapes[..size.min(shapes.len())],
-                        places,
-                        &reader,
-                        &manager,
-                    )
-                };
-                let (a, b) = tokio::join!(part(0), part(1));
-                let (answers, controls) = [a, b].into_iter().flatten().unzip();
-                seen.push(answers);
-                managed.push(controls);
+                seen.push(each(&shapes, async |shape| answer(app, shape, &reader).await).await);
+                // Who administers accounts is asked those that show that the shapes do
+                // read the fields.
+                let control =
+                    async |shape: &Shape| match places.contains(&shape.place) && shows(shape) {
+                        true => answer(app, shape, &manager).await.ok(),
+                        false => None,
+                    };
+                managed.push(each(&shapes, control).await);
                 offered.push(options(app, &reader).await);
                 managed_offers.push(options(app, &manager).await);
             })
@@ -1111,20 +1097,8 @@ pub fn say_to_whom_it_is_shown(make: fn(Uuid, &mut Vec<Shape>)) {
             hide(&app.db, &changing, &fields).await;
             let mut of_state = Vec::new();
             for (_, viewer, _) in &viewers {
-                let run = async {
-                    let (one, two) = shapes.split_at(shapes.len() / 2);
-                    let part = async |shapes: &[(&str, Shape)]| {
-                        let mut all = Vec::new();
-                        for (_, shape) in shapes {
-                            all.push(answer(app, shape, viewer).await);
-                        }
-                        all
-                    };
-                    let (mut a, b) = tokio::join!(part(one), part(two));
-                    a.extend(b);
-                    a
-                };
-                of_state.push(on(tenant, run).await);
+                let read = async |(_, shape): &(&str, Shape)| answer(app, shape, viewer).await;
+                of_state.push(on(tenant, each(&shapes, read)).await);
             }
             answers.push(of_state);
         }

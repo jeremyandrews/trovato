@@ -29,7 +29,7 @@ struct World {
 
 impl World {
     async fn new(label: &str) -> Self {
-        let site = ProfileSite::new(label).await;
+        let site = ProfileSite::shared(label).await;
         let mut people = Vec::new();
         for letter in ["a", "b", "c"] {
             let person = site.newcomer(label).await;
