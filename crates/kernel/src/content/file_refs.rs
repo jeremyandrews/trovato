@@ -297,13 +297,16 @@ pub(crate) async fn load_type_checks(
         ));
     };
     let media = media.map(crate::content::media::settings_or_empty);
-    let definitions: Vec<FieldDefinition> = match fields {
+    let mut definitions: Vec<FieldDefinition> = match fields {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()
             .filter_map(|d| serde_json::from_value(d).ok())
             .collect(),
         _ => Vec::new(),
     };
+    if kind == crate::content::kind::MENU_LINK_KIND {
+        super::menu_link_kind::take_menu_addresses(&mut definitions);
+    }
     let mut settings = serde_json::Map::new();
     if let Some(rules) = rules {
         settings.insert("rules".to_string(), rules);

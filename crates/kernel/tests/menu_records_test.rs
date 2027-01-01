@@ -47,7 +47,7 @@ const TYPE_FORM: &str = "content_type_form";
 const MIGRATION: &str = "_menu_records.sql";
 
 /// Paths a menu link may have.
-const ACCEPTED: [&str; 7] = [
+const ACCEPTED: [&str; 10] = [
     "/about",
     "/search?q=a#top",
     "https://example.com/",
@@ -55,10 +55,13 @@ const ACCEPTED: [&str; 7] = [
     "HTTPS://Example.com",
     "https://example.com/caf%C3%A9",
     "mailto:hello@example.com",
+    "tel:+3905512345",
+    "tel:(055)12.345-6",
+    "TEL:112;ext=9",
 ];
 
 /// Paths no menu link may have.
-const REFUSED: [&str; 22] = [
+const REFUSED: [&str; 24] = [
     "",
     "about",
     "//example.com/",
@@ -80,7 +83,9 @@ const REFUSED: [&str; 22] = [
     "data:text/html,x",
     "vbscript:x",
     "ftp://example.com/",
-    "tel:+3905512345",
+    "tel:",
+    "tel:+",
+    "tel:nobody",
 ];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
