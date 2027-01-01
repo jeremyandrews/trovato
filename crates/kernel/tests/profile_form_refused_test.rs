@@ -16,6 +16,7 @@ use common::run_test;
 use form::{FORM, PAGE, SAVED, account, error_beside, holds, post_only, save};
 use profile_site::{DIARY, ProfileSite, values_of};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// A list of boxes is shown again as it was sent, not as it is stored.
 #[test]
@@ -557,5 +558,102 @@ fn a_required_field_never_filled_in_does_not_stop_a_new_password() {
             .await;
         assert!(!html.contains("is required"), "{html}");
         assert_ne!(hash().await, before);
+    });
+}
+
+/// A refused form leaves an empty place after the last value typed, as any item's form
+/// does: with no script it is the one way to another value.
+#[test]
+fn a_refused_form_leaves_a_place_after_the_last_value_typed() {
+    run_test(async {
+        let site = ProfileSite::new("pfplace").await;
+        site.add_field("field_langs", "private").await;
+        site.redefine("field_langs", json!({ "cardinality": -1 }))
+            .await;
+        let ada = site.person("pfplace").await;
+        let html = save(
+            &site,
+            &ada,
+            &[("field_langs[0]", "Dutch"), ("quiet_hours_end", "later")],
+        )
+        .await;
+        assert!(!html.contains(SAVED), "{html}");
+        assert_eq!(holds(&html, "field_langs[0]").as_deref(), Some("Dutch"));
+        assert_eq!(holds(&html, "field_langs[1]").as_deref(), Some(""));
+        assert_eq!(holds(&html, "field_langs[2]"), None);
+    });
+}
+
+/// A Media field a site had before is one list of what there is to choose, by name: this
+/// form finds no media and takes no file, so it offers neither.
+#[test]
+fn an_old_media_field_is_a_list_to_choose_from() {
+    run_test(async {
+        let site = ProfileSite::new("pfphoto").await;
+        site.add_field("field_photo", "private").await;
+        site.redefine("field_photo", json!({ "field_type": "Media" }))
+            .await;
+        let ada = site.person("pfphoto").await;
+        let other = site.person("pfphotob").await;
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, kind) \
+             VALUES ('pfphoto', 'Photo', 'core', 'media')",
+        )
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) \
+             SELECT $1, type, label, plugin, settings, kind FROM item_type WHERE type = 'pfphoto'",
+        )
+        .bind(site.site.tenant)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        let types = site.app.state.content_types();
+        let read = types.reload_site(site.site.tenant);
+        site.within(read).await.unwrap();
+        let picture = async |title: &str, by: Uuid| -> Uuid {
+            sqlx::query_scalar(
+                "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, \
+                                   fields, item_group_id, stage_id, tenant_id) \
+                 SELECT i, 'pfphoto', 5, $1, $2, 1, 1, 1, '{\"decorative\": true}', i, $3, $4 \
+                 FROM gen_random_uuid() i RETURNING id",
+            )
+            .bind(title)
+            .bind(by)
+            .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .bind(site.site.tenant)
+            .fetch_one(&site.app.db)
+            .await
+            .unwrap()
+        };
+        let mine = picture("My own picture", ada.id).await;
+        picture("Of somebody else", other.id).await;
+        let drawn = |html: &str| {
+            let form = common::form_in(html, FORM).expect("the profile form");
+            let option = format!(r#"<option value="{mine}""#);
+            assert_eq!(form.matches(&option).count(), 1, "{form}");
+            assert!(form.contains("My own picture"), "{form}");
+            assert!(!form.contains("Of somebody else"), "{form}");
+            for part in ["Find media", r#"type="file""#, "Show older"] {
+                assert!(!form.contains(part), "{part}: {form}");
+            }
+        };
+        let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+        drawn(&html);
+        let id = mine.to_string();
+        let html = save(
+            &site,
+            &ada,
+            &[("field_photo", &id), ("quiet_hours_end", "later")],
+        )
+        .await;
+        drawn(&html);
+        assert_eq!(holds(&html, "field_photo"), Some(id.clone()), "as chosen");
+        let html = save(&site, &ada, &[("field_photo", &id)]).await;
+        assert!(html.contains(SAVED), "{html}");
+        drawn(&html);
+        assert_eq!(site.stored(&ada).await["field_photo"], json!(id));
     });
 }
