@@ -371,7 +371,8 @@
             return val;
         }
 
-        function sync() {
+        // What the sections say, as a submission has it.
+        function serialised() {
             var sections = [];
             var items = sectionsEl.querySelectorAll('.compound-section-editor');
             items.forEach(function (el, idx) {
@@ -400,7 +401,35 @@
                     data: data
                 });
             });
-            hiddenInput.value = JSON.stringify({ sections: sections });
+            return JSON.stringify({ sections: sections });
+        }
+
+        // The value the form came with, what the sections made of it say, and what was
+        // last written here. Sections say a value in a shape of their own (a number is
+        // text, a subfield nobody gave is empty), so written back unchanged they would
+        // look changed to the server.
+        var given = hiddenInput.value;
+        var saidOfGiven = isReadable(given) ? serialised() : null;
+        var written = null;
+
+        function isReadable(value) {
+            try {
+                return Array.isArray(JSON.parse(value).sections);
+            } catch (e) {
+                return false;
+            }
+        }
+
+        // Write what the sections say, by whatever hand they changed: a person's, a drag,
+        // a script's. While they say what they said at first, the value stays as it came,
+        // and one that a script wrote into the input itself stays too.
+        function sync() {
+            var now = serialised();
+            if (now !== saidOfGiven) {
+                hiddenInput.value = written = now;
+            } else if (hiddenInput.value === written) {
+                hiddenInput.value = given;
+            }
         }
 
         // Sync on form submit (single authoritative sync point)

@@ -109,13 +109,17 @@ test('a change the editor tells of is written before the form is sent', async ()
 });
 
 test('a change made before the editor first said its blocks is posted', async () => {
-  let begin;
-  const page = load(STORED, { ready: () => new Promise((resolve) => (begin = resolve)) });
-  page.editor.blocks = [{ id: 'a', type: 'header', data: { text: 'Walks' } }];
-  page.editor.config.onChange();
-  begin();
-  await settle();
-  assert.deepEqual(texts(await page.submit()), ['Walks']);
+  // The editor tells of a change a while after it, here on either side of its answer.
+  for (const early of [true, false]) {
+    let begin;
+    const page = load(STORED, { ready: () => new Promise((resolve) => (begin = resolve)) });
+    page.editor.blocks = [{ id: 'a', type: 'header', data: { text: 'Walks' } }];
+    if (early) page.editor.config.onChange();
+    begin();
+    await settle();
+    if (!early) page.editor.config.onChange();
+    assert.deepEqual(texts(await page.submit()), ['Walks']);
+  }
 });
 
 test('without the first blocks to compare with, they are posted as they are', async () => {
