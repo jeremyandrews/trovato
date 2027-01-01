@@ -323,8 +323,7 @@ fn a_gather_of_translations_asks_only_of_what_it_lists() {
         }))
         .unwrap();
         app.state.gather().register_query(query).await.unwrap();
-        let shows = async || {
-            app.state.items().flush_field_access_cache();
+        let shows_still = async || {
             let text = page(&app, "/api/v1/query/words/execute", &own).await;
             assert!(
                 text.contains("Una nota") || text.contains("\"id\""),
@@ -332,10 +331,38 @@ fn a_gather_of_translations_asks_only_of_what_it_lists() {
             );
             text.contains(OPEN)
         };
+        let shows = async || {
+            app.state.items().flush_field_access_cache();
+            shows_still().await
+        };
         assert!(shows().await, "the control");
         guard_traps_at_z(&site, &app).await;
         assert!(shows().await, "no profile has a translation");
         common::translate(&app.db, profile, "it", "Profilo", json!({ TOWN: "Ergens" })).await;
         assert!(!shows().await, "one of a profile may be among them now");
+
+        // Not read for each listing: what was answered stays while nobody translates a
+        // profile, which a statement past the service does not tell, and a save does.
+        let gone = sqlx::query("DELETE FROM item WHERE host_id = $1")
+            .bind(profile)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(gone.rows_affected(), 1);
+        assert!(shows().await, "the last one is gone");
+        common::translate(&app.db, profile, "it", "Profilo", json!({ TOWN: "Ergens" })).await;
+        assert!(shows_still().await, "the answer is remembered");
+        sqlx::query("DELETE FROM item WHERE host_id = $1")
+            .bind(profile)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let admin = trovato_kernel::tap::UserContext::administrator(uuid::Uuid::nil(), vec![]);
+        app.state
+            .items()
+            .save_translation(profile, "it", "Profilo", &json!({ TOWN: "Ergens" }), &admin)
+            .await
+            .unwrap();
+        assert!(!shows_still().await, "somebody translated a profile");
     });
 }
