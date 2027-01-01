@@ -423,18 +423,20 @@ fn query_raw_reads_every_kind_after_every_other() {
 fn insert_stores_every_kind_after_every_other_in_a_text_column() {
     run_test(async {
         let mut wrong = Vec::new();
-        for (a, first, _) in kinds() {
+        for (a, first, first_printed) in kinds() {
             for (b, second, printed) in kinds() {
                 // A connection of the pair's own: the insert's text is the same
                 // for every pair.
                 let mut guest = Guest::new().await;
+                let mut answers = Vec::new();
                 for value in [&first, &second] {
                     let data = json!({ "note": value }).to_string();
-                    let _ = guest.answer("insert", &["{t}", &data]).await;
+                    answers.push(guest.answer("insert", &["{t}", &data]).await.map(|_| ()));
                 }
                 let stored = guest.stored("note").await;
-                if stored.last().cloned().flatten().as_deref() != Some(printed) {
-                    wrong.push(format!("{a} then {b}: {stored:?}"));
+                let expected = vec![Some(first_printed.to_string()), Some(printed.to_string())];
+                if answers != [Ok(()), Ok(())] || stored != expected {
+                    wrong.push(format!("{a} then {b}: {answers:?} {stored:?}"));
                 }
             }
         }
@@ -442,13 +444,18 @@ fn insert_stores_every_kind_after_every_other_in_a_text_column() {
     });
 }
 
-/// How many statements the connection holds prepared whose text has `marker`.
-async fn prepared(db: &PgPool, marker: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1")
-        .bind(format!("%{marker}%"))
-        .fetch_one(db)
-        .await
-        .unwrap()
+/// The name and prepare time of each statement the connection holds prepared
+/// whose text has `marker`, in the order of name. A statement prepared again
+/// under the same text has another name and a later time.
+async fn prepared(db: &PgPool, marker: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT name || ' ' || prepare_time::text FROM pg_prepared_statements \
+         WHERE statement LIKE $1 ORDER BY name",
+    )
+    .bind(format!("%{marker}%"))
+    .fetch_all(db)
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -457,18 +464,35 @@ fn a_statement_run_again_with_the_same_kinds_is_prepared_once() {
         let mut guest = Guest::new().await;
         let numbers = "INSERT INTO {t} (amount, n, flag) VALUES ($1, $2, $3) -- numbers";
         let texts = "INSERT INTO {t} (k, note) VALUES ($1, $2) -- texts";
+        let (mut first_numbers, mut first_texts) = (Vec::new(), Vec::new());
         for i in 0..10 {
             assert_eq!(guest.execute(numbers, &json!([i, 7, true])).await, 1);
             let k = format!("k{i}");
             assert_eq!(guest.execute(texts, &json!([k, "x"])).await, 1);
+            if i == 0 {
+                first_numbers = prepared(&guest.db, "-- numbers").await;
+                first_texts = prepared(&guest.db, "-- texts").await;
+                assert_eq!(first_numbers.len(), 1, "{first_numbers:?}");
+                assert_eq!(first_texts.len(), 1, "{first_texts:?}");
+            }
         }
-        assert_eq!(prepared(&guest.db, "-- numbers").await, 1);
-        assert_eq!(prepared(&guest.db, "-- texts").await, 1);
+        // The statement the first call prepared, never prepared again.
+        assert_eq!(prepared(&guest.db, "-- numbers").await, first_numbers);
+        assert_eq!(prepared(&guest.db, "-- texts").await, first_texts);
 
-        // Another kind is another statement, prepared once in its turn.
-        for _ in 0..10 {
+        // Another kind is another statement, prepared once in its turn, and
+        // the first is kept.
+        let mut fraction = Vec::new();
+        for i in 0..10 {
             assert_eq!(guest.execute(numbers, &json!([0.5, 7, true])).await, 1);
+            let now = prepared(&guest.db, "-- numbers").await;
+            assert_eq!(now.len(), 2, "{now:?}");
+            assert!(now.contains(&first_numbers[0]), "{now:?}");
+            if i == 0 {
+                fraction = now;
+            } else {
+                assert_eq!(now, fraction);
+            }
         }
-        assert_eq!(prepared(&guest.db, "-- numbers").await, 2);
     });
 }

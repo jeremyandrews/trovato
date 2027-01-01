@@ -118,18 +118,27 @@ fn json_arguments(
 /// the same text as those types. `int8` and `float8` are both eight bytes, so
 /// 5.5 sent where 5 was first is read as an integer, with no error; an eight
 /// byte string is read as a number the same way. So a statement whose
-/// parameters are not all text names their types in a comment on a line of its
-/// own (the statement may end in a `--` comment), and two calls that send
-/// different types never share a cached statement. A statement whose
+/// parameters are not all text names their types in a `/* */` comment on a
+/// line of its own (the statement may end in a `--` comment), and two calls
+/// that send different types never share a cached statement. A statement whose
 /// parameters are all text, or that has none, keeps its bare text, unless it
-/// ends in a comment itself: then it is named too, so a plugin's text can
-/// never be one the host made for other types.
+/// ends in `*/` itself: then it is named too, so a plugin's text can never be
+/// one the host made for other types.
 fn typed_text<'a>(sql: &'a str, kinds: &[&str]) -> Cow<'a, str> {
     if kinds.iter().all(|kind| *kind == "text") && !sql.trim_end().ends_with("*/") {
-        Cow::Borrowed(sql)
-    } else {
-        Cow::Owned([sql, "\n/* ", &kinds.join(" "), " */"].concat())
+        return Cow::Borrowed(sql);
     }
+    // One allocation: the statement, then each name and its space.
+    let names: usize = kinds.iter().map(|kind| kind.len() + 1).sum();
+    let mut text = String::with_capacity(sql.len() + names + 6);
+    text.push_str(sql);
+    text.push_str("\n/*");
+    for kind in kinds {
+        text.push(' ');
+        text.push_str(kind);
+    }
+    text.push_str(" */");
+    Cow::Owned(text)
 }
 
 /// Run `sql` in a transaction of its own, left open for the caller to end, and
