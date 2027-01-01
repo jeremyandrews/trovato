@@ -19,6 +19,9 @@ import without `--site` writes the main site's gathers and leaves every other si
 they are. Two gathers are refused one address only when one site serves both, and the
 message names no other site's.
 
+A clone of a gather takes none of the addresses of its source: no route, no feed and no
+canonical URL. It answers at `/gather/{id}` until it is given its own.
+
 A shipped gather can no longer be deleted, which took it from every site until an
 upgrade brought it back.
 
