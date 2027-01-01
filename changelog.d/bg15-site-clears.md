@@ -1,0 +1,1 @@
+A changed permission or item always leaves every server's cache: one site's clear could miss an entry being written at that moment, which was then served for up to five minutes, or `CACHE_TTL` for permissions.

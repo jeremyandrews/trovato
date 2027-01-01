@@ -5,3 +5,10 @@ too-many-arguments-threshold = 8
 # Raised from default 250 — stage publishing uses complex closure types
 # (Box<dyn FnMut(&mut Transaction<Postgres>) -> Result<()> + Send + 'a>).
 type-complexity-threshold = 300
+
+# moka forgets a condition after one background scan, which can miss an entry
+# being written: the entry is then served until its time limit.
+disallowed-methods = [
+    { path = "moka::sync::Cache::invalidate_entries_if", reason = "it can leave an entry in place; use cache::drop_entries" },
+    { path = "moka::future::Cache::invalidate_entries_if", reason = "it can leave an entry in place; remove the entries by key" },
+]

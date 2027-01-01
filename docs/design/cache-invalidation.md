@@ -165,8 +165,8 @@ reads the hash in one transaction; it now also reads the stream from the id it
 last saw (`XRANGE <id> + COUNT n`, plus `XREVRANGE + - COUNT 1` for the newest
 entry), and the watcher calls the cache's clear with
 `Invalidation::Tenant(kind, site)` for each distinct entry. The cache drops
-that site's entries (`invalidate_entries_if` on the entry's site) and nothing
-else. A write that is not one site's (a counter bump, `bump`) still clears the
+that site's entries (`cache::drop_entries`, which removes each by its key) and
+nothing else. A write that is not one site's (a counter bump, `bump`) still clears the
 whole kind, as do operator actions on the main site, a catalogue or
 template change, and anything not yet converted below.
 
@@ -211,15 +211,19 @@ ratios, not the microseconds:
 | Counter per `(kind, site)` in the hash `cache:gen` | one in process map lookup per read, beside the entry | `HGETALL` of 1,000 fields: 0.56 ms avg, 14.8 KB | 4.6 ms avg, 168 KB |
 | **Stream of `(kind, site)` bumps** (chosen) | none: the entry carries its site | `XRANGE` of 50 entries: 0.25 ms avg; with nothing new, 0.12 ms | the same: it does not depend on the number of sites |
 | Entry stamped with its site's generation | one sharded map read per cache read | as the counters, or as the stream if the generations arrive by it | |
-| `invalidate_entries_if` by site, driven by the stream | none | as the stream | |
+| Dropping a site's entries by key, driven by the stream | none | as the stream | |
 
 The counters grow the poll with the number of sites (the 10,000 field
 `HGETALL` the design ruled out). Stamping every entry with a generation puts a
 map read on every cache hit; its read cost was not timed here, because the
-stream plus `invalidate_entries_if` removes the need. The read path timings,
-and the effect of building the item and permission caches with
-`support_invalidation_closures` on a hit, are not measured in this change (see
-"What was not measured").
+stream plus a clear by site removes the need. The read path timings are not
+measured in this change (see "What was not measured").
+
+The clear by site was moka's `invalidate_entries_if` at first. That registers a
+condition which reads check until one background scan has gone over the cache. An
+entry whose write was on its way when the scan ran escaped both and was served
+until its time limit: with four other threads on the cache, up to 1 clear in 100
+left its entry. `clippy.toml` refuses that method now.
 
 ### What is converted
 
@@ -297,10 +301,10 @@ reset. An unread stream key and a trimmed prefix both show this way.
 
 Limits that keep the work bounded:
 
-- **Pending predicates.** A site's clear leaves a predicate in the cache that
-  each read passes until the cache sweeps it. A poll that names more than 32
-  sites of one kind clears the whole kind instead (`SCOPED_COLLAPSE`), which
-  leaves none. The cost of a hit with a few pending predicates was not timed.
+- **Many sites in one poll.** A site's clear reads the whole cache once: about
+  8 ms for a full item cache (50,000 entries, of which it dropped 500), and
+  under 1 ms for 10,000. A poll that names more than 32 sites of one kind clears
+  the whole kind instead (`SCOPED_COLLAPSE`), which reads nothing.
 - **Owed bumps.** After an outage a poll sends at most 500 owed per site
   bumps; more are sent as whole kind bumps, so the recovery transaction stays
   small.
