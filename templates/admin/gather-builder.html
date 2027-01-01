@@ -95,9 +95,9 @@
 
     {# Shown only for a gather that has a feed (display.feed). #}
     <div id="feed-settings" hidden>
-        {{ form::fieldset_start(legend=t(s="Feed"), hint=t(s="RSS and Atom alike. Saving keeps the feed's path and title.")) }}
+        {{ form::fieldset_start(legend=t(s="Feed"), hint=t(s="RSS and Atom alike. Each entry carries the full text, so a feed reader shows each post in full, unless you untick the box below: then it carries the summary alone and readers follow the link to the site for the rest. Saving keeps the feed's path and title.")) }}
             {{ form::field(name="", id="feed_items", type="number", label=t(s="Number of items in the feed"), errors=errs, width="4", attrs='min="1" max="200"') }}
-            {{ form::checkbox(name="", id="feed_full_content", label=t(s="Each entry carries the full text, not only the summary"), value="") }}
+            {{ form::checkbox(name="", id="feed_full_content", label=t(s="Each entry carries the full text"), checked=true, value="") }}
         {{ form::fieldset_end() }}
     </div>
 

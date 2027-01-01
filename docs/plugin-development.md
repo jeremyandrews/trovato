@@ -503,7 +503,7 @@ the path it names and an Atom 1.0 document beside it:
     "title": "Blog",
     "description": "Recent blog posts",
     "items": 20,
-    "full_content": false
+    "full_content": true
 }
 ```
 
@@ -514,7 +514,7 @@ the path it names and an Atom 1.0 document beside it:
 | `title` | the gather's `label` | Channel and feed title. |
 | `description` | the gather's `description` | Channel description and Atom subtitle. |
 | `items` | 20 | Entries carried, at most 200. |
-| `full_content` | `false` | Also carry the body as HTML (RSS `content:encoded`, Atom `<content type="html">`). |
+| `full_content` | `true` | Carry each post in full as HTML as well as its summary (RSS `content:encoded`, Atom `<content type="html">`). `false` sends the summary alone, so readers follow the link to the site for the rest. Always written when the gather is saved or exported, so the choice is never lost. |
 
 The Atom document is at the path's `.atom` sibling: the last segment's extension
 replaced, or `.atom` appended when it has none, so `/blog/feed.xml` is also
@@ -590,8 +590,24 @@ Every entry carries:
   or `field_description` the item has, otherwise its body (`field_body` or
   `body`) with the markup stripped and cut at a word boundary near 300
   characters;
-- with `full_content`, the body rendered through its text format, as the item
-  page renders it.
+- unless `full_content` is `false`, the full text: the fields after the first
+  of the `feed` lens (by default the body), drawn as the item page draws them,
+  the body through its text format. Every link and image address in it is
+  absolute, built from the site's address as the entry link is, and markup
+  that only works on the site (scripts, forms and their buttons) is left out.
+  A post with no text, only an image, carries the image.
+
+A full text feed carries fewer entries than `items` when its newest posts
+weigh more than 8 MiB of stored data together: the newest that fit, and
+always at least one. No entry is cut short.
+
+An entry is drawn from its whole item, its type, fields and text format,
+whatever columns the gather lists: an item gather that lists `id`, `title` and
+`fields.body.value` carries the same text as one that lists none. The
+gather's filters, order, size, stage and access are its own, and a field the
+viewer may not see is in neither the summary nor the content. A gather over
+another table, over a record type, or with grouped, aggregated or distinct
+rows is fetched as it is.
 
 Text is escaped exactly once, the rule the search snippet uses: extracted from
 the stored markup, then escaped for XML.

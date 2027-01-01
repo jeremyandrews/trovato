@@ -1,6 +1,6 @@
 ["feed.anonymous.cold"]
 queries = 11
-cache_gets = 17
+cache_gets = 16
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0

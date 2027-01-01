@@ -56,11 +56,19 @@
 //!   (`dc:creator`, Atom `<author>`); a login name that looks like an email is
 //!   never published, a display name the account chose always is;
 //! - every taxonomy term on the item (`<category>`);
-//! - a plain-text summary and, with `full_content`, the body as HTML too,
-//!   both drawn through the `feed` lens (`docs/design/display.md`, section
-//!   3): its first field is the summary (by default the item's summary field
-//!   when it has one, otherwise its body with the markup stripped, cut at a
-//!   word boundary near 300 characters), the rest the content.
+//! - a plain-text summary and, unless the feed says `full_content: false`,
+//!   the full text as HTML too (B664), both drawn through the `feed` lens
+//!   (`docs/design/display.md`, section 3): its first field is the summary
+//!   (by default the item's summary field when it has one, otherwise its body
+//!   with the markup stripped, cut at a word boundary near 300 characters),
+//!   the rest the content, with every address in it absolute and nothing in
+//!   it that only works on the site (`for_reader`).
+//!
+//! An entry is drawn from its whole item, whatever columns the gather lists:
+//! an item gather is fetched without its field list (`entry_query`), its
+//! filters, order, size, stage, item access and field access unchanged, so
+//! each row carries its type, its fields as this viewer may see them, and
+//! each text's format.
 //!
 //! Authors and terms are loaded in one batched query each, whatever the number
 //! of entries; the alias is already on the row (the gather service resolves it).
@@ -70,9 +78,10 @@
 //! One rule, the one B123 settled for search snippets: text is extracted from
 //! stored markup with `content::page_meta::plain_text` and escaped
 //! exactly once ([`xml_escape`]). The only HTML a feed carries is the
-//! `full_content` body, drawn by the `feed` lens's looks (the body through
-//! its text format) and then either wrapped in CDATA (RSS)
-//! or escaped once as the text of a `type="html"` element (Atom).
+//! full text, drawn by the `feed` lens's looks (the body through
+//! its text format) and then either wrapped in CDATA (RSS; a `]]>` inside it
+//! splits the section) or escaped once as the text of a `type="html"`
+//! element (Atom).
 //!
 //! # Polling
 //!
@@ -101,6 +110,13 @@
 //! install, so no feed would ever see two polls with the same `ETag` while
 //! anyone edits tags; the labels themselves move only the feeds that print
 //! them.
+//!
+//! A change to what a feed carries that no stored row records, as when the
+//! full text became the default (B664), moves every feed by its gather's
+//! `changed`: that release's migration
+//! (`migrations/*_feeds_carry_the_full_text.sql`) marks every gather with a
+//! feed changed, so its `ETag` and its `Last-Modified` both move once, and a
+//! reader polling with either from before the upgrade gets the new document.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -175,7 +191,8 @@ struct FeedConfig {
     description: String,
     /// Number of entries to carry.
     items: u32,
-    /// Carry the body as HTML as well as the summary.
+    /// Carry the full text as HTML as well as the summary: on unless the
+    /// feed says `full_content: false`.
     full_content: bool,
     /// The page the feed is a feed of: for an argument feed, the gather route
     /// with the same argument when there is one; else the query's canonical
@@ -936,6 +953,182 @@ fn feed_title(query: &GatherQuery) -> String {
         .unwrap_or_else(|| query.label.clone())
 }
 
+/// The gather as its feed fetches it. An item gather that lists its columns
+/// is fetched without them, as a page drawn through a lens fetches it
+/// (`crate::display::spread::fetched`): each entry is drawn from its whole
+/// item, its type, fields and text format, so it does not depend on which
+/// columns the gather lists (B664). Its includes go too, since no entry
+/// prints them. Filters, sorts, the size, the stage and item and field
+/// access are the gather's own. A gather over another table, over a record
+/// type, or with a summary clause (grouped, aggregated or distinct rows) is
+/// fetched as it is.
+fn entry_query(mut query: GatherQuery) -> GatherQuery {
+    if crate::display::spread::rows_are_items(&query)
+        && query.definition.record_type.is_none()
+        && !query.definition.fields.is_empty()
+    {
+        query.definition.fields.clear();
+        query.definition.includes.clear();
+    }
+    query
+}
+
+/// Elements a feed reader has no use for: what only works on the site
+/// (scripts, forms and their controls, inert templates) or styles the page
+/// around it. Removed from an entry's content with what they hold.
+const SITE_ONLY_ELEMENTS: &str =
+    "script, style, form, button, input, select, textarea, template, noscript, link, meta";
+
+/// An entry's HTML as a feed reader can use it, outside the site.
+///
+/// Every address in it (`href`, `src`, `poster`, each `srcset` candidate) is
+/// made absolute against the entry's own `link`, which is built from the
+/// site's address: `/files/a.png` and `#notes` mean the same in a reader as on
+/// the item page. Markup that only works on the site
+/// ([`SITE_ONLY_ELEMENTS`]), event handler attributes and `javascript:`
+/// links are removed, so nothing in the content runs or submits anything
+/// from a reader. The text format has already sanitized the content as the
+/// item page shows it; this changes nothing a visitor reads.
+///
+/// Content that cannot be rewritten (lol_html refuses it) is dropped rather
+/// than sent with its relative addresses: the entry keeps its summary.
+fn for_reader(html: &str, link: &str) -> Option<String> {
+    use lol_html::{RewriteStrSettings, element, rewrite_str};
+
+    let base = url::Url::parse(link).ok()?;
+    let absolute = |value: &str| -> Option<String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        base.join(value).ok().map(String::from)
+    };
+    let srcset = |value: &str| -> String {
+        srcset_candidates(value)
+            .into_iter()
+            .map(|(address, descriptor)| {
+                let address = absolute(address).unwrap_or_else(|| address.to_string());
+                match descriptor {
+                    "" => address,
+                    descriptor => format!("{address} {descriptor}"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![
+                element!(SITE_ONLY_ELEMENTS, |el| {
+                    el.remove();
+                    Ok(())
+                }),
+                element!("*", |el| {
+                    let handlers: Vec<String> = el
+                        .attributes()
+                        .iter()
+                        .map(|a| a.name())
+                        .filter(|name| name.starts_with("on"))
+                        .collect();
+                    for name in handlers {
+                        el.remove_attribute(&name);
+                    }
+                    for name in ["href", "src", "poster"] {
+                        let Some(value) = el.get_attribute(name) else {
+                            continue;
+                        };
+                        if value
+                            .trim()
+                            .get(..11)
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+                        {
+                            el.remove_attribute(name);
+                        } else if let Some(address) = absolute(&value) {
+                            el.set_attribute(name, &address)?;
+                        }
+                    }
+                    if let Some(value) = el.get_attribute("srcset") {
+                        el.set_attribute("srcset", &srcset(&value))?;
+                    }
+                    Ok(())
+                }),
+            ],
+            ..RewriteStrSettings::default()
+        },
+    )
+    .ok()
+}
+
+/// The candidates of a `srcset`, each its address and its descriptor (`""`
+/// when it has none), read as the HTML standard reads them: an address runs to
+/// the next white space and may hold commas (`/a.jpg?crop=1,2 2x`); commas at
+/// its end end the candidate; otherwise its descriptor runs to the next comma
+/// outside parentheses.
+fn srcset_candidates(value: &str) -> Vec<(&str, &str)> {
+    let mut candidates = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return candidates;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (address, after) = rest.split_at(end);
+        rest = after;
+        if address.ends_with(',') {
+            candidates.push((address.trim_end_matches(','), ""));
+            continue;
+        }
+        let mut depth = 0usize;
+        let stop = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => return true,
+                    _ => {}
+                }
+                false
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let (descriptor, after) = rest.split_at(stop);
+        candidates.push((address, descriptor.trim()));
+        rest = after;
+    }
+}
+
+/// The most stored item data, in bytes, one full text response is drawn
+/// from. A feed whose newest posts are larger carries fewer entries, the
+/// newest first and always at least one, rather than cutting any short:
+/// every copy a response makes of its posts (drawn, made readable, escaped
+/// into the document) stays near this size whatever the posts weigh.
+const MAX_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many of `rows`, from the first, fit in `budget` bytes of stored
+/// data (the length of every string a row holds, its fields included);
+/// never fewer than one of a non-empty list.
+fn rows_within(rows: &[&serde_json::Value], budget: usize) -> usize {
+    fn weight(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::String(s) => s.len(),
+            serde_json::Value::Array(values) => values.iter().map(weight).sum(),
+            serde_json::Value::Object(map) => map.iter().map(|(k, v)| k.len() + weight(v)).sum(),
+            _ => 8,
+        }
+    }
+    let mut total = 0usize;
+    rows.iter()
+        .position(|row| {
+            total = total.saturating_add(weight(row));
+            total > budget
+        })
+        .map_or(rows.len(), |over| over.max(1))
+}
+
 /// Execute the query as this viewer and render the result as RSS or Atom.
 ///
 /// `segments` are the request's path arguments, empty for a feed that takes
@@ -983,10 +1176,17 @@ async fn serve_feed(
         format!("public, max-age={ANONYMOUS_MAX_AGE_SECS}")
     };
 
+    let Some(stored) = state.gather().get_query(&config.query_id) else {
+        tracing::error!(query_id = %config.query_id, "the feed's gather query is gone");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to build feed").into_response();
+    };
+    // The gather's own item type, for rows that do not carry theirs: what
+    // the `feed` lens is resolved for, and what its version is read for.
+    let item_type = stored.definition.item_type.clone();
     let params = ExecuteParams::new(1, LIVE_STAGE_ID.to_string(), url_args);
-    let mut result = match crate::routes::gather::execute_query_only(
+    let mut result = match crate::routes::gather::execute_gather_only(
         &state,
-        &config.query_id,
+        entry_query(stored),
         params,
         None,
         viewer.clone(),
@@ -1036,7 +1236,11 @@ async fn serve_feed(
             *shown = serde_json::Value::String(id.to_string());
         }
     }
-    let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
+    let mut rows: Vec<&serde_json::Value> =
+        result.items.iter().take(config.items as usize).collect();
+    if config.full_content {
+        rows.truncate(rows_within(&rows, MAX_FULL_TEXT_BYTES));
+    }
     let item_ids: Vec<Uuid> = rows.iter().filter_map(|row| row_uuid(row)).collect();
     let meta = load_entry_meta(&state, &item_ids).await;
     // The labels the document prints, in one query for the whole response:
@@ -1056,12 +1260,6 @@ async fn serve_feed(
     // the document, so an alias write that changes it must change the ETag
     // and, through `home_path_changed`, `Last-Modified`.
     let (home_path, home_path_changed) = resolve_home_path(&state, config, &filled).await;
-    // The gather's own item type, for rows that do not carry theirs: what
-    // the `feed` lens is resolved for, and what its version is read for.
-    let item_type = state
-        .gather()
-        .get_query(&config.query_id)
-        .and_then(|query| query.definition.item_type);
     let validators = Validators::compute(
         config,
         format,
@@ -1367,13 +1565,16 @@ impl Entry {
             .iter()
             .filter_map(|id| terms.get(id).cloned())
             .collect();
+        // Read outside the site: its addresses absolute, against the entry's
+        // own link, and nothing in it that only works on the site.
+        let content_html = text.content_html.and_then(|html| for_reader(&html, &link));
 
         Entry {
             id,
             title,
             link,
             summary: text.summary,
-            content_html: text.content_html,
+            content_html,
             published: created,
             updated,
             author: item_meta.and_then(|m| m.author.clone()),
@@ -1404,10 +1605,31 @@ impl EntryText {
         let content: String = fields.map(|field| field.html.as_str()).collect();
         Self {
             summary,
-            content_html: (full_content && !plain_text(&content).trim().is_empty())
-                .then_some(content),
+            content_html: (full_content && shows_anything(&content)).then_some(content),
         }
     }
+}
+
+/// Elements that show something with no text of their own.
+const EMBEDDED_ELEMENTS: [&str; 8] = [
+    "<img", "<picture", "<video", "<audio", "<iframe", "<svg", "<object", "<embed",
+];
+
+/// Whether drawn `html` shows a reader anything: text, or an image or other
+/// embedded element with none (a post that is only a photograph).
+fn shows_anything(html: &str) -> bool {
+    if !plain_text(html).trim().is_empty() {
+        return true;
+    }
+    let lower = html.to_ascii_lowercase();
+    EMBEDDED_ELEMENTS.iter().any(|tag| {
+        lower.match_indices(tag).any(|(at, _)| {
+            lower[at + tag.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
+        })
+    })
 }
 
 /// Every item row's [`EntryText`], by id, drawn through the `feed` lens in
@@ -2309,6 +2531,19 @@ mod tests {
 
         let empty = lens(vec![field("<p>Only a summary.</p>"), field("<div> </div>")]);
         assert_eq!(EntryText::from_lens(&empty, true).content_html, None);
+
+        // A post that is only a photograph has no text, and is still content.
+        let photo = "<div class=\"field\"><p><IMG src=\"/files/p.jpg\" alt=\"\"></p></div>";
+        let only_photo = lens(vec![field("<p>A summary.</p>"), field(photo)]);
+        assert_eq!(
+            EntryText::from_lens(&only_photo, true)
+                .content_html
+                .as_deref(),
+            Some(photo)
+        );
+        // An element whose name only starts like an image's is not one.
+        let no_image = lens(vec![field("<p>A summary.</p>"), field("<imgx></imgx>")]);
+        assert_eq!(EntryText::from_lens(&no_image, true).content_html, None);
         assert_eq!(
             EntryText::from_lens(&lens(Vec::new()), true),
             EntryText::default()
@@ -2831,5 +3066,148 @@ mod tests {
             feed.paths.push("/blog/tag/{user}/feed.xml".to_string());
         }
         let _router = build_feed_router(&[q]);
+    }
+
+    /// B664: a full entry is read outside the site, so every address in it
+    /// is absolute, against the entry's own link, and nothing that only
+    /// works on the site is left.
+    #[test]
+    fn content_is_made_for_a_reader() {
+        let link = "https://example.org/blog/a-post";
+        let html = concat!(
+            "<p><a href=\"/about\">About</a> <a href=\"#notes\">Notes</a> ",
+            "<a href=\"other\">Other</a> <a href=\"https://elsewhere.test/x\">Away</a> ",
+            "<a href=\"mailto:a@example.org\">Mail</a> <a href=\"javascript:alert(1)\">Bad</a></p>",
+            "<img src=\"/files/a.png\" srcset=\"/files/a.png 1x, /files/a@2x.png 2x\" alt=\"A\" onerror=\"alert(1)\">",
+            "<video src=\"/files/v.mp4\" poster=\"/files/v.jpg\"></video>",
+            "<pre><code>let x = 1;</code></pre><button class=\"copy\">Copy</button>",
+            "<script>alert(1)</script><form action=\"/vote\"><input name=\"q\"></form>",
+            "<p>Text with ]]&gt; inside.</p>",
+        );
+        let read = for_reader(html, link).expect("rewritten");
+        for wanted in [
+            "href=\"https://example.org/about\"",
+            "href=\"https://example.org/blog/a-post#notes\"",
+            "href=\"https://example.org/blog/other\"",
+            "href=\"https://elsewhere.test/x\"",
+            "href=\"mailto:a@example.org\"",
+            "src=\"https://example.org/files/a.png\"",
+            "srcset=\"https://example.org/files/a.png 1x, https://example.org/files/a@2x.png 2x\"",
+            "src=\"https://example.org/files/v.mp4\"",
+            "poster=\"https://example.org/files/v.jpg\"",
+            "<pre><code>let x = 1;</code></pre>",
+            "<p>Text with ]]&gt; inside.</p>",
+            ">Bad</a>",
+        ] {
+            assert!(read.contains(wanted), "{wanted} in {read}");
+        }
+        for unwanted in [
+            "javascript:",
+            "onerror",
+            "<script",
+            "alert(1)",
+            "<form",
+            "<input",
+            "<button",
+            "Copy",
+            "=\"/",
+            "=\"#",
+        ] {
+            assert!(!read.contains(unwanted), "{unwanted} in {read}");
+        }
+    }
+
+    /// A `srcset` address may hold commas; each candidate keeps its address
+    /// whole and its descriptor, and only the address is made absolute.
+    #[test]
+    fn srcset_addresses_keep_their_commas() {
+        assert_eq!(
+            srcset_candidates("/p.jpg?crop=10,20,300,400 2x, /q.jpg 1x"),
+            vec![("/p.jpg?crop=10,20,300,400", "2x"), ("/q.jpg", "1x")]
+        );
+        assert_eq!(
+            srcset_candidates(" /a,b.jpg, /c.jpg 100w,/d.jpg (x, y) 2x ,"),
+            vec![
+                ("/a,b.jpg", ""),
+                ("/c.jpg", "100w"),
+                ("/d.jpg", "(x, y) 2x")
+            ]
+        );
+        assert_eq!(srcset_candidates(" , "), Vec::<(&str, &str)>::new());
+
+        let read = for_reader(
+            "<img src=\"/p.jpg\" srcset=\"/p.jpg?crop=10,20,300,400 2x, /q.jpg 1x\">",
+            "https://example.org/blog/a-post",
+        )
+        .expect("rewritten");
+        assert!(
+            read.contains(
+                "srcset=\"https://example.org/p.jpg?crop=10,20,300,400 2x, https://example.org/q.jpg 1x\""
+            ),
+            "{read}"
+        );
+    }
+
+    /// A full text response is drawn from at most a budget of stored data:
+    /// the newest rows that fit, never fewer than one, none cut short.
+    #[test]
+    fn a_full_text_response_carries_fewer_entries_past_its_budget() {
+        let row =
+            |n: usize| serde_json::json!({ "fields": { "body": { "value": "x".repeat(n) } } });
+        let rows = [row(400), row(400), row(400)];
+        let refs: Vec<&serde_json::Value> = rows.iter().collect();
+        assert_eq!(rows_within(&refs, 10_000), 3, "all fit");
+        assert_eq!(rows_within(&refs, 900), 2, "the newest two fit");
+        assert_eq!(rows_within(&refs, 10), 1, "the newest is always carried");
+        assert_eq!(rows_within(&[], 10), 0);
+    }
+
+    /// B664: an item gather is fetched for its feed without the columns it
+    /// lists, so each entry is drawn from its whole item; every other gather
+    /// is fetched as it is.
+    #[test]
+    fn a_feed_fetches_whole_items_whatever_columns_its_gather_lists() {
+        let gather = |definition: serde_json::Value| -> GatherQuery {
+            serde_json::from_value(serde_json::json!({
+                "query_id": "q",
+                "label": "Q",
+                "definition": definition,
+                "display": {},
+                "plugin": "core"
+            }))
+            .unwrap()
+        };
+        let listed = serde_json::json!([{ "field_name": "id" }, { "field_name": "title" }]);
+        let fetched = entry_query(gather(serde_json::json!({
+            "base_table": "item",
+            "fields": listed,
+            "filters": [{ "field": "status", "operator": "equals", "value": 1 }],
+            "sorts": [{ "field": "created", "direction": "desc", "nulls": null }],
+        })));
+        assert!(fetched.definition.fields.is_empty());
+        assert_eq!(fetched.definition.filters.len(), 1, "its filters stay");
+        assert_eq!(fetched.definition.sorts.len(), 1, "its order stays");
+
+        for kept in [
+            serde_json::json!({ "base_table": "users", "fields": listed }),
+            serde_json::json!({ "base_table": "item", "record_type": "r", "fields": listed }),
+            serde_json::json!({
+                "base_table": "item",
+                "fields": listed,
+                "distinct": true
+            }),
+            serde_json::json!({
+                "base_table": "item",
+                "fields": listed,
+                "group_by": ["type"]
+            }),
+        ] {
+            let query = gather(kept.clone());
+            assert_eq!(
+                entry_query(query.clone()).definition.fields.len(),
+                query.definition.fields.len(),
+                "{kept}"
+            );
+        }
     }
 }
