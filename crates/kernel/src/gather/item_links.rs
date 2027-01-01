@@ -19,8 +19,7 @@ use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 
 use super::handlers::is_safe_identifier;
-use crate::content::kind::COMMENT_CODE;
-use crate::content::kind::PROFILE_CODE;
+use crate::content::kind::{COMMENT_CODE, PROFILE_CODE, PROFILE_TYPE, TRANSLATION_TYPE};
 use crate::content::profile_kind::{is_the_kernels, original_profile_that};
 
 /// The jsonpath of a link to an item, alone or in a list: what
@@ -53,15 +52,17 @@ pub(crate) struct MayHold {
 }
 
 impl MayHold {
-    /// What the base rows of `definition` may be.
+    /// What the base rows of `definition` may be: of a gather of one type, rows of it
+    /// alone, whatever kinds it names, so that the index of a field serves it.
     pub(crate) fn base_of(definition: &super::types::QueryDefinition) -> Self {
         let kind = crate::content::kind::COMMENT_KIND;
         let lists = super::access::ListedKinds::of(definition);
         let items = definition.base_table == "item";
+        let of = |name: &str| definition.item_type.as_deref().is_none_or(|t| t == name);
         Self {
             comments: items && definition.kinds.iter().any(|k| k == kind),
-            profiles: items && lists.profiles,
-            translations: items && lists.translations,
+            profiles: items && lists.profiles && of(PROFILE_TYPE),
+            translations: items && lists.translations && of(TRANSLATION_TYPE),
         }
     }
 }
