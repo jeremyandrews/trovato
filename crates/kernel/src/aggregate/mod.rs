@@ -169,27 +169,37 @@ pub(crate) async fn apply_keyed(
         scopes.push(scope);
         amounts.push(amount);
     }
-    let (only_name, only_kind) = only.map_or((None, None), |(name, kind)| (Some(name), Some(kind)));
-    sqlx::query(
-        "INSERT INTO item_aggregate (name, key, scope, value) \
-         SELECT d.name, d.key, d.scope, d.value \
-         FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) \
-             WITH ORDINALITY AS d(name, key, scope, value, n) \
-         WHERE CASE WHEN $5::text IS NULL OR d.name <> $5 THEN TRUE \
-               ELSE EXISTS (SELECT 1 FROM item i WHERE i.id = d.key::uuid AND i.kind = $6) END \
-         ORDER BY d.n \
-         ON CONFLICT (name, key, scope) DO UPDATE \
-             SET value = item_aggregate.value + EXCLUDED.value",
-    )
-    .bind(&names)
-    .bind(&keys)
-    .bind(&scopes)
-    .bind(&amounts)
-    .bind(only_name)
-    .bind(only_kind)
-    .execute(conn)
-    .await
-    .context("failed to apply the aggregate deltas")?;
+    let query = match only {
+        None => sqlx::query(
+            "INSERT INTO item_aggregate (name, key, scope, value) \
+             SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) \
+             ON CONFLICT (name, key, scope) DO UPDATE \
+                 SET value = item_aggregate.value + EXCLUDED.value",
+        ),
+        // The name and kind first: `$1` and `$2`, the rows after them.
+        Some((name, kind)) => sqlx::query(
+            "INSERT INTO item_aggregate (name, key, scope, value) \
+             SELECT d.name, d.key, d.scope, d.value \
+             FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[]) \
+                 WITH ORDINALITY AS d(name, key, scope, value, n) \
+             WHERE CASE WHEN d.name <> $1 THEN TRUE \
+                   ELSE EXISTS (SELECT 1 FROM item i \
+                                WHERE i.id = d.key::uuid AND i.kind = $2) END \
+             ORDER BY d.n \
+             ON CONFLICT (name, key, scope) DO UPDATE \
+                 SET value = item_aggregate.value + EXCLUDED.value",
+        )
+        .bind(name)
+        .bind(kind),
+    };
+    query
+        .bind(&names)
+        .bind(&keys)
+        .bind(&scopes)
+        .bind(&amounts)
+        .execute(conn)
+        .await
+        .context("failed to apply the aggregate deltas")?;
     Ok(())
 }
 
