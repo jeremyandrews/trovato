@@ -1,7 +1,8 @@
 //! Hosted sites with menus, and somebody at a browser on each: what the tests of the menu
 //! screens share. Included with `#[path]` by `menu_admin_items_test`,
-//! `menu_admin_statements_test`, `menu_override_test` and `menu_override_sites_test`. The last
-//! two start [`APP`] themselves, with plugins.
+//! `menu_admin_statements_test`, `menu_override_sites_test`, and `menu_override_test` and
+//! `menu_override_servers_test` (beside `menu_entries.rs`). The last three start [`APP`]
+//! themselves, with plugins.
 //!
 //! Everything runs on a scratch database of the test process, dropped when it ends.
 
@@ -46,7 +47,6 @@ pub fn app() -> &'static TestApp {
                 TestApp::with_config(move |config| {
                     config.database_url = url;
                     config.database_max_connections = 8;
-                    config.themes_dirs = vec![common::project_root().join("themes")];
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());

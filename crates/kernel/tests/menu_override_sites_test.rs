@@ -69,7 +69,6 @@ fn network() -> &'static TestApp {
                     config.plugins_dirs = vec![from];
                     config.disabled_plugins = Vec::new();
                     config.database_max_connections = 8;
-                    config.themes_dirs = vec![common::project_root().join("themes")];
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
