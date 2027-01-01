@@ -88,21 +88,32 @@ impl Uses {
 ///
 /// A statement's failure.
 pub async fn uses(pool: &sqlx::PgPool, media: Uuid) -> Result<Uses> {
+    let mut conn = pool.acquire().await?;
+    uses_in(&mut conn, media).await
+}
+
+/// [`uses`] on the caller's connection, such as the delete's transaction once
+/// it holds the media item's row.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn uses_in(conn: &mut sqlx::PgConnection, media: Uuid) -> Result<Uses> {
     let published: Option<i32> = sqlx::query_scalar(PUBLISHED_USE_SQL)
         .bind(media)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .context("failed to ask whether a published item uses a media item")?;
     let staged: Option<i32> = sqlx::query_scalar(STAGED_USE_SQL)
         .bind(media)
         .bind(LIVE_STAGE_ID)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .context("failed to ask whether a stage uses a media item")?;
     let unpublished: Option<i32> = sqlx::query_scalar(UNPUBLISHED_USE_SQL)
         .bind(media)
         .bind(LIVE_STAGE_ID)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .context("failed to ask whether an unpublished item uses a media item")?;
     Ok(Uses {
@@ -313,6 +324,35 @@ pub struct Deleted {
     pub files: usize,
 }
 
+/// The error a delete of a media item that is used answers when it did not go
+/// through [`delete`] with the force a holder of `administer media` gives:
+/// the generic item delete, its tool, a plugin's delete or the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaInUse(pub Uses);
+
+impl std::fmt::Display for MediaInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the media item is in use by a published item or an open stage revision; \
+             delete it from the media library",
+        )
+    }
+}
+
+impl std::error::Error for MediaInUse {}
+
+/// What `ItemService::delete_media` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaDelete {
+    /// The item is gone, and with it the rows of its files, whose addresses
+    /// are queued for erasure (`pending_file_erasure`).
+    Deleted(Vec<String>),
+    /// A use blocks it, and it was not forced.
+    Used(Uses),
+    /// No media item of the site has the id.
+    Gone,
+}
+
 /// Whether `viewer` may force the delete of a used media item.
 pub fn may_force(viewer: &UserContext) -> bool {
     viewer.is_admin() || viewer.can(ADMINISTER_MEDIA)
@@ -320,10 +360,12 @@ pub fn may_force(viewer: &UserContext) -> bool {
 
 /// Delete the media item `id` as `viewer`: refused while a published Live item
 /// or an open stage revision uses it, unless `force` and the viewer holds
-/// `administer media`. The item goes through `ItemService::delete` (its own
-/// transaction), then each file it owns, with its derivatives, through
-/// `FileStorage`, each address queued for the edge purge, as are the items that
-/// used it. A file that fails to go is logged and left for the file cleanup.
+/// `administer media`. The item goes through `ItemService::delete_media`,
+/// whose transaction holds the media item's row while it checks the uses
+/// again, so no reference is added between the check and the delete, and
+/// takes the rows of its files with it, their addresses queued for erasure.
+/// The bytes, with their derivatives, are then erased from `FileStorage`; one
+/// that fails stays queued and the file cleanup tries it again.
 ///
 /// # Errors
 ///
@@ -343,64 +385,57 @@ pub async fn delete(
     if !state.items().check_access(&item, "delete", viewer).await? {
         return Ok(Err(Refused::Denied));
     }
-    let uses = uses(state.db(), id).await?;
-    if uses.blocks() && !(force && may_force(viewer)) {
-        return Ok(Err(Refused::Used(uses)));
-    }
-    let files: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM file_managed WHERE media_id = $1{} ORDER BY id",
-        crate::tenant_scope::sql_filter("tenant_id")
-    )))
-    .bind(id)
-    .fetch_all(state.db())
-    .await
-    .context("failed to read a media item's files")?;
-    if uses.any() {
-        purge_users(state.db(), id).await?;
-    }
-    if !state.items().delete(id, viewer).await? {
-        return Ok(Err(Refused::NotFound));
-    }
-    let mut gone = 0;
-    for file in files {
-        match state.files().delete(file).await {
-            Ok(true) => gone += 1,
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(file = %file, error = %format!("{e:#}"), "a deleted media item's file was not removed");
-            }
+    let forced = force && may_force(viewer);
+    let uris = match state.items().delete_media(&item, viewer, forced).await? {
+        MediaDelete::Deleted(uris) => uris,
+        MediaDelete::Used(uses) => return Ok(Err(Refused::Used(uses))),
+        MediaDelete::Gone => return Ok(Err(Refused::NotFound)),
+    };
+    let files = match state.files().erase_pending_uris(&uris).await {
+        Ok(erased) => erased,
+        Err(e) => {
+            tracing::warn!(item_id = %id, error = %format!("{e:#}"), "a deleted media item's files stay queued for erasure");
+            0
         }
-    }
-    Ok(Ok(Deleted { id, files: gone }))
+    };
+    Ok(Ok(Deleted { id, files }))
 }
 
-/// Queue the purge of the pages of the items that use `media`: each one's tag
-/// for up to [`PURGE_NAMED_MAX`] uses, else everything. Either goes through
-/// the edge cache's queue ([`crate::edge_cache`]), which its drain empties.
+/// Queue the purge of the pages of the items that use `media`, each one's
+/// tag, through the edge cache's queue ([`crate::edge_cache::purge`]), which
+/// its drain empties. The distinct sources are read up to one past what that
+/// queue names ([`crate::edge_cache::MAX_PENDING_TAGS`]): past it the queue
+/// asks for everything, as it does for any write that changes that many.
 ///
 /// # Errors
 ///
 /// The statement's failure.
-pub async fn purge_users(pool: &sqlx::PgPool, media: Uuid) -> Result<()> {
+pub async fn purge_users(conn: &mut sqlx::PgConnection, media: Uuid) -> Result<()> {
+    crate::edge_cache::purge(user_tags(conn, media).await?);
+    Ok(())
+}
+
+/// The tags [`purge_users`] queues, read on the caller's connection: the delete
+/// reads them in its transaction, before the rows go, and queues them once it
+/// commits.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub async fn user_tags(conn: &mut sqlx::PgConnection, media: Uuid) -> Result<HashSet<String>> {
     let sources: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT source_id FROM item_reference WHERE target_id = $1 \
-         ORDER BY source_id, field, stage_id LIMIT $2",
+        "SELECT DISTINCT source_id FROM item_reference WHERE target_id = $1 \
+         ORDER BY source_id LIMIT $2",
     )
     .bind(media)
-    .bind(PURGE_NAMED_MAX + 1)
-    .fetch_all(pool)
+    .bind(i64::try_from(crate::edge_cache::MAX_PENDING_TAGS + 1).unwrap_or(i64::MAX))
+    .fetch_all(conn)
     .await
     .context("failed to read the items that use a media item")?;
-    if sources.len() as i64 > PURGE_NAMED_MAX {
-        crate::edge_cache::purge_everything();
-    } else if !sources.is_empty() {
-        let tags: HashSet<String> = sources
-            .into_iter()
-            .map(crate::edge_cache::tags::item_tag)
-            .collect();
-        crate::edge_cache::purge(tags);
-    }
-    Ok(())
+    Ok(sources
+        .into_iter()
+        .map(crate::edge_cache::tags::item_tag)
+        .collect())
 }
 
 #[cfg(test)]

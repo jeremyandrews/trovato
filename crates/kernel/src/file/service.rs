@@ -1827,6 +1827,27 @@ impl FileService {
     /// served. The original goes after its derivatives, so a retry still finds
     /// it.
     pub async fn erase_pending_files(&self) -> Result<u64> {
+        self.erase_pending(None).await
+    }
+
+    /// [`Self::erase_pending_files`] for the queued objects `uris` alone, such
+    /// as the files a media item's delete just queued: how many it removed.
+    /// One it fails stays queued for the next run of the cleanup.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn erase_pending_uris(&self, uris: &[String]) -> Result<usize> {
+        if uris.is_empty() {
+            return Ok(0);
+        }
+        let removed = self.erase_pending(Some(uris)).await?;
+        Ok(usize::try_from(removed).unwrap_or(usize::MAX))
+    }
+
+    /// The loop of [`Self::erase_pending_files`], over every queued object or
+    /// over `only`.
+    async fn erase_pending(&self, only: Option<&[String]>) -> Result<u64> {
         if !self.has_the_site_store().await? {
             return Ok(0);
         }
@@ -1837,9 +1858,11 @@ impl FileService {
             let uris: Vec<String> = sqlx::query_scalar(
                 "SELECT uri FROM pending_file_erasure WHERE next_attempt <= now()
                  AND uri <> ALL($1)
+                 AND ($2::text[] IS NULL OR uri = ANY($2))
                  ORDER BY next_attempt, uri LIMIT 64 FOR UPDATE SKIP LOCKED",
             )
             .bind(&skipped)
+            .bind(only)
             .fetch_all(&mut *tx)
             .await?;
             if uris.is_empty() {

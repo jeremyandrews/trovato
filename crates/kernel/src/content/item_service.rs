@@ -5671,7 +5671,7 @@ impl ItemService {
             }
             // The pages that show a media item show what it is now (BG15 part 9).
             if i.kind == crate::content::kind::MEDIA_CODE
-                && let Err(e) = super::media_usage::purge_users(&self.inner.pool, id).await
+                && let Err(e) = self.purge_media_users(id).await
             {
                 warn!(item_id = %id, error = %e, "users of a media item not read; purging everything");
                 crate::edge_cache::purge_everything();
@@ -5852,6 +5852,17 @@ impl ItemService {
         if item.kind == PROFILE_CODE {
             return Err(super::profile_kind::ProfileRefused::GoesWithAccount.into());
         }
+        // A media item is refused while used, whoever asks: only the media
+        // library's delete may force it (`media_usage::delete`). Its files'
+        // bytes are erased by the file cleanup, which has their addresses.
+        if item.kind == crate::content::kind::MEDIA_CODE {
+            use super::media_usage::{MediaDelete, MediaInUse};
+            return match self.delete_media(&item, user, false).await? {
+                MediaDelete::Deleted(_) => Ok(true),
+                MediaDelete::Gone => Ok(false),
+                MediaDelete::Used(uses) => Err(MediaInUse(uses).into()),
+            };
+        }
 
         // tap_item_delete is a notification: it cannot abort the delete, and
         // what a handler returns is not read (BL-88).
@@ -5859,19 +5870,11 @@ impl ItemService {
         self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
             .await;
 
-        // Read first: the delete takes a file from its media item.
-        let files = if item.kind == crate::content::kind::MEDIA_CODE {
-            super::media::file_tags(&self.inner.pool, Some(id), None).await?
-        } else {
-            Vec::new()
-        };
-
         // Delete from database
         let translations = Item::delete_with_translations(&self.inner.pool, id).await?;
         let deleted = translations.is_some();
 
         if let Some(translations) = translations {
-            crate::edge_cache::purge(files);
             // Invalidate cache
             self.invalidate(id);
             self.forget_translations(&translations);
@@ -5884,6 +5887,113 @@ impl ItemService {
         // (`ON DELETE CASCADE` on `item_id`) when the item row is deleted above.
 
         Ok(deleted)
+    }
+
+    /// Queue the purge of the pages of the items that use the media item
+    /// `media` ([`super::media_usage::purge_users`]).
+    async fn purge_media_users(&self, media: Uuid) -> Result<()> {
+        let mut conn = self.inner.pool.acquire().await?;
+        super::media_usage::purge_users(&mut conn, media).await
+    }
+
+    /// Delete the media item `item`, whose delete access the caller decided,
+    /// as `user` (BG15 part 9): refused while a published Live item or an open
+    /// stage revision uses it unless `force` (the caller decided that the user
+    /// may force it). The uses are read once before `tap_item_delete`, so a
+    /// refused delete tells no plugin, and again in the delete's transaction
+    /// once it holds the media item's row: a reference added meanwhile holds
+    /// the row's key, so it has committed, and is seen, or waits and then
+    /// fails on the missing target. The rows of its files go in the same
+    /// transaction, read under their lock, so a file given to it meanwhile goes
+    /// too and no other item can take one; their addresses are queued in
+    /// `pending_file_erasure`, which keeps them from being served until their
+    /// bytes are gone, and answered for the caller to erase now.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub(crate) async fn delete_media(
+        &self,
+        item: &Item,
+        user: &UserContext,
+        force: bool,
+    ) -> Result<super::media_usage::MediaDelete> {
+        use super::media_usage::{self, MediaDelete};
+        let id = item.id;
+        if !force {
+            let uses = media_usage::uses(&self.inner.pool, id).await?;
+            if uses.blocks() {
+                return Ok(MediaDelete::Used(uses));
+            }
+        }
+        // tap_item_delete is a notification, as for any item.
+        let item_json = told(item).context("serialize item")?;
+        self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
+            .await;
+        let files = super::media::file_tags(&self.inner.pool, Some(id), None).await?;
+
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start media delete")?;
+        let held: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM item WHERE id = $1 AND kind = $2{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .bind(crate::content::kind::MEDIA_CODE)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock the media item to delete")?;
+        if held.is_none() {
+            tx.rollback().await?;
+            return Ok(MediaDelete::Gone);
+        }
+        let uses = media_usage::uses_in(&mut tx, id).await?;
+        if uses.blocks() && !force {
+            tx.rollback().await?;
+            return Ok(MediaDelete::Used(uses));
+        }
+        let users = if uses.any() {
+            media_usage::user_tags(&mut tx, id).await?
+        } else {
+            HashSet::new()
+        };
+        let owned: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_managed WHERE media_id = $1 ORDER BY id FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to lock the media item's files")?;
+        let Some(translations) = Item::delete_taking_in(&mut tx, id).await? else {
+            tx.rollback().await?;
+            return Ok(MediaDelete::Gone);
+        };
+        let uris: Vec<String> = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM file_managed WHERE id = ANY($1) RETURNING uri), \
+             queued AS (INSERT INTO pending_file_erasure (uri) SELECT uri FROM gone \
+                        ON CONFLICT DO NOTHING) \
+             SELECT uri FROM gone ORDER BY uri",
+        )
+        .bind(&owned)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to queue the media item's files for erasure")?;
+        tx.commit().await.context("failed to commit media delete")?;
+        crate::menu::invalidate_config_menus();
+
+        crate::edge_cache::purge(files);
+        crate::edge_cache::purge(users);
+        self.invalidate(id);
+        self.forget_translations(&translations);
+        self.forget_deleted_group(&item.item_type).await;
+        info!(item_id = %id, "media item deleted");
+        self.audit("delete", id, Some(user), Self::audit_details(item))
+            .await;
+        Ok(MediaDelete::Deleted(uris))
     }
 
     /// The files `fields` references, for an item of `item_type`, after its

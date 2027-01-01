@@ -1193,12 +1193,16 @@ pub(crate) async fn delete(
         menu_tree::move_children(&mut *conn, id, &stored.link.menu_name),
     )
     .await?;
+    // Its uses of media leave their counts before its rows go by the cascade,
+    // as any item's delete takes them (`aggregate::release`).
+    let freed = crate::aggregate::release_everywhere(&mut *conn, &[id]).await?;
     let gone = sqlx::query("DELETE FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2")
         .bind(id)
         .bind(tenant)
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .context("failed to delete a menu link")?;
+    freed.recount(&mut *conn).await?;
     Ok((gone.rows_affected() > 0).then_some(tenant))
 }
 
