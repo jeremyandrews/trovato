@@ -50,6 +50,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// place each other's rows.
 static PLACING: common::SiteLock = common::SiteLock::new("audit_placing");
 
+/// A replay of the erasures deletes every account that is back, also one another
+/// test just put back and is about to have replayed itself. `retention_test` takes
+/// the same name.
+static REPLAY: common::SiteLock = common::SiteLock::new("erasure_replay");
+
 /// A `host` mode app.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -1561,6 +1566,7 @@ fn the_operators_reports_name_the_site() {
 #[test]
 fn an_erasure_names_the_site_and_is_replayed_with_and_without_one() {
     run_test(async {
+        REPLAY.hold().await;
         let site = seed_site("bg57s26erase").await;
         let (_, gone) = site.person("leaver", site_roles::AUTHOR).await;
         let (_, older) = site.person("older", site_roles::AUTHOR).await;
