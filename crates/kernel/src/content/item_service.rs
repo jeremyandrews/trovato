@@ -6539,7 +6539,7 @@ impl ItemService {
             "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
              {alt} AS alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
-             FALSE AS held, \
+             FALSE AS held, FALSE AS named_before, \
              COALESCE(o.items, '{{}}') AS referenced_by{words} \
              FROM file_managed f \
              LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id {translation}\
