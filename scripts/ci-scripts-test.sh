@@ -4018,6 +4018,28 @@ expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" 
 }
 
 ci_tools_cases() {
+# The database of a CI job: only a job that asks has its server tuned.
+DBR="$WORK/dbr"; mkdir -p "$DBR/bin"
+cat > "$DBR/bin/psql" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$DBR_LOG"
+case "$*" in
+  *temp_file_limit*) echo 5GB ;;
+  *) echo f ;;
+esac
+EOF
+chmod +x "$DBR/bin/psql"
+dbr() {
+  : > "$DBR/log"
+  env PATH="$DBR/bin:$PATH" DBR_LOG="$DBR/log" DATABASE_URL=postgres://app:x@localhost/t \
+    SUPERUSER_DATABASE_URL=postgres://root:x@localhost/t "$@" "$ROOT/scripts/ci-database-role.sh"
+}
+dbr_tuned() { grep -c "ALTER SYSTEM SET" "$DBR/log"; }
+expect "database role: a job that asks for nothing" 0 dbr
+if [ "$(dbr_tuned)" = 0 ]; then pass "database role: keeps its server's settings"; else fail "database role: keeps its server's settings"; fi
+expect "database role: a job that asks for the tuning" 0 dbr CI_DATABASE_TUNING=1
+if [ "$(dbr_tuned)" = 4 ]; then pass "database role: has its server tuned"; else fail "database role: has its server tuned"; fi
+
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
 # through the binary, end to end. Built once, here, through

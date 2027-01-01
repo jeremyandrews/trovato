@@ -367,10 +367,7 @@ fn config_export_and_import_keep_the_switches() {
         use trovato_kernel::config_storage::DirectConfigStorage;
         use trovato_kernel::config_storage::yaml::{export_config, import_config};
 
-        let source = trovato_test_utils::ScratchDb::create("b106sw_export").await;
-        trovato_kernel::db::run_migrations(source.pool())
-            .await
-            .expect("migrate");
+        let source = common::migrated_db::migrated_scratch_db("b106sw_export").await;
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
              VALUES ('b106sw_roundtrip', 'Round trip', 'switches', true, 'Title', 'core', \
@@ -390,10 +387,7 @@ fn config_export_and_import_keep_the_switches() {
         .await
         .expect("export");
 
-        let target = trovato_test_utils::ScratchDb::create("b106sw_import").await;
-        trovato_kernel::db::run_migrations(target.pool())
-            .await
-            .expect("migrate");
+        let target = common::migrated_db::migrated_scratch_db("b106sw_import").await;
         import_config(
             &DirectConfigStorage::new(target.pool().clone()),
             target.pool(),

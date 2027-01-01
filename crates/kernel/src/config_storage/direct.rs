@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::plugin_config::{self, PluginConfigSet};
 use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
-    SearchFieldConfig, entity_types, parse_tag_id,
+    entity_types, parse_tag_id,
 };
 use crate::content::translation::{
     Source, TranslationChange, TranslationWrite, TranslationWritten,
@@ -32,6 +32,7 @@ use crate::models::{
     Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
     UpdateTag, UrlAlias,
 };
+use crate::search::weights;
 use crate::shallow::{Shallow, shallow};
 
 /// A menu link as its file has it.
@@ -67,6 +68,11 @@ struct ComingItems {
     /// What was not stored as its file said
     /// ([`ConfigStorage::take_warnings`]).
     warnings: Vec<String>,
+    /// The names of the lenses it brings, which another of them may name. One set
+    /// for a storage: only the command imports, one set at a time. Two imports at
+    /// once on one storage would need a set each, or the first to end takes away
+    /// the names the other brings too.
+    lenses: std::collections::BTreeSet<String>,
 }
 
 /// Direct database implementation of ConfigStorage.
@@ -100,6 +106,9 @@ pub struct DirectConfigStorage {
     /// they are stored. Of one import, which forgets its own when it ends
     /// (`forget_items`). Shared by every clone.
     coming_items: Arc<std::sync::Mutex<ComingItems>>,
+    /// Whether a command's process holds this, where no server has loaded what the
+    /// plugins declare for the display ([`Self::for_command`]).
+    command: bool,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -282,6 +291,7 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            command: false,
             lifecycle: None,
             file_alts: Arc::default(),
             coming_items: Arc::default(),
@@ -374,6 +384,14 @@ impl DirectConfigStorage {
     /// gathers' feed paths per site, as the live routes serve them.
     pub fn with_host_mode(mut self, host_mode: bool) -> Self {
         self.host_mode = host_mode;
+        self
+    }
+
+    /// The same storage, for a command: an import loads the looks and layouts the
+    /// enabled plugins declare before it checks a lens. A server has them. For one
+    /// import at a time (see `ComingItems::lenses`).
+    pub fn for_command(mut self) -> Self {
+        self.command = true;
         self
     }
 
@@ -601,40 +619,37 @@ impl DirectConfigStorage {
     async fn save_lens(&self, lens: &super::ConfigLens) -> Result<()> {
         let item_type = ItemType::find_by_type(&self.pool, &lens.item_type)
             .await?
-            .with_context(|| {
-                format!(
-                    "lens.{}.{} names item type '{}', which does not exist",
-                    lens.item_type, lens.lens, lens.item_type
-                )
-            })?;
-        let fields: Vec<trovato_sdk::types::FieldDefinition> = item_type
-            .settings
-            .get("fields")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .context("the item type's field definitions do not parse")?
-            .unwrap_or_default();
-        match crate::display::store::save(
+            .with_context(|| lens.unknown_type())?;
+        let fields = super::field_definitions(&item_type)?;
+        // A file that says what the site draws already leaves a shipped lens
+        // shipped: importing a site's own export changes nothing.
+        let held = crate::display::store::find(&self.pool, &lens.item_type, &lens.lens).await?;
+        if held.is_some_and(|held| held.config == lens.config()) {
+            return Ok(());
+        }
+        let coming = self.coming().lenses.clone();
+        match crate::display::store::save_beside(
             &self.pool,
             &lens.item_type,
             &lens.lens,
             &lens.config(),
             &fields,
+            &coming,
         )
         .await?
         {
-            Ok(()) => Ok(()),
-            Err(errors) => anyhow::bail!(
-                "invalid lens.{}.{}: {}",
-                lens.item_type,
-                lens.lens,
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
+            Ok(()) => {
+                let id = format!("{}.{}", lens.item_type, lens.lens);
+                self.record(
+                    "update",
+                    crate::display::store::AUDIT_ENTITY,
+                    &id,
+                    serde_json::json!({}),
+                )
+                .await;
+                Ok(())
+            }
+            Err(errors) => anyhow::bail!(lens.refusal(&errors)),
         }
     }
 
@@ -772,83 +787,70 @@ impl DirectConfigStorage {
 
     // ---- SearchFieldConfig helpers ----
 
-    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let config = sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config WHERE id = $1",
+    /// Record on the site's audit log what was changed there: config storage is
+    /// the command line's, which has no server's trail and acts on a site from
+    /// outside it, though the import runs in the site's scope.
+    async fn record(&self, action: &str, entity: &str, id: &str, details: serde_json::Value) {
+        let site = crate::tenant_scope::write_tenant();
+        let trail = crate::services::audit::AuditTrail::offline(self.pool.clone()).await;
+        let outside = crate::tenant_scope::Scope {
+            tenant: crate::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        crate::tenant_scope::scope(
+            outside,
+            trail.record_on(site, action, entity, id, None, details),
         )
-        .bind(uuid)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to fetch search field config")?;
-
-        Ok(config.map(ConfigEntity::SearchFieldConfig))
+        .await;
     }
 
-    async fn save_search_field_config(&self, config: &SearchFieldConfig) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO search_field_config (id, bundle, field_name, weight)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id) DO UPDATE SET
-                bundle = EXCLUDED.bundle,
-                field_name = EXCLUDED.field_name,
-                weight = EXCLUDED.weight
-            "#,
-        )
-        .bind(config.id)
-        .bind(&config.bundle)
-        .bind(&config.field_name)
-        .bind(&config.weight)
-        .execute(&self.pool)
-        .await
-        .context("failed to save search field config")?;
-
+    async fn save_search_field_config(&self, config: &super::SearchFieldConfig) -> Result<()> {
+        let site = crate::tenant_scope::write_tenant();
+        if weights::configure(&self.pool, site, config).await? {
+            let details =
+                serde_json::json!({ "field": config.field_name, "weight": config.weight });
+            self.record("update", weights::AUDIT_ENTITY, &config.bundle, details)
+                .await;
+        }
         Ok(())
     }
 
+    /// A weight's id as its config file names it.
+    fn search_config_id(id: &str) -> Result<Uuid> {
+        id.parse()
+            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))
+    }
+
+    async fn load_search_field_config(&self, id: &str) -> Result<Option<ConfigEntity>> {
+        let site = crate::tenant_scope::write_tenant();
+        let mut held =
+            weights::configured(&self.pool, site, None, Some(Self::search_config_id(id)?)).await?;
+        Ok(held.pop().map(ConfigEntity::SearchFieldConfig))
+    }
+
     async fn delete_search_field_config(&self, id: &str) -> Result<bool> {
-        let uuid = id
-            .parse::<Uuid>()
-            .map_err(|e| anyhow::anyhow!("invalid search field config ID '{id}': {e}"))?;
-
-        let result = sqlx::query("DELETE FROM search_field_config WHERE id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete search field config")?;
-
-        Ok(result.rows_affected() > 0)
+        let site = crate::tenant_scope::write_tenant();
+        let id = Self::search_config_id(id)?;
+        let Some(removed) = weights::unconfigure(&self.pool, site, id).await? else {
+            return Ok(false);
+        };
+        let details =
+            serde_json::json!({ "field": removed.field_name, "weight": weights::REMOVED });
+        self.record("update", weights::AUDIT_ENTITY, &removed.bundle, details)
+            .await;
+        Ok(true)
     }
 
     async fn list_search_field_configs(
         &self,
         filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let configs = if let Some(f) = filter {
-            if f.field.as_deref() == Some("bundle") {
-                if let Some(ref bundle) = f.value {
-                    sqlx::query_as::<_, SearchFieldConfig>(
-                        "SELECT id, bundle, field_name, weight FROM search_field_config WHERE bundle = $1 ORDER BY field_name",
-                    )
-                    .bind(bundle)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context("failed to list search field configs by bundle")?
-                } else {
-                    self.fetch_all_search_field_configs().await?
-                }
-            } else {
-                self.fetch_all_search_field_configs().await?
-            }
-        } else {
-            self.fetch_all_search_field_configs().await?
-        };
-
-        let mut entities: Vec<ConfigEntity> = configs
+        let bundle = filter
+            .filter(|f| f.field.as_deref() == Some("bundle"))
+            .and_then(|f| f.value.as_deref());
+        let site = crate::tenant_scope::write_tenant();
+        let mut entities: Vec<ConfigEntity> = weights::configured(&self.pool, site, bundle, None)
+            .await?
             .into_iter()
             .map(ConfigEntity::SearchFieldConfig)
             .collect();
@@ -864,15 +866,6 @@ impl DirectConfigStorage {
         }
 
         Ok(entities)
-    }
-
-    async fn fetch_all_search_field_configs(&self) -> Result<Vec<SearchFieldConfig>> {
-        sqlx::query_as::<_, SearchFieldConfig>(
-            "SELECT id, bundle, field_name, weight FROM search_field_config ORDER BY bundle, field_name",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list all search field configs")
     }
 
     // ---- Category helpers ----
@@ -2796,7 +2789,13 @@ impl DirectConfigStorage {
             entity_types::FILE => self.delete_file(id).await,
             entity_types::LENS => match crate::display::store::split_id(id) {
                 Some((item_type, lens)) => {
-                    crate::display::store::delete(&self.pool, item_type, lens).await
+                    let gone = crate::display::store::delete(&self.pool, item_type, lens).await?;
+                    if gone {
+                        let entity = crate::display::store::AUDIT_ENTITY;
+                        self.record("delete", entity, id, serde_json::json!({}))
+                            .await;
+                    }
+                    Ok(gone)
                 }
                 None => Ok(false),
             },
@@ -3048,6 +3047,25 @@ impl ConfigStorage for DirectConfigStorage {
         let mut coming = self.coming();
         Arc::make_mut(&mut coming.ids).retain(|id| !items.contains(id));
         coming.unchecked.retain(|(item, _)| !items.contains(item));
+    }
+
+    async fn expect_lenses(
+        &self,
+        coming: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<()> {
+        crate::display::store::reload(&self.pool).await?;
+        if self.command
+            && let Some(plugins) = &self.plugins
+        {
+            crate::display::plugin_defs::load_for_command(&plugins.dirs_of(enabled));
+        }
+        self.coming().lenses.extend(coming.iter().cloned());
+        Ok(())
+    }
+
+    fn forget_lenses(&self, coming: &std::collections::BTreeSet<String>) {
+        self.coming().lenses.retain(|name| !coming.contains(name));
     }
 
     // Not an `async fn`: see `crate::shallow`.

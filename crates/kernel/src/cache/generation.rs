@@ -246,7 +246,7 @@ impl CacheKind {
             "language" => CacheKind::Languages,
             "tenant_domain" => CacheKind::TenantDomains,
             "group_type" => CacheKind::GroupTypes,
-            "lens_config" => CacheKind::Lenses,
+            "lens_config" | "site_lens_config" => CacheKind::Lenses,
             "vote_kind" => CacheKind::VoteKinds,
             "plugin_site_policy" | "plugin_tenant" => CacheKind::SitePlugins,
             "image_style" | "image_set" => CacheKind::ImageStyles,

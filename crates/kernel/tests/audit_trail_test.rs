@@ -764,8 +764,7 @@ fn the_audit_log_page_lists_the_rows() {
 #[test]
 fn erased_audit_events_disappear_for_the_subject_and_actor() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("erase_plugin_audit").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("erase_plugin_audit").await;
         let app = TestApp::with_config(|config| config.database_url = db.url()).await;
         common::ensure_plugin_tables(&app, "trovato_audit_log");
         app.ensure_plugin_enabled("trovato_audit_log").await;

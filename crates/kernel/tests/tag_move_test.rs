@@ -50,30 +50,6 @@ fn admin() -> UserContext {
 // The old tables
 // =============================================================================
 
-/// Migrate `pool` to just before the tags move. On a release without it,
-/// every migration: that release's tables are the old ones.
-async fn migrate_to_before_the_move(pool: &PgPool) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
-        .await
-        .expect("read the migrations");
-    let first = migrator
-        .migrations
-        .iter()
-        .find(|m| m.description.replace(' ', "_") == MOVE)
-        .map_or(i64::MAX, |m| m.version);
-    migrator.migrations = migrator
-        .migrations
-        .iter()
-        .filter(|m| m.version < first)
-        .cloned()
-        .collect();
-    migrator
-        .run(pool)
-        .await
-        .expect("migrate to before the move");
-}
-
 /// The id a test gives its `n`th row of a kind: they sort by kind, then `n`.
 fn id(kind: u8, n: u32) -> Uuid {
     Uuid::from_u128((0x0b11_u128 << 112) | (u128::from(kind) << 96) | u128::from(n))
@@ -734,8 +710,7 @@ fn fixture(name: &str, answer: &str) -> String {
 #[test]
 fn the_move_keeps_every_tag_as_it_was() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_move").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_move", MOVE).await;
         let old = seed_old(db.pool()).await;
         let mut before = old_rows(db.pool()).await;
         assert_eq!(before.len(), 10 + MANY_TAGS as usize);
@@ -914,8 +889,7 @@ fn the_move_keeps_every_tag_as_it_was() {
 #[test]
 fn a_tag_with_the_id_of_an_item_stops_the_move() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_clash").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_clash", MOVE).await;
         let old = seed_old(db.pool()).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
@@ -950,8 +924,7 @@ fn a_tag_with_the_id_of_an_item_stops_the_move() {
 #[test]
 fn a_tag_with_the_slug_of_a_tag_item_stops_the_move() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_slug").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_slug", MOVE).await;
         let old = seed_old(db.pool()).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
@@ -982,9 +955,8 @@ fn a_tag_with_the_slug_of_a_tag_item_stops_the_move() {
 #[test]
 fn a_stopped_move_goes_on_where_it_stopped() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_resume").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_resume", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         let old = seed_old(pool).await;
         let mut before = old_rows(pool).await;
         // Something refuses a tag far into the second batch.
@@ -1043,9 +1015,8 @@ fn a_stopped_move_goes_on_where_it_stopped() {
 #[test]
 fn every_cycle_is_cut_beside_another() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_cycles").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_cycles", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         exec(
             pool,
             &format!(
@@ -1112,9 +1083,8 @@ fn every_cycle_is_cut_beside_another() {
 #[test]
 fn a_tag_with_the_lowest_id_moves() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_nil").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_nil", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         old_category(pool, TOPICS).await;
         let (nil, root) = (Uuid::nil(), id(1, 1));
         let net = DEFAULT_TENANT_ID;
@@ -1142,9 +1112,8 @@ fn a_tag_with_the_lowest_id_moves() {
 #[test]
 fn the_tag_type_is_read_on_each_tags_site() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_type").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_type", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         old_category(pool, TOPICS).await;
         let (site, main_tag, site_tag) = (id(9, 1), id(1, 1), id(1, 2));
         exec(
@@ -1212,8 +1181,7 @@ fn the_tag_type_is_read_on_each_tags_site() {
 #[test]
 fn kept_links_survive_a_save() {
     run_test(async {
-        let db = ScratchDb::create("bg11p13_links").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p13_links", MOVE).await;
         let old = seed_old(db.pool()).await;
         trovato_kernel::db::run_migrations(db.pool())
             .await

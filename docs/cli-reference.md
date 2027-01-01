@@ -984,8 +984,7 @@ site runs no plugin migrations and resolves no `env:` value.
   why, and counted as `skipped` in the summary: a `plugin_status` file (a
   site's plugins are enabled with `trovato site plugin enable`), a `role`
   (a site's own roles are made with `trovato site role add`), a `language`,
-  `stage`, `lens`, `search_field_config` or `vote_kind` file (the
-  network's), a `variable` that is not one of a site's own settings, and
+  `stage` or `vote_kind` file (the network's), a `variable` that is not one of a site's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a site.
 - A site's own settings are `site_name`, `site_slogan`, `site_mail`,

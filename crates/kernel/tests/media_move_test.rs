@@ -1380,9 +1380,8 @@ async fn old_media_items_take_their_files_back_and_still_save() {
 /// permission from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_install_has_no_grid_and_no_old_permission() {
-    let db = ScratchDb::create("bg15f_fresh").await;
+    let db = common::migrated_db::migrated_scratch_db("bg15f_fresh").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let types: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type WHERE kind = 'media'")
         .fetch_one(pool)
         .await

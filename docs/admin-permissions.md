@@ -542,7 +542,7 @@ administrator property to open these screens.
 |---|---|---|
 | `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over the types that site has (every other trigger: see below) |
 | `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
-| `/admin/structure/types/{type}/search/add`, `/search/{field}/delete` and `/search/reindex` | GET, POST | `administer site`, and a 404 on a site's own host |
+| `/admin/structure/types/{type}/search/add`, `/search/{field}/delete`, `/search/reindex`, and `/search/restore`, which goes back to the shipped search weights | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own weights |
 | `/admin/structure/types/{type}/restore`, which puts a type the site changed back as shipped | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |

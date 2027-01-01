@@ -453,7 +453,7 @@
             feedSettings.hidden = !display.feed;
             if (display.feed) {
                 if (feedItemsInput) feedItemsInput.value = display.feed.items || 20;
-                if (feedFullContentCheckbox) feedFullContentCheckbox.checked = display.feed.full_content === true;
+                if (feedFullContentCheckbox) feedFullContentCheckbox.checked = display.feed.full_content !== false;
             }
         }
         if (baseTableSelect)        baseTableSelect.value        = definition.base_table;

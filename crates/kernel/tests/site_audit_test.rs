@@ -50,6 +50,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// place each other's rows.
 static PLACING: common::SiteLock = common::SiteLock::new("audit_placing");
 
+/// A replay of the erasures deletes every account that is back, also one another
+/// test just put back and is about to have replayed itself. `retention_test` takes
+/// the same name.
+static REPLAY: common::SiteLock = common::SiteLock::new("erasure_replay");
+
 /// A `host` mode app.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -1149,6 +1154,7 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .execute(&app().db)
         .await
         .unwrap();
+        let mut running = Vec::new();
         for args in [
             vec!["site", "domain", "add", &machine, &hostname],
             vec!["site", "domain", "primary", &machine, &hostname],
@@ -1168,8 +1174,9 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
             vec!["site", "limits", &machine],
             vec!["site", "limits", &machine, "--clear"],
         ] {
-            trovato(&args).await;
+            recorded_or_done(&mut running, tenant, &args).await;
         }
+        succeeded(running).await;
         let first = sqlx::query_scalar::<_, String>(
             "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND hostname <> $2",
         )
@@ -1209,6 +1216,11 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
 
 /// Run the command line on this database, with the audit log's plugin.
 async fn trovato(args: &[&str]) {
+    run_trovato(args).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// [`trovato`], with what it printed as the error when it fails.
+async fn run_trovato(args: &[&str]) -> Result<(), String> {
     let root = common::project_root();
     let work = tempfile::tempdir().unwrap();
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
@@ -1232,13 +1244,59 @@ async fn trovato(args: &[&str]) {
         .kill_on_drop(true)
         .output()
         .await
-        .expect("run trovato");
-    assert!(
-        out.status.success(),
+        .map_err(|e| format!("{args:?}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
         "{args:?}: {}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+}
+
+/// A command that is still running.
+type Running = tokio::task::JoinHandle<Result<(), String>>;
+
+/// Start `trovato` with `args`, and return once the site's log has one more row
+/// or the command has ended.
+///
+/// A command writes its row after its change, and then waits a second for the
+/// running servers. The next command may start in that second: what it does and
+/// records still comes after. One that records nothing is waited for to its end.
+/// Nothing fails here, so that no command is left running: see [`succeeded`].
+async fn recorded_or_done(running: &mut Vec<Running>, tenant: Uuid, args: &[&str]) {
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_log WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&app().db)
+            .await
+            .ok()
+    };
+    // Where the log cannot be read, the command is waited for to its end.
+    let before = rows().await.unwrap_or(i64::MAX);
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let command = tokio::spawn(async move {
+        run_trovato(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
+    });
+    while !command.is_finished() && rows().await.is_none_or(|now| now <= before) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    running.push(command);
+}
+
+/// Wait for every command, and only then fail if one did: the test's rows go
+/// when it fails, and a command may not still be using them.
+async fn succeeded(running: Vec<Running>) {
+    let mut failed = Vec::new();
+    for command in running {
+        match command.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => failed.push(e),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// An item type given to a site from the command line is a change to that site,
@@ -1274,6 +1332,143 @@ fn a_type_given_to_a_site_is_in_its_trail() {
         assert_eq!(rows.matches("<tr>").count(), 1, "{rows}");
         assert!(rows.contains(NETWORK_ADMIN), "{rows}");
         assert_eq!(other.sign_in().await.count(&path).await, 0);
+    });
+}
+
+/// A site's search weights and lenses are that site's, so who changes them, puts
+/// them back or brings them from the main site is in its trail (BG57 part S11), and
+/// in no other site's.
+#[test]
+fn a_sites_search_weights_and_lenses_are_in_its_trail() {
+    run_test(async {
+        use trovato_kernel::config_storage::{
+            ConfigEntity, ConfigLens, ConfigStorage, DirectConfigStorage,
+        };
+        let app = ready().await;
+        let (site, other) = (seed_site("weighted").await, seed_site("unweighted").await);
+        let name = format!("s11_{}", suffix());
+        let removed = name.clone();
+        defer_cleanup(move || async move {
+            common::remove_type(&app.db, &removed)
+                .await
+                .expect("remove the test's type");
+        });
+        common::forget_vector_jobs_on_exit(&app.db, &name);
+        let text = json!({ "fields": [{
+            "field_name": "words", "field_type": { "Text": { "max_length": null } },
+            "label": "Words", "required": false, "cardinality": 1, "settings": {},
+            "personal_data": false,
+        }] });
+        app.state
+            .content_types()
+            .create(&name, "Notice", None, text)
+            .await
+            .expect("the main site writes a type");
+        app.state
+            .search()
+            .configure_field(&name, "words", 'B')
+            .await
+            .expect("the main site weights it");
+        let details = async |tenant: Uuid| -> Vec<(String, String, Value)> {
+            sqlx::query_as(
+                "SELECT action, entity_type, details FROM audit_log \
+                 WHERE tenant_id = $1 AND split_part(entity_id, '.', 1) = $2 ORDER BY created, id",
+            )
+            .bind(tenant)
+            .bind(&name)
+            .fetch_all(&app.db)
+            .await
+            .expect("read the trail")
+        };
+        let row = |action: &str, entity: &str, details: Value| {
+            (action.to_string(), entity.to_string(), details)
+        };
+
+        // From the command line.
+        site_templates::adopt(&app.db, &site.machine, "item_type", &name, false)
+            .await
+            .expect("give the site the type");
+        // This server hears of it now and not at its next poll.
+        app.state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("load the types");
+        // On the site's own screens.
+        let owner = site.sign_in().await;
+        let page = format!("/admin/structure/types/{name}/search");
+        let remove = format!("{page}/words/delete");
+        let restore = format!("{page}/restore");
+        for (form, path, action, fields) in [
+            ("search_weight_delete_form", &remove, &remove, ""),
+            (
+                "search_weight_form",
+                &page,
+                &format!("{page}/add"),
+                "&field_name=words&weight=C",
+            ),
+            ("search_weights_restore_form", &restore, &restore, ""),
+        ] {
+            let body = form_fields(&owner.page(path).await, form) + fields;
+            let request = Request::post(action.as_str())
+                .header("content-type", "application/x-www-form-urlencoded");
+            let (status, answer) = owner.send(request, body).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{action}: {answer}");
+        }
+        // A config import into the site. The second changes nothing.
+        let lens = ConfigEntity::Lens(ConfigLens {
+            item_type: name.clone(),
+            lens: "full".to_string(),
+            layout: Default::default(),
+            fields: vec![serde_json::from_value(json!({ "field": "words" })).unwrap()],
+            groups: Vec::new(),
+        });
+        for _ in 0..2 {
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                DirectConfigStorage::new(app.db.clone()).save(&lens),
+            )
+            .await
+            .expect("import a lens");
+        }
+        // Back to the template: the site has the main site's weight again, and
+        // no lens.
+        site_templates::adopt(&app.db, &site.machine, "item_type", &name, true)
+            .await
+            .expect("give the site the template again");
+
+        assert_eq!(
+            details(site.tenant).await,
+            [
+                row(
+                    "create",
+                    "item_type",
+                    json!({ "name": name, "search_weights": true })
+                ),
+                row(
+                    "update",
+                    "search_weights",
+                    json!({ "field": "words", "weight": "none" })
+                ),
+                row(
+                    "update",
+                    "search_weights",
+                    json!({ "field": "words", "weight": "C" })
+                ),
+                row("restore", "search_weights", json!({})),
+                row("update", "lens", json!({})),
+                row(
+                    "update",
+                    "item_type",
+                    json!({ "name": name, "added": [], "removed": [],
+                            "search_weights": true, "lenses": ["full"] })
+                ),
+            ]
+        );
+        assert_eq!(details(other.tenant).await, []);
+        let rows = owner.rows(&format!("{AUDIT}?q={name}")).await;
+        assert_eq!(rows.matches("<tr>").count(), 6, "{rows}");
+        assert_eq!(rows.matches(NETWORK_ADMIN).count(), 3, "{rows}");
     });
 }
 
@@ -1424,6 +1619,7 @@ fn the_operators_reports_name_the_site() {
 #[test]
 fn an_erasure_names_the_site_and_is_replayed_with_and_without_one() {
     run_test(async {
+        REPLAY.hold().await;
         let site = seed_site("bg57s26erase").await;
         let (_, gone) = site.person("leaver", site_roles::AUTHOR).await;
         let (_, older) = site.person("older", site_roles::AUTHOR).await;
