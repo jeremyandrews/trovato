@@ -251,29 +251,41 @@ $$;
 
 -- Make the entries under each of the comments at `p_threads` of `p_hosts` again,
 -- which a statement hid, showed or deleted. One under another of them is done with it.
+--
+-- Most comments have no reply: the key that follows one in the thread says so. That key is
+-- looked up once for all the comments before it, because a statement that deleted ten
+-- thousand of them left as many dead rows to pass.
 CREATE FUNCTION comment_entries_follow(p_hosts UUID[], p_threads TEXT[]) RETURNS VOID
 LANGUAGE plpgsql SET enable_seqscan TO 'off' SET enable_nestloop TO 'on' AS $$
 DECLARE
+    -- A host deleted with its comments leaves none behind.
+    there UUID[] := ARRAY(SELECT id FROM item WHERE id = ANY(p_hosts));
     c RECORD;
     host UUID;
     top TEXT;
+    following TEXT COLLATE "C";
 BEGIN
     FOR c IN SELECT DISTINCT u.host_id, u.thread COLLATE "C" AS thread
              FROM unnest(p_hosts, p_threads) AS u(host_id, thread)
-             -- A host deleted with its comments leaves none behind, and most comments have
-             -- no reply: what follows one in the thread says so.
-             WHERE EXISTS (SELECT 1 FROM item WHERE id = u.host_id)
-               AND (SELECT r.thread FROM item r WHERE r.host_id = u.host_id
-                    AND r.thread > u.thread COLLATE "C" ORDER BY r.thread LIMIT 1)
-                   < u.thread || '/'
+             WHERE u.host_id = ANY(there)
              ORDER BY 1, 2
     LOOP
-        IF host IS NOT DISTINCT FROM c.host_id AND starts_with(c.thread, top || '.') THEN
+        IF host IS DISTINCT FROM c.host_id THEN
+            host := c.host_id;
+            top := NULL;
+            following := '';
+        ELSIF starts_with(c.thread, top || '.') THEN
             CONTINUE;
         END IF;
-        host := c.host_id;
-        top := c.thread;
-        PERFORM comment_entries_below(host, top);
+        -- NULL when the thread ends before.
+        IF following <= c.thread THEN
+            following := (SELECT r.thread FROM item r WHERE r.host_id = host
+                          AND r.thread > c.thread ORDER BY r.thread LIMIT 1);
+        END IF;
+        IF following < c.thread || '/' THEN
+            top := c.thread;
+            PERFORM comment_entries_below(host, top);
+        END IF;
     END LOOP;
 END;
 $$;

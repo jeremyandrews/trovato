@@ -42,9 +42,10 @@ $$;
 CREATE OR REPLACE FUNCTION item_search_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     -- A comment's is written by `trg_item_search_comment`.
-    IF NEW.kind <> 1 THEN
-        NEW.search_vector := item_search_vector(NEW.id, NEW.type, NEW.title, NEW.fields, NEW.tenant_id);
+    IF NEW.kind = 1 THEN
+        RETURN NEW;
     END IF;
+    NEW.search_vector := item_search_vector(NEW.id, NEW.type, NEW.title, NEW.fields, NEW.tenant_id);
     RETURN NEW;
 END;
 $$;
