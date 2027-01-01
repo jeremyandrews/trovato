@@ -1,0 +1,1 @@
+Importing 1,000 or more menu links no longer fails with `deadlock detected` while a field index is built. The import ran `ANALYZE item` inside its transaction without the lock that index builds take turns by, so each could wait for the other. It now asks for that lock once, and goes on without `ANALYZE` when a build holds it.

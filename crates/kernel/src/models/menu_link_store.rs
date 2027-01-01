@@ -46,6 +46,7 @@ use super::stage::LIVE_STAGE_ID;
 use crate::content::item_write::{self, ItemRow, WriteStage};
 use crate::content::menu_link_kind::{LINK, MENU_LINK_TYPE, PARENT, WEIGHT};
 use crate::content::menu_tree;
+use crate::gather::field_index;
 
 /// The key holding how a link to a page was written.
 pub(crate) const WRITTEN: &str = "_path";
@@ -635,13 +636,18 @@ pub(crate) async fn drawn_alike(
 pub(crate) const MANY: usize = 1_000;
 
 /// Tell the planner of the `stored` links of a set, when they are many, for the
-/// statements that follow: it plans for the few there were before otherwise.
+/// statements that follow: it plans for the few there were before otherwise. Not
+/// while a field index is built: the build may be waiting for this transaction.
 pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
-    if stored >= MANY {
-        sqlx::query("ANALYZE item")
-            .execute(conn)
+    if stored >= MANY
+        && !field_index::analyze_in_transaction(conn)
             .await
-            .context("failed to count the links stored")?;
+            .context("failed to count the links stored")?
+    {
+        tracing::debug!(
+            stored,
+            "a field index is being built: the links are not counted"
+        );
     }
     Ok(())
 }

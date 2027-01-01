@@ -2349,8 +2349,10 @@ const STATEMENTS_A_LINK: usize = 7;
 #[test]
 fn an_import_of_many_links_costs_a_few_statements_each() {
     run_test(async {
-        let site = site("bg15u-import").await;
-        let storage = DirectConfigStorage::new(host_app().db.clone());
+        // A database of its own: beside a field index build of another test, the planner
+        // would not be told.
+        let db = common::migrated_db::migrated_scratch_db("menu_link_import").await;
+        let storage = DirectConfigStorage::new(db.pool().clone());
         let mut runs = Vec::new();
         for count in [10, 20, 1_000] {
             let menu = format!("many{count}");
@@ -2376,10 +2378,7 @@ fn an_import_of_many_links_costs_a_few_statements_each() {
                 })
                 .collect();
             let set: Vec<&trovato_kernel::models::MenuLink> = set.iter().collect();
-            let (saved, ran) = site
-                .own
-                .within(statements_of(storage.save_menu_links(&set)))
-                .await;
+            let (saved, ran) = statements_of(storage.save_menu_links(&set)).await;
             for one in saved.expect("import the links") {
                 one.expect("import a link");
             }
