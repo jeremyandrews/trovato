@@ -1070,6 +1070,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -1603,6 +1604,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # As in the Test job, for the same 50-odd linked binaries.
       - name: Free up runner disk space
@@ -1811,6 +1813,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in

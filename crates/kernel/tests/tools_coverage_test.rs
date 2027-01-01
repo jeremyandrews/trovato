@@ -593,7 +593,14 @@ fn domain_of(path: &str) -> usize {
     DOMAINS.iter().position(|d| *d == name).unwrap()
 }
 
-fn entries() -> Vec<Entry> {
+/// Every state changing handler. The source is scanned once, for all the tests: a
+/// scan is seconds, and none of them changes what it reads.
+fn entries() -> &'static [Entry] {
+    static ENTRIES: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(scan);
+    &ENTRIES
+}
+
+fn scan() -> Vec<Entry> {
     let routes_dir = manifest().join("src/routes");
     let mut files: Vec<(String, String)> = Vec::new();
     for entry in std::fs::read_dir(&routes_dir).unwrap() {
@@ -818,7 +825,7 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
         ROUTES_ALLOWED.len(),
         pending.len()
     );
-    for (domain, n) in pending_by_domain(&entries) {
+    for (domain, n) in pending_by_domain(entries) {
         println!("  pending in {domain}: {n}");
     }
 
@@ -930,7 +937,7 @@ fn every_named_tool_is_registered() {
 #[test]
 fn the_coverage_table_is_current() {
     let entries = entries();
-    let generated = table(&entries);
+    let generated = table(entries);
     let path = coverage_doc();
     let current = std::fs::read_to_string(&path).unwrap_or_default();
     let (Some(begin), Some(end)) = (current.find(BEGIN), current.find(END)) else {

@@ -134,11 +134,39 @@ fn fields_setting(note_filterable: Option<bool>) -> Value {
     ]})
 }
 
-async fn site(label: &str) -> Site {
-    install_capture();
-    let db = ScratchDb::create_from_template(label, template().await).await;
-    let pool = db.pool().clone();
+/// The databases the tests copy. Each is made once per test binary, by the
+/// first test that asks for it, and every copy starts with its rows, indexes and
+/// planner statistics as they are.
+#[derive(Clone, Copy)]
+enum Fixture {
+    /// [`ITEMS`] items and no field index yet.
+    Plain,
+    /// [`Fixture::Plain`] with every index of the marked fields built.
+    Built,
+    /// [`FEW_ITEMS`] items and no field index yet, for a test that looks at
+    /// what the worker does and reads no plan.
+    Few,
+    /// [`Fixture::Few`] with every index of the marked fields built.
+    FewBuilt,
+}
 
+/// Enough for more than one slice of a fill, and a tenth of the work.
+const FEW_ITEMS: i64 = 1_200;
+
+/// A copy of `fixture`, and the services on it.
+async fn site(label: &str, fixture: Fixture) -> Site {
+    install_capture();
+    let db = ScratchDb::create_from_template(label, template(fixture).await).await;
+    let site = on(db).await;
+    if matches!(fixture, Fixture::Built | Fixture::FewBuilt) {
+        site.gather.refresh_served().await;
+    }
+    site
+}
+
+/// The services on `db`, as one server runs them.
+async fn on(db: ScratchDb) -> Site {
+    let pool = db.pool().clone();
     let types = Arc::new(ContentTypeRegistry::new(
         pool.clone(),
         Duration::from_secs(60),
@@ -157,32 +185,60 @@ async fn site(label: &str) -> Site {
 /// The label of the seeded database the tests copy.
 const TEMPLATE: &str = "field_index_template";
 
-/// The name of the seeded database every [`site`] copies, built on
-/// first use.
+/// The name of the database a copy of `fixture` is made from, built on first
+/// use.
 ///
-/// Seeded once per test binary rather than once per test (B396): migrating
-/// and seeding 12,000 items took three to five seconds of each test's nine
-/// (measured locally, 2026-12-01), twelve times over. Postgres copies a template by
-/// its files, so each copy starts with the same rows and the same planner
-/// statistics as a database seeded for it alone.
+/// Migrating and seeding 12,000 items took three to five seconds of each test's
+/// nine (B396, measured locally, 2026-12-01), and filling the copies and building
+/// the eight indexes most of the rest: ten tests each did it again before their
+/// own first step (B686). Postgres copies a template by its files, so a copy is
+/// the database a test would have built for itself.
 ///
 /// Held in a `static`, so never dropped: the next run's
 /// [`ScratchDb::drop_stale`] clears it, once it is five minutes old and
 /// nobody is connected to it.
-async fn template() -> &'static str {
-    static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-    NAME.get_or_init(|| async {
-        ScratchDb::drop_stale(TEMPLATE).await;
-        let db = ScratchDb::create(TEMPLATE).await;
-        seed(db.pool()).await;
+async fn template(fixture: Fixture) -> &'static str {
+    type Name = tokio::sync::OnceCell<String>;
+    static PLAIN: Name = Name::const_new();
+    static BUILT: Name = Name::const_new();
+    static FEW: Name = Name::const_new();
+    static FEW_BUILT: Name = Name::const_new();
+    async fn seeded(label: &str, items: i64) -> String {
+        ScratchDb::drop_stale(label).await;
+        let db = ScratchDb::create(label).await;
+        seed(db.pool(), items).await;
         db.keep_as_template().await
-    })
-    .await
+    }
+    async fn built(label: &str, seeded: &str) -> String {
+        ScratchDb::drop_stale(label).await;
+        let site = on(ScratchDb::create_from_template(label, seeded).await).await;
+        site.build_indexes().await;
+        site._db.keep_as_template().await
+    }
+    match fixture {
+        Fixture::Plain => PLAIN.get_or_init(|| seeded(TEMPLATE, ITEMS)).await,
+        Fixture::Few => {
+            FEW.get_or_init(|| seeded("field_index_few", FEW_ITEMS))
+                .await
+        }
+        Fixture::Built => {
+            let plain = Box::pin(template(Fixture::Plain)).await;
+            BUILT
+                .get_or_init(|| built("field_index_built", plain))
+                .await
+        }
+        Fixture::FewBuilt => {
+            let few = Box::pin(template(Fixture::Few)).await;
+            FEW_BUILT
+                .get_or_init(|| built("field_index_few_built", few))
+                .await
+        }
+    }
 }
 
 /// Migrate `pool`'s database and seed the fixture: the `fx_rec` type, its
-/// tags, [`ITEMS`] items, some of them translated, and fresh statistics.
-async fn seed(pool: &PgPool) {
+/// tags, `items` items, some of them translated, and fresh statistics.
+async fn seed(pool: &PgPool, items: i64) {
     trovato_kernel::db::run_migrations(pool).await.unwrap();
 
     sqlx::query(
@@ -240,7 +296,7 @@ async fn seed(pool: &PgPool) {
                   'note', to_jsonb('n' || (n % 20)), \
                   'body', jsonb_build_object('value', repeat(md5(n::text), 60), 'format', 'plain_text') \
                 )), 'en' \
-         FROM generate_series(1, {ITEMS}) n"
+         FROM generate_series(1, {items}) n"
     )))
     .execute(pool)
     .await
@@ -664,8 +720,7 @@ async fn a_kept_template_survives_cleanup_while_its_run_lasts() {
 /// type's `item_fv_` GIN), and none filters or sorts on the document.
 #[tokio::test]
 async fn planner_uses_the_field_index_for_every_shape() {
-    let site = site("field_index_plan").await;
-    site.build_indexes().await;
+    let site = site("field_index_plan", Fixture::Built).await;
     let mut failures = Vec::new();
     for (name, shape) in shapes(&site.pool).await {
         let (_, statements) = run(&site, &shape).await;
@@ -716,8 +771,7 @@ async fn planner_uses_the_field_index_for_every_shape() {
 /// answers, from the same rows an indexed field would give.
 #[tokio::test]
 async fn an_unmarked_field_has_no_index_and_still_answers() {
-    let site = site("field_index_unmarked").await;
-    site.build_indexes().await;
+    let site = site("field_index_unmarked", Fixture::Built).await;
     let indexes = site.indexes().await;
     assert!(!indexes.contains("item_fx_fx_rec__note"), "{indexes:?}");
     // Long text cannot be indexed.
@@ -739,8 +793,7 @@ async fn an_unmarked_field_has_no_index_and_still_answers() {
 /// deleting the field, drops it.
 #[tokio::test]
 async fn the_setting_creates_and_drops_the_index() {
-    let site = site("field_index_toggle").await;
-    site.build_indexes().await;
+    let site = site("field_index_toggle", Fixture::FewBuilt).await;
     assert!(!site.indexes().await.contains("item_fx_fx_rec__note"));
     // A type with marked fields has its own index on `created`.
     assert!(site.indexes().await.contains("item_fc_fx_rec__created"));
@@ -812,7 +865,7 @@ async fn the_setting_creates_and_drops_the_index() {
 /// included.
 #[tokio::test]
 async fn results_are_the_same_with_and_without_the_indexes() {
-    let site = site("field_index_same").await;
+    let site = site("field_index_same", Fixture::Plain).await;
     let shapes = shapes(&site.pool).await;
     let mut before = Vec::new();
     for (name, shape) in &shapes {
@@ -832,8 +885,7 @@ async fn results_are_the_same_with_and_without_the_indexes() {
 /// values match too.
 #[tokio::test]
 async fn number_and_wrapped_values_match_what_is_stored() {
-    let site = site("field_index_values").await;
-    site.build_indexes().await;
+    let site = site("field_index_values", Fixture::Built).await;
     let def = definition(json!({"filters": [
         f("fields.price", "greater_or_equal", json!(100)),
         f("fields.price", "less_or_equal", json!(110))]}));
@@ -891,8 +943,7 @@ async fn number_and_wrapped_values_match_what_is_stored() {
 /// memory, not the database.
 #[tokio::test]
 async fn a_gather_request_sends_an_exact_number_of_statements() {
-    let site = site("field_index_count").await;
-    site.build_indexes().await;
+    let site = site("field_index_count", Fixture::Built).await;
     for (name, shape) in shapes(&site.pool).await {
         let (_, statements) = run(&site, &shape).await;
         let expected = match (name, &shape) {
@@ -912,8 +963,7 @@ async fn a_gather_request_sends_an_exact_number_of_statements() {
 /// trigger), so a gather finds the item by its new value at once.
 #[tokio::test]
 async fn a_save_keeps_the_copy_current() {
-    let site = site("field_index_save").await;
-    site.build_indexes().await;
+    let site = site("field_index_save", Fixture::FewBuilt).await;
     let id: String = sqlx::query_scalar(
         "UPDATE item SET fields = fields || jsonb_build_object('city', jsonb_build_object('value', 'renamed')) \
          WHERE id = md5('item43')::uuid RETURNING id::text",
@@ -965,7 +1015,7 @@ async fn a_save_keeps_the_copy_current() {
 /// left failed.
 #[tokio::test]
 async fn drains_at_once_build_every_index() {
-    let site = site("field_index_together").await;
+    let site = site("field_index_together", Fixture::Plain).await;
     field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
         .await
         .unwrap();
@@ -1004,8 +1054,7 @@ async fn drains_at_once_build_every_index() {
 /// reload; this drops the entry to stand for that.
 #[tokio::test]
 async fn an_uncached_content_type_entry_still_reads_by_kind() {
-    let site = site("field_index_expired").await;
-    site.build_indexes().await;
+    let site = site("field_index_expired", Fixture::Built).await;
     site.types.invalidate(TYPE);
     assert!(
         site.types.get(TYPE).is_none(),
@@ -1097,8 +1146,7 @@ async fn insert_with_note(pool: &PgPool, note: &str) -> String {
 /// before the save, and an indexed filter on the new value missed it.
 #[tokio::test]
 async fn a_save_during_the_fill_keeps_its_value() {
-    let site = site("field_index_fill_race").await;
-    site.build_indexes().await;
+    let site = site("field_index_fill_race", Fixture::FewBuilt).await;
 
     // A save of item 44's note, held open.
     let mut save = site.pool.begin().await.unwrap();
@@ -1157,8 +1205,7 @@ async fn a_save_during_the_fill_keeps_its_value() {
 /// PostgreSQL shows another session's progress only to the role that logged in.
 #[tokio::test]
 async fn a_build_shows_postgresqls_own_phase() {
-    let site = site("field_index_phase").await;
-    site.build_indexes().await;
+    let site = site("field_index_phase", Fixture::FewBuilt).await;
     site.set_note_filterable(Some(true)).await;
     field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
         .await
@@ -1206,7 +1253,7 @@ async fn a_build_shows_postgresqls_own_phase() {
 /// saved then was missing from both, until its next save.
 #[tokio::test]
 async fn an_unmarked_field_stays_whole_until_its_drop() {
-    let site = site("field_index_unmark").await;
+    let site = site("field_index_unmark", Fixture::Few).await;
     site.set_note_filterable(Some(true)).await;
     site.build_indexes().await;
     // A second server, serving the note from its index.
@@ -1286,7 +1333,7 @@ async fn an_unmarked_field_stays_whole_until_its_drop() {
 /// before the build and after.
 #[tokio::test]
 async fn a_number_too_large_for_numeric_reads_as_none() {
-    let site = site("field_index_overflow").await;
+    let site = site("field_index_overflow", Fixture::Few).await;
     let insert = "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
          VALUES (gen_random_uuid(), $1, 'Huge', '00000000-0000-0000-0000-000000000000', 1, \
                  1800000000, 1800000000, jsonb_build_object('price', $2::text), 'en')";

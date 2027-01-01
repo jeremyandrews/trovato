@@ -952,9 +952,8 @@ async fn config_import_refuses_the_same_value_with_the_same_message() {
     use trovato_kernel::config_storage::DirectConfigStorage;
     use trovato_kernel::config_storage::yaml::import_config;
 
-    let db = trovato_test_utils::ScratchDb::create("fc_config_import").await;
+    let db = common::migrated_db::migrated_scratch_db("fc_config_import").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let storage = DirectConfigStorage::new(pool.clone());
 
     let set = |label: &str, id: Uuid, code: &str| {

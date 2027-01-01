@@ -1154,6 +1154,7 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         .execute(&app().db)
         .await
         .unwrap();
+        let mut running = Vec::new();
         for args in [
             vec!["site", "domain", "add", &machine, &hostname],
             vec!["site", "domain", "primary", &machine, &hostname],
@@ -1173,8 +1174,9 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
             vec!["site", "limits", &machine],
             vec!["site", "limits", &machine, "--clear"],
         ] {
-            trovato(&args).await;
+            recorded_or_done(&mut running, tenant, &args).await;
         }
+        succeeded(running).await;
         let first = sqlx::query_scalar::<_, String>(
             "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND hostname <> $2",
         )
@@ -1214,6 +1216,11 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
 
 /// Run the command line on this database, with the audit log's plugin.
 async fn trovato(args: &[&str]) {
+    run_trovato(args).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// [`trovato`], with what it printed as the error when it fails.
+async fn run_trovato(args: &[&str]) -> Result<(), String> {
     let root = common::project_root();
     let work = tempfile::tempdir().unwrap();
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
@@ -1237,13 +1244,59 @@ async fn trovato(args: &[&str]) {
         .kill_on_drop(true)
         .output()
         .await
-        .expect("run trovato");
-    assert!(
-        out.status.success(),
+        .map_err(|e| format!("{args:?}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
         "{args:?}: {}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+}
+
+/// A command that is still running.
+type Running = tokio::task::JoinHandle<Result<(), String>>;
+
+/// Start `trovato` with `args`, and return once the site's log has one more row
+/// or the command has ended.
+///
+/// A command writes its row after its change, and then waits a second for the
+/// running servers. The next command may start in that second: what it does and
+/// records still comes after. One that records nothing is waited for to its end.
+/// Nothing fails here, so that no command is left running: see [`succeeded`].
+async fn recorded_or_done(running: &mut Vec<Running>, tenant: Uuid, args: &[&str]) {
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_log WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&app().db)
+            .await
+            .ok()
+    };
+    // Where the log cannot be read, the command is waited for to its end.
+    let before = rows().await.unwrap_or(i64::MAX);
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let command = tokio::spawn(async move {
+        run_trovato(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
+    });
+    while !command.is_finished() && rows().await.is_none_or(|now| now <= before) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    running.push(command);
+}
+
+/// Wait for every command, and only then fail if one did: the test's rows go
+/// when it fails, and a command may not still be using them.
+async fn succeeded(running: Vec<Running>) {
+    let mut failed = Vec::new();
+    for command in running {
+        match command.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => failed.push(e),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// An item type given to a site from the command line is a change to that site,

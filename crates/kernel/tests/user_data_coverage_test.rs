@@ -11,10 +11,7 @@ use trovato_kernel::services::user_erasure::REGISTRY;
 #[test]
 fn every_user_column_has_an_erasure_rule() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("user_data_coverage").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("kernel schema");
+        let db = common::migrated_db::migrated_scratch_db("user_data_coverage").await;
         let mut plugins = HashMap::new();
         for entry in std::fs::read_dir(project_root().join("plugins")).expect("stock plugins") {
             let path = entry.expect("plugin directory").path();
