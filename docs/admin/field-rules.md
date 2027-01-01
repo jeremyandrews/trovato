@@ -44,17 +44,20 @@ same form. Manage fields shows it for each field.
 
 A new field is the last until you choose another. What you close is gone at once, from
 pages that were kept for visitors too. A listing that filters or sorts people by a field
-leaves out, for a viewer who may not see that field, everybody but themselves.
+leaves out, for a viewer who may not see that field, everybody but themselves. While a
+plugin that decides field access is missing or fails, it leaves them out as well.
 
 The six fields about notifications offer no choice: how somebody is told of things is
 always their own. People fill in their profile on their account page, `/user/profile`,
 which says under each field who sees it, with "at most" where a limit of the field, or a
 plugin that decides field access, may keep it from more. While such a plugin is
 missing or fails, the fields are off that page and off everybody's profile until it is
-repaired; the rest of the page still saves. A
+repaired, and only administrators still see them; the rest of the page still saves. A
 field cannot have a name that page has for the account: `name`, `mail`, `display_name`,
 `timezone`, `data_retention_days` or `current_password`, nor `title`, `status`, `log`,
 `op` or `fields`, nor one that starts with an underscore.
+
+A profile is not moderated: its type has no such setting, because a person saves their own.
 
 A required field asks for its value from who fills it in or already did: a person who
 left it empty can still save the rest of that page.

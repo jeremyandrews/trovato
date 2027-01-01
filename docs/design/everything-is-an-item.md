@@ -1025,8 +1025,14 @@ and deletion with the account, the rule of the Kind step
   left out. A required field that is empty and stays empty refuses nothing.
 - The menus come before the account, and the account before the profile, in this save
   too. It holds the account from the start as its own update does, so two saves of one
-  account take turns. A save writes the fields that changed over those stored when its
-  turn comes, so two of different fields keep both.
+  account take turns. A save writes the fields the person changed over those stored when
+  its turn comes, so two of different fields keep both, and of two of one field the later
+  stays. Changed is measured against what the form showed: a browser posts every field,
+  and the form's state has a digest of each as it was drawn (`form/as_posted.rs`). A form
+  shown again keeps the digests of the first, so what was typed stays a change.
+- No workflow moderates a profile, as none moderates a menu link. The type's form does
+  not offer it, and the form, the registry and a config import refuse it; a type that has
+  it already is read as one without.
 - The type takes no new Media or File field, nor one in a section: `access/files.rs`
   opens a file by the content that shows it, and has no rule for a profile yet.
 
@@ -1054,7 +1060,9 @@ Built as follows.
   shown before it runs. When they are shown every field it reads, it lists the profiles
   by them. When one is closed, or the gather reads something that may hold any
   field (a search, a ranking, a plugin's operator), it leaves out every profile but the
-  viewer's own. A joined profile is reached by nobody, whatever its fields say.
+  viewer's own, and that one too while a plugin that guards fields is missing or does not
+  answer. A joined profile is reached by nobody, whatever its fields say. A list of
+  translations asks only when a profile has one.
 - **The values a filter offers** come from the fields the viewer is shown, and those of an
   open field are read each time and never kept, so a closed field, a changed value and a
   blocked person are gone from them at once.
