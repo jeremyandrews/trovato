@@ -1,0 +1,237 @@
+<section class="comments" id="comments">
+    <h2 class="comments__title">Comments (3)</h2>
+
+    
+    
+
+    
+    
+    <ol class="comments__list" role="list">
+        
+        
+        
+        <li class="comments__item">
+        <article class="comment comment--depth-0" id="comment-ID">
+            <h3 class="comment__heading">
+                <span class="comment__author">WRITER</span>
+                <time>WHEN</time>
+                <span class="comment__subject">Said</span>
+            </h3>
+            
+            
+            
+            <div class="comment__body">
+                First remark 
+            </div>
+            
+            
+            <footer class="comment__footer">
+                
+                <ul class="comment__links links inline">
+                
+                <li><a href="/comment/reply/ID/ID" class="comment__reply-link" data-parent-id="ID" aria-label="Reply to WRITER">Reply</a></li>
+                
+                
+                <li><a href="/comment/ID/edit" class="comment__edit-link">Edit</a></li>
+                
+                
+                </ul>
+            </footer>
+            
+        </article>
+        <ol class="comments__replies" role="list">
+        
+        
+        
+        <li class="comments__item">
+        <article class="comment comment--depth-1" id="comment-ID">
+            <h4 class="comment__heading">
+                <span class="comment__author">WRITER</span>
+                <time>WHEN</time>
+                
+            </h4>
+            
+            
+            
+            <div class="comment__body">
+                A reply 
+            </div>
+            
+            
+            <footer class="comment__footer">
+                
+                <ul class="comment__links links inline">
+                
+                <li><a href="/comment/reply/ID/ID" class="comment__reply-link" data-parent-id="ID" aria-label="Reply to WRITER">Reply</a></li>
+                
+                
+                <li><a href="/comment/ID/edit" class="comment__edit-link">Edit</a></li>
+                
+                
+                </ul>
+            </footer>
+            
+        </article>
+        </li></ol></li>
+        
+        
+        
+        <li class="comments__item">
+        <article class="comment comment--depth-0" id="comment-ID">
+            <h3 class="comment__heading">
+                <span class="comment__author">WRITER</span>
+                <time>WHEN</time>
+                <span class="comment__subject">Said</span>
+            </h3>
+            
+            
+            
+            <div class="comment__body">
+                Second remark 
+            </div>
+            
+            
+            <footer class="comment__footer">
+                
+                <ul class="comment__links links inline">
+                
+                <li><a href="/comment/reply/ID/ID" class="comment__reply-link" data-parent-id="ID" aria-label="Reply to WRITER">Reply</a></li>
+                
+                
+                <li><a href="/comment/ID/edit" class="comment__edit-link">Edit</a></li>
+                
+                
+                </ul>
+            </footer>
+            
+        </article>
+        </li>
+        
+    </ol>
+    
+    
+    
+
+
+    
+    
+
+    
+    <div class="comment-form-wrapper" id="comment-form">
+        <h3 class="comment-form__title">Add a Comment</h3>
+        
+        <form id="comment_form" action="/api/v1/item/ID/comments" method="post" class="form comment-form" data-comment-form="" data-form-pipeline>
+    
+    <input type="hidden" name="_token" value="TOKEN">
+    <input type="hidden" name="_form_build_id" value="BUILD">
+    
+
+    
+
+    
+
+    
+
+    <input type="hidden" id="parent_id" name="parent_id" value="">
+<div class="form-item form-item--textfield">
+    
+    <label for="subject" class="form-item__label">
+        Subject (optional)
+    </label>
+    
+
+     
+
+    <input
+        type="text"
+        id="subject"
+        name="subject"
+        class="form-text"
+        
+        
+        
+        
+        maxlength="255"
+        
+        
+        
+    >
+
+     
+
+    
+
+    
+</div>
+<div class="form-item form-item--textarea">
+    
+    <label for="body" class="form-item__label">
+        Your comment
+    </label>
+    
+
+     
+
+    <textarea
+        id="body"
+        name="body"
+        class="form-textarea"
+        rows="4"
+        placeholder="Write your comment..."
+        
+        
+        
+        
+    ></textarea>
+
+     
+
+    
+
+    
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="preview"
+        name="preview"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Preview
+    </button>
+     
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="op"
+        name="op"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Post Comment
+    </button>
+     
+</div>
+<div class="form-item form-item--markup">
+    <span id="replying-to" class="replying-indicator" hidden>Replying to comment <span id="reply-parent-id"></span> <button type="button" class="cancel-reply">Cancel</button></span> 
+</div>
+<div class="form-item form-item--markup">
+    <p class="comment-form__status" data-comment-status role="status" aria-live="polite"></p> 
+</div>
+ 
+</form>
+
+<link rel="stylesheet" href="&#x2F;static&#x2F;css&#x2F;forms.css?v=VERSION">
+ 
+    </div>
+    
+</section>
+
+
+
+<script src="/static/js/comment-reply.js?v=VERSION"></script>
+<script src="/static/js/comment-post.js

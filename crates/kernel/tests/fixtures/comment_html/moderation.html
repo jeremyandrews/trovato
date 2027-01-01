@@ -1,0 +1,73 @@
+<dl class="comment-meta">
+        <dt>Author</dt>
+        <dd>WRITER</dd>
+        <dt>Content</dt>
+        <dd>
+            
+            <a href="/admin/content/ID/edit">HOST</a>
+            
+        </dd>
+        <dt>Posted</dt>
+        <dd><time>WHEN</time></dd>
+        
+    </dl><form id="comment_edit_form" action="&#x2F;admin&#x2F;content&#x2F;comments&#x2F;ID&#x2F;edit" method="post" class="form" data-form-pipeline novalidate>
+    <input type="hidden" name="_token" value="TOKEN">
+    <input type="hidden" name="_form_build_id" value="BUILD">
+    
+
+    
+
+
+
+    
+
+    
+
+     
+
+
+
+<div class="form-item form-item--text">
+    <label class="form-item__label" for="subject">Subject</label> 
+    <input type="text" id="subject" name="subject" class="form-text" value="Said"  maxlength="255"> 
+</div>
+ 
+ 
+
+
+
+<div class="form-item form-item--textarea">
+    <label class="form-item__label" for="body">Comment Body</label> 
+    <textarea id="body" name="body" class="form-textarea" rows="6">First remark</textarea> 
+</div>
+ 
+ 
+
+
+<div class="form-item form-item--select">
+    <label class="form-item__label" for="status">Status <span class="form-item__need">(required)</span></label> 
+    <select id="status" name="status" class="form-select" required> 
+        
+        
+        
+        <option value="2">Pending review</option>
+        
+        
+        <option value="1" selected>Published</option>
+        
+        
+        <option value="0">Unpublished</option>
+        
+        
+        <option value="3">Spam</option>
+        
+        
+    </select>
+</div>
+ 
+<div class="form-actions">
+    <button type="submit" id="op" name="op" class="form-submit button button--primary">Save</button> 
+    <a href="/admin/content/comments" class="button button--secondary">Cancel</a> 
+</div>
+ 
+</form>

@@ -678,10 +678,7 @@ fn a_filter_offers_only_values_of_items_the_viewer_may_open() {
 #[test]
 fn the_indexed_lists_follow_the_same_rule() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b436facet").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("b436facet").await;
         let name: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(db.pool())
             .await

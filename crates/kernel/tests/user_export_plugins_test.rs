@@ -41,7 +41,12 @@ static PLUGIN_STATE: common::SiteLock = common::SiteLock::new("plugin:test_user_
 /// restore, so neither side changes the row under the other.
 static RECORD_REF_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_record_ref");
 
-async fn app() -> TestApp {
+/// The app of every test here, started with the plugins enabled. One start: each
+/// compiles all six. It keeps them whatever the status rows say between two tests,
+/// which each put back.
+static APP: tokio::sync::OnceCell<TestApp> = tokio::sync::OnceCell::const_new();
+
+async fn app() -> &'static TestApp {
     PLUGIN_STATE.hold().await;
     RECORD_REF_STATUS.hold().await;
     trovato_test_utils::env::load_dotenv();
@@ -82,16 +87,19 @@ async fn app() -> TestApp {
             .await
             .unwrap_or_else(|e| panic!("failed to install '{plugin}': {e:#}"));
     }
-    let app = TestApp::with_config(|config| {
-        if std::env::var_os("PLUGINS_DIR").is_none() {
-            config.plugins_dirs = vec![common::project_root().join("plugins")];
+    APP.get_or_init(|| async {
+        let app = TestApp::with_config(|config| {
+            if std::env::var_os("PLUGINS_DIR").is_none() {
+                config.plugins_dirs = vec![common::project_root().join("plugins")];
+            }
+        })
+        .await;
+        for plugin in STOCK {
+            common::ensure_plugin_tables(&app, plugin);
         }
+        app
     })
-    .await;
-    for plugin in STOCK {
-        common::ensure_plugin_tables(&app, plugin);
-    }
-    app
+    .await
 }
 
 async fn user(app: &TestApp, label: &str) -> Uuid {
@@ -174,6 +182,7 @@ async fn export_on(app: &TestApp, owner: Uuid, tenant: Option<Uuid>) -> (Value, 
         retention_hours: 1,
         dispatcher: app.state.tap_dispatcher().clone(),
         tap_services: app.state.tap_services().clone(),
+        permissions: app.state.permissions().clone(),
     };
     let job = Uuid::now_v7();
     sqlx::query("INSERT INTO data_export_job(id,user_id,tenant_id) VALUES($1,$2,$3)")
@@ -239,12 +248,12 @@ fn rows_of(export: &Value, plugin: &str) -> Vec<Value> {
 fn plugins_contribute_only_the_asking_accounts_rows() {
     run_test(async {
         let app = app().await;
-        let me = user(&app, "expme").await;
-        let other = user(&app, "expother").await;
-        seed_plugin_rows(&app, me, "mine").await;
-        seed_plugin_rows(&app, other, "theirs").await;
+        let me = user(app, "expme").await;
+        let other = user(app, "expother").await;
+        seed_plugin_rows(app, me, "mine").await;
+        seed_plugin_rows(app, other, "theirs").await;
 
-        let export = export_of(&app, me).await;
+        let export = export_of(app, me).await;
 
         // A fixture returning two records lands under its own name, and a
         // claim to be another plugin does not move or overwrite anything.
@@ -308,7 +317,7 @@ fn plugins_contribute_only_the_asking_accounts_rows() {
 fn a_network_administrators_export_has_their_rows_on_sites() {
     run_test(async {
         let app = app().await;
-        let me = user(&app, "expboss").await;
+        let me = user(app, "expboss").await;
         let machine = format!("exp-{}", Uuid::now_v7().simple());
         let site = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
             .await
@@ -358,14 +367,14 @@ fn a_network_administrators_export_has_their_rows_on_sites() {
             None,
             Some(trovato_kernel::models::tenant::DEFAULT_TENANT_ID),
         ] {
-            let rows = of_probe(&export_on(&app, me, asked_on).await.0);
+            let rows = of_probe(&export_on(app, me, asked_on).await.0);
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0]["user_id"], me_there);
             assert_eq!(rows[0]["entity_id"], me_there);
             assert_eq!(rows[0]["ip_address"], "203.0.113.88");
             assert_eq!(rows[0]["details"]["mail"], "boss@example.test");
         }
-        let on_the_site = export_on(&app, me, Some(site)).await.0;
+        let on_the_site = export_on(app, me, Some(site)).await.0;
         assert_eq!(of_probe(&on_the_site), Vec::<Value>::new());
     });
 }
@@ -374,13 +383,13 @@ fn a_network_administrators_export_has_their_rows_on_sites() {
 fn consent_is_exported_with_nulls_and_with_values() {
     run_test(async {
         let app = app().await;
-        let id = user(&app, "expconsent").await;
+        let id = user(app, "expconsent").await;
         sqlx::query("UPDATE users SET consent_given=NULL, consent_date=NULL, consent_version=NULL, data_retention_days=NULL WHERE id=$1")
             .bind(id)
             .execute(&app.db)
             .await
             .unwrap();
-        let export = export_of(&app, id).await;
+        let export = export_of(app, id).await;
         let consent = export["consent"].as_object().expect("consent is present");
         for key in ["given", "date", "policy_version", "data_retention_days"] {
             assert!(consent.contains_key(key), "{key} must be present");
@@ -392,7 +401,7 @@ fn consent_is_exported_with_nulls_and_with_values() {
             .execute(&app.db)
             .await
             .unwrap();
-        let export = export_of(&app, id).await;
+        let export = export_of(app, id).await;
         assert_eq!(
             export["consent"],
             json!({"given": true, "date": "2026-01-02T03:04:05Z", "policy_version": "2026-01", "data_retention_days": 365})
@@ -404,7 +413,7 @@ fn consent_is_exported_with_nulls_and_with_values() {
 fn the_export_is_valid_against_its_schema_and_as2() {
     run_test(async {
         let app = app().await;
-        let id = user(&app, "expas2").await;
+        let id = user(app, "expas2").await;
         app.ensure_conference_type().await;
         let item = Uuid::now_v7();
         let comment = Uuid::now_v7();
@@ -429,7 +438,7 @@ fn the_export_is_valid_against_its_schema_and_as2() {
             .store(&app.db)
             .await;
         }
-        let export = export_of(&app, id).await;
+        let export = export_of(app, id).await;
 
         let schema: Value = serde_json::from_str(
             &std::fs::read_to_string(
@@ -482,7 +491,7 @@ fn the_export_is_valid_against_its_schema_and_as2() {
 fn large_sets_are_complete_and_a_failed_read_is_named() {
     run_test(async {
         let app = app().await;
-        let me = user(&app, "explarge").await;
+        let me = user(app, "explarge").await;
         // One more than a page, so a plugin that stops at its first page loses a row.
         sqlx::query("INSERT INTO audit_log (action, entity_type, entity_id, user_id) SELECT 'probe', 'item', 'n' || n, $1 FROM generate_series(1, 501) n")
             .bind(me)
@@ -503,7 +512,7 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
             .execute(&app.db)
             .await
             .unwrap();
-        let export = export_of(&app, me).await;
+        let export = export_of(app, me).await;
         for (plugin, key) in [
             ("trovato_audit_log", "entity_id"),
             ("trovato_content_locking", "entity_id"),
@@ -517,6 +526,9 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
         }
 
         // A read that fails is a failure of that plugin's export, not an empty set.
+        // With a row in each table: over none, a statement the server has prepared
+        // before never looks at the account it is given, and does not fail.
+        seed_plugin_rows(app, me, "failed").await;
         let services = app.state.tap_services().clone();
         for plugin in STOCK {
             let state = trovato_kernel::tap::RequestState::new(
@@ -535,7 +547,7 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
                 .await;
             assert!(
                 matches!(outcome, trovato_kernel::tap::DispatchOutcome::Failed(_)),
-                "{plugin}: a failed read must not look like an empty export"
+                "{plugin}: a failed read must not look like an empty export: {outcome:?}"
             );
         }
     });
@@ -545,7 +557,7 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
 fn attachments_are_the_referenced_files_the_archive_holds() {
     run_test(async {
         let app = app().await;
-        let id = user(&app, "expfiles").await;
+        let id = user(app, "expfiles").await;
         app.ensure_conference_type().await;
         let item = Uuid::now_v7();
         let storage = app.state.files().storage().clone();
@@ -632,7 +644,7 @@ fn attachments_are_the_referenced_files_the_archive_holds() {
         }
 
         drop(conn);
-        let (export, names) = export_with_names(&app, id).await;
+        let (export, names) = export_with_names(app, id).await;
         // The files' media items are the uploader's too, and exported beside it.
         let article = export["items"]
             .as_array()
@@ -662,7 +674,7 @@ fn attachments_are_the_referenced_files_the_archive_holds() {
 fn a_type_without_a_title_field_exports_a_note() {
     run_test(async {
         let app = app().await;
-        let id = user(&app, "expnote").await;
+        let id = user(app, "expnote").await;
         let kind = format!("nt_{}", &Uuid::now_v7().simple().to_string()[20..]);
         sqlx::query("INSERT INTO item_type (type, label, has_title, plugin) VALUES ($1, 'No title', FALSE, 'test_user_export')")
             .bind(&kind)
@@ -697,7 +709,7 @@ fn a_type_without_a_title_field_exports_a_note() {
             .await
             .unwrap();
         }
-        let export = export_of(&app, id).await;
+        let export = export_of(app, id).await;
         let kinds = |t: &str| {
             export["items"]
                 .as_array()

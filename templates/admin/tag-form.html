@@ -2,7 +2,7 @@
 
 {% block page_title %}{% if editing %}{{ t(s="Edit tag {name}", name=label) }}{% else %}{{ t(s="Add tag to {category}", category=category.label) }}{% endif %}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="A tag is one term in the {category} category.", category=category.label) }}</p>{% endblock page_intro %}
-{% block page_actions %}<a href="{{ urls.list }}" class="button button--secondary">{{ t(s="Tags in {category}", category=category.label) }}</a>{% endblock page_actions %}
+{% block page_actions %}<a href="{{ urls.list }}" class="button button--secondary">{{ t(s="Tags in {category}", category=category.label) }}</a>{% if revisions %} <a href="{{ revisions }}" class="button button--secondary">{{ t(s="Revisions") }}</a>{% endif %}{% endblock page_actions %}
 
 {% block content %}
 <div class="admin-card">

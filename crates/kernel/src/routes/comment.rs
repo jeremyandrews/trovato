@@ -14,13 +14,15 @@ use uuid::Uuid;
 use crate::content::FilterPipeline;
 use crate::content::InvalidFieldValues;
 use crate::content::comment_kind::{
-    CommentNotice, CommentRefused, NewComment, ThreadCursor, ThreadOrder,
+    CommentFields, CommentItem, CommentNotice, CommentRefused, JudgedAs, NewComment, ThreadCursor,
+    ThreadOrder,
 };
 use crate::content::comment_settings::{MAX_NUMBERED_PAGE, page_shown, pages_of};
 use crate::error::AppError;
 use crate::models::comment::normalize_subject;
 use crate::models::{Comment, CommentStatus, UpdateComment};
 use crate::pagination::{Page, PageParams};
+use crate::routes::comment_fields::{self, FieldForm};
 use crate::routes::helpers::{PageId, require_csrf_header, require_login_json, user_context_for};
 use crate::state::AppState;
 
@@ -51,6 +53,18 @@ pub(crate) fn form_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::Validat
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
     }
+    // The type took another field, or lost one, since the form was built, or a guard
+    // of fields fails.
+    if let Some(
+        refused @ (CommentRefused::UnknownField
+        | CommentRefused::Format
+        | CommentRefused::Unavailable),
+    ) = e.downcast_ref::<CommentRefused>()
+    {
+        return Some(vec![crate::form::ValidationError::form(
+            refused.to_string(),
+        )]);
+    }
     e.downcast_ref::<InvalidFieldValues>().map(field_errors)
 }
 
@@ -74,22 +88,54 @@ pub(crate) fn field_errors(refused: &InvalidFieldValues) -> Vec<crate::form::Val
         .collect()
 }
 
-/// What the rules of the comment type refuse of a form's subject and body,
-/// before the form is checked as a whole: `comment` is the one an edit is of.
-/// A rule that cannot be asked is logged, and the save asks it again.
+/// What a comment form was posted with for the fields its type adds, and what
+/// is wrong with it: a value that is none for its field, and what the rules of
+/// the comment type refuse of the subject, the body and those fields together,
+/// before the form is checked as a whole. A rule that cannot be asked is
+/// logged, and the save asks it again.
 pub(crate) async fn form_problems(
     state: &AppState,
-    subject: Option<&str>,
-    body: &str,
+    viewer: &crate::tap::UserContext,
+    fields: &FieldForm,
+    posted: &crate::content::submission::PostedForm,
     comment: Option<Uuid>,
-) -> Vec<crate::form::ValidationError> {
-    match state.items().comment_problems(subject, body, comment).await {
+) -> (CommentFields, Vec<crate::form::ValidationError>) {
+    let (values, unread) = match fields.read(state, viewer, posted).await {
+        Ok(values) => (values, Vec::new()),
+        Err(errors) => (None, errors),
+    };
+    let judged = match comment {
+        Some(id) => JudgedAs::Edit(id, fields.links()),
+        None => JudgedAs::New(fields.item_type()),
+    };
+    let refused = state
+        .items()
+        .comment_problems(
+            posted.get("subject"),
+            posted.get("body").unwrap_or_default(),
+            values.clone(),
+            judged,
+            viewer,
+        )
+        .await;
+    let mut errors = match refused {
         Ok(refused) => refused.as_ref().map(field_errors).unwrap_or_default(),
-        Err(e) => {
+        Err(e) => form_refusal(&e).unwrap_or_else(|| {
             tracing::error!(error = %e, "failed to check a comment against its type");
             Vec::new()
-        }
+        }),
+    };
+    // Values that could not be read were not there to judge: what the rules
+    // say of those fields is not what is wrong with them.
+    if !unread.is_empty() {
+        errors.retain(|e| {
+            !e.field
+                .as_deref()
+                .is_some_and(|element| fields.holds(element))
+        });
+        errors.extend(unread);
     }
+    (values, errors)
 }
 
 /// The JSON API's answer to a refused comment write: the comment's own
@@ -113,8 +159,11 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
         | CommentRefused::TooDeep
         | CommentRefused::NoHost
         | CommentRefused::Fixed
-        | CommentRefused::UnknownStatus => StatusCode::BAD_REQUEST,
+        | CommentRefused::UnknownStatus
+        | CommentRefused::UnknownField => StatusCode::BAD_REQUEST,
+        CommentRefused::Format => StatusCode::FORBIDDEN,
         CommentRefused::LiveOnly | CommentRefused::NoCommentType => StatusCode::CONFLICT,
+        CommentRefused::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     AppError::with_status(status, refused.to_string())
 }
@@ -169,6 +218,51 @@ pub struct CommentResponse {
     pub created: i64,
     pub changed: i64,
     pub depth: i16,
+    /// The fields the comment's type adds, by name: those the viewer may see.
+    /// Absent when there is none.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CommentResponse {
+    /// `comment` as the API shows it, with `fields` for those of its type's own
+    /// fields the viewer may see.
+    fn of(
+        comment: CommentItem,
+        author: Option<AuthorInfo>,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        let comment = comment.comment;
+        Self {
+            body_html: render_comment_body(&comment),
+            id: comment.id,
+            item_id: comment.item_id,
+            parent_id: comment.parent_id,
+            author_id: comment.author_id,
+            author,
+            subject: comment.subject,
+            body: comment.body,
+            status: comment.status,
+            created: comment.created,
+            changed: comment.changed,
+            depth: comment.depth,
+            fields,
+        }
+    }
+
+    /// [`Self::of`] for one comment, asking what `viewer` may see of it.
+    async fn of_one(
+        state: &AppState,
+        viewer: &crate::tap::UserContext,
+        comment: CommentItem,
+        author: Option<AuthorInfo>,
+    ) -> Self {
+        let fields = comment_fields::values(state, viewer, std::slice::from_ref(&comment))
+            .await
+            .pop()
+            .unwrap_or_default();
+        Self::of(comment, author, fields)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +284,9 @@ pub struct CreateCommentRequest {
     pub parent_id: Option<Uuid>,
     #[serde(default)]
     pub subject: Option<String>,
+    /// Values for the fields the comment type adds, by name.
+    #[serde(default)]
+    pub fields: CommentFields,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +298,10 @@ pub struct UpdateCommentRequest {
     /// takes once this is validated.
     #[serde(default)]
     pub subject: Option<String>,
+    /// Values for the fields the comment's type adds, by name: one it does not
+    /// name stays as it is, and a null takes a value away.
+    #[serde(default)]
+    pub fields: CommentFields,
 }
 
 /// One comment submission, however it arrived.
@@ -220,7 +321,7 @@ pub struct UpdateCommentRequest {
 ///   through the forms pipeline (the `_token` hidden input, its saved state,
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
 ///   because the caller is a browser following a form submission.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CommentSubmission {
     /// Comment text.
     pub body: String,
@@ -228,6 +329,9 @@ pub struct CommentSubmission {
     pub subject: Option<String>,
     /// Parent comment, for a threaded reply.
     pub parent_id: Option<Uuid>,
+    /// Values for the fields the comment type adds: a JSON request's, and a
+    /// form's once it was checked.
+    pub fields: CommentFields,
     /// Every posted field of a form submission, for the forms pipeline;
     /// `None` when the request is JSON and its token is in the header.
     pub posted: Option<crate::content::submission::PostedForm>,
@@ -249,6 +353,7 @@ impl CommentSubmission {
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
                 .and_then(|v| v.parse().ok()),
+            fields: None,
             posted: Some(posted),
             wants_redirect: true,
         }
@@ -283,6 +388,7 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for CommentSubmission {
             body: request.body,
             subject: request.subject,
             parent_id: request.parent_id,
+            fields: request.fields,
             posted: None,
             wants_redirect: false,
         })
@@ -291,10 +397,31 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for CommentSubmission {
 
 /// What a comment form shows: the subject and body to fill in, and on the
 /// item page the reply controls `comment-reply.js` and `comment-post.js` use.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CommentFormValues<'a> {
     subject: &'a str,
     body: &'a str,
+    /// The submission the form is shown again for, which holds what was typed
+    /// into the fields the comment type adds.
+    posted: Option<&'a crate::content::submission::PostedForm>,
+    /// Those fields as that submission was read: `None` for a form not posted yet.
+    fields: Option<FieldForm>,
+}
+
+impl<'a> CommentFormValues<'a> {
+    /// What `submission`, posted as `posted` and read as `fields`, holds.
+    fn posted(
+        submission: &'a CommentSubmission,
+        posted: &'a crate::content::submission::PostedForm,
+        fields: Option<FieldForm>,
+    ) -> Self {
+        Self {
+            subject: submission.subject.as_deref().unwrap_or_default(),
+            body: &submission.body,
+            posted: Some(posted),
+            fields,
+        }
+    }
 }
 
 /// The comment form's Preview button, and the field a click on it posts.
@@ -459,9 +586,6 @@ async fn list_item_comments(
             .await
             .map_err(failed)?
             .comments
-            .into_iter()
-            .map(|c| c.comment)
-            .collect()
     };
     let page = Page::new(data, u64::try_from(total).unwrap_or(0), window);
 
@@ -471,7 +595,8 @@ async fn list_item_comments(
         std::collections::HashMap::new();
 
     let (total, window) = (page.total, (page.page, page.per_page));
-    for comment in page.data {
+    let fields = comment_fields::values(&state, &user, &page.data).await;
+    for (comment, fields) in page.data.into_iter().zip(fields) {
         let author = if include_author {
             if let Some(cached) = author_cache.get(&comment.author_id) {
                 Some(cached.clone())
@@ -489,22 +614,7 @@ async fn list_item_comments(
             None
         };
 
-        let body_html = render_comment_body(&comment);
-
-        comment_responses.push(CommentResponse {
-            id: comment.id,
-            item_id: comment.item_id,
-            parent_id: comment.parent_id,
-            author_id: comment.author_id,
-            author,
-            subject: comment.subject,
-            body: comment.body,
-            body_html,
-            status: comment.status,
-            created: comment.created,
-            changed: comment.changed,
-            depth: comment.depth,
-        });
+        comment_responses.push(CommentResponse::of(comment, author, fields));
     }
 
     Ok(Json(Page {
@@ -532,18 +642,21 @@ async fn create_comment(
     // token, its saved state and `tap_form_validate`. A refusal is the reply
     // form again, with the errors and what was written.
     let posted = submission.posted.take();
+    let mut asked = None;
     let checked = match &posted {
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
             // What the comment type refuses, said on the form beside whatever
             // else the pipeline finds.
-            let rule = form_problems(
+            let fields = FieldForm::of_new(
                 &state,
-                submission.subject.as_deref(),
-                &submission.body,
-                None,
+                &viewer,
+                &comment_type_for(&state, item_id).await,
+                Some(posted),
             )
             .await;
+            let (values, rule) = form_problems(&state, &viewer, &fields, posted, None).await;
+            submission.fields = values;
             let checked = super::admin_form::check_as(
                 &state,
                 &session,
@@ -557,14 +670,16 @@ async fn create_comment(
                 // Preview: the comment as it would be posted, above the form
                 // still holding it. Nothing is written.
                 Ok(_) if posted.get(PREVIEW_BUTTON).is_some() => {
-                    return preview_page(&state, &session, &viewer, item_id, &submission).await;
+                    let values = CommentFormValues::posted(&submission, posted, Some(fields));
+                    return preview_page(&state, &session, &viewer, item_id, &submission, values)
+                        .await;
                 }
-                Ok(form_state) => Some(Ok((form_state, viewer))),
+                Ok(form_state) => {
+                    asked = Some(fields);
+                    Some(Ok((form_state, viewer)))
+                }
                 Err(Ok(errors)) => {
-                    let values = CommentFormValues {
-                        subject: submission.subject.as_deref().unwrap_or_default(),
-                        body: &submission.body,
-                    };
+                    let values = CommentFormValues::posted(&submission, posted, Some(fields));
                     return reply_page(
                         &state,
                         &session,
@@ -582,10 +697,28 @@ async fn create_comment(
         None => None,
     };
     let result = match checked {
-        Some(Err(refusal)) => Err(refusal),
+        Some(Err(refusal)) => Err(NotPosted::Answer(refusal)),
         Some(Ok((form_state, viewer))) => {
+            let written = submission.clone();
             let result =
                 create_comment_inner(&state, &session, &headers, item_id, submission, true).await;
+            // What only the save finds (a value another comment has) is said on
+            // the form too, which keeps what was written.
+            if let Err(NotPosted::OnForm(errors)) = &result
+                && let Some(posted) = &posted
+            {
+                let values = CommentFormValues::posted(&written, posted, asked);
+                return reply_page(
+                    &state,
+                    &session,
+                    item_id,
+                    written.parent_id,
+                    values,
+                    errors,
+                    None,
+                )
+                .await;
+            }
             if result.is_ok()
                 && let Some(posted) = &posted
             {
@@ -602,7 +735,13 @@ async fn create_comment(
             result
         }
         None => create_comment_inner(&state, &session, &headers, item_id, submission, false).await,
-    };
+    }
+    .map_err(|refused| match refused {
+        NotPosted::Answer(error) => error,
+        NotPosted::OnForm(errors) => {
+            AppError::bad_request(errors.first().map_or("Bad request", |e| e.message.as_str()))
+        }
+    });
 
     if !wants_redirect {
         // JSON in, JSON out: byte-for-byte what an API client got before.
@@ -661,17 +800,24 @@ async fn preview_page(
     viewer: &crate::tap::UserContext,
     item_id: Uuid,
     submission: &CommentSubmission,
+    values: CommentFormValues<'_>,
 ) -> axum::response::Response {
-    let values = CommentFormValues {
-        subject: submission.subject.as_deref().unwrap_or_default(),
-        body: &submission.body,
-    };
-    let preview = Some(serde_json::json!({
+    // The fields its type adds, as they would be read once posted.
+    let written = CommentItem::preview(
+        comment_type_for(state, item_id).await,
+        submission.fields.clone(),
+    );
+    let drawn = comment_fields::shown(state, viewer, std::slice::from_ref(&written)).await;
+    let fields = drawn.comments.first().cloned().unwrap_or_default();
+    let preview = serde_json::json!({
+
         "author_name": viewer.name(),
         "created": chrono::Utc::now().timestamp(),
         "subject": normalize_subject(submission.subject.as_deref()),
         "body_html": render_body(NEW_COMMENT_FORMAT, &submission.body),
-    }));
+        "fields": fields.fields,
+        "fields_html": fields.html,
+    });
     reply_page(
         state,
         session,
@@ -679,7 +825,7 @@ async fn preview_page(
         submission.parent_id,
         values,
         &[],
-        preview,
+        Some((preview, drawn)),
     )
     .await
 }
@@ -690,6 +836,20 @@ async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
     super::helpers::item_path(state, item_id).await
 }
 
+/// Why a comment was not created.
+enum NotPosted {
+    /// Refused for something its writer can put right on the form it came from.
+    OnForm(Vec<crate::form::ValidationError>),
+    /// Any other answer.
+    Answer(AppError),
+}
+
+impl From<AppError> for NotPosted {
+    fn from(error: AppError) -> Self {
+        Self::Answer(error)
+    }
+}
+
 /// Create a comment. Shared by both request encodings.
 async fn create_comment_inner(
     state: &AppState,
@@ -698,7 +858,7 @@ async fn create_comment_inner(
     item_id: Uuid,
     request: CommentSubmission,
     form_checked: bool,
-) -> Result<CommentResponse, AppError> {
+) -> Result<CommentResponse, NotPosted> {
     // Check authentication
     let user = require_login_json(state, session).await?;
     let user_id = user.id;
@@ -730,47 +890,35 @@ async fn create_comment_inner(
         .await
         .unwrap_or(false)
     {
-        return Err(AppError::with_status(
-            StatusCode::NOT_FOUND,
-            "Item not found",
-        ));
+        return Err(AppError::with_status(StatusCode::NOT_FOUND, "Item not found").into());
     }
 
     // Only an item effectively open: its own override if it has one
     // (B239), otherwise its type's. Closed shows the thread and takes
     // nothing new; hidden shows nothing. The save asks again; asked here
     // first, so that no plugin hears of a comment that could not be posted.
-    if settings_for_item(state, &item).await.mode
-        != crate::content::comment_settings::CommentMode::Open
-    {
-        return Err(write_error(
-            CommentRefused::Closed.into(),
-            "create a comment",
-        ));
+    let (settings, comment_type) = rules_for_item(state, &item).await;
+    if settings.mode != crate::content::comment_settings::CommentMode::Open {
+        return Err(write_error(CommentRefused::Closed.into(), "create a comment").into());
     }
 
     // One loader, one context shape: the same one every read handler in this
     // module gets from `get_user_context`, reached from an already-loaded user.
     let user_ctx = user_context_for(state, &user).await;
     if !user_ctx.can("post comments") {
-        return Err(write_error(
-            CommentRefused::Denied.into(),
-            "create a comment",
-        ));
+        return Err(write_error(CommentRefused::Denied.into(), "create a comment").into());
     }
     // The form's plugins were asked with the form.
     if !form_checked {
-        validate_json(
-            state,
-            &user_ctx,
-            "comment_form",
-            serde_json::json!({
-                "parent_id": request.parent_id,
-                "subject": request.subject.as_deref().unwrap_or_default(),
-                "body": request.body,
-            }),
-        )
-        .await?;
+        let mut values = serde_json::json!({
+            "parent_id": request.parent_id,
+            "subject": request.subject.as_deref().unwrap_or_default(),
+            "body": request.body,
+        });
+        FieldForm::of_new(state, &user_ctx, &comment_type, None)
+            .await
+            .as_posted(&request.fields, &mut values);
+        validate_json(state, &user_ctx, "comment_form", values).await?;
     }
 
     let failed = |e| write_error(e, "create a comment");
@@ -817,26 +965,14 @@ async fn create_comment_inner(
     };
     let comment = state
         .comments()
-        .post(input, status, notice, &user_ctx)
+        .post(input, request.fields, status, notice, &user_ctx)
         .await
-        .map_err(failed)?;
+        .map_err(|e| match form_refusal(&e).filter(|_| form_checked) {
+            Some(errors) => NotPosted::OnForm(errors),
+            None => failed(e).into(),
+        })?;
 
-    let body_html = render_comment_body(&comment);
-
-    Ok(CommentResponse {
-        id: comment.id,
-        item_id: comment.item_id,
-        parent_id: comment.parent_id,
-        author_id: comment.author_id,
-        author: commenter,
-        subject: comment.subject,
-        body: comment.body,
-        body_html,
-        status: comment.status,
-        created: comment.created,
-        changed: comment.changed,
-        depth: comment.depth,
-    })
+    Ok(CommentResponse::of_one(state, &user_ctx, comment, commenter).await)
 }
 
 /// Get a single comment.
@@ -848,7 +984,7 @@ async fn get_comment(
     Path(id): Path<Uuid>,
     Query(query): Query<ListCommentsQuery>,
 ) -> Result<Json<CommentResponse>, AppError> {
-    let comment = state.comments().load(id).await.map_err(|e| {
+    let comment = state.comments().load_whole(id).await.map_err(|e| {
         tracing::error!(error = %e, "failed to load comment");
         AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     })?;
@@ -903,22 +1039,9 @@ async fn get_comment(
         None
     };
 
-    let body_html = render_comment_body(&comment);
-
-    Ok(Json(CommentResponse {
-        id: comment.id,
-        item_id: comment.item_id,
-        parent_id: comment.parent_id,
-        author_id: comment.author_id,
-        author,
-        subject: comment.subject,
-        body: comment.body,
-        body_html,
-        status: comment.status,
-        created: comment.created,
-        changed: comment.changed,
-        depth: comment.depth,
-    }))
+    Ok(Json(
+        CommentResponse::of_one(&state, &user, comment, author).await,
+    ))
 }
 
 /// Update a comment.
@@ -938,7 +1061,7 @@ async fn update_comment(
     require_csrf_header(&session, &headers).await?;
 
     // Load existing comment
-    let existing = state.comments().load(id).await.map_err(|e| {
+    let existing = state.comments().load_whole(id).await.map_err(|e| {
         tracing::error!(error = %e, "failed to load comment");
         AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     })?;
@@ -976,6 +1099,9 @@ async fn update_comment(
     if let Some(status) = request.status {
         values["status"] = status.into();
     }
+    FieldForm::of_edit(&state, &user_ctx, &existing, None)
+        .await
+        .as_posted(&request.fields, &mut values);
     validate_json(&state, &user_ctx, "comment_edit", values).await?;
 
     let input = UpdateComment {
@@ -989,7 +1115,7 @@ async fn update_comment(
 
     let comment = state
         .comments()
-        .update(id, input, &user_ctx)
+        .update_with(id, input, request.fields, None, None, &user_ctx)
         .await
         .map_err(|e| write_error(e, "update a comment"))?
         .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "Comment not found"))?;
@@ -1005,22 +1131,9 @@ async fn update_comment(
             name: u.shown_name().to_string(),
         });
 
-    let body_html = render_comment_body(&comment);
-
-    Ok(Json(CommentResponse {
-        id: comment.id,
-        item_id: comment.item_id,
-        parent_id: comment.parent_id,
-        author_id: comment.author_id,
-        author,
-        subject: comment.subject,
-        body: comment.body,
-        body_html,
-        status: comment.status,
-        created: comment.created,
-        changed: comment.changed,
-        depth: comment.depth,
-    }))
+    Ok(Json(
+        CommentResponse::of_one(&state, &user_ctx, comment, author).await,
+    ))
 }
 
 /// Delete a comment.
@@ -1091,11 +1204,32 @@ pub(crate) async fn settings_for_type(
     state: &AppState,
     item_type: &str,
 ) -> crate::content::comment_settings::CommentSettings {
+    rules_for_type(state, item_type).await.0
+}
+
+/// [`settings_for_type`], and the comment type its settings name.
+async fn rules_for_type(
+    state: &AppState,
+    item_type: &str,
+) -> (crate::content::comment_settings::CommentSettings, String) {
     let row = crate::models::ItemType::find_by_type(state.db(), item_type)
         .await
         .ok()
         .flatten();
-    crate::content::comment_settings::CommentSettings::of(row.as_ref().map(|t| &t.settings))
+    let settings = row.as_ref().map(|t| &t.settings);
+    (
+        crate::content::comment_settings::CommentSettings::of(settings),
+        crate::content::comment_fields::type_of(settings).to_string(),
+    )
+}
+
+/// The type a new comment on item `item_id` is of, for a form posted to it: the
+/// kernel's own for an item that is not there, which the form's page answers.
+async fn comment_type_for(state: &AppState, item_id: Uuid) -> String {
+    match state.items().load_shown(item_id).await {
+        Ok(Some(item)) => state.content_types().comment_type_of(&item.item_type).await,
+        _ => crate::content::comment_kind::COMMENT_TYPE.to_string(),
+    }
 }
 
 /// The settings that actually govern `item`: its type's, with `mode`
@@ -1113,12 +1247,20 @@ pub(crate) async fn settings_for_item(
     state: &AppState,
     item: &crate::models::Item,
 ) -> crate::content::comment_settings::CommentSettings {
-    let mut settings = settings_for_type(state, &item.item_type).await;
+    rules_for_item(state, item).await.0
+}
+
+/// [`settings_for_item`], and the type a new comment on `item` is of.
+async fn rules_for_item(
+    state: &AppState,
+    item: &crate::models::Item,
+) -> (crate::content::comment_settings::CommentSettings, String) {
+    let (mut settings, comment_type) = rules_for_type(state, &item.item_type).await;
     settings.mode = crate::content::comment_settings::effective_mode(
         item.comment_mode.as_deref(),
         settings.mode,
     );
-    settings
+    (settings, comment_type)
 }
 
 /// Where a page of a thread is read: `path`, with the cursor it starts at and
@@ -1242,9 +1384,20 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
     }
 }
 
+/// A comment thread as an item page shows it.
+#[derive(Debug, Default)]
+pub(crate) struct Thread {
+    /// Its markup.
+    pub html: String,
+    /// The stylesheets the fields of its comments need in the page.
+    pub stylesheets: Vec<String>,
+    /// The scripts they need.
+    pub scripts: Vec<String>,
+}
+
 /// Render the comment thread and form for an item page.
 ///
-/// Returns an empty string when there is nothing to show: comments disabled,
+/// Its HTML is empty when there is nothing to show: comments disabled,
 /// or comments hidden for the item's type. A template that failed to render is
 /// [`thread_render_failed`]: a notice for whoever can fix it, nothing for
 /// anyone else. An item page must not fail because its comment section did.
@@ -1267,16 +1420,16 @@ pub(crate) async fn render_thread(
     current_path: &str,
     outcome: Option<&str>,
     place: ThreadPlace<'_>,
-) -> String {
+) -> Thread {
     use crate::content::comment_settings::CommentMode;
 
     let Some(comments) = state.comments_if_enabled() else {
-        return String::new();
+        return Thread::default();
     };
 
-    let settings = settings_for_item(state, item).await;
+    let (settings, comment_type) = rules_for_item(state, item).await;
     if settings.mode == CommentMode::Hidden {
-        return String::new();
+        return Thread::default();
     }
 
     let order = settings.order();
@@ -1299,7 +1452,7 @@ pub(crate) async fn render_thread(
         Ok(read) => read,
         Err(e) => {
             tracing::warn!(item_id = %item.id, error = %e, "failed to load comments for item page");
-            return String::new();
+            return Thread::default();
         }
     };
     let pages = pages_of(total, settings.per_page);
@@ -1315,8 +1468,9 @@ pub(crate) async fn render_thread(
         thread_address(current_path, Some(next), number)
     });
     let first = (!numbered && after.is_some()).then(|| current_path.to_string());
-    let shown: Vec<Comment> = thread.comments.into_iter().map(|c| c.comment).collect();
-    let shown = shown.as_slice();
+    let shown = thread.comments.as_slice();
+    // The fields their types add, read and decided once for the page.
+    let drawn = comment_fields::shown(state, viewer, shown).await;
 
     // Author names, one cached lookup per distinct author on this page.
     // An author's name links to their account page when this viewer may read
@@ -1352,15 +1506,16 @@ pub(crate) async fn render_thread(
             names.insert(author, user.shown_name().to_string());
         }
     }
-    let depths: Vec<i16> = shown.iter().map(depth_of).collect();
+    let depths: Vec<i16> = shown.iter().map(|comment| depth_of(comment)).collect();
     let places = thread_places(&depths).into_iter().zip(threads(&depths));
 
     // Edit and Delete links where the pages behind them would let the viewer
     // in, decided from the permissions already loaded: no query per comment.
     let rendered: Vec<serde_json::Value> = shown
         .iter()
+        .zip(&drawn.comments)
         .zip(places)
-        .map(|(comment, ((replies_follow, lists_closed), (thread_replies, ends_thread)))| {
+        .map(|((comment, extra), ((replies_follow, lists_closed), (thread_replies, ends_thread)))| {
             serde_json::json!({
                 "id": comment.id,
                 "depth": depth_of(comment),
@@ -1373,6 +1528,8 @@ pub(crate) async fn render_thread(
                     .contains(&comment.author_id)
                     .then(|| format!("/user/{}", comment.author_id)),
                 "body_html": render_comment_body(comment),
+                "fields": extra.fields,
+                "fields_html": extra.html,
                 "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
@@ -1409,7 +1566,10 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
-        match super::admin_form::render_as(state, session, viewer, form, &[]).await {
+        let fields = FieldForm::of_new(state, viewer, &comment_type, None).await;
+        let form = fields.add_to(state, session, viewer, form, None).await;
+        let saved = fields.state();
+        match super::admin_form::render_as_with(state, session, viewer, form, &[], saved).await {
             Ok(html) => context.insert("comment_form", &html),
             // `render_as` has logged why; this names the thread without its form.
             Err(_) => tracing::warn!(item_id = %item.id, "failed to display the comment form"),
@@ -1421,9 +1581,14 @@ pub(crate) async fn render_thread(
         .resolve_template(&["elements/comments"])
         .unwrap_or_else(|| "elements/comments.html".to_string());
 
-    match state.theme().tera().render(&template, &context) {
+    let html = match state.theme().tera().render(&template, &context) {
         Ok(html) => html,
         Err(e) => thread_render_failed(&template, &e, viewer),
+    };
+    Thread {
+        html,
+        stylesheets: drawn.stylesheets,
+        scripts: drawn.scripts,
     }
 }
 
@@ -1586,9 +1751,9 @@ async fn viewable_comment(
     state: &AppState,
     viewer: &crate::tap::UserContext,
     id: Uuid,
-) -> Result<(Comment, PageTarget), axum::response::Response> {
+) -> Result<(CommentItem, PageTarget), axum::response::Response> {
     use crate::routes::helpers::{render_not_found, render_server_error};
-    let comment = match state.comments().load(id).await {
+    let comment = match state.comments().load_whole(id).await {
         Ok(Some(comment)) => comment,
         Ok(None) => return Err(render_not_found()),
         Err(e) => {
@@ -1606,8 +1771,15 @@ async fn viewable_comment(
     Ok((comment, target))
 }
 
-/// A comment as the comment pages show it: author, date and rendered body.
-async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Value {
+/// Give `context` the comment a comment page is about, as `viewer` sees it: its
+/// author, date, rendered body and the fields its type adds, with what these
+/// need of the page.
+async fn insert_comment(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    comment: &CommentItem,
+    context: &mut tera::Context,
+) {
     let author_name = state
         .users()
         .find_by_id(comment.author_id)
@@ -1615,14 +1787,31 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         .ok()
         .flatten()
         .map(|u| u.shown_name().to_string());
-    serde_json::json!({
+    let drawn = comment_fields::shown(state, viewer, std::slice::from_ref(comment)).await;
+    insert_assets(state, context, &drawn);
+    let fields = drawn.comments.into_iter().next().unwrap_or_default();
+    let shown = serde_json::json!({
         "id": comment.id,
         "created": comment.created,
         "author_name": author_name,
         "subject": comment.subject,
         "body_html": render_comment_body(comment),
-                "tombstone": comment.tombstone,
-    })
+        "fields": fields.fields,
+        "fields_html": fields.html,
+        "tombstone": comment.tombstone,
+    });
+    context.insert("comment", &shown);
+}
+
+/// Give `context` the stylesheets and scripts of `drawn`.
+fn insert_assets(state: &AppState, context: &mut tera::Context, drawn: &comment_fields::ShownPage) {
+    crate::routes::helpers::merge_page_assets(
+        state.theme(),
+        context,
+        &drawn.stylesheets,
+        &drawn.scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
 }
 
 /// Render `comment-page.html` inside the site theme.
@@ -1678,9 +1867,9 @@ async fn reply_page(
     session: &Session,
     item_id: Uuid,
     parent_id: Option<Uuid>,
-    values: CommentFormValues<'_>,
+    mut values: CommentFormValues<'_>,
     errors: &[crate::form::ValidationError],
-    preview: Option<serde_json::Value>,
+    preview: Option<(serde_json::Value, comment_fields::ShownPage)>,
 ) -> axum::response::Response {
     let viewer = crate::routes::item::get_user_context(session, state).await;
     let path = match parent_id {
@@ -1700,9 +1889,8 @@ async fn reply_page(
     if !viewer.can("post comments") {
         return comment_page_forbidden("You are not authorized to post comments.");
     }
-    if settings_for_item(state, &target.item).await.mode
-        != crate::content::comment_settings::CommentMode::Open
-    {
+    let (settings, comment_type) = rules_for_item(state, &target.item).await;
+    if settings.mode != crate::content::comment_settings::CommentMode::Open {
         return comment_page_forbidden("Comments are closed for this item.");
     }
     let parent = match parent_id {
@@ -1728,15 +1916,23 @@ async fn reply_page(
         ),
     );
     if let Some(parent) = &parent {
-        context.insert("comment", &comment_for_page(state, parent).await);
+        insert_comment(state, &viewer, parent, &mut context).await;
     }
-    if let Some(preview) = &preview {
+    if let Some((preview, drawn)) = &preview {
         context.insert("preview", preview);
+        insert_assets(state, &mut context, drawn);
     }
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
+    let (posted, fields) = (values.posted, values.fields.take());
     let form = build_comment_form(item_id, parent_id, values, false, &target.item_path);
-    match super::admin_form::render_as(state, session, &viewer, form, errors).await {
+    let fields = match fields {
+        Some(fields) => fields,
+        None => FieldForm::of_new(state, &viewer, &comment_type, None).await,
+    };
+    let form = fields.add_to(state, session, &viewer, form, posted).await;
+    let saved = fields.state();
+    match super::admin_form::render_as_with(state, session, &viewer, form, errors, saved).await {
         Ok(html) => context.insert("comment_form", &html),
         Err(refusal) => return refusal,
     }
@@ -1782,6 +1978,33 @@ async fn reply_to_comment(
     .await
 }
 
+/// The signed-in viewer and a comment they may edit, or the page that refuses them.
+///
+/// The edit decision alone lets them in, as it does on the API of items: they may not
+/// see the item the comment is on, or not this comment on it. The item is given only
+/// where they may view it. Who may not edit gets the answers of
+/// [`comment_for_operation`].
+async fn comment_to_edit(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+) -> Result<(crate::tap::UserContext, CommentItem, Option<PageTarget>), axum::response::Response> {
+    let user = crate::routes::helpers::require_login(state, session).await?;
+    let viewer = user_context_for(state, &user).await;
+    let comments = state.comments();
+    if let Ok(Some(comment)) = comments.load_whole(id).await
+        && comments
+            .check_access(&comment, "edit", &viewer)
+            .await
+            .unwrap_or(false)
+    {
+        let target = viewable_item(state, &viewer, comment.item_id).await.ok();
+        return Ok((viewer, comment, target));
+    }
+    let (viewer, comment, target) = comment_for_operation(state, session, id, "edit").await?;
+    Ok((viewer, comment, Some(target)))
+}
+
 /// The signed-in viewer and a comment they may perform `operation` on, or the
 /// page that refuses them.
 async fn comment_for_operation(
@@ -1789,7 +2012,7 @@ async fn comment_for_operation(
     session: &Session,
     id: Uuid,
     operation: &str,
-) -> Result<(crate::tap::UserContext, Comment, PageTarget), axum::response::Response> {
+) -> Result<(crate::tap::UserContext, CommentItem, PageTarget), axum::response::Response> {
     let user = crate::routes::helpers::require_login(state, session).await?;
     let viewer = user_context_for(state, &user).await;
     let (comment, target) = viewable_comment(state, &viewer, id).await?;
@@ -1807,14 +2030,20 @@ async fn comment_for_operation(
     Ok((viewer, comment, target))
 }
 
-/// The edit form for a comment, `comment_edit`, showing `body` and `subject`.
+/// The edit form for a comment, `comment_edit`, showing `body` and `subject`; with a
+/// way back to `target`, when there is one.
 fn build_edit_form(
     comment: &Comment,
-    target: &PageTarget,
+    target: Option<&PageTarget>,
     body: &str,
     subject: &str,
 ) -> crate::form::Form {
     use crate::form::{Form, FormElement};
+    let mut save = FormElement::submit("Save").weight(100);
+    if let Some(target) = target {
+        let back = format!("{}#comment-{}", target.item_path, comment.id);
+        save = save.suffix(cancel_link(&back));
+    }
     Form::new("comment_edit")
         .action(format!("/comment/{}/edit", comment.id))
         .attribute("class", "comment-form")
@@ -1833,15 +2062,7 @@ fn build_edit_form(
                 .default_value(body)
                 .weight(1),
         )
-        .element(
-            "op",
-            FormElement::submit("Save")
-                .suffix(cancel_link(&format!(
-                    "{}#comment-{}",
-                    target.item_path, comment.id
-                )))
-                .weight(100),
-        )
+        .element("op", save)
 }
 
 /// The delete confirmation form for a comment, `comment_delete`.
@@ -1869,27 +2090,47 @@ fn build_delete_form(comment: &Comment, target: &PageTarget) -> crate::form::For
         )
 }
 
-/// Render the edit page for `comment`, its form showing `body`, `subject`
-/// and `errors`.
-#[allow(clippy::too_many_arguments)]
+/// Render the edit page for `comment`, its form showing what was `posted` in the
+/// fields it had, else what is stored, and `errors`. Without a `target`, the item the
+/// comment is on, nothing says which that is. `saved` says that a save led here.
+#[allow(clippy::too_many_arguments)] // One page's every input; a struct would only rename them.
 async fn render_edit_page(
     state: &AppState,
     session: &Session,
     viewer: &crate::tap::UserContext,
-    comment: &Comment,
-    target: &PageTarget,
-    body: &str,
-    subject: &str,
+    comment: &CommentItem,
+    target: Option<&PageTarget>,
+    posted: Option<(&crate::content::submission::PostedForm, FieldForm)>,
     errors: &[crate::form::ValidationError],
+    saved: bool,
 ) -> axum::response::Response {
+    let (posted, fields) = posted.unzip();
     let mut context = tera::Context::new();
     context.insert("mode", "edit");
     context.insert("page_title", &crate::i18n::text("Edit comment", &[]));
-    context.insert("comment", &comment_for_page(state, comment).await);
-    context.insert("item_title", &target.item.title);
-    context.insert("item_path", &target.item_path);
+    context.insert("comment_saved", &saved);
+    insert_comment(state, viewer, comment, &mut context).await;
+    // Empty and not absent, for a theme's own template that prints them unasked.
+    context.insert("item_title", target.map_or("", |t| t.item.title.as_str()));
+    context.insert("item_path", target.map_or("", |t| t.item_path.as_str()));
+    let (body, subject) = match posted {
+        Some(posted) => (
+            posted.get("body").unwrap_or_default(),
+            posted.get("subject").unwrap_or_default(),
+        ),
+        None => (
+            comment.body.as_str(),
+            comment.subject.as_deref().unwrap_or_default(),
+        ),
+    };
     let form = build_edit_form(comment, target, body, subject);
-    match super::admin_form::render_as(state, session, viewer, form, errors).await {
+    let fields = match fields {
+        Some(fields) => fields,
+        None => FieldForm::of_edit(state, viewer, comment, None).await,
+    };
+    let form = fields.add_to(state, session, viewer, form, posted).await;
+    let saved = fields.state();
+    match super::admin_form::render_as_with(state, session, viewer, form, errors, saved).await {
         Ok(html) => context.insert("comment_form", &html),
         Err(refusal) => return refusal,
     }
@@ -1912,30 +2153,41 @@ async fn render_edit_page(
 ///
 /// GET /comment/{id}/edit
 ///
-/// For the comment's author with `edit own comments`, and for anyone with
-/// `administer comments`. The moderation screen's edit form, with its status
-/// control, stays the administrator's; this one edits the text only.
+/// For whoever the edit decision lets edit it ([`comment_to_edit`]): the comment's
+/// author with `edit own comments`, and anyone with `administer comments` or `edit any
+/// comment`. The moderation screen's edit form, with its status control, stays the
+/// administrator's; this one edits the text only.
 async fn edit_page(
     State(state): State<AppState>,
     session: Session,
     PageId(id): PageId<Uuid>,
+    Query(outcome): Query<EditOutcome>,
 ) -> axum::response::Response {
-    let (viewer, comment, target) = match comment_for_operation(&state, &session, id, "edit").await
-    {
+    let (viewer, comment, target) = match comment_to_edit(&state, &session, id).await {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
+    let (target, saved) = (
+        target.as_ref(),
+        outcome.comment.as_deref() == Some("updated"),
+    );
     render_edit_page(
         &state,
         &session,
         &viewer,
         &comment,
-        &target,
-        &comment.body,
-        comment.subject.as_deref().unwrap_or(""),
+        target,
+        None,
         &[],
+        saved,
     )
     .await
+}
+
+/// What the address of an edit page says of the save that led there.
+#[derive(Debug, Deserialize)]
+struct EditOutcome {
+    comment: Option<String>,
 }
 
 /// Save an edited comment.
@@ -1949,16 +2201,17 @@ async fn edit_submit(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let posted = crate::content::submission::PostedForm(pairs);
-    let (viewer, comment, target) = match comment_for_operation(&state, &session, id, "edit").await
-    {
+    let (viewer, comment, target) = match comment_to_edit(&state, &session, id).await {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
+    let target = target.as_ref();
     let body = posted.get("body").unwrap_or_default().to_string();
     // The form always carries the field's full, current value rather than a
     // partial change, so an empty subject clears it.
     let subject_field = posted.get("subject").unwrap_or_default().to_string();
-    let errors = form_problems(&state, Some(&subject_field), &body, Some(id)).await;
+    let fields = FieldForm::of_edit(&state, &viewer, &comment, Some(&posted)).await;
+    let (values, errors) = form_problems(&state, &viewer, &fields, &posted, Some(id)).await;
     let form_state = match super::admin_form::check_as(
         &state,
         &session,
@@ -1977,21 +2230,25 @@ async fn edit_submit(
                 &session,
                 &viewer,
                 &comment,
-                &target,
-                &body,
-                &subject_field,
+                target,
+                Some((&posted, fields)),
                 &errors,
+                false,
             )
             .await;
         }
     };
     let input = UpdateComment {
-        body: Some(body.clone()),
+        body: Some(body),
         body_format: None,
         status: None,
         subject: Some(normalize_subject(Some(&subject_field))),
     };
-    match state.comments().update(id, input, &viewer).await {
+    match state
+        .comments()
+        .update_with(id, input, values, Some(fields.links()), None, &viewer)
+        .await
+    {
         Ok(Some(updated)) => {
             state
                 .forms()
@@ -2002,15 +2259,16 @@ async fn edit_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
-            axum::response::Redirect::to(&format!(
-                "{}#comment-{id}",
-                with_query(
-                    &comment_location(&state, &updated).await,
-                    "comment",
-                    "updated"
-                )
-            ))
-            .into_response()
+            // Back to the comment where it is read, else to this form.
+            let back = match target {
+                Some(_) => comment_location(&state, &updated).await,
+                None => {
+                    let prefix = crate::i18n::request_language_prefix();
+                    format!("{prefix}/comment/{id}/edit")
+                }
+            };
+            let back = with_query(&back, "comment", "updated");
+            axum::response::Redirect::to(&format!("{back}#comment-{id}")).into_response()
         }
         Ok(None) => crate::routes::helpers::render_not_found(),
         // Refused by the save: a file, or the comment changed since the check.
@@ -2020,10 +2278,10 @@ async fn edit_submit(
                 &session,
                 &viewer,
                 &comment,
-                &target,
-                &body,
-                &subject_field,
+                target,
+                Some((&posted, fields)),
                 &errors,
+                false,
             )
             .await
         }
@@ -2059,14 +2317,14 @@ async fn render_delete_page(
     state: &AppState,
     session: &Session,
     viewer: &crate::tap::UserContext,
-    comment: &Comment,
+    comment: &CommentItem,
     target: &PageTarget,
     errors: &[crate::form::ValidationError],
 ) -> axum::response::Response {
     let mut context = tera::Context::new();
     context.insert("mode", "delete");
     context.insert("page_title", &crate::i18n::text("Delete comment", &[]));
-    context.insert("comment", &comment_for_page(state, comment).await);
+    insert_comment(state, viewer, comment, &mut context).await;
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
     let form = build_delete_form(comment, target);

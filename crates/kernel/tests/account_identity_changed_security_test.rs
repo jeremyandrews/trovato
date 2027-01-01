@@ -220,7 +220,9 @@ fn self_service_mail_change_confirmation_writes_one_user_mail_changed_event() {
 
         let response = app
             .request(
+                // Its own address: ten confirmations a minute are let through from one.
                 Request::get(format!("/user/verify-email/{raw_token}"))
+                    .header("x-forwarded-for", common::test_ip_for(&name))
                     .body(Body::empty())
                     .unwrap(),
             )

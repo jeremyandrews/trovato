@@ -603,6 +603,49 @@ pub fn look_for_value(field_type: Option<&FieldType>, value: &Value) -> Option<&
     }
 }
 
+/// The look a comment's value is drawn with when its lens names none
+/// ([`super::plan::Context::every_value`]): [`look_for_value`], and for a list it
+/// draws nothing of, the look of one value of it. A tag is drawn by its label.
+pub(super) fn look_for_every_value(
+    field_type: Option<&FieldType>,
+    value: &Value,
+) -> Option<&'static str> {
+    if is_blank(value) {
+        return None;
+    }
+    if matches!(field_type, Some(FieldType::CategoryReference(_))) {
+        return Some("category_label");
+    }
+    look_for_value(field_type, value).or_else(|| {
+        let values = value.as_array()?;
+        match field_type {
+            Some(FieldType::TextLong) => Some("text_formatted"),
+            Some(FieldType::Blocks) => None,
+            _ => values
+                .iter()
+                .any(|v| look_for_value(field_type, v).is_some())
+                .then_some("text_plain"),
+        }
+    })
+}
+
+/// Whether there is nothing in `value` to show: no value, a text of spaces, or a
+/// list of those.
+pub(super) fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(values) => values.iter().all(is_blank),
+        Value::Object(parts) => {
+            parts.is_empty()
+                || parts
+                    .get("value")
+                    .is_some_and(|text| !text.is_object() && is_blank(text))
+        }
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 /// HTML-escape `s` as the item page always has (`&`, `<`, `>`, `"`, `'`).
 pub(crate) fn escape(s: &str) -> String {
     crate::routes::helpers::html_escape(s)

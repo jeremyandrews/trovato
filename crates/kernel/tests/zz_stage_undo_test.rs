@@ -1951,10 +1951,7 @@ async fn trovato(database_url: &str, args: &[&str]) -> Ran {
 #[test]
 fn the_cli_undoes_a_publish_and_prunes_old_records() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b432_undo_cli").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        let db = common::migrated_db::migrated_scratch_db("b432_undo_cli").await;
         let url = db.url();
         let pool = db.pool();
         // The scratch database goes with everything in it: nothing to register.

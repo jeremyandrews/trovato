@@ -9,6 +9,8 @@
 //! The scratch database is fully migrated first, so the rows the migration
 //! meets are put back by hand and its SQL is applied again.
 
+mod common;
+
 use trovato_kernel::content::FilterPipeline;
 use trovato_kernel::content::text_format::{self, TextFormat};
 
@@ -47,9 +49,8 @@ async fn stored(pool: &sqlx::PgPool, format: &str) -> TextFormat {
 
 #[tokio::test]
 async fn the_migration_updates_only_an_unedited_filtered_html() {
-    let db = trovato_test_utils::ScratchDb::create("b346_text_format_upgrade").await;
+    let db = common::migrated_db::migrated_scratch_db("b346_text_format_upgrade").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     let seeded = text_format::built_in()
         .into_iter()
         .find(|f| f.format == "filtered_html")
@@ -80,9 +81,8 @@ async fn the_migration_updates_only_an_unedited_filtered_html() {
 
 #[tokio::test]
 async fn a_custom_format_with_bare_class_renders_as_the_previous_release_did() {
-    let db = trovato_test_utils::ScratchDb::create("b346_text_format_bare_class").await;
+    let db = common::migrated_db::migrated_scratch_db("b346_text_format_bare_class").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
     sqlx::query(
         "INSERT INTO text_format (format, name, weight, filter, allowed_tags, allowed_attributes, \
          convert_newlines, convert_urls, created, changed) \

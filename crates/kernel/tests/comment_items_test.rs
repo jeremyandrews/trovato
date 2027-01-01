@@ -1453,8 +1453,15 @@ fn a_comment_item_is_in_no_listing() {
             let (status, body) = get(app, &cookies, uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert!(!body.contains("/content/add/comment\""), "{uri}");
-            assert!(!body.contains("/admin/structure/types/comment/"), "{uri}");
         }
+        // The types screen lists it apart, as a comment type, for its fields.
+        let (_, types) = get(app, &cookies, "/admin/structure/types").await;
+        let types = types.replace("&#x2F;", "/");
+        let (content, comment) = types
+            .split_once("id=\"comment-types-heading\"")
+            .expect("the comment types have a section of their own");
+        assert!(!content.contains("/admin/structure/types/comment/"));
+        assert!(comment.contains("/admin/structure/types/comment/fields"));
         let types: Vec<String> = app
             .state
             .content_types()

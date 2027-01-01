@@ -18,7 +18,8 @@ The plugin has no settings of its own. It needs two things the kernel provides:
 - **An AI provider for chat.** Add one at **System, AI providers**
   (`/admin/system/ai-providers`) and make it the default for the **Chat**
   operation. The classification is one short chat request: a system prompt, the
-  comment's subject and body, and room for a one word answer. It sets no temperature, so it works
+  comment's subject and body, the text of the fields the site added to its
+  comments, and room for a one word answer. It sets no temperature, so it works
   with providers that refuse one. [Part 9](../tutorial/part-09-ai-and-search.md#step-2-ai-providers)
   of the tutorial walks through adding a provider and its key.
 - **The status new comments get.** Set **New comments** in **Comment settings**,
@@ -40,6 +41,23 @@ job then finishes at once, as below.
 
 A verdict applies only to the comment as it was judged: one edited or moderated
 in the meantime keeps its status and waits for a person.
+
+Of the fields a site adds to its comments, those every visitor is shown are
+judged with the rest. **A field limited to some roles is not judged**: its text is
+not sent to the provider, so an advertisement in it is for the people who may see
+the field to find. The same goes for a link to an item a visitor may not open:
+neither its text nor its address is sent. A link to an item they may open is sent as
+the page shows it: with its own text, or, when it has none, with the title of the item
+in the item's own language. This holds for a link to an item picked as one. An address
+that was typed, `/item/<id>` too, is sent as typed. A field that points at another item
+or a tag has no text, and is not sent.
+
+A long comment is cut before it is judged: the provider reads the first 1,000 bytes
+of the subject, the first 4,000 of the body, the first 1,000 of each field and at
+most 8,000 bytes of all the fields together, their names included. A plain Latin
+letter is one byte, a letter with an accent is mostly two, and a character of many
+other scripts is three, so of a text in Japanese about a third as many characters are
+read. No character is cut in half. What comes after is not judged.
 
 Every decision is written to the site log (**Reports, Recent log messages**),
 so a false positive can be found later.
