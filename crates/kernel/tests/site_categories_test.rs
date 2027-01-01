@@ -62,7 +62,7 @@ fn app() -> &'static TestApp {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(async {
-                let db = trovato_test_utils::ScratchDb::create("bg57s8_app").await;
+                let db = before_the_upgrade("bg57s8_app").await;
                 let url = db.url();
                 upgrade_with_a_lost_tag(db.pool()).await;
                 trovato_kernel::plugin::status::install_plugin(
@@ -101,10 +101,9 @@ fn app() -> &'static TestApp {
 /// main site in it, which an import without `--site` could make before this part.
 const HARBOUR_BOATS: &str = "harbour_boats";
 
-/// Bring `pool` to this release as an upgrade does, with a tag of the main site in
-/// a category that a club of another site owns.
+/// Bring `pool`, a [`before_the_upgrade`] one, to this release as an upgrade does, with
+/// a tag of the main site in a category that a club of another site owns.
 async fn upgrade_with_a_lost_tag(pool: &PgPool) {
-    migrate_to_before(pool).await;
     let harbour = bare_site(pool, "harbour").await;
     let club = bare_item(pool, harbour, LIVE_STAGE_ID, "Harbour club", json!({})).await;
     bare_category(
@@ -2135,23 +2134,10 @@ fn a_deletion_and_new_tags_at_once_leave_no_tag_behind() {
 // The upgrade
 // ---------------------------------------------------------------------------
 
-/// Migrate `pool` to just before the migration of this part.
-async fn migrate_to_before(pool: &PgPool) {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
-    let first = migrator
-        .migrations
-        .iter()
-        .find(|m| m.description.replace(' ', "_") == MIGRATION)
-        .map(|m| m.version)
-        .expect(MIGRATION);
-    migrator.migrations = migrator
-        .migrations
-        .iter()
-        .filter(|m| m.version < first)
-        .cloned()
-        .collect();
-    migrator.run(pool).await.expect("migrate to before it");
+/// A database as it was just before the migration of this part, a copy of the
+/// template.
+async fn before_the_upgrade(label: &str) -> trovato_test_utils::ScratchDb {
+    common::migrated_db::scratch_db_migrated_before(label, MIGRATION).await
 }
 
 /// A tenant row, a site without the service's roles and domain.
@@ -2232,9 +2218,8 @@ const UNTOUCHED: &[&str] = &[
 /// one, a site's own category, owned ones and a stage in use.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_changes_nothing_any_site_reads() {
-    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s8_upgrade").await);
+    let install = Install::on(before_the_upgrade("bg57s8_upgrade").await);
     let pool = install.db.pool().clone();
-    migrate_to_before(&pool).await;
     let (one, two, three) = (
         bare_site(&pool, "one").await,
         bare_site(&pool, "two").await,
@@ -2441,9 +2426,8 @@ async fn the_upgrade_changes_nothing_any_site_reads() {
 /// its own site's or not: without it the category would be everybody's to read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tag_in_another_sites_category_gets_a_copy_of_it() {
-    let db = trovato_test_utils::ScratchDb::create("bg57s8_lost").await;
+    let db = before_the_upgrade("bg57s8_lost").await;
     let pool = db.pool().clone();
-    migrate_to_before(&pool).await;
     let main = DEFAULT_TENANT_ID;
     let (one, two, three) = (
         bare_site(&pool, "one").await,

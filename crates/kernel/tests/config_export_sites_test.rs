@@ -35,10 +35,7 @@ struct Install {
 
 impl Install {
     async fn new(label: &str) -> Self {
-        let db = ScratchDb::create(label).await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db(label).await;
         // The second language, for a translation.
         sqlx::query(
             "INSERT INTO language (id, label, weight, is_default, direction) \
