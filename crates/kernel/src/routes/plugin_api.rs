@@ -2399,6 +2399,7 @@ async fn themed_response(
     // to decide the same thing.
     let shell = if admin_page {
         crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
+        crate::routes::helpers::add_second_factor_banner(state, &viewer, &mut context).await;
         let shell =
             crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await;
         // Where this viewer works, and the switcher, as on every kernel

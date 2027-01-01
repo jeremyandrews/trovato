@@ -60,6 +60,19 @@ DATABASE_MAX_CONNECTIONS=10
 RUST_LOG=info,sqlx=warn
 ```
 
+Then give the site its encryption key. Every administrator needs a second factor
+(an authenticator app on a phone, or a passkey), and an authenticator app needs
+`ENCRYPTION_KEY`. Generate one and add it to `.env`:
+
+```bash
+echo "ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
+```
+
+Keep a copy of it with your other secrets: an account's authenticator app opens
+with this key alone. Without it nobody can set up an authenticator app, only a
+passkey, which works over `https://` or on `localhost`; where neither works the
+administrator is not asked for a second factor, and every admin page says so.
+
 ### Optional Settings
 
 | Variable | Default | Description |
@@ -112,7 +125,7 @@ RUST_LOG=info,sqlx=warn
 | `TIMER_MIN_REPEAT_SECS` | *(none)* | Shortest repeat interval a timer may have, in seconds, overriding the throttle (default 60). |
 | `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
-| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest, such as the key of an account's authenticator app (without it nobody can set up two-factor authentication at `/user/two-factor`, and an account that has it cannot sign in except with a passkey) and the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable, and the accounts with two-factor authentication then need `trovato user reset-second-factor <user>` |
+| `ENCRYPTION_KEY` | *(none)* | Master key for secrets encrypted at rest; set it on every site (see step 2). It seals the key of each account's authenticator app (without it nobody can set up two-factor authentication at `/user/two-factor`, so an administrator, whose role requires a second factor, can only register a passkey, and an account that has an app cannot sign in except with a passkey; where passkeys do not work either, the second factor is not asked for and every admin page says so) and the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable, and the accounts with two-factor authentication then need `trovato user reset-second-factor <user>` |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |
@@ -592,6 +605,17 @@ contact email.
 **Step 4 &mdash; Complete:** Installation is finished. Follow the links to
 visit your site or the admin dashboard.
 
+**First sign in:** open `/admin` and sign in with the account from step 2. Your
+administrator role requires a second factor, so the site takes you to
+**Two-factor authentication** first. Type your password, scan the QR code with an
+authenticator app (the one in your password manager, or an app such as Google
+Authenticator, Microsoft Authenticator or 2FAS on your phone), and type the six
+digit code it shows. Save the ten recovery codes the page shows you once, then
+follow **I have saved my recovery codes** to the admin pages. From then on you
+sign in with your password and a code from the app. To turn the requirement off
+for a role, untick **Requires a second factor** on its form at
+`/admin/people/roles`.
+
 ## 6b. Unattended Install (no browser)
 
 A container stack has nobody to open a browser at the web installer, so
@@ -618,6 +642,9 @@ trovato install \
 See [docs/cli-reference.md](docs/cli-reference.md#trovato-install) for every
 flag and the matching environment variables, and for passing the password
 through a file instead of stdin.
+
+Set `ENCRYPTION_KEY` in the container's environment as well (step 2): `trovato
+install` cannot write it, and says so when it is missing.
 
 ## 7. Verify
 

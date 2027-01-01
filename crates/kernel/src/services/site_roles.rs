@@ -331,8 +331,10 @@ fn refuse_renamed(permissions: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Create `name` on `tenant` holding `permissions`, on `conn`. Returns the
-/// role's id. Used by site creation (in its transaction) and [`add_role`].
+/// Create `name` on `tenant` holding `permissions`, on `conn`, as one of the
+/// roles a site is created with ([`SEEDED_ROLES`]): it requires a second factor
+/// only when [`crate::models::role::requires_factor_by_default`] says a seeded
+/// role does. Returns the role's id. Used by site creation, in its transaction.
 pub async fn create_role_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
@@ -342,7 +344,7 @@ pub async fn create_role_in(
     // Site creation's own roles, which the site's creation stands for.
     let audit = AuditTrail::disabled();
     Ok(
-        create_role_counted_in(conn, &audit, tenant, name, None, permissions)
+        create_role_counted_in(conn, &audit, tenant, name, None, permissions, true)
             .await?
             .role
             .id,
@@ -370,11 +372,13 @@ pub(crate) struct RoleAdded {
 /// A role of the site as a write on it reads it, its label as
 /// [`Role::name`].
 const ROLE_COLUMNS: &str = "id, machine_name, COALESCE(local_name, machine_name) AS name, \
-     created, is_admin, requires_second_factor, tenant_id";
+     created, is_admin, requires_second_factor, second_factor_by_default, tenant_id";
 
 /// [`create_role_in`], counting the grants it wrote. A role it makes is
 /// labelled `label`, or its name when that is `None`; a role the site has
-/// already keeps its label. Every site role is inserted through here.
+/// already keeps its label. Every site role is inserted through here. A role
+/// it makes requires a second factor as a new role does by default, or as a
+/// role the site is `seeded` with does ([`insert_role_in`]).
 pub(crate) async fn create_role_counted_in(
     conn: &mut sqlx::PgConnection,
     audit: &AuditTrail,
@@ -382,6 +386,7 @@ pub(crate) async fn create_role_counted_in(
     name: &str,
     label: Option<&str>,
     permissions: &[&str],
+    seeded: bool,
 ) -> Result<RoleAdded> {
     validate_role_name(name)?;
     refuse_grants(tenant, name, permissions, &[])?;
@@ -393,7 +398,7 @@ pub(crate) async fn create_role_counted_in(
         None => {
             let label = implicit_label(name).or(label).unwrap_or(name);
             (
-                insert_role_in(conn, audit, tenant, name, label).await?,
+                insert_role_in(conn, audit, tenant, name, label, seeded, None).await?,
                 true,
             )
         }
@@ -408,19 +413,31 @@ pub(crate) async fn create_role_counted_in(
 
 /// Insert the site's role `machine_name`, listing nothing, on `conn` with its
 /// `role.created`. The [`OWNER`] role alone has the every permission setting.
+/// It requires a second factor by default as
+/// [`crate::models::role::requires_factor_by_default`] says for a role made
+/// now, or for one the site is `seeded` with, unless `wanted` says. A role
+/// made requiring one requires it by default (B676).
 async fn insert_role_in(
     conn: &mut sqlx::PgConnection,
     audit: &AuditTrail,
     tenant: Uuid,
     machine_name: &str,
     label: &str,
+    seeded: bool,
+    wanted: Option<bool>,
 ) -> Result<Role> {
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
-    // never updated, so it can never be given the site role's permissions.
+    // never updated, so it can never be given the site role's permissions,
+    // nor have its second factor setting changed.
+    let is_admin = holds_everything(machine_name);
+    let required = wanted.unwrap_or_else(|| {
+        crate::models::role::requires_factor_by_default(machine_name, is_admin, seeded)
+    }) && machine_name != ANONYMOUS;
     let role = sqlx::query_as::<_, Role>(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name, is_admin) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name, is_admin, \
+         requires_second_factor, second_factor_by_default) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
          WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING {ROLE_COLUMNS}"
     )))
@@ -429,19 +446,19 @@ async fn insert_role_in(
     .bind(tenant)
     .bind(label)
     .bind(machine_name)
-    .bind(holds_everything(machine_name))
+    .bind(is_admin)
+    .bind(required)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to create the site role")?
     .with_context(|| {
         format!("the role name {machine_name:?} is taken by a network role on this install")
     })?;
-    audit
-        .security_in(
-            conn,
-            role_event(SecurityEventKind::RoleCreated, role.id, &role.name),
-        )
-        .await?;
+    let mut event = role_event(SecurityEventKind::RoleCreated, role.id, &role.name);
+    if role.requires_factor() {
+        event = event.detail("requires_second_factor_now", true);
+    }
+    audit.security_in(conn, event).await?;
     Ok(role)
 }
 
@@ -585,7 +602,7 @@ pub async fn add_role_counted(
         role,
         created,
         diff,
-    } = create_role_counted_in(&mut tx, &audit, tenant.id, name, None, permissions).await?;
+    } = create_role_counted_in(&mut tx, &audit, tenant.id, name, None, permissions, false).await?;
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
     if created {
@@ -882,11 +899,12 @@ pub async fn create_site_role(
     machine_name: &str,
     label: &str,
 ) -> Result<Role> {
-    create_site_role_requiring(pool, audit, tenant, machine_name, label, false).await
+    create_site_role_requiring(pool, audit, tenant, machine_name, label, None).await
 }
 
 /// [`create_site_role`], requiring a second factor of its holders when
-/// `requires_second_factor` says so.
+/// `requires_second_factor` says so, and when it does not say, as a new role
+/// does by default ([`crate::models::role::requires_factor_by_default`]).
 ///
 /// # Errors
 ///
@@ -898,7 +916,7 @@ pub async fn create_site_role_requiring(
     tenant: Uuid,
     machine_name: &str,
     label: &str,
-    requires_second_factor: bool,
+    requires_second_factor: Option<bool>,
 ) -> Result<Role> {
     let label = label.trim();
     let mut tx = pool.begin().await?;
@@ -909,18 +927,16 @@ pub async fn create_site_role_requiring(
     if let Some(problem) = machine_name_problem(&mut *tx, tenant, machine_name).await? {
         return Err(RoleRefused::MachineName(problem).into());
     }
-    let mut role = insert_role_in(&mut tx, audit, tenant, machine_name, label).await?;
-    if requires_second_factor {
-        set_requires_factor(&mut tx, tenant, &mut role, true).await?;
-        audit
-            .security_in(
-                &mut tx,
-                role_event(SecurityEventKind::RoleChanged, role.id, &role.name)
-                    .detail("requires_second_factor_was", false)
-                    .detail("requires_second_factor_now", true),
-            )
-            .await?;
-    }
+    let role = insert_role_in(
+        &mut tx,
+        audit,
+        tenant,
+        machine_name,
+        label,
+        false,
+        requires_second_factor,
+    )
+    .await?;
     tx.commit().await?;
     roles_changed(tenant);
     record_role(audit, tenant, "create", role.id, &role.name).await;
@@ -937,14 +953,19 @@ async fn set_requires_factor(
     if required && role.machine_name == ANONYMOUS {
         return Err(RoleRefused::Kept(ANONYMOUS_NO_FACTOR.to_string()).into());
     }
-    sqlx::query("UPDATE roles SET requires_second_factor = $3 WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant)
-        .bind(role.id)
-        .bind(required)
-        .execute(conn)
-        .await
-        .context("failed to set whether the role requires a second factor")?;
+    // Set by hand, so not by default (B676).
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = $3, second_factor_by_default = FALSE \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant)
+    .bind(role.id)
+    .bind(required)
+    .execute(conn)
+    .await
+    .context("failed to set whether the role requires a second factor")?;
     role.requires_second_factor = Some(required);
+    role.second_factor_by_default = false;
     Ok(())
 }
 

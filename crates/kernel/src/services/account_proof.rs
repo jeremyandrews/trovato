@@ -200,7 +200,8 @@ pub async fn standing(
             .collect(),
         None => Vec::new(),
     };
-    let required = Role::second_factor_required(&mut *conn, user_id, here.tenant).await?;
+    let required =
+        Role::second_factor_required(&mut *conn, user_id, here.tenant, here.can_set_up()).await?;
     let standing = Standing {
         app: false,
         required,
