@@ -22,6 +22,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::{Value, json};
+use sqlx::Connection;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, CreateItemType, ItemType};
@@ -1427,6 +1428,23 @@ fn two_types_are_merged_and_show_older_goes_on() {
     });
 }
 
+/// Hold the lock every change to the item table takes (`gather::field_index`)
+/// until the connection is closed: the site builds its field indexes in the
+/// background, and a build and a change that wait for each other are a deadlock.
+/// Asked for again and again, as the builder does, because a statement that waits
+/// is itself something a build waits for.
+async fn hold_item_ddl(app: &TestApp) -> sqlx::PgConnection {
+    let mut conn = app.db.acquire().await.unwrap().detach();
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(209, 0)")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    conn
+}
+
 /// Every node of `plan`, depth first.
 fn nodes(plan: &Value, all: &mut Vec<Value>) {
     all.push(plan.clone());
@@ -1474,6 +1492,7 @@ fn a_search_reads_a_bounded_part_of_the_index() {
     run_test(async {
         let app = large_site();
         let cookies = admin(app).await;
+        let ddl = hold_item_ddl(app).await;
         // The item's own triggers off, as its owner turns them off, with the
         // words they would write given here.
         let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
@@ -1498,6 +1517,7 @@ fn a_search_reads_a_bounded_part_of_the_index() {
         ] {
             sqlx::query(sql).execute(&app.db).await.expect(sql);
         }
+        ddl.close().await.expect("let the index builder go on");
 
         let url = format!("/item/add/{POST}");
         let mut html = page(app, &url, &cookies).await;
