@@ -141,10 +141,11 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 140 tables: 91 site, 23 both, 26 operator (comment_link_name, BG11 part 10; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 49 of them carry an
+**Counts.** 141 tables: 93 site, 21 both, 27 operator (site_gather_query, S7, which made gather_query the operator's; category, site since S8; comment_link_name, BG11 part 10; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, so 23 are open.
+S4 closed V6, S5 closed V7, S7 closed V9 and V10, S8 closed V11, S26 closed V3 and V29, and S11
+closed V14 and V15, so 20 are open.
 
 ### Tables
 
@@ -162,6 +163,7 @@ S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, s
 | `audit_network_actor` | operator | `tenant_id` | - | - | who acted in a row a network administrator left on a site; stays with the operator when the site moves (S26) |
 | `audit_placing` | operator | none | - | - | how far the task that finds the site of older audit rows has read (S26) |
 | `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
+| `site_gather_query` | site | `tenant_id` | `tenant_id` | - | every site's own gathers, the main site's included, keyed `(tenant_id, query_id)` (S7) |
 | `site_item_type` | site | `tenant_id` | `tenant_id` | - | every site's own types, the main site's copies of catalogue types included (S5) |
 | `site_text_format` | site | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
 | `site_theme_live` | site | `tenant_id` | `tenant_id` | - | themes part (o1): the live revision of a site's theme; only the kernel writes it |
@@ -169,7 +171,7 @@ S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, s
 | `book_page` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
 | `catalogue_split` | operator | none | - | - | which kinds of definition the first start after the upgrade divided between the catalogue, the templates and the sites (S5) |
 | `catalogue_definition` | operator | none | - | - | what the kernel and each plugin ship: owner, kind, id and shipped SHA-256 (S4) |
-| `category` | both | `tenant_id`; network rows shared | `tenant_id` | V11 | `id` is the install wide primary key |
+| `category` | site | `tenant_id` | `tenant_id` | - | keyed `(tenant_id, id)` since S8 |
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
@@ -187,7 +189,7 @@ S4 closed V6, S5 closed V7, S26 closed V3 and V29, and S11 closed V14 and V15, s
 | `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
 | `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix, with `public_path` (S16) | V23 | main site files have no prefix |
 | `form_state_cache` | operator | none | - | - | transient form state |
-| `gather_query` | both | `tenant_id`; NULL shared | `tenant_id` | V9 | `query_id` install wide key |
+| `gather_query` | operator | none | catalogue hash | - | what the code ships (S7) |
 | `geocode_cache` | operator | none | - | - | provider answer cache |
 | `group_membership_role` | site | group | via group | - | no `tenant_id`; refused to plugins |
 | `group_relationship` | site | `tenant_id` | `tenant_id` | - | part 7 |
@@ -362,10 +364,10 @@ value for every site; registration (`RegistrationMode::load`, `user_registration
 |---|---|---|---|---|
 | Content types | `content/type_registry.rs` `ContentTypeRegistry` | both | the catalogue and the main site's templates, plus each site's own (`site_types`, keyed `(site, name)`) | - |
 | Text formats | `content/text_format.rs` `REGISTRY` | both | network formats plus `by_site` | V8 |
-| Gather definitions | `gather/gather_service.rs` `queries`, `owners` | both | one map keyed by `query_id`; shared (`NULL`) rows served on every site by `owner_admits` | V9 |
+| Gather definitions | `gather/registry.rs` `Registry` | both | the catalogue once and each site's own by `(site, id)`, all in memory; a change replaces that site's alone | - |
 | Gather distinct values, outbound aliases | `gather/gather_service.rs` | site | keyed `(site, key)` | - |
-| Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | site | one router per site that owns gathers, one shared | V9 |
-| Categories and tags | `gather/category_service.rs` | site | keyed `(site, category)`; reads the network's categories through `sql_filter_shared` | V11 |
+| Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | site | one router per site that has gathers of its own, one for every other site | - |
+| Categories and tags | `gather/category_service.rs` | site | keyed `(site, category)`; a change clears that site's entries alone, one of the `stages` tags every site's | - |
 | Permission cache | `permissions.rs` `user_cache` | site | keyed `(site, user)`; on a site, the network's implicit roles' network only grants too | V5 |
 | Users | `services/user.rs` cache | both | by account id; each account is one tenant's since BG56 | - |
 | Items | `content/item_service.rs` cache | site | by item id, checked against the site | - |
@@ -402,9 +404,9 @@ host, each answering from the request's site. `routes/live.rs`
 `routes/feed.rs` `build_feed_router`, plugin routes through
 `routes/plugin_api.rs` `build_plugin_routes`, owned vocabularies through
 `routes/owned_vocabulary.rs` `router`) per audience: one router per site
-that owns gathers and one for the shared gathers every other site falls
-back to (V9). After S7 a site's router holds its own gathers and the
-catalogue's, and no operator written gather reaches it.
+that has gathers of its own, which holds those and the catalogue's the site
+did not change, and one of the catalogue's alone for every other site. No
+gather an operator wrote for the main site is in another site's.
 
 ### Redis
 
@@ -497,18 +499,22 @@ within each group by what breaks a move.
   formats plus its own; `site_text_format_no_shadow` and
   `text_format_no_shadow` (`20261231001100_blog_text_format.sql`) refuse the
   name. Part S6.
-- **V9. Shared gathers.** `gather_query.tenant_id` `NULL` is shared;
-  `gather/gather_service.rs` `owner_admits` (`is_none_or`) serves it on every
-  site; the main site edits a shared gather in place, changing every site
-  at once. Part S7.
-- **V10. Install wide keys on site rows.** `gather_query.query_id` and
-  `tile.machine_name` are unique across the install, so a moved site's
-  gather or tile collides with a target site's of the same name. Part S7.
-- **V11. Categories.** `tenant_scope::sql_filter_shared`, called from
-  `models/category.rs` (`find`, `list`, `owners`, `list_owned`, `exists`, the
-  tag insert), gives every site the network's categories (`tags`,
-  `topics`); `category.id` is the install wide primary key
-  (`20260212000006`), so a site's tags hang off a network row. Part S8.
+- **V9. Shared gathers. Closed by S7:** a site is served its own gathers and
+  what the code ships. Before, `gather_query.tenant_id` `NULL` was shared:
+  `owner_admits` served it on every site, and the main site edited it in
+  place, changing every site at once.
+- **V10. Install wide keys on site rows. Closed by S7** for gathers, which a
+  site and an id together name, and by BG15 part 14 for tiles, whose machine
+  names are unique within a site's `tile_placement` rows. Before,
+  `gather_query.query_id` and `tile.machine_name` were unique across the
+  install, so a moved site's gather or tile collided with a target site's of
+  the same name.
+- **V11. Categories. Closed by S8:** every site has its own, and its tags are
+  in them. What `main` did before: `tenant_scope::sql_filter_shared`, called
+  from `models/category.rs` and the tag insert, gave every site the network's
+  categories; `category.id` was the install wide primary key, so a site's
+  tags hung off a network row, and a name the network had no other site could
+  use.
 - **V12. Stages.** `tenant_scope::sql_filter_tag` (called from
   `models/category.rs`, `content/owned_vocabulary.rs`,
   `content/field_values.rs`) and `models/stage.rs` (`find_by_id`,
@@ -1188,8 +1194,8 @@ written work it continues, replaces or must merge beside.
 | S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | landed | BG52c (role grants) |
 | S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | landed | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
 | S6 | Text formats, the same way, with the main site's edit writing its own copy (V8) | migration replacing `site_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
-| S7 | Gathers and tiles keyed per site: `gather_query` and `tile` keys gain `tenant_id`; a site's gather may take a catalogue gather's id; operator written shared gathers serve only on the main site; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
-| S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
+| S7 | Gathers keyed per site: `gather_query` holds the catalogue and `site_gather_query` every site's own, keyed `(tenant_id, query_id)`; a site's gather may take a catalogue gather's id; operator written gathers serve only on the main site and are templates for new sites; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10). Tiles became each site's own when BG15 moved them to placements | migration, `gather/store.rs`, `gather/registry.rs`, `gather/gather_service.rs`, `routes/live.rs`, `services/catalogue_split.rs`, `services/site_templates.rs`, `config_storage/*` | S4 | landed | builds on BG55 and BG66a's router rebuild |
+| S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it could use, which its tags name already; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/tag_kind.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs`, `config_storage/*`, `host/sql_scope.rs`, `services/site_templates.rs` | S4 | landed | - |
 | S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their site; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
 | S10 | Group types are site data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the site owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a site's own types) |
 | S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | landed | the static index per site (S12) |
@@ -1278,11 +1284,50 @@ V7 is closed: every site has its own item types. A site changes any type it uses
 - **Caches.** The registry keeps the shared rows once and each site's own by `(site, name)`; a site's change clears that site's entries alone, on every server.
 - **A guard.** `definitions_read_by_site_test` reads the source and fails when code reads either table outside a reviewed list, naming the function to use.
 
-**For the next kind.** S6, S7 and S10 do the same for text formats, gathers and group types: an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of gathers and text formats are in the catalogue files already.
+**For the next kind.** S6 and S10 do the same for text formats and group types (S7 did for gathers, with every own row in the table keyed by site): an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of text formats are in the catalogue files already.
 
 **What stayed by name.** Search field weights and display lenses applied to a type's name on every site until S11, below. Group types are S10's.
 
 **Measured.** On a database of 100 sites, 30 item types (20 shipped, 5 of them changed by an administrator, 5 the main site wrote, 5 of sites' own) and 100,597 items, on a shared developer machine under load, a debug build: `trovato migrate` took 6.9 s in all; the first start answered after 4.9 s and the second after 3.8 s. The first start wrote 995 copies (5 changed types for 100 sites, 5 templates for the other 99) and changed no item; what each site reads of its types, 2,505 rows, was the same before and after. The item's type is one lookup in `site_item_type_pkey` and one of the 25 rows of `item_type`, which PostgreSQL reads whole because the table fits a page or two and by `item_type_pkey` where sequential scans are off. A page asks no statement more than before.
+
+## What S7 built
+
+V9 and V10 are closed: every site has its own gathers. A site changes any listing it uses, those the kernel and the plugins ship included, and no other site is touched; what the main site writes or changes reaches no other site. Tiles, the other half of V10, were done when BG15 moved them to items and placements, whose machine names are unique within a site; what was left was the import's refusal of a tile name another site holds, which is gone.
+
+- **Two tables.** `gather_query` holds the catalogue, what the code ships, and keeps its key: released plugin migrations write it by id alone. `site_gather_query`, keyed `(tenant_id, query_id)`, holds every gather of every site, the main site included. The main site's own are not kept beside the catalogue, as its item types are in S5: a shared table that holds only what ships is one rule for every site.
+- **One rule.** A site is served its own gather of an id, else the catalogue's (`gather::audience::served`, which the registry, the routes and the address checks all use). A site's own replaces the shipped one whole: its page, routes, feeds, tiles, API answers and tools. An address the shipped one has and the copy has not does not answer there. A gather the main site wrote is served on the main site alone.
+- **Copy on write.** The first change a site makes to a shipped gather writes the site's own row, the main site's too, and the catalogue's row stays as shipped. A definition equal to the shipped one that an import brings writes no copy.
+- **Back as shipped.** `/admin/gather/{id}/restore` and the tool `gather_restore` delete the copy, after a page that says what returns. It is refused, naming the other gather, when one of the site's own has taken an address of the shipped one. A gather no shipped one covers is deleted as before, on that site alone; a shipped one cannot be deleted.
+- **One address, one gather.** A save, an import, a restore and an adoption are refused when an address is taken by another gather the site is served; another site's is neither compared nor named. A plugin installed later may ship a gather at an address a site's own has: the site's own keeps it, the shipped one loses that address there, and the log says so.
+- **Templates.** "Copy to new sites" on the gather form of the main site marks a template, on for a new gather and off for a changed shipped one. `create_site` copies every template (`TemplateKind::Gather`) and `trovato site adopt-template <site> gather <id> [--replace]` gives one to a site made before. Both record the origin in `template_origin`. A `network_wide` gather and one over a table no site may list are copied to no site.
+- **The migration** (`_incompatible_`) stops before it changes anything when two gathers one site is served ask for one address, naming them: until now the shared one won, and a site's own wins from here on. It moves the rows that named a site. Which of the rest were edited, or an operator's, only the kernel knows.
+- **The first start** divides those, once, in the same transaction and under the same lock as S5's, before any request and before the gathers are loaded (`catalogue_split::gathers`): a row as shipped stays; a changed one is copied to every site, the main site too, and the row goes back to what ships; an operator's becomes the main site's own and a template, and every existing site gets a copy. A site that has the id keeps its own. No page differs after it. What ships is read from `crates/kernel/catalogue/`. A gather of a plugin outside this repository is left as it is and counts as shipped, and so is a changed one of a plugin that is off and has migrations to run, which would otherwise change the shipped row twice. Whether a row is as shipped is asked of the parsed definition, so a key an older release left out is no change.
+- **Redirects.** `/gather/{id}` redirects to a gather's `canonical_url`. A shared gather had that redirect on the main site alone, so a copy a site was given at the upgrade gets none until the site saves it (`given`): nothing a site had changes.
+- **Plugins.** A gather of a plugin the site does not run is hidden there, the site's own copy too, and returns with the plugin. A plugin that removes its gather in a migration leaves the copies, which are the sites' own.
+- **Caches.** The registry holds the catalogue once and each site's own, all of them: the cache before it held 1,000, and one that had fallen out answered as missing until the next reload, which a hundred sites with their copies would reach. A change on one site replaces that site's gathers and rebuilds its router on every server, and drops only that site's cached pages. At the edge a page carries the tag `site:<uuid>` beside `site` for this.
+- **Configuration.** An export with `--site` holds the gathers a site has of its own; without it, what the main site is served. An import writes the named site's own, or the main site's. Two sites may each have a gather and a tile of one name.
+- **A guard.** `gather_query` and `site_gather_query` are an entry of `KINDS` in `definitions_read_by_site_test`.
+
+**Measured.** @@MEASURED@@
+
+## What S8 built
+
+V11 is closed: every site has its own categories. A site's owner renames, reorders and deletes them, and neither another site nor the main site is touched; what the main site changes reaches no other site.
+
+- **One table, keyed by site.** `category` is keyed `(tenant_id, id)`, and `item` and `category_tag` name both, `(tenant_id, category_id)`, so the database refuses a tag in a category its site does not have. The machine names did not change, and a tag named its site and its category already, so the upgrade writes no tag. A surrogate id for a category was not used: every export, gather, field setting and address says the machine name.
+- **What a machine name means.** On a site it is that site's category, and outside a request, on the main site and on a single site install the main site's: `tenant_scope::sql_filter_tenant_strict` for a category, `sql_filter_tag_of_category` for the tags of one. `sql_filter_shared` is gone, and no read falls back to the main site's.
+- **The upgrade** (`incompatible_categories_per_site`) runs in one transaction, with planned downtime. Each site gets a copy of every category of the main site that has no owner, and of an owned one it holds a tag in or whose owner is an item of the site. A site that has the name keeps its own. A tag in a category that only another site has, which a `config import` without `--site` could make, gives its site a copy of that category too, with its owner: the owner answers for nothing there, so nobody sees the copy but who administers every category or every one of that kind of owner, and whom the owner's plugin lets in, where one without an owner would be everybody's to read. Stopping there would leave an operator between two releases, after other migrations are done. No two sites had one name before, so there is one category to copy. A copy it makes has no row in `template_origin`: what the site had was the main site's row itself, not a copy of a template.
+- **Deleting.** A category's deletion takes that site's tags in it, each as a deletion of one tag, by the service; the foreign key does the same for a statement that skips it. A site's deletion takes its categories. A site with an item was refused before by `item.tenant_id`; with the new cascade that key and the one from the tags to their category would be checked in an order nothing promises, so the trigger `tenant_with_items_stays` refuses it first.
+- **New sites and adoption.** `create_site` copies `tags`, `topics` and `stages` (`TemplateKind::Category`), never a tag, and `trovato site adopt-template <site> category <id> [--replace]` any other. A copy has no owner, and an owned category is no template: its owner is an item of the main site. A category's tag type changes only while it has no tag, by `--replace` and by an import (`tag_kind::refuse_type_under_tags`): a tag keeps the type it was made with, and its form, its save and an import judge it by that. A config file names the tag type when it is not `tag`.
+- **Stages.** The rows of the workflow stages stay the main site's, which every site reads (S9 changes that). Each site has the category row `stages`, so that the screens and the API that list a site's categories show what they did; renaming or deleting it on a site is refused (`CategoryRefused::Stages`).
+- **Races.** Two creations of one name on one site: the key decides, and the second is told the name exists. A tag write locks its category first, and before that waits for the statements deleting sites (the shared side of the advisory lock (96, 1)) in the same statement, since such a statement takes the site's categories: no page or write asks a statement more. A tag made while its category is deleted is refused, or goes with it.
+- **Plugins.** The table `category` is closed to every plugin. Were it opened to one (`db_policy::EXCEPTIONS`), it is one site's off a site's host too: `host::sql_scope::scope_categories` limits what a raw statement reads and writes of it to the main site's, and the structured calls do the same. A name that a visible `WITH` query defines is no table, for this and every other rewriting of raw SQL (`host::with_names`). The vocabulary host functions and the owned categories go through the model, by site.
+- **Gathers.** A join to `category`, or from it, stays on the site of the row it starts from, so a list of every site's rows on the main site finds each row's own category once.
+- **Configuration.** With `--site` a category is the site's own. Without it an export holds the main site's rows of every kind, and the network's: `config_storage::yaml::of_the_main_site` leaves out what another site holds, by the same `holders` that decide for `--site`. It held every site's rows before, without what they refer to, so a fresh install refused the set. It names each other site with the command that exports it. An import without it leaves a tag stored on another site as it is, as it leaves that site's category, with a warning for each site that names no command, since the whole set is not for `--site` (`leave_other_sites_tags`), and refuses a tag under another site's parent before it writes (`refuse_parents_of_other_sites`). A tag whose slug is taken stops an import before it writes anything, where the database refused the row half way.
+- **Caches.** The category service keeps each site's rows apart, and a change clears that site's entries alone, on every server; a change of a stage clears every site's.
+- **A guard.** `category` is an entry of `KINDS` in `definitions_read_by_site_test`.
+
+**Measured.** On a database with 100 sites beside the main one, 10 categories of the main site and 100,000 tags, the migration took 0.18 s and the whole `trovato migrate` 6 s. It made 1,000 copies, and no row of `item` changed. With 297 of the tags on 94 sites in a category that only another site has, it made 179 copies more and took as long (0.17 s, 0.09 s of it for those copies). The tag list of a category and the lookup of a tag's address read the tags through `idx_item_tag_prefix` and `idx_item_tag_slug` alone (1 ms and less); the stages beside them are one small table with an index for each, which the planner reads whole while it holds a few rows.
 
 ## What S11 built
 
@@ -1747,7 +1792,7 @@ item writes, stay refused on a site host, as does a scoped table that has no
 from the catalog, once per table per process (`host::table_shape`):
 
 - A read adds `tenant_id = '<site>'` to the statement's conditions. Where
-  `NULL` means network wide (`group_type`, `gather_query`, `plugin_queue`
+  `NULL` means network wide (`group_type`, `plugin_queue`
   and the other `SITE_TAGGED_TABLES` whose column is nullable), it adds
   `(tenant_id = '<site>' OR tenant_id IS NULL)`: the network's rows are
   every site's to read. Only the kernel's tables say so: a declared plugin
@@ -1897,8 +1942,8 @@ command does not do.
 
 ### Uniqueness per site
 
-**Amended by BG57.** Gathers are no longer shared. A site's gathers are its
-own rows keyed `(tenant_id, query_id)`, a catalogue gather (shipped by the
+**Amended by BG57.** Gathers are no longer shared ("What S7 built"). A site's
+gathers are its own rows keyed `(tenant_id, query_id)`, a catalogue gather (shipped by the
 kernel or a plugin) is read by its identity and hash and may be shadowed by
 the site's own copy, and a gather an operator writes on the network serves
 the main site only or is copied into sites as a template (S7; see
@@ -2455,8 +2500,8 @@ gives jobs a tenant.
   that site. Updates and deletes carry the same filter, so even a caller
   that skipped the load cannot touch another site's row.
 - **Vocabularies and stages.** A vocabulary (`category`) of the default
-  tenant is shared by every site, like an item type; one created on a site
-  is that site's alone, and only the owning site can edit or delete it. Tags
+  tenant was shared by every site until S8; since then each site has its own
+  and reads no other ("What S8 built"). Tags
   are always per site, except the workflow stages (tags of the `stages`
   vocabulary), which every site shares.
 - **Caches keyed by id alone** were the one place a filter in SQL was not
@@ -3398,13 +3443,9 @@ meant.
 **Reported.** The summary and `--dry-run` print `remapped <type> ids: <n>`
 for each type, even when the rerun then changes nothing.
 
-**Not remapped.** A category's machine name, a tile's machine name and a
-gather's `query_id` are names, not ids, and no site may hold another site's:
-a directory that holds them still stops the second import, naming the file.
-A directory meant for several sites puts its tags under the network's
-categories or leaves those three out. A tag with a `slug` under one category
-loads into one site only, because the slug index is unique per category across
-sites. A plugin table row with a UUID key (a redirect) is not remapped and
+**Not remapped.** A gather's `query_id`, the machine names of a tile and a
+category and a tag's `slug` are names, not ids. Each is the site's own (since S7
+and S8), so a directory that holds them loads into every site. A plugin table row with a UUID key (a redirect) is not remapped and
 still stops the second import. The content importer (`trovato
 import`) is unchanged and keeps refusing another site's ids
 (`refuse_other_site`); the extractor already namespaces its ids with

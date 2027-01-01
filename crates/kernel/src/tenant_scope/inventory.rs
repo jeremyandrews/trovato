@@ -280,9 +280,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "category",
-        kind: TableKind::Both,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V11"),
+        violation: None,
         lists: Lists {
             per_site: true,
             ..Lists::NONE
@@ -1847,9 +1847,10 @@ mod tests {
         // `lens_config` and `search_field_config` are the operator's.
         // `comment_link_name` (BG11 part 10) is a both table, and
         // `search_index_incomplete` (B663) a site table beside
-        // `search_index_queue`.
-        assert_eq!(count(TableKind::Site), 90);
-        assert_eq!(count(TableKind::Both), 23);
+        // `search_index_queue`. S8 made `category` a site table: every site has
+        // its own.
+        assert_eq!(count(TableKind::Site), 91);
+        assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
     }

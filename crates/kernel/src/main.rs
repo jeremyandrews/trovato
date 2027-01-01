@@ -444,14 +444,15 @@ enum SiteAction {
     /// template existed gets it here. A `role` is an ordinary network role,
     /// copied with the permissions a site role may hold and given to nobody
     /// (the site's owner gives it). An `item_type` is an item type the main
-    /// site wrote, copied with all its fields. A site that already has one of
-    /// the name keeps it as it is, unless `--replace`.
+    /// site wrote, copied with all its fields. A `category` is a category of the
+    /// main site, copied without its tags. A site that already has one of the
+    /// name keeps it as it is, unless `--replace`.
     AdoptTemplate {
         /// The site's machine name.
         machine_name: String,
-        /// The template's kind: `role` or `item_type`.
+        /// The template's kind: `role`, `item_type`, `category` or `gather`.
         kind: String,
-        /// The template's id: the role's or the item type's machine name.
+        /// The template's id: its machine name.
         id: String,
         /// Give the site's copy the template's permissions as they are now,
         /// adding what it lacks and taking away what the template does not
@@ -459,7 +460,8 @@ enum SiteAction {
         /// `configure ai`, `view ai usage`) are never copied nor taken away:
         /// only the site's owner gives them. An item type is made as the
         /// template is now, and the fields it gains and loses are printed; the
-        /// site's items keep what they hold.
+        /// site's items keep what they hold. A category takes the template's
+        /// label, description, hierarchy, weight and tag type, and keeps its tags.
         #[arg(long)]
         replace: bool,
     },
@@ -767,7 +769,11 @@ async fn run_files_command(action: FilesAction) -> Result<()> {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Export all config to YAML files.
+    /// Export the main site's config, or one site's, to YAML files.
+    ///
+    /// Without `--site` it writes the main site's content of every kind and
+    /// what the network has for every site, and names each other site with the
+    /// command that exports it. It is no backup of an install of several sites.
     Export {
         /// Output directory.
         #[arg(default_value = "config")]
@@ -3457,54 +3463,69 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 .await
                 .context("failed to load the text formats")?;
             use services::site_templates::{Adopted, TemplateKind};
-            let is_type = kind == TemplateKind::ItemType.as_str();
-            let is_gather = kind == TemplateKind::Gather.as_str();
-            let (parts, caches): (&str, &[CacheKind]) = if is_gather {
-                ("addresses", &[CacheKind::Gather])
-            } else if is_type {
-                (
+            let kind = TemplateKind::parse(&kind)?;
+            let (parts, caches): (&str, &[CacheKind]) = match kind {
+                TemplateKind::ItemType => (
                     "fields",
                     &[
                         CacheKind::ContentTypes,
                         CacheKind::Permissions,
                         CacheKind::Lenses,
                     ],
-                )
-            } else {
-                ("permissions", &[CacheKind::Permissions])
+                ),
+                TemplateKind::Role => ("permissions", &[CacheKind::Permissions]),
+                TemplateKind::Gather => ("addresses", &[CacheKind::Gather]),
+                TemplateKind::Category => ("definition", &[CacheKind::Categories]),
             };
-            match services::site_templates::adopt(&pool, &machine_name, &kind, &id, replace).await?
+            let kind = (kind, kind.as_str());
+            match services::site_templates::adopt(&pool, &machine_name, kind.1, &id, replace)
+                .await?
             {
                 Adopted::Copied { holds } => {
                     println!(
-                        "{machine_name} now has its own copy of the network's {kind} {id:?}{}",
-                        if is_type || is_gather {
-                            "."
-                        } else {
-                            ", given to nobody until its owner gives it."
+                        "{machine_name} now has its own copy of the network's {} {id:?}{}",
+                        kind.1,
+                        match kind.0 {
+                            TemplateKind::ItemType | TemplateKind::Gather => ".",
+                            TemplateKind::Role => ", given to nobody until its owner gives it.",
+                            TemplateKind::Category => ", with no tags.",
                         }
                     );
-                    println!("{parts}: {}", listed(&holds));
+                    if kind.0 != TemplateKind::Category {
+                        println!("{parts}: {}", listed(&holds));
+                    }
                     println!("{}", bump_from_cli(&config, caches).await);
-                    if is_gather {
+                    if kind.0 == TemplateKind::Gather {
                         // An address of it may have been another page's.
                         purge_edge_from_cli(&config).await?;
                     }
                 }
                 Adopted::Unchanged => {
                     println!(
-                        "{machine_name} already has its own {kind} {id:?}; nothing changed.{}",
+                        "{machine_name} already has its own {} {id:?}; nothing changed.{}",
+                        kind.1,
                         if replace {
                             String::new()
+                        } else if kind.0 == TemplateKind::Category && id == "stages" {
+                            " It holds the workflow stages, which are the main site's: no \
+                             command changes it."
+                                .to_string()
                         } else {
                             format!(" With --replace it is given the template's {parts}.")
                         }
                     );
                 }
                 Adopted::Replaced { added, removed } => {
-                    println!("{machine_name}'s {kind} {id:?} now holds the template's {parts}.");
-                    println!("added: {}", listed(&added));
-                    println!("removed: {}", listed(&removed));
+                    println!(
+                        "{machine_name}'s {} {id:?} now holds the template's {parts}.",
+                        kind.1
+                    );
+                    if kind.0 == TemplateKind::Category {
+                        println!("changed: {}", listed(&added));
+                    } else {
+                        println!("added: {}", listed(&added));
+                        println!("removed: {}", listed(&removed));
+                    }
                     println!("{}", bump_from_cli(&config, caches).await);
                     purge_edge_from_cli(&config).await?;
                 }

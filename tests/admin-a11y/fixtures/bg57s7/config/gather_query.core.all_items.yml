@@ -1,0 +1,27 @@
+query_id: core.all_items
+label: All items
+description: Every item of the site, newest change first
+definition:
+  base_table: item
+  fields: []
+  filters: []
+  includes: {}
+  item_type: null
+  relationships: []
+  sorts:
+  - field: changed
+    direction: desc
+    nulls: null
+  stage_aware: true
+display:
+  format: table
+  items_per_page: 50
+  pager:
+    enabled: true
+    show_count: true
+    style: full
+  empty_text: No content items.
+  header: null
+  footer: null
+  canonical_url: null
+plugin: core

@@ -770,7 +770,7 @@ async fn register_gather(app: &TestApp, kinds: &[&str], filters: Value) -> Strin
     app.state.gather().register_query(query).await.unwrap();
     let (db, owned) = (app.db.clone(), id.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(owned)
             .execute(&db)
             .await;

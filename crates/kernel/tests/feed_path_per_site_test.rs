@@ -2,18 +2,19 @@
 //! BG55: feed paths are unique per site, not per install.
 //!
 //! In `host` mode the live routes serve each site its own gathers beside the
-//! shared ones (`routes::live`), so two sites' feeds on one path never meet.
+//! catalogue's (`routes::live`), so two sites' feeds on one path never meet.
 //! The checks run before a gather is saved, through the admin form and
 //! `trovato config import`, compare by the same audiences:
 //!
-//! - two sites may each declare one feed path (and so one derived Atom path),
-//!   and each serves its own feed there; the network host serves neither;
+//! - two sites, the main site one of them, may each declare one feed path (and so
+//!   one derived Atom path), and each serves its own feed there; no other site's
+//!   gather is compared with, or named;
 //! - a second gather on one site declaring that path is refused, naming the
-//!   first "on this site";
-//! - a shared gather is served on every site, so its path is refused when any
-//!   site's own gather holds it (naming that site), and a site's own gather is
-//!   refused on a shared gather's path;
-//! - outside `host` mode every gather is compared with every other, as before.
+//!   first;
+//! - a catalogue gather is served on every site that has not changed it, so a
+//!   site's own gather is refused on its path;
+//! - outside `host` mode every gather of the one site is compared with every
+//!   other, as before.
 //!
 //! Every path carries a per-test prefix: the gathers live in the shared
 //! database, which every other test binary also loads.
@@ -33,6 +34,7 @@ use trovato_kernel::gather::GatherQuery;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
@@ -117,7 +119,7 @@ async fn seed_site(
             "DELETE FROM config_stage_association WHERE target_revision_id IN \
              (SELECT id FROM config_revision WHERE tenant_id = $1)",
             "DELETE FROM config_revision WHERE tenant_id = $1",
-            "DELETE FROM gather_query WHERE tenant_id = $1",
+            "DELETE FROM site_gather_query WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
             "DELETE FROM item_embed_status WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM url_alias WHERE tenant_id = $1",
@@ -287,15 +289,33 @@ fn listing(query_id: &str, title: &str, feed: &str) -> GatherQuery {
     .expect("gather definition")
 }
 
-/// Remove the gather `query_id` when the test ends, whoever owns it: an
-/// unscoped delete removes the row (stored by an import or not) and the
-/// registry's copy.
+/// Remove the gather `query_id` when the test ends, whichever site's it is, and
+/// the catalogue's (stored by an import or not), and the registry's copies.
 fn delete_gather_later(app: &TestApp, query_id: &str) {
     let gather = app.state.gather().clone();
+    let pool = app.db.clone();
     let query_id = query_id.to_string();
     defer_cleanup(move || async move {
-        let _ = gather.delete_query(&query_id).await;
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
+            .bind(&query_id)
+            .execute(&pool)
+            .await;
+        let _ = trovato_kernel::gather::store::unship(&pool, &query_id).await;
+        let _ = gather.reload_from_db().await;
     });
+}
+
+/// The feed path of the gather `query_id` of `tenant`'s own, if it has one.
+async fn own_path(app: &TestApp, tenant: Uuid, query_id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT display->'feed'->>'path' FROM site_gather_query \
+         WHERE tenant_id = $1 AND query_id = $2",
+    )
+    .bind(tenant)
+    .bind(query_id)
+    .fetch_optional(&app.db)
+    .await
+    .expect("the site's gathers")
 }
 
 /// A published item titled `title` on `tenant`'s site.
@@ -384,7 +404,7 @@ fn refusals(result: anyhow::Result<config_yaml::ConfigOpResult>) -> Vec<String> 
 }
 
 async fn stored(app: &TestApp, query_id: &str) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gather_query WHERE query_id = $1")
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM site_gather_query WHERE query_id = $1")
         .bind(query_id)
         .fetch_one(&app.db)
         .await
@@ -471,14 +491,12 @@ fn two_sites_import_one_feed_path_and_each_serves_its_own() {
             let dir = config_dir(&[&third]);
             for dry_run in [true, false] {
                 let errors = refusals(import(app, Some(&name_one), dir.path(), dry_run).await);
-                if !errors.iter().any(|e| {
-                    e.contains(&first.query_id)
-                        && e.contains(&clashing)
-                        && e.contains("on this site")
-                }) {
+                if !errors
+                    .iter()
+                    .any(|e| e.contains(&first.query_id) && e.contains(&clashing))
+                {
                     failures.push(format!(
-                        "{path} into site one (dry run {dry_run}) names {} {clashing} on this \
-                         site: {errors:?}",
+                        "{path} into site one (dry run {dry_run}) names {} {clashing}: {errors:?}",
                         first.query_id
                     ));
                 }
@@ -506,7 +524,7 @@ fn two_sites_import_one_feed_path_and_each_serves_its_own() {
 
 /// The same pair saved through the admin gather form on each site's host:
 /// both saved, and each site serves its own; a second gather on site one on
-/// that path, or its Atom path, is refused naming the first "on this site";
+/// that path, or its Atom path, is refused naming the first;
 /// site two may take the path site one derives its Atom path from.
 #[test]
 fn two_sites_save_one_feed_path_through_the_form() {
@@ -546,7 +564,7 @@ fn two_sites_save_one_feed_path_through_the_form() {
             ("one", &first.query_id, one),
             ("two", &second.query_id, two),
         ] {
-            if app.state.gather().owner_of(id) != Some(site) {
+            if own_path(app, site, id).await.as_deref() != Some(rss.as_str()) {
                 failures.push(format!("site {who}'s gather is not its own"));
             }
         }
@@ -577,14 +595,12 @@ fn two_sites_save_one_feed_path_through_the_form() {
             if status == StatusCode::SEE_OTHER
                 || !names(&page, &first.query_id)
                 || !names(&page, &clashing)
-                || !page.contains("on this site")
             {
                 failures.push(format!(
-                    "{path} on site one: {status}, names {}: {}, {clashing}: {}, on this site: {}",
+                    "{path} on site one: {status}, names {}: {}, {clashing}: {}",
                     first.query_id,
                     names(&page, &first.query_id),
-                    names(&page, &clashing),
-                    page.contains("on this site")
+                    names(&page, &clashing)
                 ));
             }
             if stored(app, &third.query_id).await {
@@ -595,13 +611,13 @@ fn two_sites_save_one_feed_path_through_the_form() {
     });
 }
 
-/// A shared gather is served on every site: one declaring a path site one's
-/// own gather holds is refused naming site one, through the form on the
-/// network host and through a network import; a site's own gather declaring
-/// a shared gather's path is refused, through its host's form and
-/// `config import --site`.
+/// The main site is a site like any other: a gather of its own may declare a path
+/// site one's own gather holds, through the form on the network host and through
+/// an import without `--site`. What the catalogue holds every site serves: a
+/// site's own gather on such a gather's path is refused, through its host's form
+/// and `config import --site`.
 #[test]
-fn a_shared_gather_and_a_sites_own_gather_never_share_a_feed_path() {
+fn a_sites_own_gather_meets_the_catalogues_and_not_the_main_sites() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
@@ -609,7 +625,7 @@ fn a_shared_gather_and_a_sites_own_gather_never_share_a_feed_path() {
         let (host_one, one, name_one) = seed_site(app, "bg55-so", admin, true).await;
         let s = suffix();
         let own_rss = format!("/bg55{s}/own.xml");
-        let shared_rss = format!("/bg55{s}/shared.xml");
+        let shipped_rss = format!("/bg55{s}/shipped.xml");
         let cookies_one = login_as(app, Some(&host_one), &admin_name).await;
         let cookies_net = login_as(app, Some(NETWORK_HOST), &admin_name).await;
 
@@ -621,67 +637,64 @@ fn a_shared_gather_and_a_sites_own_gather_never_share_a_feed_path() {
         )
         .await
         .expect("site one's own gather");
-        let shared = listing(&format!("bg55_shared_{s}"), "Shared", &shared_rss);
-        delete_gather_later(app, &shared.query_id);
+        let shipped = listing(&format!("bg55_shipped_{s}"), "Shipped", &shipped_rss);
+        delete_gather_later(app, &shipped.query_id);
         app.state
             .gather()
-            .register_query(shared.clone())
+            .ship_query(shipped.clone())
             .await
-            .expect("a shared gather");
-        assert_eq!(app.state.gather().owner_of(&own.query_id), Some(one));
-        assert_eq!(app.state.gather().owner_of(&shared.query_id), None);
+            .expect("a shipped gather");
 
         let mut failures = Vec::new();
-        // A new shared gather on site one's path (and on its Atom path).
-        for (n, path) in [own_rss.clone(), format!("/bg55{s}/own")]
-            .into_iter()
-            .enumerate()
-        {
-            let new_shared = listing(&format!("bg55_new_shared{n}_{s}"), "New shared", &path);
-            delete_gather_later(app, &new_shared.query_id);
-            let (status, page) =
-                post_editor(app, Some(NETWORK_HOST), &cookies_net, &new_shared, true).await;
-            if status == StatusCode::SEE_OTHER
-                || !names(&page, &own.query_id)
-                || !names(&page, &name_one)
+        // The main site's own on site one's path, by the form and by an import.
+        let by_form = listing(&format!("bg55_main_form_{s}"), "Main", &own_rss);
+        delete_gather_later(app, &by_form.query_id);
+        let (status, page) =
+            post_editor(app, Some(NETWORK_HOST), &cookies_net, &by_form, true).await;
+        if status != StatusCode::SEE_OTHER || names(&page, &own.query_id) {
+            failures.push(format!("{own_rss} on the network host: {status}: {page}"));
+        }
+        // Its Atom path is taken there now, and by its own gather alone.
+        let by_import = listing(
+            &format!("bg55_main_import_{s}"),
+            "Main",
+            &format!("/bg55{s}/own"),
+        );
+        delete_gather_later(app, &by_import.query_id);
+        let dir = config_dir(&[&by_import]);
+        for dry_run in [true, false] {
+            let errors = refusals(import(app, None, dir.path(), dry_run).await);
+            if !errors.iter().any(|e| e.contains(&by_form.query_id))
+                || errors.iter().any(|e| e.contains(&own.query_id))
             {
-                failures.push(format!(
-                    "shared {path} on the network host: {status}, names {}: {}, site {name_one}: {}",
-                    own.query_id,
-                    names(&page, &own.query_id),
-                    names(&page, &name_one)
-                ));
-            }
-            let dir = config_dir(&[&new_shared]);
-            for dry_run in [true, false] {
-                let errors = refusals(import(app, None, dir.path(), dry_run).await);
-                if !errors
-                    .iter()
-                    .any(|e| e.contains(&own.query_id) && e.contains(&name_one))
-                {
-                    failures.push(format!(
-                        "shared {path} by a network import (dry run {dry_run}) names {} on \
-                         site {name_one}: {errors:?}",
-                        own.query_id
-                    ));
-                }
-            }
-            if stored(app, &new_shared.query_id).await {
-                failures.push(format!("shared {path}: the refused gather was stored"));
+                failures.push(format!("a second of the main site's: {errors:?}"));
             }
         }
+        if stored(app, &by_import.query_id).await {
+            failures.push("the refused gather of the main site was stored".to_string());
+        }
+        app.state
+            .gather()
+            .delete_query(&by_form.query_id)
+            .await
+            .expect("delete the main site's");
+        for dry_run in [true, false] {
+            import(app, None, dir.path(), dry_run)
+                .await
+                .expect("site one's path is free on the main site");
+        }
 
-        // A new gather of site one's own on the shared gather's path.
-        let new_own = listing(&format!("bg55_new_own_{s}"), "New own", &shared_rss);
+        // A new gather of site one's own on the shipped gather's path.
+        let new_own = listing(&format!("bg55_new_own_{s}"), "New own", &shipped_rss);
         delete_gather_later(app, &new_own.query_id);
         let (status, page) = post_editor(app, Some(&host_one), &cookies_one, &new_own, true).await;
-        if status == StatusCode::SEE_OTHER || !names(&page, &shared.query_id) {
-            failures.push(format!("own {shared_rss} on site one's host: {status}"));
+        if status == StatusCode::SEE_OTHER || !names(&page, &shipped.query_id) {
+            failures.push(format!("own {shipped_rss} on site one's host: {status}"));
         }
         let dir = config_dir(&[&new_own]);
         let errors = refusals(import(app, Some(&name_one), dir.path(), false).await);
-        if !errors.iter().any(|e| e.contains(&shared.query_id)) {
-            failures.push(format!("own {shared_rss} by import --site: {errors:?}"));
+        if !errors.iter().any(|e| e.contains(&shipped.query_id)) {
+            failures.push(format!("own {shipped_rss} by import --site: {errors:?}"));
         }
         if stored(app, &new_own.query_id).await {
             failures.push("the refused own gather was stored".to_string());
@@ -690,58 +703,57 @@ fn a_shared_gather_and_a_sites_own_gather_never_share_a_feed_path() {
     });
 }
 
-/// Outside `host` mode every gather is compared with every other: a gather
-/// one site owns, edited onto the feed path another site's gather holds, is
-/// refused.
+/// Outside `host` mode every gather of the one site is compared with every other,
+/// its own and the catalogue's: one edited, or imported, onto the feed path another
+/// holds is refused.
 #[test]
-fn outside_host_mode_two_sites_gathers_still_collide() {
+fn outside_host_mode_a_gather_collides_with_every_other() {
     run_test(async {
         let app = common::shared_app().await;
         ensure_item_type(app).await;
-        let (admin, admin_name) = network_admin(app).await;
-        let (_, one, _) = seed_site(app, "bg55-ss", admin, false).await;
-        let (_, two, _) = seed_site(app, "bg55-st", admin, false).await;
+        let (_, admin_name) = network_admin(app).await;
         let s = suffix();
-        let rss = format!("/bg55{s}/single.xml");
-        let first = listing(&format!("bg55_single_one_{s}"), "One", &rss);
+        let own_rss = format!("/bg55{s}/single.xml");
+        let shipped_rss = format!("/bg55{s}/shipped.xml");
+        let first = listing(&format!("bg55_single_one_{s}"), "One", &own_rss);
+        let shipped = listing(&format!("bg55_single_shipped_{s}"), "Shipped", &shipped_rss);
         let second = listing(
             &format!("bg55_single_two_{s}"),
             "Two",
             &format!("/bg55{s}/other.xml"),
         );
-        delete_gather_later(app, &first.query_id);
-        delete_gather_later(app, &second.query_id);
-        for (tenant, query) in [(one, &first), (two, &second)] {
-            tenant_scope::scope(
-                scope_of(tenant),
-                app.state.gather().register_query(query.clone()),
-            )
-            .await
-            .expect("a site's own gather");
+        for query in [&first, &shipped, &second] {
+            delete_gather_later(app, &query.query_id);
         }
+        let gathers = app.state.gather();
+        gathers.register_query(first.clone()).await.expect("one");
+        gathers.register_query(second.clone()).await.expect("two");
+        gathers.ship_query(shipped.clone()).await.expect("shipped");
         let cookies = login_as(app, None, &admin_name).await;
-        let mut moved = second.clone();
-        moved.display.feed.as_mut().unwrap().path = rss.clone();
-        let (status, page) = post_editor(app, None, &cookies, &moved, false).await;
-        assert_ne!(status, StatusCode::SEE_OTHER, "must be refused: {page}");
-        assert!(names(&page, &first.query_id), "{page}");
-        assert!(names(&page, &rss), "{page}");
+        for (held, rss) in [(&first, &own_rss), (&shipped, &shipped_rss)] {
+            let mut moved = second.clone();
+            moved.display.feed.as_mut().unwrap().path = rss.clone();
+            let (status, page) = post_editor(app, None, &cookies, &moved, false).await;
+            assert_ne!(status, StatusCode::SEE_OTHER, "must be refused: {page}");
+            assert!(names(&page, &held.query_id), "{page}");
+            assert!(names(&page, rss), "{page}");
 
-        // A shared gather on the path, by a network import, too.
-        let shared = listing(&format!("bg55_single_shared_{s}"), "Shared", &rss);
-        delete_gather_later(app, &shared.query_id);
-        let dir = config_dir(&[&shared]);
-        let errors = refusals(import(app, None, dir.path(), false).await);
-        assert!(
-            errors.iter().any(|e| e.contains(&first.query_id)),
-            "{errors:?}"
-        );
+            let incoming = listing(&format!("bg55_single_incoming_{s}"), "Incoming", rss);
+            let dir = config_dir(&[&incoming]);
+            let errors = refusals(import(app, None, dir.path(), false).await);
+            assert!(
+                errors.iter().any(|e| e.contains(&held.query_id)),
+                "{errors:?}"
+            );
+            assert!(!stored(app, &incoming.query_id).await);
+        }
     });
 }
 
-/// A save on one site's host is compared by that site's audience whatever
-/// id it names: a create naming another site's gather, or a shared one,
-/// never reports the other sites' gathers, and changes nothing.
+/// A save on one site's host is compared with what that site serves whatever id it
+/// names: a create naming another site's gather makes the site's own, one naming a
+/// shipped gather is refused, neither reports another site's gathers, and neither
+/// changes them.
 #[test]
 fn a_sites_form_never_names_another_sites_gathers() {
     run_test(async {
@@ -749,18 +761,18 @@ fn a_sites_form_never_names_another_sites_gathers() {
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
         let (_, one, _) = seed_site(app, "bg55-xo", admin, true).await;
-        let (host_two, _, _) = seed_site(app, "bg55-xt", admin, true).await;
+        let (host_two, two, _) = seed_site(app, "bg55-xt", admin, true).await;
         let s = suffix();
         let first_rss = format!("/bg55{s}/first.xml");
         let taken = format!("/bg55{s}/taken.xml");
         let first = listing(&format!("bg55_x_first_{s}"), "First", &first_rss);
         let hidden = listing(&format!("bg55_x_hidden_{s}"), "Hidden", &taken);
-        let shared = listing(
-            &format!("bg55_x_shared_{s}"),
-            "Shared",
-            &format!("/bg55{s}/shared.xml"),
+        let shipped = listing(
+            &format!("bg55_x_shipped_{s}"),
+            "Shipped",
+            &format!("/bg55{s}/shipped.xml"),
         );
-        for query in [&first, &hidden, &shared] {
+        for query in [&first, &hidden, &shipped] {
             delete_gather_later(app, &query.query_id);
         }
         for query in [&first, &hidden] {
@@ -773,120 +785,94 @@ fn a_sites_form_never_names_another_sites_gathers() {
         }
         app.state
             .gather()
-            .register_query(shared.clone())
+            .ship_query(shipped.clone())
             .await
-            .expect("a shared gather");
+            .expect("a shipped gather");
         let cookies_two = login_as(app, Some(&host_two), &admin_name).await;
 
-        let mut failures = Vec::new();
-        for named in [&first, &shared] {
-            // The id of a gather site two does not own, with a feed path
-            // only site one's own hidden gather holds.
+        for (named, saves) in [(&first, true), (&shipped, false)] {
+            // A feed path only site one's hidden gather holds.
             let mut probe = named.clone();
             probe.display.feed.as_mut().unwrap().path = taken.clone();
             let (status, page) =
                 post_editor(app, Some(&host_two), &cookies_two, &probe, true).await;
+            assert_eq!(status == StatusCode::SEE_OTHER, saves, "{status}: {page}");
             // The form echoes the submitted path; the other gather's id it never
             // shows unless a refusal names it.
-            if names(&page, &hidden.query_id) {
-                failures.push(format!(
-                    "creating {} on site two ({status}) reports site one's gather: {}",
-                    named.query_id,
-                    names(&page, &hidden.query_id)
-                ));
-            }
-            let stored = app.state.gather().owner_of(&named.query_id);
-            let path: Option<String> = sqlx::query_scalar(
-                "SELECT display->'feed'->>'path' FROM gather_query WHERE query_id = $1",
-            )
-            .bind(&named.query_id)
-            .fetch_one(&app.db)
-            .await
-            .expect("the gather's row");
-            if path.as_deref() != named.display.feed.as_ref().map(|f| f.path.as_str())
-                || stored != app.state.gather().owner_of(&named.query_id)
-            {
-                failures.push(format!("{} was changed from site two", named.query_id));
-            }
+            assert!(
+                !names(&page, &hidden.query_id),
+                "creating {} on site two ({status}) reports site one's gather",
+                named.query_id
+            );
+            assert_eq!(
+                own_path(app, two, &named.query_id).await,
+                saves.then(|| taken.clone()),
+                "{} on site two",
+                named.query_id
+            );
         }
-        assert_eq!(app.state.gather().owner_of(&first.query_id), Some(one));
-        assert_eq!(app.state.gather().owner_of(&shared.query_id), None);
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_eq!(own_path(app, one, &first.query_id).await, Some(first_rss));
+        assert_eq!(own_path(app, one, &hidden.query_id).await, Some(taken));
+        let path: Option<String> = sqlx::query_scalar(
+            "SELECT display->'feed'->>'path' FROM gather_query WHERE query_id = $1",
+        )
+        .bind(&shipped.query_id)
+        .fetch_one(&app.db)
+        .await
+        .expect("the shipped gather's row");
+        assert_eq!(path, shipped.display.feed.map(|f| f.path));
     });
 }
 
-/// `config import` compares by the install's mode, not by whether a site is
-/// named: on a single site a `--site` import still meets every gather, and
-/// in `host` mode a network import updating a site's own gather meets only
-/// that site's audience, since the gather keeps its owner.
+/// `config import` compares by the site it writes and no other, in either mode: one
+/// into site two takes the path site one's own gather holds; and one without
+/// `--site` that names a gather of site one's writes the main site's own, and
+/// leaves site one's as it was.
 #[test]
-fn import_compares_by_the_installs_mode() {
+fn import_compares_by_the_site_it_writes() {
     run_test(async {
-        let s = suffix();
-
-        // A single site: site two's import onto site one's path is refused.
-        let single = common::shared_app().await;
-        ensure_item_type(single).await;
-        let (admin, _) = network_admin(single).await;
-        let (_, one, _) = seed_site(single, "bg55-ms", admin, false).await;
-        let (_, _, name_two) = seed_site(single, "bg55-mt", admin, false).await;
-        let rss = format!("/bg55{s}/single.xml");
-        let held = listing(&format!("bg55_m_held_{s}"), "Held", &rss);
-        delete_gather_later(single, &held.query_id);
-        tenant_scope::scope(
-            scope_of(one),
-            single.state.gather().register_query(held.clone()),
-        )
-        .await
-        .expect("site one's own gather");
-        let incoming = listing(&format!("bg55_m_incoming_{s}"), "Incoming", &rss);
-        delete_gather_later(single, &incoming.query_id);
-        let dir = config_dir(&[&incoming]);
-        let errors = refusals(import(single, Some(&name_two), dir.path(), false).await);
-        assert!(
-            errors.iter().any(|e| e.contains(&held.query_id)),
-            "a single site's --site import meets every gather: {errors:?}"
-        );
-        assert!(!stored(single, &incoming.query_id).await);
-
-        // Host mode: a network import moves site one's own gather onto the
-        // path site two's own gather holds; site one keeps it.
-        let app = host_app();
-        ensure_item_type(app).await;
-        let (admin, _) = network_admin(app).await;
-        let (_, one, _) = seed_site(app, "bg55-mo", admin, true).await;
-        let (_, two, _) = seed_site(app, "bg55-mw", admin, true).await;
-        let rss = format!("/bg55{s}/hosted.xml");
-        let mine = listing(
-            &format!("bg55_m_mine_{s}"),
-            "Mine",
-            &format!("/bg55{s}/mine.xml"),
-        );
-        let theirs = listing(&format!("bg55_m_theirs_{s}"), "Theirs", &rss);
-        for (tenant, query) in [(one, &mine), (two, &theirs)] {
-            delete_gather_later(app, &query.query_id);
+        for (app, host_mode) in [(common::shared_app().await, false), (host_app(), true)] {
+            let s = suffix();
+            ensure_item_type(app).await;
+            let (admin, _) = network_admin(app).await;
+            let (_, one, _) = seed_site(app, "bg55-mo", admin, host_mode).await;
+            let (_, two, name_two) = seed_site(app, "bg55-mw", admin, host_mode).await;
+            let rss = format!("/bg55{s}/held.xml");
+            let held = listing(&format!("bg55_m_held_{s}"), "Held", &rss);
+            delete_gather_later(app, &held.query_id);
             tenant_scope::scope(
-                scope_of(tenant),
-                app.state.gather().register_query(query.clone()),
+                scope_of(one),
+                app.state.gather().register_query(held.clone()),
             )
             .await
-            .expect("a site's own gather");
+            .expect("site one's own gather");
+            let incoming = listing(&format!("bg55_m_incoming_{s}"), "Incoming", &rss);
+            delete_gather_later(app, &incoming.query_id);
+            let dir = config_dir(&[&incoming]);
+            for dry_run in [true, false] {
+                import(app, Some(&name_two), dir.path(), dry_run)
+                    .await
+                    .expect("site one's path is free on site two");
+            }
+            assert_eq!(
+                own_path(app, two, &incoming.query_id).await,
+                Some(rss.clone())
+            );
+
+            let mut moved = held.clone();
+            let moved_to = format!("/bg55{s}/moved.xml");
+            moved.display.feed.as_mut().unwrap().path = moved_to.clone();
+            let dir = config_dir(&[&moved]);
+            for dry_run in [true, false] {
+                import(app, None, dir.path(), dry_run)
+                    .await
+                    .expect("the main site's own");
+            }
+            assert_eq!(own_path(app, one, &held.query_id).await, Some(rss));
+            assert_eq!(
+                own_path(app, DEFAULT_TENANT_ID, &held.query_id).await,
+                Some(moved_to)
+            );
         }
-        let mut moved = mine.clone();
-        moved.display.feed.as_mut().unwrap().path = rss.clone();
-        let dir = config_dir(&[&moved]);
-        import(app, None, dir.path(), true)
-            .await
-            .expect("dry run: site one's gather beside site two's own path");
-        import(app, None, dir.path(), false)
-            .await
-            .expect("site one's gather beside site two's own path");
-        let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT tenant_id FROM gather_query WHERE query_id = $1")
-                .bind(&mine.query_id)
-                .fetch_one(&app.db)
-                .await
-                .expect("site one's gather");
-        assert_eq!(owner, Some(one), "the import keeps the gather's owner");
     });
 }

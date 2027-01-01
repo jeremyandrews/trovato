@@ -144,7 +144,7 @@ impl Site {
                 groups.delete_type(&t).await.expect("delete a group type");
             }
             for sql in [
-                "DELETE FROM gather_query WHERE query_id LIKE $1",
+                "DELETE FROM site_gather_query WHERE query_id LIKE $1",
                 "DELETE FROM group_relationship WHERE group_id IN \
                  (SELECT id FROM item WHERE type LIKE $1)",
                 "DELETE FROM group_stats WHERE group_id IN \

@@ -164,7 +164,7 @@ async fn a_reload_drops_a_deleted_query_even_when_another_row_fails_to_parse() {
     assert!(gather.get_query("doomed_q").is_some());
 
     // Deleted behind this server's back, as another server or an import does.
-    sqlx::query("DELETE FROM gather_query WHERE query_id = 'doomed_q'")
+    sqlx::query("DELETE FROM site_gather_query WHERE query_id = 'doomed_q'")
         .execute(db.pool())
         .await
         .expect("delete row");

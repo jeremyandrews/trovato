@@ -106,9 +106,9 @@ async fn ensure_blog(app: &TestApp) {
     .expect("blog_listing deserializes");
     app.state
         .gather()
-        .register_query(query)
+        .ship_query(query)
         .await
-        .expect("register blog_listing");
+        .expect("ship blog_listing");
 }
 
 /// The snapshot post: published, promoted and sticky, created at
@@ -215,7 +215,7 @@ async fn fetch_feed(app: &TestApp, query: &GatherQuery, path: &str) -> String {
     let query_id = query.query_id.clone();
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(query_id)
             .execute(&db)
             .await;

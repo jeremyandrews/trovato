@@ -363,7 +363,7 @@ fn a_feed_built_under_it_carries_the_ip_absolute_link() {
         );
 
         app.state.items().delete(id, &admin).await.ok();
-        sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&query.query_id)
             .execute(&app.db)
             .await

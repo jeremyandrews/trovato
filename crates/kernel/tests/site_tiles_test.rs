@@ -272,7 +272,7 @@ async fn count(tenant: Uuid) -> usize {
 }
 
 /// A gather saved on `tenant`'s host, removed when the test ends: a site's
-/// own, or, saved on the network's, one every site can run.
+/// own, or, for the main site, one of the catalogue's, which every site can run.
 async fn gather_on(tenant: Uuid, label: &str) -> String {
     let query_id = format!("bg151_{}", suffix());
     let query = serde_json::from_value(json!({
@@ -289,12 +289,21 @@ async fn gather_on(tenant: Uuid, label: &str) -> String {
     }))
     .expect("gather definition");
     let gather = app().state.gather();
-    tenant_scope::scope(scope_of(tenant), gather.register_query(query))
-        .await
-        .expect("register the gather");
+    let shipped = tenant == DEFAULT_TENANT_ID;
+    if shipped {
+        gather.ship_query(query).await.expect("ship the gather");
+    } else {
+        tenant_scope::scope(scope_of(tenant), gather.register_query(query))
+            .await
+            .expect("register the gather");
+    }
     let (gather, id) = (gather.clone(), query_id.clone());
     defer_cleanup(move || async move {
-        let _ = tenant_scope::scope(scope_of(tenant), gather.delete_query(&id)).await;
+        if shipped {
+            let _ = trovato_kernel::gather::store::unship(&app().db, &id).await;
+        } else {
+            let _ = tenant_scope::scope(scope_of(tenant), gather.delete_query(&id)).await;
+        }
     });
     query_id
 }

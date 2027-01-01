@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
@@ -1016,9 +1015,13 @@ impl DirectConfigStorage {
     }
 
     async fn fetch_all_tags(&self) -> Result<Vec<Tag>> {
-        sqlx::query_as::<_, Tag>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag_rows ORDER BY category_id, weight, label, id"
-        )
+        // Of one site, as the categories: outside a site's import or export the
+        // main site's, whose tags name its categories.
+        sqlx::query_as::<_, Tag>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed \
+             FROM category_tag_rows WHERE TRUE{} ORDER BY category_id, weight, label, id",
+            crate::tenant_scope::sql_filter_tag_of_category("")
+        )))
         .fetch_all(&self.pool)
         .await
         .context("failed to list all tags")

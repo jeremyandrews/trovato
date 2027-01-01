@@ -85,6 +85,10 @@ BEGIN
           FROM written w
           JOIN gather_query g ON g.query_id = w.query_id
          WHERE w.path LIKE '/%'
+           -- A plugin that is off serves none of its gathers, and nobody can
+           -- change them at /admin/gather.
+           AND NOT EXISTS (SELECT 1 FROM plugin_status p
+                            WHERE p.name = g.plugin AND p.status = 0)
     ), clashes AS (
         SELECT a.query_id AS one, b.query_id AS other, a.path,
                COALESCE(a.tenant_id, b.tenant_id, '0193a5a0-0001-7000-8000-000000000001') AS site
