@@ -896,7 +896,11 @@ knows when it has counted them, and it does not begin the other.
 **Limits.** A search takes 32 different words and phrases. One with more is refused with a
 sentence that says so (400), not made without some of them. A statement of a search may
 take 10 seconds, as a gather's may, and is given up then with a page that says so (503):
-it holds one of the few connections every page waits for.
+it holds one of the few connections every page waits for. Words too common to be indexed
+ask for nothing and do not count. The chat is not refused: it asks with the first 32 words
+of a long question. The time of a search grows with the number of comments that hold its
+words, so on a site with several million comments a very short or very common word can reach the 10
+seconds, and the person gets the message in place of results.
 
 Each side has a partial GIN index (`idx_item_words`, `idx_item_comment_words`). The host
 goes through the same `SearchVisibility` as in every search, in the page and the total
@@ -916,13 +920,19 @@ is written down in `comment_search_pending`, whose replies no search reads, and 
 entries in batches (`CronService::drain_comment_entries`).
 
 **A comment type that changes** says something else of its comments: a field is limited, goes,
-or has other labels. The save writes no comment, however many there are. It notes the
-type and the fields in `comment_search_fields`, and from its commit on a search reads the
+or has other labels. The save writes no comment, however many there are. The
+database notes the type and the fields in `comment_search_fields` (the trigger
+`comment_type_changed`), whoever writes the type, a server of the release before too, and from its commit on a search reads the
 words of a comment that holds one of those fields from the fields themselves, by what the
-type says now. Cron makes the entries again in batches and then removes the note. What
+type says now. Cron makes the entries again in batches of 1,000 comments, for up to a
+minute in each run, and then removes the note. What
 becomes visible is found once its entry is made; what is hidden is not found from the
 commit on. A comment that is being written while the type changes is waited for (the lock
-`comment_type_held` takes), so each entry is either noted or written by the new type.
+`comment_type_held` takes), so each entry is either noted or written by the new type. Cron
+waits for the same before it begins, because a server of the release before does not.
+
+**The chat** leaves out what ranks below `rag_min_score`, but for a post of which a comment
+says a word asked for: that is worth little in a rank, whatever the comment says.
 
 A gather with a full text filter asks the same question, so a listing of posts
 finds one by its comments, and a listing of comments each by its own entry.
@@ -952,8 +962,9 @@ compiling took longer than finding a rare word many times over. A field that a p
 costs something only for the comments that hold a value in it, whose words are made
 again for that viewer: about 3.5 to 5.5 seconds for the 89,883 comments that hold the common word. The same
 holds for the fields of a changed type until cron has passed. The save of such a type took
-64 ms with a million comments, the longest wait of a comment posted beside it was 0.3
-seconds, and the pass took seven minutes. The write itself (a new comment, in milliseconds):
+64 ms with a million comments, and the longest wait of a comment posted beside it was 0.3
+seconds. The pass takes half a second for 1,000 comments, so about twelve minutes of work
+for a million, spread over runs of up to a minute each. The write itself (a new comment, in milliseconds):
 
 | Comments on the post | Before | After |
 | --- | --- | --- |
@@ -1371,7 +1382,7 @@ observe them on the scale fixture.
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
 | Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
-| Comment search | GIN `(search_vector) WHERE kind = 1` (`idx_item_comment_words`) beside the one of the items, `WHERE kind = 0 OR host_id IS NULL` (`idx_item_words`) | for every word two Bitmap Index Scans, then the hosts by primary key. The work is proportional to the entries that hold the word, so a word in very many comments costs more than it did |
+| Comment search | GIN `(search_vector) WHERE kind = 1` (`idx_item_comment_words`) beside the one of the items, `WHERE kind = 0 OR host_id IS NULL` (`idx_item_words`) | two Bitmap Index Scans for all the words together, two more for the excluded ones when many posts are found, then the hosts by primary key. The work is proportional to the entries that hold the word, so a word in very many comments costs more than it did |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content
 kind shows the maintained count.
@@ -1916,7 +1927,7 @@ every kind is an item.
     Depends on: 3, 9.
 
 11. **Comment search entries (BG11l).**
-    **Built (BG11p11):** `crates/kernel/src/search/entries.rs` and eight migrations from
+    **Built (BG11p11):** `crates/kernel/src/search/entries.rs` and nine migrations from
     `20270102202604_search_index_without_comments.sql`. Differs from the scope below in six
     ways. A search goes word by word over the post and its comments together
     ([Search](#search)): the union of two searches this part first drew missed a post whose

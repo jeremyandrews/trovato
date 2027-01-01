@@ -1748,8 +1748,7 @@ impl ContentTypeRegistry {
         // A comment is found by the words of the fields its type has, and no longer by
         // those of one that goes or is limited.
         let site = crate::tenant_scope::write_tenant();
-        let reread =
-            crate::search::entries::fields_changed(&mut tx, site, &opened.row, &row).await?;
+        let reread = crate::search::entries::fields_changed(&mut tx, site, &row.type_name).await?;
         tx.commit()
             .await
             .context("failed to commit the type write")?;

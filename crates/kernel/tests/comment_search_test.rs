@@ -1341,3 +1341,112 @@ fn a_very_long_comment_is_found_by_its_beginning() {
         assert_eq!(found(app, &w("last")).await, NOTHING);
     });
 }
+
+/// What the chat is given to answer `question` from.
+async fn chat_reads(app: &TestApp, question: &str, min_rank: f32) -> String {
+    let config = trovato_kernel::services::ai_chat::ChatConfig {
+        rag_min_score: min_rank,
+        ..Default::default()
+    };
+    app.state
+        .ai_chat()
+        .search_for_context(question, &config, &visitor(), app.state.items())
+        .await
+}
+
+/// The chat reads an item that is found by its comments, whose rank is low whatever they
+/// say: its lowest rank is of the words of an item, and one without them stays out.
+#[test]
+fn the_chat_reads_an_item_found_by_its_comments() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        // The name, its words, a comment on it.
+        for (name, more, said) in [
+            ("apart", "", "{harbour} {lantern}"),
+            ("between", "{harbour}", "{lantern}"),
+            ("itself", "{harbour} {lantern}", "{harbour}"),
+            ("alone", "{harbour} {lantern}", "nothing of it"),
+            ("unsaid", "{harbour} {lantern}", "{harbour} {lantern}"),
+        ] {
+            let title = format!("{} {}", w(name), told(more, &w));
+            let host = host_of(app, &item_type, &title).await;
+            comment(app, host, None, &told(said, &w)).await;
+            if name == "unsaid" {
+                sqlx::query("UPDATE item SET comment_mode = 'hidden' WHERE id = $1")
+                    .bind(host)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+        }
+        let question = told("{harbour} {lantern}", &w);
+        let usual = trovato_kernel::services::ai_chat::ChatConfig::default().rag_min_score;
+        for (min_rank, read) in [
+            (
+                usual,
+                &["apart", "between", "itself", "alone", "unsaid"][..],
+            ),
+            (1.0, &["apart", "between", "itself"][..]),
+        ] {
+            let context = chat_reads(app, &question, min_rank).await;
+            for name in ["apart", "between", "itself", "alone", "unsaid"] {
+                let is = context.contains(&w(name));
+                assert_eq!(is, read.contains(&name), "{name}, {min_rank}: {context}");
+            }
+        }
+    });
+}
+
+/// A long question to the chat is asked with the first words a search takes, those that
+/// are too common to be indexed left out.
+#[test]
+fn a_long_question_to_the_chat_is_asked_with_its_first_words() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        let most = trovato_kernel::search::MAX_WORDS;
+        let words: Vec<String> = (0..most + 8).map(|n| w(&format!("word{n}x"))).collect();
+        let host = host_of(app, &item_type, &w("plain")).await;
+        comment(app, host, None, &words[..most].join(" ")).await;
+        let question = format!("what is it with the {}", words.join(" and "));
+        let context = chat_reads(app, &question, 0.1).await;
+        assert!(context.contains(&w("plain")), "{context}");
+        let missing = format!("{} {}", w("missing"), words.join(" "));
+        assert_eq!(chat_reads(app, &missing, 0.1).await, "");
+    });
+}
+
+/// A listing takes more words than one search does, and asks for all of them, of the item
+/// and its comments.
+#[test]
+fn a_listing_is_searched_for_more_words_than_a_search_takes() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = host_type(app, None).await;
+        let w = own_words();
+        let most = trovato_kernel::search::MAX_WORDS;
+        let words: Vec<String> = (0..2 * most + 5).map(|n| w(&format!("word{n}x"))).collect();
+        let whole = host_of(app, &item_type, &words[..3].join(" ")).await;
+        comment(app, whole, None, &words[3..40].join(" ")).await;
+        comment(app, whole, None, &words[40..].join(" ")).await;
+        let asked = json!({ "field": "search_vector", "operator": "full_text_search",
+                            "value": null, "exposed": true });
+        let listed = json!({ "base_table": "item", "kinds": ["content"], "filters": [asked] });
+        let listing = gather(app, listed).await;
+        let boss = administrator(app).await;
+        let all = words.join("+");
+        for (query, total) in [
+            (all.clone(), 1),
+            (format!("{all}+the+and+of"), 1),
+            (format!("{all}+{}", w("missing")), 0),
+            (format!("{}+{all}", w("missing")), 0),
+        ] {
+            let asked = format!("/api/v1/query/{listing}/execute?search_vector={query}");
+            let listed: Value = serde_json::from_str(&page(app, &boss, &asked).await).unwrap();
+            assert_eq!(listed["total"], json!(total), "{query}: {listed}");
+        }
+    });
+}

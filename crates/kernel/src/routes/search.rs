@@ -526,7 +526,7 @@ async fn search_page(
                 .into_response();
         }
     };
-    let too_many_words = crate::search::has_too_many_words(&query);
+    let too_many_words = state.search().has_too_many_words(&query).await;
     let nothing = || crate::search::SearchResults {
         query: String::new(),
         results: Vec::new(),
@@ -875,7 +875,7 @@ async fn search_json(
         ))
         .into_response();
     }
-    if crate::search::has_too_many_words(&query) {
+    if state.search().has_too_many_words(&query).await {
         return crate::error::AppError::bad_request(crate::search::too_many_words_told())
             .into_response();
     }

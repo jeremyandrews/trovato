@@ -982,7 +982,7 @@ fn search_query() -> Tool {
                     format!("query exceeds maximum length of {MAX_QUERY_LENGTH} characters"),
                 ));
             }
-            if crate::search::has_too_many_words(query) {
+            if ctx.state.search().has_too_many_words(query).await {
                 return Err(ToolError::invalid(
                     "/query",
                     crate::search::too_many_words_told(),

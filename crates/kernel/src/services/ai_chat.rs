@@ -390,14 +390,15 @@ impl ChatService {
         visibility: &crate::search::SearchVisibility,
     ) -> (String, bool) {
         let nothing = || (String::new(), false);
-        // A long question: no item holds every word of it.
-        if crate::search::has_too_many_words(query) {
-            return nothing();
-        }
         // Unrecorded: retrieval for the chat is not a visitor's search.
         let results = match self
             .search
-            .search_unrecorded(query, visibility, i64::from(config.rag_max_results), 0)
+            .search_for_question(
+                query,
+                visibility,
+                i64::from(config.rag_max_results),
+                config.rag_min_score,
+            )
             .await
         {
             Ok(r) => r,
@@ -407,11 +408,7 @@ impl ChatService {
             }
         };
 
-        let filtered: Vec<_> = results
-            .results
-            .into_iter()
-            .filter(|r| r.rank >= config.rag_min_score)
-            .collect();
+        let filtered = results.results;
 
         if filtered.is_empty() {
             return nothing();

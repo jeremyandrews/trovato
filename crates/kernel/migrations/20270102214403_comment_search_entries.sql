@@ -290,21 +290,121 @@ $$;
 -- The fields of a site's comment type that entries still hold as the type said before it
 -- was changed. The change writes this row and no comment. From then on a search reads a
 -- comment that holds a value in one of `names` by what the type says now, until cron has
--- made its entry again. Those up to (`after_host`, `after_thread`) have theirs.
+-- made its entry again. Those up to (`after_host`, `after_thread`) have theirs. `waited`:
+-- no write is left that read the type as it was.
 CREATE TABLE comment_search_fields (
     tenant_id UUID NOT NULL REFERENCES tenant (id) ON DELETE CASCADE,
     type TEXT NOT NULL,
     names TEXT[] NOT NULL,
     after_host UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     after_thread TEXT COLLATE "C" NOT NULL DEFAULT '',
+    waited BOOLEAN NOT NULL DEFAULT FALSE,
     queued TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, type)
 );
+
+-- What the entries of a comment type's comments read of each field of its `settings`.
+CREATE FUNCTION comment_fields_read(p_settings JSONB) RETURNS TABLE (name TEXT, reads JSONB)
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT DISTINCT ON (1) def->>'field_name',
+           jsonb_build_array(def->'field_type', def #> '{settings,allowed_values}',
+                             def #> '{settings,access,view}', def #> '{settings,system}')
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_settings->'fields') = 'array'
+                                   THEN p_settings->'fields' ELSE '[]'::jsonb END)
+         WITH ORDINALITY AS d(def, n)
+    WHERE def->>'field_name' IS NOT NULL
+    ORDER BY 1, n DESC;
+$$;
+
+-- Note the fields that an entry reads another way by the settings `p_after` of a site's
+-- comment type than by `p_before`: one that is there in one of them alone, of another
+-- kind, with other labels or another limit. NULL is no type, which has no comments.
+CREATE FUNCTION comment_type_says(p_site UUID, p_type TEXT, p_before JSONB, p_after JSONB)
+RETURNS VOID
+LANGUAGE plpgsql SET enable_seqscan TO 'off' AS $$
+DECLARE
+    changed TEXT[];
+BEGIN
+    IF p_before IS NULL OR p_after IS NULL THEN
+        RETURN;
+    END IF;
+    changed := ARRAY(SELECT name FROM comment_fields_read(p_before) b
+                     FULL JOIN comment_fields_read(p_after) a USING (name)
+                     WHERE b.reads IS DISTINCT FROM a.reads ORDER BY name);
+    IF changed = '{}' THEN
+        RETURN;
+    END IF;
+    -- A change before this one may wait still: its fields begin again with these. A site
+    -- that is being deleted takes its types with it.
+    INSERT INTO comment_search_fields AS f (tenant_id, type, names)
+    SELECT p_site, p_type, changed
+    WHERE EXISTS (SELECT 1 FROM tenant WHERE id = p_site)
+      AND EXISTS (SELECT 1 FROM item WHERE kind = 1 AND tenant_id = p_site AND type = p_type)
+    ON CONFLICT (tenant_id, type) DO UPDATE
+    SET names = ARRAY(SELECT DISTINCT unnest(f.names || EXCLUDED.names)),
+        after_host = EXCLUDED.after_host, after_thread = EXCLUDED.after_thread,
+        waited = EXCLUDED.waited, queued = EXCLUDED.queued;
+END;
+$$;
+
+-- The database notes it, whoever changes the type: a server of the release before does
+-- not know that it has to. A site reads its own row of the type, and where it has none
+-- the shared one, which is a template for the main site alone (`item_type_of`).
+CREATE FUNCTION comment_type_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    main CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
+    before_it JSONB;
+    after_it JSONB;
+    shared JSONB;
+    site UUID;
+BEGIN
+    IF TG_TABLE_NAME = 'site_item_type' THEN
+        site := CASE WHEN TG_OP = 'DELETE' THEN OLD.tenant_id ELSE NEW.tenant_id END;
+        IF TG_OP <> 'UPDATE' THEN
+            SELECT COALESCE(c.settings, '{}'::jsonb) INTO shared FROM item_type c
+            WHERE c.type = CASE WHEN TG_OP = 'DELETE' THEN OLD.type ELSE NEW.type END
+              AND (NOT c.template OR site = main);
+        END IF;
+        before_it := CASE WHEN TG_OP = 'INSERT' THEN shared
+                          ELSE COALESCE(OLD.settings, '{}'::jsonb) END;
+        after_it := CASE WHEN TG_OP = 'DELETE' THEN shared
+                         ELSE COALESCE(NEW.settings, '{}'::jsonb) END;
+        PERFORM comment_type_says(
+            site, CASE WHEN TG_OP = 'DELETE' THEN OLD.type ELSE NEW.type END, before_it, after_it);
+        RETURN NULL;
+    END IF;
+    FOR site IN SELECT t.id FROM tenant t
+                WHERE (t.id = main OR NOT (OLD.template OR NEW.template))
+                  AND NOT EXISTS (SELECT 1 FROM site_item_type o
+                                  WHERE o.tenant_id = t.id AND o.type = NEW.type)
+                ORDER BY t.id
+    LOOP
+        PERFORM comment_type_says(site, NEW.type, COALESCE(OLD.settings, '{}'::jsonb),
+                                  COALESCE(NEW.settings, '{}'::jsonb));
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER comment_type_changed AFTER INSERT ON site_item_type
+    FOR EACH ROW WHEN (NEW.kind = 'comment') EXECUTE FUNCTION comment_type_changed();
+CREATE TRIGGER comment_type_changed_update AFTER UPDATE OF settings ON site_item_type
+    FOR EACH ROW WHEN (NEW.kind = 'comment' AND OLD.settings IS DISTINCT FROM NEW.settings)
+    EXECUTE FUNCTION comment_type_changed();
+CREATE TRIGGER comment_type_changed_delete AFTER DELETE ON site_item_type
+    FOR EACH ROW WHEN (OLD.kind = 'comment') EXECUTE FUNCTION comment_type_changed();
+CREATE TRIGGER comment_type_changed_update AFTER UPDATE OF settings ON item_type
+    FOR EACH ROW WHEN (NEW.kind = 'comment' AND OLD.settings IS DISTINCT FROM NEW.settings)
+    EXECUTE FUNCTION comment_type_changed();
 
 -- Go on with the type that waits longest: through the next `batch` comments, of any
 -- type, in the order of their threads, which has an index. How many it went through, or
 -- NULL when none waits, or another server is at it, or the type was changed again
 -- meanwhile, which begins it again at the next run.
+--
+-- It begins once no write is left that read the type as it was: one that commits after
+-- this had passed would keep the words. Each holds the type (`comment_type_held`), so
+-- this takes it alone for a moment, in a run of its own. It asks for up to a second and
+-- does not stand in line, where every comment posted meanwhile would stand behind it.
 --
 -- What waits is read and not locked: a change of the type may hold this up, and writes
 -- the row.
@@ -312,6 +412,7 @@ CREATE FUNCTION comment_entries_of_fields(batch INT) RETURNS BIGINT
 LANGUAGE plpgsql SET enable_seqscan TO 'off' AS $$
 DECLARE
     job comment_search_fields;
+    alone BOOLEAN;
     to_host UUID;
     to_thread TEXT COLLATE "C";
     done BIGINT;
@@ -322,6 +423,23 @@ BEGIN
     SELECT * INTO job FROM comment_search_fields ORDER BY queued, tenant_id, type LIMIT 1;
     IF NOT FOUND THEN
         RETURN NULL;
+    END IF;
+    IF NOT job.waited THEN
+        FOR tries IN 1..20 LOOP
+            alone := pg_try_advisory_xact_lock(
+                hashtextextended('comment_type:' || job.tenant_id || ':' || job.type, 0));
+            EXIT WHEN alone;
+            PERFORM pg_sleep(0.05);
+        END LOOP;
+        PERFORM 1 FROM comment_search_fields
+        WHERE tenant_id = job.tenant_id AND type = job.type AND queued = job.queued
+        FOR UPDATE SKIP LOCKED;
+        IF NOT alone OR NOT FOUND THEN
+            RETURN NULL;
+        END IF;
+        UPDATE comment_search_fields SET waited = TRUE
+        WHERE tenant_id = job.tenant_id AND type = job.type;
+        RETURN 0;
     END IF;
     WITH next AS MATERIALIZED (
         SELECT host_id, thread FROM item

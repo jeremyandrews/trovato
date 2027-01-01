@@ -7,8 +7,8 @@
 /// JSON API and the MCP tools refuse a longer one alike.
 pub const MAX_QUERY_LENGTH: usize = 1000;
 
-/// The most words and phrases a search takes ([`has_too_many_words`]), each counted once
-/// however often it is typed.
+/// The most words and phrases a search takes ([`SearchService::has_too_many_words`]), each
+/// counted once however often it is typed, and none that is too common to be indexed.
 pub const MAX_WORDS: usize = entries::MAX_PIECES;
 
 /// The time a statement of a search may take, as a gather's. A search that takes longer
@@ -29,12 +29,6 @@ impl SearchTimedOut {
     pub fn is(error: &anyhow::Error) -> bool {
         error.downcast_ref::<Self>().is_some()
     }
-}
-
-/// Whether `query` asks for more words and phrases than a search takes ([`MAX_WORDS`]).
-/// Nothing is found for such a query: the caller refuses it and says so.
-pub fn has_too_many_words(query: &str) -> bool {
-    read_query(&crate::content::page_meta::text_of(query.trim())).is_too_long()
 }
 
 /// What a caller is told of a query with too many words.
@@ -1071,8 +1065,13 @@ fn render_unit(unit: &Unit) -> String {
 /// which `to_tsquery('english', '')` accepts as the query with no terms,
 /// same as today.
 fn build_prefix_tsquery(text: &str) -> String {
-    groups_of(text)
-        .into_iter()
+    text_of_groups(&groups_of(text))
+}
+
+/// [`build_prefix_tsquery`] of the text these are the groups of.
+fn text_of_groups(groups: &[Vec<Unit>]) -> String {
+    groups
+        .iter()
         .map(|units| {
             units
                 .iter()
@@ -1105,23 +1104,33 @@ fn groups_of(text: &str) -> Vec<Vec<Unit>> {
 /// The query of `text`, whole ([`build_prefix_tsquery`]) and in the pieces an item and
 /// its comments are searched by.
 fn read_query(text: &str) -> entries::Asked {
-    let pieces = groups_of(text)
-        .into_iter()
-        .map(|units| {
-            units
-                .into_iter()
-                .map(|unit| {
-                    let excluded = unit.negate;
-                    let wanted = Unit {
-                        negate: false,
-                        ..unit
-                    };
-                    (render_unit(&wanted), excluded)
-                })
-                .collect()
-        })
+    asked_for(&groups_of(text))
+}
+
+/// [`read_query`] of the text these are the groups of.
+fn asked_for(groups: &[Vec<Unit>]) -> entries::Asked {
+    let pieces = groups
+        .iter()
+        .map(|units| units.iter().map(|u| (piece_of(u), u.negate)).collect())
         .collect();
-    entries::Asked::new(build_prefix_tsquery(text), pieces)
+    entries::Asked::new(text_of_groups(groups), pieces)
+}
+
+/// What `unit` asks for or excludes, as `to_tsquery` text.
+fn piece_of(unit: &Unit) -> String {
+    render_unit(&Unit {
+        negate: false,
+        ..unit.clone()
+    })
+}
+
+/// `groups` with the units alone that `keep` keeps, asked in the order they were typed.
+fn only_units(mut groups: Vec<Vec<Unit>>, mut keep: impl FnMut(&Unit) -> bool) -> Vec<Vec<Unit>> {
+    for units in &mut groups {
+        units.retain(&mut keep);
+    }
+    groups.retain(|units| !units.is_empty());
+    groups
 }
 
 /// Search service for full-text content search.
@@ -1230,6 +1239,126 @@ impl SearchService {
         Ok(results)
     }
 
+    /// What `query` asks for. One with more words and phrases than a search takes is asked
+    /// without those that are too common to be indexed, which ask for nothing; the database
+    /// says which.
+    async fn read(&self, query: &str) -> Result<(Vec<Vec<Unit>>, entries::Asked)> {
+        let groups = groups_of(&crate::content::page_meta::text_of(query.trim()));
+        let asked = asked_for(&groups);
+        if !asked.is_too_long() {
+            return Ok((groups, asked));
+        }
+        let indexed: std::collections::HashSet<String> = sqlx::query_scalar(
+            "SELECT p FROM unnest($1::text[]) p WHERE numnode(to_tsquery('english', p)) > 0",
+        )
+        .bind(asked.pieces())
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to read the words of a search")?
+        .into_iter()
+        .collect();
+        let groups = only_units(groups, |unit| indexed.contains(&piece_of(unit)));
+        let asked = asked_for(&groups);
+        Ok((groups, asked))
+    }
+
+    /// Whether `query` asks for more words and phrases than a search takes ([`MAX_WORDS`]).
+    /// Nothing is found for such a query: the caller refuses it and says so.
+    pub async fn has_too_many_words(&self, query: &str) -> bool {
+        match self.read(query).await {
+            Ok((_, asked)) => asked.is_too_long(),
+            // The search fails for the same reason, and says it.
+            Err(e) => {
+                tracing::warn!(error = %e, "the words of a search could not be counted");
+                false
+            }
+        }
+    }
+
+    /// [`Self::read`] of a question, which is never refused: of a long one the first
+    /// words and phrases, as many as a search takes.
+    async fn read_question(&self, question: &str) -> Result<entries::Asked> {
+        let (groups, asked) = self.read(question).await?;
+        if !asked.is_too_long() {
+            return Ok(asked);
+        }
+        let mut first = std::collections::HashSet::new();
+        Ok(asked_for(&only_units(groups, |unit| {
+            let piece = piece_of(unit);
+            first.contains(&piece) || (first.len() < MAX_WORDS && first.insert(piece))
+        })))
+    }
+
+    /// The first `limit` items found for a question someone asked the chat, uncounted: for
+    /// its first words where it has more than a search takes. Those of a lower rank than
+    /// `min_rank` are left out, but for an item whose comments say a word asked for:
+    /// what they say is worth little in a rank, whatever they say ([`COMMENT_RANK`]).
+    pub async fn search_for_question(
+        &self,
+        question: &str,
+        visibility: &SearchVisibility,
+        limit: i64,
+        min_rank: f32,
+    ) -> Result<SearchResults> {
+        let asked = self.read_question(question).await?;
+        let settings = self.settings().await;
+        let filter = SearchFilter::default();
+        let mut found = self
+            .search_asked(
+                &settings,
+                question,
+                &asked,
+                visibility,
+                &filter,
+                (limit, 0),
+                false,
+            )
+            .await?;
+        let low: Vec<Uuid> = (found.results.iter())
+            .filter(|r| r.rank < min_rank)
+            .map(|r| r.id)
+            .collect();
+        if low.is_empty() {
+            return Ok(found);
+        }
+        let said = self.said_in_comments(&asked, visibility, &low).await?;
+        found
+            .results
+            .retain(|r| r.rank >= min_rank || said.contains(&r.id));
+        Ok(found)
+    }
+
+    /// Those of `items` of which a comment that `visibility` lets be read says a word of
+    /// `asked`.
+    async fn said_in_comments(
+        &self,
+        asked: &entries::Asked,
+        visibility: &SearchVisibility,
+        items: &[Uuid],
+    ) -> Result<Vec<Uuid>> {
+        let CommentsRead::Without(hidden) = &visibility.comments else {
+            return Ok(Vec::new());
+        };
+        if visibility.titles_only {
+            return Ok(Vec::new());
+        }
+        // Built from compile-time constants and names that are escaped: no raw input.
+        let statement = AssertSqlSafe(asked.said_in_comments(hidden, "$2::uuid[]", &|at| {
+            format!("to_tsquery('english', ($1::text[])[{}])", at + 1)
+        }));
+        let mut tx = timed(&self.pool).await?;
+        let said = sqlx::query_scalar(statement)
+            .persistent(false)
+            .bind(asked.texts())
+            .bind(items)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(given_up)
+            .context("failed to read which items are found by their comments")?;
+        tx.commit().await.context("failed to end a search")?;
+        Ok(said)
+    }
+
     /// Search without counting it: for callers that are not a person typing a
     /// query (retrieval for the AI chat, the MCP tool, tests).
     pub async fn search_unrecorded(
@@ -1300,7 +1429,7 @@ impl SearchService {
         if query_clean.is_empty() {
             return Ok(Vec::new());
         }
-        let asked = read_query(&crate::content::page_meta::text_of(query_clean));
+        let (_, asked) = self.read(query_clean).await?;
         let correction = visibility
             .plugin_correction(&self.pool, &asked, &SearchFilter::default())
             .await?;
@@ -1351,6 +1480,27 @@ impl SearchService {
         (limit, offset): (i64, i64),
         offer: bool,
     ) -> Result<SearchResults> {
+        let (_, asked) = self.read(query).await?;
+        if asked.is_too_long() {
+            anyhow::bail!("{}", too_many_words_told());
+        }
+        let page = (limit, offset);
+        self.search_asked(settings, query, &asked, visibility, filter, page, offer)
+            .await
+    }
+
+    /// [`Self::search_with`] for what was read of `query`.
+    #[allow(clippy::too_many_arguments)] // What a search is, and what was read of it.
+    async fn search_asked(
+        &self,
+        settings: &SearchSettings,
+        query: &str,
+        asked: &entries::Asked,
+        visibility: &SearchVisibility,
+        filter: &SearchFilter,
+        (limit, offset): (i64, i64),
+        offer: bool,
+    ) -> Result<SearchResults> {
         let query_clean = query.trim();
         if query_clean.is_empty() {
             return Ok(SearchResults {
@@ -1385,17 +1535,12 @@ impl SearchService {
         // `websearch_to_tsquery` cannot do, a typed word matching as a prefix
         // (`kernel` finds `kerneltrap`), which is what Drupal's search did
         // before this file used `websearch_to_tsquery` at all (B307).
-        let query_text = crate::content::page_meta::text_of(query_clean);
-        let asked = read_query(&query_text);
-        if asked.is_too_long() {
-            anyhow::bail!("{}", too_many_words_told());
-        }
         debug!(query = %query_clean, ?asked, "executing search");
 
         let (boost_types, boost_values) = settings.type_boost_arrays();
         let limited = site_limits::limited_types(&self.pool).await?;
         let statement = |correction: &PluginCorrection, every_type: bool| {
-            visibility.search_sql(&asked, filter, &limited, correction, every_type)
+            visibility.search_sql(asked, filter, &limited, correction, every_type)
         };
         let ask =
             async |correction: &PluginCorrection, every_type: bool| -> Result<Vec<FoundRow>> {
@@ -1584,7 +1729,7 @@ pub(crate) async fn type_changed_in(
     after: &crate::models::ItemType,
 ) -> Result<bool> {
     if after.kind == crate::content::kind::COMMENT_KIND {
-        return entries::fields_changed(conn, site, before, after).await;
+        return entries::fields_changed(conn, site, &after.type_name).await;
     }
     if before.indexed_as(after) {
         return Ok(false);

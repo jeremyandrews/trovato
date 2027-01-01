@@ -149,6 +149,11 @@ impl Asked {
         self.pieces > MAX_PIECES
     }
 
+    /// Each of its words and phrases once, as `to_tsquery` text.
+    pub(crate) fn pieces(&self) -> &[String] {
+        &self.texts[1..=self.pieces]
+    }
+
     /// What each place of the query's texts is bound to, in their order.
     pub(crate) fn texts(&self) -> &[String] {
         &self.texts
@@ -208,6 +213,36 @@ impl Asked {
             shown = self.comments_are_searched("item"),
             with_comments = rows.found("f.own | f.said", true),
             alone = rows.found("f.own", true),
+        )
+    }
+
+    /// The items among `ids`, an array of the statement this is, of which a comment the
+    /// viewer may be told of says a wanted piece, where its comments are searched.
+    pub(crate) fn said_in_comments(
+        &self,
+        hidden: &BTreeMap<String, Vec<String>>,
+        ids: &str,
+        tsquery: &dyn Fn(usize) -> String,
+    ) -> String {
+        let rows = Rows {
+            asked: self,
+            finds: Finds::Content,
+            hidden,
+            tsquery,
+        };
+        let wanted: BTreeSet<usize> = (self.groups.iter())
+            .flat_map(|g| g.wanted.iter().copied())
+            .collect();
+        format!(
+            "SELECT DISTINCT r.h FROM ({said}) r JOIN item ON item.id = r.h \
+             WHERE r.said & {wanted}::bigint <> 0 AND {searched}",
+            said = rows.comments(
+                Of::Host,
+                self.any_wanted(),
+                &format!(" AND c.host_id = ANY({ids})"),
+            ),
+            wanted = mask(&wanted),
+            searched = self.comments_are_searched("item"),
         )
     }
 
@@ -303,6 +338,11 @@ fn nodes(group: &Group, tsquery: &dyn Fn(usize) -> String) -> String {
 /// The bit of the piece at `at`.
 fn bit(at: usize) -> u64 {
     1 << at
+}
+
+/// The bits of the pieces at `places`.
+fn mask(places: &BTreeSet<usize>) -> u64 {
+    places.iter().map(|at| bit(*at)).sum()
 }
 
 /// The rows a query reads, and what each of them has of it.
@@ -481,7 +521,6 @@ impl Rows<'_> {
             .groups
             .iter()
             .map(|group| {
-                let mask = |places: &BTreeSet<usize>| places.iter().map(|at| bit(*at)).sum::<u64>();
                 let nothing: Vec<String> = (group.wanted.iter())
                     .map(|at| {
                         let words = (self.tsquery)(at + 1);
@@ -506,47 +545,11 @@ impl Rows<'_> {
     }
 }
 
-/// The names of the fields of a comment type that an entry reads another way under
-/// `after` than under `before`, its settings: one that is there in one of them alone, of
-/// another kind, with other labels or another limit.
-fn read_otherwise(before: &serde_json::Value, after: &serde_json::Value) -> Vec<String> {
-    let fields = |settings: &serde_json::Value| -> BTreeMap<String, serde_json::Value> {
-        let defs = settings.get("fields").and_then(|f| f.as_array());
-        defs.into_iter()
-            .flatten()
-            .filter_map(|def| {
-                let name = def.get("field_name")?.as_str()?.to_string();
-                let of = |path: &str| def.pointer(path).cloned();
-                let read = serde_json::json!([
-                    of("/field_type"),
-                    of("/settings/allowed_values"),
-                    of("/settings/access/view"),
-                    of("/settings/system"),
-                ]);
-                Some((name, read))
-            })
-            .collect()
-    };
-    let (before, after) = (fields(before), fields(after));
-    let mut names: Vec<String> = before
-        .iter()
-        .filter(|(name, read)| after.get(*name) != Some(*read))
-        .chain(after.iter().filter(|(name, _)| !before.contains_key(*name)))
-        .map(|(name, _)| name.clone())
-        .collect();
-    names.sort();
-    names
-}
-
-/// Note that the comments of `site` that hold a value in a field of their type `before`,
-/// now `after`, which an entry reads another way, have entries to be made again: in the
-/// transaction that changes the type and without writing one of them, however many they
-/// are. From then on a search reads those comments as the type says now, and cron makes
-/// their entries ([`catch_up`]). Whether there is a comment of it at all.
-///
-/// The caller holds the type since before it changed it
-/// ([`crate::models::ItemType::wait_for_comments`]), so every comment written by then is
-/// seen here and by cron, and one written after it reads the type as changed.
+/// Whether `conn`'s transaction changed what the entries of the comments of `site`'s type
+/// `type_name` read of a field, and there is one. The database notes the fields itself
+/// (`comment_type_changed`), whoever writes the type, and not one comment, however many
+/// they are. From then on a search reads those that hold a value in one as the type says
+/// now, and cron makes their entries ([`catch_up`]).
 ///
 /// # Errors
 ///
@@ -554,88 +557,94 @@ fn read_otherwise(before: &serde_json::Value, after: &serde_json::Value) -> Vec<
 pub(crate) async fn fields_changed(
     conn: &mut sqlx::PgConnection,
     site: Uuid,
-    before: &crate::models::item_type::ItemType,
-    after: &crate::models::item_type::ItemType,
+    type_name: &str,
 ) -> Result<bool> {
-    if after.kind != crate::content::kind::COMMENT_KIND {
-        return Ok(false);
-    }
-    let names = read_otherwise(&before.settings, &after.settings);
-    if names.is_empty() {
-        return Ok(false);
-    }
-    let noted = sqlx::query(
-        // A change before this one may wait still: its fields begin again with these.
-        "INSERT INTO comment_search_fields AS f (tenant_id, type, names) \
-         SELECT $1, $2, $3 \
-         WHERE EXISTS (SELECT 1 FROM item WHERE kind = 1 AND tenant_id = $1 AND type = $2) \
-         ON CONFLICT (tenant_id, type) DO UPDATE \
-         SET names = ARRAY(SELECT DISTINCT unnest(f.names || EXCLUDED.names)), \
-             after_host = EXCLUDED.after_host, after_thread = EXCLUDED.after_thread, \
-             queued = EXCLUDED.queued",
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM comment_search_fields \
+                        WHERE tenant_id = $1 AND type = $2 AND queued >= now())",
     )
     .bind(site)
-    .bind(&after.type_name)
-    .bind(names)
-    .execute(conn)
+    .bind(type_name)
+    .fetch_one(conn)
     .await
-    .context("failed to note the fields whose search entries change")?;
-    Ok(noted.rows_affected() > 0)
+    .context("failed to read whether search entries wait")
 }
 
-/// How many comments one statement makes the entries of again, as the database does in a
-/// write (`comment_entries_below`).
-const BATCH: i32 = 10_000;
+/// How many comments one transaction goes through to make their entries again. Each takes
+/// about half a second, so that a run ends soon after it is to ([`catch_up`]) and a write
+/// of one of them waits no longer.
+pub(crate) const BATCH: i32 = 1_000;
 
-/// Make the entries that wait, a batch in each transaction, until none do or another
-/// server is at it: those under a comment that was hidden or shown, then those of a type
-/// that says something else of a field. After each batch the cached searches of the sites
-/// that wait are dropped, which were answered without it. How many comments it went
-/// through.
+/// When a run stops ([`catch_up`]): what waits then is the next run's.
+pub(crate) struct Until<'a> {
+    /// No batch begins after this.
+    pub(crate) deadline: std::time::Instant,
+    /// Nor once the server is to end.
+    pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
+}
+
+impl Until<'_> {
+    fn over(&self) -> bool {
+        self.shutdown.is_cancelled() || std::time::Instant::now() >= self.deadline
+    }
+}
+
+/// The sites whose cached searches were answered without the entries a run made. They are
+/// told once, however the run ends ([`super::reindexed`]).
+#[derive(Default)]
+struct Told(BTreeSet<Uuid>);
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        for site in &self.0 {
+            super::reindexed(*site);
+        }
+    }
+}
+
+/// Make the entries that wait, `batch` comments in each transaction, `until` the run is
+/// over, none wait or another server is at it: those under a comment that was hidden or
+/// shown, then those of a type that says something else of a field. How many comments it
+/// went through.
 ///
 /// # Errors
 ///
 /// The statement's failure. What was done stays done.
-pub(crate) async fn catch_up(pool: &PgPool) -> Result<i64> {
-    let replies = batches(
-        pool,
-        "SELECT DISTINCT i.tenant_id FROM comment_search_pending p \
-         JOIN item i ON i.id = p.host_id",
-        "SELECT comment_entries_catch_up($1)",
-    );
-    let replies = replies.await?;
-    let fields = batches(
-        pool,
-        "SELECT DISTINCT tenant_id FROM comment_search_fields",
-        "SELECT comment_entries_of_fields($1)",
-    );
-    Ok(replies + fields.await?)
-}
-
-/// Run `batch` while `sites` names a site that waits for it ([`catch_up`]).
-async fn batches(pool: &PgPool, sites: &'static str, batch: &'static str) -> Result<i64> {
+pub(crate) async fn catch_up(pool: &PgPool, batch: i32, until: &Until<'_>) -> Result<i64> {
+    let mut told = Told::default();
     let mut total = 0;
-    loop {
-        let waiting: Vec<Uuid> = sqlx::query_scalar(sites)
-            .fetch_all(pool)
-            .await
-            .context("failed to read whose search entries wait")?;
-        if waiting.is_empty() {
-            return Ok(total);
+    for (sites, make) in [
+        (
+            "SELECT DISTINCT i.tenant_id FROM comment_search_pending p \
+             JOIN item i ON i.id = p.host_id",
+            "SELECT comment_entries_catch_up($1)",
+        ),
+        (
+            "SELECT DISTINCT tenant_id FROM comment_search_fields",
+            "SELECT comment_entries_of_fields($1)",
+        ),
+    ] {
+        while !until.over() {
+            let waiting: Vec<Uuid> = sqlx::query_scalar(sites)
+                .fetch_all(pool)
+                .await
+                .context("failed to read whose search entries wait")?;
+            if waiting.is_empty() {
+                break;
+            }
+            let done: Option<i64> = sqlx::query_scalar(make)
+                .bind(batch)
+                .fetch_one(pool)
+                .await
+                .context("failed to make the search entries of comments again")?;
+            let Some(done) = done else {
+                break;
+            };
+            told.0.extend(waiting);
+            total += done;
         }
-        let done: Option<i64> = sqlx::query_scalar(batch)
-            .bind(BATCH)
-            .fetch_one(pool)
-            .await
-            .context("failed to make the search entries of comments again")?;
-        let Some(done) = done else {
-            return Ok(total);
-        };
-        for site in waiting {
-            super::reindexed(site);
-        }
-        total += done;
     }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -757,31 +766,5 @@ mod tests {
             found.contains(r"WHEN E'o\'dd' THEN ARRAY[E'fi\'eld']::text[]"),
             "{found}"
         );
-    }
-
-    #[test]
-    fn a_field_is_read_otherwise_when_what_it_says_may_change() {
-        let settings = |fields: serde_json::Value| serde_json::json!({ "fields": fields });
-        let field = |name: &str, label: &str, settings: serde_json::Value| {
-            serde_json::json!({ "field_name": name, "field_type": "TextLong", "label": label,
-                                "settings": settings })
-        };
-        let plain = || serde_json::json!({});
-        let before = settings(serde_json::json!([
-            field("kept", "Old", plain()),
-            field("limited", "Limited", plain()),
-            field("gone", "Gone", plain()),
-        ]));
-        let after = settings(serde_json::json!([
-            field("kept", "New", serde_json::json!({ "filterable": true })),
-            field(
-                "limited",
-                "Limited",
-                serde_json::json!({ "access": { "view": true } })
-            ),
-            field("new", "New", plain()),
-        ]));
-        assert_eq!(read_otherwise(&before, &after), ["gone", "limited", "new"]);
-        assert!(read_otherwise(&before, &before).is_empty());
     }
 }

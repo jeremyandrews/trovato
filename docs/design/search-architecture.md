@@ -219,7 +219,7 @@ A queued item that is not searchable, such as a draft or an item anonymous visit
 
 ## Retrieval for chat
 
-The chat endpoint uses the PostgreSQL backend for retrieval. `search_for_context` runs `search_unrecorded` with the viewer's own visibility, keeps hits ranked at or above `rag_min_score`, loads them, and passes each through the item and field access seam before any text reaches the prompt, so the chatbot never quotes a field the viewer may not see. See [ai-integration.md](ai-integration.md#the-chat-endpoint).
+The chat endpoint uses the PostgreSQL backend for retrieval. `search_for_context` runs `search_for_question` with the viewer's own visibility, which asks with the first 32 words of a longer question. It keeps hits ranked at or above `rag_min_score`, and those of which a comment the viewer may read says a word asked for, since a comment is worth little in a rank whatever it says. It loads them, and passes each through the item and field access seam before any text reaches the prompt, so the chatbot never quotes a field the viewer may not see. See [ai-integration.md](ai-integration.md#the-chat-endpoint).
 
 ## Semantic search
 
