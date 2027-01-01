@@ -2573,8 +2573,9 @@ mod policy_tests {
 
     // SECURITY REGRESSION TEST: RUSTSEC-2026-0756 (denial of service). ammonia
     // before 4.2.9 panicked on CSS nested past its parser's limit, wherever
-    // `style` is kept with `filter_style_properties`: here, `full_html`. The
-    // property has to be one the policy keeps, or its value is never parsed.
+    // `style` is kept with `filter_style_properties`: here, `full_html` and every
+    // other format of its kind. The property has to be one the policy keeps, or
+    // its value is never parsed.
     #[test]
     fn no_policy_panics_on_deeply_nested_css() {
         // 4.2.7 panicked from 76 levels down.
@@ -2602,8 +2603,22 @@ mod policy_tests {
             (format!("{policy:?}"), clean)
         })
         .collect();
-        // Each built-in format as an item's text goes through it.
-        for format in super::super::text_format::built_in() {
+        // Each built-in format as an item's text goes through it, and a format
+        // of the network's own with the trusted filter, which cleans as
+        // `full_html` does whatever it is named.
+        let mut formats = super::super::text_format::built_in();
+        let own = super::super::text_format::TextFormat {
+            format: "legacy_html".to_string(),
+            name: "Legacy HTML".to_string(),
+            ..formats
+                .iter()
+                .find(|f| f.format == "full_html")
+                .unwrap()
+                .clone()
+        };
+        let own_pipeline = own.pipeline();
+        formats.push(own);
+        for format in formats {
             let pipeline = format.pipeline();
             cleaners.push((
                 format!("format {}", format.format),
@@ -2657,9 +2672,13 @@ mod policy_tests {
         }
         assert!(panicked.is_empty(), "panicked: {panicked:?}");
 
-        // `full_html` does parse this property: a shallow value is kept.
-        let shallow = FilterPipeline::sanitize(Policy::TrustedHtml, &nested(2));
-        assert!(shallow.contains("width:calc(calc(1px))"), "{shallow}");
+        // Both do parse this property: a shallow value is kept.
+        for shallow in [
+            FilterPipeline::sanitize(Policy::TrustedHtml, &nested(2)),
+            own_pipeline.process(&nested(2)),
+        ] {
+            assert!(shallow.contains("width:calc(calc(1px))"), "{shallow}");
+        }
     }
 }
 
