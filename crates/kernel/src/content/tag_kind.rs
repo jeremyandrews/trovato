@@ -68,7 +68,7 @@ use super::item_write::ItemRow;
 use super::kind::{TAG_CODE, TAG_KIND};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tenant::DEFAULT_TENANT_ID;
-use crate::models::{Category, CreateItem, Item, UpdateItem};
+use crate::models::{Category, CategoryRefused, CreateItem, Item, UpdateItem};
 use crate::tap::UserContext;
 
 /// The type of a tag item that the kernel seeds, and every category's
@@ -254,6 +254,8 @@ pub enum TagRefused {
     NoCategory,
     /// The category's tag type is not a type of kind tag.
     NoTagType,
+    /// The category was given another tag type after the values were judged.
+    TypeChanged,
 }
 
 impl std::fmt::Display for TagRefused {
@@ -263,6 +265,9 @@ impl std::fmt::Display for TagRefused {
             Self::Denied => "access denied",
             Self::NoCategory => "A tag is made in a category",
             Self::NoTagType => "This category's tag type is not a tag type",
+            Self::TypeChanged => {
+                "This category was given another tag type in the meantime. Open the form again."
+            }
         })
     }
 }
@@ -614,21 +619,85 @@ async fn write_edges(
 }
 
 /// Lock category `id` of this request's site (of the main site outside a
-/// request), the first statement of a tag write: `false` when it has none, or
-/// has none any more. `FOR NO KEY UPDATE`, which two tag writes of one category
+/// request), the first statement of a tag write: its tag type, `None` when the
+/// site has no such category, or has none any more. `FOR NO KEY UPDATE`, which two tag writes of one category
 /// cannot both hold, and which lets a row that names the category (a tag of
 /// `category_tag`) be written meanwhile.
-async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<bool> {
-    let found: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT 1 FROM {AFTER_SITE_DELETIONS} CROSS JOIN category c \
+async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<Option<String>> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT c.tag_type FROM {AFTER_SITE_DELETIONS} CROSS JOIN category c \
          WHERE c.id = $1 AND c.tenant_id = $2 FOR NO KEY UPDATE OF c"
     )))
     .bind(id)
     .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(conn)
     .await
-    .context("failed to lock the category")?;
-    Ok(found.is_some())
+    .context("failed to lock the category")
+}
+
+/// Refuse to give the category `id` of the site `tenant` the tag type `wanted` in
+/// place of `has` while it has a tag. The caller holds the category's lock, which
+/// every new tag waits for.
+///
+/// # Errors
+///
+/// [`CategoryRefused::HasTags`]; or the statement's failure.
+pub(crate) async fn refuse_type_under_tags(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: &str,
+    has: &str,
+    wanted: &str,
+) -> Result<()> {
+    if has == wanted {
+        return Ok(());
+    }
+    let tags: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM item WHERE tenant_id = $1 AND category_id = $2 AND kind = $3)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(super::kind::TAG_CODE)
+    .fetch_one(conn)
+    .await
+    .context("failed to look for the category's tags")?;
+    if tags {
+        return Err(CategoryRefused::HasTags {
+            id: id.to_string(),
+            has: has.to_string(),
+            wanted: wanted.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Give the category `id` of this request's site (of the main site outside a
+/// request) the tag type `wanted`, which the caller knows to be a type of kind tag
+/// there. Nothing is written when it has that type.
+///
+/// # Errors
+///
+/// [`CategoryRefused::HasTags`] for a category with tags of another type,
+/// [`TagRefused::CategoryNotFound`]; or a statement's failure.
+pub(crate) async fn set_tag_type(pool: &sqlx::PgPool, id: &str, wanted: &str) -> Result<()> {
+    let tenant = crate::tenant_scope::write_tenant();
+    let mut tx = pool.begin().await.context("failed to start a category")?;
+    let Some(has) = lock_category(&mut tx, id).await? else {
+        return Err(TagRefused::CategoryNotFound.into());
+    };
+    if has == wanted {
+        return Ok(());
+    }
+    refuse_type_under_tags(&mut tx, tenant, id, &has, wanted).await?;
+    sqlx::query("UPDATE category SET tag_type = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(wanted)
+        .execute(&mut *tx)
+        .await
+        .context("failed to set the category's tag type")?;
+    tx.commit().await.context("failed to commit a category")
 }
 
 /// A slug the unique index refused, as the `unique` refusal of the `slug`
@@ -796,8 +865,9 @@ fn edited_fields(stored: &Value, change: &TagChange) -> Value {
 ///
 /// # Errors
 ///
-/// [`InvalidFieldValues`] on the parents or the slug, with nothing written;
-/// or a statement's failure.
+/// [`TagRefused::TypeChanged`] when the category has another tag type than
+/// `tag_type` by now, [`InvalidFieldValues`] on the parents or the slug, with
+/// nothing written; or a statement's failure.
 pub(crate) async fn insert_tag_item(
     pool: &sqlx::PgPool,
     id: Uuid,
@@ -809,9 +879,12 @@ pub(crate) async fn insert_tag_item(
     choose_slug: bool,
 ) -> Result<()> {
     let mut tx = pool.begin().await.context("failed to start a tag")?;
-    if !lock_category(&mut tx, category_id).await? {
+    match lock_category(&mut tx, category_id).await? {
+        Some(now) if now == tag_type => {}
+        // The values were judged by the type it had.
+        Some(_) => return Err(TagRefused::TypeChanged.into()),
         // Deleted since the caller read it.
-        return Err(TagRefused::CategoryNotFound.into());
+        None => return Err(TagRefused::CategoryNotFound.into()),
     }
     let has_slug = fields
         .get(SLUG)
@@ -1007,7 +1080,7 @@ pub(crate) async fn delete_tag_items(
     }
     let tenant = crate::tenant_scope::write_tenant();
     if let TagDelete::Category(category) = what {
-        if !lock_category(&mut tx, category).await? {
+        if lock_category(&mut tx, category).await?.is_none() {
             return Ok(None);
         }
         // A statement of its own: what the writer that held the lock committed

@@ -186,8 +186,9 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/content/tag_kind.rs",
-                5,
-                "the tags of one site, whose category is found or joined by site and name",
+                6,
+                "the tags of one site, whose category is found or joined by site and name, and the \
+                 tag type an import gives the category of one site",
             ),
             (
                 "crates/kernel/src/services/site_templates.rs",
@@ -206,9 +207,10 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/config_storage/yaml.rs",
-                2,
-                "the names of an import that only other sites have, for a warning; and the main \
-                 site's, for the command that copies one",
+                3,
+                "the names of an import that only other sites have, for a warning; the main \
+                 site's, for the command that copies one; and the tag types of the categories of \
+                 the one site exported or imported into, read with that site",
             ),
             (
                 "crates/kernel/src/host/db.rs",

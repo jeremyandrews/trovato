@@ -984,7 +984,9 @@ one on every site that has it, and each is the site's alone.
   The first copies the category and none of its tags, and changes nothing when the
   site has one of that name. The second takes the main site's name, description,
   hierarchy, weight and tag type, says which of them changed, and keeps the site's
-  tags. `stages` is not replaced, and a category that belongs to a group is not
+  tags. A tag keeps the type it was made with, so the command stops and changes
+  nothing when the tag type would change and the category has tags: delete them
+  first. `stages` is not replaced, and a category that belongs to a group is not
   copied.
 - **Commands without a site mean the main site's.** `trovato config export` writes
   the main site's content of every kind and names each other site with the command

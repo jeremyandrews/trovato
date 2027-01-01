@@ -440,8 +440,9 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
   `category`, whose `<id>` is the machine name of a category of the main site. A
   category is copied without its tags; `--replace` gives the site's own the main
   site's name, description, hierarchy, weight and tag type, prints which changed and
-  keeps its tags. `stages` is not replaced, and one that belongs to a group is not
-  copied.
+  keeps its tags. It is refused, and changes nothing, when the tag type would change
+  and the category has tags: a tag keeps its type. `stages` is not replaced, and one
+  that belongs to a group is not copied.
   A type is copied with all its fields, and with the comment type its comments
   are of when the site has none of that name; a site that has one of the name keeps it,
   and with `--replace` it is made as the template is now, `added: ` and
@@ -1000,6 +1001,14 @@ site runs no plugin migrations and resolves no `env:` value.
 - A category is the site's own, whatever other sites have of its name. The
   category `stages` holds the main site's workflow stages: a file that changes it is
   skipped with a warning, and an export leaves it out.
+- A category's file has a line `tag_type` when the type of its tags is not `tag`, and
+  only then. The import gives the category that type, and fails before anything is
+  written, in a dry run too, when the site has no such tag type, or when the site's
+  category has tags of another type. An export holds no tag type itself: give the site
+  the type first, with `trovato site adopt-template <machine_name> item_type <type>`
+  when it is the main site's. A file without the line leaves the type of a category
+  that exists as it is, and means `tag` for a new one. So it is without `--site` too,
+  where the main site also takes a tag type that the set itself brings.
 - A tag whose slug another tag of the category has when its turn comes (a stored
   one, or one of an earlier file) fails the import before anything is written, naming
   the file and the slug. `--dry-run` finds it too, and so does an import without

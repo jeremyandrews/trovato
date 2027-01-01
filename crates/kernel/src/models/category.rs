@@ -57,6 +57,16 @@ pub enum CategoryRefused {
     /// The category of the workflow stages, on a site's own host: the stages are
     /// the main site's.
     Stages,
+    /// Its tag type cannot change while it has tags: a tag keeps the type it was
+    /// made with, and its form and its checks would follow another.
+    HasTags {
+        /// The category.
+        id: String,
+        /// The tag type it has.
+        has: String,
+        /// The one it was to take.
+        wanted: String,
+    },
 }
 
 impl CategoryRefused {
@@ -95,6 +105,12 @@ impl std::fmt::Display for CategoryRefused {
                 f,
                 "This category holds the workflow stages, which are the main site's: \
                  it cannot be changed or deleted here."
+            ),
+            Self::HasTags { id, has, wanted } => write!(
+                f,
+                "The category '{id}' has tags of the tag type '{has}', and a tag keeps its type: \
+                 the category cannot take the tag type '{wanted}' while it has tags. Delete its \
+                 tags first, or keep the tag type '{has}'."
             ),
         }
     }

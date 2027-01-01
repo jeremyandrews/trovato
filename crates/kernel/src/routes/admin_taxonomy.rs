@@ -1275,9 +1275,10 @@ fn term_form(
     form
 }
 
-/// The fields of `category`'s tag type beyond a tag's own
-/// ([`tag_kind::OWN_FIELDS`]), as the request's site reads the type: the
-/// type with only those. `None` when the type has none.
+/// The fields a tag's type has beyond a tag's own ([`tag_kind::OWN_FIELDS`]), as
+/// the request's site reads the type: the type with only those. `None` when the
+/// type has none. The type is the one of the tag edited (`item`), which its save is
+/// judged by, and for a new tag the one `category` gives.
 ///
 /// # Errors
 ///
@@ -1286,9 +1287,14 @@ fn term_form(
 async fn added_fields(
     state: &AppState,
     category: &Category,
+    item: Option<&crate::models::Item>,
 ) -> anyhow::Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
-    let Some(tag_type) = state.items().tag_type_of(&category.id).await? else {
-        return Ok(None);
+    let tag_type = match item {
+        Some(item) => item.item_type.clone(),
+        None => match state.items().tag_type_of(&category.id).await? {
+            Some(tag_type) => tag_type,
+            None => return Ok(None),
+        },
     };
     // A site's own type a cache let go of is read again.
     let Some(mut definition) = state.content_types().get_or_load(&tag_type).await? else {
@@ -1385,12 +1391,15 @@ async fn media_search(
         tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
         render_server_error("Failed to load the tag.")
     };
-    let Some(added) = added_fields(state, category).await.map_err(&failed)? else {
-        return Ok(false);
-    };
     let item = match tag_id {
         Some(id) => state.items().load(id).await.map_err(&failed)?,
         None => None,
+    };
+    let Some(added) = added_fields(state, category, item.as_ref())
+        .await
+        .map_err(&failed)?
+    else {
+        return Ok(false);
     };
     let viewer = super::helpers::user_context_for(state, user).await;
     super::item_media::searches(state, session, &viewer, &added, item.as_ref(), posted)
@@ -1480,18 +1489,18 @@ async fn render_term_form(
         None => urls.add.clone(),
     };
     let viewer = super::helpers::user_context_for(state, user).await;
-    let added = match added_fields(state, category).await {
+    let item = match tag_id {
+        Some(id) => match state.items().load(id).await {
+            Ok(item) => item,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load the tag item");
+                return render_server_error("Failed to load the tag.");
+            }
+        },
+        None => None,
+    };
+    let added = match added_fields(state, category, item.as_ref()).await {
         Ok(Some(added)) => {
-            let item = match tag_id {
-                Some(id) => match state.items().load(id).await {
-                    Ok(item) => item,
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to load the tag item");
-                        return render_server_error("Failed to load the tag.");
-                    }
-                },
-                None => None,
-            };
             let built = added_elements(
                 state,
                 session,
@@ -1682,7 +1691,7 @@ pub(crate) async fn term_add_submit(
     }
 
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let fields = match added_fields(state, category).await {
+    let fields = match added_fields(state, category, None).await {
         Ok(Some(added)) => {
             match added_values(
                 state,
@@ -1918,20 +1927,20 @@ pub(crate) async fn term_edit_submit(
     }
 
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let fields = match added_fields(state, category).await {
+    let item = match state.items().load(tag_id).await {
+        Ok(item) => item,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the tag item");
+            return render_server_error("Failed to update tag.");
+        }
+    };
+    let fields = match added_fields(state, category, item.as_ref()).await {
         Ok(Some(added)) => {
-            let stored = match state.items().load(tag_id).await {
-                Ok(item) => item.map(|i| i.fields),
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to load the tag item");
-                    return render_server_error("Failed to update tag.");
-                }
-            };
             match added_values(
                 state,
                 &viewer,
                 &added,
-                stored.as_ref(),
+                item.as_ref().map(|i| &i.fields),
                 &form_state.rendered_fields,
                 &posted,
             ) {

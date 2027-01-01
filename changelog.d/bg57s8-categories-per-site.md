@@ -26,6 +26,12 @@ group its reader may not see, when an entry holds the tag's id in some field. Th
 that locks content while it is edited takes no lock of the type `category`, which
 nothing used.
 
+An export names a category's tag type when it is not `tag`, and an import gives the
+category that type. The import is refused before it writes anything when the site has no
+such tag type, or when the category has tags of another type, which
+`adopt-template --replace` refuses too: a tag keeps the type it was made with. A tag's
+form shows the fields of the tag's own type.
+
 A config import that would give two tags of a category one slug is refused before
 it writes anything, dry run included. It used to stop half way with an error of the
 database.

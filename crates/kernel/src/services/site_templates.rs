@@ -691,6 +691,15 @@ async fn adopt_category(pool: &PgPool, tenant: Uuid, id: &str, replace: bool) ->
         if changed.is_empty() {
             return Ok(Adopted::Unchanged);
         }
+        // The row is locked, and every new tag waits for that lock.
+        crate::content::tag_kind::refuse_type_under_tags(
+            &mut tx,
+            tenant,
+            id,
+            &own.tag_type,
+            &template.tag_type,
+        )
+        .await?;
         sqlx::query(
             "UPDATE category SET label = $3, description = $4, hierarchy = $5, weight = $6, \
                                  tag_type = $7 \

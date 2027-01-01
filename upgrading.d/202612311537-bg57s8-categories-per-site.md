@@ -32,6 +32,7 @@ every site at once. Now each site has its own:
 - **A change to a category on the main site no longer reaches the other sites.** Give
   a site the main site's name again with
   `trovato site adopt-template <site> category <id> --replace`, which keeps its tags.
+  It stops when the category's tag type would change while it has tags.
 - **A category you add on the main site is not on the other sites.** A new site gets
   a copy of `tags`, `topics` and `stages`. Give a site any other with
   `trovato site adopt-template <site> category <id>`.
@@ -41,6 +42,10 @@ every site at once. Now each site has its own:
   every site's before.
 - A config import that would give two tags of one category the same slug stops before
   it writes anything, and names the file.
+- An export names the tag type of a category, as `tag_type`, when it is not `tag`. Every
+  other category's file is as it was. An import gives the category that type, and stops
+  before it writes anything when the site has no such type, or when the category has tags
+  of another. A file without the line, as every older set has, changes no type.
 
 **A set exported before this release** without `--site` holds every site's content. On
 an install of one site it imports as before. On an install of several sites, export

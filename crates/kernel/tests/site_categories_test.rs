@@ -2531,6 +2531,381 @@ fn a_comment_shows_and_takes_no_other_sites_tag() {
     });
 }
 
+/// A tag type `name` with one text field `field` of at most `max` characters.
+async fn marked_type(name: &str, field: &str, max: Value) {
+    let text = json!({ "Text": { "max_length": max } });
+    tag_type(name, json!([added_field(field, text, json!({}))])).await;
+}
+
+/// The tag type of `site`'s category `id`.
+async fn type_on(site: &Site, id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT tag_type::text FROM category WHERE id = $1 AND tenant_id = $2")
+        .bind(id)
+        .bind(site.tenant)
+        .fetch_optional(&app().db)
+        .await
+        .unwrap()
+}
+
+/// A config set of `files`, name and text.
+fn set_of(files: &[(String, String)]) -> tempfile::TempDir {
+    let set = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        std::fs::write(set.path().join(name), text).unwrap();
+    }
+    set
+}
+
+fn category_file(id: &str, label: &str, tag_type: Option<&str>) -> (String, String) {
+    let line = tag_type.map_or_else(String::new, |t| format!("tag_type: {t}\n"));
+    (
+        format!("category.{id}.yml"),
+        format!("id: {id}\nlabel: {label}\ndescription: null\nhierarchy: 2\nweight: 0\n{line}"),
+    )
+}
+
+/// The dry run and the import of `set` into `site` are both refused with the same
+/// words, which are returned.
+async fn refused_twice(site: &Site, set: &tempfile::TempDir) -> String {
+    let dry = import(site, set.path(), true).await.expect_err("dry run");
+    let real = import(site, set.path(), false).await.expect_err("import");
+    assert_eq!(dry.to_string(), real.to_string());
+    assert!(real.to_string().contains("nothing was written"), "{real}");
+    real.to_string()
+}
+
+/// The set of one site, loaded into a site that lacks the category, makes it with
+/// its tag type: the tag's own fields are checked and its form shows them, and the
+/// other site's export has the same files again. A category of plain tags names no
+/// type in its file.
+#[test]
+fn a_category_goes_to_another_site_with_its_tag_type() {
+    run_test(async {
+        let m = suffix();
+        let (id, short) = (format!("trav_{m}"), format!("s8_t{m}"));
+        marked_type(&short, "field_mark", json!(3)).await;
+        let (a, b) = (seed_site("s8va").await, seed_site("s8vb").await);
+        typed_categories(&id, &[(&a, &short)]).await;
+        let browser = Browser::owner_of(&a).await;
+        let (status, body) = browser
+            .submit(
+                &format!("/admin/structure/categories/{id}/tags/add"),
+                "category_tag_form",
+                "label=North&slug=north&field_mark=abc",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+
+        let of = async |site: &Site| -> Vec<(String, String)> {
+            let (_, files) = taxonomy_of(site).await;
+            files.into_iter().filter(|(_, t)| t.contains(&id)).collect()
+        };
+        let (_, all) = taxonomy_of(&a).await;
+        assert!(all[&format!("category.{id}.yml")].contains(&format!("tag_type: {short}\n")));
+        assert!(!all["category.topics.yml"].contains("tag_type"), "{all:?}");
+        let files = of(&a).await;
+        assert_eq!(files.len(), 2, "the category and its tag: {files:?}");
+
+        // The limit of the type holds on the way in.
+        let long: Vec<(String, String)> = files
+            .iter()
+            .map(|(n, t)| {
+                (
+                    n.clone(),
+                    t.replace("field_mark: abc", "field_mark: abcdefgh"),
+                )
+            })
+            .collect();
+        let refused = refused_twice(&b, &set_of(&long)).await;
+        assert!(refused.contains("field_mark"), "{refused}");
+        assert_eq!(type_on(&b, &id).await, None, "nothing is written");
+
+        let set = set_of(&files);
+        import(&b, set.path(), true).await.expect("the dry run");
+        import(&b, set.path(), false).await.expect("the import");
+        assert_eq!(type_on(&b, &id).await.as_ref(), Some(&short));
+        let tag = b
+            .on(Tag::find_by_slug(&app().db, &id, "north"))
+            .await
+            .unwrap()
+            .expect("the tag")
+            .id;
+        assert_eq!(
+            stored_tag(tag).await,
+            (short.clone(), json!({ "field_mark": "abc" }))
+        );
+        let form = Browser::owner_of(&b)
+            .await
+            .page(&format!("/admin/structure/tags/{tag}/edit"))
+            .await;
+        assert!(form.contains("name=\"field_mark\""), "{form}");
+
+        // The same files, but for the tag's id, which the first site holds, and
+        // the times of its writes.
+        let alike = |files: Vec<(String, String)>| -> Vec<String> {
+            files
+                .into_iter()
+                .map(|(_, text)| {
+                    text.lines()
+                        .filter(|l| {
+                            !(text.contains("category_id:") && l.starts_with("id: ")
+                                || l.starts_with("created: ")
+                                || l.starts_with("changed: "))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect()
+        };
+        assert_eq!(alike(of(&b).await), alike(files));
+        // And a second import of its own export changes nothing.
+        let (own, _) = taxonomy_of(&b).await;
+        let again = import(&b, own.path(), false).await.expect("its own export");
+        assert!(again.contains("counts: {}"), "{again}");
+    });
+}
+
+/// A category file that names a tag type the site does not have is refused before
+/// anything is written, in a dry run too, unless the set brings the type. Only the main
+/// site takes a tag type from a set; the others get a copy with the command the refusal
+/// names.
+#[test]
+fn a_category_file_needs_its_tag_type() {
+    run_test(async {
+        let m = suffix();
+        let (id, kind) = (format!("need_{m}"), format!("s8_w{m}"));
+        let site = seed_site("s8wa").await;
+        let file = category_file(&id, "Needs one", Some(&kind));
+        let refused = refused_twice(&site, &set_of(std::slice::from_ref(&file))).await;
+        assert!(refused.contains(&kind), "{refused}");
+        assert!(
+            refused.contains(&format!("adopt-template {} item_type {kind}", site.machine)),
+            "says what to do: {refused}"
+        );
+        assert_eq!(type_on(&site, &id).await, None);
+        let dir = set_of(std::slice::from_ref(&file));
+        let refused = import_without_a_site(dir.path(), false)
+            .await
+            .expect_err("main");
+        assert!(
+            refused.to_string().contains("add that tag type"),
+            "{refused}"
+        );
+        assert_eq!(type_on(&main_site(), &id).await, None);
+        // A type of content is no tag type.
+        let story = category_file(&id, "Needs one", Some(story_type().await));
+        refused_twice(&site, &set_of(&[story])).await;
+
+        // With the type and a tag in the set: type, category, tag.
+        let mut settings: Value =
+            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'tag'")
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        let text = json!({ "Text": { "max_length": null } });
+        settings["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(added_field("field_mark", text, json!({})));
+        let brought = |kind_of: &str| {
+            (
+                format!("item_type.{kind}.yml"),
+                format!(
+                    "type: {kind}\nlabel: {kind}\ndescription: null\nhas_title: true\n\
+                     title_label: Label\nplugin: core\nkind: {kind_of}\nsettings: {settings}\n"
+                ),
+            )
+        };
+        refused_twice(&site, &set_of(&[brought("content"), file.clone()])).await;
+        let a_tag = || {
+            let tag = Uuid::now_v7();
+            let text = format!(
+                "id: {tag}\ncategory_id: {id}\nlabel: New\nweight: 0\ncreated: 1\nchanged: 1\n\
+                 fields:\n  field_mark: brought\n"
+            );
+            (tag, (format!("tag.{tag}.yml"), text))
+        };
+        let (tag, tag_file) = a_tag();
+        let set = set_of(&[brought("tag"), file.clone(), tag_file]);
+        let refused = refused_twice(&site, &set).await;
+        assert!(refused.contains("adopt-template"), "{refused}");
+        import_without_a_site(set.path(), true)
+            .await
+            .expect("the dry run");
+        import_without_a_site(set.path(), false)
+            .await
+            .expect("the whole set");
+        assert_eq!(type_on(&main_site(), &id).await.as_ref(), Some(&kind));
+        let brought = (kind.clone(), json!({ "field_mark": "brought" }));
+        assert_eq!(stored_tag(tag).await, brought);
+
+        site_templates::adopt(&app().db, &site.machine, "item_type", &kind, false)
+            .await
+            .expect("the command the refusal names");
+        app().state.clear_local_caches().await;
+        let (tag, tag_file) = a_tag();
+        let set = set_of(&[file, tag_file]);
+        import(&site, set.path(), false)
+            .await
+            .expect("import again");
+        assert_eq!(stored_tag(tag).await, brought);
+    });
+}
+
+/// The tag type of a category changes only while it has no tag, by an import and by
+/// `adopt-template --replace` alike; a refusal says why and changes nothing. A file
+/// that names no type leaves the one there is.
+#[test]
+fn a_category_with_tags_keeps_its_tag_type() {
+    run_test(async {
+        let m = suffix();
+        let (id, old, new) = (format!("keep_{m}"), format!("s8_o{m}"), format!("s8_n{m}"));
+        marked_type(&old, "field_old", json!(3)).await;
+        marked_type(&new, "field_new", Value::Null).await;
+        let site = seed_site("s8xa").await;
+        typed_categories(&id, &[(&main_site(), &new), (&site, &old)]).await;
+        site.on(app()
+            .state
+            .categories()
+            .update_category(&id, relabel("Its own")))
+            .await
+            .unwrap();
+        let tag = make_tag(&site, &id, "North", "north").await;
+        let adopt = || site_templates::adopt(&app().db, &site.machine, "category", &id, true);
+
+        let refused = adopt().await.expect_err("it has a tag").to_string();
+        for says in ["keeps its type", "Delete its tags first", &old, &new] {
+            assert!(refused.contains(says), "{says}: {refused}");
+        }
+        let theirs = category_file(&id, "Another", Some(&new));
+        let refused = refused_twice(&site, &set_of(std::slice::from_ref(&theirs))).await;
+        assert!(refused.contains("Delete its tags first"), "{refused}");
+        let unnamed = async |label: &str| {
+            let set = set_of(&[category_file(&id, label, None)]);
+            import(&site, set.path(), false).await.expect("no type");
+            assert_eq!(label_on(&site, &id).await.as_deref(), Some(label));
+            assert_eq!(type_on(&site, &id).await.as_ref(), Some(&old));
+        };
+        assert_eq!(label_on(&site, &id).await.as_deref(), Some("Its own"));
+        unnamed("Renamed").await;
+        assert_eq!(stored_tag(tag).await.0, old);
+
+        site.on(app().state.categories().delete_tag(tag))
+            .await
+            .unwrap();
+        unnamed("Empty").await;
+        adopt().await.expect("it has no tag");
+        assert_eq!(type_on(&site, &id).await.as_ref(), Some(&new));
+        let back = set_of(&[category_file(&id, "Another", Some(&old))]);
+        import(&site, back.path(), false)
+            .await
+            .expect("it has no tag");
+        assert_eq!(type_on(&site, &id).await.as_ref(), Some(&old));
+    });
+}
+
+/// A tag whose category was given another type by a statement of an operator's own:
+/// its form shows the fields of the type the tag has, its save and an import are
+/// judged by that type, and the add form has the category's.
+#[test]
+fn a_tag_is_edited_with_the_fields_of_its_own_type() {
+    run_test(async {
+        let m = suffix();
+        let (id, old, new) = (format!("own_{m}"), format!("s8_p{m}"), format!("s8_q{m}"));
+        marked_type(&old, "field_old", json!(3)).await;
+        marked_type(&new, "field_new", Value::Null).await;
+        let site = seed_site("s8ya").await;
+        typed_categories(&id, &[(&site, &old)]).await;
+        let tag = make_tag(&site, &id, "North", "north").await;
+        sqlx::query("UPDATE category SET tag_type = $3 WHERE id = $1 AND tenant_id = $2")
+            .bind(&id)
+            .bind(site.tenant)
+            .bind(&new)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let browser = Browser::owner_of(&site).await;
+        let has = |form: &str| {
+            ["field_old", "field_new"].map(|f| form.contains(&format!("name=\"{f}\"")))
+        };
+        let add = format!("/admin/structure/categories/{id}/tags/add");
+        assert_eq!(has(&browser.page(&add).await), [false, true]);
+        let edit = format!("/admin/structure/tags/{tag}/edit");
+        assert_eq!(has(&browser.page(&edit).await), [true, false]);
+        let save = async |mark: &str| {
+            let fields = format!("label=North&slug=north&field_old={mark}&field_new=No");
+            browser.submit(&edit, "category_tag_form", &fields).await
+        };
+        let (status, body) = save("abcdef").await;
+        assert_eq!(status, StatusCode::OK, "six letters where three fit");
+        assert_eq!(has(&body), [true, false]);
+        let (status, body) = save("abc").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let kept = (old, json!({ "field_old": "abc" }));
+        assert_eq!(stored_tag(tag).await, kept);
+
+        let (_, files) = taxonomy_of(&site).await;
+        let name = format!("tag.{tag}.yml");
+        let long = files[&name].replace("field_old: abc", "field_old: abcdef");
+        let refused = refused_twice(&site, &set_of(&[(name, long)])).await;
+        assert!(refused.contains("field_old"), "{refused}");
+        assert_eq!(stored_tag(tag).await, kept);
+    });
+}
+
+/// A new tag that waits while its category gets another tag type is not made of the
+/// type it was judged by.
+#[test]
+fn a_new_tag_and_a_change_of_the_tag_type_at_once() {
+    run_test(async {
+        let m = suffix();
+        let (id, new) = (format!("race_{m}"), format!("s8_r{m}"));
+        marked_type(&new, "field_new", Value::Null).await;
+        let site = seed_site("s8za").await;
+        make_category(&site, &id, "Raced").await;
+        let mut tx = app().db.begin().await.unwrap();
+        let change: i32 = sqlx::query_scalar(
+            "UPDATE category SET tag_type = $3 WHERE id = $1 AND tenant_id = $2 \
+             RETURNING pg_backend_pid()",
+        )
+        .bind(&id)
+        .bind(site.tenant)
+        .bind(&new)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let make = site.on(app()
+            .state
+            .categories()
+            .create_tag(tag(&id, "North", "north")));
+        let commit = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let waits: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(change)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+                if waits {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the tag never waited");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tx.commit().await.unwrap();
+        };
+        let (made, ()) = tokio::join!(make, commit);
+        let refused = made.expect_err("the type changed").to_string();
+        assert!(refused.contains("another tag type"), "{refused}");
+        assert_eq!(count_tags(&app().db, site.tenant, &id).await, 0);
+        let tag = make_tag(&site, &id, "North", "north").await;
+        assert_eq!(stored_tag(tag).await.0, new);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The upgrade
 // ---------------------------------------------------------------------------

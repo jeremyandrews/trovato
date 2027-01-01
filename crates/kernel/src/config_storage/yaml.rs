@@ -159,6 +159,18 @@ struct TagExport {
     fields: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// A category with its tag type for export/import.
+#[derive(Serialize, Deserialize)]
+struct CategoryExport {
+    #[serde(flatten)]
+    category: Category,
+    /// The type of its tags, only when it is not `tag`: a file of any other
+    /// category is as before. A file without the key leaves the type of a stored
+    /// category as it is, and means `tag` for a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_type: Option<String>,
+}
+
 /// Gather query YAML representation.
 ///
 /// The `definition` and `display` fields are stored as opaque JSON values
@@ -462,6 +474,25 @@ fn serialize_tag_entity(
     }
 }
 
+/// Serialize a category with its tag type, written when it is not `tag`.
+fn serialize_category_entity(
+    category: &Category,
+    tag_type: Option<String>,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let export = CategoryExport {
+        category: category.clone(),
+        tag_type: tag_type.filter(|t| t != crate::content::tag_kind::TAG_TYPE),
+    };
+    match serde_yml::to_string(&export) {
+        Ok(yaml) => Some(yaml),
+        Err(e) => {
+            warnings.push(format!("failed to serialize category {}: {e}", category.id));
+            None
+        }
+    }
+}
+
 /// Remove stale config files from a directory after export.
 ///
 /// Only removes files that match the config filename pattern
@@ -587,6 +618,14 @@ pub async fn export_config(
             }
         }
 
+        // The tag types of the categories. An export without one would be read as
+        // one of plain tags, so a failure ends it.
+        let mut tag_types = HashMap::new();
+        if entity_type == entity_types::CATEGORY {
+            let ids: Vec<String> = entities.iter().map(ConfigEntity::id).collect();
+            tag_types = tag_types_of(pool, &ids).await?;
+        }
+
         let mut count = 0usize;
 
         for mut entity in entities {
@@ -656,6 +695,13 @@ pub async fn export_config(
                     };
                     let fields = tag_fields.remove(&tag.id);
                     match serialize_tag_entity(tag, parent_ids, fields, &mut result.warnings) {
+                        Some(yaml) => yaml,
+                        None => continue,
+                    }
+                }
+                ConfigEntity::Category(category) => {
+                    let tag_type = tag_types.remove(&category.id).map(|(name, _)| name);
+                    match serialize_category_entity(category, tag_type, &mut result.warnings) {
                         Some(yaml) => yaml,
                         None => continue,
                     }
@@ -1007,6 +1053,7 @@ async fn import_set(
     );
 
     // Phase 2: resolve every reference the set makes, before writing anything.
+    validate_category_tag_types(pool, &parsed, &mut failures).await?;
     validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_tag_slugs(pool, &parsed, &mut failures).await?;
     if site.is_none() {
@@ -1267,6 +1314,13 @@ async fn import_set(
             let result = match menu_links.next() {
                 Some(result) => result,
                 None => storage.save(&pe.entity).await,
+            };
+            // With the category, so that the tags of the set are made of the type.
+            let result = match (&pe.category_tag_type, result) {
+                (Some(tag_type), Ok(())) => {
+                    crate::content::tag_kind::set_tag_type(pool, &pe.entity.id(), tag_type).await
+                }
+                (_, result) => result,
             };
             if let Err(e) = result {
                 failures.push(ConfigImportFailure {
@@ -2028,7 +2082,8 @@ async fn same_as_stored(
         && written == entity_yaml(&pe.entity)
         && same_bytes(stored, &pe.entity)
         && same_parents(pool, pe).await?
-        && same_fields(pool, pe).await?)
+        && same_fields(pool, pe).await?
+        && same_tag_type(pool, pe).await?)
 }
 
 /// An entity as its export file holds it (a tag without its parents, which
@@ -2070,6 +2125,17 @@ fn same_bytes(stored: &ConfigEntity, incoming: &ConfigEntity) -> bool {
         (ConfigEntity::File(a), ConfigEntity::File(b)) => a.data == b.data,
         _ => true,
     }
+}
+
+/// Whether a category's stored tag type is the one its file names (a file naming
+/// none leaves it as it is).
+async fn same_tag_type(pool: &PgPool, pe: &ParsedEntity) -> Result<bool> {
+    let Some(declared) = &pe.category_tag_type else {
+        return Ok(true);
+    };
+    let id = pe.entity.id();
+    let stored = tag_types_of(pool, std::slice::from_ref(&id)).await?;
+    Ok(stored.get(&id).is_some_and(|(name, _)| name == declared))
 }
 
 /// Whether a tag's stored fields beyond its own are the ones its file names
@@ -2700,6 +2766,118 @@ async fn give_the_category(pool: &PgPool, id: &str) -> Option<String> {
         "trovato site adopt-template {} category {id}",
         names.get(&site)?
     ))
+}
+
+/// The tag type of each category in `ids` that this request's site has (the main
+/// site outside a request), and whether the category has a tag.
+async fn tag_types_of(pool: &PgPool, ids: &[String]) -> Result<HashMap<String, (String, bool)>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT c.id::text, c.tag_type::text, \
+                EXISTS (SELECT 1 FROM item i WHERE i.category_id = c.id \
+                        AND i.tenant_id = c.tenant_id AND i.kind = $3) \
+         FROM category c WHERE c.id = ANY($1) AND c.tenant_id = $2",
+    )
+    .bind(ids)
+    // Another site's category of the name may have another tag type.
+    .bind(crate::tenant_scope::write_tenant())
+    .bind(crate::content::kind::TAG_CODE)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the tag types of the categories")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, tag_type, tags)| (id, (tag_type, tags)))
+        .collect())
+}
+
+/// Refuse a category file whose `tag_type` the import cannot give the category: the
+/// site has no item type of kind tag of that name and the set brings none (only the
+/// main site can take one from a set: what a site writes itself is content), or the
+/// stored category has tags, which keep the type they have. Before the first write,
+/// so that no tag is made of another type than its file means.
+async fn validate_category_tag_types(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    use crate::content::kind::TAG_KIND;
+
+    let named: Vec<(&str, String, &str)> = parsed
+        .get(entity_types::CATEGORY)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| {
+            let tag_type = pe.category_tag_type.as_deref()?;
+            Some((pe.filename.as_str(), pe.entity.id(), tag_type))
+        })
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let brought: HashMap<&str, &str> = parsed
+        .get(entity_types::ITEM_TYPE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| pe.entity.as_item_type())
+        .map(|t| (t.type_name.as_str(), t.kind.as_str()))
+        .collect();
+    let wanted: Vec<&str> = named.iter().map(|(_, _, tag_type)| *tag_type).collect();
+    let site = crate::tenant_scope::write_tenant();
+    let there: HashSet<String> = sqlx::query_scalar(
+        "SELECT type::text FROM item_types_of($2) WHERE type = ANY($1) AND kind = $3",
+    )
+    .bind(&wanted)
+    .bind(site)
+    .bind(TAG_KIND)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the tag types of the site")?
+    .into_iter()
+    .collect();
+    let ids: Vec<String> = named.iter().map(|(_, id, _)| id.clone()).collect();
+    let stored = tag_types_of(pool, &ids).await?;
+    for (filename, id, tag_type) in named {
+        let known = match brought.get(tag_type) {
+            Some(kind) => {
+                *kind == TAG_KIND && (site == DEFAULT_TENANT_ID || there.contains(tag_type))
+            }
+            None => there.contains(tag_type),
+        };
+        let error = if !known {
+            let first = match site {
+                DEFAULT_TENANT_ID => "add that tag type first".to_string(),
+                _ => match site_machine_names(pool, &[site]).await.get(&site) {
+                    Some(name) => format!(
+                        "if the main site has it, give the site a copy with `trovato site \
+                         adopt-template {name} item_type {tag_type}`"
+                    ),
+                    None => "add that tag type first".to_string(),
+                },
+            };
+            format!(
+                "the tags of the category '{id}' are of the tag type '{tag_type}', which the site \
+                 does not have and this import does not give it: {first}, then import again"
+            )
+        } else {
+            match stored.get(&id) {
+                Some((has, true)) if has != tag_type => crate::models::CategoryRefused::HasTags {
+                    id,
+                    has: has.clone(),
+                    wanted: tag_type.to_string(),
+                }
+                .to_string(),
+                _ => continue,
+            }
+        };
+        failures.push(ConfigImportFailure {
+            filename: filename.to_string(),
+            error,
+        });
+    }
+    Ok(())
 }
 
 /// Resolve every reference the import set makes, against the set and then the
@@ -3627,9 +3805,10 @@ async fn validate_item_field_values(
 /// so a refused value imports nothing. A value the tag keeps as stored is not
 /// judged again; a kept value is written in its field's own shape.
 ///
-/// A tag's type is its category's on the site imported into (`category.tag_type`,
-/// `tag` for a category the set brings); a type in the set wins over the stored one. One query for
-/// the categories, one for the types the set does not carry, one for the
+/// A stored tag is judged by its own type, which an import leaves as it is, and a
+/// new one by its category's: the one the category's file names, else the one the
+/// category has on the site imported into, else `tag`. A type in the set wins over
+/// the stored one. One query for the categories, one for the types the set does not carry, one for the
 /// stored tags, and one each for the tags and the items the values name.
 async fn validate_tag_field_values(
     pool: &PgPool,
@@ -3669,29 +3848,24 @@ async fn validate_tag_field_values(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let tag_types: HashMap<String, String> = match sqlx::query_as::<_, (String, String)>(
-        "SELECT id, tag_type FROM category WHERE id = ANY($1) AND tenant_id = $2",
-    )
-    .bind(&category_ids)
-    // Another site's category of the name may have another tag type.
-    .bind(crate::tenant_scope::write_tenant())
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows.into_iter().collect(),
-        Err(e) => return fail(format!("failed to read the tags' categories: {e:#}")),
+    let mut tag_types: HashMap<String, String> = match tag_types_of(pool, &category_ids).await {
+        Ok(found) => found
+            .into_iter()
+            .map(|(id, (tag_type, _))| (id, tag_type))
+            .collect(),
+        Err(e) => return fail(format!("{e:#}")),
     };
-    let type_of = |category: &str| {
-        tag_types
-            .get(category)
-            .cloned()
-            .unwrap_or_else(|| tag_kind::TAG_TYPE.to_string())
-    };
+    for pe in parsed.get(entity_types::CATEGORY).into_iter().flatten() {
+        if let Some(tag_type) = &pe.category_tag_type {
+            tag_types.insert(pe.entity.id(), tag_type.clone());
+        }
+    }
 
     let ids: Vec<Uuid> = tags.iter().map(|(id, _)| *id).collect();
+    let mut own_types: HashMap<Uuid, String> = HashMap::new();
     let stored: HashMap<Uuid, (String, serde_json::Value)> =
-        match sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
-            "SELECT id, title, fields FROM item WHERE id = ANY($1) AND kind = $2",
+        match sqlx::query_as::<_, (Uuid, String, serde_json::Value, String)>(
+            "SELECT id, title, fields, type FROM item WHERE id = ANY($1) AND kind = $2",
         )
         .bind(&ids)
         .bind(crate::content::kind::TAG_CODE)
@@ -3700,10 +3874,20 @@ async fn validate_tag_field_values(
         {
             Ok(rows) => rows
                 .into_iter()
-                .map(|(id, title, fields)| (id, (title, fields)))
+                .map(|(id, title, fields, tag_type)| {
+                    own_types.insert(id, tag_type);
+                    (id, (title, fields))
+                })
                 .collect(),
             Err(e) => return fail(format!("failed to read the stored tags: {e:#}")),
         };
+    let type_of = |id: &Uuid, category: &str| {
+        own_types
+            .get(id)
+            .or_else(|| tag_types.get(category))
+            .cloned()
+            .unwrap_or_else(|| tag_kind::TAG_TYPE.to_string())
+    };
 
     // Each tag type's added fields, and its rules.
     let checks = |name: &str, settings: &serde_json::Value, title_label: Option<&str>| {
@@ -3735,7 +3919,7 @@ async fn validate_tag_field_values(
             .collect();
     let missing: Vec<String> = tags
         .iter()
-        .map(|(_, category)| type_of(category))
+        .map(|(id, category)| type_of(id, category))
         .filter(|t| !definitions.contains_key(t))
         .collect::<HashSet<_>>()
         .into_iter()
@@ -3778,7 +3962,7 @@ async fn validate_tag_field_values(
         let (Some(fields), Some(tag)) = (&mut pe.tag_fields, pe.entity.as_tag()) else {
             continue;
         };
-        let tag_type = type_of(&tag.category_id);
+        let tag_type = type_of(&tag.id, &tag.category_id);
         let Some((defs, _)) = definitions.get(&tag_type) else {
             continue;
         };
@@ -5031,6 +5215,8 @@ struct ParsedEntity {
     tag_parents: Vec<Uuid>,
     /// A tag's `fields`, `None` when its file has no such key.
     tag_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A category's `tag_type`, `None` when its file has no such key.
+    category_tag_type: Option<String>,
     /// A role's declared permissions. `None` when the file omits the key, which
     /// means "leave this role's grants alone" rather than "revoke them all".
     role_permissions: Option<Vec<String>>,
@@ -5207,6 +5393,7 @@ async fn read_and_validate_files_within(
             entity: parsed.entity,
             tag_parents: parsed.tag_parents,
             tag_fields: parsed.tag_fields,
+            category_tag_type: parsed.category_tag_type,
             role_permissions: parsed.role_permissions,
         });
     }
@@ -5299,6 +5486,8 @@ struct ParsedFile {
     tag_parents: Vec<Uuid>,
     /// A tag's `fields`, `None` when the file has no such key.
     tag_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A category's `tag_type`, `None` when the file has no such key.
+    category_tag_type: Option<String>,
     /// A role's `permissions`; `None` when the file omits the key.
     role_permissions: Option<Vec<String>>,
 }
@@ -5310,6 +5499,7 @@ impl ParsedFile {
             entity,
             tag_parents: Vec::new(),
             tag_fields: None,
+            category_tag_type: None,
             role_permissions: None,
         }
     }
@@ -5349,15 +5539,19 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             Ok(ParsedFile::plain(ConfigEntity::ItemType(item_type)))
         }
         entity_types::CATEGORY => {
-            let category: Category =
+            let export: CategoryExport =
                 serde_yml::from_str(content).context("invalid category YAML")?;
+            let category = export.category;
             if let Err(problem) = crate::content::owned_vocabulary::check_owner(
                 category.owner_type.as_deref(),
                 category.owner_id.as_deref(),
             ) {
                 anyhow::bail!("category {}: {problem}", category.id);
             }
-            Ok(ParsedFile::plain(ConfigEntity::Category(category)))
+            Ok(ParsedFile {
+                category_tag_type: export.tag_type,
+                ..ParsedFile::plain(ConfigEntity::Category(category))
+            })
         }
         entity_types::TAG => {
             let export: TagExport = serde_yml::from_str(content).context("invalid tag YAML")?;
@@ -5365,6 +5559,7 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 entity: ConfigEntity::Tag(export.tag),
                 tag_parents: export.parents,
                 tag_fields: export.fields,
+                category_tag_type: None,
                 role_permissions: None,
             })
         }
@@ -5435,6 +5630,7 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 entity: ConfigEntity::Role(export.role),
                 tag_parents: Vec::new(),
                 tag_fields: None,
+                category_tag_type: None,
                 role_permissions: export.permissions,
             })
         }
@@ -5620,6 +5816,7 @@ mod tests {
             }),
             tag_parents: vec![parent],
             tag_fields: Some(fields),
+            category_tag_type: None,
             role_permissions: None,
         };
         rewrite_ids(&mut pe, &table).expect("the rewrite");
@@ -6712,6 +6909,7 @@ parents:
             }),
             tag_parents: Vec::new(),
             tag_fields: None,
+            category_tag_type: None,
             role_permissions: None,
         }
     }
@@ -6821,6 +7019,7 @@ parents:
                 entity: ConfigEntity::PluginRow(row),
                 tag_parents: Vec::new(),
                 tag_fields: None,
+                category_tag_type: None,
                 role_permissions: None,
             })
             .collect();
