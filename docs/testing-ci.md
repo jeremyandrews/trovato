@@ -838,19 +838,24 @@ slot were ever tied to a branch.
 
 **A cold slot does not reliably fit the job's 21 minutes.** Measured on
 2027-01-01 from empty target directories, the same sources one build after the
-other on a runner that shared its machine (run 53086527769, B686):
+other on a runner that shared its machine, in both orders (B686):
 
-| Dev profile | Plugins | Integration build | CPU |
-|---|---|---|---|
-| Before B686 | 58 s | 1001 s | 5371 s |
-| With the crates B686 optimizes | 100 s | 1144 s | 5438 s |
+| Run | Dev profile | Plugins | Integration build | CPU |
+|---|---|---|---|---|
+| 53110312728, first | Before B686 | 49 s | 894 s | 4613 s |
+| 53110312728, second | With the crates B686 optimizes | 51 s | 991 s | 4930 s |
+| 53086527769, first | With the crates B686 optimizes | 100 s | 1144 s | 5438 s |
+| 53086527769, second | Before B686 | 58 s | 1001 s | 5371 s |
 
-The claim, the pack and the upload are about 170 s more, so a cold job takes 20.5
-to 23.5 minutes, before B686 too. The crates B686 added are 1.2% of the CPU time;
-the rest of the difference follows the machine's load, which the wall time of one
-pair cannot tell apart. What would end it is a slot that never starts empty, such
-as one seeded from another slot's `target/`, and that is the runner image's
-`claim-slot.sh`, not this repository's.
+The claim, the pack and the upload are about 170 s more, so a cold job took 18.5
+to 20.5 minutes before B686 and 20 to 23.5 with it: some do not fit. Two pairs
+cannot say how much of the difference is B686's. On a machine with 32 cores the
+integration build took 1331 and 1418 s of CPU time with the profile before, and
+1350, 1353 and 1455 s with this one: 1% more on average, where the same sources
+differ by 7% from one build to the next. Optimizing the two `sqlx` crates at level
+1 instead of 3 saved nothing (1373 and 1402 s). What would end it is a slot that
+never starts empty, such as one seeded from another slot's `target/`, and that is
+the runner image's `claim-slot.sh`, not this repository's.
 
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull
