@@ -185,7 +185,7 @@ msgstr ""
 msgid "A gather query lists content: what it draws from, how it is filtered and sorted, and how the results are shown."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1753
+#: crates/kernel/src/routes/admin_menu.rs:1766
 msgid "A hidden link is not shown, and neither are the links under it."
 msgstr ""
 
@@ -217,7 +217,7 @@ msgstr ""
 msgid "A link leads to a page or to a path, not to both."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1700
+#: crates/kernel/src/routes/admin_menu.rs:1713
 msgid "A link to a page follows the page when its address changes."
 msgstr ""
 
@@ -292,7 +292,7 @@ msgstr ""
 msgid "A passkey sign-in cannot be phished; an emailed recovery code can. Whichever recovery paths you leave on set the real strength of every account on this site. A high-assurance deployment should turn email recovery off and require saved codes or a plugin-provided method."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1718
+#: crates/kernel/src/routes/admin_menu.rs:1731
 msgid "A path of this site beginning with /, such as /about, or a whole address beginning with https://, http://, mailto: or tel:. A path that does not resolve is saved and returns 404 when followed, so check it."
 msgstr ""
 
@@ -1310,7 +1310,8 @@ msgstr ""
 msgid "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1158
+#: crates/kernel/src/routes/admin_menu.rs:1165
+#: templates/admin/menus.html:83
 msgid "Another entry"
 msgstr ""
 
@@ -1434,7 +1435,7 @@ msgstr ""
 msgid "Areas you may use"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1283
+#: crates/kernel/src/routes/admin_menu.rs:1296
 msgid "As the plugin says ({value})"
 msgstr ""
 
@@ -1681,7 +1682,7 @@ msgstr ""
 msgid "Before:"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1330
+#: crates/kernel/src/routes/admin_menu.rs:1343
 msgid "Blank is what the plugin says: {title}. A title typed here is the same in every language."
 msgstr ""
 
@@ -3074,7 +3075,7 @@ msgid "Described at its own address"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:500
-#: crates/kernel/src/routes/admin_menu.rs:734
+#: crates/kernel/src/routes/admin_menu.rs:741
 #: crates/kernel/src/routes/admin_stage.rs:264
 #: crates/kernel/src/routes/admin_taxonomy.rs:340
 #: crates/kernel/src/routes/admin_taxonomy.rs:1101
@@ -3949,7 +3950,7 @@ msgstr ""
 msgid "Find active calls for papers with deadlines, topics, and direct submission links. Get your talk accepted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1849
+#: crates/kernel/src/routes/admin_menu.rs:1862
 msgid "Find pages"
 msgstr ""
 
@@ -4268,8 +4269,8 @@ msgstr ""
 msgid "Hero"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1370
-#: crates/kernel/src/routes/admin_menu.rs:1752
+#: crates/kernel/src/routes/admin_menu.rs:1383
+#: crates/kernel/src/routes/admin_menu.rs:1765
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:123
 #: templates/admin/menu-links.html:157
@@ -4281,7 +4282,7 @@ msgstr ""
 msgid "Hidden with the entry above it"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1375
+#: crates/kernel/src/routes/admin_menu.rs:1388
 msgid "Hidden, what is under it is not shown either. The page it leads to stays as it is, and so does who may open it."
 msgstr ""
 
@@ -4337,7 +4338,7 @@ msgstr ""
 msgid "How long the runner waits between passes. From 1 to 3600; the default is 5."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:743
+#: crates/kernel/src/routes/admin_menu.rs:750
 msgid "How many levels deep links may nest, from 1 to 16. A menu with one level is a flat list."
 msgstr ""
 
@@ -4738,7 +4739,7 @@ msgstr ""
 msgid "Items permanently deleted: {count}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1357
+#: crates/kernel/src/routes/admin_menu.rs:1370
 msgid "Its place among the entries beside it: a lower weight comes first. Blank is what the plugin says: {weight}."
 msgstr ""
 
@@ -5241,7 +5242,7 @@ msgstr ""
 msgid "Longest value, in characters"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1744
+#: crates/kernel/src/routes/admin_menu.rs:1757
 msgid "Lower sorts first among siblings. Ties break on title."
 msgstr ""
 
@@ -5500,7 +5501,7 @@ msgstr ""
 msgid "Menu link title"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1574
+#: crates/kernel/src/routes/admin_menu.rs:1587
 #: crates/kernel/src/routes/item_form.rs:1775
 msgid "Menu settings"
 msgstr ""
@@ -5608,11 +5609,11 @@ msgstr ""
 msgid "Most discussed this week"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:742
+#: crates/kernel/src/routes/admin_menu.rs:749
 msgid "Most levels"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1569
+#: crates/kernel/src/routes/admin_menu.rs:1582
 msgid "Most levels in this menu: {levels}."
 msgstr ""
 
@@ -6802,7 +6803,7 @@ msgstr ""
 msgid "Owner: {owner}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1847
+#: crates/kernel/src/routes/admin_menu.rs:1860
 #: templates/admin/who-can.html:19
 msgid "Page"
 msgstr ""
@@ -6845,11 +6846,11 @@ msgstr ""
 msgid "Pager"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1641
+#: crates/kernel/src/routes/admin_menu.rs:1654
 msgid "Pages found"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1839
+#: crates/kernel/src/routes/admin_menu.rs:1852
 msgid "Pages found for “{typed}”: {count}. Type more of the title if the page you want is not here."
 msgstr ""
 
@@ -6973,7 +6974,7 @@ msgstr ""
 msgid "Parent is not a valid menu link."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1731
+#: crates/kernel/src/routes/admin_menu.rs:1744
 #: crates/kernel/src/routes/item_form.rs:1797
 #: templates/admin/menu-links.html:36
 msgid "Parent link"
@@ -7041,7 +7042,7 @@ msgstr ""
 msgid "Patch"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1717
+#: crates/kernel/src/routes/admin_menu.rs:1730
 #: crates/kernel/src/routes/admin_search.rs:370
 #: templates/admin/menu-links.html:97
 #: templates/admin/menu-links.html:142
@@ -7764,7 +7765,7 @@ msgstr ""
 msgid "Remember me"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1432
+#: crates/kernel/src/routes/admin_menu.rs:1445
 #: plugins/trovato_book/src/lib.rs:367
 #: plugins/trovato_groups/src/lib.rs:62
 #: templates/admin/ai-provider-form.html:18
@@ -8864,7 +8865,7 @@ msgstr ""
 msgid "Show as"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1374
+#: crates/kernel/src/routes/admin_menu.rs:1387
 msgid "Show in the menu"
 msgstr ""
 
@@ -8924,7 +8925,7 @@ msgstr ""
 msgid "Showing {from} to {to} of {total}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1369
+#: crates/kernel/src/routes/admin_menu.rs:1382
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:123
 msgid "Shown"
@@ -9661,7 +9662,7 @@ msgstr ""
 msgid "The endpoint is sent each event chosen here and no other."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1345
+#: crates/kernel/src/routes/admin_menu.rs:1358
 msgid "The entry of this menu it is under. Itself and what is under it are not offered."
 msgstr ""
 
@@ -9753,11 +9754,11 @@ msgstr ""
 msgid "The last ten changes to the AI switch, newest first"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1825
+#: crates/kernel/src/routes/admin_menu.rs:1838
 msgid "The link leads to a page you may not see, at {address}. Type the beginning of another page's title to change that."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1732
+#: crates/kernel/src/routes/admin_menu.rs:1745
 msgid "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered."
 msgstr ""
 
@@ -10083,7 +10084,7 @@ msgstr ""
 msgid "The text served at /llms.txt, as plain text. Leave empty and /llms.txt answers 404."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1688
+#: crates/kernel/src/routes/admin_menu.rs:1701
 msgid "The text the link shows."
 msgstr ""
 
@@ -10606,8 +10607,8 @@ msgid "Timezone"
 msgstr ""
 
 #: crates/kernel/src/content/translation_history.rs:122
-#: crates/kernel/src/routes/admin_menu.rs:1329
-#: crates/kernel/src/routes/admin_menu.rs:1687
+#: crates/kernel/src/routes/admin_menu.rs:1342
+#: crates/kernel/src/routes/admin_menu.rs:1700
 #: crates/kernel/src/routes/admin_translation.rs:220
 #: plugins/trovato_groups/src/lib.rs:771
 #: ...
@@ -10730,7 +10731,7 @@ msgstr ""
 msgid "Top Users — {period}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1284
+#: crates/kernel/src/routes/admin_menu.rs:1297
 #: templates/admin/menu-links.html:52
 #: templates/admin/menu-links.html:116
 #: templates/admin/menu-links.html:155
@@ -10948,11 +10949,11 @@ msgstr ""
 msgid "Type boosts"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:2080
+#: crates/kernel/src/routes/admin_menu.rs:2093
 msgid "Type the beginning of the page's title first."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1832
+#: crates/kernel/src/routes/admin_menu.rs:1845
 msgid "Type the beginning of the page's title."
 msgstr ""
 
@@ -10996,7 +10997,7 @@ msgstr ""
 msgid "Unchecked, no item of this type is found by site search, in the browser index or on the server."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1344
+#: crates/kernel/src/routes/admin_menu.rs:1357
 #: templates/admin/menu-links.html:98
 #: templates/admin/menu-links.html:144
 #: templates/admin/menu-override.html:16
@@ -11182,7 +11183,7 @@ msgstr ""
 msgid "Use this theme"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1420
+#: crates/kernel/src/routes/admin_menu.rs:1433
 msgid "Use what the plugin says"
 msgstr ""
 
@@ -11357,8 +11358,8 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3509
 #: crates/kernel/src/routes/admin_language.rs:312
-#: crates/kernel/src/routes/admin_menu.rs:1356
-#: crates/kernel/src/routes/admin_menu.rs:1743
+#: crates/kernel/src/routes/admin_menu.rs:1369
+#: crates/kernel/src/routes/admin_menu.rs:1756
 #: crates/kernel/src/routes/admin_stage.rs:293
 #: ...
 msgid "Weight"
@@ -11368,7 +11369,7 @@ msgstr ""
 msgid "Weight a field"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1268
+#: crates/kernel/src/routes/admin_menu.rs:1281
 msgid "Weight must be a whole number."
 msgstr ""
 
@@ -11452,7 +11453,7 @@ msgstr ""
 msgid "What opens each administration page"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:724
+#: crates/kernel/src/routes/admin_menu.rs:731
 msgid "What people call this menu, such as Opening hours."
 msgstr ""
 
@@ -11485,7 +11486,7 @@ msgstr ""
 msgid "What the logo says, usually the site's name."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:735
+#: crates/kernel/src/routes/admin_menu.rs:742
 msgid "What the menu is for. Only the people who edit menus see it."
 msgstr ""
 
@@ -11585,7 +11586,7 @@ msgstr ""
 msgid "Where the page shows the tiles you placed in {first}. On a phone they are always in the main column."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1699
+#: crates/kernel/src/routes/admin_menu.rs:1712
 msgid "Where this link leads"
 msgstr ""
 
@@ -12993,11 +12994,11 @@ msgstr ""
 msgid "{page} needs the permission “{permission}”."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1321
+#: crates/kernel/src/routes/admin_menu.rs:1334
 msgid "{path} (not possible)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1313
+#: crates/kernel/src/routes/admin_menu.rs:1326
 msgid "{path} (not used now)"
 msgstr ""
 

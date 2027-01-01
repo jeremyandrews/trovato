@@ -185,6 +185,8 @@ fn the_entries_of_a_plugin_the_site_does_not_choose_are_not_named() {
             let owner = site.owner().await;
             let drawn = owner.page("/").await.contains(">Test main account<");
             assert_eq!(drawn, site.tenant == with.tenant, "it runs on the one");
+            let index = owner.page(MENUS).await;
+            assert!(!index.contains("test-main-entries"), "{index}");
             for menu in ["main", "account"] {
                 let html = owner.page(&format!("{MENUS}/{menu}")).await;
                 assert!(!html.contains("test-main-entries"), "{html}");
@@ -254,7 +256,11 @@ fn an_entry_under_one_of_the_operators_says_whether_it_is_drawn() {
             let entry = entries.iter().find(|e| e["path"] == UNDER).unwrap();
             assert_eq!(entry["shown"], here, "{entry}");
             assert!(entry.get("parent").is_none(), "{entry}");
-            for said in [html, form, read.to_string()] {
+            let index = owner.page(MENUS).await;
+            let listed = row(&index, UNDER);
+            assert!(listed.contains("Another entry"), "{listed}");
+            assert!(row(&index, MINE).contains("<code>/user</code>"), "{index}");
+            for said in [html, form, index, read.to_string()] {
                 assert!(!said.contains("test-main-entries"), "{said}");
                 assert!(!said.contains("Test main account"), "{said}");
             }

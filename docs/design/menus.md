@@ -271,7 +271,8 @@ settings:
 - **The title is the same in every language**, and it is text: markup in it is shown as it
   was typed.
 - **An entry its plugin keeps out of menus stays out.** To show such a page, add a link to it.
-- **Moving is within the menu.** An entry is not put under itself or under one of its own, nor
+- **Moving is within the menu.** An entry of `main` is not put under `/user`, whose entries
+  are the account links. An entry is not put under itself or under one of its own, nor
   deeper than the menu's **Most levels**. Both are checked under the lock on the menu, so
   two moves at once make no loop.
 - **An override outlives its entry.** When the site cannot change the entry, for example
@@ -281,20 +282,22 @@ settings:
 - **An entry may be registered twice**, as the page and the post of a form are, with another
   parent each time. Without an override it is drawn under both. What counts on the menu's
   page, and for what may go under what, is the place of its page. Moved, it is at the new
-  place only.
+  place only. When another entry is moved so that the second place would be under the entry
+  itself, that second place is not drawn.
 
 An override is exported and imported with its menu. An import refuses a file by name when
 an override in it is not of the shape above, an unknown key among them, and writes nothing
-of the set. It refuses the same way `settings` that are no map, and parents that lead round
-among the overrides of the file. It keeps an override of an entry this server does not have.
+of the set. It refuses the same way `settings` that are no map. It keeps an override of an
+entry this server does not have, and it keeps parents that lead round among the overrides of
+the file, with a warning: moves that were each in order can store such a round while a plugin
+was off, and a site's own export is always taken back.
 Since a menu's file holds all of the menu, importing one without overrides removes those of
 the site, and the import warns with how many it removed.
 
 A parent that leads round to the entry itself, or deeper than 16 levels, can still come from
-a statement, or from a file whose overrides only make a loop together with what the plugins
-register. It loses no entry: the last such parent by path is passed over until the rest is a
-tree, and what else that override says counts. Until it is taken away, which parent is passed
-over can change with the next move.
+a statement, from a file, or from a move made while a plugin was off. It loses no entry: the
+last such parent by path is passed over until the rest is a tree, and what else that override
+says counts. Until it is taken away, which parent is passed over can change with the next move.
 
 Each site says this for itself. On a hosted site the entries of `main` are not drawn at all
 ([Who draws a menu](#who-draws-a-menu)), so there only `account` has entries. The screens of

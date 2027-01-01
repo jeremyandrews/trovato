@@ -841,8 +841,8 @@ fn a_move_between_entries_of_one_title_is_listed() {
         }
         let html = editor.page(&format!("{MENUS}/main")).await;
         let under = row(&html, UNDER).expect("the entry's row");
-        let both = "Test main page The plugin says: Test main page";
-        assert!(under.contains(both), "{under}");
+        let both = format!("Test main page ({LAST}) The plugin says: Test main page ({PAGE})");
+        assert!(under.contains(&both), "{under}");
         let last = row(&html, PAGE).expect("the page's row");
         assert!(!last.contains("The plugin says"), "{last}");
     });
@@ -1403,6 +1403,46 @@ fn an_import_says_what_overrides_it_takes_away() {
     });
 }
 
+/// Moves that were each in order can store parents that lead round, when a plugin was off at
+/// one of them. The site's own export is still imported as it is, and the import says so.
+#[test]
+fn a_sites_own_export_is_imported_when_its_parents_lead_round() {
+    on_site(async {
+        let (_, editor) = editor().await;
+        saved(&say(&editor, "main", "/blog", &[("parent", LAST)]).await);
+        saved(&say(&editor, "main", LAST, &[("parent", "/")]).await);
+        let refused = say(&editor, "main", "/", &[("parent", "/blog")]).await;
+        assert!(refused.body.contains(LOOP), "{}", refused.body);
+
+        // Without the plugin of the one between them, nothing leads round.
+        let without: &'static TestApp = Box::leak(Box::new(server(&["trovato_blog"]).await));
+        let there = Browser {
+            host: editor.host.clone(),
+            cookies: editor.cookies.clone(),
+            on: without,
+        };
+        saved(&say(&there, "main", "/", &[("parent", "/blog")]).await);
+
+        // With it again they do. No entry is lost, and the export is taken back.
+        trovato_kernel::menu::clear_local_config_menus();
+        let drawn = header(&visitor()).await;
+        assert_eq!(drawn.len(), 3, "{drawn:?}");
+        let (stored, file) = (settings("main").await, export().await);
+        store("main", None).await;
+        let done = import(&file).await.expect("import the site's own export");
+        let told: Vec<&String> = done
+            .warnings
+            .iter()
+            .filter(|said| said.contains("lead round"))
+            .collect();
+        assert_eq!(told.len(), 1, "{:?}", done.warnings);
+        assert!(told[0].contains("menu 'main'"), "{told:?}");
+        assert_eq!(settings("main").await, stored);
+        assert_eq!(header(&visitor()).await, drawn);
+        assert_eq!(export().await, file, "byte for byte");
+    });
+}
+
 /// A file whose overrides are not what this release reads is refused by its name, and
 /// nothing of it is written.
 #[test]
@@ -1419,7 +1459,8 @@ fn a_file_with_a_wrong_override_is_refused() {
             ("{/blog: {parent: news}}", "parent"),
             ("{/blog: {parent: /blog}}", "parent"),
             ("{/blog: {shown: maybe}}", "/blog"),
-            ("{/blog: {parent: /a}, /a: {parent: /blog}}", "under itself"),
+            ("{/blog: {parent: 3}}", "/blog"),
+            ("{/blog: {title: \"a\\0b\"}}", "NUL"),
         ] {
             let file = format!("name: main\nlabel: Changed\nsettings:\n  overrides: {overrides}\n");
             let why = match import(&file).await {

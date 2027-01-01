@@ -80,7 +80,7 @@
                 <tr>
                     <th scope="row"><code>{{ entry.path }}</code></th>
                     <td>{{ entry.title }}</td>
-                    <td>{% if entry.parent %}<code>{{ entry.parent }}</code>{% else %}&mdash;{% endif %}</td>
+                    <td>{% if entry.under_another %}{{ t(s="Another entry") }}{% elif entry.parent %}<code>{{ entry.parent }}</code>{% else %}&mdash;{% endif %}</td>
                     <td>{{ entry.weight }}</td>
                     <td>{% if entry.menu %}<a href="/admin/structure/menus/{{ entry.menu }}#plugin-entries">{{ entry.menu }}</a>{% else %}&mdash;{% endif %}</td>
                     <td>{{ t(s="{plugin} (read-only)", plugin=entry.plugin) }}</td>

@@ -283,6 +283,8 @@ struct PluginEntry {
     title: String,
     plugin: String,
     parent: Option<String>,
+    /// Whether it is under an entry that is not to be named here; then `parent` is none.
+    under_another: bool,
     weight: i32,
     /// The menu on whose page it can be changed.
     menu: Option<&'static str>,
@@ -428,15 +430,20 @@ fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
     let mut entries: Vec<PluginEntry> = registry
         .by_path()
         .filter(|menu| entries::named_here(&menu.plugin))
-        .map(|menu| PluginEntry {
-            menu: [entries::MAIN, entries::ACCOUNT]
-                .into_iter()
-                .find(|name| entries::offered_at(registry, name, main, &menu.path).is_some()),
-            path: menu.path.clone(),
-            title: menu.title.clone(),
-            plugin: menu.plugin.clone(),
-            parent: menu.parent.clone(),
-            weight: menu.weight,
+        .map(|menu| {
+            let above = menu.parent.as_deref().and_then(|path| registry.get(path));
+            let under_another = above.is_some_and(|above| !entries::named_here(&above.plugin));
+            PluginEntry {
+                menu: [entries::MAIN, entries::ACCOUNT]
+                    .into_iter()
+                    .find(|name| entries::offered_at(registry, name, main, &menu.path).is_some()),
+                path: menu.path.clone(),
+                title: menu.title.clone(),
+                plugin: menu.plugin.clone(),
+                parent: menu.parent.clone().filter(|_| !under_another),
+                under_another,
+                weight: menu.weight,
+            }
         })
         .collect();
     entries.sort_by(|a, b| a.plugin.cmp(&b.plugin).then_with(|| a.path.cmp(&b.path)));
@@ -1123,9 +1130,9 @@ struct EntryRow<'a> {
     /// The plugin's title, when the site gave it another.
     plugin_title: Option<&'a str>,
     /// The title of the entry it is under, `None` at the top level.
-    parent: Option<&'a str>,
+    parent: Option<String>,
     /// Where the plugin has it, when the site moved it: `""` for the top level.
-    plugin_parent: Option<&'a str>,
+    plugin_parent: Option<String>,
     weight: i32,
     /// The plugin's weight, when the site gave it another.
     plugin_weight: Option<i32>,
@@ -1181,6 +1188,12 @@ fn entry_rows<'a>(menu: &str, entries: &'a [Entry<'_>], unlisted: &'a str) -> Ve
             let plugin_says = entry.plugin_says;
             let place = plugins_place(menu, entry);
             let parent = entry.parent.as_deref();
+            // Of a move between two entries of one title, the paths say which is which.
+            let alike = parent != place && parent.map(title) == place.map(title);
+            let title = |path: &str| match entries::listed(entries, path) {
+                Some(above) if alike => format!("{} ({path})", above.title),
+                _ => title(path).to_string(),
+            };
             EntryRow {
                 path: &plugin_says.path,
                 title: &entry.title,
@@ -1296,7 +1309,7 @@ fn override_fields(
             continue;
         }
         inside = (entry.plugin_says.path == editing.plugin_says.path).then_some(entry.depth);
-        if inside.is_none() {
+        if inside.is_none() && entries::takes_entries(&entry.plugin_says.path) {
             parents.push((
                 entry.plugin_says.path.clone(),
                 format!("{}{}", "— ".repeat(entry.depth), entry.title),

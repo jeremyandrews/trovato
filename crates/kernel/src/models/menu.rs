@@ -194,7 +194,8 @@ impl Menu {
     }
 
     /// Store the record. With `keep`, links deeper than it allows raise its
-    /// `max_depth`, and the answer says so, as it says what overrides are lost; without,
+    /// `max_depth`, and the answer says so, as it says how many overrides are lost and that
+    /// the parents they give lead round; without,
     /// links that deep are an error.
     async fn store(&self, pool: &PgPool, keep: bool) -> Result<Vec<String>> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
@@ -217,6 +218,13 @@ impl Menu {
             said.push(format!(
                 "menu '{}': the file leaves out {lost} of its overrides of plugin entries, so \
                  they are removed",
+                self.name
+            ));
+        }
+        if let Some(path) = entries::round(&self.settings).filter(|_| keep) {
+            said.push(format!(
+                "menu '{}': the parents its overrides give lead round, {path} among them, so not \
+                 all of them count",
                 self.name
             ));
         }
