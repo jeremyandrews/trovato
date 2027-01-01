@@ -339,10 +339,12 @@ stage and author, and the types of the groups it is in. The item access rule is 
 that in memory for each viewer (`content::link_pages`), so a page view costs no statement
 more. What the rule would need a statement for is answered with the text of the link:
 
-- a page in a group that only its members may see, for everybody but administrators. Which
-  groups somebody is a member of is not at hand;
-- a page in more than four groups, for who is signed in;
-- a page that is not published, on a site with a plugin that decides who may see an item;
+- a page in a group that is not open to every visitor and every member, for everybody but
+  administrators. Which groups somebody is a member of is not at hand;
+- a page in more than four groups, for people who are signed in;
+- on a site with a plugin that decides who may see an item (the blog plugin is one), a page
+  that is not published, and any page for people who see it by another permission than
+  `access content`;
 - a page that is not on Live.
 
 To show a translated title for such a link, translate the link itself.

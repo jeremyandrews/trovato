@@ -1359,8 +1359,7 @@ fn override_fields(
                 .title("Under")
                 .description(
                     "The entry of this menu it is under. Itself and what is under it are not \
-                     offered. Who may not open the entry it is under does not see it in the \
-                     menu either.",
+                     offered. People who may not open that entry do not see this one in the menu.",
                 )
                 .default_value(values.parent.clone())
                 .suffix(settings)
@@ -1747,8 +1746,8 @@ fn link_form(
             .title("Parent link")
             .description(
                 "The link this one nests under. A link cannot be placed below itself, so \
-                     its own descendants are not offered. Who may not open the link it nests \
-                     under does not see it in the menu either.",
+                     its own descendants are not offered. People who may not open that link do \
+                     not see this one in the menu.",
             )
             .default_value(values.parent_id.clone())
             .suffix(links.settings)

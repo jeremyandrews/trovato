@@ -193,7 +193,7 @@ msgstr ""
 msgid "A gather query lists content: what it draws from, how it is filtered and sorted, and how the results are shown."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1770
+#: crates/kernel/src/routes/admin_menu.rs:1769
 msgid "A hidden link is not shown, and neither are the links under it."
 msgstr ""
 
@@ -225,7 +225,7 @@ msgstr ""
 msgid "A link leads to a page or to a path, not to both."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1716
+#: crates/kernel/src/routes/admin_menu.rs:1715
 msgid "A link to a page follows the page when its address changes."
 msgstr ""
 
@@ -300,7 +300,7 @@ msgstr ""
 msgid "A passkey sign-in cannot be phished; an emailed recovery code can. Whichever recovery paths you leave on set the real strength of every account on this site. A high-assurance deployment should turn email recovery off and require saved codes or a plugin-provided method."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1734
+#: crates/kernel/src/routes/admin_menu.rs:1733
 msgid "A path of this site beginning with /, such as /about, or a whole address beginning with https://, http://, mailto: or tel:. A path that does not resolve is saved and returns 404 when followed, so check it."
 msgstr ""
 
@@ -472,7 +472,7 @@ msgid "A translation has words only. The menu, the parent link, the weight, wher
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:461
-#: crates/kernel/src/routes/admin_taxonomy.rs:353
+#: crates/kernel/src/routes/admin_taxonomy.rs:386
 msgid "A unique machine-readable name. Can only contain lowercase letters, numbers, and underscores."
 msgstr ""
 
@@ -3101,8 +3101,8 @@ msgstr ""
 #: crates/kernel/src/routes/admin_content_type.rs:490
 #: crates/kernel/src/routes/admin_menu.rs:741
 #: crates/kernel/src/routes/admin_stage.rs:264
-#: crates/kernel/src/routes/admin_taxonomy.rs:380
-#: crates/kernel/src/routes/admin_taxonomy.rs:1157
+#: crates/kernel/src/routes/admin_taxonomy.rs:426
+#: crates/kernel/src/routes/admin_taxonomy.rs:1224
 #: ...
 msgid "Description"
 msgstr ""
@@ -3982,7 +3982,7 @@ msgstr ""
 msgid "Find active calls for papers with deadlines, topics, and direct submission links. Get your talk accepted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1866
+#: crates/kernel/src/routes/admin_menu.rs:1865
 msgid "Find pages"
 msgstr ""
 
@@ -4314,8 +4314,8 @@ msgstr ""
 msgid "Hero"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1386
-#: crates/kernel/src/routes/admin_menu.rs:1769
+#: crates/kernel/src/routes/admin_menu.rs:1385
+#: crates/kernel/src/routes/admin_menu.rs:1768
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:125
 #: templates/admin/menu-links.html:159
@@ -4327,7 +4327,7 @@ msgstr ""
 msgid "Hidden with the entry above it"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1391
+#: crates/kernel/src/routes/admin_menu.rs:1390
 msgid "Hidden, what is under it is not shown either. The page it leads to stays as it is, and so does who may open it."
 msgstr ""
 
@@ -4343,7 +4343,7 @@ msgstr ""
 msgid "Hierarchy"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:387
+#: crates/kernel/src/routes/admin_taxonomy.rs:433
 msgid "Hierarchy type"
 msgstr ""
 
@@ -4784,7 +4784,7 @@ msgstr ""
 msgid "Items permanently deleted: {count}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1373
+#: crates/kernel/src/routes/admin_menu.rs:1372
 msgid "Its place among the entries beside it: a lower weight comes first. Blank is what the plugin says: {weight}."
 msgstr ""
 
@@ -5287,7 +5287,7 @@ msgstr ""
 msgid "Longest value, in characters"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1761
+#: crates/kernel/src/routes/admin_menu.rs:1760
 msgid "Lower sorts first among siblings. Ties break on title."
 msgstr ""
 
@@ -5295,7 +5295,8 @@ msgstr ""
 msgid "Lower sorts first in the listing."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:1178
+#: crates/kernel/src/routes/admin_taxonomy.rs:403
+#: crates/kernel/src/routes/admin_taxonomy.rs:1245
 msgid "Lower weights appear first in listings."
 msgstr ""
 
@@ -5319,7 +5320,7 @@ msgstr ""
 msgid "Lowercase letters, digits and underscores. It names the role for good and cannot be changed. Left empty, it is made from the label."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:1165
+#: crates/kernel/src/routes/admin_taxonomy.rs:1232
 msgid "Lowercase letters, digits, and hyphens (e.g. \"rust\", \"ai-data\"). Used in URL aliases. Leave empty if not needed."
 msgstr ""
 
@@ -5546,7 +5547,7 @@ msgstr ""
 msgid "Menu link title"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1590
+#: crates/kernel/src/routes/admin_menu.rs:1589
 #: crates/kernel/src/routes/item_form.rs:1854
 msgid "Menu settings"
 msgstr ""
@@ -5658,7 +5659,7 @@ msgstr ""
 msgid "Most levels"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1585
+#: crates/kernel/src/routes/admin_menu.rs:1584
 msgid "Most levels in this menu: {levels}."
 msgstr ""
 
@@ -5724,8 +5725,8 @@ msgstr ""
 #: crates/kernel/src/routes/admin_ai_profile.rs:617
 #: crates/kernel/src/routes/admin_content_type.rs:479
 #: crates/kernel/src/routes/admin_language.rs:325
-#: crates/kernel/src/routes/admin_taxonomy.rs:369
-#: crates/kernel/src/routes/admin_taxonomy.rs:1149
+#: crates/kernel/src/routes/admin_taxonomy.rs:415
+#: crates/kernel/src/routes/admin_taxonomy.rs:1216
 #: ...
 msgid "Name"
 msgstr ""
@@ -6860,7 +6861,7 @@ msgstr ""
 msgid "Owner: {owner}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1864
+#: crates/kernel/src/routes/admin_menu.rs:1863
 #: templates/admin/who-can.html:19
 msgid "Page"
 msgstr ""
@@ -6903,11 +6904,11 @@ msgstr ""
 msgid "Pager"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1657
+#: crates/kernel/src/routes/admin_menu.rs:1656
 msgid "Pages found"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1856
+#: crates/kernel/src/routes/admin_menu.rs:1855
 msgid "Pages found for “{typed}”: {count}. Type more of the title if the page you want is not here."
 msgstr ""
 
@@ -7031,7 +7032,7 @@ msgstr ""
 msgid "Parent is not a valid menu link."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1747
+#: crates/kernel/src/routes/admin_menu.rs:1746
 #: crates/kernel/src/routes/item_form.rs:1876
 #: templates/admin/menu-links.html:36
 msgid "Parent link"
@@ -7049,7 +7050,7 @@ msgstr ""
 msgid "Parent page item id (blank for top level)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:1202
+#: crates/kernel/src/routes/admin_taxonomy.rs:1269
 msgid "Parent tag"
 msgstr ""
 
@@ -7099,7 +7100,7 @@ msgstr ""
 msgid "Patch"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1733
+#: crates/kernel/src/routes/admin_menu.rs:1732
 #: crates/kernel/src/routes/admin_search.rs:370
 #: templates/admin/menu-links.html:99
 #: templates/admin/menu-links.html:144
@@ -7826,7 +7827,7 @@ msgstr ""
 msgid "Remember me"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1448
+#: crates/kernel/src/routes/admin_menu.rs:1447
 #: plugins/trovato_book/src/lib.rs:367
 #: plugins/trovato_groups/src/lib.rs:62
 #: templates/admin/ai-provider-form.html:18
@@ -8699,7 +8700,7 @@ msgstr ""
 msgid "Select a content type to create:"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:1203
+#: crates/kernel/src/routes/admin_taxonomy.rs:1270
 msgid "Select a parent tag to create a hierarchy."
 msgstr ""
 
@@ -8933,7 +8934,7 @@ msgstr ""
 msgid "Show as"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1390
+#: crates/kernel/src/routes/admin_menu.rs:1389
 msgid "Show in the menu"
 msgstr ""
 
@@ -8993,7 +8994,7 @@ msgstr ""
 msgid "Showing {from} to {to} of {total}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1385
+#: crates/kernel/src/routes/admin_menu.rs:1384
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:125
 msgid "Shown"
@@ -9740,7 +9741,7 @@ msgid "The endpoint is sent each event chosen here and no other."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_menu.rs:1360
-msgid "The entry of this menu it is under. Itself and what is under it are not offered. Who may not open the entry it is under does not see it in the menu either."
+msgid "The entry of this menu it is under. Itself and what is under it are not offered. People who may not open that entry do not see this one in the menu."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_network.rs:577
@@ -9795,7 +9796,7 @@ msgstr ""
 msgid "The human-readable URL (e.g., /about-us)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:370
+#: crates/kernel/src/routes/admin_taxonomy.rs:416
 msgid "The human-readable name of this category."
 msgstr ""
 
@@ -9831,12 +9832,12 @@ msgstr ""
 msgid "The last ten changes to the AI switch, newest first"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1842
+#: crates/kernel/src/routes/admin_menu.rs:1841
 msgid "The link leads to a page you may not see, at {address}. Type the beginning of another page's title to change that."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1748
-msgid "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered. Who may not open the link it nests under does not see it in the menu either."
+#: crates/kernel/src/routes/admin_menu.rs:1747
+msgid "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered. People who may not open that link do not see this one in the menu."
 msgstr ""
 
 #: templates/user/password_reset_request.html:19
@@ -10161,7 +10162,7 @@ msgstr ""
 msgid "The text served at /llms.txt, as plain text. Leave empty and /llms.txt answers 404."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1704
+#: crates/kernel/src/routes/admin_menu.rs:1703
 msgid "The text the link shows."
 msgstr ""
 
@@ -10697,7 +10698,7 @@ msgstr ""
 
 #: crates/kernel/src/content/translation_history.rs:122
 #: crates/kernel/src/routes/admin_menu.rs:1344
-#: crates/kernel/src/routes/admin_menu.rs:1703
+#: crates/kernel/src/routes/admin_menu.rs:1702
 #: crates/kernel/src/routes/admin_translation.rs:220
 #: plugins/trovato_groups/src/lib.rs:771
 #: ...
@@ -10840,7 +10841,7 @@ msgstr ""
 msgid "Topic slug (optional)"
 msgstr ""
 
-#: crates/kernel/src/routes/category.rs:739
+#: crates/kernel/src/routes/category.rs:751
 msgid "Topics"
 msgstr ""
 
@@ -11038,11 +11039,11 @@ msgstr ""
 msgid "Type boosts"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:2106
+#: crates/kernel/src/routes/admin_menu.rs:2105
 msgid "Type the beginning of the page's title first."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1849
+#: crates/kernel/src/routes/admin_menu.rs:1848
 msgid "Type the beginning of the page's title."
 msgstr ""
 
@@ -11070,7 +11071,7 @@ msgstr ""
 msgid "URL aliases"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:1164
+#: crates/kernel/src/routes/admin_taxonomy.rs:1231
 msgid "URL slug"
 msgstr ""
 
@@ -11272,7 +11273,7 @@ msgstr ""
 msgid "Use this theme"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1436
+#: crates/kernel/src/routes/admin_menu.rs:1435
 msgid "Use what the plugin says"
 msgstr ""
 
@@ -11447,8 +11448,8 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3769
 #: crates/kernel/src/routes/admin_language.rs:312
-#: crates/kernel/src/routes/admin_menu.rs:1372
-#: crates/kernel/src/routes/admin_menu.rs:1760
+#: crates/kernel/src/routes/admin_menu.rs:1371
+#: crates/kernel/src/routes/admin_menu.rs:1759
 #: crates/kernel/src/routes/admin_stage.rs:293
 #: ...
 msgid "Weight"
@@ -11679,7 +11680,7 @@ msgstr ""
 msgid "Where the page shows the tiles you placed in {first}. On a phone they are always in the main column."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1715
+#: crates/kernel/src/routes/admin_menu.rs:1714
 msgid "Where this link leads"
 msgstr ""
 
@@ -11687,7 +11688,7 @@ msgstr ""
 msgid "Whether a comment posted from now on is shown at once or waits in this list for approval. Comments already posted keep their status."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_taxonomy.rs:388
+#: crates/kernel/src/routes/admin_taxonomy.rs:434
 msgid "Whether tags can have parent tags."
 msgstr ""
 

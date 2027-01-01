@@ -25,12 +25,18 @@ group. They are shown the text of the link now. In a few cases the site cannot t
 asking the database, which no page does for its menus, and then people who may see the page
 are shown the text of the link as well:
 
-- a page in a group that only its members see, for everybody but administrators;
-- a page in more than four groups, for who is signed in;
-- a page that is not published, on a site with a plugin that decides who may see an item;
+- a page in a group that is not open to every visitor and every member, for everybody but
+  administrators;
+- a page in more than four groups, for people who are signed in;
+- on a site with a plugin that decides who may see an item (the blog plugin is one), a page
+  that is not published, and any page for people who see it by another permission than
+  `access content`;
 - a page that is not on Live, and a media item or another item that is no page.
 
-After the upgrade, this finds the links that may show other words than before:
+On a site whose visitors do not have `access content`, every link named after its page shows
+them its own text. The statement below does not list those links.
+
+After the upgrade, this finds the other links that may show other words than before:
 
 ```sql
 SELECT DISTINCT s.machine_name AS site, l.menu_name AS menu, l.title AS link,
@@ -38,7 +44,9 @@ SELECT DISTINCT s.machine_name AS site, l.menu_name AS menu, l.title AS link,
 FROM item l
 JOIN tenant s ON s.id = l.tenant_id
 JOIN item p ON p.tenant_id = l.tenant_id AND p.title = l.title AND p.kind <> 7
- AND (p.id::text = l.fields->'link'->>'target_item' OR EXISTS (
+ AND (p.id::text = l.fields->'link'->>'target_item'
+      OR regexp_replace(l.fields->'link'->>'uri', '[?#].*$', '') = '/item/' || p.id
+      OR EXISTS (
         SELECT 1 FROM url_alias a
         WHERE a.tenant_id = l.tenant_id AND a.source = '/item/' || p.id
           AND a.alias = regexp_replace(l.fields->'link'->>'uri', '[?#].*$', '')))
