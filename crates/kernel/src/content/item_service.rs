@@ -3858,6 +3858,11 @@ impl ItemService {
                 return Err(super::InvalidFieldValues(refused).into());
             }
         }
+        // Copied words too: the type may have changed since they were stored.
+        if !removes && held.original.kind == PROFILE_CODE {
+            let was = before.map_or(&held.fields, |b| &b.fields);
+            super::profile_kind::refuse_a_link_elsewhere(&definitions, Some(was), &fields)?;
+        }
         let now = write.at.unwrap_or_else(|| chrono::Utc::now().timestamp());
         let row = |created, changed| ItemTranslation {
             item_id: write.item_id,
@@ -8430,27 +8435,6 @@ impl ItemService {
         Some(refused.map(|(name, _)| name).collect())
     }
 
-    /// The fields of the profile `item` that are no link and hold a value shaped as a
-    /// link to an item, as of a field that was made again with another type. Nobody is
-    /// asked about the item, so they are as none.
-    async fn misplaced_links(&self, item: &Item) -> Vec<String> {
-        use crate::gather::item_links::names_an_item;
-        let held = item.fields.as_object().into_iter().flatten();
-        let mut odd: Vec<String> = held
-            .filter(|(_, value)| item.kind == PROFILE_CODE && names_an_item(value))
-            .map(|(name, _)| name.clone())
-            .collect();
-        if !odd.is_empty()
-            && let Some(types) = self.inner.content_types.get()
-            && let Ok(Some(profile)) = types.get_or_load(&item.item_type).await
-        {
-            let links: Vec<&str> =
-                crate::display::link_targets::link_fields(&profile.fields).collect();
-            odd.retain(|name| !links.contains(&name.as_str()));
-        }
-        odd
-    }
-
     /// Whether a list of translations, on this site or (`everywhere`) on any, may have one
     /// of a profile, so that who sees a profile's fields matters to it. Read only when a
     /// plugin may hide a field from `user`; without one nobody is asked anything.
@@ -9177,14 +9161,9 @@ impl ItemService {
         let decisions = self
             .field_access_decisions_of(user, item, field_names, operation)
             .await;
-        let none = match operation {
-            "view" => self.misplaced_links(item).await,
-            _ => Vec::new(),
-        };
         field_names
             .iter()
             .filter(|name| decisions.get(*name).copied().unwrap_or(false))
-            .filter(|name| !none.contains(name))
             .cloned()
             .collect()
     }
@@ -10218,12 +10197,6 @@ impl ItemService {
         for item in visible {
             if let Some(decisions) = by_id.get(&item.id) {
                 apply_field_decisions(&mut item.fields, decisions);
-            }
-            if operation == "view" {
-                let none = self.misplaced_links(item).await;
-                if let Some(fields) = item.fields.as_object_mut() {
-                    fields.retain(|name, _| !none.contains(name));
-                }
             }
         }
     }

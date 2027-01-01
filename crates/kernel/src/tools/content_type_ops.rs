@@ -595,6 +595,16 @@ fn field_access_set() -> Tool {
                         ));
                     }
                 }
+                // What the type's write would refuse, before a role is given anything.
+                let now = serde_json::json!({ "fields": fields });
+                let site = Some(crate::tenant_scope::write_tenant());
+                let mut conn = ctx.state.db().acquire().await.map_err(|e| internal(e.into()))?;
+                if let Some(left) = profile_kind::links_left(&mut conn, site, &now, &now)
+                    .await
+                    .map_err(internal)?
+                {
+                    return Err(ToolError::invalid("/rules", format!("{left}.")));
+                }
             }
 
             // The grants of every limited row come first: a field is limited

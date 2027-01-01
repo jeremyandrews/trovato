@@ -1337,14 +1337,11 @@ impl GatherQueryBuilder {
                     // but for a part of a link, which no longer says where it leads.
                     let expr = match &field.table_alias {
                         Some(alias) => self.unless_unread(alias, jsonb_path, expr),
-                        None => {
+                        None if jsonb_path.contains('.') => {
                             let name = super::access::governing_field(jsonb_path);
-                            let may = self.may_hold(table);
-                            let none = self.item_link_fields.misplaced(table, name, may);
-                            let part = jsonb_path.contains('.');
-                            let link = part.then(|| self.links_an_item(table, name)).flatten();
-                            Self::unless(none.into_iter().chain(link).reduce(SimpleExpr::or), expr)
+                            Self::unless(self.links_an_item(table, name), expr)
                         }
+                        None => expr,
                     };
                     query.expr_as(expr, Alias::new(field.result_key()));
                 } else if field.field_name == "title" && self.translation_applies_to(table) {
@@ -1563,12 +1560,6 @@ impl GatherQueryBuilder {
                 ..Default::default()
             },
         }
-    }
-
-    /// Whether a profile's `value` under `name` is as none
-    /// ([`super::item_links::ItemLinkFields::is_misplaced`]).
-    pub(crate) fn is_misplaced(&self, name: &str, value: &serde_json::Value) -> bool {
-        self.item_link_fields.is_misplaced(name, value)
     }
 
     /// Whether the profiles of the site `tenant` have the field `name`.

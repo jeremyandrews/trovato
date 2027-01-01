@@ -184,8 +184,11 @@ fn a_field_over_links_is_not_opened() {
         .fetch_one(&site.app.db)
         .await
         .unwrap();
-        let rules = json!({ "content_type": "profile", "rules": [
-            { "field": "field_two", "operation": "view", "anyone": false, "roles": [role] }] });
+        let rules = ["view", "edit"].map(|operation| {
+            json!({ "field": "field_two", "operation": operation, "anyone": false,
+                    "roles": [role] })
+        });
+        let rules = json!({ "content_type": "profile", "rules": rules });
         let by = trovato_kernel::tools::Principal::session(owner.id);
         let limit = trovato_kernel::tools::invoke(
             &site.app.state,
@@ -199,7 +202,7 @@ fn a_field_over_links_is_not_opened() {
         assert!(refused.to_string().contains(LEFT), "{refused}");
         let granted: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM role_permissions WHERE role_id = $1 \
-             AND permission LIKE 'view field profile %'",
+             AND permission LIKE '% field profile %'",
         )
         .bind(role)
         .fetch_one(&site.app.db)

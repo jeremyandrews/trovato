@@ -24,7 +24,7 @@ use crate::content::profile_kind::{is_the_kernels, original_profile_that};
 
 /// The jsonpath of a link to an item, alone or in a list: what
 /// [`crate::content::field_value::link_target`] takes for one.
-pub(super) const TO_AN_ITEM: &str = "lax $.target_item";
+pub(crate) const TO_AN_ITEM: &str = "lax $.target_item";
 
 /// The `Link` fields of the types of comments and of profiles a gather reads.
 #[derive(Debug, Clone, Default)]
@@ -92,26 +92,6 @@ impl ItemLinkFields {
             COMMENT_CODE => self.comments.get(&item.item_type),
             _ => item.holds_a_profile().then_some(&self.profiles),
         }
-    }
-
-    /// Whether `name` is no `Link` of a profile and `value` is a link to an item all the
-    /// same, as of a field that was made again with another type: nobody is asked about
-    /// the item, so it is as none.
-    pub(crate) fn is_misplaced(&self, name: &str, value: &serde_json::Value) -> bool {
-        names_an_item(value) && !self.profiles.iter().any(|f| f == name)
-    }
-
-    /// [`Self::is_misplaced`] of the field `name` of a row of `table` in a statement, for
-    /// what it selects: an index of the field is not read there.
-    pub(crate) fn misplaced(&self, table: &str, name: &str, may: MayHold) -> Option<SimpleExpr> {
-        let asks = may.profiles || may.translations;
-        let safe = is_safe_identifier(table) && is_safe_identifier(name);
-        if !asks || !safe || self.profiles.iter().any(|f| f == name) {
-            return None;
-        }
-        let profile = Expr::col((Alias::new(table), Alias::new("kind"))).eq(PROFILE_CODE);
-        let of_one = profile.or(original_profile_that(table, |_| Expr::val(true).into()));
-        Some(holds_one(table, name).and(of_one))
     }
 
     /// Whether the profiles of the site `tenant` have the field `name`.

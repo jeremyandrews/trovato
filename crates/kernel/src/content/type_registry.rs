@@ -1751,10 +1751,20 @@ impl ContentTypeRegistry {
             .await?
             .with_context(|| format!("content type '{type_name}' not found"))?;
         if opened.row.kind == crate::content::kind::PROFILE_KIND {
-            crate::content::profile_kind::refuse_changing_own_fields(&opened.row.settings, &patch)
-                .map_err(|e| CreateContentTypeError::InvalidRules {
-                    problem: format!("{e}."),
-                })?;
+            use crate::content::profile_kind;
+            let stored = &opened.row.settings;
+            let refused = |e: anyhow::Error| CreateContentTypeError::InvalidRules {
+                problem: format!("{e}."),
+            };
+            profile_kind::refuse_changing_own_fields(stored, &patch).map_err(refused)?;
+            if let Err(e) =
+                profile_kind::refuse_links_left(&mut tx, opened.site, stored, &patch).await
+            {
+                return Err(match e.is::<profile_kind::LinksLeft>() {
+                    true => refused(e).into(),
+                    false => e,
+                });
+            }
         }
         let target = WriteTarget::of(&opened);
         let patch_sql = format!(

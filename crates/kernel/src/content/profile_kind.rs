@@ -491,10 +491,11 @@ pub(crate) fn refuse_changing_own_fields(
             );
         }
     }
-    for name in NOTIFICATION_FIELDS {
-        let Some(held) = of(&stored, name) else {
+    for held in &stored {
+        let name = held["field_name"].as_str().unwrap_or_default();
+        if !is_the_kernels(name) {
             continue;
-        };
+        }
         let kept = of(&incoming, name).is_some_and(|now| {
             now["field_type"] == held["field_type"]
                 && now["cardinality"].as_i64().unwrap_or(1) == 1
@@ -509,6 +510,177 @@ pub(crate) fn refuse_changing_own_fields(
         }
     }
     Ok(())
+}
+
+/// The refusal of a profile type with a field that would show links people entered in
+/// another field of its name ([`links_left`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinksLeft {
+    /// The field's name.
+    pub(crate) field: String,
+}
+
+impl std::fmt::Display for LinksLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Field '{}': People's profiles still hold links under this name. Give the field \
+             another name",
+            self.field
+        )
+    }
+}
+
+impl std::error::Error for LinksLeft {}
+
+/// The fields that `incoming`, settings of the profile type, has and that are no `Link`,
+/// of those that could show what was entered in a link of the name: each that `stored`
+/// has not, or has with another type, and each that is open to more than the person. With
+/// each, whether it is one of the first.
+fn no_links(stored: &serde_json::Value, incoming: &serde_json::Value) -> Vec<(String, bool)> {
+    let fields =
+        |settings: &serde_json::Value| settings["fields"].as_array().cloned().unwrap_or_default();
+    let stored = fields(stored);
+    let mut found = Vec::new();
+    for field in fields(incoming) {
+        let held = stored
+            .iter()
+            .find(|f| f["field_name"] == field["field_name"]);
+        let another = held.is_none_or(|held| held["field_type"] != field["field_type"]);
+        let open = Visibility::of(&field["settings"]) != Visibility::Private;
+        if field["field_type"] != "Link"
+            && (another || open)
+            && let Some(name) = field["field_name"].as_str()
+        {
+            found.push((name.to_string(), another));
+        }
+    }
+    found
+}
+
+/// The profiles `p` of the site `$1`, or, when that is null, of every site without a
+/// profile type of its own, which reads the shared one.
+const OF_THE_TYPE: &str = "p.kind = 4 AND CASE WHEN $1::uuid IS NULL \
+     THEN NOT EXISTS (SELECT 1 FROM site_item_type s WHERE s.tenant_id = p.tenant_id \
+                      AND s.type = p.type) \
+     ELSE p.tenant_id = $1 END";
+
+/// Why the type of the profiles of `site` (the shared one for `None`) may not have the
+/// fields of `incoming` instead of those of `stored`: the first field that is no `Link`
+/// under whose name a profile, a translation of one or what a stage holds of either has a
+/// link to an item. Who may open the item is asked of a `Link` alone, so any other field
+/// would tell everybody who sees it of the item.
+///
+/// # Errors
+///
+/// A failed read.
+pub(crate) async fn links_left(
+    conn: &mut PgConnection,
+    site: Option<Uuid>,
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<Option<LinksLeft>> {
+    let names: Vec<String> = no_links(stored, incoming)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "WITH held AS ( \
+             SELECT p.id, p.fields FROM item p WHERE {OF_THE_TYPE} \
+             UNION ALL \
+             SELECT t.id, t.fields FROM item p JOIN item t ON t.host_id = p.id AND t.kind = 8 \
+             WHERE {OF_THE_TYPE}), \
+         every AS ( \
+             SELECT fields FROM held \
+             UNION ALL \
+             SELECT r.fields FROM held h JOIN stage_item_revision s ON s.item_id = h.id \
+                 JOIN item_revision r ON r.id = s.revision_id) \
+         SELECT n.name FROM unnest($2::text[]) WITH ORDINALITY AS n(name, place) \
+         WHERE EXISTS (SELECT 1 FROM every e \
+                       WHERE COALESCE(jsonb_path_exists(e.fields -> n.name, $3::jsonpath), FALSE)) \
+         ORDER BY n.place LIMIT 1"
+    );
+    let name: Option<String> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(site)
+        .bind(names)
+        .bind(crate::gather::item_links::TO_AN_ITEM)
+        .fetch_optional(conn)
+        .await
+        .context("failed to look for links in the profiles")?;
+    Ok(name.map(|field| LinksLeft { field }))
+}
+
+/// Refuse the write of the profile type of `site` that [`links_left`] tells of, in the
+/// transaction of `conn`, which holds the type's row.
+///
+/// A field that is new, or of another type, first locks every profile of the type: a save
+/// of one, and of a translation of one, holds the profile's row until it ends. One that
+/// is under way is waited for, and what it wrote is found here. One that comes later waits
+/// for this write, and is then held to the type as written ([`refuse_a_link_elsewhere`]).
+/// So does an import that drops a field (`type_import::refuse_dropping_held`), in the same
+/// order: the type, then its items.
+///
+/// # Errors
+///
+/// [`LinksLeft`], or a failed statement.
+pub(crate) async fn refuse_links_left(
+    conn: &mut PgConnection,
+    site: Option<Uuid>,
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<()> {
+    if no_links(stored, incoming)
+        .iter()
+        .any(|(_, another)| *another)
+    {
+        let sql = format!("SELECT p.id FROM item p WHERE {OF_THE_TYPE} ORDER BY p.id FOR UPDATE");
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(site)
+            .execute(&mut *conn)
+            .await
+            .context("failed to hold the profiles")?;
+    }
+    match links_left(conn, site, stored, incoming).await? {
+        Some(left) => Err(left.into()),
+        None => Ok(()),
+    }
+}
+
+/// Refuse `fields`, which a write gives a profile or a translation of one in place of
+/// `was`, when one that is no `Link` of `definitions` would have a link to an item it has
+/// not already. Asked in the write's transaction, of the type as it is there.
+///
+/// # Errors
+///
+/// The refusal, as of any value a field cannot have.
+pub(crate) fn refuse_a_link_elsewhere(
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    was: Option<&serde_json::Value>,
+    fields: &serde_json::Value,
+) -> Result<()> {
+    use super::field_values::{FieldValueError, InvalidFieldValues};
+    let odd: Vec<FieldValueError> = definitions
+        .iter()
+        .filter(|d| !matches!(d.field_type, trovato_sdk::types::FieldType::Link))
+        .filter(|d| {
+            let of = |fields: &serde_json::Value| fields.get(&d.field_name).cloned();
+            let now = of(fields);
+            now.as_ref()
+                .is_some_and(crate::gather::item_links::names_an_item)
+                && was.and_then(of) != now
+        })
+        .map(|d| {
+            let why = format!("{} cannot hold a link to an item of the site.", d.label);
+            FieldValueError::on_field(&d.field_name, why)
+        })
+        .collect();
+    if odd.is_empty() {
+        return Ok(());
+    }
+    Err(InvalidFieldValues(odd).into())
 }
 
 /// Why a write of a profile was refused.

@@ -4057,15 +4057,6 @@ impl GatherService {
                 }
             }
         }
-        // What a profile holds that is as none to everybody.
-        let whole = whole_fields_keys.iter().map(String::as_str);
-        let whole: Vec<&str> = whole.chain(is_star.then_some("fields")).collect();
-        for ((row, item), decided) in page.rows.iter().zip(&page.items).zip(&mut decisions) {
-            let held = whole.iter().filter(|_| item.holds_a_profile());
-            let held = held.filter_map(|key| row.get(*key)?.as_object()).flatten();
-            let none = held.filter(|(name, value)| builder.is_misplaced(name, value));
-            decided.extend(none.map(|(name, _)| (name.clone(), false)));
-        }
 
         // The search vector is the words of every field in one column, which no
         // decision about one of them can take apart.
