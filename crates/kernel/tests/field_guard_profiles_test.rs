@@ -17,10 +17,9 @@ mod guarded_profiles;
 use axum::body::Body;
 use axum::http::{Request, header};
 use common::{TestApp, run_test};
-use field_guard_site::{OPEN, PRIVATE, SECRET, Site, visitor};
+use field_guard_site::{OPEN, PRIVATE, SECRET, Site, break_guard, holds_no_field, page, visitor};
 use guarded_profiles::{
-    Guard, TOWN, break_guard, guard_is, guard_traps_at_z, holds_no_field, page, person,
-    profile_site, profile_site_on,
+    Guard, TOWN, guard_is, guard_traps_at_z, person, profile_site, profile_site_on,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;

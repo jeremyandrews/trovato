@@ -7,25 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::common::{self, TestApp};
-use super::field_guard_site::{OPEN, PRIVATE, SECRET, Site, get};
-
-/// Break the guard's module, as a bad copy of a release does.
-pub fn break_guard(site: &Site) {
-    std::fs::write(site.guard_file("wasm"), "not a module").unwrap();
-}
-
-/// The body of a page, which must be `200`.
-pub async fn page(app: &TestApp, path: &str, cookies: &str) -> String {
-    let (status, body) = get(app, path, cookies).await;
-    assert_eq!(status, 200, "{path}: {body}");
-    body
-}
-
-/// `text` gives neither the guarded field nor the unguarded one.
-pub fn holds_no_field(what: &str, text: &str) {
-    assert!(!text.contains(SECRET), "{what} gives the field: {text}");
-    assert!(!text.contains(OPEN), "{what} gives a field: {text}");
-}
+use super::field_guard_site::{OPEN, PRIVATE, SECRET, Site, break_guard};
 
 /// The site's own field of a profile, open to everybody, of which the guard says
 /// nothing. [`PRIVATE`] is one of a profile as well, open too, which the guard denies.
@@ -59,6 +41,12 @@ pub async fn profile_site_on(label: &str, redis: Option<String>) -> (Site, TestA
         }
     }))
     .await;
+    open_profiles(&app).await;
+    (site, app)
+}
+
+/// Give the profiles of a site that runs the fields of [`profile_site`], open to everybody.
+pub async fn open_profiles(app: &TestApp) {
     let types = app.state.content_types();
     for (name, kind) in [(TOWN, "text"), (PRIVATE, "text"), (FLAG, "boolean")] {
         types
@@ -80,7 +68,6 @@ pub async fn profile_site_on(label: &str, redis: Option<String>) -> (Site, TestA
     .await
     .unwrap();
     app.state.permissions().invalidate_all();
-    (site, app)
 }
 
 /// Make the guard of `site` be as `guard` says: a server that runs goes on for one that

@@ -14,8 +14,9 @@ mod field_guard_site;
 mod guarded_profiles;
 
 use common::{TestApp, run_test};
-use field_guard_site::{OPEN, PRIVATE, PUBLIC, SECRET, Site, TYPE, visitor};
-use guarded_profiles::{TOWN, break_guard, holds_no_field, page, person, profile_site};
+use field_guard_site::{OPEN, PRIVATE, PUBLIC, SECRET, Site, TYPE};
+use field_guard_site::{break_guard, holds_no_field, page, visitor};
+use guarded_profiles::{TOWN, open_profiles, person};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -38,8 +39,7 @@ struct Mixed {
 
 /// The site of these tests, which has comments.
 async fn mixed_site(label: &str) -> (Site, TestApp) {
-    let (site, app) = profile_site(label).await;
-    drop(app);
+    let site = Site::guarded(label).await;
     let comments = "trovato_comments";
     let idle = field_guard_site::manifest(comments, "", "");
     site.write(comments, &idle, r#"(module (memory (export "memory") 1))"#);
@@ -52,6 +52,7 @@ async fn mixed_site(label: &str) -> (Site, TestApp) {
     .await
     .unwrap();
     let app = Box::pin(site.start()).await;
+    open_profiles(&app).await;
     (site, app)
 }
 

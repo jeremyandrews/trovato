@@ -16,10 +16,10 @@ mod people_forms;
 use axum::body::Body;
 use axum::http::{Request, header};
 use common::{TestApp, run_test};
-use field_guard_site::{OPEN, PRIVATE, SECRET};
+use field_guard_site::{OPEN, PRIVATE, SECRET, holds_no_field, page};
 use guarded_profiles::{
-    FLAG, Guard, PROFILE_FORM, PROFILE_PAGE, TOWN, guard_is, guard_traps_at_z, holds_no_field,
-    page, person, profile_site, stored,
+    FLAG, Guard, PROFILE_FORM, PROFILE_PAGE, TOWN, guard_is, guard_traps_at_z, person,
+    profile_site, stored,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -348,14 +348,16 @@ fn a_guard_that_fails_during_the_save_keeps_nobody_from_their_account() {
         let meanwhile = async {
             let hangs = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks held JOIN pg_locks waits \
+                     ON waits.transactionid = held.transactionid AND NOT waits.granted \
+                     WHERE held.pid = $1 AND held.granted)",
                 )
                 .bind(held_by)
                 .fetch_one(site.pool())
                 .await
                 .unwrap();
-                if waiting > 0 {
+                if waiting {
                     break;
                 }
                 assert!(std::time::Instant::now() < hangs, "nobody waits");
