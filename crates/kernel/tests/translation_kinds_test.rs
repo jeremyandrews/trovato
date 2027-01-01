@@ -437,7 +437,7 @@ async fn kinds(app: &'static TestApp) -> Vec<Kind> {
             told: true,
             deletes: Vec::new(),
             under: "/admin/structure/menus".to_string(),
-            edited_at: format!("/admin/structure/menus/{menu}"),
+            edited_at: format!("/admin/structure/menus/{menu}/{orchard}/edit"),
         },
     ]
 }
@@ -640,6 +640,7 @@ fn each_kind_leads_to_its_translations() {
         let tab = |item: Uuid| format!("href=\"{}\"", languages(item));
 
         let (page, photo, hours) = (of("content"), of("media"), of("tile"));
+        let orchard = of("menu link");
         let mut edits = page.edits.clone();
         edits.push("access administration pages".to_string());
         let translator = Browser::holding(app, &borrowed(&edits)).await;
@@ -711,6 +712,16 @@ fn each_kind_leads_to_its_translations() {
         ] {
             let html = builder.page(&path).await;
             assert!(html.contains(&tab(hours.item)), "tile: {path}");
+        }
+
+        // Menu links: the form and the page of the menu.
+        let menus = Browser::holding(app, &borrowed(&orchard.edits)).await;
+        let menu = orchard
+            .edited_at
+            .trim_end_matches(&format!("/{}/edit", orchard.item));
+        for path in [orchard.edited_at.as_str(), menu] {
+            let html = menus.page(path).await;
+            assert!(html.contains(&tab(orchard.item)), "menu link: {path}");
         }
     });
 }
@@ -1136,7 +1147,8 @@ fn saving_one_field_of_a_tile_type_makes_no_choice_for_the_others() {
 }
 
 /// A menu made of link items shows the Italian text of a link, keeps its place,
-/// and shows no draft. No page draws one yet (`menu::item_links`).
+/// and shows no draft. The menus of a page are
+/// `menu_translation_test`'s; this is the reading of one menu by itself (`menu::item_links`).
 #[test]
 fn a_menu_of_links_is_drawn_in_the_pages_language() {
     run_test(async {

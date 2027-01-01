@@ -226,7 +226,9 @@ pub(crate) fn translation_refusal(
         | Refused::Denied
         | Refused::Title
         | Refused::LongTitle
-        | Refused::Fields => {
+        | Refused::Fields
+        | Refused::UnstorableTitle
+        | Refused::UnstorableFields => {
             format!("item_translation of item {item_id} into '{language}': {refused}")
         }
     }
@@ -240,8 +242,8 @@ pub(crate) fn translation_refusal(
 /// carry two keys in one name.
 ///
 /// The item it translates must already exist. Config import applies entity types
-/// in dependency order and this one comes after `item`, so a set that ships an
-/// item and its translations together imports in one pass.
+/// in dependency order and this one comes after `item`, `tile` and `menu_link`, so a set
+/// that ships an item and its translations together imports in one pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigItemTranslation {
     /// The item being translated.

@@ -15,11 +15,12 @@ use uuid::Uuid;
 
 use crate::content::comment_fields::COMMENT_TYPE_SETTING;
 use crate::content::comment_kind::COMMENT_TYPE;
-use crate::content::kind::COMMENT_KIND;
+use crate::content::kind::{COMMENT_KIND, PROFILE_TYPE};
 use crate::content::media::is_system_field;
+use crate::content::profile_kind::Visibility;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
-use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
+use crate::content::{AddFieldError, CreateContentTypeError, media_field, profile_kind, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::{SearchSwitches, weights};
 use crate::services::image_style;
@@ -919,6 +920,16 @@ async fn render_content_type_form(
             },
         )
     };
+    if editing == Some(PROFILE_TYPE) {
+        for fieldset in form.elements.values_mut() {
+            for name in [
+                crate::content::moderation::SETTING,
+                crate::content::moderation::WORKFLOW_SETTING,
+            ] {
+                fieldset.children.remove(name);
+            }
+        }
+    }
     if let (Some(rules), Some(mut def)) =
         (rules, editing.and_then(|t| state.content_types().get(t)))
     {
@@ -1020,6 +1031,13 @@ fn is_comment_type(state: &AppState, type_name: &str) -> bool {
 /// to define, so no screen edits or removes it.
 fn is_comments_own(state: &AppState, type_name: &str, field_name: &str) -> bool {
     crate::content::comment_fields::OWN.contains(&field_name) && is_comment_type(state, type_name)
+}
+
+/// Whether the type does not let the field go: one the kernel keeps on every comment, or
+/// in every profile (`profile_kind::refuse_changing_own_fields`).
+fn is_kept(state: &AppState, type_name: &str, field_name: &str) -> bool {
+    is_comments_own(state, type_name, field_name)
+        || (type_name == PROFILE_TYPE && profile_kind::is_the_kernels(field_name))
 }
 
 /// What the add page is asked for.
@@ -1396,7 +1414,14 @@ async fn edit_content_type_submit(
     ));
     if !of_comments {
         errors.extend(comment_type_error(&state, &form));
-        errors.extend(workflow_errors(&state, &form).await);
+        if type_name != PROFILE_TYPE {
+            errors.extend(workflow_errors(&state, &form).await);
+        } else if form.switch(crate::content::moderation::SETTING) {
+            // The form has no such box, so there is no element to say it beside.
+            errors.push(ValidationError::form(
+                crate::content::profile_kind::NOT_MODERATED,
+            ));
+        }
     }
 
     let form_state = match admin_form::check(
@@ -1607,7 +1632,7 @@ async fn restore_type_submit(
         Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
-    let output = match super::web_tool::run(
+    match super::web_tool::run(
         &state,
         user.id,
         content_type_ops::CONTENT_TYPE_RESTORE,
@@ -1615,20 +1640,15 @@ async fn restore_type_submit(
     )
     .await
     {
-        Ok(output) => output,
+        Ok(_) => {}
         Err(error @ crate::tools::ToolError::Internal) => {
             return super::web_tool::failure(&error, "The content type could not be put back.");
         }
         Err(error) => {
             return super::web_tool::refusal(&error, "You cannot put this content type back.");
         }
-    };
-    admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
-        return render_server_error(
-            "The content type was put back, but the search index could not be rebuilt.",
-        );
     }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
     super::flash::set(
         &session,
         super::flash::Level::Status,
@@ -1686,10 +1706,12 @@ fn field_add_form(
     // The built in kinds, then each kind an enabled plugin declares, as
     // `plugin:<kind>`, labelled with the kind's label and its plugin.
     let mut type_options = options(FIELD_TYPE_OPTIONS);
-    // Comments hold no files and no page layouts.
-    if of_comments {
+    // Comments hold no files and no page layouts, and a profile no media
+    // (`profile_kind::refuse_changing_own_fields`).
+    if of_comments || type_name == PROFILE_TYPE {
         type_options.retain(|(kind, _)| kind != "media");
-    } else if page_builder_enabled {
+    }
+    if page_builder_enabled && !of_comments {
         type_options.push(("page_builder".into(), "Page layout (page builder)".into()));
     }
     type_options.extend(plugin_kinds.iter().map(|k| {
@@ -1698,6 +1720,20 @@ fn field_add_form(
             format!("{} ({})", k.kind.label, k.plugin),
         )
     }));
+    let mut machine_name = FormElement::textfield()
+        .title("Machine name")
+        .default_value(values.name.clone())
+        .required()
+        .attribute("pattern", "[a-z][a-z0-9_]*")
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .weight(1);
+    if type_name == PROFILE_TYPE {
+        machine_name = machine_name.description(
+            "If a deleted field had this name, what people entered there comes back with it, \
+             and becomes visible to everybody you show the field to.",
+        );
+    }
     crate::form::Form::new(field_add_form_id(type_name))
         .action(format!("/admin/structure/types/{type_name}/fields/add"))
         .element(
@@ -1711,17 +1747,7 @@ fn field_add_form(
                 .attribute("data-machine-name-max", "32")
                 .weight(0),
         )
-        .element(
-            "name",
-            FormElement::textfield()
-                .title("Machine name")
-                .default_value(values.name.clone())
-                .required()
-                .attribute("pattern", "[a-z][a-z0-9_]*")
-                .attribute("spellcheck", "false")
-                .attribute("autocapitalize", "none")
-                .weight(1),
-        )
+        .element("name", machine_name)
         .element(
             "field_type",
             FormElement::select(type_options)
@@ -1794,6 +1820,13 @@ async fn render_field_list(
     context.insert("content_type", &content_type);
     context.insert("fields", &content_type.fields);
     context.insert("of_comments", &of_comments);
+    let kept: Vec<&str> = content_type
+        .fields
+        .iter()
+        .map(|f| f.field_name.as_str())
+        .filter(|name| is_kept(state, type_name, name))
+        .collect();
+    context.insert("kept_fields", &kept);
     field_index_context(
         state,
         &content_type.machine_name,
@@ -1801,6 +1834,14 @@ async fn render_field_list(
         &mut context,
     )
     .await;
+    if content_type.machine_name == PROFILE_TYPE {
+        let seen: std::collections::HashMap<&str, &str> = content_type
+            .fields
+            .iter()
+            .map(|f| (f.field_name.as_str(), seen_by(Visibility::of(&f.settings))))
+            .collect();
+        context.insert("visibility", &seen);
+    }
     context.insert("add_field_form", &form_html);
     context.insert(
         "path",
@@ -1940,6 +1981,7 @@ async fn add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
+            | AddFieldError::Refused { .. }
             | AddFieldError::UnknownCategory { .. }
             | AddFieldError::NameNotForComments { .. }
             | AddFieldError::TypeNotForComments { .. }),
@@ -2172,6 +2214,8 @@ struct FieldEditValues {
     translatable: bool,
     /// The translations a refused choice would hide a value of.
     held: Option<HeldValues>,
+    /// Who sees a field of a profile, as chosen; read for no other type.
+    visibility: Option<String>,
 }
 
 /// The translations that hold a value of the field which the choice asked for
@@ -2425,6 +2469,7 @@ impl ConstraintValues {
 }
 
 /// The settings of a Media field as its edit form shows them.
+#[derive(Clone)]
 struct MediaSettings {
     /// The media types it takes, none for every type.
     types: Vec<String>,
@@ -2728,6 +2773,44 @@ fn constraint_fieldset(
     any.then_some(set)
 }
 
+/// Who sees a profile field of `visibility`, as the field screens say it.
+fn seen_by(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "Everybody who may see the profile",
+        Visibility::Members => "People who are signed in",
+        Visibility::Private => "Only the person and who administers accounts",
+    }
+}
+
+/// The part of the edit form of a profile's field that says who sees it: a choice, or
+/// the fact for a field of the kernel's own.
+fn visibility_element(
+    field_name: &str,
+    held: Option<&str>,
+    text: &super::admin_nav::AdminText,
+) -> FormElement {
+    if !profile_kind::is_told_on_a_page(field_name) {
+        return FormElement::markup(format!(
+            r#"<p class="field-visibility"><strong>{}</strong> {}</p>"#,
+            text.html("Who sees this:", &[]),
+            text.html(seen_by(Visibility::Private), &[]),
+        ));
+    }
+    let options = Visibility::ALL
+        .into_iter()
+        .map(|v| (v.as_str().to_string(), seen_by(v).to_string()))
+        .collect();
+    FormElement::radio(options)
+        .title("Who sees this")
+        .description(
+            "The person and who administers accounts always see it. Everybody else sees it on \
+             the profile, in listings and through the API only when this says so. If you let \
+             more people see it, what people have already entered becomes visible to them too.",
+        )
+        .default_value(held.unwrap_or(Visibility::Private.as_str()))
+        .required()
+}
+
 /// The field edit form of `field` of `type_name`, showing `values`.
 fn field_edit_form(
     type_name: &str,
@@ -2756,6 +2839,13 @@ fn field_edit_form(
             "field_facts",
             FormElement::markup(field_facts_markup(text, field)).weight(1),
         );
+    if type_name == PROFILE_TYPE {
+        let held = values.visibility.as_deref();
+        form = form.element(
+            profile_kind::VISIBILITY,
+            visibility_element(&field.field_name, held, text).weight(2),
+        );
+    }
     if let Some(category) = &values.category {
         form = form.element(
             "category",
@@ -2998,6 +3088,7 @@ async fn render_field_edit(
         translated: Part::of(field),
         translatable: !is_comment_type(state, type_name),
         held: None,
+        visibility: Some(Visibility::of(&field.settings).as_str().to_string()),
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -3248,6 +3339,35 @@ async fn edit_field_submit(
             }
         }
     };
+    // Who sees a field of a profile. A post that leaves it out changes nothing.
+    let visibility = posted
+        .get(profile_kind::VISIBILITY)
+        .filter(|_| type_name == PROFILE_TYPE)
+        .map(str::to_string);
+    if let Some(chosen) = &visibility
+        && Visibility::parse(chosen).is_none()
+    {
+        errors.push(ValidationError::field(
+            profile_kind::VISIBILITY,
+            "Choose who sees this field.",
+        ));
+    }
+    if type_name == PROFILE_TYPE {
+        let mut next = field.settings.clone();
+        if let Some(constraints) = &constraints {
+            next["constraints"] = constraints.clone();
+        }
+        if let Some(chosen) = &visibility {
+            next[profile_kind::VISIBILITY] = chosen.as_str().into();
+        }
+        if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+            errors.push(ValidationError::field(
+                profile_kind::VISIBILITY,
+                profile_kind::UNIQUE_AND_CLOSED,
+            ));
+        }
+    }
+
     // What readers would no longer be shown is named first, and hidden only
     // when the person says so.
     let mut held = None;
@@ -3278,39 +3398,43 @@ async fn edit_field_submit(
         }
     }
 
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
-        {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                let values = FieldEditValues {
-                    label,
-                    required,
-                    cardinality,
-                    category,
-                    filterable,
-                    allowed_values: is_list_field.then_some(allowed_values_input),
-                    default_zone: is_datetime_field.then(|| default_zone_input.clone()),
-                    editor,
-                    constraints: constraint_values,
-                    media,
-                    translated,
-                    translatable: !is_comment_type(&state, &type_name),
-                    held,
-                };
-                return render_field_edit(
-                    &state,
-                    &session,
-                    &user,
-                    &type_name,
-                    &field_name,
-                    Some(values),
-                    &errors,
-                )
-                .await;
-            }
-            Err(Err(response)) => return response,
-        };
+    let checked =
+        admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await;
+    // What was typed, for the form shown again.
+    let typed = FieldEditValues {
+        label: label.clone(),
+        required,
+        cardinality,
+        category: category.clone(),
+        filterable,
+        allowed_values: is_list_field.then_some(allowed_values_input),
+        default_zone: is_datetime_field.then(|| default_zone_input.clone()),
+        editor: editor.clone(),
+        constraints: constraint_values,
+        media: media.clone(),
+        translated,
+        translatable: !is_comment_type(&state, &type_name),
+        held,
+        visibility: visibility
+            .clone()
+            .or_else(|| Some(Visibility::of(&field.settings).as_str().to_string())),
+    };
+    let form_state = match checked {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            return render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    };
 
     // The whole edit is one write: a refused part changes nothing.
     let filterable_setting = [(
@@ -3371,6 +3495,11 @@ async fn edit_field_submit(
                 media.style.into()
             },
         ));
+    }
+    if let Some(chosen) = visibility.as_deref().and_then(Visibility::parse)
+        && chosen != Visibility::of(&field.settings)
+    {
+        settings_changes.push((profile_kind::VISIBILITY, chosen.as_str().into()));
     }
     if translated != Part::of(field) {
         settings_changes.push((translation::SETTING, part_setting(field, translated)));
@@ -3436,6 +3565,20 @@ async fn edit_field_submit(
                 }
             }
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
+        }
+        // What the type itself refuses, such as a change of one of the kernel's own
+        // fields of a profile.
+        Err(AddFieldError::Refused { problem }) => {
+            render_field_edit(
+                &state,
+                &session,
+                &user,
+                &type_name,
+                &field_name,
+                Some(typed),
+                &[ValidationError::form(problem)],
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to update field");
@@ -3560,7 +3703,7 @@ async fn delete_field_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    if is_comments_own(&state, &type_name, &field_name) {
+    if is_kept(&state, &type_name, &field_name) {
         return render_not_found();
     }
     let Some(content_type) = state.content_types().get(&type_name) else {
@@ -3593,6 +3736,7 @@ async fn delete_field_form(
     let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
     context.insert("limited", &(limits.view || limits.edit));
     context.insert("of_comments", &is_comment_type(&state, &type_name));
+    context.insert("of_profiles", &(type_name == PROFILE_TYPE));
     context.insert("form", &form_html);
     context.insert("path", &path);
     render_admin_template(&state, &viewer, "admin/field-delete.html", context).await
@@ -3612,7 +3756,7 @@ async fn delete_field_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    if is_comments_own(&state, &type_name, &field_name) {
+    if is_kept(&state, &type_name, &field_name) {
         return render_not_found();
     }
 
@@ -3851,6 +3995,25 @@ impl SearchPageForms {
     }
 }
 
+/// [`require_type_admin`] for a page on how the items of `type_name` are searched, which
+/// a comment type has none of: a comment is found by all it says alike, and as its
+/// item, whose type has the switch and the boost. Nor have the site's profiles: no profile
+/// is searched.
+async fn require_search_admin(
+    state: &AppState,
+    session: &Session,
+    type_name: &str,
+) -> Result<crate::models::User, axum::response::Response> {
+    if type_name == PROFILE_TYPE {
+        return Err(render_not_found());
+    }
+    let user = require_type_admin(state, session, Some(type_name)).await?;
+    if is_comment_type(state, type_name) {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 /// Manage search field configuration for a content type.
 ///
 /// GET /admin/structure/types/{type}/search
@@ -3859,7 +4022,7 @@ async fn manage_search_config(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4001,7 +4164,7 @@ async fn save_search_switches(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -4088,7 +4251,7 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4177,7 +4340,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4242,7 +4405,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4306,7 +4469,7 @@ async fn restore_search_weights_form(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4373,7 +4536,7 @@ async fn restore_search_weights_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4427,7 +4590,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_search_admin(&state, &session, &type_name).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4570,6 +4733,7 @@ pub(crate) async fn handle_ajax_add_field(
             e @ (AddFieldError::DuplicateFieldName { .. }
             | AddFieldError::UnknownFieldType { .. }
             | AddFieldError::CategoryRequired
+            | AddFieldError::Refused { .. }
             | AddFieldError::UnknownCategory { .. }
             | AddFieldError::NameNotForComments { .. }
             | AddFieldError::TypeNotForComments { .. }),
@@ -4616,12 +4780,19 @@ pub(crate) async fn handle_ajax_add_field(
     } else {
         "new".to_string()
     };
+    // A profile's new field is the person's own until somebody opens it.
+    let seen = if type_name == PROFILE_TYPE {
+        let words = tr(seen_by(Visibility::Private), "");
+        format!("<td>{}</td>", html_escape(&words))
+    } else {
+        String::new()
+    };
     let row_html = format!(
         r#"<tr data-field="{name_esc}">
             <th scope="row"><span id="row-{key}">{label_esc}</span></th>
             <td><code>{name_esc}</code></td>
             <td>{type_esc}</td>
-            <td>{no}</td>
+            <td>{no}</td>{seen}
             <td class="field-index" data-field-index="none">{not_indexed}</td>
             <td class="operations">
                 <a id="act-edit-{key}" aria-labelledby="act-edit-{key} row-{key}" href="/admin/structure/types/{ct_esc}/fields/{name_esc}/edit">{edit}</a>

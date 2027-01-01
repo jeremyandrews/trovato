@@ -1227,12 +1227,29 @@ impl ViewerFacts {
 impl ItemFacts {
     /// The item facts of `item`.
     pub fn of(item: &crate::models::Item) -> Self {
+        Self::stored(
+            item.id,
+            item.item_type.clone(),
+            item.author_id,
+            item.is_published(),
+            item.kind,
+        )
+    }
+
+    /// The item facts of a row that was read in part: those every item has.
+    pub(crate) fn stored(
+        id: Uuid,
+        item_type: String,
+        author_id: Uuid,
+        published: bool,
+        kind: i16,
+    ) -> Self {
         Self {
-            id: item.id,
-            item_type: item.item_type.clone(),
-            author_id: item.author_id,
-            published: item.is_published(),
-            kind: item.kind,
+            id,
+            item_type,
+            author_id,
+            published,
+            kind,
             used_by_viewable: false,
             host_viewable: false,
             tag_owned: false,

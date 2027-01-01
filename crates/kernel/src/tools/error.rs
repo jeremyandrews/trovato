@@ -43,6 +43,9 @@ pub enum ToolError {
     /// The write policy turned the call into a stored proposal (B419b).
     #[error("a person must apply this change")]
     ProposalRequired,
+    /// It took longer than it may, or cannot be done just now: another call may be.
+    #[error("{message}")]
+    Unavailable { message: String },
     /// Something failed that the caller can do nothing about.
     #[error("internal error")]
     Internal,
@@ -97,6 +100,7 @@ impl ToolError {
             Self::Conflict { .. } => "conflict",
             Self::RateLimited { .. } => "rate_limited",
             Self::ProposalRequired => "proposal_required",
+            Self::Unavailable { .. } => "unavailable",
             Self::Internal => "internal",
         }
     }
@@ -123,6 +127,7 @@ impl ToolError {
             Self::Forbidden { .. } | Self::OutOfScope => StatusCode::FORBIDDEN,
             Self::Conflict { .. } | Self::ProposalRequired => StatusCode::CONFLICT,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

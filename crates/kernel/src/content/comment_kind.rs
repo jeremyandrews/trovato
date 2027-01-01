@@ -26,7 +26,9 @@
 //! get one key, and a reply to a comment being deleted either finds its parent
 //! gone or is in the range the delete takes. Every such write takes the two
 //! locks in this order, after the row of the account that writes
-//! (`hold_writer`) and before any comment's own row. The erasure of an
+//! (`hold_writer`) and before any comment's own row. With the row of a comment the
+//! database holds its type too (`comment_type_held`), which a change of the type waits
+//! for, before it touches a row (`ItemType::wait_for_comments`). The erasure of an
 //! account does the same for every item it commented on
 //! (`hold_hosts_of_author`).
 //!
@@ -2377,7 +2379,7 @@ impl ItemService {
             // Nobody may see what is held under the name of no field, which says
             // nothing of who may write it.
             let names: Vec<String> = added.keys().cloned().collect();
-            for name in self.undeclared_on_a_comment(&item.item_type, &names).await {
+            for name in self.undeclared_on(&item.item_type, &names).await {
                 added.remove(&name);
             }
             self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])

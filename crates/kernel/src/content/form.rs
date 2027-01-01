@@ -141,7 +141,9 @@ pub struct MediaWidget {
     /// The upload; `None` for a person who may not create media.
     pub upload: Option<MediaUploadInput>,
     /// The address the form posts to, for its buttons to come back to the field.
-    pub action: String,
+    /// `None` on a form that reads neither a search nor an upload: the field is then
+    /// the select alone.
+    pub action: Option<String>,
 }
 
 /// The upload of a [`MediaWidget`].
@@ -513,6 +515,16 @@ impl FormBuilder {
     /// The elements of the type's fields, each weighted by its place in the
     /// type, showing the values of `stored`, an item's fields.
     pub fn build_fields(&self, stored: Option<&serde_json::Value>) -> Vec<(String, FormElement)> {
+        self.build_fields_from(stored, 0)
+    }
+
+    /// [`Self::build_fields`], the first of weight `first`: for a form that has controls
+    /// of its own before them.
+    pub(crate) fn build_fields_from(
+        &self,
+        stored: Option<&serde_json::Value>,
+        first: i32,
+    ) -> Vec<(String, FormElement)> {
         let mut built = Vec::new();
         // A field this viewer may not see is not rendered, value included.
         for (index, field) in self.content_type.fields.iter().enumerate() {
@@ -523,7 +535,7 @@ impl FormBuilder {
                 continue;
             }
             let value = stored.and_then(|s| s.get(&field.field_name));
-            let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
+            let weight = first + i32::try_from(index).unwrap_or(i32::MAX - 1000 - first);
             let elements = self.field_elements(field, value, mode, weight);
             match field.visible_when_condition() {
                 None => built.extend(elements),
@@ -693,6 +705,12 @@ impl FormBuilder {
         let Some(media) = self.media.get(name).filter(|_| mode == FieldMode::Editable) else {
             return (name.clone(), select.weight(weight));
         };
+        let Some(action) = &media.action else {
+            if let Some(help) = media.help {
+                select = select.description(help);
+            }
+            return (name.clone(), select.weight(weight));
+        };
         // An upload answers a required field as well as a choice does, so the
         // browser may not ask for the choice; the server asks for either.
         select.required = false;
@@ -702,7 +720,7 @@ impl FormBuilder {
         if let Some(help) = media.help {
             select = select.description(help);
         }
-        let back = format!("{}#{}", media.action, media_parts::group(name));
+        let back = format!("{action}#{}", media_parts::group(name));
         // A search changes nothing, so it asks for no valid form.
         let button = |label: &str, part: &str| {
             FormElement::submit(label)
@@ -1589,10 +1607,6 @@ mod tests {
         );
     }
 
-    /// A `RecordReference` widget's placeholder shows a human label, resolved
-    /// by the route and handed to the builder — never the raw target type
-    /// machine name — and falls back to a plain "Search..." when the target's
-    /// label was not supplied (B190).
     /// With no script the empty place a form shows is the one way to another value, so
     /// one follows the last value typed. An empty one that was posted is not added to,
     /// and a value past a limit lowered meanwhile is there for its author to see.
@@ -1633,6 +1647,10 @@ mod tests {
         }
     }
 
+    /// A `RecordReference` widget's placeholder shows a human label, resolved
+    /// by the route and handed to the builder — never the raw target type
+    /// machine name — and falls back to a plain "Search..." when the target's
+    /// label was not supplied (B190).
     #[test]
     fn a_record_reference_placeholder_shows_a_human_label() {
         let ct = ContentTypeDefinition {

@@ -5,9 +5,13 @@ field into the site's other languages. A visitor reading in a language sees the
 translated fields, and the original wherever a field has no translation. Titles
 in menus and breadcrumbs, and the rows of a gather, are translated the same way.
 
-Media items and tiles are translated too, on the same screen: a picture's name and
-alternative text, a tile's title and text. **Translate** is a tab on the form of the
-item, and a link beside it in **Content**, **Media** and **Tiles**.
+Media items, tiles and menu links are translated too, on the same screen: a picture's name
+and alternative text, a tile's title and text, the text of a link. **Translate** is a tab
+on the form of the item, and a link beside it in **Content**, **Media**, **Tiles** and on
+the page of a menu.
+
+A menu link that is not translated shows the translated title of its page when its text is
+the page's own title, to people who may see the page. Otherwise it shows its original text.
 
 **On by default:** yes. The default applies only when a site first discovers
 the plugin; turn it on or off at **Plugins** (`/admin/plugins`) or with
@@ -23,12 +27,12 @@ There are no settings. The languages you can translate into are the ones at
 
 - `/admin/content/<id>/translate`: the item's translations, one row per
   language, with a link to translate into each. The address is the same for a media
-  item or a tile, whose screens are under **Media** and **Tiles**.
+  item, a tile or a menu link, whose screens are under **Media**, **Tiles** and **Menus**.
 - `/admin/content/<id>/translate/<lang>`: one box per text field of the item's
   content type and for the title of each link, with its original under it. A box
   left empty is not translated, so the page keeps the original there. The form names
   what is the same in every language: a file, a price, a tile's region, weight and
-  visibility. Change those on the original. **Save
+  visibility, a link's address, parent, weight and menu. Change those on the original. **Save
   translation** saves it, and keeps what was saved before as a version. **Remove
   the Italian translation**, or whichever language it is, takes the language off the
   site and keeps its words: the form still shows them, and saving it brings the

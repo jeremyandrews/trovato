@@ -1093,6 +1093,8 @@ async fn show_menu(
     context.insert("menu", &menu);
     context.insert("rows", &rows);
     context.insert("path", &action);
+    // Who may change the links may translate them, those of plugins too.
+    context.insert("translates", &super::translation_home::offered(&state));
     let overrides = entries::overrides_in(&menu.settings);
     let (registry, main) = (state.menu_registry(), MainHasEntries::on(&state));
     let listed = entries::entries_of(registry, &menu.name, main, &overrides);
@@ -1357,7 +1359,7 @@ fn override_fields(
                 .title("Under")
                 .description(
                     "The entry of this menu it is under. Itself and what is under it are not \
-                     offered.",
+                     offered. People who may not open that entry do not see this one in the menu.",
                 )
                 .default_value(values.parent.clone())
                 .suffix(settings)
@@ -1744,7 +1746,8 @@ fn link_form(
             .title("Parent link")
             .description(
                 "The link this one nests under. A link cannot be placed below itself, so \
-                     its own descendants are not offered.",
+                     its own descendants are not offered. People who may not open that link do \
+                     not see this one in the menu.",
             )
             .default_value(values.parent_id.clone())
             .suffix(links.settings)
@@ -1870,8 +1873,16 @@ async fn render_form(
     let mut form = link_form(&action, editing, parents, values, found, search_url, links);
     let mut media = FormMedia::default();
     if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
-        let fields =
-            item_form::field_builder(state, session, &viewer, &added, item, posted, None, &action);
+        let fields = item_form::field_builder(
+            state,
+            session,
+            &viewer,
+            &added,
+            item,
+            posted,
+            None,
+            Some(action.as_str()),
+        );
         match fields.await {
             Ok((builder, listed)) => {
                 media = listed;
@@ -1906,6 +1917,15 @@ async fn render_form(
     context.insert("editing", &link_id.is_some());
     context.insert("form", &form_html);
     context.insert("path", &action);
+    if let Some(item) = item
+        && let Some(translations) = super::translation_home::link(state, &viewer, item).await
+    {
+        let tabs = serde_json::json!([
+            { "title": "Edit", "path": &action, "active": true },
+            { "title": "Translate", "path": translations, "active": false, "of": &item.title },
+        ]);
+        context.insert("local_tasks", &tabs);
+    }
 
     render_admin_template(state, &viewer, "admin/menu-link-form.html", context).await
 }

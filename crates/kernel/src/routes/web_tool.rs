@@ -277,6 +277,9 @@ pub fn refusal(error: &ToolError, message: &str) -> Response {
             "Too many requests.",
         )
         .into_response(),
+        ToolError::Unavailable { message } => {
+            super::helpers::error_page(axum::http::StatusCode::SERVICE_UNAVAILABLE, message)
+        }
         ToolError::ProposalRequired | ToolError::Internal => {
             super::helpers::render_server_error("The change could not be saved.")
         }

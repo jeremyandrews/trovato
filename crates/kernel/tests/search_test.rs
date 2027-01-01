@@ -35,6 +35,7 @@ fn test_search_results_serde() {
         offset: 0,
         limit: 10,
         no_terms: false,
+        types: None,
     };
 
     let json = serde_json::to_string(&results).unwrap();
@@ -97,6 +98,7 @@ fn test_empty_search_results() {
         offset: 0,
         limit: 10,
         no_terms: false,
+        types: None,
     };
 
     assert!(results.results.is_empty());
@@ -114,6 +116,7 @@ fn test_pagination_values() {
         offset: 20,
         limit: 10,
         no_terms: false,
+        types: None,
     };
 
     // Page 3 (offset 20, limit 10)

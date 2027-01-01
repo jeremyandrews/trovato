@@ -1243,7 +1243,7 @@ async fn add_content_submit(
 /// the form can fix: a write gate ([`crate::content::WriteDenied`]) or the
 /// field value check ([`crate::content::InvalidFieldValues`]), each value's
 /// error beside its field. `None` for any other failure.
-fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>> {
+pub(crate) fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>> {
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
     }
@@ -1269,6 +1269,11 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
     }
     if let Some(held) = e.downcast_ref::<crate::content::profile_kind::AccountHeld>() {
         return Some(vec![crate::form::ValidationError::form(held.to_string())]);
+    }
+    if e.is::<crate::models::item::MovedSinceRead>() {
+        return Some(vec![crate::form::ValidationError::form(
+            "Somebody else saved this at the same time. Please try again.",
+        )]);
     }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {

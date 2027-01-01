@@ -1602,6 +1602,13 @@ fn describe_conflict(
                     format!("Skip keeps {quoted} on Live and the deletion on this stage."),
                     format!("Overwrite deletes {quoted}, losing {edit}."),
                 ),
+                // Only the undo of the publish that made the link asks this.
+                MENU_LINK => (
+                    format!("Skip keeps the Live {quoted}."),
+                    format!(
+                        "Overwrite deletes the Live {quoted} with its translations as they are now."
+                    ),
+                ),
                 _ => (
                     format!("Skip keeps the Live {quoted}."),
                     format!("Overwrite replaces the Live change made on {when}."),

@@ -34,3 +34,7 @@ site has weights of its own for that type, and asks before it does anything.
 
 **What site search includes**, at the top of the same page, takes a whole type
 out of search, or its comments only.
+
+A search finds a post by its own words and by those of its comments together. A post
+that has all the words itself comes before one whose comments help. Comment types have no
+search page: what people write in comments counts the same everywhere.

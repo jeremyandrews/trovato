@@ -3,7 +3,8 @@
 {#
   An account page (`routes::user_profile`): `/user`, `/user/{id}` and
   `/users/{name}`. Context: `account` (`id`, `name`, `member_for`, `created`,
-  `blocked`), `own` (whether the viewer is this account), `edit_url` (the edit
+  `blocked`), `profile` (the fields of the profile the viewer is shown, as its
+  `full` lens draws them; absent when there is none), `own` (whether the viewer is this account), `edit_url` (the edit
   form for its owner or a user administrator, else none), `view_url`.
 #}
 
@@ -24,6 +25,13 @@
 
     {% if account.blocked %}
     <p class="message message--warning">{{ t(s="This account is blocked.") }}</p>
+    {% endif %}
+
+    {% if profile %}
+    <section class="user-profile__fields">
+        {# SAFE: the display plan's own HTML (`display::load::render`), each value escaped or through its text format. #}
+        {{ profile | safe }}
+    </section>
     {% endif %}
 
     <section class="user-profile__history">
