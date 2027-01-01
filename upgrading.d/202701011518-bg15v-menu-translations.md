@@ -30,7 +30,7 @@ are shown the text of the link as well:
 - a page in a group that is not open to every visitor and every member, for everybody but
   administrators;
 - a page in more than four groups, for people who are signed in;
-- on a site with a plugin that decides who may see an item (the blog plugin is one), a page
+- on a site with a plugin that decides who may see an item (`trovato_blog` is one), a page
   that is not published, and any page for people who see it by another permission than
   `access content`;
 - a page that is not on Live, and a media item or another item that is no page.
