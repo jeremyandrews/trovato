@@ -25,6 +25,10 @@ own in another directory and list it in `PLUGINS_DIR`. It only has to be readabl
 A command that writes a file you name (`trovato export`, `trovato config export`)
 needs a directory this user can write, for example one in `/tmp`.
 
+A file you mount or `docker cp` into the container for a command to read (`trovato
+import`) has to be readable by this user, and so does its directory. Run
+`chmod a+r FILE`, or for a file that has to stay private `chown 10001 FILE`.
+
 ## A new volume
 
 Docker gives a new named volume the owner of the directory it is mounted on. So

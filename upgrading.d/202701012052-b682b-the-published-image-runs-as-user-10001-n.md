@@ -40,6 +40,9 @@ USER root
 USER 10001:10001
 ```
 
+**A file you mount for a command to read,** such as one for `trovato import`, has to be
+readable by user 10001.
+
 **`docker-compose.yml`** publishes PostgreSQL and Redis on `127.0.0.1` only. To open
 one to your network again, set a password of your own, then in `.env`:
 

@@ -52,7 +52,8 @@ curl -s --resolve rudere.trovato.site:3100:127.0.0.1 http://rudere.trovato.site:
 
 A file a command reads (an import, a config directory) must be inside the
 container: `docker cp <path> trovato-hosted-trovato-1:/tmp/<name>` first, or
-pipe it to `./trovato import -`.
+pipe it to `./trovato import -`. A copied file keeps its mode, and user 10001 has to be
+able to read it.
 
 ## The lock
 
