@@ -644,6 +644,7 @@ fn b83c_the_search_settings_forms_are_pipeline_forms() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, PIPELINE_SEARCH_TYPE).await;
+        common::forget_vector_jobs_on_exit(&app.db, PIPELINE_SEARCH_TYPE);
         let cookies = common::owned_login(app, "b83csearch", true).await.1;
         let path = format!("/admin/structure/types/{PIPELINE_SEARCH_TYPE}/search");
         let (cookies, html) = page(app, &cookies, &path).await;

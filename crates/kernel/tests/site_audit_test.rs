@@ -1295,6 +1295,7 @@ fn a_sites_search_weights_and_lenses_are_in_its_trail() {
                 .await
                 .expect("remove the test's type");
         });
+        common::forget_vector_jobs_on_exit(&app.db, &name);
         let text = json!({ "fields": [{
             "field_name": "words", "field_type": { "Text": { "max_length": null } },
             "label": "Words", "required": false, "cardinality": 1, "settings": {},
