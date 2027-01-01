@@ -497,7 +497,7 @@ pub(crate) fn refuse_changing_own_fields(
             continue;
         }
         let kept = of(&incoming, name).is_some_and(|now| {
-            now["field_type"] == held["field_type"]
+            field_type(&now) == field_type(held)
                 && now["cardinality"].as_i64().unwrap_or(1) == 1
                 && Visibility::of(&now["settings"]) == Visibility::of(&held["settings"])
                 && holds_to(name, &now["settings"])
@@ -533,6 +533,15 @@ impl std::fmt::Display for LinksLeft {
 
 impl std::error::Error for LinksLeft {}
 
+/// The type of `field` of an item type's settings, which may write `Link` or
+/// `{"Link": null}`, in the one spelling the kernel writes.
+fn field_type(field: &serde_json::Value) -> serde_json::Value {
+    let written = &field["field_type"];
+    serde_json::from_value::<trovato_sdk::types::FieldType>(written.clone())
+        .and_then(serde_json::to_value)
+        .unwrap_or_else(|_| written.clone())
+}
+
 /// The fields that `incoming`, settings of the profile type, has and that are no `Link`,
 /// of those that could show what was entered in a link of the name: each that `stored`
 /// has not, or has with another type, and each that is open to more than the person. With
@@ -546,9 +555,9 @@ fn no_links(stored: &serde_json::Value, incoming: &serde_json::Value) -> Vec<(St
         let held = stored
             .iter()
             .find(|f| f["field_name"] == field["field_name"]);
-        let another = held.is_none_or(|held| held["field_type"] != field["field_type"]);
+        let another = held.is_none_or(|held| field_type(held) != field_type(&field));
         let open = Visibility::of(&field["settings"]) != Visibility::Private;
-        if field["field_type"] != "Link"
+        if field_type(&field) != "Link"
             && (another || open)
             && let Some(name) = field["field_name"].as_str()
         {
@@ -1073,6 +1082,24 @@ pub(crate) fn refuse_making(kind: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    /// A file may write a type either way, and a link is a link in both.
+    #[test]
+    fn a_link_is_one_in_either_spelling() {
+        let of = |kind: Value| {
+            json!({"fields": [{"field_name": "site", "field_type": kind,
+                               "settings": {"visibility": "public"}}]})
+        };
+        let (short, long) = (of(json!("Link")), of(json!({"Link": null})));
+        assert!(no_links(&short, &long).is_empty());
+        assert!(no_links(&json!({}), &long).is_empty());
+        let text = of(json!({"TextLong": null}));
+        assert_eq!(no_links(&long, &text), [("site".to_string(), true)]);
+        assert_eq!(
+            no_links(&of(json!("TextLong")), &text),
+            [("site".to_string(), false)]
+        );
+    }
 
     #[test]
     fn a_profiles_fields_are_its_owners_and_who_administers_accounts() {
