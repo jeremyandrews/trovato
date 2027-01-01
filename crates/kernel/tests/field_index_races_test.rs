@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The upkeep of field indexes beside other sessions: servers that reconcile at once, and
-//! statistics that go while others read. They need no items, so each has an empty database;
-//! what the indexes answer is in `field_index_test`.
+//! statistics that go while others read, and builds beside a large menu import. Each test has
+//! a database of its own, with no items but the links an import brings; what the indexes
+//! answer is in `field_index_test`.
 //!
 //! Requires Postgres.
 
@@ -314,6 +315,18 @@ impl Site {
         tokio::spawn(async move { field_index::drain(&pool).await })
     }
 
+    /// Whether a build has come to where it asks for its turn, and has not had it: the
+    /// copy is filled, when it is of a field, and it has changed nothing yet.
+    async fn build_waits_its_turn(&self) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item_field_index WHERE state = 'building' \
+             AND phase = 'waiting' AND (filled OR kind IN ('type', 'created')))",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
     /// Whether some session of this database holds the lock `of`.
     async fn held(&self, of: &str) -> bool {
         sqlx::query_scalar(AssertSqlSafe(format!(
@@ -423,5 +436,16 @@ async fn an_import_of_many_links_tells_the_planner() {
         "no build starts before the import ends"
     );
     let build = site.build();
+    for _ in 0..600 {
+        if site.build_waits_its_turn().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // It asks twice a second. A build that took no turn would go on at once.
+    for _ in 0..30 {
+        assert!(site.build_waits_its_turn().await, "it waits for the import");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     import.finish(&site, build).await;
 }

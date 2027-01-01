@@ -637,7 +637,8 @@ pub(crate) const MANY: usize = 1_000;
 
 /// Tell the planner of the `stored` links of a set, when they are many, for the
 /// statements that follow: it plans for the few there were before otherwise. Not
-/// while a field index is built: the build may be waiting for this transaction.
+/// while another session holds the lock for index changes on `item`: a build that holds
+/// it may be waiting for this transaction.
 pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
     if stored >= MANY
         && !field_index::analyze_in_transaction(conn)
@@ -646,7 +647,7 @@ pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()
     {
         tracing::debug!(
             stored,
-            "a field index is being built: the links are not counted"
+            "the lock for index changes on item is held: the links are not counted"
         );
     }
     Ok(())

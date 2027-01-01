@@ -705,7 +705,7 @@ const DDL_TRY_LOCK_SQL: &str = concat!("SELECT pg_try_advisory_lock", ddl_lock!(
 const DDL_UNLOCK_SQL: &str = concat!("SELECT pg_advisory_unlock", ddl_lock!());
 
 /// `ANALYZE item` inside the caller's transaction, unless an index or statistics change
-/// on `item` is at work. Returns whether it ran.
+/// on `item`, or another such `ANALYZE`, is at work. Returns whether it ran.
 ///
 /// It asks for the changes' lock once and never waits: the change that holds it may be a
 /// `CREATE INDEX CONCURRENTLY` that waits for this very transaction. Once it has the lock,
@@ -714,7 +714,7 @@ pub(crate) async fn analyze_in_transaction(conn: &mut sqlx::PgConnection) -> Res
     let free: bool = sqlx::query_scalar(concat!("SELECT pg_try_advisory_xact_lock", ddl_lock!()))
         .fetch_one(&mut *conn)
         .await
-        .context("asking whether a field index is being built")?;
+        .context("asking for the lock for index changes on item")?;
     if free {
         sqlx::query("ANALYZE item")
             .execute(conn)
