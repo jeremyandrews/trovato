@@ -82,6 +82,7 @@
             if (addBtn.disabled) return;
             if (allowedTypes.length === 1) {
                 addSectionDOM(allowedTypes[0], {}, nextWeight());
+                touched = true;
                 sync();
                 updateAddButton();
             } else {
@@ -117,6 +118,7 @@
                 btn.addEventListener('click', function () {
                     addSectionDOM(typeName, {}, nextWeight());
                     closeDropdown();
+                    touched = true;
                     sync();
                     updateAddButton();
                 });
@@ -191,6 +193,7 @@
                 var prev = section.previousElementSibling;
                 if (prev) {
                     sectionsEl.insertBefore(section, prev);
+                    touched = true;
                     sync();
                 }
             });
@@ -200,6 +203,7 @@
                 var next = section.nextElementSibling;
                 if (next) {
                     sectionsEl.insertBefore(section, next.nextSibling);
+                    touched = true;
                     sync();
                 }
             });
@@ -208,6 +212,7 @@
             header.querySelector('.compound-section-editor__remove').addEventListener('click', function () {
                 if (confirm('Remove this section?')) {
                     section.remove();
+                    touched = true;
                     sync();
                     updateAddButton();
                 }
@@ -270,10 +275,12 @@
                     if (e.clientY < midY) {
                         // Only move if not already in position (avoids excessive reflows)
                         if (section.previousElementSibling !== dragging) {
+                            touched = true;
                             sectionsEl.insertBefore(dragging, section);
                         }
                     } else {
                         if (section.nextElementSibling !== dragging) {
+                            touched = true;
                             sectionsEl.insertBefore(dragging, section.nextSibling);
                         }
                     }
@@ -411,6 +418,9 @@
         var given = hiddenInput.value;
         var saidOfGiven = isReadable(given) ? serialised() : null;
         var written = null;
+        // Whether a section was added, removed or moved here. Two may say the same and
+        // differ in what the page does not show, so from then on the value is written.
+        var touched = false;
 
         function isReadable(value) {
             try {
@@ -425,7 +435,7 @@
         // and one that a script wrote into the input itself stays too.
         function sync() {
             var now = serialised();
-            if (now !== saidOfGiven) {
+            if (touched || now !== saidOfGiven) {
                 hiddenInput.value = written = now;
             } else if (hiddenInput.value === written) {
                 hiddenInput.value = given;
