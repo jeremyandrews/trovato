@@ -1180,3 +1180,68 @@ fn a_limited_field_says_who_sees_it_at_most() {
         }
     });
 }
+
+/// A group of controls, of a list of boxes and of a field of several values, names in one
+/// attribute who sees it and what is wrong with it, each of them once.
+#[test]
+fn a_refused_group_says_who_sees_it_beside_its_error() {
+    run_test(async {
+        let site = ProfileSite::new("pfgroup").await;
+        for (name, kind, settings) in [
+            (
+                "field_days",
+                "List",
+                json!({ "allowed_values": [{ "key": "mon", "label": "Monday" }] }),
+            ),
+            ("field_runs", "Integer", json!({})),
+        ] {
+            let mut settings = settings;
+            settings["visibility"] = json!("private");
+
+            site.add_field(name, "private").await;
+            let now = json!({ "field_type": kind, "cardinality": -1, "settings": settings });
+            site.redefine(name, now).await;
+        }
+        let ada = site.person("pfgroup").await;
+        site.tell(&ada, json!({ "field_days": ["mon"], "field_runs": [3] }))
+            .await;
+        let group = |html: &str, name: &str| -> Vec<String> {
+            let form = common::form_in(html, FORM).expect("the profile form");
+            let named = format!(r#"aria-labelledby="label-{name}""#);
+            let mut tags = form.split('<').filter(|tag| tag.starts_with("div"));
+            let tag = tags
+                .find(|tag| tag.contains(r#"role="group""#) && tag.contains(&named))
+                .unwrap_or_else(|| panic!("no group {name}: {form}"));
+            assert_eq!(tag.matches("aria-describedby").count(), 1, "{tag}");
+            let ids = tag.split(r#"aria-describedby=""#).nth(1).unwrap();
+            let ids = ids.split('"').next().unwrap().split_whitespace();
+            let ids: Vec<String> = ids.map(str::to_string).collect();
+            for id in ids.iter().chain([&format!("label-{name}")]) {
+                let id = format!(r#" id="{id}""#);
+                assert_eq!(form.matches(&id).count(), 1, "{name}: {id}: {form}");
+            }
+            ids
+        };
+        for (name, sent, value) in [
+            ("field_days", "field_days[]", "wed"),
+            ("field_runs", "field_runs[0]", "many"),
+        ] {
+            let (_, _, html) = site.get(&ada.cookies, PAGE).await;
+            let before = group(&html, name);
+            assert!(!before.contains(&format!("error-{name}")), "{before:?}");
+            let whole = values_of(common::form_in(&html, FORM).unwrap());
+            let posted: Vec<(&str, &str)> = whole
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .filter(|(n, _)| !["_token", "_form_build_id", sent].contains(n))
+                .chain([(sent, value)])
+                .collect();
+            let html = post_only(&site, &ada, &html, &posted).await;
+            assert!(!html.contains(SAVED), "{html}");
+            let mut after = group(&html, name);
+            assert_eq!(after.pop(), Some(format!("error-{name}")), "the error last");
+            assert_eq!(after, before, "and what it said before");
+            assert_eq!(after, [format!("seen-by-{name}")], "who sees it");
+        }
+    });
+}
