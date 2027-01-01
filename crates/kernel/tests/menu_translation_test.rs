@@ -13,6 +13,7 @@ mod menu_sites;
 
 use std::collections::BTreeMap;
 
+use axum::http::StatusCode;
 use menu_sites::*;
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::DirectConfigStorage;
@@ -20,6 +21,8 @@ use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::group::{GroupContentType, GroupRole, GroupType, GroupVisibility, RoleScope};
 use trovato_kernel::menu::{MenuTreeLink, SiteMenus};
 use trovato_kernel::models::UpdateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope;
 use trovato_kernel::tools::ToolError;
@@ -97,6 +100,10 @@ impl Site {
         links
     }
 
+    async fn drawn(&self, menu: &str, language: &str) -> Vec<String> {
+        self.drawn_for(&visitor(), menu, language).await
+    }
+
     /// Publish these words of `item`.
     async fn say(&self, item: Uuid, language: &str, title: &str) {
         self.say_as(item, language, title, true).await;
@@ -132,6 +139,17 @@ impl Site {
             .expect("change the item")
             .expect("the item is there");
     }
+
+    /// The links of `menu`, gone.
+    async fn empty(&self, menu: &str) {
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND tenant_id = $1 AND menu_name = $2")
+            .bind(self.tenant)
+            .bind(menu)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        trovato_kernel::menu::invalidate_config_menus();
+    }
 }
 
 fn languages_of(item: Uuid) -> String {
@@ -141,6 +159,169 @@ fn languages_of(item: Uuid) -> String {
 // ---------------------------------------------------------------------------
 // What is drawn
 // ---------------------------------------------------------------------------
+
+/// The header and a tile of the docs menu show a link's own words on a page in its
+/// language, three levels deep, and the original on a page in another.
+#[test]
+fn every_menu_shows_the_words_of_the_pages_language() {
+    translated(async {
+        let a = seed_site("bg15wdrawn").await;
+        a.empty("main").await;
+        let farm = a.link("main", "Farm", "/farm", None).await;
+        let barn = a.link("main", "Barn", "/barn", Some(farm)).await;
+        let loft = a.link("main", "Loft", "/loft", Some(barn)).await;
+        a.menu("docs").await;
+        let guide = a.link("docs", "Guide", "/guide", None).await;
+        for (link, words) in [
+            (farm, "Fattoria"),
+            (barn, "Fienile"),
+            (loft, "Soffitta"),
+            (guide, "Guida"),
+        ] {
+            a.say(link, "it", words).await;
+        }
+        a.within(Tile::create(
+            &app().db,
+            CreateTile {
+                machine_name: format!("bg15w_{}", suffix()),
+                label: "Docs".to_string(),
+                region: Some("sidebar".to_string()),
+                tile_type: Some("menu".to_string()),
+                config: Some(json!({ "menu_name": "docs", "display": "list" })),
+                visibility: Some(json!({})),
+                weight: Some(0),
+                status: Some(1),
+                plugin: None,
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        ))
+        .await
+        .expect("place the tile");
+
+        assert_eq!(
+            a.drawn("main", "it").await,
+            [
+                "0 Fattoria /it/farm",
+                "1 Fienile /it/barn",
+                "2 Soffitta /it/loft"
+            ]
+        );
+        assert_eq!(a.drawn("docs", "it").await, ["0 Guida /it/guide"]);
+        let browser = Browser::anonymous(&a.host);
+        let (english, italian) = (browser.page("/").await, browser.page("/it").await);
+        for (original, words) in [
+            ("Farm", "Fattoria"),
+            ("Barn", "Fienile"),
+            ("Guide", "Guida"),
+        ] {
+            let (original, words) = (format!(">{original}<"), format!(">{words}<"));
+            assert!(italian.contains(&words), "{words}: {italian}");
+            assert!(!italian.contains(&original), "{original}: {italian}");
+            assert!(english.contains(&original), "{original}: {english}");
+            assert!(!english.contains(&words), "{words}: {english}");
+        }
+    });
+}
+
+/// A link without words in a language shows the original there, whatever it has in
+/// another.
+#[test]
+fn a_link_without_words_shows_the_original() {
+    translated(async {
+        let a = seed_site("bg15wnone").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        a.link("farm", "Silo", "/silo", None).await;
+        a.say(barn, "it", "Fienile").await;
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            ["0 Fienile /it/barn", "0 Silo /it/silo"]
+        );
+        assert_eq!(
+            a.drawn("farm", "fr").await,
+            ["0 Barn /fr/barn", "0 Silo /fr/silo"]
+        );
+        assert_eq!(
+            a.drawn("farm", "en").await,
+            ["0 Barn /barn", "0 Silo /silo"]
+        );
+    });
+}
+
+/// A label that is its page's title goes on showing the page's title in the language, by
+/// whichever address it leads there, as on every site before links had words. The words of
+/// the link itself win over it, and the address stays the page's.
+#[test]
+fn the_words_of_the_link_win_over_the_title_of_its_page() {
+    translated(async {
+        let a = seed_site("bg15wwins").await;
+        a.menu("farm").await;
+        let barn = a.page("Barn", "/barn", 1).await;
+        a.page("Silo", "/silo", 1).await;
+        let by_address = a.link("farm", "Barn", "/barn", None).await;
+        a.link("farm", "Barn", &format!("/item/{barn}"), None).await;
+        a.link("farm", "Our barn", "/barn#inside", None).await;
+        let other = a.link("farm", "Silo", "/silo", None).await;
+        a.say(barn, "it", "Fienile").await;
+        // What a site draws that has never translated a link.
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            [
+                "0 Fienile /it/barn".to_string(),
+                format!("0 Fienile /it/item/{barn}"),
+                "0 Our barn /it/barn#inside".to_string(),
+                "0 Silo /silo".to_string(),
+            ]
+        );
+        a.say(by_address, "it", "Il nostro fienile").await;
+        a.say(other, "it", "Il silo").await;
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            [
+                "0 Il nostro fienile /it/barn".to_string(),
+                format!("0 Fienile /it/item/{barn}"),
+                "0 Our barn /it/barn#inside".to_string(),
+                // Its page is not translated, so the click opens the original.
+                "0 Il silo /silo".to_string(),
+            ]
+        );
+    });
+}
+
+/// A draft and words that were taken off the site are not drawn. Each change of the words
+/// is drawn at once.
+#[test]
+fn a_draft_and_removed_words_are_not_drawn() {
+    translated(async {
+        let a = seed_site("bg15wdraft").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let title = async || a.drawn("farm", "it").await.remove(0);
+        let named = |title: &str| format!("0 {title} /it/barn");
+        assert_eq!(title().await, named("Barn"));
+        a.say_as(barn, "it", "Bozza", false).await;
+        assert_eq!(title().await, named("Barn"), "a draft");
+        a.say(barn, "it", "Fienile").await;
+        assert_eq!(title().await, named("Fienile"));
+        let first = a.versions(barn, "it").await[0].0;
+        a.say_as(barn, "it", "Altra bozza", false).await;
+        assert_eq!(title().await, named("Fienile"), "a draft over them");
+        a.say(barn, "it", "Granaio").await;
+        assert_eq!(title().await, named("Granaio"));
+        let words = json!({ "id": barn, "language": "it" });
+        a.tool("item_translation_remove", words).await.unwrap();
+        assert_eq!(title().await, named("Barn"), "taken off the site");
+        let back = json!({ "id": barn, "language": "it", "revision_id": first });
+        a.tool("item_translation_revert", back).await.unwrap();
+        assert_eq!(title().await, named("Fienile"), "gone back to");
+        let versions = a.versions(barn, "it").await;
+        let gone = json!({
+            "id": barn, "language": "it", "newest": versions[0].0, "versions": versions.len()
+        });
+        a.tool("item_translation_delete", gone).await.unwrap();
+        assert_eq!(title().await, named("Barn"), "deleted for good");
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Titles nobody may see
@@ -264,6 +445,57 @@ fn a_closed_page_gives_its_title_to_nobody() {
     });
 }
 
+/// What a link itself says is drawn for everybody, whatever becomes of its page.
+#[test]
+fn the_words_of_a_link_are_not_its_pages() {
+    translated(async {
+        let a = seed_site("bg15wown").await;
+        a.menu("farm").await;
+        let barn = a.page("Barn", "/barn", 0).await;
+        let link = a.link("farm", "Barn", "/barn", None).await;
+        a.say(barn, "it", "Fienile").await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Barn /it/barn"]);
+        a.say(link, "it", "Stalla").await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Stalla /it/barn"]);
+    });
+}
+
+/// What a link says on one site is on no page of another, and nobody there can translate
+/// it.
+#[test]
+fn a_site_has_its_own_words() {
+    translated(async {
+        let (a, b) = (seed_site("bg15wa").await, seed_site("bg15wb").await);
+        for site in [&a, &b] {
+            site.menu("farm").await;
+        }
+        let (on_a, on_b) = (
+            a.link("farm", "Barn", "/barn", None).await,
+            b.link("farm", "Barn", "/barn", None).await,
+        );
+        a.say(on_a, "it", "Fienile").await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        assert_eq!(b.drawn("farm", "it").await, ["0 Barn /it/barn"]);
+        b.say(on_b, "it", "Granaio").await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        assert_eq!(b.drawn("farm", "it").await, ["0 Granaio /it/barn"]);
+
+        let theirs = json!({ "id": on_a, "language": "it", "title": "Loro", "published": true });
+        let refused = b.tool("item_translation_save", theirs).await;
+        assert!(
+            matches!(refused, Err(ToolError::NotFound { .. })),
+            "{refused:?}"
+        );
+        let owner = b.owner().await;
+        for path in [languages_of(on_a), format!("{}/it", languages_of(on_a))] {
+            let answer = owner.get(&path).await;
+            assert_ne!(answer.status, StatusCode::OK, "{path}");
+            assert!(!answer.body.contains("Fienile"), "{path}");
+        }
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The ways in
 // ---------------------------------------------------------------------------
@@ -271,6 +503,45 @@ fn a_closed_page_gives_its_title_to_nobody() {
 // ---------------------------------------------------------------------------
 // The original
 // ---------------------------------------------------------------------------
+
+/// Saving a link, hiding it or deleting the one above changes
+/// none of its words. They go with the link.
+#[test]
+fn the_words_stay_with_their_link() {
+    translated(async {
+        let a = seed_site("bg15wstay").await;
+        a.menu("farm").await;
+        let farm = a.link("farm", "Farm", "/farm", None).await;
+        let barn = a.link("farm", "Barn", "/barn", Some(farm)).await;
+        a.say(barn, "it", "Fienile").await;
+        let before = a.versions(barn, "it").await;
+        let save = async |changes: Value| {
+            let mut input = json!({ "id": barn });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
+            a.tool("menu_link_update", input)
+                .await
+                .expect("save the link");
+        };
+        save(json!({ "title": "Old barn", "weight": 3 })).await;
+        assert_eq!(a.drawn("farm", "it").await[1], "1 Fienile /it/barn");
+        a.tool("menu_link_delete", json!({ "id": farm }))
+            .await
+            .unwrap();
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        save(json!({ "hidden": true })).await;
+        assert!(a.drawn("farm", "it").await.is_empty());
+        save(json!({ "hidden": false })).await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        assert_eq!(a.versions(barn, "it").await, before);
+        a.tool("menu_link_delete", json!({ "id": barn }))
+            .await
+            .unwrap();
+        assert!(a.versions(barn, "it").await.is_empty());
+    });
+}
 
 /// A title with a character the database cannot hold is refused with words, on the form of
 /// the link, by its tools, and where it is translated.
@@ -399,5 +670,98 @@ fn the_words_travel_with_the_links() {
         assert!(said(&a).await.is_empty());
         import(&a, &files).await;
         assert_eq!(said(&a).await, words);
+    });
+}
+
+/// How often the menus of every server were told to go.
+async fn told() -> i64 {
+    use trovato_kernel::cache::generation::{self, CacheKind};
+    assert!(generation::settled(std::time::Duration::from_secs(10)).await);
+    generation::current(app().state.redis(), CacheKind::Menus)
+        .await
+        .expect("read the count")
+}
+
+/// Every way to change the words of a link, or who may see the title of its page, tells
+/// the other servers to read their menus again.
+#[test]
+fn every_change_of_the_words_reaches_every_server() {
+    translated(async {
+        let a = seed_site("bg15wtold").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let page = a.page("Silo", "/silo", 1).await;
+        let (_, private) = group(&a, GroupVisibility::Private).await;
+        let admin = UserContext::administrator(a.owner, Vec::new());
+        let items = app().state.items();
+        let groups = app().state.groups();
+        let nothing = json!({});
+        let tells = async |door: &str, change: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>| {
+            let before = told().await;
+            change.await;
+            assert!(told().await > before, "{door} told nobody");
+        };
+        tells("a save", Box::pin(a.say(barn, "it", "Fienile"))).await;
+        tells(
+            "a plugin's save",
+            Box::pin(async {
+                let save = items.translate(barn, "it", "Granaio", &nothing, &admin);
+                a.within(save).await.unwrap();
+            }),
+        )
+        .await;
+        let files = exported(&a).await;
+        let changed: Files = files
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("item_translation"))
+            .map(|(name, text)| (name, text.replace("Granaio", "Stalla")))
+            .collect();
+        tells("an import", Box::pin(import(&a, &changed))).await;
+        assert_eq!(a.drawn("farm", "it").await, ["0 Stalla /it/barn"]);
+        tells(
+            "a group",
+            Box::pin(async {
+                a.within(groups.add_content(private, page)).await.unwrap();
+            }),
+        )
+        .await;
+        let words = json!({ "id": barn, "language": "it" });
+        tells(
+            "a removal",
+            Box::pin(async {
+                a.tool("item_translation_remove", words).await.unwrap();
+            }),
+        )
+        .await;
+    });
+}
+
+/// An erased account leaves the words it wrote, and they go on being drawn.
+#[test]
+fn an_erased_translator_leaves_the_words() {
+    translated(async {
+        let a = seed_site("bg15werased").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let keeper = ["administer site menus"];
+        let (id, _) = a.member("keeper", &keeper).await;
+        let words = json!({ "id": barn, "language": "it", "title": "Fienile", "published": true });
+        call(a.tenant, id, "item_translation_save", words)
+            .await
+            .expect("translate the link");
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        a.within(trovato_kernel::models::User::delete(&app().db, id))
+            .await
+            .expect("erase the account");
+        trovato_kernel::menu::clear_local_config_menus();
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        let named: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item WHERE host_id = $1 AND author_id = $2")
+                .bind(barn)
+                .bind(id)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(named, 0);
     });
 }

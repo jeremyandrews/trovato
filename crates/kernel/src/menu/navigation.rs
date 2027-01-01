@@ -172,8 +172,8 @@ struct CachedLink {
     /// The row's path as stored, without query or fragment: what the viewer
     /// filter checks.
     follow_path: String,
-    /// The title its page has in the entry's language, when the link's text is the page's
-    /// title. The link's row holds the text.
+    /// The title its page has in the entry's language, when the link is without words of
+    /// its own there and its text is the page's title. The link's row holds the text.
     page_title: Option<PageTitle>,
 }
 
@@ -333,7 +333,15 @@ async fn load_config_menus(
     // link shows the original.
     let translated = language != state.default_language()
         && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
-    let StageMenus { links, overrides } = MenuLink::find_by_stage(state.db(), stage).await?;
+    let StageMenus {
+        links,
+        overrides,
+        words,
+    } = if translated {
+        MenuLink::find_by_stage_in(state.db(), stage, language).await?
+    } else {
+        MenuLink::find_by_stage(state.db(), stage).await?
+    };
 
     // One alias lookup for both uses: the viewer filter asks what a path
     // without its query stands for, localization what the path as written does.
@@ -355,7 +363,7 @@ async fn load_config_menus(
         .iter()
         .map(|link| strip_query(&link.path).to_string())
         .collect();
-    let links = localize_menu_links(state, links, &sources, language, translated).await?;
+    let links = localize_menu_links(state, links, &sources, language, translated, words).await?;
     Ok(ConfigMenus {
         links: links
             .into_iter()
@@ -392,6 +400,7 @@ async fn load_config_menus(
 ///
 /// What a link shows, the first there is of:
 ///
+/// - its own words in `language`, which are in `words`, by the link;
 /// - the translated title of its page **when the link's own title is the page's
 ///   default-language title**, for a viewer who may see the page: the second part of each
 ///   answer. A label somebody wrote by hand is theirs, and is left as they wrote it;
@@ -406,6 +415,7 @@ async fn localize_menu_links(
     sources: &HashMap<String, String>,
     language: &str,
     translated: bool,
+    mut words: HashMap<Uuid, String>,
 ) -> anyhow::Result<Vec<(MenuLink, Option<PageTitle>)>> {
     let languages = state.languages();
     if links.is_empty() || languages.prefix(language).is_empty() {
@@ -458,6 +468,11 @@ async fn localize_menu_links(
         .into_iter()
         .zip(targets)
         .map(|(mut link, target)| {
+            let original = words.remove(&link.id).map(|words| {
+                let original = link.title.clone();
+                crate::content::translation::overlay_title(&mut link.title, &words);
+                original
+            });
             let Some(id) = target else {
                 // Not an item: a gather page, a term, the front page, a plugin
                 // route. Those are served under every language's prefix.
@@ -472,7 +487,7 @@ async fn localize_menu_links(
             };
 
             link.path = format!("/{language}{}", link.path);
-            let page_title = (link.title == page.original).then(|| {
+            let page_title = (original.is_none() && link.title == page.original).then(|| {
                 let mut title = link.title.clone();
                 crate::content::translation::overlay_title(&mut title, &page.translated);
                 PageTitle {
