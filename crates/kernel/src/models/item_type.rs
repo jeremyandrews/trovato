@@ -349,6 +349,25 @@ impl ItemType {
             .context("failed to list item types")
     }
 
+    /// Every comment type of every site, the shared ones and each site's own,
+    /// each with the settings of its row: for a listing over all the sites.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub(crate) async fn comment_types_of_every_site(
+        pool: &PgPool,
+    ) -> Result<Vec<(String, serde_json::Value)>> {
+        sqlx::query_as(
+            "SELECT type, settings FROM item_type WHERE kind = $1 \
+             UNION ALL SELECT type, settings FROM site_item_type WHERE kind = $1",
+        )
+        .bind(crate::content::kind::COMMENT_KIND)
+        .fetch_all(pool)
+        .await
+        .context("failed to read every site's comment types")
+    }
+
     /// Every site's own types, with their owner, or only `site`'s: for the
     /// registry's reload.
     pub async fn list_site_owned(pool: &PgPool, site: Option<Uuid>) -> Result<Vec<SiteItemType>> {
@@ -386,6 +405,17 @@ impl ItemType {
             .with_context(|| format!("failed to create item type: '{name}' exists already"))
     }
 
+    /// What a write of a row of `table` adds to its `settings`, for the kind it
+    /// keeps: a comment has no page, whoever writes its type and whatever they
+    /// say, so its fields are in no search and it has no address.
+    pub(crate) fn kept_settings_sql(table: &str) -> String {
+        format!(
+            "CASE WHEN {table}.kind = '{}' THEN '{{\"has_page\": false}}'::jsonb \
+             ELSE '{{}}'::jsonb END",
+            crate::content::kind::COMMENT_KIND
+        )
+    }
+
     fn bind_input<'q>(
         query: sqlx::query::QueryAs<
             'q,
@@ -401,6 +431,13 @@ impl ItemType {
         ItemType,
         <sqlx::Postgres as sqlx::Database>::Arguments,
     > {
+        let mut settings = input.settings.unwrap_or(serde_json::json!({}));
+        // As [`Self::kept_settings_sql`], for a new row or one given its kind.
+        if input.kind == crate::content::kind::COMMENT_KIND
+            && let Some(settings) = settings.as_object_mut()
+        {
+            settings.insert("has_page".to_string(), false.into());
+        }
         let query = query
             .bind(input.type_name)
             .bind(input.label)
@@ -408,7 +445,7 @@ impl ItemType {
             .bind(input.has_title.unwrap_or(true))
             .bind(input.title_label)
             .bind(input.plugin)
-            .bind(input.settings.unwrap_or(serde_json::json!({})));
+            .bind(settings);
         let query = query.bind(input.kind);
         match site {
             Some(site) => query.bind(site),
@@ -503,6 +540,7 @@ impl ItemType {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
         let mut tx = pool.begin().await.context("failed to start a type write")?;
+        Self::wait_for_site_deletions(&mut tx).await?;
         let row = Self::upsert_in(&mut tx, input, site, set_kind, false).await?;
         tx.commit()
             .await
@@ -598,8 +636,9 @@ impl ItemType {
     /// on write). A template of the main site's is changed in place.
     ///
     /// The row of `item_type` is locked before the site's own
-    /// (`hold_shared`), a template on the main site for the change and any
-    /// other `FOR SHARE`: a plugin's declaration waits, and no other site's item
+    /// (`hold_shared`), after the deletions of sites under way (what remembers the
+    /// names of links locks the site's row), a template on the main site for the
+    /// change and any other `FOR SHARE`: a plugin's declaration waits, and no other site's item
     /// save or change does. Of two first changes on one site the second waits at
     /// the copy, for the row the first wrote.
     ///
@@ -611,6 +650,7 @@ impl ItemType {
         type_name: &str,
     ) -> Result<Option<OpenedItemType>> {
         let tenant = crate::tenant_scope::write_tenant();
+        Self::wait_for_site_deletions(conn).await?;
         let shared = Self::hold_for_site(conn, tenant, type_name).await?;
         if let Some(row) = Self::lock_own(conn, tenant, type_name).await? {
             return Ok(Some(OpenedItemType {
@@ -950,9 +990,14 @@ impl ItemType {
     ) -> Result<Self> {
         let type_name = input.type_name.clone();
         let kind_update = if set_kind {
-            ", kind = EXCLUDED.kind"
+            ", kind = EXCLUDED.kind".to_string()
         } else {
-            ""
+            let table = if site.is_some() {
+                "site_item_type"
+            } else {
+                "item_type"
+            };
+            format!(" || {}", Self::kept_settings_sql(table))
         };
         let sql = match site {
             Some(_) => format!(
@@ -1123,31 +1168,51 @@ impl ItemType {
 
     /// Put the catalogue type `type_name` back as shipped on the request's site:
     /// its own copy goes, and its items are of the catalogue's type again, with
-    /// every value they hold kept. `false`, changing nothing, when the site has
+    /// every value they hold kept. `None`, changing nothing, when the site has
     /// no copy, or no shipped type covers it (`Self::changed_by` lists those it
-    /// may). The site's grants for the type stay: it still has the type.
+    /// may). The site's grants for the type stay: it still has the type. Those for
+    /// the fields it loses, which are returned, go with them, so that a field of the
+    /// name made later never inherits one (B531).
     ///
     /// # Errors
     ///
     /// When a rule of the shipped type cannot hold for the values stored (a
     /// field the copy made not unique), or a statement fails.
-    pub async fn restore(pool: &PgPool, type_name: &str) -> Result<bool> {
+    pub async fn restore(pool: &PgPool, type_name: &str) -> Result<Option<Vec<String>>> {
+        let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
+        // The locks of `Self::delete`, in its order and for its reasons.
+        if site.is_none() {
+            sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+                .execute(&mut *tx)
+                .await
+                .context("failed to wait for the sites being made")?;
+        }
         Self::wait_for_site_deletions(&mut tx).await?;
-        Self::hold_shared(&mut tx, type_name).await?;
-        let result = sqlx::query(
+        let tenant = crate::tenant_scope::write_tenant();
+        Self::hold_for_site(&mut tx, tenant, type_name).await?;
+        let settings: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
             "DELETE FROM site_item_type s USING item_type c \
              WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
-               AND (NOT c.template OR s.tenant_id = $3)",
+               AND (NOT c.template OR s.tenant_id = $3) \
+             RETURNING s.settings, c.settings",
         )
-        .bind(crate::tenant_scope::write_tenant())
+        .bind(tenant)
         .bind(type_name)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .context("failed to put the item type back as shipped")?;
+        let Some((own, shipped)) = settings else {
+            return Ok(None);
+        };
+        let lost = crate::content::type_import::removed_fields(&own, &shipped);
+        for field in &lost {
+            crate::models::Role::revoke_field_permissions(&mut *tx, type_name, Some(field), site)
+                .await?;
+        }
         tx.commit().await.context("failed to commit")?;
-        Ok(result.rows_affected() > 0)
+        Ok(Some(lost))
     }
 
     /// Delete a content type: the request's site's own, which puts a catalogue
@@ -1181,6 +1246,9 @@ impl ItemType {
         Self::wait_for_site_deletions(&mut tx).await?;
         let tenant = crate::tenant_scope::write_tenant();
         let shared = Self::hold_for_site(&mut tx, tenant, type_name).await?;
+        let of_comments = Self::find_for(&mut *tx, tenant, type_name)
+            .await?
+            .is_some_and(|t| t.kind == crate::content::kind::COMMENT_KIND);
         let own = sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
             .bind(tenant)
             .bind(type_name)
@@ -1202,10 +1270,43 @@ impl ItemType {
                 );
             }
         }
+        // Of another kind, it is no comment type, whatever a type calls its own.
+        if of_comments {
+            Self::refuse_leaving_unnamed(&mut tx, tenant, type_name).await?;
+        }
         crate::models::Role::revoke_type_permissions(&mut *tx, type_name, site).await?;
         tx.commit().await.context("failed to commit")?;
 
         Ok(deleted > 0)
+    }
+
+    /// Refuse to have taken `type_name` from `tenant` while a type of that site
+    /// names it for its comments: nobody could comment there. On `conn`, after
+    /// the deletion.
+    async fn refuse_leaving_unnamed(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        type_name: &str,
+    ) -> Result<()> {
+        let named_by: Option<String> = sqlx::query_scalar(
+            "SELECT t.type FROM item_types_of($1) t \
+             WHERE btrim(t.settings ->> $3) = $2 \
+               AND NOT EXISTS (SELECT 1 FROM item_type_of($1, $2)) \
+             ORDER BY t.type LIMIT 1",
+        )
+        .bind(tenant)
+        .bind(type_name)
+        .bind(crate::content::comment_fields::COMMENT_TYPE_SETTING)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to look for the types whose comments are of the type")?;
+        if let Some(named_by) = named_by {
+            anyhow::bail!(
+                "the comments of '{named_by}' are of the comment type '{type_name}': name another \
+                 in its comment settings first"
+            );
+        }
+        Ok(())
     }
 
     /// Whether the request's site reads a type of this name.

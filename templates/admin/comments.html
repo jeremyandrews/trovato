@@ -49,6 +49,10 @@
                         <span id="row-{{ comment.id }}" hidden>{{ name }}</span>
                         {% endif %}
                         {% if text %}<div class="comment-preview">{{ text | truncate(length=100) }}</div>{% endif %}
+                        {#- The fields the comment's type adds. #}
+                        {%- if comment.fields_html %}
+                        <div class="comment-fields">{{ comment.fields_html | safe }}</div> {# SAFE: the display plan's markup of the comment type's fields: every value in it is escaped or filtered by its text format (routes::comment_fields) #}
+                        {%- endif %}
                         {% if comment.depth > 0 %}
                         <span class="comment-reply-indicator">{{ t(s="Reply (depth {depth})", depth=comment.depth) }}</span>
                         {% endif %}

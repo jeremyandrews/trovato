@@ -158,6 +158,18 @@ git push origin v0.108.0
 ```
 <!-- version:end -->
 
+**Only an administrator of the repository can push it.** The tag ruleset
+`Release tags` (Settings, Rules, Rulesets) lets nobody else create, move or
+delete a `v*` tag, a workflow's own token included, because a pushed tag
+publishes a release with no further approval. Anyone else is refused with
+`Cannot create ref due to creations being restricted`. To read the rule, and
+whether your login can pass it:
+
+```sh
+id=$(gh api repos/jeremyandrews/trovato/rulesets --jq '.[] | select(.name == "Release tags") | .id')
+gh api "repos/jeremyandrews/trovato/rulesets/$id" --jq '{enforcement, conditions, rules, bypass_actors, current_user_can_bypass}'
+```
+
 `.github/workflows/docker-publish.yml` runs on `refs/tags/v*` and publishes
 `ghcr.io/jeremyandrews/trovato` at `X.Y.Z`, `X.Y` and `latest`, built for amd64
 and arm64. Both platforms build on every run, nightly and release alike, each on
@@ -225,3 +237,41 @@ cargo check
 
 Release notes end with the three values a consuming site needs verbatim: the
 tag, the image's `sha256` digest, and the tagged commit hash.
+
+## Moving an action's pin
+
+A workflow that can publish or write runs every outside action at a full commit
+SHA, with the version in a comment, so a tag moved upstream cannot change what
+publishes a release. Today those are `docker-publish.yml`, `ci-image-mirror.yml`,
+`advisory-pin-bump.yml` and `refresh-weights.yml`, and
+`scripts/ci-check-pinned-actions.sh` fails CI on one that is not pinned. Every
+other workflow keeps its movable references.
+
+Nothing moves the pins by itself. Move one pin at a time, to a newer release of
+the major version its comment names: two workflows may pin different majors of one
+action on purpose, and a new major is a change of its own. Ask for the commit
+that release names, here `actions/checkout` at `v4.4.0`:
+
+```sh
+git ls-remote https://github.com/actions/checkout 'refs/tags/v4.4.0' 'refs/tags/v4.4.0^{}'
+```
+
+One line is the commit. With two, the tag is annotated: take the line that ends
+in `^{}`, since the other is the tag itself. For `dtolnay/rust-toolchain`, which
+is followed by branch, ask for `refs/heads/master` and write `master` and the
+commit's date in the comment. Read what changed between the two commits
+(`https://github.com/<owner>/<repo>/compare/<old>...<new>`), then replace the old
+SHA and its comment wherever that SHA stands, and nowhere else. Searching for the
+old SHA, not for the action's name, leaves the other majors and the workflows with
+movable references alone:
+
+```sh
+grep -n '<old SHA>' .github/workflows/*.yml    # the lines to change
+./scripts/ci-check-pinned-actions.sh
+```
+
+The `taiki-e/install-action` pin in `advisory-pin-bump.yml` also fixes the version
+of `cargo-audit` that run installs. When the advisory database moves to a format
+that version cannot read, the run fails, says so on the run, in its pull request
+and in the advisory issue, and nothing merges: move that pin to the newest
+release (`gh release view --repo taiki-e/install-action --json tagName`).

@@ -369,6 +369,9 @@ jobs:
       # its limit; a step limit would count the time that job spent queued
       # for a runner (a backed-up queue held the Cluster job 28 minutes) and
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
+      # Pagefind Harness is skipped on most pull requests, and runs on each this
+      # gate selects one of its tests for: the `changes` job of ci.yml asks the
+      # same selection (crates/ci-tools/src/changed_jobs.rs).
       #
       # A cancelled CI run is different: the gate ends (the next step) rather
       # than hold its runner.

@@ -606,6 +606,7 @@ async fn archive_round_trip(s3: bool) {
         retention_hours: 168,
         dispatcher: app.state.tap_dispatcher().clone(),
         tap_services: app.state.tap_services().clone(),
+        permissions: app.state.permissions().clone(),
     };
     worker.run().await.unwrap();
     let parts: serde_json::Value = sqlx::query_scalar(

@@ -546,7 +546,7 @@ administrator property to open these screens.
 | `/admin/structure/types/{type}/restore`, which puts a type the site changed back as shipped | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
-| `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
+| `/admin/structure/menus` and all the routes of menus, links and entries of plugins under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |
@@ -592,6 +592,10 @@ A role that may change a field must also be able to see it, so a save that ticks
 A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role it concerned: for a site's own type that site's roles, for a network type every role but those of a site with a type of its own by that name.
 
 A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. On a site's own host a long text field named `body` or `field_body` that is limited to see on one of the site's own types is left out of the search itself: such an item is found by its title alone. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+
+Of a comment type the screen lists the fields the type adds, and no others. The body of a comment, like its subject, is for everybody who may read the comment.
+
+In a person's own [data export](user-data-export.md), a comment they wrote has the added fields they may see, by their roles on the comment's site: a field limited to others is left out, also when a moderator filled it in, and so is what is kept from a field that was deleted. Their content has every field stored with it, limited ones too.
 
 Rules by role inside a group are not on this screen yet.
 

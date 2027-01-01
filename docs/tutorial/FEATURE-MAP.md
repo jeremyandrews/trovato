@@ -183,6 +183,7 @@ it.
 | Template menu variables (`menus_by_name`, `menus_by_parent`, `menus_tree`) and caching | developer | `crates/kernel/src/menu/navigation.rs` | no | not taught: Ritrovo's page.html reads `main_menu` and `menus` instead |
 | Stock page.html navigation (dropdowns, mobile menu button) | user | `static/js/site-nav.js` | no (ritrovo page--front.html overrides) | not taught: Ritrovo's page.html replaces the stock navigation |
 | Plugin menus (`tap_menu`, MenuRegistry, GET and POST on one path) | developer | `crates/kernel/src/menu/registry.rs` | yes: ritrovo_forms.info.toml (tap_menu) | P2.2; P3.5 |
+| Entries of plugins in the main and account menus, renamed, moved or hidden by the site | admin | `crates/kernel/src/menu/entries.rs` | no | not taught: Ritrovo draws menus in page.html |
 | Tile label required on the server | admin | `crates/kernel/src/routes/tile_admin.rs` | no | not taught: internal (no user or developer action) |
 
 ## Templates and theming
@@ -538,6 +539,7 @@ it.
 | test_item_background, test_item_deny, test_item_grant, test_item_taps, test_item_writer: item-api fixtures. Not taught: test plugins | internal | `plugins/test_item_writer` | no | not taught: test plugin |
 | test_members: user directory and mail by id. Not taught: test plugin | internal | `plugins/test_members` | no | not taught: test plugin |
 | test_menu_entries: /user menu entries. Not taught: test plugin | internal | `plugins/test_menu_entries` | no | not taught: test plugin |
+| test_main_entries: main navigation entries. Not taught: test plugin | internal | `plugins/test_main_entries` | no | not taught: test plugin |
 | test_item_tabs: two tabs beside an item's own. Not taught: test plugin | internal | `plugins/test_item_tabs` | no | not taught: test plugin |
 | test_owned_vocabulary: clubs owning vocabularies. Not taught: test plugin | internal | `plugins/test_owned_vocabulary` | no | not taught: test plugin |
 | test_page_builder_components: plugin components and root fields. Not taught: test plugin | internal | `plugins/test_page_builder_components` | no | not taught: test plugin |

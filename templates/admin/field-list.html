@@ -2,12 +2,12 @@
 {% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{{ t(s="Manage fields: {type}", type=content_type.label) }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="The fields every item of this content type has, besides its title. A field's machine name and type are fixed once it is added.") }}</p>{% endblock page_intro %}
+{% block page_intro %}<p class="page-intro">{% if of_comments %}{{ t(s="Comment type. The fields every comment of this type has, besides its subject and text, in the order the comment form asks for them. A field's machine name and type are fixed once it is added.") }}{% else %}{{ t(s="The fields every item of this content type has, besides its title. A field's machine name and type are fixed once it is added.") }}{% endif %}</p>{% endblock page_intro %}
 {% block page_actions %}
 {{ list::add_link(url="#add-field-form", label=t(s="Add field")) }}
-<a href="/admin/structure/types/{{ content_type.machine_name }}/search" class="button button--secondary">{{ t(s="Search config") }}</a>
+{% if not of_comments %}<a href="/admin/structure/types/{{ content_type.machine_name }}/search" class="button button--secondary">{{ t(s="Search config") }}</a>{% endif %}
 <a href="/admin/structure/types/{{ content_type.machine_name }}/access" class="button button--secondary">{{ t(s="Field access") }}</a>
-<a href="/admin/structure/types/{{ content_type.machine_name }}/edit" class="button button--secondary">{{ t(s="Edit content type") }}</a>
+<a href="/admin/structure/types/{{ content_type.machine_name }}/edit" class="button button--secondary">{% if of_comments %}{{ t(s="Edit comment type") }}{% else %}{{ t(s="Edit content type") }}{% endif %}</a>
 {% endblock page_actions %}
 
 {% block content %}
@@ -29,10 +29,10 @@
             </thead>
             <tbody id="fields-tbody">
                 <tr>
-                    <th scope="row"><strong>{{ t(s="Title") }}</strong></th>
+                    <th scope="row"><strong>{% if of_comments %}{{ t(s="Subject") }}{% else %}{{ t(s="Title") }}{% endif %}</strong></th>
                     <td><code>{{ "title" }}</code></td>
                     <td>{{ t(s="Text") }}</td>
-                    <td>{{ t(s="Yes") }}</td>
+                    <td>{% if of_comments %}{{ t(s="No") }}{% else %}{{ t(s="Yes") }}{% endif %}</td>
                     <td>-</td>
                     <td>-</td>
                 </tr>
@@ -62,8 +62,10 @@
                         {%- endif -%}
                     </td>
                     <td class="operations">
+                        {%- if of_comments and field.field_name == "body" %}-{% else %}
                         {{ list::row_action(href="/admin/structure/types/" ~ content_type.machine_name ~ "/fields/" ~ field.field_name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
                         {{ list::delete_link(href="/admin/structure/types/" ~ content_type.machine_name ~ "/fields/" ~ field.field_name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}
+                        {%- endif %}
                     </td>
                 </tr>
                 {% endfor %}

@@ -141,6 +141,11 @@ const BY_HAND: &[(&str, &str, &str)] = &[
         "fill_locked",
         "`item_field_index.kind`, not an item's",
     ),
+    (
+        "crates/kernel/src/gather/query_builder.rs",
+        "no_comment_of",
+        "not a comment of these types: a comment of another and every other item stay",
+    ),
 ];
 
 /// The migrations that wrote the table or said `kind <> 1` before this guard,

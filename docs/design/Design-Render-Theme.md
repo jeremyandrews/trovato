@@ -350,8 +350,11 @@ viewer may not be served, or an id naming no file, is left out of both.
 
 `routes::comment::render_thread` builds `elements/comments.html`'s context; the
 reply, edit and delete pages (`comment-page.html`) build the same shape for one
-comment through `comment_for_page`. Each comment in `comments` (and the single
-`comment` the other pages carry) is:
+comment. Each comment in `comments` (and the single `comment` the other pages
+carry) is as below. The reply page also has `preview` when the writer asked for
+one: the comment being written, which has no `id` yet, with `author_name`,
+`created`, `subject`, `body_html`, `fields` and `fields_html`, each as in this
+table.
 
 | Key | What it holds |
 |---|---|
@@ -361,6 +364,8 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe`. It is the one field here that is printed escaped, where `body_html` is printed with `| safe` for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
+| `comment.fields_html` | The fields the comment's type adds, drawn by its display settings, without those this viewer may not see. Printed with `| safe`. Empty when there are none. |
+| `comment.fields` | The same values by field name, for a template that draws them itself. They are what was typed: print them with autoescape on. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
 | `comment.in_reply_to` | From depth 4, the name of the author of the comment it answers when that comment is on the same page; absent on the single-comment pages. |
 | `comment.in_reply_to_earlier_page` | From depth 4, true when the comment it answers is on an earlier page of the thread. |
@@ -377,7 +382,7 @@ Every config menu reaches templates, by name, as a tree:
 | Variable | What it holds |
 |---|---|
 | `menus_by_name` | Menu name to the menu's links as a tree. Each link is `{title, path, active, children}`, weight ordered, filtered for the viewer, localized. Every menu the stage has is present, empty when the viewer may follow none of its links. |
-| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. |
+| `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` are the account entries. A site may have renamed, moved or hidden an entry ([menus.md](menus.md#entries-of-plugins)); each is where the site puts it. |
 | `account_in_tiles` | True when a tile draws the account links, so the template draws none. A page template that never reads it is taken to draw the main, footer and account menus itself ([menus.md](menus.md#who-draws-a-menu)). |
 | `menus_tree` | The plugin root entries as a tree of the same shape. Empty on a hosted network, where they are never a site's navigation. |
 | `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat (none on a hosted network). Where a tile draws the main menu, `main_menu`, `menus` and `menus_tree` are empty and `main_menu_owned` is false, so a header draws none; `menus_by_name.main` has the links. Where a tile draws the footer menu, `footer_menu` is empty. `menus_by_name.user` is another name for the `account` menu. |
@@ -649,7 +654,8 @@ as navigation.
 ### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
-menu link of the stage (an item of kind `menu_link`), one resolves every link path's alias source, and
+menu link of the stage (an item of kind `menu_link`) and what the site says of the
+entries of plugins (`menu.settings`), one resolves every link path's alias source, and
 for a non-default language one more reads the translated and default titles. The
 result is held in a `moka` cache with a five-minute TTL, keyed by stage and
 language. A warm render runs no menu link, `url_alias` or `item_translation`
