@@ -367,3 +367,77 @@ fn a_gather_of_translations_asks_only_of_what_it_lists() {
         assert!(!shows_still().await, "somebody translated a profile");
     });
 }
+
+/// A field the guard keeps from somebody, while it answers, steers no gather for them
+/// either, whoever they are beside an administrator.
+#[test]
+fn a_field_the_guard_denies_steers_no_gather() {
+    run_test(async {
+        let (_site, app) = profile_site("b663_denied").await;
+        let (ada, first, _, own) = person(&app, "denied_a").await;
+        let (bert, second, _, _) = person(&app, "denied_b").await;
+        let (_, manager) = common::user_holding(&app, "denied_m", &["administer users"]).await;
+        let (_, administrator) = common::owned_login(&app, "denied_x", true).await;
+        for (profile, says) in [(first, "Aaltenquokka"), (second, "Zwollequokka")] {
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(profile)
+                .bind(json!({ PRIVATE: says }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let both = [ada, bert];
+        let field = format!("fields.{PRIVATE}");
+        let fixed = json!({ "filters": [
+            { "field": field, "operator": "equals", "value": "Aaltenquokka" }] });
+        people(&app, "denied_word", &both, fixed).await;
+        let mut offered = json!({ "field": field, "operator": "equals", "value": "",
+            "exposed": true, "exposed_label": "Private" });
+        offered["widget"] = json!({ "type": "dynamic_options", "source_field": field });
+        people(
+            &app,
+            "denied_offers",
+            &both,
+            json!({ "filters": [offered] }),
+        )
+        .await;
+        for way in ["asc", "desc"] {
+            let sorts = json!({ "sorts": [{ "field": field, "direction": way }] });
+            people(&app, &format!("denied_{way}"), &both, sorts).await;
+        }
+        let listed = async |cookies: &str, query: &str| -> Vec<Value> {
+            let text = page(&app, &format!("/api/v1/query/{query}/execute"), cookies).await;
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            let rows = answer["data"].as_array().expect(&text);
+            rows.iter().map(|row| row["id"].clone()).collect()
+        };
+        let mut told = Vec::new();
+        for (who, cookies, shown) in [
+            ("a visitor", "", false),
+            ("the person", own.as_str(), false),
+            ("who administers accounts", manager.as_str(), false),
+            ("an administrator", administrator.as_str(), true),
+        ] {
+            if listed(cookies, "denied_word").await.len() != usize::from(shown) {
+                told.push(format!("{who}: a filter"));
+            }
+            let (up, down) = (
+                listed(cookies, "denied_asc"),
+                listed(cookies, "denied_desc"),
+            );
+            if (up.await != down.await) != shown {
+                told.push(format!("{who}: the order"));
+            }
+            let text = page(&app, "/gather/denied_offers", cookies).await;
+            // An administrator's rows have the words too.
+            if !shown
+                && ["Aaltenquokka", "Zwollequokka"]
+                    .iter()
+                    .any(|w| text.contains(w))
+            {
+                told.push(format!("{who}: an option"));
+            }
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}

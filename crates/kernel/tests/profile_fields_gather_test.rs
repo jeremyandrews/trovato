@@ -274,3 +274,61 @@ fn a_translation_is_found_by_the_fields_its_profile_shows() {
         }
     });
 }
+
+/// A field the site limits steers nothing for who does not pass the limit, as no row
+/// shows it to them: who administers accounts, and the person of their own.
+#[test]
+fn a_limited_field_steers_nothing_for_who_is_refused_it() {
+    run_test(async {
+        let world = World::new("pgglimit").await;
+        let types = world.site.app.state.content_types();
+        let limit = json!({ "view": true });
+        world
+            .site
+            .within(types.set_field_setting("profile", "field_town", "access", limit))
+            .await
+            .unwrap();
+        let mut passes = manager();
+        passes
+            .permissions
+            .push("view field profile field_town".to_string());
+        let admin = UserContext::administrator(Uuid::now_v7(), vec!["access content".into()]);
+        let mut told = Vec::new();
+        for (who, viewer, shown) in [
+            ("a visitor", visitor(), false),
+            ("the person", world.people[1].context(), false),
+            ("who administers accounts", manager(), false),
+            ("who passes the limit", passes, true),
+            ("an administrator", admin, true),
+        ] {
+            let filter = |operator: &str, value: &str| {
+                json!({ "filters": [{ "field": "fields.field_town", "operator": operator,
+                                      "value": value }] })
+            };
+            let (found, total) = world
+                .listed(&viewer, filter("equals", "b field_town"), json!({}))
+                .await;
+            if (found.as_str(), total) != if shown { ("b", 1) } else { ("", 0) } {
+                told.push(format!("{who}: a filter finds {total}"));
+            }
+            for field in ["fields.field_town", "fields"] {
+                let by = |way: &str| json!({ "sorts": [{ "field": field, "direction": way }] });
+                let up = world.listed(&viewer, by("asc"), json!({})).await;
+                let down = world.listed(&viewer, by("desc"), json!({})).await;
+                if (up != down) != shown {
+                    told.push(format!("{who}: the order by {field}: {up:?}, {down:?}"));
+                }
+            }
+            let offered = world.offered(&viewer, "fields.field_town").await;
+            if offered.len() != if shown { 3 } else { 0 } {
+                told.push(format!("{who}: is offered {offered:?}"));
+            }
+            // The fields beside it are as they were.
+            let sees_all = who.contains("administ") || shown;
+            let offered = world.offered(&viewer, "fields.field_diary").await.len();
+            let own = usize::from(who == "the person");
+            assert_eq!(offered, if sees_all { 3 } else { own }, "{who}: the diary");
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}

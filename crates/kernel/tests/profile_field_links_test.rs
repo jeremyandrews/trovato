@@ -939,3 +939,191 @@ fn what_is_left_of_a_deleted_field_is_shown_to_nobody() {
         assert!(told.is_empty(), "{told:#?}");
     });
 }
+
+/// A translation of a profile shows of each field what the profile itself would show the
+/// same viewer, whoever wrote the words: nothing of a field that was deleted, a limited
+/// one to who passes the limit, a private one to the person. So too where its values
+/// match an include, and in a listing of every site, by the site the profile is on.
+#[test]
+fn a_translation_shows_what_its_profile_would() {
+    run_test(async {
+        let world = World::new("pflwords").await;
+        let site = &world.site;
+        let says: [(&str, &str, &[&str]); 5] = [
+            ("field_open", "public", &["all"]),
+            ("field_members", "members", &["in"]),
+            ("field_shut", "private", &["own", "trusted", "admin"]),
+            ("field_limited", "public", &["admin"]),
+            ("field_gone", "public", &[]),
+        ];
+        let word = |name: &str| format!("Zegt {name}");
+        for (name, visibility, _) in says {
+            site.add_field(name, visibility).await;
+            titled(site, &word(name)).await;
+        }
+        let limit = json!({ "view": true });
+        let types = site.app.state.content_types();
+        site.within(types.set_field_setting("profile", "field_limited", "access", limit))
+            .await
+            .unwrap();
+        let words: serde_json::Map<String, Value> = says
+            .iter()
+            .map(|(name, _, _)| ((*name).to_string(), json!(word(name))))
+            .collect();
+        world.translates("it", Value::Object(words)).await;
+        // Who wrote the words is not who they are about.
+        let id: Uuid =
+            sqlx::query_scalar("UPDATE item SET author_id = $2 WHERE host_id = $1 RETURNING id")
+                .bind(world.ada.profile)
+                .bind(world.bert.id)
+                .fetch_one(&site.app.db)
+                .await
+                .unwrap();
+        world.drops("field_gone").await;
+
+        let [_, (_, manager), (_, admin)] = world.viewers();
+        let mut wrong = Vec::new();
+        for (who, viewer, is) in [
+            ("a visitor", visitor(), &["all"][..]),
+            ("who wrote them", world.bert.context(), &["all", "in"]),
+            ("the person", world.ada.context(), &["all", "in", "own"]),
+            (
+                "who administers accounts",
+                manager.clone(),
+                &["all", "in", "trusted"],
+            ),
+            ("an administrator", admin.clone(), &["all", "in", "admin"]),
+        ] {
+            let item = site.app.state.items().load(id).await.unwrap().unwrap();
+            for (name, _, to) in says {
+                let shown = is.iter().any(|i| to.contains(i));
+                let mut check = |how: &str, found: bool| {
+                    if found != shown {
+                        wrong.push(format!("{who}: {how} of {name}: {found}"));
+                    }
+                };
+                let items = site.app.state.items();
+                let names = [name.to_string()];
+                let open = site.within(items.accessible_fields_of(&viewer, &item, &names, "view"));
+                check("the item", !open.await.is_empty());
+                let whole = json!([{ "field_name": "id" }, { "field_name": "fields" }]);
+                let column = json!([{ "field_name": "id" },
+                    { "field_name": format!("fields.{name}"), "label": "told" }]);
+                for (how, fields, parent) in [
+                    ("a row", json!([]), format!("fields.{name}")),
+                    ("the column of all", whole, format!("fields.{name}")),
+                    ("a column", column, "told".to_string()),
+                ] {
+                    let pages = json!({ "item_type": "pfl_page", "base_table": "item",
+                        "fields": [{ "field_name": "title" }] });
+                    let found = json!({ "found": { "definition": pages, "parent_field": parent,
+                                                   "child_field": "title", "singular": false } });
+                    let listed = json!({ "fields": fields, "includes": found });
+                    let listed = world.definition(&["translation"], listed);
+                    let mut rows = world.rows(&viewer, &listed, json!({})).await;
+                    assert_eq!(rows.len(), 1, "{who}: {rows:?}");
+                    let found = rows[0].as_object_mut().unwrap().remove("found").unwrap();
+                    check(how, rows[0].to_string().contains(&word(name)));
+                    let matched = !found.as_array().unwrap().is_empty();
+                    check(&format!("an include by {how}"), matched);
+                }
+            }
+        }
+        // On the network, where the types that are read are the main site's.
+        for (who, viewer) in [
+            ("who administers accounts", manager),
+            ("the network's", admin),
+        ] {
+            let all = json!({ "filters": [{ "field": "id", "operator": "equals", "value": id }] });
+            let mut wide = world.definition(&["translation"], all);
+            wide.network_wide = true;
+            let context = context(&viewer);
+            let page = serde_json::from_value(json!({})).unwrap();
+            let gather = site.app.state.gather();
+            let found = tenant_scope::scope(
+                Scope {
+                    tenant: DEFAULT_TENANT_ID,
+                    network_host: true,
+                },
+                gather.execute_definition(&wide, &page, 1, HashMap::new(), LIVE_STAGE_ID, &context),
+            )
+            .await
+            .unwrap();
+            let text = json!(found.items).to_string();
+            for (name, _, _) in says {
+                let shown = viewer.is_admin() && name != "field_gone";
+                if text.contains(&word(name)) != shown {
+                    wrong.push(format!("{who}: every site's: {name}: {text}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// A value shaped as a link to an item, under a field that is no link, as of a field that
+/// was made again with another type, is as none to everybody: nothing of it is in a row
+/// or on a page.
+#[test]
+fn a_link_under_a_field_that_is_none_is_shown_to_nobody() {
+    run_test(async {
+        let world = World::new("pflodd").await;
+        let names = ["field_word", "field_words"];
+        for name in names {
+            world.site.add_field(name, "public").await;
+        }
+        let odd = json!({ "field_word": world.secret(SECRET),
+                          "field_words": [world.secret(SECRET)] });
+        world
+            .holds(
+                &world.ada,
+                json!({ "uri": "https://example.com/", "title": AWAY }),
+            )
+            .await;
+        world.stores(&world.ada, odd.clone()).await;
+        world
+            .stores(&world.bert, json!({ "field_word": "Plain" }))
+            .await;
+        world.translates("it", odd).await;
+        let says = |text: &str| text.contains(SECRET) || text.contains(&world.shut.to_string());
+        let mut told = Vec::new();
+        let mut viewers = world.viewers().to_vec();
+        viewers.push(("the person", world.ada.context()));
+        for (who, viewer) in viewers {
+            for kind in ["profile", "translation"] {
+                for column in [
+                    None,
+                    Some("fields"),
+                    Some("fields.field_word"),
+                    Some("fields.field_words"),
+                ] {
+                    let fields: Vec<Value> = column
+                        .iter()
+                        .flat_map(|name| {
+                            [json!({ "field_name": "id" }), json!({ "field_name": name })]
+                        })
+                        .collect();
+                    let definition = world.definition(&[kind], json!({ "fields": fields }));
+                    let rows = world.rows(&viewer, &definition, json!({})).await;
+                    let text = json!(rows).to_string();
+                    if says(&text) {
+                        told.push(format!("{who}: {kind}, {column:?}: {text}"));
+                    }
+                    let plain = kind == "translation" || column == Some("fields.field_words");
+                    assert!(plain || text.contains("Plain"), "{who}, {column:?}: {text}");
+                }
+            }
+        }
+        for path in [
+            format!("/user/{}", world.ada.id),
+            format!("/it/user/{}", world.ada.id),
+        ] {
+            let (_, _, page) = world.site.get(&world.ada.cookies, &path).await;
+            assert!(page.contains(AWAY), "{path}: {page}");
+            if says(&page) {
+                told.push(path);
+            }
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}

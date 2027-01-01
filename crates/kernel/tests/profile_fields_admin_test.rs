@@ -775,3 +775,37 @@ fn a_profile_is_never_moderated() {
         assert!(status.is_redirection(), "{html}");
     });
 }
+
+/// Who opens a field is told that it opens what people wrote before, and who adds one that
+/// a deleted field of its name may have left values; no other type's forms say either.
+#[test]
+fn the_forms_of_a_field_say_that_old_values_become_visible() {
+    run_test(async {
+        let site = ProfileSite::shared("pfold").await;
+        let owner = site.owner().await;
+        let edits = "If you let more people see it, what people have already entered becomes \
+                     visible to them too.";
+        let adds = "If a deleted field had this name, what people entered there comes back \
+                    with it, and becomes visible to everybody you show the field to.";
+        for (page, says, not) in [
+            (format!("{FIELDS}/field_town/edit"), edits, adds),
+            (FIELDS.to_string(), adds, edits),
+        ] {
+            let (_, _, html) = site.get(&owner.cookies, &page).await;
+            assert!(html.contains(says) && !html.contains(not), "{page}: {html}");
+        }
+        let types = site.app.state.content_types();
+        let others = site.within(async { types.get("page").is_some() }).await;
+        if others {
+            let (_, _, html) = site
+                .get(&owner.cookies, "/admin/structure/types/page/fields")
+                .await;
+            assert!(!html.contains(adds), "{html}");
+        }
+        // How an account is told of things cannot be opened.
+        let (_, _, html) = site
+            .get(&owner.cookies, &format!("{FIELDS}/notify_email/edit"))
+            .await;
+        assert!(!html.contains(edits), "{html}");
+    });
+}
