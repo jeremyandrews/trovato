@@ -202,6 +202,7 @@ jobs:
       - name: Make the database role
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+          CI_DATABASE_TUNING: 1
         run: ./scripts/ci-database-role.sh
 
       # Every step needs the toolchain: the lint, the selection and the gate are
