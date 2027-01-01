@@ -7,7 +7,6 @@
 
 mod common;
 #[path = "common/comment_fields.rs"]
-#[allow(dead_code)]
 mod fields;
 
 use axum::http::StatusCode;
