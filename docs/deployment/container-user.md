@@ -22,9 +22,8 @@ plugin install` writes nothing there. It copies a module only where a build left
 (`target/` beside the plugin directory), and the image has none. Put a plugin of your
 own in another directory and list it in `PLUGINS_DIR`. It only has to be readable.
 
-A command that writes a file you name (`trovato export`, `trovato config export`,
-`trovato drupal extract`) needs a directory this user can write, for example one in
-`/tmp`.
+A command that writes a file you name (`trovato export`, `trovato config export`)
+needs a directory this user can write, for example one in `/tmp`.
 
 ## A new volume
 
