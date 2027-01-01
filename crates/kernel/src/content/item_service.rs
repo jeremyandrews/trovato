@@ -2604,7 +2604,7 @@ impl ItemService {
     /// forms, never on a read; a type that cannot be read is not moderated.
     pub async fn is_moderated(&self, item_type: &str) -> bool {
         match crate::models::ItemType::find_by_type(&self.inner.pool, item_type).await {
-            Ok(Some(row)) => moderation::is_moderated(&row.settings),
+            Ok(Some(row)) => moderation::is_moderated(item_type, &row.settings),
             Ok(None) => false,
             Err(e) => {
                 warn!(error = %e, item_type, "reading whether the type is moderated failed");
@@ -2664,7 +2664,7 @@ impl ItemService {
         item_type: &str,
     ) -> Result<Option<(String, Option<serde_json::Value>)>> {
         let row = crate::models::ItemType::find_by_type(&mut *conn, item_type).await?;
-        let Some(row) = row.filter(|row| moderation::is_moderated(&row.settings)) else {
+        let Some(row) = row.filter(|row| moderation::is_moderated(item_type, &row.settings)) else {
             return Ok(None);
         };
         let value = SiteConfig::get(conn, moderation::WORKFLOWS_KEY).await?;
@@ -2704,7 +2704,7 @@ impl ItemService {
         let mut pairs = Vec::new();
         for t in types
             .iter()
-            .filter(|t| moderation::is_moderated(&t.settings))
+            .filter(|t| moderation::is_moderated(&t.type_name, &t.settings))
         {
             let id = moderation::workflow_of(&t.settings);
             let workflow = by_id

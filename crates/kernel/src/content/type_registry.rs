@@ -1346,6 +1346,9 @@ impl ContentTypeRegistry {
     /// `settings` over the whole column, so saving the edit form deleted every
     /// field the type declared, and the cache, rebuilt from the previous cache
     /// entry, hid the loss until the next reload from the database.
+    ///
+    /// The type of a site's profiles is refused moderation
+    /// (`profile_kind::refuse_moderation`).
     pub async fn update(
         &self,
         machine_name: &str,
@@ -1394,6 +1397,10 @@ impl ContentTypeRegistry {
         let opened = ItemType::open_for_write(&mut tx, machine_name)
             .await?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
+        let patch = serde_json::Value::Object(patch);
+        if opened.row.kind == crate::content::kind::PROFILE_KIND {
+            crate::content::profile_kind::refuse_moderation(&opened.row.settings, &patch)?;
+        }
         let target = WriteTarget::of(&opened);
         let sql = format!(
             "UPDATE {table} SET \
@@ -1413,7 +1420,7 @@ impl ContentTypeRegistry {
             .bind(label)
             .bind(description)
             .bind(title_label)
-            .bind(serde_json::Value::Object(patch));
+            .bind(patch);
         if let Some(site) = target.site {
             query = query.bind(site);
         }

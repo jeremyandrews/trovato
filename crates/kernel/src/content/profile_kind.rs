@@ -381,8 +381,28 @@ fn holds_to(name: &str, settings: &serde_json::Value) -> bool {
     }
 }
 
+/// Refuse `incoming`, settings of the profile type beside those `stored`, when it turns
+/// moderation on: a person's own save would wait for somebody to publish it. A type that
+/// has it already is in the way of nothing, and is read as one without
+/// ([`crate::content::moderation::is_moderated`]).
+pub(crate) fn refuse_moderation(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<()> {
+    use crate::content::moderation::asks_for_moderation;
+    if asks_for_moderation(incoming) && !asks_for_moderation(stored) {
+        anyhow::bail!("{NOT_MODERATED}");
+    }
+    Ok(())
+}
+
+/// What is said of a profile type that is to be moderated.
+pub(crate) const NOT_MODERATED: &str = "The type 'profile' cannot be moderated: a person saves their own profile, and nobody \
+     publishes it.";
+
 /// Refuse to replace the `stored` settings of the profile type with `incoming`,
-/// a config file's, when that names a field twice, or drops one of the kernel's
+/// a config file's, when that turns moderation on, names a field twice, or drops one of the
+/// kernel's
 /// own fields, changes what it holds, lets it hold more or lets more people see
 /// it, makes a field unique that not everybody sees, or adds one that holds a file: who
 /// may open a file follows from the content that shows it, and never from a profile.
@@ -391,6 +411,7 @@ pub(crate) fn refuse_changing_own_fields(
     stored: &serde_json::Value,
     incoming: &serde_json::Value,
 ) -> Result<()> {
+    refuse_moderation(stored, incoming)?;
     let fields = |settings: &serde_json::Value| -> Vec<serde_json::Value> {
         settings["fields"].as_array().cloned().unwrap_or_default()
     };

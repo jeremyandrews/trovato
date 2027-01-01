@@ -825,6 +825,16 @@ async fn render_content_type_form(
         &workflows,
         menus,
     );
+    if editing == Some(crate::content::kind::PROFILE_TYPE) {
+        for fieldset in form.elements.values_mut() {
+            for name in [
+                crate::content::moderation::SETTING,
+                crate::content::moderation::WORKFLOW_SETTING,
+            ] {
+                fieldset.children.remove(name);
+            }
+        }
+    }
     if let (Some(rules), Some(def)) = (rules, editing.and_then(|t| state.content_types().get(t))) {
         let viewer = super::helpers::user_context_for(state, user).await;
         let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
@@ -1192,7 +1202,14 @@ async fn edit_content_type_submit(
         Some(&type_name),
         form.exclude_field(),
     ));
-    errors.extend(workflow_errors(&state, &form).await);
+    if type_name != crate::content::kind::PROFILE_TYPE {
+        errors.extend(workflow_errors(&state, &form).await);
+    } else if form.switch(crate::content::moderation::SETTING) {
+        // The form has no such box, so there is no element to say it beside.
+        errors.push(ValidationError::form(
+            crate::content::profile_kind::NOT_MODERATED,
+        ));
+    }
 
     let form_state = match admin_form::check(
         &state,

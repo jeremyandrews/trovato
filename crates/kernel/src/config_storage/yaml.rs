@@ -3519,7 +3519,7 @@ async fn validate_moderation_workflows(
     match ItemType::list(pool).await {
         Ok(rows) => {
             for row in rows {
-                if crate::content::moderation::is_moderated(&row.settings) {
+                if crate::content::moderation::is_moderated(&row.type_name, &row.settings) {
                     type_workflow.insert(
                         row.type_name,
                         crate::content::moderation::workflow_of(&row.settings),
@@ -3538,7 +3538,7 @@ async fn validate_moderation_workflows(
     if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
         for pe in types {
             if let ConfigEntity::ItemType(t) = &pe.entity {
-                if crate::content::moderation::is_moderated(&t.settings) {
+                if crate::content::moderation::is_moderated(&t.type_name, &t.settings) {
                     type_workflow.insert(
                         t.type_name.clone(),
                         crate::content::moderation::workflow_of(&t.settings),
@@ -3712,7 +3712,7 @@ async fn validate_moderated_items(
     };
     let workflows: HashMap<&str, _> = settings
         .iter()
-        .filter(|(_, settings)| moderation::is_moderated(settings))
+        .filter(|(name, settings)| moderation::is_moderated(name, settings))
         .map(|(name, settings)| {
             let id = moderation::workflow_of(settings);
             (name.as_str(), moderation::find_stored(value.as_ref(), &id))
