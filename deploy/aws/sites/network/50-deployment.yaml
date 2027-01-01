@@ -77,7 +77,7 @@ spec:
         # servers fit one t4g.medium beside the platform's own pods.
         # (deploy/aws/.trivyignore.yaml)
         - name: trovato
-          image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:4136b72bfa752b3f459ae243f5a2987433bc29afe3b1c0783cd825991695b9a0
+          image: 998249988223.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:a0a9877ce7c302be6b64b72862d7ce023e8b956b70ad784cd67777d45c61393b
           ports:
             - name: http
               containerPort: 3000
