@@ -7,8 +7,9 @@
 //! it), [`ITEMS`] (a response that ran a gather query), [`PROFILES`]
 //! (one whose gather lists accounts' profiles), [`item_tag`] (one
 //! per item loaded while serving a response), [`file_tag`] (a file and every
-//! derivative of it), and a display configuration's
-//! (`lens:<item_type>.<lens>`, [`record_tag`]). [`record_item`] and
+//! derivative of it), a display configuration's (`lens:<item_type>.<lens>` on
+//! the main site, `lens:<site>/<item_type>.<lens>` on another, [`record_tag`]),
+//! and [`search_tag`] (a page of a site's search results). [`record_item`] and
 //! [`record_items`] add to whichever collector [`scope`] opened for the
 //! current task; outside one (cron, the queue worker, a command line
 //! process) they are a no-op.
@@ -36,6 +37,12 @@ pub const PROFILES: &str = "profiles";
 /// The tag for one item.
 pub fn item_tag(id: Uuid) -> String {
     format!("item:{id}")
+}
+
+/// The tag of a page of search results of the site `site`: what its items are
+/// found by, or in which order, changed.
+pub fn search_tag(site: Uuid) -> String {
+    format!("search:{site}")
 }
 
 /// The tag for the file stored at `uri`, carried by its own public answer and by
@@ -79,7 +86,7 @@ pub fn record_profiles() {
 }
 
 /// Record a display configuration tag this response was drawn with
-/// (`lens:<item_type>.<lens>`), so saving that configuration purges this
+/// ([`crate::display::plan::lens_tag`]), so saving that configuration purges this
 /// response and no other.
 pub fn record_tag(tag: &str) {
     record(tag);

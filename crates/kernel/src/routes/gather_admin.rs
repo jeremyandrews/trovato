@@ -389,7 +389,7 @@ fn builder_html(
     let mut context = tera::Context::new();
     context.insert("base_table_options", BASE_TABLE_OPTIONS);
     context.insert("spread_options", &spread_options());
-    context.insert("row_options", &row_options());
+    context.insert("row_options", &row_options(&page.values.display_json));
     context.insert("definition", page.definition);
     context.insert("unindexed_fields", page.unindexed);
     text.scope(|| {
@@ -413,8 +413,17 @@ fn spread_options() -> Vec<(String, String)> {
 }
 
 /// How each row may be drawn, `(value, label)`: as the spread chooses,
-/// as the gather's fields through their looks, or through a lens.
-fn row_options() -> Vec<(String, String)> {
+/// as the gather's fields through their looks, or through a lens the site draws
+/// with. The lens the display `stored` names, as JSON, is among them.
+fn row_options(stored: &str) -> Vec<(String, String)> {
+    let mut lenses = crate::display::lens::offered_lens_names();
+    let stored: serde_json::Value = serde_json::from_str(stored).unwrap_or_default();
+    lenses.extend(
+        stored["row"]["lens"]
+            .as_str()
+            .filter(|name| crate::display::lens::is_lens_name(name))
+            .map(str::to_string),
+    );
     let mut options = vec![
         (String::new(), "As the spread draws it".to_string()),
         (
@@ -423,7 +432,7 @@ fn row_options() -> Vec<(String, String)> {
         ),
     ];
     options.extend(
-        crate::display::lens::lens_names()
+        lenses
             .into_iter()
             .map(|lens| (format!("lens:{lens}"), format!("Through a lens: {lens}"))),
     );

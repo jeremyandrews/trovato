@@ -457,6 +457,10 @@ async fn create_site_inner(
 
     crate::menu::invalidate_config_menus();
     use crate::cache::generation::CacheKind;
+    // Its copies of the main site's templates.
+    for kind in [CacheKind::ContentTypes, CacheKind::Lenses] {
+        crate::cache::generation::bump_tenant(kind, tenant.id);
+    }
     crate::cache::generation::bump(CacheKind::TenantDomains);
     if adopted {
         // Kept with the site they were on.
