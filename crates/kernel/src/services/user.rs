@@ -1080,6 +1080,13 @@ impl UserService {
             bump(CacheKind::Gather);
             crate::menu::invalidate_config_menus();
             crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            // The account's own site, wherever the deletion was made from: its
+            // name, its items and its comments leave every page there (B644).
+            crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::of_tenant(site));
+            crate::edge_cache::purge_in(
+                crate::edge_cache::PurgeScope::of_tenant(site),
+                [crate::edge_cache::tags::user_tag(id)],
+            );
             crate::edge_cache::purge(files);
             crate::edge_cache::purge(
                 voted_items

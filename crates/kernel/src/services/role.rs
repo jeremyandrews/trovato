@@ -715,6 +715,8 @@ impl RoleService {
         tx.commit().await?;
         if revoked > 0 {
             self.inner.permissions.invalidate_all();
+            // A field a role could see may be gone from its pages (B644).
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         }
         Ok(())
     }

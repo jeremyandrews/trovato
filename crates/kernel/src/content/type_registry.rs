@@ -639,10 +639,9 @@ impl ContentTypeRegistry {
                     .await?;
         }
 
-        let mut written = vec![(
-            None,
-            Self::merge_declaration(&mut tx, def, &shared, None).await?,
-        )];
+        let first = Self::merge_declaration(&mut tx, def, &shared, None).await?;
+        let mut changed = drawn_differently(&shared, &first);
+        let mut written = vec![(None, first)];
         // Under the kernel's name a site's row may be one it wrote itself.
         let copies = if shared.plugin == crate::plugin::names::CORE {
             Vec::new()
@@ -652,11 +651,17 @@ impl ContentTypeRegistry {
         for copy in copies {
             let site = Some(copy.tenant_id);
             let row = Self::merge_declaration(&mut tx, def, &copy.item_type, site).await?;
+            changed |= drawn_differently(&copy.item_type, &row);
             written.push((site, row));
         }
         tx.commit()
             .await
             .context("failed to commit the plugin type write")?;
+        // A plugin's changed declaration changes how every page of the type
+        // is drawn, on every site that has it (B644).
+        if changed {
+            crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::Network);
+        }
 
         // Cache the rows as the database now holds them, not the declaration:
         // each also carries the fields and settings an admin set.
@@ -2021,6 +2026,15 @@ impl ContentTypeRegistry {
         self.inner.site_types.invalidate_all();
         self.inner.facts.write().clear();
     }
+}
+
+/// Whether a merged type row draws pages otherwise than the row it was merged
+/// into: its label, description, title label or settings changed.
+fn drawn_differently(before: &ItemType, after: &ItemType) -> bool {
+    before.label != after.label
+        || before.description != after.description
+        || before.title_label != after.title_label
+        || before.settings != after.settings
 }
 
 #[cfg(test)]

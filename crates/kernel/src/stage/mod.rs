@@ -510,6 +510,9 @@ impl StageService {
     pub async fn update_stage(&self, id: Uuid, input: UpdateStage) -> Result<Option<Stage>> {
         let stage = Stage::update(&self.pool, id, input).await?;
         if let Some(stage) = &stage {
+            // Who may see a stage's items may have changed (an accessible
+            // stage made internal): every page of every site (B644).
+            crate::edge_cache::purge_everything_in(crate::edge_cache::PurgeScope::Network);
             self.audit_stage("update", stage).await;
         }
         Ok(stage)
