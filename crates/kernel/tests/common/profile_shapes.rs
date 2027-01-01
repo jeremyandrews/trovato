@@ -770,6 +770,37 @@ async fn seen_to_read(
     assert!(blind.is_empty(), "no shape reads a field here: {blind:?}");
 }
 
+/// Give the profiles of the site `tenant` a private field of each name the shapes read
+/// that they do not have as made: what is under no field is nobody's to see, so that
+/// no shape would be seen to read it. Written as an import of long ago may have: a form
+/// has no field called `title`.
+async fn with_every_name(app: &TestApp, tenant: Uuid) {
+    let types = app.state.content_types();
+    on(
+        tenant,
+        types.add_field("profile", "topics", "Topics", "text"),
+    )
+    .await
+    .unwrap();
+    let more: Vec<Value> = ["deep", "language", "title", "type"]
+        .map(|name| {
+            json!({ "field_name": name, "field_type": "TextLong", "label": name,
+                    "required": false, "cardinality": 1, "settings": {} })
+        })
+        .to_vec();
+    sqlx::query(
+        "UPDATE site_item_type \
+         SET settings = jsonb_set(settings, '{fields}', settings->'fields' || $2) \
+         WHERE tenant_id = $1 AND type = 'profile'",
+    )
+    .bind(tenant)
+    .bind(Value::Array(more))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    on(tenant, types.reload_site(tenant)).await.unwrap();
+}
+
 async fn hide(db: &PgPool, items: &[Uuid], fields: &Value) {
     sqlx::query("UPDATE item SET fields = $2 WHERE id = ANY($1)")
         .bind(items)
@@ -786,6 +817,7 @@ pub fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static s
     run_test(async move {
         let app = shared_app().await;
         let (tenant, changing, pages) = world(app, "bg11p14s").await;
+        with_every_name(app, tenant).await;
         let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
         // Before and after the other person's in every order, and none.
         let states = [

@@ -1905,7 +1905,8 @@ fn a_filters_options_hold_no_hidden_field_of_a_profile() {
         let tag = Uuid::now_v7();
         for account in [id, other] {
             let profile = one_profile(&app.db, account, "the account").await;
-            let fields = json!({ "digest_frequency": mark, "topics": [tag] });
+            // In fields every profile has: what is under another name is nobody's to see.
+            let fields = json!({ "digest_frequency": mark, "notify_push": [tag] });
             set_fields(&app.db, profile, fields.clone()).await;
             common::translate(&app.db, profile, "it", "Profilo", fields).await;
         }
@@ -1933,10 +1934,10 @@ fn a_filters_options_hold_no_hidden_field_of_a_profile() {
                     .unwrap();
                 let tags = gather
                     .fetch_faceted_reachable_tag_ids(
-                        "fields.topics",
+                        "fields.notify_push",
                         "",
                         &[],
-                        "fields.topics",
+                        "fields.notify_push",
                         &Default::default(),
                         &access,
                     )
