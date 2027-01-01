@@ -737,3 +737,131 @@ async fn save(app: &TestApp, item: Uuid, body: &str) {
         .await
         .unwrap_or_else(|e| panic!("save {item}: {e:#}"));
 }
+
+/// A small, seeded generator: the same cases on every run.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next()).unwrap() % n
+    }
+}
+
+/// The SQL that narrows the files an item may name by address
+/// (`file::address::may_name_sql`, what `references::names_file` runs) is never
+/// false where the reader finds the name, over random names written in random
+/// texts: plain, percent encoded in part or whole, with entities, beside
+/// random words.
+#[test]
+fn the_sql_narrowing_never_misses_a_name_the_reader_finds() {
+    use trovato_kernel::file::address;
+    run_test(async {
+        let app = plain_site();
+        let alphabet: Vec<char> = "aZ7 ()[],;&'\"%#?+.-_~é\u{301}写🐟<>=/:x9"
+            .chars()
+            .collect();
+        let words = [
+            "see",
+            "<p>",
+            "</p>",
+            "<img src=\"",
+            "\">",
+            " ",
+            "\n",
+            "'",
+            "前",
+            "%",
+            "&#39;",
+            "&amp;",
+        ];
+        let mut random = Seeded(0x0B83A);
+        let (mut texts, mut uris, mut found) = (Vec::new(), Vec::new(), Vec::new());
+        while texts.len() < 600 {
+            let length = 1 + random.below(14);
+            let name: String = (0..length)
+                .map(|_| alphabet[random.below(alphabet.len())])
+                .collect();
+            let name = format!("d{}/{}", random.below(9), name.trim_start_matches('/'));
+            if !address::is_valid_key(&name) {
+                continue;
+            }
+            let written = match random.below(4) {
+                0 => name.clone(),
+                1 => address::encode(&name),
+                2 => name
+                    .replace('&', "&amp;")
+                    .replace('\'', "&#39;")
+                    .replace('"', "&quot;"),
+                _ => name
+                    .chars()
+                    .map(|c| {
+                        if random.below(3) == 0 {
+                            let mut buf = [0u8; 4];
+                            c.encode_utf8(&mut buf)
+                                .bytes()
+                                .map(|b| format!("%{b:02x}"))
+                                .collect()
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect(),
+            };
+            let marker = if random.below(2) == 0 {
+                "/files/"
+            } else {
+                "local://"
+            };
+            let text = format!(
+                "{}{}{marker}{written}{}{}",
+                words[random.below(words.len())],
+                words[random.below(words.len())],
+                words[random.below(words.len())],
+                words[random.below(words.len())],
+            );
+            found.push(address::Named::in_text(&text).may_be(&name));
+            texts.push(json!({ "field_body": { "value": text } }));
+            uris.push(address::uri_of(&name));
+        }
+        assert!(
+            found.iter().filter(|f| **f).count() > 300,
+            "the generator writes names the reader finds"
+        );
+        let missed: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t.n FROM unnest($1::jsonb[], $2::text[], $3::bool[]) WITH ORDINALITY \
+                 AS t(fields, uri, found, n) \
+             CROSS JOIN LATERAL (SELECT t.uri AS uri) f \
+             WHERE t.found AND NOT {}",
+            address::may_name_sql("t.fields", "f")
+        )))
+        .bind(&texts)
+        .bind(&uris)
+        .bind(&found)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        let missed: Vec<String> = missed
+            .iter()
+            .map(|n| {
+                format!(
+                    "{} in {}",
+                    uris[usize::try_from(*n - 1).unwrap()],
+                    texts[usize::try_from(*n - 1).unwrap()]
+                )
+            })
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "the narrowing missed:\n{}",
+            missed.join("\n")
+        );
+    });
+}

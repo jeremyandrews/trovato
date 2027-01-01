@@ -139,3 +139,42 @@ A page whose `RecordReference` field points at an item of this type gets one
 The stock `templates/elements/field--record-reference.html` prints an image
 that has either as a figure, with a `<figcaption>` under the image. See
 [Design-Render-Theme](design/Design-Render-Theme.md).
+
+## A file's name and its addresses
+
+A file shown in an item's text, by an address (`/files/{name}` or
+`local://{name}`), belongs to a media item and is referenced by that item just
+as one attached through a field is. One rule reads and prints those addresses,
+and it lives in one place, `crate::file::address`:
+
+- **Any valid UTF-8 name.** Spaces, brackets, quotes, `&`, `%`, `#`, `?`, `+`,
+  accents, other scripts and emoji are ordinary characters, and so are two dots
+  inside a segment (`a..b.jpg`). A name is refused only when it is empty,
+  starts with `/`, holds a NUL, another control character or `\`, or has a
+  segment that is exactly `.` or `..`. Such a name names nothing, and the
+  `/files/` route answers 404 for it.
+- **Stored decoded, printed encoded.** `file_managed.uri` and `public_path` hold
+  the name as it is. Every address the kernel prints, on its own host or under
+  a file store's or CDN's base URL, has each segment percent encoded
+  (`IMG_2459 (1).jpg` is `IMG_2459%20%281%29.jpg`); an ordinary name prints as
+  itself.
+- **Read as a browser would.** A text may hold an address plain, percent
+  encoded, or with HTML entities. After `/files/`, `?` and `#` end the path and
+  percent sequences are decoded (a path that is then not UTF-8 is read
+  literally, so `100%.jpg` is itself). After `local://` the key is tried as
+  written first, then decoded.
+- **The longest stored name wins.** Where a name ends cannot be told from the
+  characters (`see /files/a/b (1).jpg here`), so each address gives every
+  place it could end, up to the quote that opened its attribute, `<`, `>`, a
+  backtick, a line break or the end of the text, and the longest that is a
+  stored file of the item's own site is the one it names. A file of another
+  site is never named.
+- **Accents typed two ways.** An exact match wins; when there is none, a name
+  that matches once both are NFC normalized counts, when exactly one file of the
+  site does. Files copied from a Mac often have decomposed accents. The
+  `/files/` route and the reference index answer alike.
+
+Who may fetch the file does not change: a visitor may when an item they may see
+uses its media item. A site upgraded from an earlier release whose texts hold
+such names runs `trovato references rebuild` once (see
+[UPGRADING](../UPGRADING.md)).
