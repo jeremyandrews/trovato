@@ -909,6 +909,39 @@ pub async fn adopt_files(
     storage: Option<&dyn FileStorage>,
     media: Option<&MediaTypeSettings>,
 ) -> Result<Vec<Uuid>> {
+    adopt(conn, item, file_ids, named, storage, media, false).await
+}
+
+/// [`adopt_files`] as a repair runs it (`trovato references rebuild`,
+/// [`crate::content::references::rebuild`]): only permanent files are
+/// adopted, since a temporary upload becomes permanent only when someone
+/// saves the item that names it; and a media item whose own source file
+/// another media item owns is left as it is, with a warning, rather than
+/// refusing the run.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn repair_files(
+    conn: &mut PgConnection,
+    item: ItemRow<'_>,
+    file_ids: &[Uuid],
+    named: &crate::file::address::Named,
+    media: Option<&MediaTypeSettings>,
+) -> Result<Vec<Uuid>> {
+    adopt(conn, item, file_ids, named, None, media, true).await
+}
+
+/// [`adopt_files`], or with `repair` [`repair_files`].
+async fn adopt(
+    conn: &mut PgConnection,
+    item: ItemRow<'_>,
+    file_ids: &[Uuid],
+    named: &crate::file::address::Named,
+    storage: Option<&dyn FileStorage>,
+    media: Option<&MediaTypeSettings>,
+    repair: bool,
+) -> Result<Vec<Uuid>> {
     if file_ids.is_empty() && named.is_empty() {
         return Ok(Vec::new());
     }
@@ -928,6 +961,7 @@ pub async fn adopt_files(
              SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
              FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
              WHERE f.id = ANY((SELECT ids FROM used)::uuid[]) AND f.media_id IS NULL \
+               AND (NOT $6::bool OR f.status = 1) \
              ORDER BY f.id FOR NO KEY UPDATE OF f) \
          SELECT u.*, FALSE AS lost FROM unowned u \
          UNION ALL \
@@ -955,6 +989,7 @@ pub async fn adopt_files(
     .bind(&addresses.place)
     .bind(&addresses.name)
     .bind(&addresses.nfc)
+    .bind(repair)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the files the item uses")?;
@@ -997,13 +1032,16 @@ pub async fn adopt_files(
         .context("failed to read the owners of the media item's files")?;
         if let Some(file) = taken {
             warn!(item = %item.id, %file, "media: the source file is another media item's");
-            return Err(InvalidFieldValues(vec![FieldValueError::coded(
-                &media.source_field,
-                "shape",
-                "is the file of another media item: a file belongs to one media item; \
+            // A repair leaves it with its owner and goes on with the rest.
+            if !repair {
+                return Err(InvalidFieldValues(vec![FieldValueError::coded(
+                    &media.source_field,
+                    "shape",
+                    "is the file of another media item: a file belongs to one media item; \
                  use that media item, or upload the file again.",
-            )])
-            .into());
+                )])
+                .into());
+            }
         }
     }
     if unowned.is_empty() {

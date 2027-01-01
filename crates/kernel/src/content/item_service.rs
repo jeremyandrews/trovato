@@ -975,6 +975,7 @@ struct ManagedFile {
     held: bool,
     /// Whether an address of the version a save continues names it (the
     /// `before` of [`ItemService::managed_files`]). `false` outside a save.
+    #[sqlx(default)]
     named_before: bool,
     /// The type of the media item that owns it, and the words of its published
     /// translation, where the read was in a language ([`FILE_WORDS`]).
@@ -1029,23 +1030,52 @@ impl ManagedFile {
 /// from the item's stored values
 /// ([`ItemService::authorize_new_file_references`]).
 static MANAGED_FILES_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| managed_files_sql(false));
+    std::sync::LazyLock::new(|| managed_files_sql(false, false));
 
 /// [`MANAGED_FILES_SQL`] with the alternative text of the media items in the
-/// language `$13` ([`FILE_WORDS`]).
+/// language `$6` ([`FILE_WORDS`]).
 static MANAGED_FILES_TRANSLATED_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| managed_files_sql(true));
+    std::sync::LazyLock::new(|| managed_files_sql(true, false));
 
-/// The text of [`MANAGED_FILES_SQL`] and [`MANAGED_FILES_TRANSLATED_SQL`].
-/// Constant SQL.
-fn managed_files_sql(translated: bool) -> String {
+/// [`MANAGED_FILES_SQL`] with, too, the files that the addresses of a text
+/// name among the files of the writer's site (`$6` the site, `$7` to `$9` the
+/// addresses now and `$10` to `$12` those before, as
+/// [`crate::file::address::resolved_sql`] binds them), and whether those
+/// before name each one: what a save checks. A read of a file keeps
+/// [`MANAGED_FILES_SQL`], whose plan the resolving would change.
+static MANAGED_FILES_NAMED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(false, true));
+
+/// [`MANAGED_FILES_NAMED_SQL`] in the language `$13` ([`FILE_WORDS`]).
+static MANAGED_FILES_NAMED_TRANSLATED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(true, true));
+
+/// The text of [`MANAGED_FILES_SQL`] and its variants. Constant SQL.
+fn managed_files_sql(translated: bool, named: bool) -> String {
+    let language = if named { "$13" } else { "$6" };
     let (words, translation) = if translated {
         (
             FILE_WORDS,
-            " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $13",
+            format!(
+                " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = {language}"
+            ),
         )
     } else {
-        ("", "")
+        ("", String::new())
+    };
+    let (named_before, ids) = if named {
+        (
+            format!(
+                ", f.id = ANY(ARRAY(SELECT r.file_id FROM {} r)) AS named_before",
+                crate::file::address::resolved_sql("$6", "$10", "$11", "$12")
+            ),
+            format!(
+                "array_cat($2::uuid[], ARRAY(SELECT r.file_id FROM {} r))",
+                crate::file::address::resolved_sql("$6", "$7", "$8", "$9")
+            ),
+        )
+    } else {
+        (String::new(), "$2".to_string())
     };
     let public = crate::aggregate::media_uses::has_public_use("f.media_id");
     let live = crate::models::stage::LIVE_STAGE_ID;
@@ -1061,13 +1091,10 @@ fn managed_files_sql(translated: bool) -> String {
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
-          THEN {public} END, FALSE) AS public, \
-     f.id = ANY(ARRAY(SELECT r.file_id FROM {before} r)) AS named_before{words} \
+          THEN {public} END, FALSE) AS public{named_before}{words} \
      FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id{translation} \
-     WHERE f.uri = ANY($1) OR f.id = ANY(array_cat($2::uuid[], ARRAY(SELECT r.file_id FROM {named} r))) \
+     WHERE f.uri = ANY($1) OR f.id = ANY({ids}) \
         OR (f.public_path = ANY($4) AND f.tenant_id = $5)",
-        named = crate::file::address::resolved_sql("$6", "$7", "$8", "$9"),
-        before = crate::file::address::resolved_sql("$6", "$10", "$11", "$12"),
     )
 }
 
@@ -6226,26 +6253,37 @@ impl ItemService {
         saving: Option<Uuid>,
         language: Option<&str>,
     ) -> Result<Vec<ManagedFile>> {
-        let sql = match language {
-            Some(_) => &MANAGED_FILES_TRANSLATED_SQL,
-            None => &MANAGED_FILES_SQL,
+        let sql = match (named.is_some(), language.is_some()) {
+            (false, false) => &MANAGED_FILES_SQL,
+            (false, true) => &MANAGED_FILES_TRANSLATED_SQL,
+            (true, false) => &MANAGED_FILES_NAMED_SQL,
+            (true, true) => &MANAGED_FILES_NAMED_TRANSLATED_SQL,
         };
-        let (now, before) = named.map_or_else(Default::default, |(now, before)| {
-            (now.params(), before.map(|b| b.params()).unwrap_or_default())
-        });
         let query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
             .bind(addresses)
-            .bind(crate::tenant_scope::tenant())
-            .bind(crate::tenant_scope::write_tenant())
-            .bind(now.place)
-            .bind(now.name)
-            .bind(now.nfc)
-            .bind(before.place)
-            .bind(before.name)
-            .bind(before.nfc);
+            .bind(crate::tenant_scope::tenant());
+        let query = match named {
+            Some((now, before)) => {
+                let (now, before) = (
+                    now.params(),
+                    before
+                        .map(crate::file::address::Named::params)
+                        .unwrap_or_default(),
+                );
+                query
+                    .bind(crate::tenant_scope::write_tenant())
+                    .bind(now.place)
+                    .bind(now.name)
+                    .bind(now.nfc)
+                    .bind(before.place)
+                    .bind(before.name)
+                    .bind(before.nfc)
+            }
+            None => query,
+        };
         let query = match language {
             Some(language) => query.bind(language),
             None => query,
@@ -6566,7 +6604,7 @@ impl ItemService {
             "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
              {alt} AS alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
-             FALSE AS held, FALSE AS named_before, \
+             FALSE AS held, \
              COALESCE(o.items, '{{}}') AS referenced_by{words} \
              FROM file_managed f \
              LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id {translation}\

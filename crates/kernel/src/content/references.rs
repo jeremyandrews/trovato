@@ -540,9 +540,10 @@ async fn holders(
 /// items and whose text embeds no file is left as it is (an import's second pass); otherwise its rows are
 /// rewritten too, so the rows of a field that no longer names items go.
 ///
-/// With `adopt`, every file a version of an item references that no media
-/// item owns is given one first ([`crate::content::media::adopt_files`], the
-/// media type's own settings for a media item), so the rows written name it:
+/// With `adopt`, every permanent file a version of an item references that
+/// no media item owns is given one first
+/// ([`crate::content::media::repair_files`], the media type's own settings
+/// for a media item), so the rows written name it:
 /// the repair of `trovato references rebuild`. The locks are taken in the
 /// order a save takes them: the item rows, then the files (`adopt_files`),
 /// then the item types' (`media_uses::lock_types`).
@@ -569,8 +570,8 @@ pub(crate) async fn rewrite(
             let media =
                 crate::content::media::type_settings(conn, &holder.item_type, holder.id).await?;
             for ((_, _, fields), refs) in holder.versions.iter().zip(&holder.refs) {
-                // Boxed: `adopt_files` rewrites an item's rows through here.
-                Box::pin(crate::content::media::adopt_files(
+                // Boxed: `repair_files` rewrites an item's rows through here.
+                Box::pin(crate::content::media::repair_files(
                     conn,
                     crate::content::item_write::ItemRow {
                         id: holder.id,
@@ -580,7 +581,6 @@ pub(crate) async fn rewrite(
                     },
                     &refs.ids,
                     &refs.named,
-                    None,
                     media.as_ref(),
                 ))
                 .await?;

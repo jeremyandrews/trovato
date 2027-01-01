@@ -517,11 +517,8 @@ async fn shared_files(conn: &mut sqlx::PgConnection, owner: uuid::Uuid) -> anyho
         .bind(owner)
         .fetch_all(&mut *conn)
         .await?;
-    let mut shared: std::collections::BTreeSet<uuid::Uuid> = pairs
-        .iter()
-        .filter(|p| p.3)
-        .map(|p| p.0)
-        .collect();
+    let mut shared: std::collections::BTreeSet<uuid::Uuid> =
+        pairs.iter().filter(|p| p.3).map(|p| p.0).collect();
     let undecided: Vec<&(uuid::Uuid, uuid::Uuid, uuid::Uuid, bool)> = pairs
         .iter()
         .filter(|p| !p.3 && !shared.contains(&p.0))
@@ -548,7 +545,10 @@ async fn shared_files(conn: &mut sqlx::PgConnection, owner: uuid::Uuid) -> anyho
     }
     let mut resolved = std::collections::HashMap::new();
     for (site, named) in &by_site {
-        resolved.insert(*site, crate::file::address::resolve(conn, *site, named).await?);
+        resolved.insert(
+            *site,
+            crate::file::address::resolve(conn, *site, named).await?,
+        );
     }
     for (file, item, site, _) in undecided {
         let (Some(named), Some(found)) = (named_of.get(item), resolved.get(site)) else {
