@@ -127,10 +127,12 @@ impl World {
     async fn translates(&self, language: &str, fields: Value) {
         let db = &self.site.app.db;
         sqlx::query(
-            "INSERT INTO language (id, label, weight, is_default) VALUES ($1, $1, 1, false) \
+            "INSERT INTO language (id, label, weight, is_default) VALUES ($1, $2, 1, false) \
              ON CONFLICT DO NOTHING",
         )
         .bind(language)
+        // By its name, which other tests on the suite's database read.
+        .bind(if language == "fr" { "French" } else { "Italian" })
         .execute(db)
         .await
         .unwrap();
