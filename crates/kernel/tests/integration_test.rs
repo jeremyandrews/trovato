@@ -3199,6 +3199,7 @@ fn e2e_admin_add_search_config() {
         // Use the existing 'page' content type
         let type_name = "page";
         let field_name = "search_test_field";
+        forget_search_weights_on_exit(app, type_name);
 
         // STEP 0: arrange to give `page` back. This test adds a field to a type
         // the whole suite shares, so without this the field is left behind for
@@ -3324,21 +3325,32 @@ fn e2e_admin_add_search_config() {
 
         // Verify search config was created
         let exists: bool = sqlx::query_scalar(
-        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_field_config WHERE bundle = '{type_name}' AND field_name = '{field_name}')"))
+        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_weights_of(NULL, '{type_name}') WHERE field_name = '{field_name}')"))
     )
     .fetch_one(&app.db)
     .await
     .unwrap();
 
         assert!(exists, "Search config should exist for field {field_name}");
+    });
+}
 
-        // Clean up
-        sqlx::query("DELETE FROM search_field_config WHERE bundle = $1 AND field_name = $2")
-            .bind(type_name)
-            .bind(field_name)
-            .execute(&app.db)
-            .await
-            .ok();
+/// Take every search weight of `type_name` away again when the test ends, the main
+/// site's own set and the shared ones, and the job their changes queued.
+fn forget_search_weights_on_exit(app: &TestApp, type_name: &'static str) {
+    common::forget_vector_jobs_on_exit(&app.db, type_name);
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM site_search_field_config WHERE item_type = $1",
+            "DELETE FROM search_field_config WHERE bundle = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(type_name)
+                .execute(&pool)
+                .await
+                .expect("take the search weights away");
+        }
     });
 }
 
@@ -3351,6 +3363,7 @@ fn e2e_admin_remove_search_config() {
         // Use the existing 'page' content type which has a 'body' field
         let type_name = "page";
         let field_name = "body";
+        forget_search_weights_on_exit(app, type_name);
 
         // Create a search config to delete
         sqlx::query(
@@ -3402,7 +3415,7 @@ fn e2e_admin_remove_search_config() {
 
         // Verify search config was deleted
         let exists: bool = sqlx::query_scalar(
-        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_field_config WHERE bundle = '{type_name}' AND field_name = '{field_name}')"))
+        sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM search_weights_of(NULL, '{type_name}') WHERE field_name = '{field_name}')"))
     )
     .fetch_one(&app.db)
     .await

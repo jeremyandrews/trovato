@@ -851,7 +851,7 @@ fn search_follows_the_items_own_sites_type() {
         for site in [&site, &other] {
             tenant_scope::scope(
                 scope_of(site.tenant),
-                app().state.search().reindex_bundle(&name),
+                app().state.search().reindex_own_type(&name),
             )
             .await
             .unwrap();

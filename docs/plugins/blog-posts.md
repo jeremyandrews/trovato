@@ -20,7 +20,10 @@ own screens:
   the slug is a tag in the kernel's **Tags** category. An unknown name or slug
   answers 404.
 - Feeds: `/blog/feed.xml` (RSS) and `/blog/feed.atom` (Atom), and the same
-  under each author and tag address, 20 posts each.
+  under each author and tag address, 20 posts each. Each entry carries the
+  whole post as well as its summary, so a feed reader shows it in full. To send
+  the summary alone, edit the `blog_listing` gather (**Structure, Gathers**,
+  `/admin/gather`) and untick **Each entry carries the full text** in its Feed section.
 
 Posts are written at **Content, Add content, Blog Post**.
 

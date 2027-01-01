@@ -22,8 +22,8 @@ use trovato_kernel::config_storage::yaml::{
     ConfigImportFailed, export_config, import_config, import_config_with_env,
 };
 use trovato_kernel::config_storage::{
-    ConfigPluginStatus, ConfigStorage, DirectConfigStorage, PluginConfigSet, entity_types,
-    plugin_config,
+    ConfigEntity, ConfigFilter, ConfigPluginStatus, ConfigStorage, DirectConfigStorage,
+    PluginConfigSet, entity_types, plugin_config,
 };
 /// A database created for one test and dropped when the process exits.
 ///
@@ -3422,4 +3422,101 @@ async fn the_ai_profile_caps_hold_on_save_and_on_load() {
     assert_eq!(loaded.brand.voice, "ü".repeat(BRAND_VOICE_MAX_CHARS));
 
     db.cleanup().await;
+}
+
+/// A storage that is told of the lenses once, for the checks, and fails when it is
+/// told of them again, before they are saved.
+struct LensesFailLater {
+    inner: DirectConfigStorage,
+    told: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ConfigStorage for LensesFailLater {
+    async fn load(&self, entity_type: &str, id: &str) -> anyhow::Result<Option<ConfigEntity>> {
+        self.inner.load(entity_type, id).await
+    }
+    async fn save(&self, entity: &ConfigEntity) -> anyhow::Result<()> {
+        self.inner.save(entity).await
+    }
+    async fn delete(&self, entity_type: &str, id: &str) -> anyhow::Result<bool> {
+        self.inner.delete(entity_type, id).await
+    }
+    async fn list(
+        &self,
+        entity_type: &str,
+        filter: Option<&ConfigFilter>,
+    ) -> anyhow::Result<Vec<ConfigEntity>> {
+        self.inner.list(entity_type, filter).await
+    }
+    async fn expect_lenses(
+        &self,
+        coming: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeMap<String, bool>,
+    ) -> anyhow::Result<()> {
+        if self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            anyhow::bail!("the lenses went away");
+        }
+        self.inner.expect_lenses(coming, enabled).await
+    }
+    fn forget_lenses(&self, coming: &std::collections::BTreeSet<String>) {
+        self.inner.forget_lenses(coming);
+    }
+}
+
+/// When what the lenses are checked with cannot be loaded in the middle of an
+/// import, each lens is reported as not written, with what was, and the rest of
+/// the set is finished: a role has its permissions.
+#[tokio::test]
+async fn lenses_that_cannot_be_prepared_fail_alone() {
+    let db = ScratchDb::new("lenslater").await;
+    let storage = LensesFailLater {
+        inner: db.storage(),
+        told: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let role_id = "0193a5a0-0002-7000-8000-0000000000e7";
+    let dir = TempConfigDir::new("lenslater");
+    dir.write(
+        &format!("role.{role_id}.yml"),
+        &role_yaml(role_id, "lens_later", Some(&["access content"])),
+    );
+    dir.write(
+        "item_type.lens_later.yml",
+        "type: lens_later\nlabel: Later\ndescription: null\nhas_title: true\ntitle_label: null\n\
+         plugin: core\nsettings:\n  fields: []\n",
+    );
+    for lens in ["full", "card"] {
+        dir.write(
+            &format!("lens.lens_later.{lens}.yml"),
+            &format!("item_type: lens_later\nlens: {lens}\nfields:\n  - field: title\n"),
+        );
+    }
+
+    let err = import_config(&storage, db.pool(), dir.path(), false)
+        .await
+        .expect_err("the lenses were not written");
+    let failed = err
+        .downcast_ref::<ConfigImportFailed>()
+        .unwrap_or_else(|| panic!("the error must be a ConfigImportFailed, got: {err:#}"));
+    let files: Vec<&str> = failed
+        .failures
+        .iter()
+        .map(|f| f.filename.as_str())
+        .collect();
+    assert_eq!(
+        files,
+        ["lens.lens_later.card.yml", "lens.lens_later.full.yml"],
+        "{failed}"
+    );
+    for failure in &failed.failures {
+        assert_eq!(failure.error, "not written: the lenses went away");
+    }
+    assert_eq!(failed.imported.get(entity_types::ITEM_TYPE), Some(&1));
+    assert_eq!(failed.imported.get(entity_types::ROLE), Some(&1));
+    assert_eq!(failed.imported.get(entity_types::LENS), None);
+    assert_eq!(
+        permissions_of(&db, role_id).await,
+        ["access content".to_string()],
+        "the role was left without its permissions"
+    );
 }

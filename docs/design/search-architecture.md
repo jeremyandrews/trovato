@@ -13,12 +13,12 @@ The static index is built by the kernel, not by a plugin, because a WASM plugin 
 The vector holds:
 
 - the title, at weight A;
-- every text field the type declares (`Text` and `TextLong`, value and summary), plus a `Link` field's title and a `List` field's label, each at its weight from `search_field_config`, and at D when it has none. A weight says how much a field counts. It does not decide whether the field is searched;
+- every text field the type declares (`Text` and `TextLong`, value and summary), plus a `Link` field's title and a `List` field's label, each at the weight the item's site gives it, and at D when it has none. A weight says how much a field counts. It does not decide whether the field is searched;
 - the body and subject of every published comment under a published parent, at D, unless the item's comment mode is hidden.
 
-Markup is stripped before indexing. The `search_field_config` table maps a content type (`bundle`) and a field name to a weight letter from A to D, one row per pair. An administrator sets weights on the type's search screen, and a site can carry them in a config set.
+Markup is stripped before indexing. A weight is a letter from A to D for one field of one content type. Every site has its own: `search_field_config` holds what plugins ship, `site_search_field_config` what a site set, and once a site has set one weight of a type only its own weights of that type count. The database function `search_weights_of(site, type)` answers which those are. An administrator, or on a site's own host its owner, sets weights on the type's search screen, and a config set carries them. A change is applied to the site's content of that type at the next cron run.
 
-A type can switch itself out of search or switch its comments out. Both are stored in the type's settings under `search`, as `{"include": ..., "comments": ...}`, and only an explicit `false` turns one off. The screen is `/admin/structure/types/{type}/search` and needs `administer site`. Saving it recomputes the type's vectors and queues the type's items for the static index.
+A type can switch itself out of search or switch its comments out. Both are stored in the type's settings under `search`, as `{"include": ..., "comments": ...}`, and only an explicit `false` turns one off. The screen is `/admin/structure/types/{type}/search` and needs `administer site`, or `administer site item types` on a site's own host. Saving it recomputes the type's vectors and queues the type's items for the static index.
 
 `SearchService::search` builds the query. The visitor's words are read the way `websearch_to_tsquery` reads them: every word must match, a quoted phrase matches as a phrase, `or` matches either side and a leading dash excludes a word. The kernel then renders each word as a prefix match, so `kernel` finds `kerneltrap`. Parsing never fails on punctuation. Results are ranked by `ts_rank` times the type boost from the search settings, then by creation date, and each carries a `ts_headline` snippet with markup stripped.
 
