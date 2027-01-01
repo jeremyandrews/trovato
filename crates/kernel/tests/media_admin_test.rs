@@ -1174,11 +1174,13 @@ fn a_use_written_while_the_delete_runs_refuses_it() {
     });
 }
 
-/// The generic delete of an unused media item takes its files' rows with it
-/// and queues their bytes for erasure, which keeps them from being served
-/// until the file cleanup removes them.
+/// The media library's delete takes its files' rows with the media item, in its
+/// transaction, and queues their bytes for erasure, which keeps them from
+/// being served until they are gone: a file storage fails to remove stays
+/// queued for the file cleanup.
 #[test]
 fn a_deleted_media_items_files_wait_in_the_erasure_queue() {
+    use trovato_kernel::content::media_usage::MediaDelete;
     run_test(async {
         let app = site();
         let (media, (file, _, uri)) = image(app, &format!("bg15j queued {}", stamp())).await;
@@ -1190,7 +1192,20 @@ fn a_deleted_media_items_files_wait_in_the_erasure_queue() {
                 .execute(&db)
                 .await;
         });
-        assert!(app.state.items().delete(media, &admin()).await.unwrap());
+        let item = app
+            .state
+            .items()
+            .load_shown(media)
+            .await
+            .unwrap()
+            .expect("the media item");
+        let deleted = app
+            .state
+            .items()
+            .delete_media(&item, &admin(), false, true)
+            .await
+            .unwrap();
+        assert_eq!(deleted, MediaDelete::Deleted(vec![uri.clone()]));
         let row: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
                 .bind(file)

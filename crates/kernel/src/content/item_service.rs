@@ -5888,12 +5888,10 @@ impl ItemService {
         if item.kind == PROFILE_CODE {
             return Err(super::profile_kind::ProfileRefused::GoesWithAccount.into());
         }
-        // A media item checks its uses under its row lock, and takes its files'
-        // rows with it; their bytes are erased by the file cleanup, which has
-        // their addresses.
+        // A media item checks its uses under its row lock; its files stay.
         if item.kind == crate::content::kind::MEDIA_CODE {
             use super::media_usage::{MediaDelete, MediaInUse};
-            return match self.delete_media(&item, user, used_media).await? {
+            return match self.delete_media(&item, user, used_media, false).await? {
                 MediaDelete::Deleted(_) => Ok(true),
                 MediaDelete::Gone => Ok(false),
                 MediaDelete::Used(uses) => Err(MediaInUse(uses).into()),
@@ -5939,20 +5937,24 @@ impl ItemService {
     /// refused delete tells no plugin, and again in the delete's transaction
     /// once it holds the media item's row: a reference added meanwhile holds
     /// the row's key, so it has committed, and is seen, or waits and then
-    /// fails on the missing target. The rows of its files go in the same
-    /// transaction, read under their lock, so a file given to it meanwhile goes
-    /// too and no other item can take one; their addresses are queued in
-    /// `pending_file_erasure`, which keeps them from being served until their
-    /// bytes are gone, and answered for the caller to erase now.
+    /// fails on the missing target. With `with_files` (the media library's
+    /// delete), the rows of its files go in the same transaction, read under
+    /// their lock, so a file given to it meanwhile goes too and no other item
+    /// can take one; their addresses are queued in `pending_file_erasure`,
+    /// which keeps them from being served until their bytes are gone, and
+    /// answered for the caller to erase now. Without it (the kernel's own
+    /// delete), its files stay, with no media item, for their uploader and
+    /// the next item that names them.
     ///
     /// # Errors
     ///
     /// A statement's failure.
-    pub(crate) async fn delete_media(
+    pub async fn delete_media(
         &self,
         item: &Item,
         user: &UserContext,
         force: bool,
+        with_files: bool,
     ) -> Result<super::media_usage::MediaDelete> {
         use super::media_usage::{self, MediaDelete};
         let id = item.id;
@@ -5997,27 +5999,35 @@ impl ItemService {
         } else {
             HashSet::new()
         };
-        let owned: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM file_managed WHERE media_id = $1 ORDER BY id FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .context("failed to lock the media item's files")?;
+        let owned: Vec<Uuid> = if with_files {
+            sqlx::query_scalar(
+                "SELECT id FROM file_managed WHERE media_id = $1 ORDER BY id FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to lock the media item's files")?
+        } else {
+            Vec::new()
+        };
         let Some(translations) = Item::delete_taking_in(&mut tx, id).await? else {
             tx.rollback().await?;
             return Ok(MediaDelete::Gone);
         };
-        let uris: Vec<String> = sqlx::query_scalar(
-            "WITH gone AS (DELETE FROM file_managed WHERE id = ANY($1) RETURNING uri), \
+        let uris: Vec<String> = if owned.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(
+                "WITH gone AS (DELETE FROM file_managed WHERE id = ANY($1) RETURNING uri), \
              queued AS (INSERT INTO pending_file_erasure (uri) SELECT uri FROM gone \
                         ON CONFLICT DO NOTHING) \
              SELECT uri FROM gone ORDER BY uri",
-        )
-        .bind(&owned)
-        .fetch_all(&mut *tx)
-        .await
-        .context("failed to queue the media item's files for erasure")?;
+            )
+            .bind(&owned)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to queue the media item's files for erasure")?
+        };
         tx.commit().await.context("failed to commit media delete")?;
         crate::menu::invalidate_config_menus();
 

@@ -432,7 +432,11 @@ pub async fn delete(
         return Ok(Err(Refused::Denied));
     }
     let forced = force && may_force(viewer);
-    let uris = match state.items().delete_media(&item, viewer, forced).await? {
+    let uris = match state
+        .items()
+        .delete_media(&item, viewer, forced, true)
+        .await?
+    {
         MediaDelete::Deleted(uris) => uris,
         MediaDelete::Used(uses) => return Ok(Err(Refused::Used(uses))),
         MediaDelete::Gone => return Ok(Err(Refused::NotFound)),
