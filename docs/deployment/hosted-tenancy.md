@@ -340,8 +340,9 @@ skipped too, each with a warning naming the plugin. Every other setting
 with a warning. A file whose id the network holds stops
 the import with nothing written. A category, a gather and a tile's machine name are
 the site's own whatever other sites have, but for the category `stages`, which is
-skipped with a warning when the file changes it. A gather at an address (a route or a
-feed path) another gather of the site has stops the import, naming both.
+skipped with a warning when the file changes it. A gather with a feed path another
+gather of the site has stops the import, naming both. A route is not compared: two
+gathers of a site with one route are both stored, and one of them answers there.
 A tag file whose slug another tag of the site's category has stops the import too,
 naming the file and the slug, and `--dry-run` says so.
 

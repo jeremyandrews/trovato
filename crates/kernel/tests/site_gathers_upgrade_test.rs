@@ -18,6 +18,7 @@ use common::TestApp;
 use install::Install;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use trovato_kernel::cache::page::{Lookup, PageCache, entry_key};
 use trovato_kernel::gather::GatherService;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -155,6 +156,7 @@ async fn serve(install: &Install) -> TestApp {
         config.runtime.network_host = Some(NETWORK_HOST.to_string());
         config.runtime.base_domain = Some("bg57s7-up.invalid".to_string());
         config.site_url = format!("https://{NETWORK_HOST}");
+        config.runtime.page_cache.ttl_secs = 300;
     })
     .await
 }
@@ -523,4 +525,182 @@ async fn a_first_start_stopped_half_way_or_run_twice_at_once() {
         }
     }
     assert_eq!(owners(&pool, "fair_3").await, ["default", "one", "two"]);
+}
+
+/// The plugin `name` of this repository in `install`'s plugins folder, without what
+/// it runs.
+fn put_on_disk(install: &Install, name: &str) {
+    let from = common::project_root().join("plugins").join(name);
+    let to = install.plugin_dir(name);
+    std::fs::create_dir_all(to.join("migrations")).unwrap();
+    let manifest = format!("{name}.info.toml");
+    std::fs::copy(from.join(&manifest), to.join(&manifest)).unwrap();
+    for file in std::fs::read_dir(from.join("migrations")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join("migrations").join(file.file_name())).unwrap();
+    }
+}
+
+/// `name` in the database, off, with `migrations` applied.
+async fn known_plugin(pool: &PgPool, name: &str, migrations: &[&str]) {
+    sqlx::query(
+        "INSERT INTO plugin_status (name, status, version, installed_at, updated_at) \
+         VALUES ($1, 0, '0.99.0', 1, 1)",
+    )
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+    for file in migrations {
+        sqlx::query(
+            "INSERT INTO plugin_migration (plugin, migration, applied_at) VALUES ($1, $2, 1)",
+        )
+        .bind(name)
+        .bind(file)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A gather as an earlier release's migration stored it, of a plugin that has a later
+/// migration to run, is nobody's edit: no site gets a copy, whether the plugin is in
+/// the plugins folder at the first start or comes back later, and the migration then
+/// brings it up to date for all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_is_behind_keeps_its_gather() {
+    const PLUGIN: &str = "trovato_scheduled_publishing";
+    const FIRST: &str = include_str!(
+        "../../../plugins/trovato_scheduled_publishing/migrations/001_gather_queries.sql"
+    );
+    const SECOND: &str = include_str!(
+        "../../../plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql"
+    );
+    for on_disk in [true, false] {
+        let (install, one, _) = earlier("bg57s7_behind").await;
+        let pool = install.db.pool().clone();
+        sqlx::raw_sql(FIRST).execute(&pool).await.unwrap();
+        known_plugin(&pool, PLUGIN, &["migrations/001_gather_queries.sql"]).await;
+        if on_disk {
+            put_on_disk(&install, PLUGIN);
+        }
+        migrate(&install).await;
+        drop(install.start().await);
+        let copies = owners(&pool, "scheduled_items").await;
+        assert!(copies.is_empty(), "on disk {on_disk}: {copies:?}");
+        // The plugin is back: its waiting migration runs.
+        sqlx::raw_sql(SECOND).execute(&pool).await.unwrap();
+        let state = install.start().await;
+        for tenant in [DEFAULT_TENANT_ID, one] {
+            let served = tenant_scope::scope(scope_of(tenant), async {
+                assert!(state.gather().copy_and_shipped("scheduled_items").is_none());
+                state.gather().shipped_query("scheduled_items")
+            })
+            .await
+            .expect("the plugin's gather");
+            let text = serde_json::to_string(&served).unwrap();
+            assert!(!text.contains("->>"), "the first release's form: {text}");
+            assert!(text.contains("/admin/content/scheduled"), "{text}");
+        }
+    }
+}
+
+/// An edited gather of a plugin of ours that is there and up to date is divided, and
+/// one the operator wrote is theirs though its row names that plugin: each site has
+/// it, a new site gets a copy, and it can be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operators_gather_that_names_our_plugin_is_the_operators() {
+    let (install, one, _) = earlier("bg57s7_named").await;
+    let pool = install.db.pool().clone();
+    put_on_disk(&install, "trovato_blog");
+    for sql in [
+        include_str!("../../../plugins/trovato_blog/migrations/001_seed_gather_query.sql"),
+        include_str!("../../../plugins/trovato_blog/migrations/002_author_and_tag_feeds.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    known_plugin(
+        &pool,
+        "trovato_blog",
+        &[
+            "migrations/001_seed_gather_query.sql",
+            "migrations/002_author_and_tag_feeds.sql",
+        ],
+    )
+    .await;
+    sqlx::query("UPDATE gather_query SET label = 'Journal' WHERE query_id = 'blog_listing'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, plugin) in [("my_posts", "trovato_blog"), ("my_notes", "blog")] {
+        let mut mine = listing(id, id);
+        mine["plugin"] = json!(plugin);
+        store(&pool, None, &mine).await;
+    }
+    migrate(&install).await;
+    let state = install.start().await;
+    let all = ["default", "one", "two"];
+    for id in ["blog_listing", "my_posts", "my_notes"] {
+        assert_eq!(owners(&pool, id).await, all, "{id}");
+    }
+    for id in ["my_posts", "my_notes"] {
+        let template: bool = sqlx::query_scalar(
+            "SELECT template FROM site_gather_query WHERE tenant_id = $1 AND query_id = $2",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(template, "{id}");
+        let deleted = tenant_scope::scope(scope_of(one), state.gather().delete_query(id))
+            .await
+            .unwrap();
+        assert!(deleted, "{id} cannot be deleted");
+        assert_eq!(owners(&pool, id).await, ["default", "two"], "{id}");
+    }
+}
+
+/// A page the release before kept carries the tag `site` and no site's own, which a
+/// gather change on a site purges now: the first start purges them all, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_page_the_release_before_kept_outlives_the_first_start() {
+    let (install, one, _) = earlier("bg57s7_kept").await;
+    migrate(&install).await;
+    let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL must be set");
+    let cache = PageCache::new(
+        redis::Client::open(redis_url).unwrap(),
+        std::sync::Arc::new(trovato_kernel::metrics::Metrics::new()),
+        300,
+    );
+    let key = entry_key(one, true, &host_of("one"), "/fairs", "").unwrap();
+    let Lookup::Miss {
+        purges: Some(purges),
+    } = cache.lookup(&key).await
+    else {
+        panic!("nothing is kept yet, and Redis answers");
+    };
+    let tags = vec!["site".to_string(), "items".to_string()];
+    let html = "text/html; charset=utf-8";
+    assert!(
+        cache
+            .store(
+                &key,
+                purges,
+                200,
+                html,
+                None,
+                "Kept".to_string(),
+                tags,
+                false
+            )
+            .await
+    );
+    assert!(matches!(cache.lookup(&key).await, Lookup::Hit(_)));
+    let app = serve(&install).await;
+    trovato_kernel::edge_cache::drain_now(&app.state).await;
+    assert!(
+        matches!(cache.lookup(&key).await, Lookup::Miss { .. }),
+        "the kept page is still served"
+    );
 }

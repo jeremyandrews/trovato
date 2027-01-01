@@ -418,8 +418,9 @@ pub struct DividedGathers {
     pub changed: Vec<String>,
     /// The main site's own gathers, now templates.
     pub templates: Vec<String>,
-    /// Gathers of a plugin that is none of this repository's, or that is behind
-    /// with its migrations: left as they are, as if shipped.
+    /// Gathers of a plugin that is none of this repository's, or changed ones of a
+    /// plugin of ours that is behind with its migrations or not on disk: left as
+    /// they are, as if shipped.
     pub unread: Vec<String>,
     /// How many copies the sites were given.
     pub copies: u64,
@@ -439,15 +440,17 @@ pub struct DividedGathers {
 pub async fn gathers(
     pool: &PgPool,
     behind: &std::collections::HashSet<String>,
+    on_disk: &crate::migrate::PluginSet,
 ) -> Result<Option<DividedGathers>> {
     let kind = DefinitionKind::Gather;
     let Some(mut tx) = begin(pool, kind).await? else {
         return Ok(None);
     };
-    let known: Vec<String> = sqlx::query_scalar("SELECT name::text FROM plugin_status")
+    let mut others: Vec<String> = sqlx::query_scalar("SELECT name::text FROM plugin_status")
         .fetch_all(&mut *tx)
         .await
         .context("failed to read the plugins")?;
+    others.retain(|name| !names::is_bundled_only(name));
     let rows: Vec<store::Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM gather_query ORDER BY query_id FOR UPDATE",
         store::COLS
@@ -469,14 +472,24 @@ pub async fn gathers(
         };
         match shipped_gather(owner, &id)? {
             Some(shipped) if same_gather(&row, &shipped) => divided.shipped += 1,
-            Some(_) if names_plugin(behind, &row.plugin) => divided.unread.push(id),
+            // Whether one that is not on disk is behind, nobody can tell.
+            Some(_)
+                if names_plugin(behind, &row.plugin)
+                    || !(of_kernel || names_plugin(on_disk.keys(), &row.plugin)) =>
+            {
+                divided.unread.push(id);
+            }
             Some(shipped) => {
                 divided.copies += give_gather(&mut tx, &row, &shipped.plugin, true).await?;
                 store::put_shipped_in(&mut tx, &shipped, now).await?;
                 divided.changed.push(id);
             }
-            // The kernel's ids are its own: one it shipped once.
-            None if (of_kernel && id.starts_with("core.")) || names_plugin(&known, &row.plugin) => {
+            // The kernel's ids are its own: one it shipped once. What a plugin that is
+            // not ours ships nobody here knows. One that names a plugin of ours that
+            // does not ship it is the operator's, whatever its row says.
+            None if (of_kernel && id.starts_with("core."))
+                || names_plugin(&others, &row.plugin) =>
+            {
                 divided.unread.push(id);
             }
             None => {
@@ -495,7 +508,7 @@ pub async fn gathers(
         warn!(
             query_id = %id,
             "this gather is of a plugin outside this release, or of one that has migrations to \
-             run: it is left as it is and counts as shipped"
+             run or is not in the plugins folder: it is left as it is and counts as shipped"
         );
     }
     info!(

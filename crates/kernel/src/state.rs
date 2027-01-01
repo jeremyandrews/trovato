@@ -1463,9 +1463,15 @@ impl AppState {
                 let behind = crate::plugin::migration::with_pending(&db, discovered)
                     .await
                     .context("failed to read which plugins are behind")?;
-                crate::services::catalogue_split::gathers(&db, &behind)
+                let divided = crate::services::catalogue_split::gathers(&db, &behind, discovered)
                     .await
-                    .context("failed to give every site its own gathers")
+                    .context("failed to give every site its own gathers")?;
+                if divided.is_some() {
+                    // A page the release before kept names no site, so a site's change
+                    // would not reach it: every kept page goes, this once.
+                    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+                }
+                anyhow::Ok(())
             })
             .await?;
         }

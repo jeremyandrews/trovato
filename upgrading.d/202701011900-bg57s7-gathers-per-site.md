@@ -37,6 +37,10 @@ change it, and a change reached every site at once. Now each site has its own:
   import no longer stops over them.
 - `trovato config import` without `--site` writes the main site's gathers. It changed a
   gather that another site has in place before.
+- **Export again after the upgrade.** An export of a hosted network that an earlier
+  release made without `--site` holds the gathers of every site. Imported without
+  `--site` now, it makes the other sites' gathers the main site's too. Do not import such
+  a set, or take the other sites' `gather_query` files out of it first.
 
 **What happens to what you have.** Every site shows after the upgrade what it showed
 before, at the same addresses. A shipped gather nobody edited stays as it is. One you
@@ -47,7 +51,9 @@ answers on the main site alone, as before, and no site gets a copy.
 
 A gather of a plugin that is not one of ours stays as it is and counts as shipped,
 whoever edited it last. So does one you edited of a plugin that is turned off while
-migrations of the plugin wait to run. The log names them.
+migrations of the plugin wait to run, or whose folder is missing at the first start. The
+log names them. A gather you wrote, whose file names a plugin of ours that does not ship
+it, is yours like any other.
 
 **Find out before you upgrade.** `trovato site catalogue` marks the shipped gathers you
 edited as `edited`: each site gets a copy of those.

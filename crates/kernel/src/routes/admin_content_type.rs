@@ -1976,7 +1976,8 @@ async fn add_field(
 /// Each field's index column on the field list (B207): `field_indexes`, by
 /// field name, with whether the field is marked and its index's state and
 /// build progress; and `field_indexes_building`, so the page refreshes
-/// itself while a build runs.
+/// itself while a build runs. An index is every site's: one that only another
+/// site's listing asks for is not told of.
 async fn field_index_context(
     state: &AppState,
     type_name: &str,
@@ -1984,7 +1985,8 @@ async fn field_index_context(
     context: &mut tera::Context,
 ) {
     use crate::gather::field_index;
-    let used = field_index::fields_used_by_gathers(state.gather());
+    let used = field_index::fields_used_by(&state.gather().list_queries());
+    let asked_for = field_index::fields_used_by(&state.gather().every_query());
     let statuses = field_index::statuses(state.db(), type_name)
         .await
         .unwrap_or_default();
@@ -1997,7 +1999,12 @@ async fn field_index_context(
                 field,
                 used.contains(&(type_name.to_string(), field.field_name.clone())),
             );
-        let status = statuses.iter().find(|s| s.field_name == field.field_name);
+        let status = statuses
+            .iter()
+            .find(|s| s.field_name == field.field_name)
+            .filter(|_| {
+                marked || !asked_for.contains(&(type_name.to_string(), field.field_name.clone()))
+            });
         building |= status.is_some_and(|s| s.state == "queued" || s.state == "building");
         by_field.insert(
             field.field_name.clone(),
@@ -2031,16 +2038,22 @@ impl Filterable {
         field: &trovato_sdk::types::FieldDefinition,
     ) -> Self {
         use crate::gather::field_index;
-        let used = field_index::fields_used_by_gathers(state.gather())
-            .contains(&(type_name.to_string(), field.field_name.clone()));
+        let key = (type_name.to_string(), field.field_name.clone());
+        let used = field_index::fields_used_by(&state.gather().list_queries()).contains(&key);
+        let marked = field_index::is_marked(field, used);
         let status = field_index::statuses(state.db(), type_name)
             .await
             .unwrap_or_default()
             .into_iter()
-            .find(|s| s.field_name == field.field_name);
+            .find(|s| s.field_name == field.field_name)
+            // An index that only another site's listing asks for says nothing here.
+            .filter(|_| {
+                marked
+                    || !field_index::fields_used_by(&state.gather().every_query()).contains(&key)
+            });
         Self {
             available: crate::gather::field_sql::FieldKind::of(field).is_some(),
-            marked: field_index::is_marked(field, used),
+            marked,
             own: field_index::has_own_setting(field),
             used_by_gathers: used,
             status,

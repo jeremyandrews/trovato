@@ -926,6 +926,183 @@ fn the_choices_and_the_sitemap_name_each_gather_once() {
     });
 }
 
+/// A clone has none of its source's addresses, for a shipped gather and for the
+/// site's own, on a site and on the main site: the page and the feed stay the
+/// source's, and the clone answers at its own id.
+#[test]
+fn a_clone_takes_no_address_of_its_source() {
+    run_test(async {
+        let shipped = format!("s7_clone_{}", suffix());
+        let shipped_at = format!("clone-{}", suffix());
+        let addressed = |id: &str, label: &str, path: &str| {
+            let mut gather = listing(id, label, "s7", Some(path));
+            gather.display.canonical_url = Some(format!("/{path}"));
+            let feed = gather.display.feed.as_mut().unwrap();
+            feed.paths = vec![format!("/rss/{path}-more.xml")];
+            gather
+        };
+        ship(&addressed(&shipped, "Shipped source", &shipped_at), "core").await;
+        for site in [seed_site("s7cl").await, main_site()] {
+            let (own, own_at) = (
+                format!("s7_cloned_{}", suffix()),
+                format!("cloned-{}", suffix()),
+            );
+            save(&site, addressed(&own, "Own source", &own_at))
+                .await
+                .expect("the site's own gather");
+            let browser = Browser::owner_of(&site).await;
+            for (id, label, path) in [
+                (&shipped, "Shipped source", &shipped_at),
+                (&own, "Own source", &own_at),
+            ] {
+                let form = form_fields(
+                    &browser.page(&format!("/admin/gather?q={id}")).await,
+                    "gather_clone_form",
+                );
+                let (status, body) = browser
+                    .post(&format!("/admin/gather/{id}/clone"), form)
+                    .await;
+                assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+                let clone = on(&site, async {
+                    app()
+                        .state
+                        .gather()
+                        .list_queries()
+                        .into_iter()
+                        .find(|g| g.query_id.starts_with(&format!("{id}-copy-")))
+                })
+                .await
+                .expect("the clone");
+                let copy = format!("{label} (copy)");
+                assert_eq!(clone.label, copy);
+                reload().await;
+                for address in [
+                    format!("/{path}"),
+                    format!("/rss/{path}.xml"),
+                    format!("/rss/{path}.atom"),
+                    format!("/rss/{path}-more.xml"),
+                ] {
+                    let body = browser.page(&address).await;
+                    assert!(body.contains(label), "{address}: {body}");
+                    assert!(!body.contains(&copy), "the clone is at {address}");
+                }
+                let body = browser.page(&format!("/gather/{}", clone.query_id)).await;
+                assert!(body.contains(&copy), "{body}");
+            }
+        }
+    });
+}
+
+/// What a field's screens and the gather editor say of the listings that use the
+/// field is about the site's own alone: another site's gather changes nothing there,
+/// and is not told of. The index it asks for is made all the same.
+#[test]
+fn a_fields_screens_tell_nothing_of_another_sites_gather() {
+    run_test(async {
+        let (a, b) = (seed_site("s7fa").await, seed_site("s7fb").await);
+        let kind = format!("s7_kind_{}", suffix());
+        for site in [&a, &b] {
+            sqlx::query(
+                "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings) \
+                 VALUES ($1, $2, $2, 'admin', $3)",
+            )
+            .bind(site.tenant)
+            .bind(&kind)
+            .bind(json!({ "fields": [{
+                "field_name": "field_cost", "field_type": "Integer", "label": "Cost",
+                "required": false, "cardinality": 1, "settings": {}
+            }] }))
+            .execute(&app().db)
+            .await
+            .expect("the site's own type");
+        }
+        app().state.content_types().reload_from_db().await.unwrap();
+        let sorted = |id: String| {
+            let mut gather = listing(&id, "By cost", "x", None);
+            gather.definition.item_type = Some(kind.clone());
+            gather.definition.sorts = serde_json::from_value(
+                json!([{ "field": "fields.field_cost", "direction": "asc" }]),
+            )
+            .unwrap();
+            gather
+        };
+        let browser = Browser::owner_of(&a).await;
+        let fields = format!("/admin/structure/types/{kind}/fields");
+        let form = format!("{fields}/field_cost/edit");
+        let of_a = sorted(format!("s7_cost_{}", suffix()));
+        // What the form, the list and the gather editor's warning say.
+        let said = async || {
+            let page = browser.page(&form).await;
+            let told = page.contains("data-field-index");
+            let marked = on(&a, async {
+                trovato_kernel::gather::field_index::fields_used_by(
+                    &app().state.gather().list_queries(),
+                )
+                .contains(&(kind.clone(), "field_cost".to_string()))
+            })
+            .await;
+            let warned: Vec<String> = on(
+                &a,
+                trovato_kernel::gather::field_index::unindexed_fields(
+                    &app().db,
+                    app().state.content_types(),
+                    app().state.gather(),
+                    &of_a.definition,
+                ),
+            )
+            .await
+            .into_iter()
+            .map(|f| f.reason)
+            .collect();
+            (
+                page.contains("Off by default: no listing"),
+                page.contains("On by default: a listing filters or sorts"),
+                told,
+                marked,
+                warned,
+            )
+        };
+        let before = said().await;
+        assert_eq!(
+            before,
+            (true, false, false, false, vec!["not_marked".to_string()])
+        );
+        // What the field list says of the field's index.
+        let listed = async || {
+            let page = browser.page(&fields).await;
+            let at = page.find("data-field-index=\"").expect("the field's index");
+            page[at..].split('"').nth(1).unwrap().to_string()
+        };
+        assert_eq!(listed().await, "none");
+        save(&b, sorted(format!("s7_cost_{}", suffix())))
+            .await
+            .expect("B's gather");
+        assert_eq!(said().await, before, "A is told of B's gather");
+        // The index B's listing needs is made, and is as little A's to know of.
+        trovato_kernel::gather::field_index::reconcile(
+            &app().db,
+            app().state.content_types(),
+            app().state.gather(),
+        )
+        .await
+        .unwrap();
+        let wanted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_field_index WHERE item_type = $1 AND field_name = 'field_cost'",
+        )
+        .bind(&kind)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(wanted, 1, "the index B's listing needs");
+        assert_eq!(said().await, before, "A is told of B's index");
+        assert_eq!(listed().await, "none", "A's list tells of B's index");
+        save(&a, of_a.clone()).await.expect("A's gather");
+        let now = said().await;
+        assert!(!now.0 && now.1 && now.2 && now.3, "A's own counts: {now:?}");
+        assert_ne!(listed().await, "none");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Caches, routers and the other servers
 // ---------------------------------------------------------------------------

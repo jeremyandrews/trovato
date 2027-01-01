@@ -4890,7 +4890,10 @@ impl GatherService {
         })
     }
 
-    /// Clone a query with a new ID.
+    /// Clone a query with a new ID. The clone has none of the source's addresses
+    /// (its canonical URL, its routes and its feeds), which the source keeps: a
+    /// site's own gather is served before a shipped one, so a clone that had them
+    /// would take the page. It answers at `/gather/{new_id}`.
     pub async fn clone_query(&self, source_id: &str, new_id: &str) -> Result<GatherQuery> {
         let source = self
             .get_query(source_id)
@@ -4902,7 +4905,12 @@ impl GatherService {
             label: format!("{} (copy)", source.label),
             description: source.description.clone(),
             definition: source.definition.clone(),
-            display: source.display.clone(),
+            display: QueryDisplay {
+                canonical_url: None,
+                routes: Vec::new(),
+                feed: None,
+                ..source.display.clone()
+            },
             plugin: crate::plugin::names::ADMIN.to_string(),
             created: 0, // will be set by register_query
             changed: 0,
