@@ -1194,12 +1194,14 @@ runs one).
 
 ### The database of a CI job
 
-`scripts/ci-database-role.sh`, which makes the tests' role, also turns off what
-only matters to a server that has to survive a power cut (`fsync`,
-`synchronous_commit`, `full_page_writes`) and just in time compiling (`jit`),
-which spends 200 ms on a query of 5 ms when a neighbour's rows make a table look
-large (B686). A CI database lives as long as its job. Neither changes a plan or an
-answer, and no test of what survives a crash exists that could miss them.
+`scripts/ci-database-role.sh` makes the tests' role. In the jobs that run the
+integration targets (Test, Coverage, Flake hunt and Flake gate), whose step sets
+`CI_DATABASE_TUNING`, it also turns off what only matters to a server that has to
+survive a power cut (`fsync`, `synchronous_commit`, `full_page_writes`) and just
+in time compiling (`jit`), which spends 200 ms on a query of 5 ms when a
+neighbour's rows make a table look large (B686). A CI database lives as long as
+its job. Neither changes a plan or an answer, and no test of what survives a crash
+exists that could miss them. Every other job keeps the server's own settings.
 
 ### The shared fixture is a library
 
@@ -1935,7 +1937,7 @@ What made the most expensive targets slow, when B686 went through them:
 | `permission_route_walk_test` | Every write route asked one after another, and 750 ms of sleep around each grant | Four requests at a time, and it asks whether the grant is in force |
 | `performance_test` | 750 ms of sleep before each measured page, and cleanups that changed the site under its neighbours | The fixture waits for the watcher's next two looks, with the watcher looking more often, and a cleanup takes the site to itself |
 | `field_index_test` | Every test built the same indexes over the same 12,000 items | Templates with the indexes built, and 1,200 items where no plan is read |
-| `site_audit_test` | Eleven runs of the `trovato` program, one after another | Four lists of commands side by side, each in its own order |
+| `site_audit_test` | Fourteen runs of the `trovato` program, one after another, each ending with a wait of a second | The next starts once the one before has recorded its change, and so during that wait |
 | `redis_stuck_test` | Real five second timeouts, waited out one test at a time | The same timeouts, waited out together |
 | `tag_move_test`, `tile_move_test`, `comment_move_test`, `menu_move_test` and about forty more | Every migration applied to an empty database, for each test | A copy of a template |
 
