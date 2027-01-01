@@ -9,3 +9,5 @@ A profile takes no new Media field for now: who may open a file does not follow 
 Plugins can no longer mail a member who turned off "Notify me by email".
 
 A config export carries the profile type, with its fields and who sees them.
+
+The forms an account had open are deleted with the account.
