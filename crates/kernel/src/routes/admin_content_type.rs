@@ -3736,6 +3736,7 @@ async fn delete_field_form(
     let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
     context.insert("limited", &(limits.view || limits.edit));
     context.insert("of_comments", &is_comment_type(&state, &type_name));
+    context.insert("of_profiles", &(type_name == PROFILE_TYPE));
     context.insert("form", &form_html);
     context.insert("path", &path);
     render_admin_template(&state, &viewer, "admin/field-delete.html", context).await

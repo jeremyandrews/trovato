@@ -350,7 +350,7 @@ impl ItemType {
     }
 
     /// Every type of `kind` of every site, the shared ones and each site's own,
-    /// each with the settings of its row: for a listing over all the sites.
+    /// each with its owner and the settings of its row: for a listing over all the sites.
     ///
     /// # Errors
     ///
@@ -358,10 +358,10 @@ impl ItemType {
     pub(crate) async fn types_of_every_site(
         pool: &PgPool,
         kind: &str,
-    ) -> Result<Vec<(String, serde_json::Value)>> {
+    ) -> Result<Vec<(Option<Uuid>, String, serde_json::Value)>> {
         sqlx::query_as(
-            "SELECT type, settings FROM item_type WHERE kind = $1 \
-             UNION ALL SELECT type, settings FROM site_item_type WHERE kind = $1",
+            "SELECT NULL::uuid, type, settings FROM item_type WHERE kind = $1 \
+             UNION ALL SELECT tenant_id, type, settings FROM site_item_type WHERE kind = $1",
         )
         .bind(kind)
         .fetch_all(pool)

@@ -6941,9 +6941,7 @@ impl ItemService {
         let mut names_of: HashMap<String, Vec<String>> = HashMap::new();
         for r in &visible {
             if !names_of.contains_key(&r.item_type) {
-                let gone = self
-                    .undeclared_on_a_comment(&r.item_type, &body_names)
-                    .await;
+                let gone = self.undeclared_on(&r.item_type, &body_names).await;
                 let mut names = body_names.clone();
                 names.retain(|name| !gone.contains(name));
                 names_of.insert(r.item_type.clone(), names);
@@ -8496,18 +8494,14 @@ impl ItemService {
             .collect()
     }
 
-    /// Those of `names` that are no field of the comment type `item_type`, whose
-    /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
+    /// Those of `names` that are no field of `item_type`, the type of a comment or a
+    /// profile, whose values nobody is shown ([`ContentTypeRegistry::undeclared_on`]):
     /// none for an item of another kind.
     ///
-    /// [`ContentTypeRegistry::undeclared_on_a_comment`]: super::type_registry::ContentTypeRegistry::undeclared_on_a_comment
-    pub(super) async fn undeclared_on_a_comment(
-        &self,
-        item_type: &str,
-        names: &[String],
-    ) -> Vec<String> {
+    /// [`ContentTypeRegistry::undeclared_on`]: super::type_registry::ContentTypeRegistry::undeclared_on
+    pub(super) async fn undeclared_on(&self, item_type: &str, names: &[String]) -> Vec<String> {
         match self.inner.content_types.get() {
-            Some(types) => types.undeclared_on_a_comment(item_type, names).await,
+            Some(types) => types.undeclared_on(item_type, names).await,
             None => Vec::new(),
         }
     }
@@ -8844,8 +8838,8 @@ impl ItemService {
     /// them all, uncached (B663). `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
-    /// Admin bypasses entirely, but for what a comment holds under a name its type
-    /// has no field of, which nobody may view. Cache-hit fields are served from the cache;
+    /// Admin bypasses entirely, but for what a comment or a profile holds under a name
+    /// its type has no field of, which nobody may view. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// and allows the rest, and **every** missed field's decision is written
@@ -8918,10 +8912,10 @@ impl ItemService {
         if field_names.is_empty() && !decisions.is_empty() {
             return Some(decisions);
         }
-        // What a comment holds under a name its type has no field of is shown to
-        // nobody, an administrator included.
+        // What a comment or a profile holds under a name its type has no field of is
+        // shown to nobody, an administrator included.
         if operation == "view" {
-            let gone = self.undeclared_on_a_comment(item_type, field_names).await;
+            let gone = self.undeclared_on(item_type, field_names).await;
             decisions.extend(gone.into_iter().map(|name| (name, false)));
         }
 
@@ -9173,8 +9167,8 @@ impl ItemService {
     ///   round-tripped a value is not an error;
     /// - **absent** ⇒ copied back from `stored`, because a JSON update replaces
     ///   the whole object and leaving a field out would otherwise erase it. The
-    ///   same, whoever writes, for what a comment holds under a name its type has
-    ///   no field of;
+    ///   same, whoever writes, for what a comment or a profile holds under a name
+    ///   its type has no field of;
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
@@ -9265,14 +9259,14 @@ impl ItemService {
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
-        // What a comment holds under a name its type has no field of was not
-        // shown to whoever wrote this, so that they do not send it says nothing.
+        // What a comment or a profile holds under a name its type has no field of was
+        // not shown to whoever wrote this, so that they do not send it says nothing.
         let unsent: Vec<String> = names
             .iter()
             .filter(|name| !submitted_obj.contains_key(*name))
             .cloned()
             .collect();
-        let unshown = self.undeclared_on_a_comment(item_type, &unsent).await;
+        let unshown = self.undeclared_on(item_type, &unsent).await;
         for name in &names {
             // Every name has a decision when the plugins answered; one without is
             // not editable.

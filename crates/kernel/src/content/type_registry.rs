@@ -1100,29 +1100,28 @@ impl ContentTypeRegistry {
         types
     }
 
-    /// Those of `names` that are no field of the comment type `type_name`; none
-    /// for a type of another kind, whose items show what they hold whether or not
-    /// a field says so. A comment holds the values of a field that was deleted
-    /// from its type, and with the field went the rules on who may see them. Read
-    /// as [`Self::limited_fields`] is; of a type that cannot be read every name is
-    /// one, but a comment's own fields.
-    pub(crate) async fn undeclared_on_a_comment(
-        &self,
-        type_name: &str,
-        names: &[String],
-    ) -> Vec<String> {
-        if self.kind_of(type_name) != crate::content::kind::COMMENT_KIND {
-            return Vec::new();
-        }
+    /// Those of `names` that are no field of `type_name`, the type of a comment or a
+    /// profile; none for a type of another kind, whose items show what they hold
+    /// whether or not a field says so. A comment or a profile holds the values of a
+    /// field that was deleted from its type, and with the field went the rules on who
+    /// may see them. Read as [`Self::limited_fields`] is; of a type that cannot be read
+    /// every name is one, but those the kernel gives each of the kind.
+    pub(crate) async fn undeclared_on(&self, type_name: &str, names: &[String]) -> Vec<String> {
+        use crate::content::kind::{COMMENT_KIND, PROFILE_KIND};
+        let of_the_kernel: fn(&str) -> bool = match self.kind_of(type_name) {
+            kind if kind == COMMENT_KIND => |name| comment_fields::OWN.contains(&name),
+            kind if kind == PROFILE_KIND => crate::content::profile_kind::is_the_kernels,
+            _ => return Vec::new(),
+        };
         let def = match self.cached(type_name) {
             Some(cached) => Some(cached),
             None => self.get_or_load(type_name).await.unwrap_or_else(|e| {
-                warn!(error = %e, type_name, "comment type unreadable; its added fields withheld");
+                warn!(error = %e, type_name, "type unreadable; its added fields withheld");
                 None
             }),
         };
         let declared = |name: &String| {
-            comment_fields::OWN.contains(&name.as_str())
+            of_the_kernel(name)
                 || def
                     .iter()
                     .flat_map(|d| &d.fields)

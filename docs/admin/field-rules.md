@@ -48,9 +48,13 @@ leaves out, for a viewer who may not see that field, everybody but themselves. W
 plugin that decides field access is missing or fails, it leaves them out as well.
 
 A link field that names an item of the site shows the link to who may open that item.
-Listings cannot filter or sort people by such a link, offer it as a choice, or show its
-text alone: there the field counts as empty, for administrators too. A link to an address
-works as any value does.
+Listings cannot filter or sort people by such a link, include anything matched by it, offer
+it as a choice, or show its text alone: there the field counts as empty, for administrators
+too. A link to an address works as any value does.
+
+Deleting a field keeps what people said in it, and shows it to nobody, administrators
+included. It is in each person's own download. A new field of the same name shows it
+again, to those you choose for that field.
 
 The six fields about notifications offer no choice: how somebody is told of things is
 always their own. People fill in their profile on their account page, `/user/profile`,

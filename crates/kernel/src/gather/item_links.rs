@@ -8,15 +8,19 @@
 //! one that holds none, for everybody: [`ItemLinkFields`] is that rule, for the comments
 //! of any type and for profiles alike. The links of content are found as they are
 //! stored.
+//!
+//! What a profile holds under a name its type has no field for, as of a field that was
+//! deleted, reads as empty by the same rule: with the field went who may see it.
 
 use std::collections::BTreeMap;
 
 use sea_query::{Alias, Expr, SimpleExpr};
 use trovato_sdk::types::FieldDefinition;
+use uuid::Uuid;
 
 use super::handlers::is_safe_identifier;
 use crate::content::kind::{COMMENT_CODE, PROFILE_CODE};
-use crate::content::profile_kind::original_profile_that;
+use crate::content::profile_kind::{is_the_kernels, original_profile_that};
 
 /// The jsonpath of a link to an item, alone or in a list: what
 /// [`crate::content::field_value::link_target`] takes for one.
@@ -29,6 +33,11 @@ pub(crate) struct ItemLinkFields {
     comments: BTreeMap<String, Vec<String>>,
     /// Those of a profile.
     profiles: Vec<String>,
+    /// Every field a profile has: on a site whose type is the shared one, or in a
+    /// gather of one site on that one.
+    profiles_have: Vec<String>,
+    /// The same of each site with a type of its own, in a gather of every site.
+    own_profiles_have: BTreeMap<Uuid, Vec<String>>,
 }
 
 /// Which rows of a table may be of what [`ItemLinkFields`] knows.
@@ -64,17 +73,102 @@ impl ItemLinkFields {
         links.extend(names_of(definitions));
     }
 
-    /// Note the `Link` fields among `definitions`, a site's profile type's.
-    pub(crate) fn of_profiles(&mut self, definitions: &[FieldDefinition]) {
+    /// Note `definitions`, the fields of the profile type of the site `owner`, or of the
+    /// one for every site without its own.
+    pub(crate) fn of_profiles(&mut self, owner: Option<Uuid>, definitions: &[FieldDefinition]) {
         self.profiles.extend(names_of(definitions));
+        let all = definitions.iter().map(|f| f.field_name.clone()).collect();
+        match owner {
+            Some(site) => drop(self.own_profiles_have.insert(site, all)),
+            None => self.profiles_have = all,
+        }
     }
 
     /// Those of `item`, a row's, whose kind has the rule.
     pub(crate) fn of_row(&self, item: &super::access::RowItem) -> Option<&Vec<String>> {
         match item.kind {
             COMMENT_CODE => self.comments.get(&item.item_type),
+            PROFILE_CODE => Some(&self.profiles),
             _ => None,
         }
+    }
+
+    /// Whether the profiles of the site `tenant` have the field `name`.
+    pub(crate) fn a_profile_has(&self, tenant: Uuid, name: &str) -> bool {
+        let of_site = self.own_profiles_have.get(&tenant);
+        let names = of_site.unwrap_or(&self.profiles_have);
+        is_the_kernels(name) || names.iter().any(|n| n == name)
+    }
+
+    /// That the profile `of` is of a site whose profiles have no field `name`; `None`
+    /// when they all have it.
+    fn undeclared(&self, of: &str, name: &str) -> Option<SimpleExpr> {
+        let has = |names: &Vec<String>| names.iter().any(|n| n == name);
+        let shared = has(&self.profiles_have) || is_the_kernels(name);
+        let others = self.own_profiles_have.iter();
+        let others = others.filter(|(_, names)| (has(names) || is_the_kernels(name)) != shared);
+        let others: Vec<Uuid> = others.map(|(site, _)| *site).collect();
+        let site = Expr::col((Alias::new(of), Alias::new("tenant_id")));
+        match (shared, others.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(site.is_in(others)),
+            (false, true) => Some(Expr::val(true).into()),
+            (false, false) => Some(site.is_not_in(others)),
+        }
+    }
+
+    /// That a row of `table` is a profile or a translation of one, as far as it `may` be,
+    /// in which any field at all reads as empty.
+    pub(crate) fn hold_any(&self, table: &str, may: MayHold) -> Option<SimpleExpr> {
+        let fields = |of: &str| Expr::col((Alias::new(of), Alias::new("fields")));
+        // A translation has words by the field they are of (`_words`).
+        let words = || {
+            let all = "($1 - '_words') || COALESCE($1 -> '_words', '{}'::jsonb)";
+            Expr::cust_with_exprs(all, [fields(table).into()])
+        };
+        let of_a_profile = may.profiles.then(|| {
+            let kind = Expr::col((Alias::new(table), Alias::new("kind")));
+            kind.eq(PROFILE_CODE)
+                .and(self.any_in(table, fields(table).into()))
+        });
+        let of_a_translation = may.translations.then(|| {
+            original_profile_that(table, |profile| {
+                let whole = self.any_in(profile, fields(profile).into());
+                whole.or(self.any_in(profile, words()))
+            })
+        });
+        of_a_profile
+            .into_iter()
+            .chain(of_a_translation)
+            .reduce(SimpleExpr::or)
+    }
+
+    /// That `fields`, of the profile `of`, hold a link to an item or a value its type has
+    /// no field for.
+    fn any_in(&self, of: &str, fields: SimpleExpr) -> SimpleExpr {
+        let with_the_kernels = |names: &Vec<String>| {
+            let own = crate::content::profile_kind::NOTIFICATION_FIELDS.map(String::from);
+            own.into_iter().chain(names.iter().cloned()).collect()
+        };
+        let shared: serde_json::Value = with_the_kernels(&self.profiles_have);
+        let own = self.own_profiles_have.iter();
+        let own: serde_json::Map<_, _> = own
+            .map(|(site, names)| (site.to_string(), with_the_kernels(names)))
+            .collect();
+        Expr::cust_with_exprs(
+            "EXISTS (SELECT 1 FROM jsonb_each($1) f \
+              WHERE NOT jsonb_exists(COALESCE($2::jsonb -> $3::text, $4::jsonb), f.key) \
+                 OR (jsonb_exists($5::jsonb, f.key) \
+                     AND COALESCE(jsonb_path_exists(f.value, $6::jsonpath), FALSE)))",
+            [
+                fields,
+                Expr::val(serde_json::Value::Object(own).to_string()).into(),
+                Expr::col((Alias::new(of), Alias::new("tenant_id"))).into(),
+                Expr::val(shared.to_string()).into(),
+                Expr::val(serde_json::json!(self.profiles).to_string()).into(),
+                Expr::val(TO_AN_ITEM).into(),
+            ],
+        )
     }
 
     /// Those each comment type adds, by its name.
@@ -83,8 +177,9 @@ impl ItemLinkFields {
     }
 
     /// That a row of `table` is a comment, a profile or a translation of one, as far as
-    /// it `may` be, whose `Link` field `name` holds a link to an item; `None` where no
-    /// row is one, so that a field that is no `Link` is read as its index does.
+    /// it `may` be, whose `Link` field `name` holds a link to an item, or a profile of a
+    /// type without the field; `None` where no row is one, so that a field that is no
+    /// `Link` is read as its index does.
     pub(crate) fn hold(&self, table: &str, name: &str, may: MayHold) -> Option<SimpleExpr> {
         let linking = |fields: &[String]| fields.iter().any(|f| f == name);
         let types: Vec<&str> = self
@@ -105,16 +200,25 @@ impl ItemLinkFields {
             let comment = column("kind").eq(COMMENT_CODE);
             found.push(comment.and(column("type").is_in(types)).and(holds(table)));
         }
-        if linking(&self.profiles) {
-            if may.profiles {
-                found.push(column("kind").eq(PROFILE_CODE).and(holds(table)));
-            }
-            if may.translations {
+        let links = linking(&self.profiles);
+        let empty = |profile: &str| {
+            let gone = self.undeclared(profile, name).into_iter();
+            gone.chain(links.then(|| holds(profile)))
+                .reduce(SimpleExpr::or)
+        };
+        if may.profiles
+            && let Some(empty) = empty(table)
+        {
+            found.push(column("kind").eq(PROFILE_CODE).and(empty));
+        }
+        if may.translations && empty(table).is_some() {
+            found.push(original_profile_that(table, |profile| {
                 // It holds the words of the link, and the profile where it leads.
-                found.push(original_profile_that(table, |profile| {
-                    holds(profile).or(holds(table))
-                }));
-            }
+                let words = links.then(|| holds(table));
+                let all = empty(profile).into_iter().chain(words);
+                all.reduce(SimpleExpr::or)
+                    .unwrap_or(Expr::val(false).into())
+            }));
         }
         found.into_iter().reduce(SimpleExpr::or)
     }

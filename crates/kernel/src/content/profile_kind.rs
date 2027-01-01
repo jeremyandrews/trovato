@@ -57,7 +57,9 @@
 //! profiles by a field asks the same thing before it runs
 //! (`ItemService::shown_profile_fields`). Each site has its own profile type, so the
 //! row's site decides: a read that crosses sites shows no field of a profile of another,
-//! but to who administers the network (`shows_every_profile_to`).
+//! but to who administers the network (`shows_every_profile_to`). What is left under a
+//! name the type has no field for, as of a deleted field, is shown to nobody and found
+//! by nobody in a listing; it is in the person's own download, and goes with the account.
 //!
 //! # Not content
 //!
@@ -266,7 +268,7 @@ pub(crate) async fn any_translated(db: &sqlx::PgPool, site: Option<Uuid>) -> Res
 
 /// The fields the kernel made the profile type with: how an account is told of
 /// things.
-const NOTIFICATION_FIELDS: [&str; 6] = [
+pub(crate) const NOTIFICATION_FIELDS: [&str; 6] = [
     "notify_email",
     "notify_site",
     "notify_push",
@@ -275,11 +277,16 @@ const NOTIFICATION_FIELDS: [&str; 6] = [
     "quiet_hours_end",
 ];
 
+/// Whether `name` is one of the values the kernel keeps in every profile.
+pub(crate) fn is_the_kernels(name: &str) -> bool {
+    NOTIFICATION_FIELDS.contains(&name)
+}
+
 /// Whether the field `name` of a profile is something the person says: any but the
 /// kernel's own, which say how an account is told of things. Those are set on the form
 /// (`/user/profile`) and are on no page.
 pub(crate) fn is_told_on_a_page(name: &str) -> bool {
-    !NOTIFICATION_FIELDS.contains(&name)
+    !is_the_kernels(name)
 }
 
 /// What `/user/profile` names its own elements, for the account and for the form: no

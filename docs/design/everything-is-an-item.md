@@ -1066,9 +1066,13 @@ Built as follows.
   translations asks only when a profile has one.
 - **A link to an item** in a profile reads as empty wherever a gather reads the field
   without asking who may open the item: in a filter, an order, a part of the link, the
-  choices of a filter, and in the words a translation has for it. So it is for comments,
-  by the same code (`gather/item_links.rs`), for everybody. A row shows the link to who may
-  open the item.
+  choices of a filter, an include matched by it, and in the words a translation has for it.
+  So it is for comments, by the same code (`gather/item_links.rs`), for everybody. A row
+  shows the link to who may open the item. A filter or an order on the whole of the fields
+  reads a profile that holds such a link as one without fields.
+- **What is left of a deleted field** in a profile is shown to nobody and chooses nobody, by
+  the same code: with the field went who may see it. It stays stored, and in the person's
+  own download, and a new field of the name shows it to those that field is open to.
 - **The values a filter offers** come from the fields the viewer is shown, and those of an
   open field are read each time and never kept, so a closed field, a changed value and a
   blocked person are gone from them at once.

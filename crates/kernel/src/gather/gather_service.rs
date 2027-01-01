@@ -3922,7 +3922,7 @@ impl GatherService {
         let types = crate::models::ItemType::types_of_every_site(&self.pool, kind).await?;
         let types = types.into_iter();
         Ok(types
-            .map(|(name, settings)| (name, definitions_of(&settings)))
+            .map(|(_, name, settings)| (name, definitions_of(&settings)))
             .collect())
     }
 
@@ -3951,13 +3951,14 @@ impl GatherService {
         }
         if every_site {
             let types = crate::models::ItemType::types_of_every_site(&self.pool, PROFILE_KIND);
-            for (_, settings) in types.await? {
-                links.of_profiles(&crate::content::type_registry::definitions_of(&settings));
+            for (owner, _, settings) in types.await? {
+                let fields = crate::content::type_registry::definitions_of(&settings);
+                links.of_profiles(owner, &fields);
             }
         } else if let Some(types) = self.content_types.get()
             && let Some(profile) = types.get_or_load(PROFILE_TYPE).await?
         {
-            links.of_profiles(&profile.fields);
+            links.of_profiles(None, &profile.fields);
         }
         Ok(links)
     }
@@ -4016,7 +4017,7 @@ impl GatherService {
         let profiles = ItemService::profile_rows(&mut *db, rows, viewer, every_site).await;
         // A `false` decision means "drop this field".
         let mut decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)
+            .field_access_decisions_page_on(&mut *db, viewer, &asked, "view", &profiles)
             .await;
         if crosses_sites(builder.definition()) {
             // An administrator of the network is shown the fields the site's own
@@ -4034,6 +4035,30 @@ impl GatherService {
                 for name in names.iter().filter(|n| comment && !is_a_comments_own(n)) {
                     let shown = sees_all && builder.a_comment_type_adds(item_type, name);
                     decided.insert(name.clone(), shown);
+                }
+            }
+            let profile = |i: &access::RowItem| i.kind == crate::content::kind::PROFILE_CODE;
+            if sees_all && page.items.iter().any(profile) {
+                // The same of profiles, by the site each is of.
+                let ids: Vec<Uuid> = page.items.iter().map(|i| i.id).collect();
+                let sites = sqlx::query_as("SELECT id, tenant_id FROM item WHERE id = ANY($1)")
+                    .bind(ids)
+                    .fetch_all(&mut *db);
+                let sites: HashMap<Uuid, Uuid> = match sites.await {
+                    Ok(sites) => sites.into_iter().collect(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the sites of a listing's profiles could not be read");
+                        HashMap::new()
+                    }
+                };
+                for ((decided, (_, _, names)), item) in
+                    decisions.iter_mut().zip(&asked).zip(&page.items)
+                {
+                    for name in names.iter().filter(|_| profile(item)) {
+                        let site = sites.get(&item.id);
+                        let shown = site.is_some_and(|site| builder.a_profile_has(*site, name));
+                        decided.insert(name.clone(), shown);
+                    }
                 }
             }
         }

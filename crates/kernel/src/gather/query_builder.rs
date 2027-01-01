@@ -1526,35 +1526,47 @@ impl GatherQueryBuilder {
     }
 
     /// That a row of `table` is a comment or a profile whose `Link` field `name` holds
-    /// a link to an item ([`super::item_links::ItemLinkFields::hold`]).
+    /// a link to an item, or a profile of a type without that field ([`super::item_links::ItemLinkFields::hold`]).
     fn links_an_item(&self, table: &str, name: &str) -> Option<SimpleExpr> {
-        let may = match table == self.definition.base_table {
+        self.item_link_fields
+            .hold(table, name, self.may_hold(table))
+    }
+
+    /// Which kinds with that rule a row of `table` may be of.
+    fn may_hold(&self, table: &str) -> super::item_links::MayHold {
+        match table == self.definition.base_table {
             true => super::item_links::MayHold::base_of(&self.definition),
             // A joined profile is nobody's to read ([`Self::no_joined_profile`]).
             false => super::item_links::MayHold {
                 comments: self.may_hold_comments(table),
                 ..Default::default()
             },
-        };
-        self.item_link_fields.hold(table, name, may)
+        }
     }
 
-    /// That a row of `table` is a comment holding, in any field, what reads as
-    /// nothing in that field: a link to an item, or a value its type has no field
-    /// for. `None` where no row is a comment.
+    /// Whether the profiles of the site `tenant` have the field `name`.
+    pub(crate) fn a_profile_has(&self, tenant: Uuid, name: &str) -> bool {
+        self.item_link_fields.a_profile_has(tenant, name)
+    }
+
+    /// That a row of `table` is a comment or a profile holding, in any field, what reads
+    /// as nothing in that field: a link to an item, or a value its type has no field
+    /// for. `None` where no row is either.
     fn holds_what_is_unread(&self, table: &str) -> Option<SimpleExpr> {
-        if !self.may_hold_comments(table) {
-            return None;
-        }
-        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
-        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
-        Some(comment.and(Expr::cust_with_exprs(
-            "$1 IS DISTINCT FROM $2",
-            [
-                self.declared_fields_of(table, "fields"),
-                column("fields").into(),
-            ],
-        )))
+        let of_a_profile = self.item_link_fields.hold_any(table, self.may_hold(table));
+        let of_a_comment = self.may_hold_comments(table).then(|| {
+            let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+            let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+            comment.and(Expr::cust_with_exprs(
+                "$1 IS DISTINCT FROM $2",
+                [
+                    self.declared_fields_of(table, "fields"),
+                    column("fields").into(),
+                ],
+            ))
+        });
+        let found = of_a_comment.into_iter().chain(of_a_profile);
+        found.reduce(SimpleExpr::or)
     }
 
     /// Whether what `path` reads of `row`, a row of `item` this gather gave, reads as
