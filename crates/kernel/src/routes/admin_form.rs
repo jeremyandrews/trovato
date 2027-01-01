@@ -124,7 +124,29 @@ pub async fn render_in(
     form: Form,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
-    let form = build_for(state, session, viewer, form).await?;
+    render_in_with(
+        state,
+        session,
+        viewer,
+        text,
+        form,
+        errors,
+        Default::default(),
+    )
+    .await
+}
+
+/// [`render_in`], saving `extra` in the form's state ([`build_with`]).
+pub(crate) async fn render_in_with(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    text: &super::admin_nav::AdminText,
+    form: Form,
+    errors: &[ValidationError],
+    extra: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<String, Response> {
+    let form = build_with(state, session, viewer, form, extra).await?;
     text.scope(|| state.theme().render_form_with_errors(&form, errors))
         .map_err(display_failed)
 }
@@ -142,7 +164,19 @@ pub async fn render_as(
     form: Form,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
-    let form = build_for(state, session, viewer, form).await?;
+    render_as_with(state, session, viewer, form, errors, Default::default()).await
+}
+
+/// [`render_as`], saving `extra` in the form's state ([`build_with`]).
+pub(crate) async fn render_as_with(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    errors: &[ValidationError],
+    extra: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<String, Response> {
+    let form = build_with(state, session, viewer, form, extra).await?;
     state
         .theme()
         .render_form_with_errors(&form, errors)
@@ -163,25 +197,9 @@ pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow:
     state.theme().render_form(&form)
 }
 
-/// `form` through `FormService::build` for `viewer`, without rendering it:
-/// the step [`render_in`] and [`render_as`] share.
-async fn build_for(
-    state: &AppState,
-    session: &Session,
-    viewer: &UserContext,
-    form: Form,
-) -> Result<Form, Response> {
-    build_with(
-        state,
-        session,
-        viewer,
-        form,
-        std::collections::HashMap::new(),
-    )
-    .await
-}
-
-/// [`build_for`], saving `extra` in the form's state, where [`check`] hands
+/// `form` through `FormService::build` for `viewer`, without rendering it: the
+/// step [`render_in`] and [`render_as`] share. `extra` is saved in the form's
+/// state, where [`check`] hands
 /// it back with the submission of this one build: for a value a later step
 /// must keep exactly as an earlier step checked it.
 pub(crate) async fn build_with(

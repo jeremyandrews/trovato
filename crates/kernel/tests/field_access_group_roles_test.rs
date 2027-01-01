@@ -191,11 +191,19 @@ impl Fixture {
     /// that what refuses a write on a family trip is the field tier and not
     /// the item.
     async fn save_trip_type(&self) {
+        self.save_trip_type_holding(&[]).await;
+    }
+
+    /// [`Self::save_trip_type`], the trips holding items of `also` too.
+    async fn save_trip_type_holding(&self, also: &[&str]) {
         let mut t = GroupType::new(&self.trip_type, "Trip", GroupVisibility::Public);
-        t.content_types = vec![GroupContentType {
-            item_type: self.day_type.clone(),
-            cardinality: 1,
-        }];
+        t.content_types = std::iter::once(self.day_type.as_str())
+            .chain(also.iter().copied())
+            .map(|item_type| GroupContentType {
+                item_type: item_type.to_string(),
+                cardinality: 1,
+            })
+            .collect();
         t.roles = vec![
             Self::role(
                 "public",
@@ -619,6 +627,157 @@ fn a_write_is_gated_by_the_tier_of_the_items_own_group() {
                     .unwrap();
             let changed = stored["private_note"].as_str() == Some(&format!("changed{name}"));
             assert_eq!(changed, status == StatusCode::OK, "stored value on {name}");
+        }
+        assert_eq!(fx.leftovers().await, 0);
+    });
+}
+
+/// A tag of a group is written with the tier its editor holds in that group,
+/// as its form decides what to show: `private_note` of a tag on a trip where
+/// they are `crew` saves, and of one on a trip where they are only `family` is
+/// refused.
+#[test]
+fn a_tag_write_is_gated_by_the_tier_of_the_tags_own_group() {
+    use trovato_kernel::content::tag_kind::TagChange;
+    run_test(async {
+        let app = app();
+        let fx = Fixture::new(app).await;
+        let tag_type = format!("{}tag", fx.day_type);
+        let category = format!("{}cat", fx.day_type);
+        {
+            let (db, tag_type, category) = (app.db.clone(), tag_type.clone(), category.clone());
+            defer_cleanup(move || async move {
+                for (sql, key) in [
+                    ("DELETE FROM item WHERE category_id = $1", &category),
+                    ("DELETE FROM category WHERE id = $1", &category),
+                    ("DELETE FROM item_type WHERE type = $1", &tag_type),
+                ] {
+                    let _ = sqlx::query(sql).bind(key).execute(&db).await;
+                }
+            });
+        }
+        let settings = serde_json::json!({
+            "has_page": false,
+            "fields": [
+                {"field_name": "description", "field_type": "TextLong", "label": "Description"},
+                {"field_name": "weight", "field_type": "Integer", "label": "Weight"},
+                {"field_name": "slug", "field_type": {"Text": {"max_length": 128}}, "label": "Slug"},
+                {"field_name": "parent", "field_type": {"RecordReference": tag_type.clone()},
+                 "label": "Parents", "cardinality": -1, "settings": {"system": true}},
+                {"field_name": "private_note", "field_type": {"Text": {"max_length": null}},
+                 "label": "Private note"}
+            ]
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, \
+             settings, kind) VALUES ($1, 'B485b tag', '', TRUE, 'Name', 'core', $2, 'tag')",
+        )
+        .bind(&tag_type)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .expect("a tag type");
+        app.state.content_types().reload_from_db().await.unwrap();
+        app.state
+            .categories()
+            .create_category(trovato_kernel::models::CreateCategory {
+                id: category.clone(),
+                label: "B485b tags".to_string(),
+                description: None,
+                hierarchy: Some(0),
+                weight: None,
+            })
+            .await
+            .expect("a category");
+        sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+            .bind(&category)
+            .bind(&tag_type)
+            .execute(&app.db)
+            .await
+            .expect("the category's tag type");
+        // The tag type's note needs `crew` too.
+        let t = &fx.trip_type;
+        SiteConfig::set(
+            &fx.db,
+            RULES_KEY,
+            serde_json::json!({
+                "group_role_rules": {
+                    fx.day_type.clone(): { "private_note": [format!("{t}/crew")] },
+                    tag_type.clone(): { "private_note": [format!("{t}/crew")] },
+                }
+            }),
+        )
+        .await
+        .expect("store the field rules");
+        app.state.items().flush_field_access_cache();
+        fx.save_trip_type_holding(&[&tag_type]).await;
+        let (trip_a, _) = fx.trip_with_day(app, "a", 1).await;
+        let (trip_b, _) = fx.trip_with_day(app, "b", 1).await;
+
+        let mut tags = Vec::new();
+        for (trip, name) in [(trip_a, "a"), (trip_b, "b")] {
+            let tag = app
+                .state
+                .categories()
+                .create_tag(trovato_kernel::models::CreateTag {
+                    category_id: category.clone(),
+                    label: format!("{} tag {name}", fx.marker),
+                    description: None,
+                    slug: None,
+                    weight: None,
+                    parent_ids: None,
+                })
+                .await
+                .expect("a tag")
+                .id;
+            fx.groups.add_content(trip, tag).await.expect("add the tag");
+            tags.push((tag, name));
+        }
+        let (id, _) =
+            common::user_holding(app, "b485bg", &["access content", "administer categories"]).await;
+        fx.users.lock().unwrap().push(id);
+        let user = User::find_by_id(&app.db, id).await.unwrap().unwrap();
+        let ctx = trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await;
+        let u = Viewer {
+            who: "U",
+            cookies: String::new(),
+            ctx,
+        };
+        fx.member(trip_a, &u, &["crew"]).await;
+        fx.member(trip_b, &u, &["family"]).await;
+
+        for (tag, name) in tags {
+            let change = TagChange {
+                fields: Some(serde_json::Map::from_iter([(
+                    "private_note".to_string(),
+                    serde_json::json!(format!("changed{name}")),
+                )])),
+                ..Default::default()
+            };
+            let saved = app.state.items().update_tag(tag, change, &u.ctx).await;
+            let stored: serde_json::Value =
+                sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+                    .bind(tag)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            let changed = stored["private_note"].as_str() == Some(&format!("changed{name}"));
+            match name {
+                "a" => {
+                    saved.unwrap_or_else(|e| panic!("crew saves the note of tag a: {e:#}"));
+                    assert!(changed, "stored on a: {stored}");
+                }
+                _ => {
+                    let refused = saved.expect_err("family may not change the note of tag b");
+                    assert!(
+                        refused
+                            .downcast_ref::<trovato_kernel::content::WriteDenied>()
+                            .is_some(),
+                        "{refused:#}"
+                    );
+                    assert!(!changed, "stored on b: {stored}");
+                }
+            }
         }
         assert_eq!(fx.leftovers().await, 0);
     });

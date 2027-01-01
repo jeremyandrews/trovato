@@ -112,6 +112,13 @@ pub struct QueryDefinition {
     /// registered gather flagged here is hidden on a site host, and any
     /// definition run with it (one a plugin builds in code, say) is refused
     /// there.
+    ///
+    /// Its rows are of many sites, and what may be shown of a field is decided
+    /// by the types of the request's site, the main one. For comments that is
+    /// not enough, since each site has comment types of its own: of a comment it
+    /// lists or joins, no field that a comment type adds is shown, filtered,
+    /// ordered or joined by, on any site, for anyone but an administrator of the
+    /// network. The options a filter offers are the main site's own values.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_wide: bool,
 

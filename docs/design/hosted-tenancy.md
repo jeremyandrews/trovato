@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 139 tables: 92 site, 21 both, 26 operator (category, site since S8; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
+**Counts.** 140 tables: 92 site, 22 both, 26 operator (category, site since S8; comment_link_name, BG11 part 10; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 S4 closed V6, S5 closed V7, S8 closed V11, S26 closed V3 and V29, and S11 closed V14 and V15,
@@ -174,6 +174,7 @@ so 22 are open.
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `comment_link_name` | both | `tenant_id` | `tenant_id` | - | the names a comment type has used for links, `NULL` for a type every site reads, the main site for a template; a trigger on both type tables writes and reads it, so a move writes the names before the types (BG11 part 10) |
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
@@ -1955,6 +1956,12 @@ become unique per site too. The amendments below are the history of parts 2,
   one deliberate cross site listing (the main site's front page) say so in its
   definition. In `default` mode nothing changes: no scope exists, so no
   filter is added and `network_wide` is ignored.
+
+  What a viewer may see of a field is decided by the main site's types there,
+  which say nothing of a comment type another site changed or made. So in a
+  `network_wide` gather no field that a comment type adds, on any site, is shown,
+  filtered, ordered or joined by for anyone but an administrator of the network.
+  The subject and the body are. A filter offers only the main site's own values.
 
   **Amended in part 5 (BG4g): a site may own a gather.** "A gather route
   and a feed added on a site serve there and never on another" needs a

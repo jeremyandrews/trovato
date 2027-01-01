@@ -48,13 +48,9 @@ pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
 /// The alias of the keys subquery in a keyed page; a name no base table takes.
 const KEYS_ALIAS: &str = "gather_keys";
 
-/// An item's number of comments a visitor sees: a column of every item gather
-/// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
-const COMMENT_COUNT: &str = "comment_count";
-
 /// The columns of an item everybody who may open it is shown: a listing chosen or
 /// ordered by one of these tells nothing of a field.
-const PLAIN_ITEM_COLUMNS: [&str; 21] = [
+pub(crate) const PLAIN_ITEM_COLUMNS: [&str; 21] = [
     "id",
     "type",
     "kind",
@@ -77,6 +73,10 @@ const PLAIN_ITEM_COLUMNS: [&str; 21] = [
     COMMENT_COUNT,
     LAST_ACTIVITY,
 ];
+
+/// An item's number of comments a visitor sees: a column of every item gather
+/// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
+const COMMENT_COUNT: &str = "comment_count";
 
 /// When an item was last changed or, if later, when the newest comment a
 /// visitor sees was made: another column of every item gather, computed for a
@@ -142,6 +142,19 @@ pub struct GatherQueryBuilder {
     /// The viewer's site rule, when the predicate must be exact
     /// ([`Self::with_site_rule`]).
     site_rule: Option<crate::access::sql::SiteRule>,
+
+    /// The fields the viewer may not see, by comment type
+    /// ([`Self::with_hidden_comment_fields`]).
+    hidden_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+
+    /// Those of them no row is chosen by ([`Self::with_hidden_comment_fields`]).
+    unchosen_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+
+    /// The fields each comment type adds, by its name
+    /// ([`Self::with_added_comment_fields`]).
+    added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// Those of them that are a `Link` ([`Self::with_comment_link_fields`]).
+    comment_link_fields: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl GatherQueryBuilder {
@@ -168,6 +181,10 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            hidden_comment_fields: Default::default(),
+            unchosen_comment_fields: Default::default(),
+            added_comment_fields: Default::default(),
+            comment_link_fields: Default::default(),
         }
     }
 
@@ -192,7 +209,55 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            hidden_comment_fields: Default::default(),
+            unchosen_comment_fields: Default::default(),
+            added_comment_fields: Default::default(),
+            comment_link_fields: Default::default(),
         }
+    }
+
+    /// Name the fields the viewer may not see, by comment type: a comment of
+    /// such a type is not listed where the gather chooses its rows by one of
+    /// them, and not reached through a relationship the gather reads one by.
+    /// The fields of a joined row are not decided one by one, as a base row's
+    /// are, so what is in them, and which rows a filter on them finds, is not
+    /// told at all.
+    ///
+    /// `unchosen` are those of them that choose no row either: all, but for a comment's
+    /// own fields while everything is hidden because a plugin that guards fields fails or
+    /// is missing. No filter or order of the reader's is left then, and what the gather's
+    /// maker chose by them lists as it does without a guard.
+    pub(crate) fn with_hidden_comment_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+        unchosen: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.hidden_comment_fields = fields;
+        self.unchosen_comment_fields = unchosen;
+        self
+    }
+
+    /// Name the fields each comment type adds. A comment that holds a value under
+    /// another name reads as one that holds none: its field was deleted, and the
+    /// rules on who may see it with it ([`Self::undeclared`]).
+    pub(crate) fn with_added_comment_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.added_comment_fields = fields;
+        self
+    }
+
+    /// Name the `Link` fields each comment type adds. Who may see the item such a
+    /// link leads to is asked once a row is read, which a statement cannot, so
+    /// wherever one reads the field, a comment that holds a link to an item in it
+    /// reads as one that holds none, for everybody ([`Self::links_an_item`]).
+    pub(crate) fn with_comment_link_fields(
+        mut self,
+        fields: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.comment_link_fields = fields;
+        self
     }
 
     /// Set the lightweight-record published-flag column (P11g / D-55).
@@ -759,6 +824,7 @@ impl GatherQueryBuilder {
         query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
             &self.definition.kinds,
         )));
+        self.add_comment_field_rule(query);
         self.add_profile_field_rule(query);
     }
 
@@ -1159,6 +1225,16 @@ impl GatherQueryBuilder {
                     // will carry. `QueryField::result_key` owns that rule so a
                     // reader of the row cannot drift from this projection.
                     let expr = self.select_jsonb_extract_expr(table, jsonb_path);
+                    // Those of a base row are decided one by one after it is read,
+                    // but for a part of a link, which no longer says where it leads.
+                    let expr = match &field.table_alias {
+                        Some(alias) => self.unless_unread(alias, jsonb_path, expr),
+                        None if jsonb_path.contains('.') => {
+                            let name = super::access::governing_field(jsonb_path);
+                            Self::unless(self.links_an_item(table, name), expr)
+                        }
+                        None => expr,
+                    };
                     query.expr_as(expr, Alias::new(field.result_key()));
                 } else if field.field_name == "title" && self.translation_applies_to(table) {
                     let expr =
@@ -1179,6 +1255,14 @@ impl GatherQueryBuilder {
                         Self::cust_or_null(Some(self.base_fields_sql(table))),
                         Alias::new(field.result_key()),
                     );
+                } else if matches!(
+                    field.field_name.as_str(),
+                    "fields" | super::field_sql::COPY_COLUMN
+                ) && field.table_alias.is_some()
+                    && self.may_hold_comments(table)
+                {
+                    let expr = self.declared_fields_of(table, &field.field_name);
+                    query.expr_as(expr, Alias::new(&field.field_name));
                 } else {
                     self.select_column(query, table, &field.field_name);
                 }
@@ -1260,7 +1344,14 @@ impl GatherQueryBuilder {
                     on,
                 );
                 // A RIGHT join keeps the rows its ON refuses, beside no base
-                // row. (No tenant: a later RIGHT join found no row of this one.)
+                // row. (No id: a later RIGHT join found no row of this one.)
+                if matches!(rel.join_type, JoinType::Right)
+                    && let Some(rule) = self.no_hidden_comment(rel)
+                {
+                    let id = Expr::col((Alias::new(&rel.name), Alias::new("id")));
+                    query.and_where(id.is_null().or(rule));
+                }
+                // The same of a profile, by its tenant.
                 if matches!(rel.join_type, JoinType::Right)
                     && let Some(rule) = Self::no_joined_profile(rel)
                 {
@@ -1327,6 +1418,338 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
+    /// Whether a comment type `item_type` this gather reads adds the field `name`.
+    pub(crate) fn a_comment_type_adds(&self, item_type: &str, name: &str) -> bool {
+        self.added_comment_fields
+            .get(item_type)
+            .is_some_and(|fields| fields.iter().any(|f| f == name))
+    }
+
+    /// That a row of `table` is a comment whose type has no field of the name
+    /// `read` reads; `None` where no row is one: of a column, of a field every
+    /// comment has, of a table that holds no comments.
+    fn undeclared(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
+        let super::access::Reads::Field(name) = read else {
+            return None;
+        };
+        if crate::content::comment_fields::OWN.contains(&name) || !self.may_hold_comments(table) {
+            return None;
+        }
+        let having: Vec<String> = self
+            .added_comment_fields
+            .iter()
+            .filter(|(_, fields)| fields.iter().any(|f| f == name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let only = self.definition.item_type.as_ref();
+        if table == self.definition.base_table && only.is_some_and(|only| having.contains(only)) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Some(if having.is_empty() {
+            comment
+        } else {
+            comment.and(column("type").is_not_in(having))
+        })
+    }
+
+    /// Whether a row of `table`, the base table or a relationship's name, may be
+    /// a comment.
+    fn may_hold_comments(&self, table: &str) -> bool {
+        let kind = crate::content::kind::COMMENT_KIND;
+        self.holds_items(table)
+            && (table != self.definition.base_table
+                || self.definition.kinds.iter().any(|k| k == kind))
+    }
+
+    /// That a row of `table` is a comment whose `Link` field `name` holds a link to
+    /// an item; `None` where no row is one, so that a field that is no `Link` is
+    /// read as its index does.
+    fn links_an_item(&self, table: &str, name: &str) -> Option<SimpleExpr> {
+        let linking: Vec<String> = self
+            .comment_link_fields
+            .iter()
+            .filter(|(_, fields)| fields.iter().any(|f| f == name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if linking.is_empty() || !self.may_hold_comments(table) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        let comment = comment.and(column("type").is_in(linking));
+        Some(if is_safe_identifier(table) && is_safe_identifier(name) {
+            // As `field_sql::links_item_sql`.
+            comment.and(Expr::cust_with_exprs(
+                "COALESCE(jsonb_path_exists($1 -> $2::text, $3::jsonpath), FALSE)",
+                [
+                    column("fields").into(),
+                    Expr::val(name).into(),
+                    Expr::val("lax $.target_item").into(),
+                ],
+            ))
+        } else {
+            comment
+        })
+    }
+
+    /// That a row of `table` is a comment holding, in any field, what reads as
+    /// nothing in that field: a link to an item, or a value its type has no field
+    /// for. `None` where no row is a comment.
+    fn holds_what_is_unread(&self, table: &str) -> Option<SimpleExpr> {
+        if !self.may_hold_comments(table) {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Some(comment.and(Expr::cust_with_exprs(
+            "$1 IS DISTINCT FROM $2",
+            [
+                self.declared_fields_of(table, "fields"),
+                column("fields").into(),
+            ],
+        )))
+    }
+
+    /// Whether what `path` reads of `row`, a row of `item` this gather gave, reads as
+    /// nothing wherever rows are matched by it: [`Self::unread`] for a row that is
+    /// read already, whose hidden fields and values under no field are taken out of
+    /// it. So an include is matched on no value a filter would not find.
+    ///
+    /// The one place that says it of a row: what holds for the rows of another kind
+    /// of item belongs beside the rule for comments.
+    pub(crate) fn row_reads_empty(
+        &self,
+        row: &serde_json::Value,
+        item: &super::access::RowItem,
+        path: &str,
+    ) -> bool {
+        use super::access::Reads;
+        let links = match item.kind {
+            crate::content::kind::COMMENT_CODE => self.comment_link_fields.get(&item.item_type),
+            _ => None,
+        };
+        let Some(links) = links else {
+            return false;
+        };
+        let links_an_item = |name: &str, value: Option<&serde_json::Value>| {
+            links.iter().any(|f| f == name) && value.is_some_and(|v| names_an_item(&json_of(v)))
+        };
+        let whole = row.get("fields").map(json_of);
+        let reads = |read: Reads<'_>| match read {
+            Reads::Plain | Reads::Anything => false,
+            Reads::Field(name) => {
+                links_an_item(name, whole.as_ref().and_then(|fields| fields.get(name)))
+            }
+            Reads::Whole => whole
+                .as_ref()
+                .and_then(|fields| fields.as_object())
+                .is_none_or(|fields| fields.iter().any(|(n, v)| links_an_item(n, Some(v)))),
+        };
+        // A field the gather lists on its own is in the row under a name of its own,
+        // which may be that of a column. One of a joined row is read by its statement.
+        let key = path.split_once('.').map_or(path, |(key, _)| key);
+        let own = |alias: Option<&str>| alias.is_none_or(|a| a == self.definition.base_table);
+        let listed = |field: &super::types::QueryField| {
+            own(field.table_alias.as_deref())
+                && field.field_name.starts_with("fields.")
+                && [key, path].contains(&field.result_key())
+                && matches!(Reads::of(&field.field_name), Reads::Field(name)
+                    if links_an_item(name, row.get(field.result_key())))
+        };
+        self.definition.fields.iter().any(listed) || reads(Reads::of(path))
+    }
+
+    /// That a row of `table` is a comment that reads as one holding nothing in what
+    /// `read` reads: [`Self::undeclared`], or [`Self::links_an_item`], and for a
+    /// column of every field at once either in any of them
+    /// ([`Self::holds_what_is_unread`]).
+    fn unread(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
+        let links = match read {
+            super::access::Reads::Field(name) => self.links_an_item(table, name),
+            super::access::Reads::Whole => self.holds_what_is_unread(table),
+            super::access::Reads::Plain | super::access::Reads::Anything => None,
+        };
+        match (self.undeclared(table, read), links) {
+            (Some(gone), Some(links)) => Some(gone.or(links)),
+            (gone, links) => gone.or(links),
+        }
+    }
+
+    /// `value`, or NULL where `gone` holds.
+    fn unless(gone: Option<SimpleExpr>, value: SimpleExpr) -> SimpleExpr {
+        match gone {
+            Some(gone) => Expr::case(gone.not(), value).into(),
+            None => value,
+        }
+    }
+
+    /// `value`, which reads the field `path` of `table`: NULL of a comment that
+    /// reads as holding nothing there ([`Self::unread`]).
+    fn unless_unread(&self, table: &str, path: &str, value: SimpleExpr) -> SimpleExpr {
+        let read = super::access::Reads::Field(super::access::governing_field(path));
+        Self::unless(self.unread(table, read), value)
+    }
+
+    /// The column `name` of the relationship `table`, an object of an item's
+    /// fields: of a comment, those its type has, but for a `Link` that holds a link
+    /// to an item ([`Self::links_an_item`]).
+    fn declared_fields_of(&self, table: &str, name: &str) -> SimpleExpr {
+        let own = crate::content::comment_fields::OWN;
+        let having: serde_json::Map<String, serde_json::Value> = self
+            .added_comment_fields
+            .iter()
+            .map(|(name, fields)| {
+                let all = own.map(String::from).into_iter().chain(fields.clone());
+                (name.clone(), all.collect())
+            })
+            .collect();
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        let kept = Expr::cust_with_exprs(
+            "(SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each($1) f \
+              WHERE jsonb_exists(COALESCE($2::jsonb -> $3, $4::jsonb), f.key) \
+                AND NOT (jsonb_exists(COALESCE($5::jsonb -> $3, '[]'), f.key) \
+                         AND COALESCE(jsonb_path_exists($6 -> f.key, $7::jsonpath), FALSE)))",
+            [
+                column(name).into(),
+                Expr::val(serde_json::Value::Object(having).to_string()).into(),
+                column("type").into(),
+                Expr::val(serde_json::json!(own).to_string()).into(),
+                Expr::val(serde_json::json!(self.comment_link_fields).to_string()).into(),
+                column("fields").into(),
+                Expr::val("lax $.target_item").into(),
+            ],
+        );
+        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
+        Expr::case(comment, kept).finally(column(name)).into()
+    }
+
+    /// The comment types that hide from the viewer a field one of `given` gives them
+    /// or one of `chosen` chooses rows by.
+    fn comment_types_hiding<'a>(
+        &self,
+        given: impl Iterator<Item = super::access::Reads<'a>>,
+        chosen: impl Iterator<Item = super::access::Reads<'a>>,
+    ) -> Vec<String> {
+        let (given, chosen): (Vec<_>, Vec<_>) = (given.collect(), chosen.collect());
+        self.hidden_comment_fields
+            .iter()
+            .filter(|(name, fields)| {
+                let unchosen = self.unchosen_comment_fields.get(*name);
+                given.iter().any(|r| r.any_of(fields))
+                    || unchosen.is_some_and(|fields| chosen.iter().any(|r| r.any_of(fields)))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// That a row of `table` is no comment of `types`, whose names no item of
+    /// another kind has; `None` for no types.
+    ///
+    /// Across the sites one's comment type can have the name of another's content
+    /// type, so there the kind is asked too.
+    fn no_comment_of(&self, table: &str, types: Vec<String>) -> Option<SimpleExpr> {
+        if types.is_empty() {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+        Some(if self.definition.network_wide {
+            column("kind")
+                .eq(crate::content::kind::COMMENT_CODE)
+                .and(column("type").is_in(types))
+                .not()
+        } else {
+            column("type").is_not_in(types)
+        })
+    }
+
+    /// Leave out the comments whose type hides from the viewer a field this
+    /// gather chooses its rows by, in a filter of its own, an order or a
+    /// relationship: which rows are listed and how many would tell what the
+    /// field holds.
+    fn add_comment_field_rule(&self, query: &mut SelectStatement) {
+        if self.hidden_comment_fields.is_empty() {
+            return;
+        }
+        use super::access::Reads;
+        let def = &self.definition;
+        let on_base = |alias: Option<&str>| {
+            alias.is_none_or(|a| !def.relationships.iter().any(|rel| rel.name == a))
+        };
+        let filters = def
+            .all_filters()
+            .into_iter()
+            // One that is not answered is not in the statement.
+            .filter(|f| {
+                on_base(f.table_alias.as_deref()) && self.build_scoped_condition(f, None).is_some()
+            })
+            .map(Reads::of_filter);
+        let sorts = def
+            .sorts
+            .iter()
+            .filter(|s| on_base(s.table_alias.as_deref()))
+            .map(|s| Reads::of(&s.field));
+        let relationships = def.relationships.iter().flat_map(|rel| {
+            let local = on_base(rel.local_table.as_deref()).then(|| Reads::of(&rel.local_field));
+            let conditions = rel
+                .conditions
+                .iter()
+                .filter(|c| c.table_alias.as_deref().is_some_and(|a| on_base(Some(a))))
+                .map(Reads::of_filter);
+            local.into_iter().chain(conditions)
+        });
+        let chosen = filters.chain(sorts).chain(relationships);
+        let types = self.comment_types_hiding(std::iter::empty(), chosen);
+        if let Some(rule) = self.no_comment_of(&def.base_table, types) {
+            query.and_where(rule);
+        }
+    }
+
+    /// That `rel` reaches no comment whose type hides from the viewer a field
+    /// the gather reads through it ([`Self::with_hidden_comment_fields`]).
+    fn no_hidden_comment(&self, rel: &QueryRelationship) -> Option<SimpleExpr> {
+        if self.hidden_comment_fields.is_empty() || !rel.target_table.eq_ignore_ascii_case("item") {
+            return None;
+        }
+        use super::access::Reads;
+        let def = &self.definition;
+        let of_rel = |alias: Option<&str>| alias == Some(rel.name.as_str());
+        let columns = def
+            .fields
+            .iter()
+            .filter(|f| of_rel(f.table_alias.as_deref()))
+            .map(|f| Reads::of(&f.field_name));
+        let sorts = def
+            .sorts
+            .iter()
+            .filter(|s| of_rel(s.table_alias.as_deref()))
+            .map(|s| s.field.as_str());
+        let locals = def
+            .relationships
+            .iter()
+            .filter(|other| of_rel(other.local_table.as_deref()))
+            .map(|other| other.local_field.as_str());
+        let conditions = def.relationships.iter().flat_map(|other| {
+            other
+                .conditions
+                .iter()
+                .filter(|c| of_rel(Some(c.table_alias.as_deref().unwrap_or(&other.name))))
+        });
+        let filters = def
+            .all_filters()
+            .into_iter()
+            .filter(|f| of_rel(f.table_alias.as_deref()))
+            .chain(conditions)
+            .map(Reads::of_filter);
+        let chosen = std::iter::once(rel.foreign_field.as_str())
+            .chain(sorts)
+            .chain(locals)
+            .map(Reads::of)
+            .chain(filters);
+        self.no_comment_of(&rel.name, self.comment_types_hiding(columns, chosen))
+    }
+
     /// That `rel` reaches no profile ([`profile_kind::no_joined_profile`]).
     /// Said here and not in the registry of joinable tables, whose entries a
     /// plugin may replace.
@@ -1343,6 +1766,7 @@ impl GatherQueryBuilder {
     /// on its alias.
     fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
         let mut out = Vec::new();
+        out.extend(self.no_hidden_comment(rel));
         if let Some(rule) = Self::no_joined_profile(rel) {
             out.push(rule);
         }
@@ -1821,6 +2245,21 @@ impl GatherQueryBuilder {
         filter: &QueryFilter,
         scope: Option<&str>,
     ) -> Option<SimpleExpr> {
+        let condition = self.build_condition(filter, scope)?;
+        let table = filter.table_alias.as_deref().or(scope);
+        let table = table.unwrap_or(&self.definition.base_table);
+        // A comment that reads as holding nothing in the field.
+        Some(
+            match self.unread(table, super::access::Reads::of_filter(filter)) {
+                None => condition,
+                Some(gone) if filter.operator == FilterOperator::IsNull => condition.or(gone),
+                Some(gone) => condition.and(gone.not()),
+            },
+        )
+    }
+
+    /// [`Self::build_scoped_condition`], whether or not the row has the field.
+    fn build_condition(&self, filter: &QueryFilter, scope: Option<&str>) -> Option<SimpleExpr> {
         match filter.operator {
             FilterOperator::Exists => return Some(self.exists_filter(&filter.field, false)),
             FilterOperator::NotExists => return Some(self.exists_filter(&filter.field, true)),
@@ -2729,15 +3168,20 @@ impl GatherQueryBuilder {
                     None
                 };
                 let expr = typed.unwrap_or_else(|| self.jsonb_sort_expr(table, jsonb_path));
+                let expr = self.unless_unread(table, jsonb_path, expr);
                 if let Some(nulls) = null_order {
                     query.order_by_expr_with_nulls(expr, order, nulls);
                 } else {
                     query.order_by_expr(expr, order);
                 }
-            } else if let Some(nulls) = null_order {
-                query.order_by_expr_with_nulls(self.column_expr(table, &sort.field), order, nulls);
             } else {
-                query.order_by_expr(self.column_expr(table, &sort.field), order);
+                let gone = self.unread(table, super::access::Reads::of(&sort.field));
+                let expr = Self::unless(gone, self.column_expr(table, &sort.field));
+                if let Some(nulls) = null_order {
+                    query.order_by_expr_with_nulls(expr, order, nulls);
+                } else {
+                    query.order_by_expr(expr, order);
+                }
             }
         }
 
@@ -2876,6 +3320,20 @@ fn number_value(value: &FilterValue) -> Option<SimpleExpr> {
         }
         _ => None,
     }
+}
+
+/// Whether a `Link` field's `value` holds a link to an item, alone or in a list:
+/// [`field_sql::links_item_sql`] of a row that is read already.
+pub(super) fn names_an_item(value: &serde_json::Value) -> bool {
+    let names = |value: &serde_json::Value| value.get("target_item").is_some();
+    names(value) || value.as_array().is_some_and(|all| all.iter().any(names))
+}
+
+/// A value of a row as JSON: a column of its own gives the text of it.
+fn json_of(value: &serde_json::Value) -> serde_json::Value {
+    let text = value.as_str();
+    let read = text.and_then(|text| serde_json::from_str(text).ok());
+    read.unwrap_or_else(|| value.clone())
 }
 
 /// Escape SQL LIKE wildcard characters (`%`, `_`, `\`) in a value.
@@ -3025,6 +3483,50 @@ mod tests {
             "{}",
             sql("r1")
         );
+    }
+
+    /// A sort and a filter on a field of a comment type that is no `Link` read it
+    /// as the field's index does: nothing is asked of the value first, or a sort
+    /// of 100,000 comments reads them all.
+    #[test]
+    fn golden_a_comments_field_that_is_no_link_is_read_as_its_index_does() {
+        const ONE: &str = "SELECT \"item\".\"id\", \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" \
+             FROM \"item\" \
+             WHERE (COALESCE(item.fields->'mood'->>'value', item.fields->>'mood')) = 'glad' \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND (item.kind NOT IN (4, 8) AND item.kind IN (SELECT code FROM item_kind \
+             WHERE name IN ('comment'))) \
+             AND \"item\".\"type\" = 'review' \
+             ORDER BY COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
+        const MIXED: &str = "SELECT \"item\".\"id\", \"item\".\"id\" AS \"_access_id\", \"item\".\"type\" AS \"_access_type\", \"item\".\"status\" AS \"_access_status\", \"item\".\"author_id\" AS \"_access_author_id\", \"item\".\"stage_id\" AS \"_access_stage_id\", \"item\".\"kind\" AS \"_access_kind\" \
+             FROM \"item\" \
+             WHERE (COALESCE(item.fields->'mood'->>'value', item.fields->>'mood')) = 'glad' \
+             AND (NOT (\"item\".\"kind\" = 1 \
+             AND \"item\".\"type\" NOT IN ('review'))) \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND (item.kind NOT IN (4, 8) AND item.kind IN (SELECT code FROM item_kind \
+             WHERE name IN ('comment'))) \
+             ORDER BY (CASE WHEN (NOT (\"item\".\"kind\" = 1 \
+             AND \"item\".\"type\" NOT IN ('review'))) THEN COALESCE(item.fields->'mood'->>'value', item.fields->>'mood') END) ASC, \"item\".\"id\" ASC LIMIT 10 OFFSET 0";
+        let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item", "item_type": "review", "kinds": ["comment"],
+            "fields": [{ "field_name": "id" }],
+            "filters": [{ "field": "fields.mood", "operator": "equals", "value": "glad" }],
+            "sorts": [{ "field": "fields.mood", "direction": "asc" }],
+        }))
+        .expect("a gather");
+        let mut mixed = definition.clone();
+        mixed.item_type = None;
+        let sql = |definition: QueryDefinition| {
+            GatherQueryBuilder::new(definition, LIVE_STAGE_ID)
+                .with_field_kinds(HashMap::from([("mood".to_string(), FieldKind::Text)]))
+                .with_added_comment_fields(std::collections::BTreeMap::from([(
+                    "review".to_string(),
+                    vec!["mood".to_string(), "see".to_string()],
+                )]))
+                .build(1, 10)
+        };
+        assert_eq!([sql(definition), sql(mixed)], [ONE, MIXED]);
     }
 
     // ── P11g / D-54 GOLDEN-SQL FENCE ──

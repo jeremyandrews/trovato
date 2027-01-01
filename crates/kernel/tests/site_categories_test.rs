@@ -29,6 +29,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
+use trovato_kernel::content::comment_kind::NewComment;
 use trovato_kernel::content::owned_vocabulary::{self, CreateOwned, CreateRefused};
 use trovato_kernel::gather::GatherQuery;
 use trovato_kernel::middleware::TenantResolution;
@@ -2136,6 +2137,396 @@ fn a_deletion_and_new_tags_at_once_leave_no_tag_behind() {
             }
             assert_eq!(count_tags(&app().db, a.tenant, &id).await, 0);
             assert_eq!(count_tags(&app().db, b.tenant, &id).await, 6);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Tags with fields of their own
+// ---------------------------------------------------------------------------
+
+/// A tag type `name` every site has: a tag's own fields and `added`.
+async fn tag_type(name: &str, added: Value) {
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+         SELECT $1, $1, '', true, title_label, 'trovato_probe', \
+                jsonb_set(settings, '{fields}', settings -> 'fields' || $2), 'tag' \
+         FROM item_type WHERE type = 'tag'",
+    )
+    .bind(name)
+    .bind(added)
+    .execute(&app().db)
+    .await
+    .expect("seed a tag type");
+    app().state.content_types().reload_from_db().await.unwrap();
+}
+
+/// The category `id` on each of `sites`, its tags of the type beside the site.
+async fn typed_categories(id: &str, sites: &[(&Site, &str)]) {
+    for (site, tag_type) in sites {
+        make_category(site, id, "Shared").await;
+        sqlx::query("UPDATE category SET tag_type = $3 WHERE id = $1 AND tenant_id = $2")
+            .bind(id)
+            .bind(site.tenant)
+            .bind(tag_type)
+            .execute(&app().db)
+            .await
+            .unwrap();
+    }
+}
+
+fn added_field(name: &str, kind: Value, settings: Value) -> Value {
+    json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+            "cardinality": 1, "settings": settings, "personal_data": false })
+}
+
+/// The stored type and the added fields of the tag `id`.
+async fn stored_tag(id: Uuid) -> (String, Value) {
+    sqlx::query_as(
+        "SELECT type::text, fields - ARRAY['description', 'weight', 'slug', 'parent'] \
+         FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app().db)
+    .await
+    .unwrap()
+}
+
+/// Two sites have a category of one machine name whose tags are of two types: each
+/// site's tag form asks for the fields of its own type and saves them, and the
+/// address of a tag leads to its list on its own site alone.
+#[test]
+fn a_tag_form_has_the_fields_of_its_own_sites_tag_type() {
+    run_test(async {
+        let (a, b) = (seed_site("s8ta").await, seed_site("s8tb").await);
+        let m = suffix();
+        let (id, short, deep) = (format!("typed_{m}"), format!("s8_s{m}"), format!("s8_d{m}"));
+        let text = json!({ "Text": { "max_length": null } });
+        tag_type(
+            &short,
+            json!([added_field("field_mark", text.clone(), json!({}))]),
+        )
+        .await;
+        tag_type(&deep, json!([added_field("field_depth", text, json!({}))])).await;
+        typed_categories(&id, &[(&main_site(), "tag"), (&a, &short), (&b, &deep)]).await;
+
+        let add = format!("/admin/structure/categories/{id}/tags/add");
+        let mut made = Vec::new();
+        for (site, own, other, of) in [
+            (&a, "field_mark", "field_depth", &short),
+            (&b, "field_depth", "field_mark", &deep),
+        ] {
+            let browser = Browser::owner_of(site).await;
+            let form = browser.page(&add).await;
+            assert!(form.contains(&format!("name=\"{own}\"")), "{own}: {form}");
+            assert!(!form.contains(other), "{other} on {}: {form}", site.machine);
+            let (status, body) = browser
+                .submit(
+                    &add,
+                    "category_tag_form",
+                    &format!("label=North&slug=north&{own}=First"),
+                )
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            let tag = site
+                .on(Tag::find_by_slug(&app().db, &id, "north"))
+                .await
+                .unwrap()
+                .expect("the tag")
+                .id;
+            assert_eq!(stored_tag(tag).await, (of.clone(), json!({ own: "First" })));
+
+            assert_eq!(tags_on(site, &id).await, ["North"], "cached");
+            let edit = format!("/admin/structure/tags/{tag}/edit");
+            let form = browser.page(&edit).await;
+            assert!(form.contains("First") && !form.contains(other), "{form}");
+            let (status, body) = browser
+                .submit(
+                    &edit,
+                    "category_tag_form",
+                    &format!("label=South&slug=north&{own}=Second"),
+                )
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            // The list is not one from before the change.
+            assert_eq!(tags_on(site, &id).await, ["South"]);
+            made.push((browser, tag, own));
+        }
+        for (_, tag, own) in &made {
+            assert_eq!(stored_tag(*tag).await.1, json!({ *own: "Second" }));
+        }
+        assert!(tags_on(&main_site(), &id).await.is_empty());
+        let (of_a, of_b) = (&made[0], &made[1]);
+        for ((browser, own, _), (_, theirs, _)) in [(of_a, of_b), (of_b, of_a)] {
+            let (status, _) = browser.get(&format!("/item/{own}")).await;
+            assert_eq!(status, StatusCode::MOVED_PERMANENTLY, "to its list");
+            let (status, _) = browser.get(&format!("/item/{theirs}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "another site's tag");
+            let (status, _) = browser
+                .get(&format!("/admin/structure/tags/{theirs}/edit"))
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "another site's tag");
+        }
+    });
+}
+
+/// A tag file with `fields` is judged by the tag type of the category of the site it
+/// is imported into, whatever type another site's category of the name has; and each
+/// site's export has its own tag's fields.
+#[test]
+fn an_imported_tags_fields_are_judged_by_its_own_sites_tag_type() {
+    run_test(async {
+        let network = main_site();
+        let m = suffix();
+        let (id, short, long) = (
+            format!("judged_{m}"),
+            format!("s8_s{m}"),
+            format!("s8_l{m}"),
+        );
+        let field = |max: Value| {
+            json!([added_field(
+                "field_mark",
+                json!({ "Text": { "max_length": max } }),
+                json!({})
+            )])
+        };
+        tag_type(&short, field(json!(3))).await;
+        tag_type(&long, field(Value::Null)).await;
+        let (a, b) = (seed_site("s8ja").await, seed_site("s8jb").await);
+        // The short one first and last, so that no order of the rows hides a mix.
+        typed_categories(&id, &[(&a, &short), (&network, &long), (&b, &short)]).await;
+        let c = seed_site("s8jc").await;
+        typed_categories(&id, &[(&c, &long)]).await;
+
+        let file = |label: &str| {
+            let (tag, set) = (Uuid::now_v7(), tempfile::tempdir().unwrap());
+            std::fs::write(
+                set.path().join(format!("tag.{tag}.yml")),
+                format!(
+                    "id: {tag}\ncategory_id: {id}\nlabel: {label}\nslug: {}\nweight: 0\n\
+                     created: 1\nchanged: 1\nfields:\n  field_mark: abcdef\n",
+                    label.to_lowercase()
+                ),
+            )
+            .unwrap();
+            (tag, set)
+        };
+        for site in [&a, &b] {
+            let (tag, set) = file("Long");
+            let refused = import(site, set.path(), false)
+                .await
+                .expect_err("a mark of six letters where three fit");
+            assert!(refused.to_string().contains("field_mark"), "{refused}");
+            let there: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE id = $1")
+                .bind(tag)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+            assert_eq!(there, 0, "nothing is written");
+        }
+        let (tag, set) = file("Fits");
+        import(&c, set.path(), false)
+            .await
+            .expect("a mark that fits");
+        assert_eq!(
+            stored_tag(tag).await,
+            (long.clone(), json!({ "field_mark": "abcdef" }))
+        );
+        let (main_tag, set) = file("Main");
+        import_without_a_site(set.path(), false)
+            .await
+            .expect("a mark that fits on the main site");
+        assert_eq!(stored_tag(main_tag).await.0, long);
+
+        // Site C's file in a set imported without a site changes nothing of C's.
+        let (_, files) = taxonomy_of(&c).await;
+        let name = format!("tag.{tag}.yml");
+        assert!(
+            files[&name].contains("field_mark: abcdef"),
+            "{}",
+            files[&name]
+        );
+        let set = tempfile::tempdir().unwrap();
+        std::fs::write(
+            set.path().join(&name),
+            files[&name].replace("abcdef", "changed"),
+        )
+        .unwrap();
+        let said = import_without_a_site(set.path(), false).await.unwrap();
+        about_tags_of(&said, &c);
+        assert_eq!(stored_tag(tag).await.1, json!({ "field_mark": "abcdef" }));
+        let (_, of_main) = taxonomy_of(&network).await;
+        assert!(of_main[&format!("tag.{main_tag}.yml")].contains("field_mark: abcdef"));
+        assert!(!of_main.contains_key(&name));
+    });
+}
+
+/// A tag's own category field holds tags of its site: a file that names another
+/// site's tag, in a category of the same machine name, is refused with and without
+/// `--site`.
+#[test]
+fn a_tags_category_field_takes_no_other_sites_tag() {
+    run_test(async {
+        let (network, a) = (main_site(), seed_site("s8na").await);
+        let m = suffix();
+        let (id, near) = (format!("near_{m}"), format!("s8_n{m}"));
+        for site in [&network, &a] {
+            make_category(site, &id, "Shared").await;
+        }
+        tag_type(
+            &near,
+            json!([added_field(
+                "field_near",
+                json!({ "CategoryReference": id }),
+                json!({})
+            )]),
+        )
+        .await;
+        sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(&near)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let on_main = make_tag(&network, &id, "On main", "there").await;
+        let on_a = make_tag(&a, &id, "On A", "there").await;
+        let file = |names: Uuid| {
+            let (tag, set) = (Uuid::now_v7(), tempfile::tempdir().unwrap());
+            std::fs::write(
+                set.path().join(format!("tag.{tag}.yml")),
+                format!(
+                    "id: {tag}\ncategory_id: {id}\nlabel: Names one\nweight: 0\ncreated: 1\n\
+                     changed: 1\nfields:\n  field_near:\n  - {names}\n"
+                ),
+            )
+            .unwrap();
+            (tag, set)
+        };
+        for (theirs, own, site) in [(on_a, on_main, None), (on_main, on_a, Some(&a))] {
+            let run = async |set: &Path| match site {
+                Some(site) => import(site, set, false).await,
+                None => import_without_a_site(set, false).await,
+            };
+            let (_, set) = file(theirs);
+            let refused = run(set.path()).await.expect_err("another site's tag");
+            assert!(refused.to_string().contains("field_near"), "{refused}");
+            let (tag, set) = file(own);
+            run(set.path()).await.expect("a tag of its own site");
+            assert_eq!(stored_tag(tag).await.1, json!({ "field_near": [own] }));
+        }
+    });
+}
+
+/// A comment's category field keeps to the comment's site: a thread shows neither
+/// the label of another site's tag, whose category has the same machine name, nor
+/// that of an owner's category its reader may not see, and a comment cannot be
+/// saved with another site's.
+#[test]
+fn a_comment_shows_and_takes_no_other_sites_tag() {
+    run_test(async {
+        let (a, b) = (seed_site("s8ka").await, seed_site("s8kb").await);
+        let m = suffix();
+        let (id, private) = (format!("moods_{m}"), format!("owned_{m}"));
+        make_category(&a, &id, "Moods").await;
+        make_category(&b, &id, "Moods").await;
+        let ours = make_tag(&a, &id, &format!("Ours {m}"), "ours").await;
+        let theirs = make_tag(&b, &id, &format!("Theirs {m}"), "theirs").await;
+        a.on(owned_vocabulary::create(
+            &app().db,
+            CreateOwned {
+                owner_type: "club".to_string(),
+                owner_id: format!("club-{m}"),
+                id: private.clone(),
+                label: "Private".to_string(),
+                description: None,
+                hierarchy: None,
+                weight: None,
+            },
+        ))
+        .await
+        .expect("an owned category");
+        let hidden = make_tag(&a, &private, &format!("Hidden {m}"), "hidden").await;
+
+        // Each category in a field of its own, as a field takes one category's tags.
+        let (said, host) = (format!("s8_c{m}"), format!("s8_h{m}"));
+        let many = |name: &str, of: &str| {
+            let mut field = added_field(name, json!({ "CategoryReference": of }), json!({}));
+            field["cardinality"] = json!(-1);
+            field
+        };
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+             SELECT $1, $1, '', has_title, title_label, 'trovato_probe', \
+                    jsonb_set(settings, '{fields}', settings -> 'fields' || $2), 'comment' \
+             FROM item_type WHERE type = 'comment' \
+             UNION ALL SELECT $3, $3, '', true, 'Title', 'trovato_probe', $4, 'content'",
+        )
+        .bind(&said)
+        .bind(json!([many("field_moods", &id), many("field_owned", &private)]))
+        .bind(&host)
+        .bind(json!({ "fields": [], "comment_type": said }))
+        .execute(&app().db)
+        .await
+        .expect("seed the types");
+        app().state.content_types().reload_from_db().await.unwrap();
+        let item = a
+            .on(app().state.items().create(
+                CreateItem {
+                    item_type: host.clone(),
+                    title: format!("Host {m}"),
+                    author_id: a.owner,
+                    status: Some(1),
+                    promote: None,
+                    sticky: None,
+                    fields: Some(json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            ))
+            .await
+            .expect("the host")
+            .id;
+        let who = admin();
+        let say = |words: &'static str, tag: Uuid| {
+            a.on(app().state.items().post_comment(
+                NewComment {
+                    host_id: item,
+                    parent_id: None,
+                    subject: None,
+                    body: Some(words.to_string()),
+                    body_format: None,
+                },
+                json!({ "field_moods": [tag] }).as_object().cloned(),
+                None,
+                None,
+                &who,
+            ))
+        };
+        let comment = say("In my words", ours).await.expect("a comment").id;
+        let refused = say("Not mine", theirs).await;
+        assert!(refused.is_err(), "another site's tag is saved");
+
+        // As stored by a release, or an import, that did not check.
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(comment)
+            .bind(json!({ "field_moods": [ours, theirs], "field_owned": [hidden] }))
+            .execute(&app().db)
+            .await
+            .unwrap();
+        app().state.clear_local_caches().await;
+        let page = Browser::anonymous(&a).page(&format!("/item/{item}")).await;
+        assert!(page.contains("In my words"), "{page}");
+        assert!(
+            page.contains(&format!("Ours {m}")),
+            "its own is drawn: {page}"
+        );
+        for not_ours in ["Theirs", "Hidden"] {
+            assert!(
+                !page.contains(&format!("{not_ours} {m}")),
+                "{not_ours}: {page}"
+            );
         }
     });
 }

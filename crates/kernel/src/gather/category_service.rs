@@ -3,6 +3,7 @@
 //! Provides high-level operations on categories and tags with TTL-based
 //! Moka caching for fast lookups.
 
+use crate::cache::drop_entries::drop_entries;
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{
@@ -314,6 +315,22 @@ impl CategoryService {
         Ok(tag)
     }
 
+    /// After `ItemService` wrote the tag `id` of `category_id` (its
+    /// `create_tag` or `update_tag`, which tell plugins): the category's
+    /// tag lists cleared here and the write audited, as this service's own
+    /// tag writes are. `action` is `create` or `update`.
+    pub async fn tag_written(&self, action: &str, id: Uuid, category_id: &str, label: &str) {
+        // The write told every server already (`CacheKind::Categories`).
+        self.clear_here(category_id);
+        self.audit(
+            action,
+            "tag",
+            id,
+            serde_json::json!({ "category": category_id, "label": label }),
+        )
+        .await;
+    }
+
     /// After a change of `tag`, as stored now: its category's cache cleared,
     /// `tap_categories_term_update` sent and the change audited.
     async fn announce_change(&self, tag: &Tag) {
@@ -463,12 +480,22 @@ impl CategoryService {
     /// stages are every site's, and go everywhere. Call it after the write
     /// commits.
     pub fn invalidate_cache(&self, category_id: &str) {
+        self.clear_here(category_id);
         if category_id == STAGES {
-            self.tag_cache.invalidate_all();
             bump(CacheKind::Categories);
         } else {
-            self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
             bump_site();
+        }
+    }
+
+    /// [`Self::invalidate_cache`] but for telling the other servers: this
+    /// server's list of `category_id` on the request's site (the workflow stages
+    /// are every site's) and the edge cache.
+    fn clear_here(&self, category_id: &str) {
+        if category_id == STAGES {
+            self.tag_cache.invalidate_all();
+        } else {
+            self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
         }
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
@@ -498,18 +525,8 @@ impl CategoryService {
     pub fn clear_local_tenant(&self, tenant: Uuid) {
         let main = tenant == crate::models::tenant::DEFAULT_TENANT_ID;
         let theirs = move |key: &CacheKey| key.0.map_or(main, |held| held == tenant);
-        // A key is site and machine name, so the caches hold few: read, not
-        // `invalidate_entries_if`, which hides an entry only in time.
-        for (key, _) in &self.tag_cache {
-            if theirs(&key) {
-                self.tag_cache.invalidate(key.as_ref());
-            }
-        }
-        for (key, _) in &self.category_cache {
-            if theirs(&key) {
-                self.category_cache.invalidate(key.as_ref());
-            }
-        }
+        drop_entries(&self.tag_cache, |key, _| theirs(key));
+        drop_entries(&self.category_cache, |key, _| theirs(key));
     }
 
     // -------------------------------------------------------------------------

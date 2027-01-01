@@ -5,7 +5,7 @@
     {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
 >
     {% if element.title %}
-    <div class="form-container__title">{{ element.title }}</div>
+    <div{% if title_id %} id="{{ title_id }}"{% endif %} class="form-container__title">{{ element.title }}</div>
     {% endif %}
 
     {% if element.description %}
