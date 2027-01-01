@@ -24,6 +24,7 @@ use crate::content::profile_kind::{self, Visibility};
 use crate::content::submission::{
     PostedForm, build_item_fields_with_kinds, is_visible, permitted_text_formats,
 };
+use crate::form::as_posted::Says;
 use crate::form::{Form, FormElement, FormNote, FormState, ValidationError, as_posted};
 use crate::models::Item;
 use crate::state::AppState;
@@ -136,16 +137,22 @@ async fn own(state: &AppState, user: &UserContext) -> Option<Own> {
     })
 }
 
-/// Make room in `item` for each value `posted` has of a field of several, so the form
-/// that is shown again has an element for it.
-fn make_room(item: &mut Item, content_type: &ContentTypeDefinition, posted: &PostedForm) {
+/// Make room in `item` for each value `posted` has of a field of several that was
+/// `typed_in`, so the form that is shown again has an element for it.
+fn make_room(
+    item: &mut Item,
+    content_type: &ContentTypeDefinition,
+    posted: &PostedForm,
+    typed_in: &TypedIn,
+) {
     let Some(fields) = item.fields.as_object_mut() else {
         return;
     };
     let several = content_type
         .fields
         .iter()
-        .filter(|f| crate::content::field_values::stores_a_list(f));
+        .filter(|f| crate::content::field_values::stores_a_list(f))
+        .filter(|f| typed_in.contains_key(&f.field_name));
     for field in several {
         let start = format!("{}[", field.field_name);
         let last = posted
@@ -277,19 +284,21 @@ fn said_of<'a>(
 }
 
 /// The digest of what `posted` says of `field`: that of the form as it was drawn when
-/// nobody changed the field.
+/// nobody changed the field. A field that somebody puts back to what the form first showed,
+/// after a save and the browser's Back, is one nobody changed, so that writes nothing.
 fn digest_of(
     field: &FieldDefinition,
     all: &[FieldDefinition],
     posted: &[(String, String)],
     kinds: &FieldKinds,
 ) -> String {
-    let json = matches!(
-        field.field_type,
-        FieldType::Blocks | FieldType::PageBuilder | FieldType::Compound { .. }
-    );
+    let says = match field.field_type {
+        FieldType::Blocks | FieldType::PageBuilder | FieldType::Compound { .. } => Says::Json,
+        FieldType::DateTime => Says::Moment,
+        _ => Says::Text,
+    };
     let said = said_of(field, all, posted, kinds);
-    as_posted::digest(said, json, |held| holds_nothing(Some(held)))
+    as_posted::digest(said, says, |held| holds_nothing(Some(held)))
 }
 
 /// `posted` with the parts it leaves out of each value it has of the fields `said`, as the
@@ -490,7 +499,7 @@ pub(super) async fn build(
                 .await;
         if let Some(posted) = posted {
             keep_what_was_typed(state, user, &mut item, &mut modes, typed_in);
-            make_room(&mut item, &content_type, posted);
+            make_room(&mut item, &content_type, posted, typed_in);
         }
         let builder = super::item_form::field_builder(
             state,
@@ -532,11 +541,20 @@ pub(super) async fn build(
             let said = FormElement::hidden().default_value("1").weight(FIRST);
             elements.push((shown(name), said));
         }
-        let mut fields = Form::new(form.form_id.clone()).elements(elements);
+        // A field that was not on the form that was posted shows what is stored: a box
+        // that is not in the post was not unticked by somebody who never saw it.
+        let (typed, as_stored): (Vec<_>, Vec<_>) = elements.into_iter().partition(|(name, _)| {
+            let input = name.strip_suffix("--when").unwrap_or(name);
+            let input = [(input.to_string(), String::new())];
+            let typed = all.iter().filter(|f| typed_in.contains_key(&f.field_name));
+            let mut of = typed.map(|f| said_of(f, all, &input, state.field_kinds()).count());
+            of.any(|found| found > 0)
+        });
+        let mut typed = Form::new(form.form_id.clone()).elements(typed);
         if let Some(posted) = posted {
-            super::item_form::redisplay(&mut fields, posted);
+            super::item_form::redisplay(&mut typed, posted);
         }
-        form = form.elements(fields.elements);
+        form = form.elements(as_stored).elements(typed.elements);
         form_state.item_id = Some(item.id);
         form_state.item_type = Some(PROFILE_TYPE.to_string());
     }

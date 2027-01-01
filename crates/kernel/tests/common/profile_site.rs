@@ -440,6 +440,7 @@ fn held_by_input(kind: &str, value: String) -> String {
         }
         "datetime-local" => {
             let read = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"];
+            let value = value.replacen(' ', "T", 1);
             let at = read
                 .iter()
                 .find_map(|f| NaiveDateTime::parse_from_str(&value, f).ok());
