@@ -51,12 +51,15 @@ checks).
 
 ### In CI
 
-A pull request that changes a stylesheet, or a file these checks run on, is
-checked in all four modes, and so is every push to `main`, every dispatched run
-and the nightly run. Every other pull request is checked in `light` and `rtl`, on
+A pull request skips these checks when every file it changes is on a list of
+paths proven unable to affect them: tests, changelog fragments, `deploy/`,
+`verification/`, and `docs/` but for `docs/admin/`, whose inventory names the pages
+to open. One that changes a stylesheet, or a file these checks run on, is checked
+in all four modes, and so is every push to `main`, every dispatched run and the
+nightly run. Every other pull request is checked in `light` and `rtl`, on
 every page, and leaves `dark` and `narrow` to `main`
-([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip) has the rule and
-the evidence for the pair).
+([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip) has the rule, the
+list and the evidence for both).
 
 The checks run in two parts, for two modes as for four, each a CI job with its
 own database, Redis, seeded site and server, because the right to left mode
@@ -77,7 +80,8 @@ from them still runs.
 The last job, `Admin accessibility`, is the one result to look for. It fails
 unless every part passed and the parts' own reports hold every test of the
 full list of the modes this run was to check exactly once, and it is red when
-the run is cancelled. Its summary names the modes to check and those left to
+the run is cancelled. When the checks were skipped as above it passes only if the
+kernel was built and no part ran, and its summary says so. Otherwise its summary names the modes to check and those left to
 `main`, and says that they were checked only when they were. Each part keeps its report for seven days as `admin-a11y-report-<part>`,
 and one that fails or is cut off keeps its traces and server log as
 `admin-a11y-failures-<part>`.

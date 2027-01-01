@@ -26,10 +26,12 @@
 //!   ([`needs_release_image`]). Otherwise the Cluster job tests the kernel and
 //!   the plugins the run built anyway, in the same runtime stage: it runs on
 //!   every pull request either way, and `main` always builds the real image.
-//! * The administration's checks run on every pull request, on every page. They
-//!   run in all four modes when a changed path is a stylesheet or one the
-//!   checks themselves run on ([`checks_every_mode`]), and otherwise in
-//!   [`STANDING_MODES`]. A path nobody listed checks those two.
+//! * The administration's checks are skipped only when every changed path is
+//!   one proven unable to reach them ([`cannot_change_the_administration`],
+//!   B575cd). Otherwise they open every page: in all four modes when a changed
+//!   path is a stylesheet or one the checks themselves run on
+//!   ([`checks_every_mode`]), and else in [`STANDING_MODES`]. A path nobody
+//!   listed checks those two.
 //!
 //! What a pull request leaves out runs on `main`. A list of changed files that
 //! cannot be read, is empty or is cut short runs everything.
@@ -80,12 +82,11 @@ pub struct ThemesAnswer {
 }
 
 /// The modes the administration is checked in. Displayed as the `admin_modes`
-/// output of the `changes` job: `all`, or a JSON array of names. An answer that
-/// skips the checks whole would be `none`, as in [`Themes`]; nothing gives it,
-/// and what reads the output takes it, like any answer it does not know, for
-/// `all`.
+/// output of the `changes` job: `none`, `all`, or a JSON array of names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modes {
+    /// No mode: the checks are skipped whole.
+    None,
     /// Every mode `npm test` runs in `tests/admin-a11y/`.
     All,
     /// These, each a project of `tests/admin-a11y/playwright.config.mjs`.
@@ -95,6 +96,7 @@ pub enum Modes {
 impl fmt::Display for Modes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::None => f.write_str("none"),
             Self::All => f.write_str("all"),
             Self::Only(names) => write!(f, "{}", serde_json::Value::from(names.as_slice())),
         }
@@ -142,7 +144,8 @@ pub struct Theme {
 /// request may skip", has the comparison.
 pub const STANDING_THEMES: [&str; 2] = ["pietra", "trovato_rs"];
 
-/// The two modes every pull request checks the administration in. `light`
+/// The two modes every pull request that could change the administration checks
+/// it in. `light`
 /// stays because many specs run in it alone. Until B575ce, six runs of two pull
 /// requests failed an accessibility check in `rtl` on a page `light` passed, all
 /// from markup or label text; `narrow` had one such run, from a pull request that
@@ -173,10 +176,12 @@ const COVERAGE_NAMES: &[&str] = &[
     "rust-toolchain.toml",
 ];
 
-/// Directories proven unable to change a theme's demo site or its checks. The
-/// evidence for each is in `docs/testing-ci.md`, "What a pull request may
-/// skip"; add one only with evidence of the same kind.
-const NO_THEME_DIRS: &[&str] = &[
+/// Directories proven unable to change the kernel or either kind of site it is
+/// checked on, a theme's demo site or the administration's. The evidence for
+/// each is in `docs/testing-ci.md`, "What a pull request may skip"; add one only
+/// with evidence of the same kind, for both. The administration's checks read
+/// one part of `docs/` ([`cannot_change_the_administration`]).
+const NO_SITE_DIRS: &[&str] = &[
     "changelog.d/",
     "crates/kernel-test-common/src/",
     "deploy/",
@@ -293,10 +298,11 @@ pub fn breaks_coverage(path: &str) -> bool {
     COVERAGE_DIRS.iter().any(|dir| path.starts_with(dir)) || COVERAGE_NAMES.contains(&name)
 }
 
-/// Whether a change to `path` is proven unable to change a theme's demo site
-/// or its checks.
-pub fn cannot_change_a_theme(path: &str) -> bool {
-    if NO_THEME_DIRS.iter().any(|dir| path.starts_with(dir)) {
+/// Whether a change to `path` is proven unable to change the kernel, a theme's
+/// demo site or the administration's, or what checks them, `docs/admin/` aside:
+/// what the two lists below share.
+fn cannot_change_a_site(path: &str) -> bool {
+    if NO_SITE_DIRS.iter().any(|dir| path.starts_with(dir)) {
         return true;
     }
     // The pin alone, not `.cargo/`: only the security audit reads it.
@@ -310,12 +316,27 @@ pub fn cannot_change_a_theme(path: &str) -> bool {
         [file] => file.ends_with(".md"),
         // Integration tests and their fixtures.
         ["crates", _, "tests", _, ..] => true,
-        // A plugin's Rust code: the theme sites run no compiled plugin. The
-        // rest of a plugin's directory (its manifest, templates, stylesheets
-        // and migrations) is read by a kernel that finds it on disk.
-        ["plugins", _, "src", _, ..] => true,
         _ => false,
     }
+}
+
+/// Whether a change to `path` is proven unable to change a theme's demo site
+/// or its checks.
+pub fn cannot_change_a_theme(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    // A plugin's Rust code: the theme sites run no compiled plugin. The rest of
+    // a plugin's directory (its manifest, templates, stylesheets and
+    // migrations) is read by a kernel that finds it on disk.
+    cannot_change_a_site(path) || matches!(parts.as_slice(), ["plugins", _, "src", _, ..])
+}
+
+/// Whether a change to `path` is proven unable to change the administration or
+/// its checks. Not a plugin's Rust code, as for a theme: the site these checks
+/// seed installs compiled plugins. And nothing under `docs/admin/`:
+/// `tests/admin-a11y/routes.mjs` takes the pages to open from the inventory
+/// there, and `aria.spec.mjs` names `screen-reader/`.
+pub fn cannot_change_the_administration(path: &str) -> bool {
+    cannot_change_a_site(path) && !path.starts_with("docs/admin/")
 }
 
 /// Whether a change to `path` could break or blind the checks of every theme.
@@ -491,6 +512,14 @@ fn decide_themes(files: &[String], themes: &[Theme]) -> ThemesAnswer {
 
 /// The modes' answer for a pull request that changes `files`.
 fn decide_modes(files: &[String], themes: &[Theme]) -> ModesAnswer {
+    let Some(first) = files.iter().find(|f| !cannot_change_the_administration(f)) else {
+        return ModesAnswer {
+            modes: Modes::None,
+            why: "every changed file is on the list of paths that cannot change the \
+                  administration; the checks run on `main`"
+                .to_string(),
+        };
+    };
     match files.iter().find(|f| checks_every_mode(f)) {
         Some(f) => ModesAnswer {
             modes: Modes::All,
@@ -501,9 +530,12 @@ fn decide_modes(files: &[String], themes: &[Theme]) -> ModesAnswer {
         },
         None => ModesAnswer {
             modes: Modes::Only(STANDING_MODES.map(String::from).to_vec()),
-            why: "nothing changed is a stylesheet or a file these checks run on; every page is \
-                  checked, and the other modes are on `main`"
-                .to_string(),
+            why: format!(
+                "`{}` is not on the list of paths that cannot change the administration, so \
+                 every page is checked; nothing changed is a stylesheet or a file these checks \
+                 run on, so the other modes are on main",
+                named(first, themes)
+            ),
         },
     }
 }
@@ -1322,6 +1354,7 @@ mod tests {
             "templates/admin/dashboard.html",
             "static/js/admin.js",
             "plugins/trovato_blog/templates/a.html",
+            "plugins/trovato_blog/src/lib.rs",
             "docs/admin/inventory.md",
             "tests/theme-a11y/specs/axe.spec.mjs",
             // The theme checks' own, which these never run.
@@ -1333,13 +1366,249 @@ mod tests {
             "Cargo.lock",
             "a-path-nobody-listed",
             // Names that only hold a listed one.
-            "docs/base.css.md",
+            "static/base.css.md",
             "tests/admin-a11y-more/a.mjs",
         ] {
             assert_eq!(modes(&[path]), PAIR, "{path}");
         }
-        let why = decided(&["docs/a.md"]).admin_modes.why;
+        let why = decided(&["crates/kernel/src/state.rs"]).admin_modes.why;
         assert!(why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn a_change_that_cannot_reach_the_administration_skips_its_checks() {
+        let safe = [
+            "crates/kernel/tests/file_scan_slot_test.rs",
+            "crates/kernel/tests/fixtures/a.css",
+            "crates/kernel-test-common/src/lib.rs",
+            "changelog.d/b365-file-scan-test-time.md",
+            "upgrading.d/202612310000-a-note.md",
+            "docs/groups.md",
+            "docs/design/themes.md",
+            "docs/administration.md",
+            "verification/Trovato/Access.lean",
+            "deploy/aws/scripts/lib.sh",
+            "KNOWN-ISSUES.md",
+            ".cargo/advisory-db-pin",
+        ];
+        for path in safe {
+            assert_eq!(modes(&[path]), "none", "{path}");
+        }
+        assert_eq!(modes(&safe), "none");
+        let why = decided(&safe).admin_modes.why;
+        assert!(why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn whatever_is_not_proven_safe_runs_the_administrations_checks() {
+        for path in [
+            "crates/kernel/src/state.rs",
+            "crates/kernel/src/tests/a.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "crates/kernel/Cargo.toml",
+            "crates/kernel-test-common/Cargo.toml",
+            "crates/image-pipeline/README.md",
+            "templates/admin/dashboard.html",
+            "static/css/admin.css",
+            // The seeded site runs compiled plugins, which no theme site does.
+            "plugins/trovato_blog/src/lib.rs",
+            "plugins/test_plugin_api/src/lib.rs",
+            "plugins/trovato_blog/tests/a.rs",
+            "tests/admin-a11y/specs/axe.spec.mjs",
+            "tests/admin-a11y/fixtures/b629/README.md",
+            // `routes.mjs` reads the inventory.
+            "docs/admin/inventory.md",
+            "docs/admin/accessibility.md",
+            ".cargo/config.toml",
+            "Cargo.lock",
+            "scripts/ci-test-shard.sh",
+            "a-path-nobody-listed",
+            "docs",
+            "docs-site/a.html",
+        ] {
+            assert_ne!(modes(&[path]), "none", "{path}");
+            // One of them among safe paths is enough, wherever it stands.
+            assert_ne!(modes(&["docs/groups.md", path]), "none", "{path}");
+            assert_ne!(modes(&[path, "docs/groups.md"]), "none", "{path}");
+        }
+    }
+
+    /// The two lists differ in what the administration's site has and a
+    /// theme's has not: compiled plugins, and `docs/admin/`.
+    #[test]
+    fn the_administrations_list_is_the_themes_without_plugins_and_the_inventory() {
+        for (path, theme, admin) in [
+            ("docs/groups.md", true, true),
+            ("docs/admin/inventory.md", true, false),
+            ("plugins/trovato_blog/src/lib.rs", true, false),
+            ("crates/kernel/src/state.rs", false, false),
+        ] {
+            assert_eq!(cannot_change_a_theme(path), theme, "{path}");
+            assert_eq!(cannot_change_the_administration(path), admin, "{path}");
+        }
+    }
+
+    /// `text` without the lines that are only a comment.
+    fn code_of(text: &str) -> String {
+        text.lines()
+            .filter(|l| {
+                let l = l.trim_start();
+                !["#", "//", "* ", "/*"].iter().any(|c| l.starts_with(c))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The words of `text`, comments aside, that name a path of the list that
+    /// skips the administration's checks, or a directory of it: from the root,
+    /// from anywhere below it (`../../docs/a.md`, `$ROOT/docs/a.md`), or as one
+    /// piece of a path put together (`join(root, 'docs')`). It takes no file to
+    /// exist, and a word that only looks like such a path counts.
+    fn safe_paths_in(text: &str) -> Vec<String> {
+        code_of(text)
+            .split(|c: char| c.is_whitespace() || "\"'`;()<>|&=,:{}[]".contains(c))
+            .filter(|word| {
+                let parts: Vec<&str> = word
+                    .split('/')
+                    .filter(|p| !p.is_empty() && *p != ".")
+                    .collect();
+                let safe = |path: &str| {
+                    cannot_change_the_administration(path)
+                        || cannot_change_the_administration(&format!("{path}/x"))
+                };
+                // A single name ending in `.md` is a file of the root only
+                // where nothing but the way there stands before it.
+                let from_root = parts
+                    .iter()
+                    .skip_while(|p| **p == ".." || p.starts_with('$'))
+                    .count();
+                (0..parts.len()).any(|at| {
+                    let rest = &parts[at..];
+                    (rest.len() > 1 || rest.len() == from_root || !rest[0].ends_with(".md"))
+                        && safe(&rest.join("/"))
+                })
+            })
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn a_read_of_a_listed_path_is_found_however_it_is_written() {
+        for (text, found) in [
+            ("run: cat docs/groups.md", "docs/groups.md"),
+            (
+                "readFileSync(join(here, '../../docs/design/a.md'))",
+                "../../docs/design/a.md",
+            ),
+            ("join(root, 'docs', 'design')", "docs"),
+            ("  cp -r \"$ROOT/deploy\" .", "$ROOT/deploy"),
+            ("source \"${ROOT}/verification/a.sh\"", "/verification/a.sh"),
+            ("cat changelog.d/*.md", "changelog.d/*.md"),
+            ("ls upgrading.d/", "upgrading.d/"),
+            (
+                "import '../../../crates/kernel/tests/fixtures/a.json'",
+                "../../../crates/kernel/tests/fixtures/a.json",
+            ),
+            (
+                "ls crates/kernel-test-common/src",
+                "crates/kernel-test-common/src",
+            ),
+            ("cat .cargo/advisory-db-pin", ".cargo/advisory-db-pin"),
+            ("cat \"$ROOT/README.md\"", "$ROOT/README.md"),
+            ("open('../../KNOWN-ISSUES.md')", "../../KNOWN-ISSUES.md"),
+            ("grep x *.md", "*.md"),
+        ] {
+            assert_eq!(safe_paths_in(text), [found], "{text}");
+        }
+        for text in [
+            "  # docs/groups.md",
+            "// see docs/design/display.md",
+            "readFileSync('../../docs/admin/inventory.md')",
+            "goto('/admin/content')",
+            "cat tests/admin-a11y/fixtures/b629/README.md",
+            "cargo build -p trovato-kernel --bin trovato",
+        ] {
+            assert_eq!(safe_paths_in(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    /// The modules a module at `file` takes by a relative path.
+    fn imports_of(root: &Path, file: &str) -> Vec<String> {
+        let dir = root.join(file).parent().unwrap().to_path_buf();
+        let text = code_of(&std::fs::read_to_string(root.join(file)).unwrap());
+        text.split(['\'', '"', '`'])
+            .filter(|word| word.starts_with("./") || word.starts_with("../"))
+            .filter(|word| word.ends_with(".mjs") || word.ends_with(".js"))
+            .filter_map(|word| dir.join(word).canonicalize().ok())
+            .map(|path| {
+                let path = path.strip_prefix(root.canonicalize().unwrap()).unwrap();
+                path.to_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// The list that skips the administration's checks holds while nothing
+    /// they run reads a path on it: their jobs, every script those run, and the
+    /// specs with what they import. If this fails, take the path off the list
+    /// (`cannot_change_the_administration`), or do not read it.
+    #[test]
+    fn nothing_the_administrations_checks_run_reads_a_path_that_skips_them() {
+        const RULE: &str = "crates/ci-tools/src/changed_jobs.rs";
+        assert!(checks_every_mode(RULE));
+        let root = crate::paths::repo_root();
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let start = workflow
+            .find("\n  admin-a11y-modes:\n")
+            .expect("the admin-a11y-modes job");
+        let jobs = &workflow[start..];
+        let jobs = &jobs[..jobs
+            .find("\n  theme-a11y-themes:\n")
+            .expect("the job after them")];
+        assert_eq!(safe_paths_in(jobs), Vec::<String>::new(), "the jobs");
+        // Their kernel is the program alone: with the tests or every target, the
+        // directories of tests would be compiled into what they run.
+        for line in jobs.lines().filter(|l| l.contains("cargo ")) {
+            for word in ["test", "--all-targets", "--tests", "--workspace", "--all"] {
+                assert!(!line.split_whitespace().any(|w| w == word), "{line}");
+            }
+        }
+
+        let mut next = files_run(&root, jobs, &[]);
+        for name in ["global-setup.mjs", "playwright.config.mjs", "package.json"] {
+            next.push(format!("tests/admin-a11y/{name}"));
+        }
+        for dir in ["tests/admin-a11y/scripts", "tests/admin-a11y/specs"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                next.push(format!("{dir}/{name}"));
+            }
+        }
+        let mut read: Vec<String> = Vec::new();
+        while let Some(file) = next.pop() {
+            // A compiled plugin is what a build wrote. The rule names the paths
+            // to list them; the modes job takes one line of it, and a change to it
+            // checks every mode.
+            if file.ends_with(".wasm") || file == RULE || read.contains(&file) {
+                continue;
+            }
+            let bytes = std::fs::read(root.join(&file)).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(safe_paths_in(&text), Vec::<String>::new(), "{file}");
+            if file.ends_with(".mjs") {
+                next.extend(imports_of(&root, &file));
+            }
+            read.push(file);
+        }
+        for file in [
+            "scripts/ci-database-role.sh",
+            "tests/admin-a11y/routes.mjs",
+            "tests/admin-a11y/scripts/seed-site.sh",
+            "tests/admin-a11y/specs/axe.spec.mjs",
+            "tests/theme-a11y/scripts/parts.mjs",
+            "tests/theme-a11y/scripts/unpack-kernel.sh",
+        ] {
+            assert!(read.iter().any(|f| f == file), "{file} was not read");
+        }
     }
 
     #[test]
