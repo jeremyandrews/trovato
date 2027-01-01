@@ -77,6 +77,7 @@ fn a_page_in_a_later_format_is_a_miss_and_is_kept() {
         let client = redis::Client::open(trovato_test_utils::env::redis_url()).unwrap();
         let pages = PageCache::new(client, Default::default(), 60);
         let key = own_key(trovato_kernel::cache::page::KEY_PREFIX).await;
+        let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
         let _: () = redis().await.set(&key, LATER).await.unwrap();
 
         // A purge by another process between lookup and store also refuses
@@ -84,13 +85,14 @@ fn a_page_in_a_later_format_is_a_miss_and_is_kept() {
         for _ in 0..20 {
             let Lookup::Miss {
                 purges: Some(purges),
-            } = pages.lookup(&key).await
+            } = pages.lookup(&key, site).await
             else {
                 panic!("a later format is a miss");
             };
             let stored = pages
                 .store(
                     &key,
+                    site,
                     purges,
                     200,
                     "text/html",
@@ -101,12 +103,19 @@ fn a_page_in_a_later_format_is_a_miss_and_is_kept() {
                 )
                 .await;
             assert!(!stored);
-            let now: Option<u64> = redis()
+            let (on_site, everywhere): (Option<u64>, Option<u64>) = redis()
                 .await
-                .get(trovato_kernel::cache::page::PURGES_KEY)
+                .mget(&[
+                    trovato_kernel::cache::page::site_purges_key(site),
+                    trovato_kernel::cache::page::NETWORK_PURGES_KEY.to_string(),
+                ])
                 .await
                 .unwrap();
-            if now.unwrap_or(0) == purges {
+            let now = trovato_kernel::cache::page::Purges {
+                site: on_site.unwrap_or(0),
+                network: everywhere.unwrap_or(0),
+            };
+            if now == purges {
                 let kept: String = redis().await.get(&key).await.unwrap();
                 assert_eq!(kept, LATER, "the later release's page is not overwritten");
                 return;
