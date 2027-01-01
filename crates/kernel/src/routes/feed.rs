@@ -1004,16 +1004,11 @@ fn for_reader(html: &str, link: &str) -> Option<String> {
         base.join(value).ok().map(String::from)
     };
     let srcset = |value: &str| -> String {
-        value
-            .split(',')
-            .map(str::trim)
-            .filter(|candidate| !candidate.is_empty())
-            .map(|candidate| {
-                let (address, descriptor) = candidate
-                    .split_once(char::is_whitespace)
-                    .unwrap_or((candidate, ""));
+        srcset_candidates(value)
+            .into_iter()
+            .map(|(address, descriptor)| {
                 let address = absolute(address).unwrap_or_else(|| address.to_string());
-                match descriptor.trim() {
+                match descriptor {
                     "" => address,
                     descriptor => format!("{address} {descriptor}"),
                 }
@@ -1063,6 +1058,77 @@ fn for_reader(html: &str, link: &str) -> Option<String> {
         },
     )
     .ok()
+}
+
+/// The candidates of a `srcset`, each its address and its descriptor (`""`
+/// when it has none), read as the HTML standard reads them: an address runs to
+/// the next white space and may hold commas (`/a.jpg?crop=1,2 2x`); commas at
+/// its end end the candidate; otherwise its descriptor runs to the next comma
+/// outside parentheses.
+fn srcset_candidates(value: &str) -> Vec<(&str, &str)> {
+    let mut candidates = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return candidates;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (address, after) = rest.split_at(end);
+        rest = after;
+        if address.ends_with(',') {
+            candidates.push((address.trim_end_matches(','), ""));
+            continue;
+        }
+        let mut depth = 0usize;
+        let stop = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => return true,
+                    _ => {}
+                }
+                false
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let (descriptor, after) = rest.split_at(stop);
+        candidates.push((address, descriptor.trim()));
+        rest = after;
+    }
+}
+
+/// The most stored item data, in bytes, one full text response is drawn
+/// from. A feed whose newest posts are larger carries fewer entries, the
+/// newest first and always at least one, rather than cutting any short:
+/// every copy a response makes of its posts (drawn, made readable, escaped
+/// into the document) stays near this size whatever the posts weigh.
+const MAX_FULL_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many of `rows`, from the first, fit in `budget` bytes of stored
+/// data (the length of every string a row holds, its fields included);
+/// never fewer than one of a non-empty list.
+fn rows_within(rows: &[&serde_json::Value], budget: usize) -> usize {
+    fn weight(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::String(s) => s.len(),
+            serde_json::Value::Array(values) => values.iter().map(weight).sum(),
+            serde_json::Value::Object(map) => {
+                map.iter().map(|(k, v)| k.len() + weight(v)).sum()
+            }
+            _ => 8,
+        }
+    }
+    let mut total = 0usize;
+    rows.iter()
+        .position(|row| {
+            total = total.saturating_add(weight(row));
+            total > budget
+        })
+        .map_or(rows.len(), |over| over.max(1))
 }
 
 /// Execute the query as this viewer and render the result as RSS or Atom.
@@ -1172,7 +1238,11 @@ async fn serve_feed(
             *shown = serde_json::Value::String(id.to_string());
         }
     }
-    let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
+    let mut rows: Vec<&serde_json::Value> =
+        result.items.iter().take(config.items as usize).collect();
+    if config.full_content {
+        rows.truncate(rows_within(&rows, MAX_FULL_TEXT_BYTES));
+    }
     let item_ids: Vec<Uuid> = rows.iter().filter_map(|row| row_uuid(row)).collect();
     let meta = load_entry_meta(&state, &item_ids).await;
     // The labels the document prints, in one query for the whole response:
@@ -1535,10 +1605,31 @@ impl EntryText {
         let content: String = fields.map(|field| field.html.as_str()).collect();
         Self {
             summary,
-            content_html: (full_content && !plain_text(&content).trim().is_empty())
-                .then_some(content),
+            content_html: (full_content && shows_anything(&content)).then_some(content),
         }
     }
+}
+
+/// Elements that show something with no text of their own.
+const EMBEDDED_ELEMENTS: [&str; 8] = [
+    "<img", "<picture", "<video", "<audio", "<iframe", "<svg", "<object", "<embed",
+];
+
+/// Whether drawn `html` shows a reader anything: text, or an image or other
+/// embedded element with none (a post that is only a photograph).
+fn shows_anything(html: &str) -> bool {
+    if !plain_text(html).trim().is_empty() {
+        return true;
+    }
+    let lower = html.to_ascii_lowercase();
+    EMBEDDED_ELEMENTS.iter().any(|tag| {
+        lower.match_indices(tag).any(|(at, _)| {
+            lower[at + tag.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
+        })
+    })
 }
 
 /// Every item row's [`EntryText`], by id, drawn through the `feed` lens in
@@ -2440,6 +2531,17 @@ mod tests {
 
         let empty = lens(vec![field("<p>Only a summary.</p>"), field("<div> </div>")]);
         assert_eq!(EntryText::from_lens(&empty, true).content_html, None);
+
+        // A post that is only a photograph has no text, and is still content.
+        let photo = "<div class=\"field\"><p><IMG src=\"/files/p.jpg\" alt=\"\"></p></div>";
+        let only_photo = lens(vec![field("<p>A summary.</p>"), field(photo)]);
+        assert_eq!(
+            EntryText::from_lens(&only_photo, true).content_html.as_deref(),
+            Some(photo)
+        );
+        // A class that merely starts like an element's name is not one.
+        let no_image = lens(vec![field("<p>A summary.</p>"), field("<imgx></imgx>")]);
+        assert_eq!(EntryText::from_lens(&no_image, true).content_html, None);
         assert_eq!(
             EntryText::from_lens(&lens(Vec::new()), true),
             EntryText::default()
@@ -3011,6 +3113,46 @@ mod tests {
         ] {
             assert!(!read.contains(unwanted), "{unwanted} in {read}");
         }
+    }
+
+    /// A `srcset` address may hold commas; each candidate keeps its address
+    /// whole and its descriptor, and only the address is made absolute.
+    #[test]
+    fn srcset_addresses_keep_their_commas() {
+        assert_eq!(
+            srcset_candidates("/p.jpg?crop=10,20,300,400 2x, /q.jpg 1x"),
+            vec![("/p.jpg?crop=10,20,300,400", "2x"), ("/q.jpg", "1x")]
+        );
+        assert_eq!(
+            srcset_candidates(" /a,b.jpg, /c.jpg 100w,/d.jpg (x, y) 2x ,"),
+            vec![("/a,b.jpg", ""), ("/c.jpg", "100w"), ("/d.jpg", "(x, y) 2x")]
+        );
+        assert_eq!(srcset_candidates(" , "), Vec::<(&str, &str)>::new());
+
+        let read = for_reader(
+            "<img src=\"/p.jpg\" srcset=\"/p.jpg?crop=10,20,300,400 2x, /q.jpg 1x\">",
+            "https://example.org/blog/a-post",
+        )
+        .expect("rewritten");
+        assert!(
+            read.contains(
+                "srcset=\"https://example.org/p.jpg?crop=10,20,300,400 2x, https://example.org/q.jpg 1x\""
+            ),
+            "{read}"
+        );
+    }
+
+    /// A full text response is drawn from at most a budget of stored data:
+    /// the newest rows that fit, never fewer than one, none cut short.
+    #[test]
+    fn a_full_text_response_carries_fewer_entries_past_its_budget() {
+        let row = |n: usize| serde_json::json!({ "fields": { "body": { "value": "x".repeat(n) } } });
+        let rows = [row(400), row(400), row(400)];
+        let refs: Vec<&serde_json::Value> = rows.iter().collect();
+        assert_eq!(rows_within(&refs, 10_000), 3, "all fit");
+        assert_eq!(rows_within(&refs, 900), 2, "the newest two fit");
+        assert_eq!(rows_within(&refs, 10), 1, "the newest is always carried");
+        assert_eq!(rows_within(&[], 10), 0);
     }
 
     /// B664: an item gather is fetched for its feed without the columns it

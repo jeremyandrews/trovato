@@ -8,6 +8,10 @@
 -- it) move, and a reader polling with either from before the upgrade gets the
 -- new document instead of a `304` until the next post.
 --
+-- The new `changed` is a second past both the old one and the current second,
+-- so it is later than every `Last-Modified` served before the upgrade, even
+-- one from a post saved in the same second as this runs.
+--
 -- Nothing else is written: a stored `full_content: false` still means the
 -- summary alone, and an absent one reads as true.
 --
@@ -15,6 +19,6 @@
 -- it the same way.
 
 UPDATE gather_query
-SET changed = GREATEST(changed, EXTRACT(EPOCH FROM NOW())::bigint)
+SET changed = GREATEST(changed + 1, FLOOR(EXTRACT(EPOCH FROM NOW()))::bigint + 1)
 WHERE display ? 'feed'
   AND jsonb_typeof(display->'feed') = 'object';

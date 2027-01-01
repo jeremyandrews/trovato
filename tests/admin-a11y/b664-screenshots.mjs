@@ -77,17 +77,24 @@ try {
     }
     await feedShot(page, `01-feed-ticked-${size}`);
 
-    await page.locator('#feed_full_content').uncheck();
-    await feedShot(page, `02-feed-unticked-${size}`);
-    await save(page);
-    await page.goto(EDIT);
-    if (await ticked(page)) throw new Error('unticked, saved and reopened, the box must stay unticked');
-    await feedShot(page, `03-feed-unticked-reopened-${size}`);
-    console.log(`${size}: saved unticked; the feed carries content: ${await feedCarriesContent(page)}`);
-
-    await page.locator('#feed_full_content').check();
-    await save(page);
-    await page.goto(EDIT);
+    // Whatever happens from here on, the box is ticked again before the
+    // context closes: a failed run must not leave the blog feed on summary.
+    try {
+      await page.locator('#feed_full_content').uncheck();
+      await feedShot(page, `02-feed-unticked-${size}`);
+      await save(page);
+      await page.goto(EDIT);
+      if (await ticked(page)) throw new Error('unticked, saved and reopened, the box must stay unticked');
+      await feedShot(page, `03-feed-unticked-reopened-${size}`);
+      console.log(`${size}: saved unticked; the feed carries content: ${await feedCarriesContent(page)}`);
+    } finally {
+      await page.goto(EDIT);
+      if (!(await ticked(page))) {
+        await page.locator('#feed_full_content').check();
+        await save(page);
+        await page.goto(EDIT);
+      }
+    }
     if (!(await ticked(page))) throw new Error('ticked and saved, the box must be ticked again');
     console.log(`${size}: saved ticked; the feed carries content: ${await feedCarriesContent(page)}`);
     await context.close();

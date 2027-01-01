@@ -406,6 +406,39 @@ fn a_feed_carries_the_full_text_unless_it_says_false() {
     });
 }
 
+/// A post that is only a photograph has no text, and its feed entry still
+/// carries it, RSS and Atom alike, with the image's address absolute.
+#[test]
+fn a_post_of_only_an_image_carries_the_image() {
+    run_test(async {
+        let fix = Fixture::new().await;
+        let post_type = fix.post_type("i").await;
+        let photo = "<p><img src=\"/files/b664/only.png\" alt=\"Only a photograph\"></p>";
+        fix.post(
+            &post_type,
+            "Photo",
+            1,
+            chrono::Utc::now().timestamp(),
+            Uuid::nil(),
+            photo,
+        )
+        .await;
+        let (path, feed) = fix.feed("photo", None);
+        let query = fix.gather("photo", &[&post_type], false, feed);
+        fix.register(&query).await;
+        let wanted = format!("src=\"{}/files/b664/only.png\"", fix.site_url());
+        for (fetched, body) in both(fix.app, &query, &path).await {
+            let found = entries(&body);
+            assert_eq!(found.len(), 1, "{fetched}: {body}");
+            let content = found[0].2.as_deref().unwrap_or_default();
+            assert!(
+                content.contains(&wanted),
+                "{fetched}: the image is the content: {body}"
+            );
+        }
+    });
+}
+
 /// B664, problem 4: a gather over several types that lists its columns, as
 /// a site builder lists them, carries each post's text as a gather that
 /// lists none does, and so does one over a single type.
@@ -697,7 +730,17 @@ fn the_choice_is_written_on_every_save() {
                 "{what}: registered"
             );
 
-            // The admin form, posting the feed as the builder posts it.
+            // The admin form, posting the feed as the builder posts it, over
+            // a gather stored with the opposite choice: only the form's save
+            // can set it.
+            let mut opposite = query.clone();
+            opposite.display.feed.as_mut().unwrap().full_content = !full;
+            fix.register(&opposite).await;
+            assert_eq!(
+                stored_choice(fix.app, &query.query_id).await,
+                Some(json!(!full)),
+                "{what}: stored with the opposite choice"
+            );
             let display = json!({ "format": "list", "items_per_page": 10, "feed": feed });
             save(&fix, &cookies, &query, &display).await;
             assert_eq!(
@@ -739,28 +782,39 @@ fn the_choice_is_written_on_every_save() {
 
 /// B664, polling: the upgrade moves every feed's validators, so a reader
 /// that polls with an `ETag` or an `If-Modified-Since` from before it gets
-/// the new document, not a `304` until the next post.
+/// the new document, not a `304` until the next post. The feed is one saved
+/// before the setting was written, served as the summary before the upgrade,
+/// with a post and the gather itself changed in the current second, so the
+/// old `Last-Modified` is as late as it can be.
 #[test]
 fn the_upgrade_moves_every_feeds_validators() {
     run_test(async {
         let fix = Fixture::new().await;
         let post_type = fix.post_type("u").await;
-        // A post from long ago, so only the upgrade can move `Last-Modified`.
-        let long_ago = 1_600_000_000;
-        fix.post(&post_type, "Old", 1, long_ago, Uuid::nil(), BODY)
+        let now = chrono::Utc::now().timestamp();
+        fix.post(&post_type, "Recent", 1, now, Uuid::nil(), BODY)
             .await;
         let (path, feed) = fix.feed("upgrade", None);
         let mut query = fix.gather("upgrade", &[&post_type], true, feed);
         fix.register(&query).await;
-        sqlx::query("UPDATE gather_query SET changed = $2 WHERE query_id = $1")
-            .bind(&query.query_id)
-            .bind(long_ago)
-            .execute(&fix.app.db)
-            .await
-            .unwrap();
-        query.changed = long_ago;
-        let (status, before, _) = fetch_with(fix.app, &query, &path, &[]).await;
+        // The row as a release before this one saved it: no `full_content`.
+        sqlx::query(
+            "UPDATE gather_query SET changed = $2, \
+             display = display #- '{feed,full_content}' WHERE query_id = $1",
+        )
+        .bind(&query.query_id)
+        .bind(now)
+        .execute(&fix.app.db)
+        .await
+        .unwrap();
+        assert_eq!(stored_choice(fix.app, &query.query_id).await, None);
+
+        // Before the upgrade an absent setting was the summary alone.
+        query.changed = now;
+        query.display.feed.as_mut().unwrap().full_content = false;
+        let (status, before, body) = fetch_with(fix.app, &query, &path, &[]).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("<content:encoded>"), "the summary: {body}");
         let etag = before.get("etag").unwrap().to_str().unwrap().to_string();
         let last_modified = before
             .get("last-modified")
@@ -787,16 +841,19 @@ fn the_upgrade_moves_every_feeds_validators() {
             .execute(&mut *tx)
             .await
             .expect("the migration runs");
-        let changed: i64 =
-            sqlx::query_scalar("SELECT changed FROM gather_query WHERE query_id = $1")
+        let (changed, display): (i64, Value) =
+            sqlx::query_as("SELECT changed, display FROM gather_query WHERE query_id = $1")
                 .bind(&query.query_id)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
         tx.rollback().await.unwrap();
-        assert!(changed > long_ago, "the upgrade marks the feed changed");
+        assert!(changed > now, "the upgrade marks the feed changed");
 
+        // After it, the same row, read as this release reads it.
         query.changed = changed;
+        query.display = serde_json::from_value(display).expect("the stored display");
+        assert!(query.display.feed.as_ref().unwrap().full_content);
         for headers in [
             vec![("if-none-match", etag.as_str())],
             vec![("if-modified-since", last_modified.as_str())],
