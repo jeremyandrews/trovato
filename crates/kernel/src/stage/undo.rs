@@ -104,8 +104,9 @@ macro_rules! row_version {
 
 /// The version of a menu link row `t`: [`row_version!`], then, when it has translations,
 /// each of them with its current version. Deleting the link deletes them, so the undo of
-/// the publish that made it asks when one was added or saved since. The version of a link
-/// without any is what it was before they were added to it.
+/// the publish that made it asks when one was added or published since. A draft over
+/// published words is no current version and is not asked about, as for an item. The version
+/// of a link without any is what it was before they were added to it.
 macro_rules! link_version {
     () => {
         concat!(

@@ -1069,6 +1069,11 @@ fn words_of_a_link_changed_since_are_a_conflict_of_its_deletion() {
             let key = format!("menu_link:{link}");
             let conflict = ("live_modified".to_string(), key.clone());
             assert_eq!(conflicts(&review), [conflict], "{change}");
+            assert_eq!(
+                review["conflicts"][0]["overwrite_loses"],
+                "Overwrite deletes the Live \u{201c}Menu link: Barn\u{201d} with its translations as they are now.",
+                "{change}"
+            );
             // Skipped, the link and its words stay.
             assert_eq!(review["counts"]["held_back"], 1, "{change}");
             let undone = site.undo(published, &[key]).await;
