@@ -18,6 +18,7 @@
 
 use serde_json::{Value, json};
 use trovato_sdk::plugin_tap;
+use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
 mod items;
 
@@ -30,6 +31,22 @@ fn record(tap: &str, item: &Value, note: &str) {
         "INSERT INTO tiw_log (tap, item_id, title, note) VALUES ($1, $2, $3, $4)",
         &[json!(tap), json!(id), json!(title), json!(note)],
     );
+}
+
+/// One type with a unique field: what the suite of the unique check declares again on a
+/// type whose field is in use. A site without this fixture enabled never has it.
+#[plugin_tap]
+fn tap_item_info() -> Vec<ContentTypeDefinition> {
+    let mut code =
+        FieldDefinition::new("field_code", FieldType::Text { max_length: None }).label("Code");
+    code.settings = json!({ "constraints": { "unique": true } });
+    vec![ContentTypeDefinition {
+        machine_name: "bg11p4b_declared".to_string(),
+        label: "Declared unique".to_string(),
+        description: "A type of the item writer fixture".to_string(),
+        title_label: None,
+        fields: vec![code],
+    }]
 }
 
 /// Presave carries no id on a create, only the title, so the suite matches it
