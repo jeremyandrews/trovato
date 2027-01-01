@@ -1,0 +1,13 @@
+name = "test_main_entries"
+description = "BG15v fixture: entries of the main navigation, one gated, one under it, one kept out of menus"
+version = "0.108.0"
+api_version = "0.108"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_menu", "tap_perm", "tap_page"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging"]

@@ -4,7 +4,8 @@
 //!
 //! # The cache
 //!
-//! Every menu link of a stage is read in one query, every path's alias
+//! Every menu link of a stage is read in one query, which also reads what the site says of
+//! the entries of plugins ([`super::entries`]), every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
 //! with a TTL, keyed by site (in `host` mode), stage and language, so a warm render costs no menu,
@@ -29,8 +30,10 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::MenuDefinition;
+use super::entries::{MainHasEntries, Overrides, Placed};
 use crate::metrics::CacheName;
 use crate::models::MenuLink;
+use crate::models::menu_link::StageMenus;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -109,7 +112,7 @@ fn config_menus_cache() -> ConfigMenusCache {
 }
 
 /// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, one
-/// for each link and each alias it holds, and [`DOCS_PAGE_WEIGHT`] for each
+/// for each link, each alias and each override of an entry it holds, and [`DOCS_PAGE_WEIGHT`] for each
 /// page [`ConfigMenus::docs_pages`] may come to hold: it is filled after the
 /// entry is weighed.
 fn config_menus_weight(menus: &ConfigMenus) -> u32 {
@@ -117,6 +120,7 @@ fn config_menus_weight(menus: &ConfigMenus) -> u32 {
         .links
         .len()
         .saturating_add(menus.sources.len())
+        .saturating_add(menus.overrides.values().map(BTreeMap::len).sum())
         .saturating_add(menus.top_level("docs").count() * DOCS_PAGE_WEIGHT);
     u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))
 }
@@ -175,6 +179,8 @@ pub struct ConfigMenus {
     links: Vec<CachedLink>,
     /// What each link path that is an alias stands for.
     sources: HashMap<String, String>,
+    /// What the site says of the entries plugins put in its menus, by menu.
+    overrides: BTreeMap<String, Overrides>,
     /// The pages the top level of the `docs` menu leads to, by the link's path
     /// as drawn: read when a page first draws them ([`super::docs::cards`])
     /// and dropped with the menus.
@@ -289,7 +295,7 @@ async fn load_config_menus(
     stage: Uuid,
     language: &str,
 ) -> anyhow::Result<ConfigMenus> {
-    let links = MenuLink::find_by_stage(state.db(), stage).await?;
+    let StageMenus { links, overrides } = MenuLink::find_by_stage(state.db(), stage).await?;
 
     // One alias lookup for both uses: the viewer filter asks what a path
     // without its query stands for, localization what the path as written does.
@@ -319,6 +325,7 @@ async fn load_config_menus(
             .map(|(link, follow_path)| CachedLink { link, follow_path })
             .collect(),
         sources,
+        overrides,
         docs_pages: tokio::sync::OnceCell::new(),
     })
 }
@@ -619,8 +626,8 @@ pub(super) struct TreeNode {
 /// The one tree builder: the links under `root` (`None` for the top level),
 /// each with the links under it, in the order `nodes` is in.
 ///
-/// Depth is bounded, which keeps a parent cycle written straight into the
-/// table from recursing forever.
+/// No node is drawn under itself, nor is `root`: where it would be, it is left out with what
+/// is under it. Depth is bounded too.
 pub(super) fn build_tree<R: Requested + ?Sized>(
     nodes: &[TreeNode],
     root: Option<&str>,
@@ -630,30 +637,34 @@ pub(super) fn build_tree<R: Requested + ?Sized>(
         under: &HashMap<Option<&'a str>, Vec<&'a TreeNode>>,
         parent: Option<&'a str>,
         requested: &R,
-        depth: usize,
+        above: &mut Vec<&'a str>,
     ) -> Vec<MenuTreeLink> {
         const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
+        if above.len() > MAX_DEPTH {
             return Vec::new();
         }
-        under
-            .get(&parent)
-            .into_iter()
-            .flatten()
-            .map(|node| MenuTreeLink {
+        let mut links = Vec::new();
+        for node in under.get(&parent).into_iter().flatten() {
+            if above.contains(&node.key.as_str()) {
+                continue;
+            }
+            above.push(&node.key);
+            links.push(MenuTreeLink {
                 title: node.title.clone(),
                 path: node.path.clone(),
                 active: requested.is_active(&node.path),
-                children: level(under, Some(&node.key), requested, depth + 1),
-            })
-            .collect()
+                children: level(under, Some(&node.key), requested, above),
+            });
+            above.pop();
+        }
+        links
     }
     // Grouped once, so a menu costs what it holds and not its square.
     let mut under: HashMap<Option<&str>, Vec<&TreeNode>> = HashMap::new();
     for node in nodes {
         under.entry(node.parent.as_deref()).or_default().push(node);
     }
-    level(&under, root, requested, 0)
+    level(&under, root, requested, &mut root.into_iter().collect())
 }
 
 /// Config links as trees, one per menu name, leaving out hidden links and
@@ -697,7 +708,7 @@ fn config_trees(
         .collect()
 }
 
-/// Plugin entries this viewer may see as trees: the root entries, and the
+/// The `placed` plugin entries this viewer may see as trees: the root entries, and the
 /// entries under every parent path, keyed by that path.
 ///
 /// An entry's own children hang under it, so `/user`'s list carries the
@@ -708,12 +719,11 @@ fn config_trees(
 /// that language ([`path_in_language`]). The registered path stays the key, so
 /// `menus_by_parent` is looked up the same way in every language.
 fn plugin_trees(
-    state: &AppState,
+    placed: &Placed<'_>,
     viewer: &UserContext,
     requested: &RequestedPage<'_>,
 ) -> (Vec<MenuTreeLink>, BTreeMap<String, Vec<MenuTreeLink>>) {
-    let registry = state.menu_registry();
-    let parents: Vec<String> = registry.parent_paths().map(str::to_string).collect();
+    let parents: Vec<String> = placed.parents().into_iter().map(str::to_string).collect();
     let in_language = |path: String| -> String {
         if !requested.prefixed {
             return path;
@@ -726,14 +736,14 @@ fn plugin_trees(
         title: entry.title,
         path: in_language(entry.path),
     };
-    let mut nodes: Vec<TreeNode> = registry
-        .root_entries_for(viewer)
+    let mut nodes: Vec<TreeNode> = placed
+        .roots_for(viewer)
         .into_iter()
         .map(|entry| node(None, entry))
         .collect();
     for parent in &parents {
         nodes.extend(
-            registry
+            placed
                 .children_for(parent, viewer)
                 .into_iter()
                 .map(|entry| node(Some(parent), entry)),
@@ -807,9 +817,20 @@ pub async fn site_menus(
         &known_languages,
         !languages.prefix(language).is_empty(),
     );
-    let (mut menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
-    let mut menus = state.menu_registry().root_menus_for(viewer);
-    if state.runtime().tenant_resolution == crate::middleware::TenantResolution::Host {
+    let main = MainHasEntries::on(state);
+    let overrides = config.overrides.iter();
+    let placed = Placed::new(
+        state.menu_registry(),
+        main,
+        overrides.map(|(menu, overrides)| (menu.as_str(), overrides)),
+    );
+    let (mut menus_tree, menus_by_parent) = plugin_trees(&placed, viewer, &requested);
+    let mut menus: Vec<MenuDefinition> = placed
+        .roots_for(viewer)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    if !main.0 {
         menus.clear();
         menus_tree.clear();
     }
@@ -828,6 +849,92 @@ pub async fn site_menus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The main menu a single site draws of `entries` with the overrides `said`, as
+    /// `/a(/b /c(/d))`.
+    fn main_entries(entries: serde_json::Value, said: serde_json::Value) -> String {
+        fn text(links: &[MenuTreeLink]) -> String {
+            let one = |link: &MenuTreeLink| match link.children.as_slice() {
+                [] => link.path.clone(),
+                under => format!("{}({})", link.path, text(under)),
+            };
+            links.iter().map(one).collect::<Vec<_>>().join(" ")
+        }
+        let plugin = vec![("p".to_string(), entries.to_string())];
+        let registry = super::super::MenuRegistry::from_tap_results(plugin);
+        let said = super::super::entries::stored(&said);
+        let placed = Placed::new(&registry, MainHasEntries(true), [("main", &said)]);
+        let viewer = UserContext::administrator(Uuid::from_u128(7), Vec::new());
+        let requested = RequestedPage::new("/none", "en", &[], false);
+        let (roots, by_parent) = plugin_trees(&placed, &viewer, &requested);
+        for (parent, tree) in &by_parent {
+            let drawn = text(tree);
+            let mut paths = drawn.split(['(', ')', ' ']);
+            assert!(
+                paths.all(|path| path != parent),
+                "{parent} is under itself: {drawn}"
+            );
+        }
+        text(&roots)
+    }
+
+    /// An entry a plugin registered at two places can be above and under another when that
+    /// one is moved. It is never drawn under itself, and where that is not so it stays.
+    #[test]
+    fn no_entry_is_drawn_under_itself() {
+        use serde_json::json;
+        let twice = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/b", "title": "B" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" }
+        ]);
+        assert_eq!(main_entries(twice.clone(), json!({})), "/a(/x) /b(/x)");
+        let moved = json!({ "/b": { "parent": "/x" } });
+        assert_eq!(main_entries(twice, moved), "/a(/x(/b))");
+
+        // By way of an entry that its plugin, or the site, hides.
+        for (shown, hidden) in [(false, json!({})), (true, json!({ "shown": false }))] {
+            let by_way = json!([
+                { "path": "/a", "title": "A" },
+                { "path": "/x", "title": "X", "parent": "/a" },
+                { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+                { "path": "/h", "title": "H", "parent": "/x", "visible": shown },
+                { "path": "/b", "title": "B", "parent": "/h" }
+            ]);
+            let mut said = json!({ "/b": { "parent": "/x" } });
+            if shown {
+                assert_eq!(main_entries(by_way.clone(), json!({})), "/a(/x(/h(/b)))");
+                said["/h"] = hidden;
+            }
+            assert_eq!(main_entries(by_way, said), "/a(/x(/b))");
+        }
+
+        // What is hidden makes no round: the second place of `/x` stays.
+        let broken = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/y", "title": "Y", "parent": "/a" },
+            { "path": "/y", "title": "Y", "parent": "/m", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/x", "title": "X", "parent": "/y", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x", "shown": false } });
+        assert_eq!(main_entries(broken, said), "/a(/y(/x) /x)");
+
+        // Two entries at two places each: every branch goes as far as it can.
+        let two = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/k", "title": "K", "parent": "/m" },
+            { "path": "/b", "title": "B", "parent": "/m" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/b", "title": "B", "parent": "/k", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x" } });
+        assert_eq!(main_entries(two, said), "/a(/x(/m(/k(/b) /b)))");
+    }
 
     /// Every site of a large network keeps its menus cached. A cache holding
     /// fewer entries than the network has sites evicts one site's menus for

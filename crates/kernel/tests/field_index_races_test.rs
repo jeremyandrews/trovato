@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The upkeep of field indexes beside other sessions: servers that reconcile at once, and
-//! statistics that go while others read. They need no items, so each has an empty database;
-//! what the indexes answer is in `field_index_test`.
+//! statistics that go while others read, and builds beside a large menu import. Each test has
+//! a database of its own, with no items but the links an import brings; what the indexes
+//! answer is in `field_index_test`.
 //!
 //! Requires Postgres.
 
@@ -13,10 +14,13 @@ use std::time::Duration;
 
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool};
+use trovato_kernel::config_storage::{ConfigStorage, DirectConfigStorage};
 use trovato_kernel::content::ContentTypeRegistry;
 use trovato_kernel::gather::{
     CategoryService, GatherConfig, GatherExtensionRegistry, GatherService, field_index,
 };
+use trovato_kernel::models::MenuLink;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_test_utils::scratch_db::ScratchDb;
 
 const TYPE: &str = "fx_race";
@@ -87,9 +91,10 @@ impl Site {
 
     /// Wait until a session of this database waits for the lock `of`.
     async fn until_one_waits(&self, of: &str) {
+        // By its session: a lock on a transaction names no database.
         let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE {of} AND NOT granted AND database = \
-             (SELECT oid FROM pg_database WHERE datname = current_database()))"
+            "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_stat_activity a USING (pid) \
+             WHERE {of} AND NOT granted AND a.datname = current_database())"
         );
         for _ in 0..600 {
             let waits: bool = sqlx::query_scalar(AssertSqlSafe(sql.clone()))
@@ -260,4 +265,150 @@ async fn statistics_are_dropped_beside_no_reader() {
     reader.commit().await.unwrap();
     assert_eq!(drain.await.unwrap().unwrap(), 1);
     assert_eq!(there().await, 0);
+}
+
+/// Enough links that an import tells the planner of them, and some more.
+const LINKS: i32 = 1_100;
+
+/// An import that stands still, its transaction open, until [`HeldImport::finish`].
+struct HeldImport {
+    gate: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    import: tokio::task::JoinHandle<anyhow::Result<Vec<anyhow::Result<()>>>>,
+}
+
+impl Site {
+    /// Import [`LINKS`] menu links, and stop before the link number `at` is stored.
+    async fn import_held_at(&self, at: i32) -> HeldImport {
+        for sql in [
+            "CREATE FUNCTION held_link() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock(4209, 0); RETURN NEW; END $$"
+                .to_string(),
+            format!(
+                "CREATE TRIGGER held_link BEFORE INSERT ON item FOR EACH ROW \
+                 WHEN (NEW.title = 'Held {at}') EXECUTE FUNCTION held_link()"
+            ),
+        ] {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+        let mut gate = self.pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(4209, 0)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let storage = DirectConfigStorage::new(self.pool.clone());
+        let import = tokio::spawn(async move {
+            let links: Vec<MenuLink> = (0..LINKS).map(link).collect();
+            let links: Vec<&MenuLink> = links.iter().collect();
+            storage.save_menu_links(&links).await
+        });
+        self.until_one_waits("locktype = 'advisory' AND classid = 4209")
+            .await;
+        HeldImport { gate, import }
+    }
+
+    /// Build every index that is queued, as the background job does.
+    fn build(&self) -> tokio::task::JoinHandle<anyhow::Result<usize>> {
+        let pool = self.pool.clone();
+        tokio::spawn(async move { field_index::drain(&pool).await })
+    }
+
+    /// How many items the planner was last told of.
+    async fn items_known(&self) -> f32 {
+        sqlx::query_scalar("SELECT reltuples FROM pg_class WHERE oid = 'item'::regclass")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+impl HeldImport {
+    /// Let the import go on. It and the `build` beside it both end well: every link is
+    /// stored, and every index of the type is built and valid.
+    async fn finish(mut self, site: &Site, build: tokio::task::JoinHandle<anyhow::Result<usize>>) {
+        sqlx::query("SELECT pg_advisory_unlock(4209, 0)")
+            .execute(&mut *self.gate)
+            .await
+            .unwrap();
+        // The limit only ends a hang: each waiting for the other, for good.
+        let both = async { tokio::join!(self.import, build) };
+        let (import, built) = tokio::time::timeout(Duration::from_secs(300), both)
+            .await
+            .expect("the import and the build end");
+        for saved in import.unwrap().expect("the import ends well") {
+            saved.expect("the link is stored");
+        }
+        assert!(built.unwrap().expect("the build ends well") > 0);
+
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item WHERE kind = 7 AND menu_name = 'held'")
+                .fetch_one(&site.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, i64::from(LINKS));
+        let indexes: Vec<(String, String, Option<String>, Option<bool>)> = sqlx::query_as(
+            "SELECT f.field_name, f.state, f.error, i.indisvalid FROM item_field_index f \
+             LEFT JOIN pg_class c ON c.relname = f.index_name \
+             LEFT JOIN pg_index i ON i.indexrelid = c.oid WHERE f.item_type = $1",
+        )
+        .bind(TYPE)
+        .fetch_all(&site.pool)
+        .await
+        .unwrap();
+        assert!(indexes.len() >= 2, "{indexes:?}");
+        for index in &indexes {
+            assert!(index.1 == "ready" && index.3 == Some(true), "{index:?}");
+        }
+    }
+}
+
+fn link(n: i32) -> MenuLink {
+    MenuLink {
+        id: uuid::Uuid::now_v7(),
+        menu_name: "held".to_string(),
+        path: format!("/held/{n}"),
+        title: format!("Held {n}"),
+        parent_id: None,
+        weight: n,
+        hidden: false,
+        plugin: "core".to_string(),
+        stage_id: LIVE_STAGE_ID,
+        follows_page: false,
+        created: 0,
+        changed: 0,
+    }
+}
+
+/// An index build that starts while many links are imported waits for the import's
+/// transaction and holds the lock `ANALYZE` needs. The import does not wait for it then:
+/// one of the two failed with `deadlock detected`.
+#[tokio::test]
+async fn an_import_of_many_links_ends_beside_a_build() {
+    let site = site("field_index_import_beside").await;
+    field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
+        .await
+        .unwrap();
+    let import = site.import_held_at(500).await;
+    let build = site.build();
+    site.until_one_waits("locktype = 'virtualxid'").await;
+    import.finish(&site, build).await;
+}
+
+/// With no build at work, the planner is told of the links while the import goes on, and a
+/// build that starts meanwhile waits for the import.
+#[tokio::test]
+async fn an_import_of_many_links_tells_the_planner() {
+    let site = site("field_index_import_tells").await;
+    field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
+        .await
+        .unwrap();
+    assert!(site.items_known().await < 1_000.0);
+    let import = site.import_held_at(1_050).await;
+    assert!(site.items_known().await >= 1_000.0);
+    let build = site.build();
+    site.until_one_waits("locktype = 'relation' AND relation = 'item'::regclass")
+        .await;
+    import.finish(&site, build).await;
 }

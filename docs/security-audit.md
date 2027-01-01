@@ -72,7 +72,10 @@ without a human.
    output in its body, the advisory issue is opened or updated (even when
    publishing the pull request failed), and the run fails. An audit that failed
    without naming a vulnerability, such as a database it could not fetch, is
-   reported as a broken audit, not as a vulnerable dependency.
+   reported as a broken audit, not as a vulnerable dependency. When it is the
+   installed `cargo-audit` that cannot read the database, the run says to move
+   the pinned action that installs it
+   ([RELEASING.md](RELEASING.md#moving-an-actions-pin)).
 
 The pull request is `scripts/advisory-pin-pr.sh`, which touches only a pull
 request from this repository's own branch, never a fork's of the same name.
