@@ -2444,6 +2444,13 @@ impl AppState {
                 self.reconcile_field_indexes();
                 reloaded.is_ok()
             }
+            Invalidation::Tenant(CacheKind::Lenses, tenant) => {
+                let reloaded = crate::display::store::reload_site(self.db(), tenant).await;
+                if let Err(e) = &reloaded {
+                    warn!(error = %e, "failed to reload a site's lenses after a bump");
+                }
+                reloaded.is_ok()
+            }
             other => self.clear_local_cache(other.kind()).await,
         }
     }

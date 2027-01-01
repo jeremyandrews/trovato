@@ -109,8 +109,9 @@ text and are not searched.
 
 To weight a field that has none, choose it under **Weight a field**, pick B, C
 or D, and click **Set weight**. To change a weight, first click **Remove the
-weight of** that field in the table. Then click **Reindex all content** so
-existing items pick up the new weight. The checkboxes at the top take the type
+weight of** that field in the table. Existing items
+pick up the new weight at the next cron run; click **Reindex all content** to
+have them do so now. The checkboxes at the top take the type
 out of search, or its comments.
 
 ### What people search for

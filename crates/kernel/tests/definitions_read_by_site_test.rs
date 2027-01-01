@@ -36,112 +36,146 @@ struct Kind {
     allowed: &'static [(&'static str, usize, &'static str)],
 }
 
-const KINDS: &[Kind] = &[Kind {
-    tables: &["item_type", "site_item_type"],
-    instead: "In SQL over items join `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`; \
+const KINDS: &[Kind] = &[
+    Kind {
+        tables: &["item_type", "site_item_type"],
+        instead: "In SQL over items join `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`; \
               for every type a site reads select from `item_types_of(tenant)`. In Rust use \
               `ItemType::find_by_type`, `ItemType::list` or the registry (`content_types()`), \
               and change a type through `ItemType::open_for_write`.",
-    since: "20270102074703",
-    allowed: &[
-        (
-            "crates/kernel/src/models/item_type.rs",
-            29,
-            "the model: the rule itself, its writes and its reads of one table by design, \
-             the comment types of every site for a listing over all of them among them",
-        ),
-        (
-            "crates/kernel/migrations/20270102190556_comment_link_names.sql",
-            7,
-            "the trigger on both tables: each row is held to its own site's names of links, and a \
-             deleted copy to the shared row its site reads then",
-        ),
-        (
-            "crates/kernel/src/services/catalogue_split.rs",
-            8,
-            "the first start, which divides the rows between the two tables",
-        ),
-        (
-            "crates/kernel/src/services/site_templates.rs",
-            3,
-            "whether a site wrote a type itself, and the grants of the sites given a copy",
-        ),
-        (
-            "crates/kernel/src/catalogue.rs",
-            2,
-            "the main site's definition of each catalogue type beside what is shipped",
-        ),
-        (
-            "crates/kernel/src/config_storage/site.rs",
-            1,
-            "a site's export: the types it owns, by its tenant id",
-        ),
-        (
-            "crates/kernel/src/plugin/permission_registry.rs",
-            1,
-            "the type names of every site, for the permissions they make",
-        ),
-        (
-            "crates/kernel/src/services/install.rs",
-            1,
-            "a fresh install completes the shipped page type before any site has a copy",
-        ),
-        (
-            "crates/kernel/src/services/site_roles.rs",
-            1,
-            "a new site's roles: it has every shipped type and a copy of every template",
-        ),
-        (
-            "crates/kernel/src/services/tenant_service.rs",
-            1,
-            "locks the shared types while a site is made",
-        ),
-        (
-            "crates/kernel/src/host/db.rs",
-            1,
-            "a unit test's plugin statement, which the host answers with the site's types",
-        ),
-        (
-            "crates/kernel/src/host/sql_scope_tests.rs",
-            3,
-            "the statements the host rewrites to the site's own types",
-        ),
-        (
-            "crates/kernel/migrations/20270102132220_profile_items_type_and_rules.sql",
-            5,
-            "puts the profile type into the catalogue, and holds both tables to one type of the kind",
-        ),
-        (
-            "crates/kernel-test-common/src/shared_type.rs",
-            1,
-            "the row of a content type several tests share, which a test makes as shipped",
-        ),
-        (
-            "crates/kernel-test-common/src/lib.rs",
-            11,
-            "fixtures that put a type and its copies back after a test",
-        ),
-    ],
-}];
+        since: "20270102074703",
+        allowed: &[
+            (
+                "crates/kernel/src/models/item_type.rs",
+                29,
+                "the model: the rule itself, its writes and its reads of one table by design, \
+                 the comment types of every site for a listing over all of them among them",
+            ),
+            (
+                "crates/kernel/migrations/20270102190556_comment_link_names.sql",
+                7,
+                "the trigger on both tables: each row is held to its own site's names of links, and a \
+                 deleted copy to the shared row its site reads then",
+            ),
+            (
+                "crates/kernel/src/services/catalogue_split.rs",
+                8,
+                "the first start, which divides the rows between the two tables",
+            ),
+            (
+                "crates/kernel/src/services/site_templates.rs",
+                3,
+                "whether a site wrote a type itself, and the grants of the sites given a copy",
+            ),
+            (
+                "crates/kernel/src/catalogue.rs",
+                2,
+                "the main site's definition of each catalogue type beside what is shipped",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "a site's export: the types it owns, by its tenant id",
+            ),
+            (
+                "crates/kernel/src/plugin/permission_registry.rs",
+                1,
+                "the type names of every site, for the permissions they make",
+            ),
+            (
+                "crates/kernel/src/services/install.rs",
+                1,
+                "a fresh install completes the shipped page type before any site has a copy",
+            ),
+            (
+                "crates/kernel/src/services/site_roles.rs",
+                1,
+                "a new site's roles: it has every shipped type and a copy of every template",
+            ),
+            (
+                "crates/kernel/src/services/tenant_service.rs",
+                1,
+                "locks the shared types while a site is made",
+            ),
+            (
+                "crates/kernel/src/host/db.rs",
+                1,
+                "a unit test's plugin statement, which the host answers with the site's types",
+            ),
+            (
+                "crates/kernel/src/host/sql_scope_tests.rs",
+                3,
+                "the statements the host rewrites to the site's own types",
+            ),
+            (
+                "crates/kernel/migrations/20270102132220_profile_items_type_and_rules.sql",
+                5,
+                "puts the profile type into the catalogue, and holds both tables to one type of the kind",
+            ),
+            (
+                "crates/kernel-test-common/src/shared_type.rs",
+                1,
+                "the row of a content type several tests share, which a test makes as shipped",
+            ),
+            (
+                "crates/kernel-test-common/src/lib.rs",
+                11,
+                "fixtures that put a type and its copies back after a test",
+            ),
+            (
+                "crates/kernel/migrations/20270102190531_search_weights_and_lenses_per_site.sql",
+                5,
+                "whether a site has the type it weights or draws, checked and locked in a trigger, \
+                 and at the upgrade the plugin that brings a type, which is the shared row's",
+            ),
+            (
+                "crates/kernel/src/display/store.rs",
+                2,
+                "no table: the column item_type of the lens tables, in an ON CONFLICT",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["search_field_config", "site_search_field_config"],
+        instead: "In SQL select from `search_weights_of(site, type)`; in Rust use `search::weights`.",
+        since: "20270102190531",
+        allowed: &[
+            (
+                "crates/kernel/src/search/weights.rs",
+                18,
+                "the model: the rule's callers and the writes of one site's own set",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                4,
+                "which sites hold the weight of an id, asked for every site at once",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["lens_config", "site_lens_config"],
+        instead: "Use `display::store`: `resolve` for the request's site and `resolve_for` for a \
+                  job's.",
+        since: "20270102190531",
+        allowed: &[
+            (
+                "crates/kernel/src/display/store.rs",
+                11,
+                "the registry: what is shipped and each site's own, read apart and put together there",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites hold the lens of an id, asked for every site at once",
+            ),
+        ],
+    },
+];
 
-/// What finds a word that takes a table with one of `tables` after it: the names,
-/// and the expression, made once for all the files, since making it takes far longer
-/// than reading one.
-fn naming(tables: &[&'static str]) -> (Vec<&'static str>, Regex) {
-    let names = tables.join("|");
-    let direct = Regex::new(&format!(
-        r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
-    ))
-    .unwrap();
-    (tables.to_vec(), direct)
-}
-
-/// The statements of `text` that name a table as [`naming`] finds it. A Rust string
-/// continued on the next line is read as one line, and a comment is not read.
-fn statements(text: &str, (tables, direct): &(Vec<&str>, Regex)) -> Vec<String> {
+/// `text` as the scan reads it: a Rust string continued on the next line is one
+/// line, and there are no comments.
+fn code_of(text: &str) -> String {
     static CONTINUED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\n\s*").unwrap());
-    // A comma before the name is a second table only where a FROM is before it.
-    static LISTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap());
     let code: String = text
         .lines()
         .filter(|line| {
@@ -150,34 +184,58 @@ fn statements(text: &str, (tables, direct): &(Vec<&str>, Regex)) -> Vec<String> 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let code = if code.contains("\\\n") {
-        CONTINUED.replace_all(&code, "")
-    } else {
-        code.into()
-    };
-    // Most files name none of them, however it is written.
-    let lower = code.to_ascii_lowercase();
-    if !tables.iter().any(|table| lower.contains(table)) {
-        return Vec::new();
+    CONTINUED.replace_all(&code, "").into_owned()
+}
+
+/// What finds the statements over some tables, made once for all the files.
+struct Scan {
+    /// The tables' names: code that holds none of them has no such statement, and
+    /// that is soon seen.
+    names: Vec<String>,
+    /// A table's name after a word that takes a table.
+    direct: Regex,
+    /// A comma before the name is a second table only where a FROM is before it.
+    listed: Regex,
+}
+
+impl Scan {
+    fn over(tables: &[&str]) -> Self {
+        let names = tables.join("|");
+        Self {
+            names: tables.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            direct: Regex::new(&format!(
+                r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
+            ))
+            .unwrap(),
+            listed: Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap(),
+        }
     }
-    direct
-        .find_iter(&code)
-        // A word of a message is no statement: an UPDATE is followed by SET.
-        .filter(|found| {
-            let word = found.as_str().trim_start().to_ascii_lowercase();
-            !word.starts_with("update") || {
-                let rest = code[found.start()..].split_whitespace().take(5);
-                rest.map(str::to_ascii_lowercase).any(|w| w == "set")
-            }
-        })
-        .filter(|found| {
-            !found.as_str().starts_with(',') || {
-                let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
-                LISTED.is_match(&code[line..found.start()])
-            }
-        })
-        .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect()
+
+    /// The statements of `code` ([`code_of`]) that name one of the tables.
+    fn statements(&self, code: &str) -> Vec<String> {
+        let lower = code.to_ascii_lowercase();
+        if !self.names.iter().any(|name| lower.contains(name)) {
+            return Vec::new();
+        }
+        self.direct
+            .find_iter(code)
+            // A word of a message is no statement: an UPDATE is followed by SET.
+            .filter(|found| {
+                let word = found.as_str().trim_start().to_ascii_lowercase();
+                !word.starts_with("update") || {
+                    let rest = code[found.start()..].split_whitespace().take(5);
+                    rest.map(str::to_ascii_lowercase).any(|w| w == "set")
+                }
+            })
+            .filter(|found| {
+                !found.as_str().starts_with(',') || {
+                    let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
+                    self.listed.is_match(&code[line..found.start()])
+                }
+            })
+            .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
 }
 
 /// Every file under `dir` with the extension `ext`.
@@ -209,15 +267,21 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
         &mut migrations,
     );
 
+    let code: Vec<(&PathBuf, String)> = sources
+        .iter()
+        .chain(&migrations)
+        .map(|path| (path, code_of(&std::fs::read_to_string(path).unwrap())))
+        .collect();
+
     for kind in KINDS {
-        let direct = naming(kind.tables);
+        let scan = Scan::over(kind.tables);
         let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in sources.iter().chain(&migrations) {
+        for (path, code) in &code {
             let name = path.file_name().unwrap().to_string_lossy();
             if name.ends_with(".sql") && *name < *format!("{}_~", kind.since) {
                 continue;
             }
-            let hits = statements(&std::fs::read_to_string(path).unwrap(), &direct);
+            let hits = scan.statements(code);
             if !hits.is_empty() {
                 let relative = path.strip_prefix(&root).unwrap().display().to_string();
                 found.insert(relative, hits);
@@ -254,7 +318,8 @@ fn no_code_reads_a_sites_definitions_without_the_site() {
 /// The scan sees what it is there to see.
 #[test]
 fn the_scan_finds_a_read_however_it_is_written() {
-    let tables = naming(&["item_type", "site_item_type"]);
+    let scan = Scan::over(&["item_type", "site_item_type"]);
+    let statements = |sql: &str| scan.statements(&code_of(sql));
     for sql in [
         r#"query("SELECT label FROM item_type WHERE type = $1")"#,
         "query(\"SELECT 1 FROM item i \\\n     JOIN item_type t ON t.type = i.type\")",
@@ -263,7 +328,7 @@ fn the_scan_finds_a_read_however_it_is_written() {
         r#"query("SELECT 1 FROM public.\"item_type\"")"#,
         "query(\"SELECT 1\n    FROM\n    item_type\n\")",
     ] {
-        assert_eq!(statements(sql, &tables).len(), 1, "{sql}");
+        assert_eq!(statements(sql).len(), 1, "{sql}");
     }
     for sql in [
         r#"query("SELECT t.label FROM item i JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE")"#,
@@ -272,6 +337,6 @@ fn the_scan_finds_a_read_however_it_is_written() {
         "// SELECT 1 FROM item_type",
         "fn f(id: Uuid, item_type: &str)",
     ] {
-        assert!(statements(sql, &tables).is_empty(), "{sql}");
+        assert!(statements(sql).is_empty(), "{sql}");
     }
 }

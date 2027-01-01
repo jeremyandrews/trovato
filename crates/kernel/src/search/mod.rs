@@ -14,6 +14,7 @@ pub mod sentiment;
 pub mod settings;
 pub(crate) mod site_limits;
 pub(crate) mod snippet;
+pub mod weights;
 
 pub use settings::{PriorityPage, SearchSettings};
 
@@ -1236,89 +1237,37 @@ impl SearchService {
         })
     }
 
-    /// Configure search indexing for a field.
-    ///
-    /// Sets the weight (A-D) for a specific field on a content type.
+    /// Give a field of the content type `bundle` a search weight (A-D) on the
+    /// request's site ([`weights::set`]), whose items follow at the next cron run.
+    /// Whether that changed the site's set.
     pub async fn configure_field(
         &self,
         bundle: &str,
         field_name: &str,
         weight: char,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !['A', 'B', 'C', 'D'].contains(&weight) {
             anyhow::bail!("weight must be A, B, C, or D");
         }
-
-        sqlx::query(
-            r#"
-            INSERT INTO search_field_config (id, bundle, field_name, weight)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (bundle, field_name)
-            DO UPDATE SET weight = $4
-            "#,
-        )
-        .bind(Uuid::now_v7())
-        .bind(bundle)
-        .bind(field_name)
-        .bind(weight.to_string())
-        .execute(&self.pool)
-        .await
-        .context("failed to configure search field")?;
-        // A weight is in every page of the type, as data-pagefind-weight.
-        crate::search::index_queue::enqueue_type(
-            &self.pool,
-            crate::tenant_scope::site_host_tenant(),
-            bundle,
-            "field_config",
-        )
-        .await?;
-
-        debug!(bundle = %bundle, field = %field_name, weight = %weight, "search field configured");
-        Ok(())
-    }
-
-    /// Remove search indexing configuration for a field.
-    pub async fn remove_field_config(&self, bundle: &str, field_name: &str) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            DELETE FROM search_field_config
-            WHERE bundle = $1 AND field_name = $2
-            "#,
-        )
-        .bind(bundle)
-        .bind(field_name)
-        .execute(&self.pool)
-        .await
-        .context("failed to remove search field config")?;
-        if result.rows_affected() > 0 {
-            crate::search::index_queue::enqueue_type(
-                &self.pool,
-                crate::tenant_scope::site_host_tenant(),
-                bundle,
-                "field_config",
-            )
-            .await?;
+        if field_name.is_empty() {
+            anyhow::bail!("a weight needs a field");
         }
-
-        Ok(result.rows_affected() > 0)
+        let site = crate::tenant_scope::write_tenant();
+        let changed = weights::set(&self.pool, site, bundle, field_name, weight).await?;
+        debug!(bundle = %bundle, field = %field_name, weight = %weight, "search field configured");
+        Ok(changed)
     }
 
-    /// List all search field configurations for a bundle.
-    pub async fn list_field_configs(&self, bundle: &str) -> Result<Vec<FieldConfig>> {
-        let configs = sqlx::query_as::<_, FieldConfigRow>(
-            r#"
-            SELECT field_name, weight
-            FROM search_field_config
-            WHERE bundle = $1
-            ORDER BY field_name
-            "#,
-        )
-        .bind(bundle)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list search field configs")?;
+    /// Take a field's search weight away on the request's site, a shipped one
+    /// too ([`weights::remove`]). Whether there was one.
+    pub async fn remove_field_config(&self, bundle: &str, field_name: &str) -> Result<bool> {
+        let site = crate::tenant_scope::write_tenant();
+        weights::remove(&self.pool, site, bundle, field_name).await
+    }
 
-        Ok(configs.into_iter().map(|r| r.into()).collect())
+    /// The search weights the request's site reads for `bundle`, by field.
+    pub async fn list_field_configs(&self, bundle: &str) -> Result<Vec<FieldConfig>> {
+        weights::list(&self.pool, crate::tenant_scope::write_tenant(), bundle).await
     }
 
     /// Reindex a single item (useful after bulk field config changes).
@@ -1345,53 +1294,43 @@ impl SearchService {
     }
 
     /// Reindex the items of the request's site's type `item_type`, as
-    /// [`Self::reindex_item`] does one: what a change to the type itself needs,
-    /// which no other site's items follow.
+    /// [`Self::reindex_item`] does one: what a change to the type or to its search
+    /// weights needs, which no other site's items follow.
     pub async fn reindex_own_type(&self, item_type: &str) -> Result<u64> {
-        reindex_type(
-            &self.pool,
-            Some(crate::tenant_scope::write_tenant()),
-            item_type,
-        )
-        .await
-    }
-
-    /// Reindex every item of a type, as [`Self::reindex_item`] does one: on the
-    /// network host and a single site those of every site, for what is kept by
-    /// the type's name alone (its search weights); on a site host that site's.
-    pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
-        reindex_type(&self.pool, crate::tenant_scope::site_host_tenant(), bundle).await
+        reindex_type(&self.pool, crate::tenant_scope::write_tenant(), item_type).await
     }
 }
 
-/// Build the search vectors of the items of `item_type` again and queue them for
-/// the static index: those of `site`, or every site's when `None`.
-pub(crate) async fn reindex_type(
-    pool: &PgPool,
-    site: Option<Uuid>,
-    item_type: &str,
-) -> Result<u64> {
+/// Build the search vectors of the items of `site`'s type `item_type` again and
+/// queue them for the static index.
+pub(crate) async fn reindex_type(pool: &PgPool, site: Uuid, item_type: &str) -> Result<u64> {
     let mut tx = pool.begin().await.context("failed to begin")?;
     let count = reindex_type_in(&mut tx, site, item_type).await?;
     tx.commit().await.context("failed to commit the reindex")?;
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+    reindexed(site);
     Ok(count)
 }
 
+/// Tell every server that search answers `site` another way, once a reindex
+/// committed: its cached items and its cached search pages go.
+pub(crate) fn reindexed(site: Uuid) {
+    crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, site);
+    crate::edge_cache::purge([crate::edge_cache::tags::search_tag(site)]);
+}
+
 /// [`reindex_type`] in the caller's transaction, for a change to the type that
-/// no search may see without it. The caller bumps the items' generation once
-/// it committed.
+/// no search may see without it. The caller says so ([`reindexed`]) once it
+/// committed.
 pub(crate) async fn reindex_type_in(
     conn: &mut sqlx::PgConnection,
-    site: Option<Uuid>,
+    site: Uuid,
     item_type: &str,
 ) -> Result<u64> {
     let result = sqlx::query(
         r#"
         UPDATE item
         SET search_vector = item_search_vector(id, type, title, fields, tenant_id)
-        WHERE type = $1
-          AND ($2::uuid IS NULL OR tenant_id = $2)
+        WHERE type = $1 AND tenant_id = $2
         "#,
     )
     .bind(item_type)
@@ -1400,7 +1339,7 @@ pub(crate) async fn reindex_type_in(
     .await
     .context("failed to reindex bundle")?;
     // And the static index: every page of the type is rebuilt from the item.
-    crate::search::index_queue::enqueue_type(&mut *conn, site, item_type, "reindex").await?;
+    crate::search::index_queue::enqueue_type(&mut *conn, Some(site), item_type, "reindex").await?;
 
     debug!(bundle = %item_type, count = %result.rows_affected(), "bundle reindexed");
     Ok(result.rows_affected())
@@ -1437,21 +1376,6 @@ impl From<SearchResultRow> for SearchResult {
 pub struct FieldConfig {
     pub field_name: String,
     pub weight: char,
-}
-
-#[derive(sqlx::FromRow)]
-struct FieldConfigRow {
-    field_name: String,
-    weight: String,
-}
-
-impl From<FieldConfigRow> for FieldConfig {
-    fn from(row: FieldConfigRow) -> Self {
-        Self {
-            field_name: row.field_name,
-            weight: row.weight.chars().next().unwrap_or('C'),
-        }
-    }
 }
 
 impl std::fmt::Debug for SearchService {

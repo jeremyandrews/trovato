@@ -612,7 +612,7 @@ impl ItemType {
         if reindexed {
             crate::search::reindex_type_in(
                 &mut tx,
-                Some(crate::tenant_scope::write_tenant()),
+                crate::tenant_scope::write_tenant(),
                 &row.type_name,
             )
             .await?;
@@ -621,7 +621,7 @@ impl ItemType {
             .await
             .context("failed to commit the type write")?;
         if reindexed {
-            crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+            crate::search::reindexed(crate::tenant_scope::write_tenant());
         }
         Ok(row)
     }

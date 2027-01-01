@@ -8,7 +8,7 @@
 //! `--list` answers for a pull request that changes the paths in FILE, one a
 //! line, to try the rule by hand. Prints `coverage=true|false`,
 //! `themes=none|all|["<theme>",..]`, `second_pass=true|false`,
-//! `release_image=true|false` and `admin_modes=all|["<mode>",..]` with the
+//! `release_image=true|false` and `admin_modes=none|all|["<mode>",..]` with the
 //! reasons, and writes them to
 //! `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY` when set. Exits 0 with an
 //! answer, 2 when it cannot write one. See `trovato_ci_tools::changed_jobs`.
@@ -102,6 +102,7 @@ fn main() -> ExitCode {
                 "admin_modes",
                 d.admin_modes.modes.to_string(),
                 match &d.admin_modes.modes {
+                    Modes::None => runs(false),
                     Modes::All => "runs in every mode".to_string(),
                     Modes::Only(names) => format!("runs in {}", names.join(", ")),
                 },
