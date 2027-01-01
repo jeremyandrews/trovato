@@ -3373,9 +3373,10 @@ impl GatherService {
             }
             let words = super::full_text_words(&value);
             let pieces = words.into_iter().map(|w| (w.to_string(), false)).collect();
-            let asked = crate::search::entries::Query::new(text.clone(), vec![pieces])
-                .read(&self.pool, every_site)
-                .await?;
+            let mut asked = crate::search::entries::Asked::new(text.clone(), vec![pieces]);
+            if every_site {
+                asked = asked.of_every_site();
+            }
             searches.insert(text, asked);
         }
         Ok((searches, comments))

@@ -923,7 +923,7 @@ fn groups_of(text: &str) -> Vec<Vec<Unit>> {
 
 /// The query of `text`, whole ([`build_prefix_tsquery`]) and in the pieces an item and
 /// its comments are searched by.
-fn read_query(text: &str) -> entries::Query {
+fn read_query(text: &str) -> entries::Asked {
     let pieces = groups_of(text)
         .into_iter()
         .map(|units| {
@@ -940,7 +940,7 @@ fn read_query(text: &str) -> entries::Query {
                 .collect()
         })
         .collect();
-    entries::Query::new(build_prefix_tsquery(text), pieces)
+    entries::Asked::new(build_prefix_tsquery(text), pieces)
 }
 
 /// Search service for full-text content search.
@@ -1082,12 +1082,7 @@ impl SearchService {
         if query_clean.is_empty() {
             return Ok(Vec::new());
         }
-        let asked = read_query(&crate::content::page_meta::text_of(query_clean))
-            .read(&self.pool, false)
-            .await?;
-        if asked.asks_nothing() {
-            return Ok(Vec::new());
-        }
+        let asked = read_query(&crate::content::page_meta::text_of(query_clean));
         let correction = visibility
             .plugin_correction(&self.pool, &asked, &SearchFilter::default())
             .await?;
@@ -1168,20 +1163,8 @@ impl SearchService {
         // (`kernel` finds `kerneltrap`), which is what Drupal's search did
         // before this file used `websearch_to_tsquery` at all (B307).
         let query_text = crate::content::page_meta::text_of(query_clean);
-        let read = read_query(&query_text);
-        debug!(query = %query_clean, asked = ?read, "executing search");
-        // Which of its words the database searches for is the database's to say.
-        let asked = read.read(&self.pool, false).await?;
-        if asked.asks_nothing() {
-            return Ok(SearchResults {
-                query: query.to_string(),
-                results: vec![],
-                total: 0,
-                offset,
-                limit,
-                no_terms: true,
-            });
-        }
+        let asked = read_query(&query_text);
+        debug!(query = %query_clean, ?asked, "executing search");
 
         let (boost_types, boost_values) = settings.type_boost_arrays();
         let stage_ids = visibility.stage_ids.as_slice();
@@ -1206,12 +1189,12 @@ impl SearchService {
             filter_sql(4, 5)
         );
 
-        let mut count = sqlx::query_scalar::<_, i64>(
+        let mut count = sqlx::query_as::<_, (i64, i32)>(
             // Built from compile-time constants and the group predicate,
             // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
                 r#"
-                SELECT COUNT(*)
+                SELECT COUNT(*), numnode({WHOLE})
                 FROM item
                 WHERE {predicate}
                 "#
@@ -1226,7 +1209,7 @@ impl SearchService {
         if corrected {
             count = count.bind(&correction.denied).bind(&correction.granted);
         }
-        let total = count
+        let (total, terms) = count
             .fetch_one(&self.pool)
             .await
             .context("failed to count search results")?;
@@ -1308,7 +1291,7 @@ impl SearchService {
             total,
             offset,
             limit,
-            no_terms: false,
+            no_terms: terms == 0,
         })
     }
 
@@ -1495,7 +1478,7 @@ mod tests {
     #[test]
     fn titles_alone_ask_the_stored_vector_for_no_excluded_word() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
-        let asked = |text: &str| read_query(text).unread();
+        let asked = |text: &str| read_query(text);
         for text in ["cat", "-cat"] {
             let found = v.matching(&asked(text));
             assert!(found.contains("item.search_vector @@"), "{found}");
