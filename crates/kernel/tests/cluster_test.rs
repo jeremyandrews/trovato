@@ -356,6 +356,17 @@ async fn cluster() -> Option<Cluster> {
     let db = PgPool::connect(&db_url).await.expect("cluster database");
     let admin = Client::new(&url);
     install(&admin).await;
+    // The administrator's role requires a second factor by default (B676),
+    // and these tests sign in with a password alone to test the cluster, so
+    // its requirement is turned off with an explicit `false`, as
+    // `common::admin_role_without_second_factor` does for the other suites.
+    sqlx::query(
+        "UPDATE roles SET requires_second_factor = FALSE, second_factor_by_default = FALSE \
+         WHERE machine_name = 'administrator' AND tenant_id IS NULL",
+    )
+    .execute(&db)
+    .await
+    .expect("turn off the administrator role's second factor");
     let login = admin.login(On::Any, ADMIN_NAME, ADMIN_PASSWORD).await;
     assert_eq!(login.status, StatusCode::OK, "admin login: {}", login.body);
     Some(Cluster { url, db, admin })
