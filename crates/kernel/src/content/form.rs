@@ -357,7 +357,10 @@ impl FormBuilder {
             // No more than [`Self::with_slots`] allows all the fields together.
             let filled = filled.min(places);
             let room = filled < most;
-            slots.resize(places.max(filled + usize::from(room)), None);
+            // What somebody else stored meanwhile does not fill the place to type in.
+            slots.truncate(places);
+            let wanted = places.min(filled.max(most));
+            slots.resize(wanted.max(filled + usize::from(room)), None);
             return (slots, room);
         }
         if mode == FieldMode::Editable {
@@ -1613,6 +1616,8 @@ mod tests {
             (2, &["one"], 2, true),
             (2, &["one", "two"], 2, false),
             (2, &["one", "two", "three"], 3, false),
+            (2, &["one", "", "", ""], 2, true),
+            (1, &["", "", ""], 1, true),
         ] {
             let field = FieldDefinition::new("lines", FieldType::Text { max_length: None })
                 .cardinality(most);
@@ -1629,9 +1634,11 @@ mod tests {
             })
             .with_slots(slots)
             .with_posted(Some(&sent));
-            let stored = serde_json::json!(["old"]);
+            let stored = serde_json::json!(["old", "b", "c", "d", "e"]);
             let (shown, fits) = builder.slots_of(&field, Some(&stored), FieldMode::Editable);
             assert_eq!((shown.len(), fits), (places, room), "{most}: {posted:?}");
+            let left = shown.iter().skip(posted.len()).flatten().count();
+            assert_eq!(left, 0, "{most}: {posted:?} has an empty place");
         }
     }
 
