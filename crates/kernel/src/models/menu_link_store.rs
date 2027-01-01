@@ -46,7 +46,6 @@ use super::stage::LIVE_STAGE_ID;
 use crate::content::item_write::{self, ItemRow, WriteStage};
 use crate::content::menu_link_kind::{LINK, MENU_LINK_TYPE, PARENT, WEIGHT};
 use crate::content::menu_tree;
-use crate::gather::field_index;
 
 /// The key holding how a link to a page was written.
 pub(crate) const WRITTEN: &str = "_path";
@@ -636,19 +635,19 @@ pub(crate) async fn drawn_alike(
 pub(crate) const MANY: usize = 1_000;
 
 /// Tell the planner of the `stored` links of a set, when they are many, for the
-/// statements that follow: it plans for the few there were before otherwise. Not
-/// while another session holds the lock for index changes on `item`: a build that holds
-/// it may be waiting for this transaction.
+/// statements that follow: it plans for the few there were before otherwise.
+///
+/// Only a hint, so it never waits: `SKIP_LOCKED` leaves the statistics as they
+/// are while another session holds the table's `ANALYZE` lock. The caller's
+/// transaction is open, and a `DROP INDEX CONCURRENTLY` or `CREATE INDEX
+/// CONCURRENTLY` of `item` holding that lock waits for it to end: waiting here
+/// would be a deadlock.
 pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
-    if stored >= MANY
-        && !field_index::analyze_in_transaction(conn)
+    if stored >= MANY {
+        sqlx::query("ANALYZE (SKIP_LOCKED) item")
+            .execute(conn)
             .await
-            .context("failed to count the links stored")?
-    {
-        tracing::debug!(
-            stored,
-            "the lock for index changes on item is held: the links are not counted"
-        );
+            .context("failed to count the links stored")?;
     }
     Ok(())
 }

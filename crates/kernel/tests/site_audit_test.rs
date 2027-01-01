@@ -1335,6 +1335,68 @@ fn a_type_given_to_a_site_is_in_its_trail() {
     });
 }
 
+/// A content type that a site takes over brings the comment type it names, and the
+/// site's trail says so of each, with the weights and lenses that came along.
+#[test]
+fn a_comment_type_that_comes_with_a_content_type_is_in_the_sites_trail() {
+    run_test(async {
+        let app = ready().await;
+        let site = seed_site("commented").await;
+        let (host, comments) = (format!("s11h_{}", suffix()), format!("s11c_{}", suffix()));
+        let made = [host.clone(), comments.clone()];
+        defer_cleanup(move || async move {
+            for name in made {
+                common::remove_type(&app.db, &name)
+                    .await
+                    .expect("remove the test's type");
+            }
+        });
+        common::forget_vector_jobs_on_exit(&app.db, &host);
+        common::forget_vector_jobs_on_exit(&app.db, &comments);
+        let types = app.state.content_types();
+        types
+            .create_comment_type(&comments, "Remark", None)
+            .await
+            .expect("the main site writes a comment type");
+        types
+            .add_field(&comments, "remark", "Remark", "text")
+            .await
+            .expect("a field of it");
+        let naming = json!({ "fields": [], "comment_type": comments });
+        types
+            .create(&host, "Talk", None, naming)
+            .await
+            .expect("a content type that names it");
+        app.state
+            .search()
+            .configure_field(&comments, "remark", 'B')
+            .await
+            .expect("the main site weights it");
+        site_templates::adopt(&app.db, &site.machine, "item_type", &host, false)
+            .await
+            .expect("give the site the type");
+        let told: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT action, details FROM audit_log \
+             WHERE tenant_id = $1 AND entity_id = ANY($2) ORDER BY created, id",
+        )
+        .bind(site.tenant)
+        .bind(vec![host.clone(), comments.clone()])
+        .fetch_all(&app.db)
+        .await
+        .expect("read the trail");
+        assert_eq!(
+            told,
+            [
+                (
+                    "create".to_string(),
+                    json!({ "name": comments, "search_weights": true })
+                ),
+                ("create".to_string(), json!({ "name": host })),
+            ]
+        );
+    });
+}
+
 /// A site's search weights and lenses are that site's, so who changes them, puts
 /// them back or brings them from the main site is in its trail (BG57 part S11), and
 /// in no other site's.

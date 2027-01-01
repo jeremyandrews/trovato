@@ -32,6 +32,13 @@
         }
     }
 
+    // A form that asks for the fields its comment type adds is posted by the
+    // browser: the server reads each of them by its kind, and shows the form
+    // again with what is wrong beside each.
+    if (form.getAttribute('data-comment-fields') !== null) {
+        return;
+    }
+
     form.addEventListener('submit', function (event) {
         // Preview is a page of its own (the reply page with the comment shown
         // above the form), so its button posts the form normally.

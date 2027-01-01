@@ -2349,10 +2349,8 @@ const STATEMENTS_A_LINK: usize = 7;
 #[test]
 fn an_import_of_many_links_costs_a_few_statements_each() {
     run_test(async {
-        // A database of its own: beside a field index build of another test, the planner
-        // would not be told.
-        let db = common::migrated_db::migrated_scratch_db("menu_link_import").await;
-        let storage = DirectConfigStorage::new(db.pool().clone());
+        let site = site("bg15u-import").await;
+        let storage = DirectConfigStorage::new(host_app().db.clone());
         let mut runs = Vec::new();
         for count in [10, 20, 1_000] {
             let menu = format!("many{count}");
@@ -2378,7 +2376,10 @@ fn an_import_of_many_links_costs_a_few_statements_each() {
                 })
                 .collect();
             let set: Vec<&trovato_kernel::models::MenuLink> = set.iter().collect();
-            let (saved, ran) = statements_of(storage.save_menu_links(&set)).await;
+            let (saved, ran) = site
+                .own
+                .within(statements_of(storage.save_menu_links(&set)))
+                .await;
             for one in saved.expect("import the links") {
                 one.expect("import a link");
             }
@@ -2395,6 +2396,52 @@ fn an_import_of_many_links_costs_a_few_statements_each() {
             runs.iter().map(|ran| told(ran)).collect::<Vec<_>>(),
             [0, 0, 1]
         );
+    });
+}
+
+/// An import of many links is not held up by another session holding `item`'s
+/// `ANALYZE` lock, as `DROP INDEX CONCURRENTLY` does while it waits for the
+/// import's transaction: the planner's hint is skipped rather than waited for,
+/// which would be a deadlock.
+#[test]
+fn an_import_of_many_links_waits_for_no_lock_on_item() {
+    run_test(async {
+        let site = site("bg15u-import-locked").await;
+        let app = host_app();
+        let storage = DirectConfigStorage::new(app.db.clone());
+        let set: Vec<trovato_kernel::models::MenuLink> = (0..1_000)
+            .map(|n| trovato_kernel::models::MenuLink {
+                id: Uuid::now_v7(),
+                menu_name: "locked".to_string(),
+                path: format!("/locked/{n}"),
+                title: format!("Locked {n}"),
+                parent_id: None,
+                weight: n,
+                hidden: false,
+                plugin: "core".to_string(),
+                stage_id: LIVE_STAGE_ID,
+                follows_page: false,
+                created: 0,
+                changed: 0,
+            })
+            .collect();
+        let set: Vec<&trovato_kernel::models::MenuLink> = set.iter().collect();
+        let mut holder = app.db.begin().await.unwrap();
+        sqlx::query("LOCK TABLE item IN SHARE UPDATE EXCLUSIVE MODE")
+            .execute(&mut *holder)
+            .await
+            .expect("hold the lock ANALYZE takes");
+        // A guard against a hang, not a measure: the import takes seconds.
+        let saved = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            site.own.within(storage.save_menu_links(&set)),
+        )
+        .await;
+        holder.rollback().await.unwrap();
+        let saved = saved.expect("the import waited for the lock on item");
+        for one in saved.expect("import the links") {
+            one.expect("import a link");
+        }
     });
 }
 

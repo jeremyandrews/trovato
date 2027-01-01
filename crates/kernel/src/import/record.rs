@@ -255,6 +255,9 @@ pub(crate) struct CommentRecord {
     pub body: String,
     #[serde(default)]
     pub body_format: Option<String>,
+    /// Values for the fields the comment type adds, by name.
+    #[serde(default)]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub status: Option<i16>,
     #[serde(deserialize_with = "timestamp")]

@@ -696,33 +696,8 @@ const RETRY_FAILED_AFTER: i64 = 3600;
 /// UPDATE EXCLUSIVE lock, which conflicts with itself, and a concurrent
 /// build of an expression or partial index waits for every other build's
 /// snapshot, so two builds at once deadlock. They take turns instead.
-macro_rules! ddl_lock {
-    () => {
-        "(209, 0)"
-    };
-}
-const DDL_TRY_LOCK_SQL: &str = concat!("SELECT pg_try_advisory_lock", ddl_lock!());
-const DDL_UNLOCK_SQL: &str = concat!("SELECT pg_advisory_unlock", ddl_lock!());
-
-/// `ANALYZE item` inside the caller's transaction, unless an index or statistics change
-/// on `item`, or another such `ANALYZE`, is at work. Returns whether it ran.
-///
-/// It asks for the changes' lock once and never waits: the change that holds it may be a
-/// `CREATE INDEX CONCURRENTLY` that waits for this very transaction. Once it has the lock,
-/// no change starts until the transaction ends.
-pub(crate) async fn analyze_in_transaction(conn: &mut sqlx::PgConnection) -> Result<bool> {
-    let free: bool = sqlx::query_scalar(concat!("SELECT pg_try_advisory_xact_lock", ddl_lock!()))
-        .fetch_one(&mut *conn)
-        .await
-        .context("asking for the lock for index changes on item")?;
-    if free {
-        sqlx::query("ANALYZE item")
-            .execute(conn)
-            .await
-            .context("analyzing item")?;
-    }
-    Ok(free)
-}
+const DDL_TRY_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(209, 0)";
+const DDL_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(209, 0)";
 
 /// Take an advisory lock on `conn` by asking again until it is free.
 ///

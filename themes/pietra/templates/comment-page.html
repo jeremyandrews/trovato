@@ -6,7 +6,13 @@
 {% block page_body %}
 <div class="comment-page comment-page--{{ mode }}">
     <h1 id="comment-page-title">{% if mode == "reply" and comment.author_name %}{{ t(s="Reply to {name}", name=comment.author_name) }}{% else %}{{ page_title }}{% endif %}</h1>
+    {%- if comment_saved %}
+    <p class="message message--success comments__notice" role="status">{{ t(s="Your comment has been updated.") }}</p>
+    {%- endif %}
+    {#- Empty for who may edit the comment and not see the item it is on. #}
+    {%- if item_path %}
     <p class="comment-page__item"><a href="{{ item_path }}">{{ t(s="On {title}", title=item_title) }}</a></p>
+    {%- endif %}
 
     {% if comment %}{% set shown = comment %}{% set shown_class = "" %}{% set shown_heading = 2 %}
     {% include "elements/comment-single.html" %}

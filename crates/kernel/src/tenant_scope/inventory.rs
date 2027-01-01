@@ -299,6 +299,16 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "comment_link_name",
+        kind: TableKind::Both,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "config_revision",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1295,6 +1305,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "ai_usage_log",
     "api_tokens",
     "audit_log",
+    "comment_link_name",
     "site_item_type",
     "site_lens_config",
     "site_search_field_config",
@@ -1827,10 +1838,11 @@ mod tests {
         // S26 `audit_network_actor` and `audit_placing` (operator), S11
         // `site_lens_config` and `site_search_field_config` (site), after which
         // `lens_config` and `search_field_config` are the operator's.
-        // `search_index_incomplete` (B663) is a site table beside
+        // `comment_link_name` (BG11 part 10) is a both table, and
+        // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`.
         assert_eq!(count(TableKind::Site), 90);
-        assert_eq!(count(TableKind::Both), 22);
+        assert_eq!(count(TableKind::Both), 23);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
     }

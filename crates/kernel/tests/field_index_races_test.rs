@@ -315,29 +315,6 @@ impl Site {
         tokio::spawn(async move { field_index::drain(&pool).await })
     }
 
-    /// Whether a build has come to where it asks for its turn, and has not had it: the
-    /// copy is filled, when it is of a field, and it has changed nothing yet.
-    async fn build_waits_its_turn(&self) -> bool {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item_field_index WHERE state = 'building' \
-             AND phase = 'waiting' AND (filled OR kind IN ('type', 'created')))",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap()
-    }
-
-    /// Whether some session of this database holds the lock `of`.
-    async fn held(&self, of: &str) -> bool {
-        sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks JOIN pg_stat_activity a USING (pid) \
-             WHERE {of} AND granted AND a.datname = current_database())"
-        )))
-        .fetch_one(&self.pool)
-        .await
-        .unwrap()
-    }
-
     /// How many items the planner was last told of.
     async fn items_known(&self) -> f32 {
         sqlx::query_scalar("SELECT reltuples FROM pg_class WHERE oid = 'item'::regclass")
@@ -405,7 +382,7 @@ fn link(n: i32) -> MenuLink {
 }
 
 /// An index build that starts while many links are imported waits for the import's
-/// transaction and holds the lock `ANALYZE` needs. The import does not ask for it then:
+/// transaction and holds the lock `ANALYZE` needs. The import does not wait for it then:
 /// one of the two failed with `deadlock detected`.
 #[tokio::test]
 async fn an_import_of_many_links_ends_beside_a_build() {
@@ -420,7 +397,7 @@ async fn an_import_of_many_links_ends_beside_a_build() {
 }
 
 /// With no build at work, the planner is told of the links while the import goes on, and a
-/// build that starts meanwhile has its turn after the import.
+/// build that starts meanwhile waits for the import.
 #[tokio::test]
 async fn an_import_of_many_links_tells_the_planner() {
     let site = site("field_index_import_tells").await;
@@ -430,22 +407,8 @@ async fn an_import_of_many_links_tells_the_planner() {
     assert!(site.items_known().await < 1_000.0);
     let import = site.import_held_at(1_050).await;
     assert!(site.items_known().await >= 1_000.0);
-    assert!(
-        site.held("locktype = 'advisory' AND classid = 209 AND objid = 0")
-            .await,
-        "no build starts before the import ends"
-    );
     let build = site.build();
-    for _ in 0..600 {
-        if site.build_waits_its_turn().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // It asks twice a second. A build that took no turn would go on at once.
-    for _ in 0..30 {
-        assert!(site.build_waits_its_turn().await, "it waits for the import");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    site.until_one_waits("locktype = 'relation' AND relation = 'item'::regclass")
+        .await;
     import.finish(&site, build).await;
 }

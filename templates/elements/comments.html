@@ -60,6 +60,10 @@
                 {{ comment.body_html | safe }} {# SAFE: FilterPipeline::for_format_safe output — render_comment_body sanitizes by the comment's text format before it reaches here #}
             </div>
             {% endif %}
+            {#- The fields the comment's type adds; `comment.fields` has their values. #}
+            {%- if comment.fields_html %}
+            <div class="comment__fields">{{ comment.fields_html | safe }}</div> {# SAFE: the display plan's markup of the comment type's fields: every value in it is escaped or filtered by its text format (routes::comment_fields) #}
+            {%- endif %}
             {% if can_reply or comment.can_edit or comment.can_delete %}
             <footer class="comment__footer">
                 {# Each link is a page of its own, so it works without JavaScript;

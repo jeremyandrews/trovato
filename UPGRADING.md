@@ -71,8 +71,8 @@ hand, at the place in the tree you meant, if you want it.
 
 **What to do:** stop every server of the site, back up the database, and start
 the new version, which migrates before it serves. 100,000 tags, with 99,000
-links to their parents, took two minutes on an eight core workstation (four
-seconds to prepare, a minute and a half to move, twenty seconds to check). Tags
+links to their parents, took two minutes on an eight core machine (five seconds
+to prepare, a minute and forty seconds to move, fifteen seconds to check). Tags
 move 10,000 at a time, then their links 10,000 at a time, and an upgrade that is
 interrupted goes on where it stopped when you start it again. Leave free disk
 space of about ten times the size of the `category_tag` table, for the items,

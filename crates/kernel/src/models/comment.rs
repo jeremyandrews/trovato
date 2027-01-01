@@ -419,7 +419,7 @@ impl Comment {
         order_by: &str,
         limit: usize,
         page: usize,
-    ) -> Result<(Vec<Self>, i64)> {
+    ) -> Result<(Vec<CommentItem>, i64)> {
         // Each filter is a term of its own, so an unfiltered list reads the
         // index of its order and stops.
         let mut conditions = crate::tenant_scope::sql_filter("c.tenant_id").to_string();
@@ -478,13 +478,12 @@ impl Comment {
             "SELECT {COLUMNS} FROM unnest($1::uuid[]) WITH ORDINALITY AS shown(id, at) \
              JOIN item r ON r.id = shown.id AND r.kind = 1 ORDER BY shown.at"
         );
-        let comments = Self::fetch(
-            sqlx::query_as(AssertSqlSafe(sql)).bind(shown),
-            pool,
-            "failed to read the admin comment page",
-        )
-        .await?;
-        Ok((comments, total))
+        let comments: Vec<Row> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(shown)
+            .fetch_all(pool)
+            .await
+            .context("failed to read the admin comment page")?;
+        Ok((comments.into_iter().map(CommentItem::from).collect(), total))
     }
 }
 
@@ -524,22 +523,39 @@ pub(crate) const VOTE_IS_ON_SITE_SQL: &str = "EXISTS (SELECT 1 FROM item c \
      WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.kind=1 AND c.tenant_id=$2)";
 
 /// The comments of account `$1`, on site `$2` or on every site when it is
-/// NULL, as the account's data export holds them: one JSON object a row.
-pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,host_id AS item_id,(fields->>'parent')::uuid AS parent_id,NULLIF(title,'') AS subject,COALESCE(fields->'body'->>'value','') AS body,COALESCE(fields->'body'->>'format','filtered_html') AS body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM item WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
+/// NULL, as the account's data export reads them: one JSON object a row, with
+/// everything in the fields its type adds, none where what is stored is no object.
+/// The export gives of those only what the account may see ([`EXPORT_FIELDS_SQL`]).
+pub(crate) const EXPORT_SQL: &str = "SELECT to_jsonb(entry) FROM (SELECT id,tenant_id,type,host_id AS item_id,(fields->>'parent')::uuid AS parent_id,NULLIF(title,'') AS subject,COALESCE(fields->'body'->>'value','') AS body,COALESCE(fields->'body'->>'format','filtered_html') AS body_format,NULLIF(CASE WHEN jsonb_typeof(fields)='object' THEN fields-'{body,parent,tombstone}'::text[] END,'{}'::jsonb) AS fields,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM item WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry";
+
+/// The names the comments of [`EXPORT_SQL`] hold something under beside a
+/// comment's own fields: one row for each site and type.
+pub(crate) const EXPORT_FIELDS_SQL: &str = "SELECT tenant_id, type, array_agg(DISTINCT name) \
+     FROM item, LATERAL jsonb_object_keys(CASE WHEN jsonb_typeof(fields)='object' \
+       THEN fields - '{body,parent,tombstone}'::text[] ELSE '{}'::jsonb END) AS name \
+     WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND ($2::uuid IS NULL OR tenant_id=$2) \
+     GROUP BY tenant_id, type";
+
+/// The items the links in the fields `$4` of the comments of [`EXPORT_SQL`]
+/// name, each once, of those on site `$2` and of type `$3`.
+pub(crate) const EXPORT_LINKS_SQL: &str = "SELECT DISTINCT link->>'target_item' \
+     FROM item, unnest($4::text[]) AS name, LATERAL jsonb_path_query(fields->name, 'lax $[*]') AS link \
+     WHERE author_id=$1 AND kind=1 AND host_id IS NOT NULL AND tenant_id=$2 AND type=$3 \
+       AND link->>'target_item' IS NOT NULL";
 
 /// How many comments hold a link matching `$1`, for a domain move.
 pub(crate) const LINK_COUNT_SQL: &str =
-    "SELECT COUNT(*) FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1";
+    "SELECT COUNT(*) FROM item WHERE kind = 1 AND fields::text ~* $1";
 
-/// The text around the first link matching `$1` in each of `$2` comments.
-pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT substring(fields->'body'->>'value' FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1 ORDER BY id LIMIT $2";
+/// The text of `$2` comments that hold a link matching `$1`, for an example of each.
+pub(crate) const LINK_EXAMPLES_SQL: &str = "SELECT fields::text AS text FROM item WHERE kind = 1 AND fields::text ~* $1 ORDER BY id LIMIT $2";
 
 /// Rewrite every link matching `$1` in a comment to `$2`, each as a new
 /// revision of its comment. `changed` stays: no reader saw an edit.
 pub(crate) const LINK_UPDATE_SQL: &str = "WITH hit AS MATERIALIZED ( \
        SELECT id, gen_random_uuid() AS revision, \
-              jsonb_set(fields, '{body,value}', to_jsonb(regexp_replace(fields->'body'->>'value', $1, $2, 'gi'))) AS fields \
-       FROM item WHERE kind = 1 AND fields->'body'->>'value' ~* $1 FOR UPDATE \
+              regexp_replace(fields::text, $1, $2, 'gi')::jsonb AS fields \
+       FROM item WHERE kind = 1 AND fields::text ~* $1 FOR UPDATE \
      ), kept AS ( \
        INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, tenant_id) \
        SELECT h.revision, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, h.fields, \
@@ -711,6 +727,12 @@ impl Comment {
             .context("failed to write the revision of erased comments")?;
             // The media an erased comment showed is no longer shown by it.
             crate::content::references::rewrite(conn, &kept, false).await?;
+            // Nor does it hold a value no other comment may have.
+            sqlx::query("DELETE FROM item_unique WHERE item_id = ANY($1)")
+                .bind(&kept)
+                .execute(&mut *conn)
+                .await
+                .context("failed to release what erased comments held alone")?;
         }
         sqlx::query("DELETE FROM item WHERE author_id=$1 AND kind=1")
             .bind(author)

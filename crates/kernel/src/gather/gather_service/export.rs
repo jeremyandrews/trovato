@@ -5,9 +5,9 @@
 //! `url` filters, the ranked candidates) and builds the query builder the same
 //! way a page does. [`GatherService::export_window`] then reads one keyset
 //! window ([`GatherQueryBuilder::build_keyset_window`]) and decides every row
-//! with [`access::ViewAccess`] and `apply_field_filtering`, the two pieces the
-//! page's own access pass uses, so an export holds what the page would show the
-//! same viewer and nothing else.
+//! with [`access::ViewAccess`], `apply_field_filtering` and `drop_hidden_links`,
+//! as a page does, so an export holds what the page would show the same viewer and
+//! nothing else.
 //!
 //! What an export reads is narrower than a page: an `item` gather without
 //! aggregation, joins, includes or a record type, on Live, in the site's
@@ -125,6 +125,12 @@ impl GatherService {
         let resolved = self
             .resolve_exposed_filters(definition.clone(), HashMap::new())
             .await?;
+        // As on a page: a listing of comments by their own fields stays one while every
+        // field is hidden, once nothing its reader gave chooses by them.
+        let mut resolved = resolved;
+        let closed = super::lists_comments(&resolved)
+            && self.fields_closed(&resolved, &viewer).await?
+            && !self.drop_field_steering(&mut resolved, context);
         let (resolved, missing_current_item) = Self::resolve_contextual_values(resolved, context);
         if missing_current_item {
             return unsupported("This gather needs the item of the page it is shown on.");
@@ -152,7 +158,15 @@ impl GatherService {
             ..resolved
         };
         let (builder, _tag_fields) = self
-            .query_builder(builder_def, None, false, &viewer, &stage_ids, context)
+            .query_builder(
+                builder_def,
+                None,
+                false,
+                &viewer,
+                &stage_ids,
+                context,
+                closed,
+            )
             .await?;
         Ok(ExportPlan {
             builder,
@@ -269,6 +283,8 @@ impl GatherService {
             &mut tx,
             items,
             &plan.viewer,
+            // Never of every site's rows: such an export is refused.
+            &plan.builder,
             &mut kept,
             plan.is_star,
             &plan.field_map,
@@ -279,6 +295,8 @@ impl GatherService {
         tx.commit()
             .await
             .context("failed to commit the export window")?;
+        self.drop_hidden_links(&mut kept.rows, &kept.items, &plan.field_map, &plan.viewer)
+            .await;
         Ok(ExportWindow {
             rows: kept.rows,
             skipped,
