@@ -791,13 +791,6 @@ impl Role {
         self.requires_second_factor.unwrap_or(false)
     }
 
-    /// Whether the role requires a second factor that somebody ticked by hand,
-    /// not one it has by default (B676): what only a person at the role's form
-    /// may take away by deleting the role, as before the default existed.
-    pub fn requires_factor_by_hand(&self) -> bool {
-        self.requires_factor() && !self.second_factor_by_default
-    }
-
     /// Set whether a network role requires a second factor of whoever holds
     /// it. Refused for `anonymous`, which nobody signs in as.
     pub async fn set_requires_second_factor<'e, E: sqlx::PgExecutor<'e>>(

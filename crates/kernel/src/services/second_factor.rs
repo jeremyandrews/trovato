@@ -123,6 +123,43 @@ pub async fn defaults_unasked(pool: &PgPool, here: Here<'_>) -> Result<bool> {
     Role::any_factor_by_default(pool, here.tenant).await
 }
 
+/// Where the second factor a role requires by default goes unasked (B676), by
+/// name: `SITE_URL` when nobody could set one up there, and each hosted
+/// site, by machine name, whose own addresses have no passkeys, where that
+/// site has such a role. Empty on a server with `ENCRYPTION_KEY`, without
+/// reading the database. What the log at startup warns about.
+///
+/// # Errors
+///
+/// When the roles cannot be read.
+pub async fn unasked_anywhere(state: &crate::state::AppState) -> Result<Vec<String>> {
+    if state.secret_box().is_some() {
+        return Ok(Vec::new());
+    }
+    let mut unasked = Vec::new();
+    if defaults_unasked(state.db(), state.factors_here()).await? {
+        unasked.push(state.runtime().site_url.clone());
+    }
+    let mut sites = state.tenant_domains().sites();
+    sites.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
+    for site in sites {
+        if site.id == crate::models::tenant::DEFAULT_TENANT_ID {
+            continue;
+        }
+        let scope = crate::tenant_scope::Scope {
+            tenant: site.id,
+            network_host: false,
+        };
+        let here = crate::tenant_scope::scope(scope, async {
+            defaults_unasked(state.db(), state.factors_here()).await
+        });
+        if Box::pin(here).await? {
+            unasked.push(site.machine_name.to_string());
+        }
+    }
+    Ok(unasked)
+}
+
 /// What the warnings say when [`defaults_unasked`] is true.
 pub const DEFAULTS_UNASKED: &str = "Nobody can set up a second factor on this server, so the \
      second factor that administrators and site owners need by default is not asked for. Set \

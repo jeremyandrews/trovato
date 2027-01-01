@@ -2113,7 +2113,7 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
                 (built_in, true, None)
             };
             let kept = kept.or_else(|| {
-                (role.requires_factor_by_hand && !built_in && !role_ops::may_set_factor(&authority))
+                (role.requires_second_factor && !built_in && !role_ops::may_set_factor(&authority))
                     .then_some("requires_factor")
             });
             RoleRow {

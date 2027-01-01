@@ -965,6 +965,7 @@ async fn set_requires_factor(
     .await
     .context("failed to set whether the role requires a second factor")?;
     role.requires_second_factor = Some(required);
+    role.second_factor_by_default = false;
     Ok(())
 }
 

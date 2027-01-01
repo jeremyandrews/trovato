@@ -394,9 +394,11 @@ either, nobody could set a factor up, so nobody is locked out:
 
 **Who may change it.** Only an administrator (on a hosted site, an owner) at the role's
 form in a browser; anybody else sees the box and cannot change it. The same goes for
-deleting a role whose requirement somebody ticked by hand, which takes the requirement
-away; a role that has it by default is deleted by whoever could delete it before. No API token, MCP client or
-assistant can turn it on or off, or propose to; a role one of them makes gets the default.
+deleting a role that has it, by hand or by default, which takes the requirement away:
+a role made with the box left ticked is one only an administrator deletes. No API token, MCP client or
+assistant can turn it on or off, or propose to; a role one of them makes gets the default, and so
+does one made by somebody who manages roles without being an administrator, so only an
+administrator deletes those too.
 Taking the role away from an account is still
 whoever manages that account's to do. A change is recorded as
 `role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a

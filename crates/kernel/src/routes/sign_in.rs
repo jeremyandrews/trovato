@@ -892,10 +892,12 @@ pub(crate) async fn hold(
 /// factor: the page it asked for at sign in (B676).
 const SESSION_HELD_DESTINATION: &str = "second_factor_destination";
 
-/// Keep `destination`, already checked as safe, for when the hold ends. Its
-/// loss costs only the way on, so a failure is logged and nothing more.
+/// Keep `destination`, already checked as safe, for when the hold ends, in
+/// place of any an earlier sign in of the session kept. Its loss costs only
+/// the way on, so a failure is logged and nothing more.
 async fn keep_destination(session: &Session, destination: Option<&str>) {
     let Some(destination) = destination else {
+        forget_destination(session).await;
         return;
     };
     if let Err(e) = session.insert(SESSION_HELD_DESTINATION, destination).await {
@@ -912,6 +914,15 @@ pub(crate) async fn take_destination(session: &Session) -> Option<String> {
         .ok()
         .flatten()
         .filter(|d| auth::is_safe_destination(d))
+}
+
+/// Forget where a held session was going: its hold ended some other way (a
+/// passkey, or no role requiring a factor any more), so no later setup in it
+/// leads there.
+async fn forget_destination(session: &Session) {
+    if let Err(e) = session.remove_value(SESSION_HELD_DESTINATION).await {
+        tracing::warn!(error = %e, "failed to forget where a held session was going");
+    }
 }
 
 /// Let a held session go whose account has just set a factor up in it.
@@ -949,8 +960,9 @@ async fn was_released(state: &AppState, session: &Session) -> anyhow::Result<boo
 }
 
 /// A flag that cannot be removed leaves the session held, which signing in
-/// again ends.
+/// again ends. Where the session was going goes with it.
 async fn unflag(session: &Session) {
+    forget_destination(session).await;
     if let Err(e) = session
         .remove_value(crate::middleware::SESSION_SECOND_FACTOR_REQUIRED)
         .await

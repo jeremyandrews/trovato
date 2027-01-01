@@ -115,8 +115,9 @@ enum Outcome {
     /// A setup just started.
     Started(Setup),
     /// The factor just went on, with these recovery codes, and whether that
-    /// signed the account out elsewhere.
-    Enrolled(Vec<String>, bool),
+    /// signed the account out elsewhere, and where a session this ended the
+    /// hold of goes on to: the page it asked for at sign in (B676).
+    Enrolled(Vec<String>, bool, Option<String>),
     /// The factor was just removed.
     Removed,
     /// Refused, for this reason.
@@ -204,11 +205,10 @@ async fn build(
             context.insert("key", &setup.key);
             context.insert("qr_svg", &setup.qr_svg);
         }
-        Outcome::Enrolled(codes, others_ended) => {
+        Outcome::Enrolled(codes, others_ended, next) => {
             context.insert("recovery_codes", &codes);
             context.insert("others_ended", &others_ended);
-            // A session held at sign in goes on to the page it asked for.
-            if let Some(next) = sign_in::take_destination(session).await {
+            if let Some(next) = next {
                 context.insert("continue_to", &next);
             }
         }
@@ -534,13 +534,19 @@ async fn confirm(
         Ok(Confirmed::Now(codes)) => {
             // Whoever else holds a session got it without a code.
             // The hold goes first, so that a second click finds it gone.
-            if held {
+            // Only a session this ends the hold of goes on to the page it
+            // asked for at sign in.
+            let next = if held {
+                let next = sign_in::take_destination(&session).await;
                 sign_in::release(&state, &session).await;
-            }
+                next
+            } else {
+                None
+            };
             let others_ended = sign_in::end_other_sessions(&state, &session, user.id).await;
             tracing::info!(user_id = %user.id, "two factor authentication turned on");
             super::admin_form::submitted(&state, &user, &form, &posted).await;
-            Outcome::Enrolled(codes, others_ended > 0)
+            Outcome::Enrolled(codes, others_ended > 0, next)
         }
         Ok(Confirmed::WrongCode) => {
             tracing::info!(user_id = %user.id, "refused a code for a two factor setup");

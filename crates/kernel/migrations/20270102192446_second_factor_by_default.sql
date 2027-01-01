@@ -13,6 +13,11 @@
 -- Expand step: the new column has a default and the previous release neither
 -- reads nor writes it. The update only turns on a setting the previous release
 -- already reads; a role that requires a factor already keeps it as it is.
+-- The previous release knows nothing of the exemption above: on a server
+-- where nobody could set a factor up it holds these roles' holders at the
+-- setup pages. So `ENCRYPTION_KEY` is set on every server before the upgrade
+-- (the upgrade note says so), and with it both releases work, also an
+-- instance still on the previous one or a rollback to it.
 ALTER TABLE roles
     ADD COLUMN IF NOT EXISTS second_factor_by_default BOOLEAN NOT NULL DEFAULT FALSE;
 

@@ -176,8 +176,12 @@ requirement by default only where somebody could set a factor up
 (`second_factor::Here::can_set_up`: an `ENCRYPTION_KEY`, or an address where
 passkeys work), so a server where nobody could set one up locks nobody out; the
 status report, a message on admin pages (`helpers::add_second_factor_banner`)
-and a warning at startup say so. One ticked by hand counts everywhere, as
-before. The rule is written for people in
+and a warning at startup, naming each hosted site where it goes unasked
+(`second_factor::unasked_anywhere`), say so. One ticked by hand counts
+everywhere, as before. Deleting a role that requires a factor, by hand or by
+default, stays an administrator's at the role's form in a browser
+(`role_ops::deletable`): a role made with the box left ticked may exist only to
+require one. The rule is written for people in
 [admin-permissions.md](../admin-permissions.md#requiring-a-second-factor).
 
 The test fixture turns the network `administrator` role's requirement off, and

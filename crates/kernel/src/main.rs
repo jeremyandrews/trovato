@@ -2695,17 +2695,22 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
-/// Warn at startup when nobody can set up a second factor at `SITE_URL`, so
-/// the one that administrators and site owners need by default is not asked
-/// for (B676). A hosted site whose own domains have no passkeys says so on its
-/// own status report and admin pages.
+/// Warn at startup wherever nobody can set up a second factor, so the one
+/// that administrators and site owners need by default is not asked for
+/// (B676): at `SITE_URL`, and on each hosted site whose own domains have no
+/// passkeys, which its status report and admin pages also say.
 async fn warn_second_factor_unasked(state: &AppState) {
-    match services::second_factor::defaults_unasked(state.db(), state.factors_here()).await {
-        Ok(true) => tracing::warn!("{}", services::second_factor::DEFAULTS_UNASKED),
-        Ok(false) => {}
+    match services::second_factor::unasked_anywhere(state).await {
+        Ok(unasked) if unasked.is_empty() => {}
+        Ok(unasked) => tracing::warn!(
+            where_unasked = %unasked.join(", "),
+            "{}",
+            services::second_factor::DEFAULTS_UNASKED
+        ),
         Err(e) => tracing::warn!(error = %e, "could not read whether a second factor is asked for"),
     }
 }
+
 /// Run a plugin CLI command with a minimal context (pool only).
 async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // `New` needs no DB connection — handle it before pool setup.

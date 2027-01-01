@@ -660,6 +660,25 @@ async fn install_complete(State(state): State<AppState>) -> Response {
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
 
+    // What the administrator will be asked at sign in (B676): where nobody
+    // could set a factor up, the requirement their role has by default is not
+    // asked for, and the page says what to set instead of promising it.
+    let factor = match (
+        state.secret_box().is_some(),
+        state.factors_here().can_set_up(),
+    ) {
+        (true, _) => {
+            "When you first sign in you will be asked to set up a second factor: an \
+             authenticator app on your phone, such as the one in your password manager, or a \
+             passkey. It keeps your administrator account safe if your password is ever stolen."
+        }
+        (false, true) => {
+            "When you first sign in you will be asked to set up a passkey as your second factor. \
+             It keeps your administrator account safe if your password is ever stolen. To use an \
+             authenticator app instead, set ENCRYPTION_KEY and restart the server."
+        }
+        (false, false) => crate::services::second_factor::DEFAULTS_UNASKED,
+    };
     let content = format!(
         r#"
         <div class="success-icon">🎉</div>
@@ -667,11 +686,7 @@ async fn install_complete(State(state): State<AppState>) -> Response {
         <p class="installer-success-text">
             <strong>{}</strong> has been successfully installed.
         </p>
-        <p class="installer-success-text">
-            When you first sign in you will be asked to set up a second factor: an
-            authenticator app on your phone, such as the one in your password manager, or a
-            passkey. It keeps your administrator account safe if your password is ever stolen.
-        </p>
+        <p class="installer-success-text">{factor}</p>
         <div class="installer-actions">
             <a href="/" class="button">View Site</a>
             <a href="/admin" class="button button--dark">Admin Dashboard</a>

@@ -442,6 +442,7 @@ impl RoleService {
         if required {
             Role::require_factor_by_default(&mut *tx, role.id).await?;
             role.requires_second_factor = Some(true);
+            role.second_factor_by_default = true;
             event = event.detail("requires_second_factor_now", true);
         }
         self.inner.audit.security_in(&mut tx, event).await?;
@@ -533,6 +534,7 @@ impl RoleService {
             factor_change = Some((false, true));
             Role::require_factor_by_default(&mut *tx, id).await?;
             current.requires_second_factor = Some(true);
+            current.second_factor_by_default = true;
         }
         if let Some(ref r) = role {
             let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);

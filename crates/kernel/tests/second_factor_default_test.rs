@@ -102,6 +102,57 @@ async fn is_held(browser: &Browser) -> bool {
     browser.record().await.get(HELD) == Some(&json!(true))
 }
 
+/// Set up an authenticator app at the second factor page in `browser`'s
+/// session: the page that confirms it, with the recovery codes.
+async fn set_up_app(app: &TestApp, browser: &mut Browser, account: &Account) -> Answer {
+    let page = browser.get(TWO_FACTOR).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    let form = common::form_fields(&page.html, SETUP_FORM);
+    let page = browser
+        .post(
+            &format!("{TWO_FACTOR}/setup"),
+            format!("{form}&current_password={PASSWORD}"),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+    let row = UserTotp::find(&app.db, account.id).await.unwrap().unwrap();
+    let factor = Factor {
+        secret: totp::unseal_secret(&SecretBox::new(KEY), account.id, &row.secret).unwrap(),
+        recovery: Vec::new(),
+    };
+    let form = common::form_fields(&page.html, CONFIRM_FORM);
+    let done = browser
+        .post(
+            &format!("{TWO_FACTOR}/confirm"),
+            format!("{form}&code={}", factor.code(0)),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.html);
+    assert!(done.html.contains("two-factor-codes"), "{}", done.html);
+    done
+}
+
+/// The status report's row titled `title`, from its `<tr>` to its `</tr>`.
+fn status_row<'a>(page: &'a str, title: &str) -> &'a str {
+    let at = page
+        .find(&format!("<th scope=\"row\">{title}</th>"))
+        .unwrap_or_else(|| panic!("no {title} row: {page}"));
+    let start = page[..at].rfind("<tr>").unwrap();
+    let end = at + page[at..].find("</tr>").unwrap();
+    &page[start..end]
+}
+
+/// Where the link under the recovery codes leads, with the `/` the template
+/// escapes as `&#x2F;` put back.
+fn way_on(page: &str) -> String {
+    let at = page
+        .find("I have saved my recovery codes")
+        .unwrap_or_else(|| panic!("no way on: {page}"));
+    let start = page[..at].rfind("<a href=\"").unwrap() + "<a href=\"".len();
+    let end = start + page[start..].find('"').unwrap();
+    page[start..end].replace("&#x2F;", "/")
+}
+
 /// An app of the test's own on the database at `url`, closed when the test
 /// ends. One at a time, also beside a second copy of this file: each app has a
 /// pool, and the server has few connections.
@@ -536,38 +587,44 @@ fn a_held_administrator_sets_up_an_app_and_goes_on_to_the_page_they_wanted() {
             "the page does not say what is needed: {}",
             page.html
         );
-        let form = common::form_fields(&page.html, SETUP_FORM);
-        let page = browser
-            .post(
-                &format!("{TWO_FACTOR}/setup"),
-                format!("{form}&current_password={PASSWORD}"),
-            )
-            .await;
-        assert_eq!(page.status, StatusCode::OK, "{}", page.html);
-        let row = UserTotp::find(&app.db, account.id).await.unwrap().unwrap();
-        let factor = Factor {
-            secret: totp::unseal_secret(&SecretBox::new(KEY), account.id, &row.secret).unwrap(),
-            recovery: Vec::new(),
-        };
-        let form = common::form_fields(&page.html, CONFIRM_FORM);
-        let done = browser
-            .post(
-                &format!("{TWO_FACTOR}/confirm"),
-                format!("{form}&code={}", factor.code(0)),
-            )
-            .await;
-        assert_eq!(done.status, StatusCode::OK, "{}", done.html);
-        assert!(done.html.contains("two-factor-codes"), "{}", done.html);
+        let done = set_up_app(app, &mut browser, &account).await;
         assert!(!is_held(&browser).await, "still held");
-        // The way on is the page they asked for.
-        // The template escapes `/` in a value as `&#x2F;`.
-        assert!(
-            done.html.contains("href=\"/admin\"") || done.html.contains("href=\"&#x2F;admin\""),
-            "no way on to /admin: {}",
-            done.html
-        );
+        // The way on, the link under the recovery codes, is the page they
+        // asked for.
+        assert_eq!(way_on(&done.html), "/admin");
         let admin = browser.get("/admin").await;
         assert_eq!(admin.status, StatusCode::OK, "{}", admin.html);
+    });
+}
+
+/// A hold that ends without an app (here no role requires a factor any more)
+/// forgets the page the session asked for: an app set up later in the same
+/// session leads back to the second factor page, not there.
+#[test]
+fn a_hold_that_ends_otherwise_forgets_where_it_was_going() {
+    run_test(async {
+        let app = app();
+        let account = Account::on(app, "b676_gone", false).await;
+        let role = administrator_role(app, "b676gone").await;
+        hold_role(&app.db, account.id, role).await;
+
+        let mut browser = Browser::new(app);
+        browser
+            .sign_in(&account.name, PASSWORD, "&destination=%2Fadmin%2Fpeople")
+            .await
+            .goes_to(TWO_FACTOR);
+        assert!(is_held(&browser).await, "not held");
+        sqlx::query("UPDATE roles SET requires_second_factor = false WHERE id = $1")
+            .bind(role)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // The next visit lets the session go, and sends it home.
+        browser.get(TWO_FACTOR).await.goes_to("/");
+        assert!(!is_held(&browser).await, "still held");
+
+        let done = set_up_app(app, &mut browser, &account).await;
+        assert_eq!(way_on(&done.html), TWO_FACTOR);
     });
 }
 
@@ -600,7 +657,16 @@ fn where_no_factor_can_be_set_up_a_default_holds_nobody_and_says_so() {
         assert!(admin.html.contains("ENCRYPTION_KEY"), "{}", admin.html);
         let report = browser.get("/admin/reports/status").await;
         assert_eq!(report.status, StatusCode::OK, "{}", report.html);
-        assert!(report.html.contains(NOT_ASKED), "{}", report.html);
+        // Its own row says so, not only the message every admin page has.
+        let row = status_row(&report.html, "Second factor");
+        assert!(row.contains("Not asked for"), "{row}");
+        assert!(row.contains("badge--error"), "{row}");
+        assert!(row.contains(NOT_ASKED), "{row}");
+        // The installer's last page says so too, and promises no setup.
+        let done = browser.get("/install/complete").await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.html);
+        assert!(done.html.contains(NOT_ASKED), "{}", done.html);
+        assert!(!done.html.contains("you will be asked"), "{}", done.html);
 
         // A requirement ticked by hand on an existing role holds as it did.
         let ticked_by_hand = Account::on(plain, "b676_byhand", false).await;
@@ -675,6 +741,60 @@ async fn a_server_where_no_factor_can_be_set_up_warns_at_startup() {
     assert!(warning.contains("ENCRYPTION_KEY"), "{warning}");
 }
 
+/// The warning at startup names every place a requirement by default goes
+/// unasked: not only `SITE_URL`, but each hosted site whose own domain is not
+/// an address where passkeys work, on a network with no `ENCRYPTION_KEY`
+/// whose own address has them.
+#[test]
+fn the_startup_warning_names_a_site_where_no_factor_can_be_set_up() {
+    use trovato_kernel::middleware::TenantResolution;
+    const NETWORK: &str = "network.b676.invalid";
+    const SITES: &str = "sites.b676.invalid";
+    run_test(async {
+        let url = own_database("b676_sites").await;
+        let network = app_on(url, |config| {
+            config.encryption_key = None;
+            config.runtime.tenant_resolution = TenantResolution::Host;
+            config.runtime.network_host = Some(NETWORK.to_string());
+            config.runtime.base_domain = Some(SITES.to_string());
+            config.site_url = format!("https://{NETWORK}");
+            config.runtime.site_url = format!("https://{NETWORK}");
+        })
+        .await;
+        let unasked = trovato_kernel::services::second_factor::unasked_anywhere(&network.state)
+            .await
+            .unwrap();
+        assert!(
+            unasked.is_empty(),
+            "passkeys work on the network: {unasked:?}"
+        );
+
+        let machine = common::owned_name("b676club").replace('_', "-");
+        trovato_kernel::services::tenant_service::create_site_with_new_owner(
+            &network.db,
+            "Club",
+            &machine,
+            "owner",
+            &format!("owner@{machine}.invalid"),
+            Some(SITES),
+            Some(NETWORK),
+            None,
+        )
+        .await
+        .expect("create site");
+        network
+            .state
+            .tenant_domains()
+            .reload_from_db(&network.db)
+            .await
+            .unwrap();
+        let unasked = trovato_kernel::services::second_factor::unasked_anywhere(&network.state)
+            .await
+            .unwrap();
+        assert_eq!(unasked, vec![machine], "{unasked:?}");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Every way of making a role
 // ---------------------------------------------------------------------------
@@ -703,6 +823,69 @@ fn a_role_made_through_the_api_or_mcp_gets_the_default() {
             required(&app.db, by_api).await,
             "made through the API: {body}"
         );
+        // Deleting it takes the requirement away, which is an administrator's
+        // at the role's form: not a token's, nor a delegated manager's, even
+        // though it came by default and the role grants nothing.
+        let (status, answer) =
+            common::call_tool(app, &raw, "role_delete", json!({ "id": by_api })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        assert!(required(&app.db, by_api).await, "deleted by a token");
+        let (_, cookies) = common::user_holding(
+            app,
+            "b676lesser",
+            &["administer users", "access administration pages"],
+        )
+        .await;
+        let mut lesser = Browser::new(app);
+        lesser.cookies = cookies;
+        let delete = format!("/admin/people/roles/{by_api}/delete");
+        let list = lesser.get("/admin/people/roles").await.html;
+        assert!(!list.contains(&delete), "{list}");
+        let refused = lesser.get(&delete).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.html);
+
+        // The role the service returns says what its row says, made with the
+        // default and given every permission later alike.
+        let roles = app.state.roles();
+        let made = roles
+            .create_with(&common::owned_name("b676same"), false)
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, made.id);
+        let promoted = roles
+            .create_role_requiring(
+                None,
+                &common::owned_name("b676promoted"),
+                false,
+                Some(false),
+            )
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, promoted.id);
+        let promoted = roles
+            .update_with(promoted.id, &promoted.name, Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        for returned in [made, promoted] {
+            let stored = trovato_kernel::models::Role::find_by_id(&app.db, returned.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (
+                    returned.requires_factor(),
+                    returned.second_factor_by_default
+                ),
+                (true, true),
+                "{returned:?}"
+            );
+            assert_eq!(
+                (stored.requires_factor(), stored.second_factor_by_default),
+                (true, true),
+                "{stored:?}"
+            );
+        }
 
         // Over MCP, a write is a proposal; the person who applies it makes it.
         let served = app.serve().await;
