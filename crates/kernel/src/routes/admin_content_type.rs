@@ -22,7 +22,7 @@ use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
 use crate::content::{AddFieldError, CreateContentTypeError, media_field, profile_kind, rich_text};
 use crate::form::{FormElement, ValidationError};
-use crate::search::SearchSwitches;
+use crate::search::{SearchSwitches, weights};
 use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
@@ -34,20 +34,6 @@ use super::helpers::{
     MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
-
-/// Require `administer site`, and refuse every site's host as a missing page:
-/// what is keyed by a type's machine name alone (the search field
-/// configuration and the reindex of a type's items) is the network's, and a
-/// site's own type of the same name would share it.
-async fn require_network_type_admin(
-    state: &AppState,
-    session: &Session,
-) -> Result<crate::models::User, axum::response::Response> {
-    if crate::tenant_scope::site_host_tenant().is_some() {
-        return Err(render_not_found());
-    }
-    require_permission(state, session, "administer site").await
-}
 
 /// Require the permission that administers item types here
 /// ([`type_admin::permission_here`]). A type named in the path that this host
@@ -3833,6 +3819,9 @@ const SEARCH_WEIGHT_FORM_ID: &str = "search_weight_form";
 /// The form id of the confirmation that removes a field's search weight.
 const SEARCH_WEIGHT_DELETE_FORM_ID: &str = "search_weight_delete_form";
 
+/// The form id of the confirmation that goes back to the shipped weights.
+const SEARCH_WEIGHTS_RESTORE_FORM_ID: &str = "search_weights_restore_form";
+
 /// The form id of the "Reindex content" form.
 const SEARCH_REINDEX_FORM_ID: &str = "search_reindex_form";
 
@@ -4049,6 +4038,15 @@ async fn render_search_config(
         }
     };
 
+    let site = crate::tenant_scope::write_tenant();
+    let own_weights = match weights::is_own(state.db(), site, type_name).await {
+        Ok(own) => own,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to look for the site's own search weights");
+            false
+        }
+    };
+
     // Build a map of field_name -> weight for easy template access
     let config_map: std::collections::HashMap<String, char> = search_configs
         .iter()
@@ -4108,6 +4106,7 @@ async fn render_search_config(
     context.insert("content_type", &content_type);
     context.insert("fields", &content_type.fields);
     context.insert("search_configs", &config_map);
+    context.insert("own_weights", &own_weights);
     context.insert("text_fields", &text_fields);
     context.insert("switches_form", &switches_form);
     context.insert("weight_form", &weight_form);
@@ -4219,12 +4218,12 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
 
-    let Some(_content_type) = state.content_types().get(&type_name) else {
+    let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
 
@@ -4238,6 +4237,16 @@ async fn add_search_config(
         errors.push(ValidationError::field(
             "weight",
             "Invalid weight. Must be A, B, C, or D.",
+        ));
+    }
+    if !content_type
+        .fields
+        .iter()
+        .any(|f| f.field_name == field_name)
+    {
+        errors.push(ValidationError::field(
+            "field_name",
+            "This content type has no such field.",
         ));
     }
 
@@ -4269,7 +4278,11 @@ async fn add_search_config(
         .configure_field(&type_name, &field_name, weight)
         .await
     {
-        Ok(_) => {
+        Ok(changed) => {
+            if changed {
+                let details = serde_json::json!({ "field": field_name, "weight": weight });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,
@@ -4294,7 +4307,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4330,6 +4343,25 @@ async fn remove_search_config_form(
     render_admin_template(&state, &viewer, "admin/search-weight-delete.html", context).await
 }
 
+/// Record a change of the site's search weights of `type_name` on its audit log.
+async fn record_weights(
+    state: &AppState,
+    user: &crate::models::User,
+    type_name: &str,
+    details: serde_json::Value,
+) {
+    state
+        .audit_trail()
+        .record(
+            "update",
+            weights::AUDIT_ENTITY,
+            type_name,
+            Some(user.id),
+            details,
+        )
+        .await;
+}
+
 /// Remove a search field configuration.
 ///
 /// POST /admin/structure/types/{type}/search/{field}/delete
@@ -4340,7 +4372,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4369,7 +4401,12 @@ async fn remove_search_config(
         .remove_field_config(&type_name, &field_name)
         .await
     {
-        Ok(_) => {
+        Ok(removed) => {
+            if removed {
+                let details =
+                    serde_json::json!({ "field": field_name, "weight": weights::REMOVED });
+                record_weights(&state, &user, &type_name, details).await;
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 content_type = %type_name,
@@ -4385,7 +4422,132 @@ async fn remove_search_config(
     }
 }
 
-/// Reindex all content of a specific type.
+/// The address of the page that goes back to the shipped weights of
+/// `type_name`.
+fn weights_restore_path(type_name: &str) -> String {
+    format!("/admin/structure/types/{type_name}/search/restore")
+}
+
+/// Ask before going back to the shipped search weights.
+///
+/// GET /admin/structure/types/{type}/search/restore
+async fn restore_search_weights_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+) -> Response {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let Some(content_type) = state.content_types().get(&type_name) else {
+        return render_not_found();
+    };
+    let shipped = match content_type_ops::weights_restored(&state, &type_name).await {
+        Ok(Some(shipped)) => shipped,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the shipped search weights");
+            return render_server_error("Failed to load the search weights.");
+        }
+    };
+    let path = weights_restore_path(&type_name);
+    let form = crate::form::Form::new(SEARCH_WEIGHTS_RESTORE_FORM_ID)
+        .action(path.clone())
+        .element(
+            "op",
+            FormElement::submit("Go back to the shipped weights")
+                .attribute("class", "button--danger")
+                .weight(10),
+        );
+    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let shipped: Vec<serde_json::Value> = shipped
+        .into_iter()
+        .map(|w| {
+            let field = content_type
+                .fields
+                .iter()
+                .find(|f| f.field_name == w.field_name);
+            serde_json::json!({
+                "label": field.map_or(w.field_name.as_str(), |f| f.label.as_str()),
+                "weight": w.weight,
+            })
+        })
+        .collect();
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let mut context = tera::Context::new();
+    context.insert("content_type", &content_type);
+    context.insert("shipped", &shipped);
+    context.insert("form", &form_html);
+    context.insert("path", &path);
+    render_admin_template(
+        &state,
+        &viewer,
+        "admin/search-weights-restore.html",
+        context,
+    )
+    .await
+}
+
+/// Go back to the shipped search weights, through the tool
+/// [`SEARCH_WEIGHTS_RESTORE`](content_type_ops::SEARCH_WEIGHTS_RESTORE).
+///
+/// POST /admin/structure/types/{type}/search/restore
+async fn restore_search_weights_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        SEARCH_WEIGHTS_RESTORE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    match super::web_tool::run(
+        &state,
+        user.id,
+        content_type_ops::SEARCH_WEIGHTS_RESTORE,
+        serde_json::json!({ "content_type": type_name }),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(error @ crate::tools::ToolError::Internal) => {
+            return super::web_tool::failure(&error, "The search weights could not be changed.");
+        }
+        Err(error) => {
+            return super::web_tool::refusal(&error, "You cannot change these search weights.");
+        }
+    }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "This content type has its shipped search weights again.",
+    )
+    .await;
+    Redirect::to(&format!("/admin/structure/types/{type_name}/search")).into_response()
+}
+
+/// Reindex all content of a specific type on the request's site.
 ///
 /// POST /admin/structure/types/{type}/search/reindex
 async fn reindex_content_type(
@@ -4395,7 +4557,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_network_type_admin(&state, &session).await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -4419,7 +4581,7 @@ async fn reindex_content_type(
         return render_not_found();
     };
 
-    match state.search().reindex_bundle(&type_name).await {
+    match state.search().reindex_own_type(&type_name).await {
         Ok(count) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
@@ -4665,6 +4827,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/structure/types/{type}/search/{field}/delete",
             get(remove_search_config_form).post(remove_search_config.erased()),
+        )
+        .route(
+            "/admin/structure/types/{type}/search/restore",
+            get(restore_search_weights_form).post(restore_search_weights_submit),
         )
         .route(
             "/admin/structure/types/{type}/search/reindex",

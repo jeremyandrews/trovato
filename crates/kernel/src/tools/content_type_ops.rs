@@ -3,13 +3,15 @@
 //! The domain has not moved onto the invoker as a whole yet (the domain order
 //! is in `docs/design/tools-coverage.md`). Its tools land here one action at a
 //! time, as each new admin write needs one, so the domain's move later finds
-//! them in one place. Today there are two:
+//! them in one place. Today there are three:
 //!
 //! * `field_access_set`: who may see and who may change each field of a
 //!   content type, the save of the Field access tab
 //!   (`routes::admin_field_access`, B531).
 //! * `content_type_restore`: a type a site changed, put back as the kernel or
 //!   its plugin ships it (`routes::admin_content_type`, BG57 part S5).
+//! * `search_weights_restore`: the search weights a site set for a type, given up
+//!   for the shipped ones (`routes::admin_content_type`, BG57 part S11).
 //!
 //! This file is also the worked example of "Adding an admin write" in
 //! `docs/design/tools-coverage.md`: the tool holds the rules and the write,
@@ -31,6 +33,7 @@ use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::content::profile_kind;
 use crate::models::ItemType;
+use crate::search::{FieldConfig, weights};
 use crate::services::people;
 use crate::services::site_roles::{self, RoleRefused};
 use crate::services::type_admin::{ADMINISTER_SITE, ADMINISTER_SITE_ITEM_TYPES, administered_here};
@@ -43,6 +46,9 @@ pub const FIELD_ACCESS_SET: &str = "field_access_set";
 /// The name of the tool that puts a changed type back as shipped.
 pub const CONTENT_TYPE_RESTORE: &str = "content_type_restore";
 
+/// The name of the tool that goes back to a type's shipped search weights.
+pub const SEARCH_WEIGHTS_RESTORE: &str = "search_weights_restore";
+
 /// The two operations a field limit is about.
 pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 
@@ -50,6 +56,7 @@ pub const OPERATIONS: [&str; 2] = ["view", "edit"];
 pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(field_access_set())?;
     registry.register(content_type_restore())?;
+    registry.register(search_weights_restore())?;
     Ok(())
 }
 
@@ -853,6 +860,123 @@ fn content_type_restore() -> Tool {
             details: serde_json::json!({
                 "content_type": input.content_type,
                 "fields_removed": changes.fields_lost,
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// Going back to the shipped search weights
+// =============================================================================
+
+/// What the `search_weights_restore` tool takes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchWeightsRestoreInput {
+    /// The machine name of the content type.
+    pub content_type: String,
+}
+
+/// What the `search_weights_restore` tool answers.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SearchWeightsRestoreOutput {
+    /// The machine name of the content type.
+    pub content_type: String,
+    /// The weight of each field that has one now, by field.
+    pub weights: std::collections::BTreeMap<String, String>,
+}
+
+/// The weights the request's site has for `type_name` once it gives up its own:
+/// the shipped ones. `None` when it has none of its own to give up.
+///
+/// # Errors
+///
+/// When a statement fails.
+pub async fn weights_restored(
+    state: &AppState,
+    type_name: &str,
+) -> anyhow::Result<Option<Vec<FieldConfig>>> {
+    let site = crate::tenant_scope::write_tenant();
+    if !weights::is_own(state.db(), site, type_name).await? {
+        return Ok(None);
+    }
+    Ok(Some(weights::shipped(state.db(), type_name).await?))
+}
+
+async fn weights_to_restore(
+    ctx: &ToolContext,
+    input: &SearchWeightsRestoreInput,
+) -> Result<Vec<FieldConfig>, ToolError> {
+    let missing = || {
+        ToolError::not_found(format!(
+            "this site has set no search weights for a content type named {}",
+            input.content_type
+        ))
+    };
+    if !administered_here(&ctx.state, &input.content_type).await {
+        return Err(missing());
+    }
+    weights_restored(&ctx.state, &input.content_type)
+        .await
+        .map_err(internal)?
+        .ok_or_else(missing)
+}
+
+fn search_weights_restore() -> Tool {
+    Tool::new(
+        SEARCH_WEIGHTS_RESTORE,
+        "Go back to the shipped search weights",
+        "Give up every search weight this site set or removed for a content type, so that its \
+         fields have the weights the system or a plugin ships again. The site's content of the \
+         type is indexed again at the next cron run.",
+        Effect::Destructive,
+        ADMINISTER_SITE,
+        |ctx: ToolContext, input: SearchWeightsRestoreInput| async move {
+            let shipped = weights_to_restore(&ctx, &input).await?;
+            let site = crate::tenant_scope::write_tenant();
+            weights::restore(ctx.state.db(), site, &input.content_type)
+                .await
+                .map_err(internal)?;
+            ctx.state
+                .audit_trail()
+                .record(
+                    "restore",
+                    weights::AUDIT_ENTITY,
+                    &input.content_type,
+                    Some(ctx.user.id),
+                    serde_json::json!({}),
+                )
+                .await;
+            tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %input.content_type, "search weights put back as shipped");
+            Ok(SearchWeightsRestoreOutput {
+                content_type: input.content_type,
+                weights: shipped
+                    .into_iter()
+                    .map(|w| (w.field_name, w.weight.to_string()))
+                    .collect(),
+            })
+        },
+    )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
+    .with_describe(|ctx: ToolContext, input: SearchWeightsRestoreInput| async move {
+        let shipped = weights_to_restore(&ctx, &input).await?;
+        let weights: Vec<String> = shipped
+            .iter()
+            .map(|w| format!("{} {}", w.field_name, w.weight))
+            .collect();
+        let then = if weights.is_empty() {
+            "no field has a weight of its own".to_string()
+        } else {
+            format!("the weights are {}", weights.join(", "))
+        };
+        Ok(Description {
+            summary: format!(
+                "Give up this site's own search weights of {}: {then}.",
+                input.content_type
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "weights": weights,
             }),
         })
     })

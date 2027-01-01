@@ -656,9 +656,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "lens_config",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V15"),
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -885,9 +885,9 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "search_field_config",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V14"),
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -958,6 +958,26 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "site_item_type",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_lens_config",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_search_field_config",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
@@ -1287,6 +1307,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "audit_log",
     "comment_link_name",
     "site_item_type",
+    "site_lens_config",
+    "site_search_field_config",
     "site_text_format",
     "site_theme_revision",
     "site_theme_live",
@@ -1330,7 +1352,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_tag_index",
     "item_tag_parent",
     "item_unique",
-    "lens_config",
     "locale_string",
     "mail_outbox",
     "message_outbox",
@@ -1355,7 +1376,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "scheduled_timer",
     "search_chunk",
     "search_daily",
-    "search_field_config",
     "search_index_file",
     "search_index_incomplete",
     "search_index_queue",
@@ -1815,13 +1835,15 @@ mod tests {
         // `item_translation` is a view since BG167, and `category_tag_hierarchy`
         // one since BG11 part 13. S4 added `template_origin` (site) and
         // `catalogue_definition` (operator), S5 `catalogue_split` (operator),
-        // S26 `audit_network_actor` and `audit_placing` (operator).
+        // S26 `audit_network_actor` and `audit_placing` (operator), S11
+        // `site_lens_config` and `site_search_field_config` (site), after which
+        // `lens_config` and `search_field_config` are the operator's.
         // `comment_link_name` (BG11 part 10) is a both table, and
         // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`.
         assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 23);
-        assert_eq!(count(TableKind::Operator), 24);
+        assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

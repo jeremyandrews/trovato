@@ -283,6 +283,29 @@ jobs:
         assert!(findings.is_empty(), "{findings:#?}");
     }
 
+    /// `CI_DATABASE_TUNING` gives a job's server settings no real site has, so only
+    /// the jobs that run the integration targets ask for it, where it saves time.
+    #[test]
+    fn only_the_integration_jobs_tune_their_server() {
+        let mut tuned = Vec::new();
+        let workflows = crate::paths::repo_root().join(".github/workflows");
+        for entry in std::fs::read_dir(workflows).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            let mut job = "";
+            for line in text.lines() {
+                let indent = line.len() - line.trim_start().len();
+                let code = code(line);
+                if indent == 2 && code.ends_with(':') {
+                    job = code.trim_end_matches(':');
+                } else if code.starts_with("CI_DATABASE_TUNING") {
+                    tuned.push(job.to_string());
+                }
+            }
+        }
+        tuned.sort();
+        assert_eq!(tuned, ["coverage", "flake-gate", "flake-hunt", "test"]);
+    }
+
     #[test]
     fn a_job_that_makes_its_role_passes() {
         assert_eq!(check_workflow("w", GOOD), Vec::<String>::new());

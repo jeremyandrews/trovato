@@ -2037,8 +2037,10 @@ The layer is `crates/kernel/src/display/`:
   reference look loads its targets a batch per depth; a target shown as its
   linked label is loaded for its title only, and the files of the targets
   drawn through a lens are resolved in one more lookup.
-- `store.rs`: the `lens_config` table and the registry every render reads
-  without a query, reloaded through the `lenses` cache generation; a stored
+- `store.rs`: the tables `lens_config` (what plugins ship) and
+  `site_lens_config` (each site's own, which comes first, BG57 part S11), and
+  the registry every render reads without a query, reloaded through the
+  `lenses` cache generation, for one site when one site's lens changed; a stored
   configuration that no longer parses is left out with an error in the log
   and the type draws its default. A save purges only its own tag.
 - `plugin_output.rs`: the plugin view output cleaner above.
@@ -2086,7 +2088,9 @@ Departures from the text above:
   but not its own record reference template or page builder fields: those
   need the item's own page resolution and gathers, and wait for the shared
   budget, which spreads (B478e) did not add.
-- `lens_config` is not tenant scoped, as `text_format` is not.
+- `lens_config` was not tenant scoped. Since BG57 part S11 it holds what
+  plugins ship, and each site's own lenses are in `site_lens_config`
+  ([hosted-tenancy.md](hosted-tenancy.md), "What S11 built").
 - The byte identity proof is a set of snapshots taken on the old renderer
   before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,
   twelve items of six types, each as an anonymous visitor and as an

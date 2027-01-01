@@ -15,7 +15,6 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for, username};
-use trovato_kernel::cache::generation::{CacheKind, current};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::redis_conn::BoundedRedis;
@@ -144,8 +143,29 @@ fn page_views_open_no_redis_connection_of_their_own() {
     });
 }
 
+/// The bumps of the main site's lenses in Redis with an id after `after`. A lens
+/// is one site's own, so its bump names the site: an entry of the stream beside
+/// the counters.
+async fn lens_bumps(app: &TestApp, after: &str) -> Vec<String> {
+    let mut conn = app.state.redis().bounded_connection().await.unwrap();
+    let entries: Vec<(String, std::collections::HashMap<String, String>)> = redis::cmd("XRANGE")
+        .arg("cache:gen:scoped")
+        .arg(format!("({after}"))
+        .arg("+")
+        .query_async(&mut conn)
+        .await
+        .expect("read the bumps");
+    let main = trovato_kernel::models::tenant::DEFAULT_TENANT_ID.to_string();
+    entries
+        .into_iter()
+        .filter(|(_, bump)| bump.get("k").is_some_and(|k| k == "lenses"))
+        .filter(|(_, bump)| bump.get("t") == Some(&main))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Under concurrent page requests every save's generation bump reaches Redis:
-/// the counter rises by exactly the number of saves. A lens configuration save
+/// as many arrive as there were saves. A lens configuration save
 /// is the save: it bumps `Lenses`, which nothing else in this target does.
 #[test]
 fn every_save_bump_reaches_redis_under_load() {
@@ -161,10 +181,9 @@ fn every_save_bump_reaches_redis_under_load() {
         // Warm the connection and let any bump owed by setup land.
         assert_eq!(get(app, &item, "", "tp11-load").await, StatusCode::OK);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let before = current(app.state.redis(), CacheKind::Lenses)
-            .await
-            .unwrap_or(0);
-        const SAVES: i64 = 60;
+        let earlier = lens_bumps(app, "0-0").await;
+        let before = earlier.last().map_or("0-0", String::as_str);
+        const SAVES: usize = 60;
         let mut set = tokio::task::JoinSet::new();
         for i in 0..100 {
             let item = item.clone();
@@ -194,10 +213,7 @@ fn every_save_bump_reaches_redis_under_load() {
         // The bumps run detached; wait for them to land, up to a bound.
         let mut counted = 0;
         for _ in 0..100 {
-            counted = current(app.state.redis(), CacheKind::Lenses)
-                .await
-                .unwrap_or(0)
-                - before;
+            counted = lens_bumps(app, before).await.len();
             if counted >= SAVES {
                 break;
             }

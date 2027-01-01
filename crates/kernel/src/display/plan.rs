@@ -527,9 +527,18 @@ fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
     }
 }
 
-/// The edge cache tag of a lens configuration.
+/// The edge cache tag of the request's site's lens: each site draws through its
+/// own, so a change of one purges no other site's page.
 pub fn lens_tag(item_type: &str, lens: &str) -> String {
-    format!("lens:{item_type}.{lens}")
+    lens_tag_of(crate::tenant_scope::write_tenant(), item_type, lens)
+}
+
+/// [`lens_tag`] of the site `site`.
+pub(crate) fn lens_tag_of(site: uuid::Uuid, item_type: &str, lens: &str) -> String {
+    match site {
+        crate::models::tenant::DEFAULT_TENANT_ID => format!("lens:{item_type}.{lens}"),
+        site => format!("lens:{site}/{item_type}.{lens}"),
+    }
 }
 
 /// Whether `key` is `<name>_format` for a field `<name>` the item type

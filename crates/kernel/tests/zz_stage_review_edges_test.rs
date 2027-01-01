@@ -1005,10 +1005,7 @@ async fn trovato(database_url: &str, args: &[&str]) -> (Option<i32>, String, Str
 #[test]
 fn the_cli_reads_a_publish_record_after_its_stage_is_deleted() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("b429_stage_cli_gone").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        let db = common::migrated_db::migrated_scratch_db("b429_stage_cli_gone").await;
         let url = db.url();
         let stage = Stage::create(
             db.pool(),

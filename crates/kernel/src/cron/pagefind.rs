@@ -115,10 +115,11 @@ struct AliasRow {
     alias: String,
 }
 
-/// Row type for search field configuration.
+/// A search weight as one site reads it.
 #[derive(sqlx::FromRow)]
 struct FieldConfigRow {
-    bundle: String,
+    tenant_id: Uuid,
+    item_type: String,
     field_name: String,
     weight: String,
 }
@@ -166,7 +167,7 @@ struct IndexedType {
 }
 
 impl IndexedType {
-    /// `row`, with the search weights `configured` for its name.
+    /// `row`, with the search weights `configured` for it on its site.
     fn of(row: TypeFieldsRow, configured: Option<&Vec<(String, f32)>>) -> Self {
         let definitions: Vec<trovato_sdk::types::FieldDefinition> = match row.fields {
             Some(serde_json::Value::Array(defs)) => defs
@@ -189,7 +190,8 @@ impl IndexedType {
                 .get("has_page")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true),
-            result_lens: crate::display::store::resolve(
+            result_lens: crate::display::store::resolve_for(
+                row.tenant_id,
                 &row.item_type,
                 crate::display::lens::SEARCH_RESULT,
                 &definitions,
@@ -568,27 +570,6 @@ async fn indexable_documents_for_boxed(
         .await
         .context("failed to query items for pagefind index")?;
 
-    // Every search field config with its weight, once per build, so the export
-    // indexes the fields the trigger indexes at the weights it gives them.
-    let field_configs = sqlx::query_as::<_, FieldConfigRow>(
-        "SELECT bundle, field_name, weight FROM search_field_config",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    let mut config_map: HashMap<String, Vec<(String, f32)>> = HashMap::new();
-    for row in field_configs {
-        let letter = row.weight.chars().next().unwrap_or('D');
-        config_map
-            .entry(row.bundle)
-            .or_default()
-            .push((row.field_name, pagefind_weight(letter)));
-    }
-
-    // The types of each candidate's site, as that site reads them, once per
-    // build: the fields so every text field is indexed and not only the
-    // configured ones, the switches so a type switched out of search, or its
-    // comments, is left out (`SearchSwitches`, both on unless set to false).
     let site_of: HashMap<Uuid, Uuid> = candidates
         .iter()
         .map(|c| (c.item.id, c.tenant_id))
@@ -596,6 +577,31 @@ async fn indexable_documents_for_boxed(
     let mut sites: Vec<Uuid> = site_of.values().copied().collect();
     sites.sort_unstable();
     sites.dedup();
+    // The search weights of each type, as the candidates' sites read them, once per
+    // build, so the export indexes the fields the trigger indexes at the weights
+    // it gives them.
+    let field_configs = sqlx::query_as::<_, FieldConfigRow>(
+        "SELECT s.id AS tenant_id, t.type AS item_type, w.field_name, w.weight \
+         FROM unnest($1::uuid[]) AS s(id) \
+         CROSS JOIN LATERAL item_types_of(s.id) t \
+         CROSS JOIN LATERAL search_weights_of(s.id, t.type) w",
+    )
+    .bind(&sites)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut config_map: HashMap<(Uuid, String), Vec<(String, f32)>> = HashMap::new();
+    for row in field_configs {
+        let letter = row.weight.chars().next().unwrap_or('D');
+        config_map
+            .entry((row.tenant_id, row.item_type))
+            .or_default()
+            .push((row.field_name, pagefind_weight(letter)));
+    }
+    // The types of each candidate's site, as that site reads them, once per
+    // build: the fields so every text field is indexed and not only the
+    // configured ones, the switches so a type switched out of search, or its
+    // comments, is left out (`SearchSwitches`, both on unless set to false).
     let mut types: HashMap<(Uuid, String), IndexedType> = HashMap::new();
     for row in sqlx::query_as::<_, TypeFieldsRow>(
         "SELECT s.id AS tenant_id, t.type, t.label, t.settings -> 'fields' AS fields, t.settings \
@@ -606,7 +612,7 @@ async fn indexable_documents_for_boxed(
     .await
     .context("failed to read content types for pagefind index")?
     {
-        let configured = config_map.get(&row.item_type);
+        let configured = config_map.get(&(row.tenant_id, row.item_type.clone()));
         types.insert(
             (row.tenant_id, row.item_type.clone()),
             IndexedType::of(row, configured),

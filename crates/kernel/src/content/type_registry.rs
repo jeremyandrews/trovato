@@ -1892,7 +1892,7 @@ impl ContentTypeRegistry {
     ///
     /// Returns whether a `List` field's labels changed for a key it already
     /// had or lost a key, the change that leaves stored search text stale:
-    /// the caller reindexes the type ([`crate::search::SearchService::reindex_bundle`]).
+    /// the caller reindexes the type ([`crate::search::SearchService::reindex_own_type`]).
     pub async fn edit_field(
         &self,
         type_name: &str,

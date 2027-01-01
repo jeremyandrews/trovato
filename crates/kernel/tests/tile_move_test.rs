@@ -18,14 +18,12 @@
 mod common;
 mod upgrade_notes;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::migrate::Migrator;
 use trovato_kernel::config::Config;
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml::{
@@ -50,48 +48,11 @@ const LIVE: Uuid = Uuid::from_u128(0x0193_a5a0_0000_7000_8000_0000_0000_0001);
 // The databases
 // ---------------------------------------------------------------------------
 
-fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
-}
-
-/// The versions of the move's migration files, in order.
-fn move_versions() -> Vec<i64> {
-    let mut versions: Vec<i64> = std::fs::read_dir(migrations_dir())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(MOVE))
-        .map(|name| name.split('_').next().unwrap().parse().unwrap())
-        .collect();
-    versions.sort_unstable();
-    versions
-}
-
-/// The kernel's migrations before `version`, or all of them.
-async fn migrations_before(version: Option<i64>) -> Migrator {
-    let mut migrator = Migrator::new(migrations_dir().as_path()).await.unwrap();
-    if let Some(version) = version {
-        migrator.migrations = Cow::Owned(
-            migrator
-                .migrations
-                .iter()
-                .filter(|m| m.version < version)
-                .cloned()
-                .collect(),
-        );
-    }
-    migrator
-}
-
 /// A database as the release before the move left it, with no tile.
 async fn before_the_move(label: &str) -> ScratchDb {
     trovato_test_utils::env::load_dotenv();
     log();
-    let db = ScratchDb::create(label).await;
-    migrations_before(move_versions().first().copied())
-        .await
-        .run(db.pool())
-        .await
-        .unwrap();
+    let db = common::migrated_db::scratch_db_migrated_before(label, MOVE).await;
     // The menu tiles the network's site is made with: a test stores its own.
     sqlx::query("DELETE FROM tile")
         .execute(db.pool())

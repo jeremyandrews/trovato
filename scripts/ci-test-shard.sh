@@ -334,6 +334,11 @@ TEST_TIMINGS_FILE="${TEST_TIMINGS_FILE:-}"
 # sees. Pinned, a local run of this script is the run CI does.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 
+# CI sets RUST_BACKTRACE=1, which a panic's backtrace needs and this keeps. It
+# also makes every `anyhow` error walk the stack as it is made, the many that
+# are expected and handled included: a fifth of an app start's CPU (B686).
+export RUST_LIB_BACKTRACE="${RUST_LIB_BACKTRACE:-0}"
+
 # Each test's own time, so the 30 s budget applies to a test and not to the
 # target it sits in: a target of many quick tests is not over budget for being
 # long, and a slow test is named. libtest prints it with `--report-time`, which

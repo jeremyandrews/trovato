@@ -13,7 +13,8 @@
 //! reaches neither the network nor another site.
 //!
 //! [`TemplateKind::ItemType`] is an item type the main site wrote, which
-//! `item_type.template` marks. The copy is the whole definition, and lets the
+//! `item_type.template` marks. The copy is the whole definition, with the search
+//! weights and the lenses the main site has of its own for it, and lets the
 //! site's `system` role create items of it. A name the site has already keeps
 //! the site's own type. The types the kernel and the plugins ship are no
 //! templates: every site has them.
@@ -35,8 +36,10 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::display::store;
 use crate::models::ItemType;
 use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
+use crate::search::weights;
 use crate::services::audit::AuditTrail;
 use crate::services::role::{record_grants, record_role};
 use crate::services::site_roles::{self, IMPLICIT_ROLES};
@@ -297,18 +300,44 @@ async fn of_the_sites_fields<'a>(
         .collect())
 }
 
+/// What came to a site with an item type for searching and drawing its items.
+#[derive(Debug, Default)]
+struct Drawn {
+    /// Whether the site's search weights are others now.
+    weights: bool,
+    /// The lenses that are others now.
+    lenses: Vec<String>,
+}
+
+impl Drawn {
+    /// Say it in the `details` of the event of the item type's copy.
+    fn tell(self, details: &mut serde_json::Value) {
+        if self.weights {
+            details["search_weights"] = true.into();
+        }
+        if !self.lenses.is_empty() {
+            details["lenses"] = self.lenses.into();
+        }
+    }
+}
+
 /// Give the site `tenant` its own copy of the item type `template`, record its
 /// origin and let the site's `system` role create items of it, on `conn`.
-/// `false`, writing nothing, when the site has a type of the name of its own.
+/// `None`, writing nothing, when the site has a type of the name of its own.
 async fn copy_item_type_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     template: &ItemType,
-) -> Result<bool> {
+) -> Result<Option<Drawn>> {
     let name = template.type_name.as_str();
     if !ItemType::copy_to_site_in(conn, tenant, name).await? {
-        return Ok(false);
+        return Ok(None);
     }
+    // What the main site set for searching and drawing its items comes along.
+    let drawn = Drawn {
+        weights: weights::copy_from_main_in(conn, &[tenant], name).await?,
+        lenses: store::copy_from_main_in(conn, &[tenant], name).await?,
+    };
     record_origin_in(
         conn,
         tenant,
@@ -332,12 +361,12 @@ async fn copy_item_type_in(
         .await
         .context("failed to let the site create items of its type")?;
     }
-    Ok(true)
+    Ok(Some(drawn))
 }
 
 /// Give the site `tenant` the comment type `template` names for its comments,
 /// unless the site has it, on `conn`: a content type names a comment type of its
-/// own site. The name of the one that was copied.
+/// own site. The name of the one that was copied, and what came with it.
 ///
 /// # Errors
 ///
@@ -347,7 +376,7 @@ async fn copy_comment_type_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     template: &ItemType,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, Drawn)>> {
     let named = crate::content::comment_fields::type_of(Some(&template.settings));
     let comments = |t: &ItemType| t.kind == crate::content::kind::COMMENT_KIND;
     // A network may have a type of its own of the name the kernel's comment type
@@ -375,8 +404,8 @@ async fn copy_comment_type_in(
             template.type_name
         );
     };
-    copy_item_type_in(conn, tenant, &row.item_type).await?;
-    Ok(Some(named.to_string()))
+    let drawn = copy_item_type_in(conn, tenant, &row.item_type).await?;
+    Ok(drawn.map(|drawn| (named.to_string(), drawn)))
 }
 
 /// Copy every template into the new site `tenant`, on its creation's own
@@ -419,7 +448,7 @@ pub async fn copy_into_new_site_in(
             }
             TemplateKind::ItemType => {
                 for template in ItemType::templates_in(conn).await? {
-                    if copy_item_type_in(conn, tenant, &template).await? {
+                    if copy_item_type_in(conn, tenant, &template).await?.is_some() {
                         copied.push(template.type_name);
                     }
                 }
@@ -449,7 +478,8 @@ pub enum Adopted {
 /// template `id` of `kind`. A site that has a definition of that name keeps
 /// it as it is, unless `replace`: then it is given the template's
 /// permissions, those it lacks added and those the template lacks taken
-/// away, or the item type's whole definition (its items keep what they hold).
+/// away, or the item type's whole definition with its search weights and lenses
+/// (its items keep what they hold).
 /// The copy records its origin. A role adopted or replaced writes the
 /// events every change of a site's role writes, and every server drops what
 /// it cached of the site's permissions.
@@ -493,6 +523,7 @@ async fn adopt_item_type(
         .execute(&mut *tx)
         .await
         .context("failed to wait for the item types")?;
+    // Before it touches a row of the site.
     ItemType::wait_for_site_deletions(&mut tx).await?;
     // Held, so that the copy is of the template as it is when this commits.
     let template = match ItemType::hold_shared(&mut tx, name).await? {
@@ -505,24 +536,36 @@ async fn adopt_item_type(
     // Only where the site takes the template's settings: one that keeps its own
     // type keeps the comment type that names.
     let takes = replace || ItemType::find_own(&mut *tx, tenant, name).await?.is_none();
-    if takes {
-        copy_comment_type_in(&mut tx, tenant, &template).await?;
-    }
-    let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
+    let comments = match takes {
+        true => copy_comment_type_in(&mut tx, tenant, &template).await?,
+        false => None,
+    };
+    let drawn;
+    let done = if let Some(copied) = copy_item_type_in(&mut tx, tenant, &template).await? {
+        drawn = copied;
         Adopted::Copied { holds: fields }
     } else {
         let own = ItemType::find_own(&mut *tx, tenant, name)
             .await?
             .context("the site's item type went away meanwhile")?;
-        if !replace || own.same_definition(&template) {
+        if !replace {
+            return Ok(Adopted::Unchanged);
+        }
+        drawn = Drawn {
+            weights: weights::follow_main_in(&mut tx, tenant, name).await?,
+            lenses: store::follow_main_in(&mut tx, tenant, name).await?,
+        };
+        if !drawn.weights && drawn.lenses.is_empty() && own.same_definition(&template) {
             return Ok(Adopted::Unchanged);
         }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.
         if !own.indexed_as(&template) {
-            crate::search::reindex_type_in(&mut tx, Some(tenant), name).await?;
+            crate::search::reindex_type_in(&mut tx, tenant, name).await?;
             reindexed = true;
+        } else if drawn.weights {
+            weights::changed_in(&mut tx, tenant, name).await?;
         }
         record_origin_in(
             &mut tx,
@@ -547,19 +590,29 @@ async fn adopt_item_type(
         crate::cache::generation::CacheKind::ContentTypes,
         tenant,
     );
+    crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Lenses, tenant);
+    store::purge_lenses(tenant, name, &drawn.lenses);
     if reindexed {
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        crate::search::reindexed(tenant);
     }
     site_roles::roles_changed(tenant);
-    let (action, details) = match &done {
+    let (action, mut details) = match &done {
         Adopted::Replaced { added, removed } => (
             "update",
             serde_json::json!({ "name": name, "added": added, "removed": removed }),
         ),
         _ => ("create", serde_json::json!({ "name": name })),
     };
-    AuditTrail::offline(pool.clone())
-        .await
+    drawn.tell(&mut details);
+    let audit = AuditTrail::offline(pool.clone()).await;
+    if let Some((comments, drawn)) = comments {
+        let mut details = serde_json::json!({ "name": &comments });
+        drawn.tell(&mut details);
+        audit
+            .record_on(tenant, "create", "item_type", &comments, None, details)
+            .await;
+    }
+    audit
         .record_on(tenant, action, "item_type", name, None, details)
         .await;
     Ok(done)
@@ -588,10 +641,24 @@ pub async fn written_by_a_site(pool: &PgPool, name: &str) -> Result<bool> {
     .context("failed to look for a site's own item type")
 }
 
+/// Give every site that has no type of the name of `template` its own copy of it, with the
+/// search weights and lenses the main site set for it, on `conn`. The sites given one.
+async fn give_item_type_in(
+    conn: &mut sqlx::PgConnection,
+    template: &ItemType,
+) -> Result<Vec<Uuid>> {
+    let given =
+        crate::services::catalogue_split::copy_to_sites(&mut *conn, template, false).await?;
+    weights::copy_from_main_in(&mut *conn, &given, &template.type_name).await?;
+    store::copy_from_main_in(&mut *conn, &given, &template.type_name).await?;
+    Ok(given)
+}
+
 /// Give every site that has no type of the name its own copy of each template
 /// in `names`, as [`adopt`] gives one site one: what a network group type is
 /// made of, which every site sees until group types are each site's own (part
-/// S10). A name that is no template is passed over. How many copies were made.
+/// S10). Before each goes the comment type it names. A name that is no template is passed
+/// over. How many copies were made, of comment types too.
 ///
 /// # Errors
 ///
@@ -617,12 +684,9 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
             && comments.template
             && comments.item_type.kind == crate::content::kind::COMMENT_KIND
         {
-            crate::services::catalogue_split::copy_to_sites(&mut tx, &comments.item_type, false)
-                .await?;
+            copies += give_item_type_in(&mut tx, &comments.item_type).await?.len() as u64;
         }
-        let given =
-            crate::services::catalogue_split::copy_to_sites(&mut tx, &template.item_type, false)
-                .await?;
+        let given = give_item_type_in(&mut tx, &template.item_type).await?;
         copies += given.len() as u64;
         // Only where a copy was made now: another site's owner may have taken
         // the grant for the site's own type back. Each role is locked as it is
@@ -643,6 +707,9 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         .context("failed to let the sites create items of their type")?;
     }
     tx.commit().await?;
+    if copies > 0 {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Lenses);
+    }
     Ok(copies)
 }
 
