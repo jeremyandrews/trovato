@@ -31,7 +31,7 @@ binaries (336 in `trovato-kernel`, plus `search-index` and
 | WASM compilation cache for tests | Measured, saved nothing a run can see. Reverted. |
 | Integration targets under nextest | Not tried, see "Cuts not made". |
 | Fewer test binaries | Not tried: it is the largest remaining sink (see "What is left"). |
-| Template database | Not needed: migrations are not a measurable share. |
+| Template database | Not needed then: migrations were not a measurable share. Shipped since (B686, "What B686 changed"). |
 
 ## Baseline
 
@@ -285,7 +285,9 @@ now 61 percent of the cycle.
   `Cargo.toml`, which the task leaves to another run.
 - **A migrated template database.** Migrations are checked once per binary and
   the check is about 0.03 s of the app start, so they cannot be 5 percent of
-  anything.
+  anything. (True of the shared database. Not of the scratch databases: by
+  2026-12-31 some fifty targets applied every migration to an empty one, many
+  once for each test. See "What B686 changed".)
 
 ## Failures that depend on how the suite is run
 
