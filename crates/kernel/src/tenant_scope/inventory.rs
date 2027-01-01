@@ -1848,10 +1848,11 @@ mod tests {
         // `comment_link_name` (BG11 part 10) is a both table, and
         // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`. S8 made `category` a site table: every site has
-        // its own.
-        assert_eq!(count(TableKind::Site), 91);
-        assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 26);
+        // its own. S7 added `site_gather_query` (site), after which `gather_query`
+        // is the operator's.
+        assert_eq!(count(TableKind::Site), 92);
+        assert_eq!(count(TableKind::Both), 21);
+        assert_eq!(count(TableKind::Operator), 27);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }
