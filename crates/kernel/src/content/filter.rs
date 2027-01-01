@@ -2570,6 +2570,116 @@ mod policy_tests {
             }
         }
     }
+
+    // SECURITY REGRESSION TEST: RUSTSEC-2026-0756 (denial of service). ammonia
+    // before 4.2.9 panicked on CSS nested past its parser's limit, wherever
+    // `style` is kept with `filter_style_properties`: here, `full_html` and every
+    // other format of its kind. The property has to be one the policy keeps, or
+    // its value is never parsed.
+    #[test]
+    fn no_policy_panics_on_deeply_nested_css() {
+        // 4.2.7 panicked from 76 levels down.
+        let nested = |depth: usize| {
+            format!(
+                r#"<p style="color: red; width: {}1px{}">text</p>"#,
+                "calc(".repeat(depth),
+                ")".repeat(depth)
+            )
+        };
+
+        type Clean = Box<dyn Fn(&str) -> String>;
+        let mut cleaners: Vec<(String, Clean)> = [
+            Policy::Basic,
+            Policy::FilteredHtml,
+            Policy::TrustedHtml,
+            Policy::PageBuilder,
+            Policy::Markdown,
+            Policy::Display,
+            Policy::Spread,
+        ]
+        .into_iter()
+        .map(|policy| {
+            let clean: Clean = Box::new(move |s: &str| FilterPipeline::sanitize(policy, s));
+            (format!("{policy:?}"), clean)
+        })
+        .collect();
+        // Each built-in format as an item's text goes through it, and a format
+        // of the network's own with the trusted filter, which cleans as
+        // `full_html` does whatever it is named.
+        let mut formats = super::super::text_format::built_in();
+        let own = super::super::text_format::TextFormat {
+            format: "legacy_html".to_string(),
+            name: "Legacy HTML".to_string(),
+            ..formats
+                .iter()
+                .find(|f| f.format == "full_html")
+                .unwrap()
+                .clone()
+        };
+        let own_pipeline = own.pipeline();
+        formats.push(own);
+        for format in formats {
+            let pipeline = format.pipeline();
+            cleaners.push((
+                format!("format {}", format.format),
+                Box::new(move |s: &str| pipeline.process(s)),
+            ));
+        }
+        // A stored format that asks for `style`, which is never kept.
+        let configured = ConfiguredHtmlFilter::new(
+            &["p".to_string()],
+            &[("p".to_string(), vec!["style".to_string()])].into(),
+        );
+        cleaners.push((
+            "configured".to_string(),
+            Box::new(move |s: &str| configured.process(s)),
+        ));
+        cleaners.push(("strip_html".to_string(), Box::new(strip_html)));
+        cleaners.push((
+            "block_types".to_string(),
+            Box::new(crate::content::block_types::sanitize_html),
+        ));
+        cleaners.push((
+            "plugin form markup".to_string(),
+            Box::new(|s: &str| {
+                let mut html = s.to_string();
+                crate::form::clean_markup(&mut html);
+                html
+            }),
+        ));
+        // ammonia itself, so the payload is known to reach the flaw.
+        cleaners.push((
+            "ammonia".to_string(),
+            Box::new(|s: &str| {
+                let mut builder = ammonia::Builder::default();
+                builder
+                    .add_generic_attributes(["style"])
+                    .filter_style_properties(["width"].into());
+                builder.clean(s).to_string()
+            }),
+        ));
+
+        // Every cleaner runs before the verdict, so a failure names them all.
+        let mut panicked = Vec::new();
+        for (name, clean) in &cleaners {
+            for depth in [100, 1000] {
+                let html = nested(depth);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clean(&html))) {
+                    Ok(out) => assert!(out.contains("text"), "{name} lost the text: {out}"),
+                    Err(_) => panicked.push(format!("{name} at {depth}")),
+                }
+            }
+        }
+        assert!(panicked.is_empty(), "panicked: {panicked:?}");
+
+        // Both do parse this property: a shallow value is kept.
+        for shallow in [
+            FilterPipeline::sanitize(Policy::TrustedHtml, &nested(2)),
+            own_pipeline.process(&nested(2)),
+        ] {
+            assert!(shallow.contains("width:calc(calc(1px))"), "{shallow}");
+        }
+    }
 }
 
 #[cfg(test)]

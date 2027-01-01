@@ -286,6 +286,10 @@ pub async fn wait_for_key(conn: &mut sqlx::PgConnection, key: i64) {
 /// [`wait_for_key`], for the transaction open on `conn`: its end gives the
 /// lock back.
 ///
+/// Not for a lock held while an index is built with `CREATE INDEX
+/// CONCURRENTLY`: a build that meets the snapshot of one ask waits for the end
+/// of the transaction the ask was in, long after the snapshot is gone (B575cs).
+///
 /// # Panics
 ///
 /// When the database cannot be asked.
@@ -1807,8 +1811,8 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
     let db = app.db.clone();
     let handle = shared_runtime_handle();
 
-    // One at a time in this process: every caller that waits below holds a
-    // connection of the pool, and the migration needs one more of the same pool.
+    // One at a time in this process: every caller that waits below has a
+    // connection beyond the pool's, so a process opens one and not one a test.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME
         .lock()
@@ -1816,14 +1820,24 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
 
     std::thread::spawn(move || {
         handle.block_on(async move {
-            // Held for the length of the transaction; the migration runs on its
-            // own connection meanwhile, and any concurrent caller waits here.
-            let mut guard = db.begin().await.expect("begin migration lock");
-            wait_for_key_in(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
+            // The migration runs on a connection of its own meanwhile, and any
+            // concurrent caller waits here. Detached, so that a panic below
+            // closes the session and with it gives the lock back.
+            let mut guard = db
+                .acquire()
+                .await
+                .expect("a connection for the migration lock")
+                .detach();
+            wait_for_key(&mut guard, TRANSLATION_MIGRATION_LOCK).await;
             let result =
                 trovato_kernel::plugin::migration::run_plugin_migrations(&db, plugin, &info, &dir)
                     .await;
-            guard.commit().await.expect("release migration lock");
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(TRANSLATION_MIGRATION_LOCK)
+                .execute(&mut guard)
+                .await
+                .expect("release the migration lock");
+            let _ = sqlx::Connection::close(guard).await;
             result.expect("run the plugin migrations");
         });
     })

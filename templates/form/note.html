@@ -1,0 +1,2 @@
+{#- What a field says besides its help text (FormElement::note), under the id its input is described by. -#}
+{%- if element.note.text %}<p id="{{ element.note.id }}" class="form-item__description">{{ t(s=element.note.text) }}</p>{% endif -%}
