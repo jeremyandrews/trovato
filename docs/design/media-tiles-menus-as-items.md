@@ -1661,8 +1661,8 @@ store), BG11u (stages for non content kinds).
    the first page. The rows' items follow by primary key, then the files a
    grid pictures or the authors a table names. Search's own statements ask
    for content by kind, so the vector of kind 5 changes no search result. Its
-   postings are in `idx_item_listed_search` too, which keeps every kind but
-   translations, so a public search for a word many media hold reads their
+   postings are in `idx_item_words` too, which keeps every kind but
+   translations and comments, so a public search for a word many media hold reads their
    postings before its kind test drops them; BG15i, which first reads the
    words, weighs that against the statements that list every kind.
    Scope: `GET /admin/content/media` and `GET /media`; `/admin/media` 301;

@@ -104,6 +104,12 @@ pub(crate) fn id_list(ids: &[Uuid]) -> String {
     list(ids)
 }
 
+/// `text` as a SQL literal, escaped by the query builder, for a statement whose
+/// placeholders are numbered already.
+pub(crate) fn text_literal(text: &str) -> String {
+    render("$1", vec![text.into()])
+}
+
 /// The Live stage's id as a SQL literal.
 pub(super) fn live_stage() -> String {
     render("$1", vec![crate::models::stage::LIVE_STAGE_ID.into()])

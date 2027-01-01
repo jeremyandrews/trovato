@@ -12089,8 +12089,16 @@ msgstr ""
 msgid "Your search has no word that can be searched for: every word was too short or too common, or punctuation."
 msgstr ""
 
+#: templates/search.html:34
+msgid "Your search has too many words, so nothing was searched. A search can hold at most {max} different words or phrases."
+msgstr ""
+
 #: templates/search.html:31
 msgid "Your search is too long. Searches can be at most {max} bytes."
+msgstr ""
+
+#: templates/search.html:36
+msgid "Your search took too long and was stopped. Try fewer or less common words."
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:70

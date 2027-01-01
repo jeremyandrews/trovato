@@ -30,6 +30,11 @@
         {% if query_too_long %}
             <p class="search-too-short messages error" role="alert">{{ t(s="Your search is too long. Searches can be at most {max} bytes.", max=max_query_length) }}</p>
         {% endif %}
+        {% if too_many_words %}
+            <p class="search-too-short messages error" role="alert">{{ t(s="Your search has too many words, so nothing was searched. A search can hold at most {max} different words or phrases.", max=max_words) }}</p>
+        {% elif took_too_long %}
+            <p class="search-too-short messages error" role="alert">{{ t(s="Your search took too long and was stopped. Try fewer or less common words.") }}</p>
+        {% endif %}
 
         {% if query %}
         {# B257: the filter and the sort, a plain GET form back to /search. The
@@ -62,7 +67,7 @@
         </form>
         {% endif %}
 
-        {% if query %}
+        {% if query and not too_many_words and not took_too_long %}
             {% if not no_terms %}
             <p class="search-summary" aria-live="polite">{{ t(s="Found {count} result for “{query}”", plural="Found {count} results for “{query}”", count=total, query=query) }}</p>
             {% endif %}

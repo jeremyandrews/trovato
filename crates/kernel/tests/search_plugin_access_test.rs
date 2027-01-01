@@ -316,6 +316,17 @@ fn a_plugin_deny_takes_the_item_out_of_the_page_and_the_total() {
         assert_eq!(ids, BTreeSet::from([fast_path, granted]));
         assert_eq!(total, 2, "the denied draft is not counted");
         assert_eq!(kept, ids, "the page check drops nothing");
+
+        // Nor is it found by what is said on it.
+        let said = marker();
+        for host in [denied, fast_path, granted] {
+            let seed = common::comments::Seed::new(host, Uuid::nil(), &said);
+            seed.store(&app.db).await;
+        }
+        let (ids, total, kept) = search(&ctx, &said).await;
+        assert_eq!(ids, BTreeSet::from([fast_path, granted]));
+        assert_eq!(total, 2, "the denied draft is not counted");
+        assert_eq!(kept, ids, "the page check drops nothing");
     });
 }
 
