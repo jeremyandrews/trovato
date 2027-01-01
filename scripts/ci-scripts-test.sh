@@ -18,7 +18,8 @@
 # (scripts/ci-check-docker-recipe.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
-# (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
+# (scripts/ci-check-no-gha-cache-to.sh), the pinned actions check
+# (scripts/ci-check-pinned-actions.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
 # run as its binary), the image contents check
 # (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
@@ -1899,6 +1900,141 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── ci-check-pinned-actions.sh (B681) ────────────────────────────────────────
+
+actions() { # actions <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/wf"
+}
+sha=11d5960a326750d5838078e36cf38b85af677262
+packages="permissions:
+  packages: write"
+steps="jobs:
+  a:
+    steps:"
+expect "actions: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-pinned-actions.sh"
+for workflow in docker-publish ci-image-mirror advisory-pin-bump refresh-weights; do
+  sed -E 's/^( *(- )?uses: [^ @]+@)[0-9a-f]{40}.*/\1v4/' "$ROOT/.github/workflows/$workflow.yml" > "$WORK/$workflow.yml"
+  expect "actions: $workflow.yml with movable references fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/$workflow.yml"
+done
+expect "actions: a pinned action in a writing workflow passes" 0 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0"
+expect "actions: a tag in a writing workflow fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0
+      - name: Log in
+        uses: docker/login-action@v3"
+if grep -qF "w.yml:8: docker/login-action@v3 is not pinned" "$WORK/out"; then pass "actions: and the file and line are named"; else fail "actions: and the file and line are named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: a tag in a read only workflow passes" 0 actions "permissions:
+  contents: read
+  packages: read
+  issues: write
+$steps
+      - uses: actions/checkout@v4"
+for grant in "contents: write" "id-token: write" "\"packages\": \"write\""; do
+  expect "actions: a job that grants $grant fails on a tag in another job" 1 actions "$steps
+      - uses: actions/checkout@v4
+  b:
+    permissions:
+      $grant"
+done
+expect "actions: a grant in an inline mapping counts" 1 actions "permissions: { issues: read, contents: write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: write-all counts" 1 actions "permissions: write-all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant in a comment does not count" 0 actions "permissions:
+  contents: read # never contents: write
+  # packages: write
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a minted app token counts" 1 actions "$steps
+      - uses: actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+expect "actions: a short SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@11d5960"
+expect "actions: a branch whose name holds a SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@v$sha"
+expect "actions: no reference at all fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout"
+expect "actions: a value on the next line fails" 1 actions "$packages
+$steps
+      - uses: >-
+          actions/checkout@$sha"
+expect "actions: a quoted tag in an inline step fails" 1 actions "$packages
+$steps [{ name: x, \"uses\": 'actions/checkout@v4' }]"
+expect "actions: a quoted SHA passes" 0 actions "$packages
+$steps
+      - uses: \"actions/checkout@$sha\""
+expect "actions: a local action and a local workflow pass" 0 actions "$packages
+jobs:
+  a:
+    uses: ./.github/workflows/infrastructure.yml
+  b:
+    steps:
+      - uses: ./.github/actions/x"
+expect "actions: a reusable workflow at a branch fails" 1 actions "$packages
+jobs:
+  a:
+    uses: owner/repo/.github/workflows/x.yml@main"
+expect "actions: a docker image by tag fails" 1 actions "$packages
+$steps
+      - uses: docker://alpine:3"
+expect "actions: a docker image by digest passes" 0 actions "$packages
+$steps
+      - uses: docker://alpine:3@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+expect "actions: a # inside a quoted name hides no step" 1 actions "$packages
+$steps
+      - { name: \"Build #1\", uses: actions/checkout@v4 }"
+expect "actions: a # inside a quoted name hides no grant" 1 actions "jobs:
+  a: { name: \"Build #1\", permissions: { issues: read, contents: write }, steps: [{ uses: actions/checkout@v4 }] }"
+expect "actions: a minting action named on the next line counts" 1 actions "permissions:
+  contents: read
+$steps
+      - uses:
+          actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+if grep -qF "w.yml:8: actions/checkout@v5 is not pinned" "$WORK/out"; then pass "actions: and the tag after it is named"; else fail "actions: and the tag after it is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: an action of another name given an app's private key counts" 1 actions "$steps
+      - uses: owner/mint@$sha
+        with:
+          private-key: \${{ secrets.K }}
+      - uses: actions/checkout@v5"
+expect "actions: a script that mints an app token counts" 1 actions "$steps
+      - uses: actions/checkout@v5
+      - run: |
+          curl -X POST https://api.github.com/app/installations/\$ID/access_tokens"
+expect "actions: a script that prints a grant makes no writer" 0 actions "permissions:
+  contents: read
+$steps
+      - uses: actions/checkout@v4
+      - run: echo 'contents: write'
+      - run: |
+          permissions:
+            contents: write
+      - run: echo 'permissions: write-all'"
+expect "actions: an input named like a grant makes no writer" 0 actions "$steps
+      - uses: actions/checkout@v4
+        with:
+          contents: write"
+expect "actions: a grant over several lines of a mapping counts" 1 actions "permissions: {
+  issues: read,
+  contents:
+    write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant by alias counts" 1 actions "env: &all
+  contents: write
+permissions: *all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a missing file fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/no-such.yml"
 }
 
 recipe_cases() {
@@ -5027,6 +5163,35 @@ printf 'security-audit: could not fetch https://github.com/rustsec/advisory-db.g
 expect "issue: findings of a broken audit" 0 sai findings "$WORK/audit-broken.log"
 has "issue: a broken audit is not reported as a vulnerability" "$WORK/out" "**The audit failed without reporting a vulnerability.** It did not run to"
 if grep -q "vulnerable dependency finding" "$WORK/out"; then fail "issue: and claims no vulnerable dependency"; else pass "issue: and claims no vulnerable dependency"; fi
+
+# What cargo-audit 0.23.0 prints for an advisory in a format it does not know.
+printf 'error: error loading advisory database: parse error: error parsing crates/x/RUSTSEC-2027-0001.md\nunsupported CVSS version: 5.0\n' > "$WORK/audit-unreadable.log"
+expect "issue: a database cargo-audit cannot read is recognised" 0 sai unreadable "$WORK/audit-unreadable.log"
+if grep -q "move that pin" "$WORK/out"; then pass "issue: and the message says to move the pin"; else fail "issue: and the message says to move the pin"; fi
+expect "issue: a finding is not an unreadable database" 1 sai unreadable "$WORK/audit-raw.log"
+expect "issue: nor is a database that could not be fetched" 1 sai unreadable "$WORK/audit-broken.log"
+
+# The pin bump's own step, as the workflow has it, against a stand-in audit: an
+# unreadable database is a failing audit even when cargo-audit exits 0.
+mkdir -p "$WORK/bump/scripts"
+awk '/^ +- name: /{on = ($0 ~ /name: Move the pin and audit against it$/); body = 0; next}
+  on && body { print substr($0, 11) }
+  on && /^ +run: \|$/ { body = 1 }' "$ROOT/.github/workflows/advisory-pin-bump.yml" > "$WORK/bump/step.sh"
+cp "$ROOT/scripts/security-audit-issue.sh" "$WORK/bump/scripts/"
+printf '#!/bin/sh\n' > "$WORK/bump/scripts/advisory-pin-set.sh"
+printf '#!/bin/sh\ncat "$AUDIT_LOG"\nexit "$AUDIT_EXIT"\n' > "$WORK/bump/scripts/security-audit.sh"
+chmod +x "$WORK/bump/scripts/"*.sh
+bump() { # bump <audit log> <audit exit code>: the step, its outputs in $WORK/bump/output
+  : > "$WORK/bump/output"
+  (cd "$WORK/bump" && AUDIT_LOG="$1" AUDIT_EXIT="$2" HEAD_SHA=x GITHUB_OUTPUT="$WORK/bump/output" bash -e step.sh)
+}
+expect "pin bump: the step runs on an unreadable database" 0 bump "$WORK/audit-unreadable.log" 0
+has "pin bump: it fails the audit whatever cargo-audit exited with" "$WORK/bump/output" "status=1"
+if grep -q "^::error file=.github/workflows/advisory-pin-bump.yml::.*move that pin" "$WORK/out"; then pass "pin bump: and the run says to move the pin"; else fail "pin bump: and the run says to move the pin"; sed 's/^/     /' "$WORK/out"; fi
+if grep -q "move that pin" "$WORK/bump/findings.md"; then pass "pin bump: and so do the pull request and the issue"; else fail "pin bump: and so do the pull request and the issue"; fi
+printf '    Scanning Cargo.lock for vulnerabilities\n' > "$WORK/audit-clean.log"
+expect "pin bump: the step runs on a clean audit" 0 bump "$WORK/audit-clean.log" 0
+has "pin bump: a clean audit stays clean" "$WORK/bump/output" "status=0"
 
 : > "$WORK/audit-many.log"
 for i in $(seq 1 60); do
