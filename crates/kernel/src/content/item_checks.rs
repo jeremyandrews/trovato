@@ -158,6 +158,10 @@ pub(crate) enum LinkTargets<'a> {
     /// must be one this writer may view (`ItemService` decides that part). `None`
     /// for a comment written from a subject and a body, which name no media.
     Now(Option<&'a crate::tap::UserContext>),
+    /// [`Self::Now`] for a writer whose save makes media items with it, each
+    /// given by its id and its type: they are not there yet, so `ItemService`
+    /// judges every field that names one by that type.
+    With(&'a crate::tap::UserContext, &'a HashMap<Uuid, String>),
     /// By the caller, once everything it writes is stored: an import, whose
     /// record may name an item a later one brings.
     Later,
@@ -176,6 +180,7 @@ async fn check_values_in(
     titles: Titles<'_>,
     kinds: &FieldKinds,
     unseen: Option<&HashSet<Uuid>>,
+    known: &HashSet<Uuid>,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
@@ -190,9 +195,7 @@ async fn check_values_in(
     );
     if let Some(unseen) = unseen {
         let targets = field_values::link_targets(fields, definitions, previous);
-        errors.extend(
-            field_values::check_link_targets(conn, &targets, &Default::default(), unseen).await?,
-        );
+        errors.extend(field_values::check_link_targets(conn, &targets, known, unseen).await?);
     }
     if errors.is_empty() {
         Ok(categories)
@@ -213,6 +216,7 @@ async fn check_values_in(
 /// `unseen` are the media items the write adds that its writer may not view
 /// (`ItemService::unseen_new_media`), refused as if they were not there; `None`
 /// when the caller looks up what the write names later.
+/// `known` are media items the same save makes, which are not looked up.
 ///
 /// Returns what [`LockedCheck`] needs to judge the write again under the row
 /// lock.
@@ -233,6 +237,7 @@ pub(crate) async fn check_item(
     previous: Option<&Value>,
     titles: Titles<'_>,
     unseen: Option<&HashSet<Uuid>>,
+    known: &HashSet<Uuid>,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn
@@ -258,6 +263,7 @@ pub(crate) async fn check_item(
         titles,
         kinds,
         unseen,
+        known,
     )
     .await?;
     Ok(LockedCheck {
