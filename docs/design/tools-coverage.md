@@ -253,6 +253,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/add` | `admin_menu::add_link_submit` | `menu_link_create`, `menu_link_update` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/delete` | `admin_menu::delete_menu` | `menu_delete` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/edit` | `admin_menu::edit_menu_submit` | `menu_create`, `menu_update` |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/override` | `admin_menu::override_submit` | `menu_override_set` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/delete` | `admin_menu::delete_link` | `menu_link_delete` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/edit` | `admin_menu::edit_link_submit` | `menu_link_create`, `menu_link_update` |
 | categories, tags, menus, aliases, redirects | POST | `/admin/structure/tags/{id}/delete` | `admin_taxonomy::delete_tag` | pending |

@@ -28,9 +28,10 @@ use crate::content::menu_link_kind::{
 use crate::content::menu_tree::DEPTH_LIMIT;
 use crate::content::rules::TITLE;
 use crate::i18n::UiMessage;
+use crate::menu::entries::{self, EntryOverride, MainHasEntries, ParentRefused};
 use crate::menu::link_path;
 use crate::models::item::RevisionChanged;
-use crate::models::menu::{MenuUses, Relabelled, is_standard};
+use crate::models::menu::{MenuUses, Overridden, Relabelled, is_standard};
 use crate::models::menu_link::{ParentProblem, may_hang_under};
 use crate::models::menu_link_store::{Leads, LinkWrite, PathTaken, UNDER, WRITTEN, target_in};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -134,7 +135,7 @@ pub enum MenuError {
     /// There is no such menu or link here.
     NotFound,
     /// It cannot be changed as things are, and this says why.
-    Refused(UiMessage),
+    Refused(Box<UiMessage>),
     /// The database failed.
     Failed(anyhow::Error),
 }
@@ -338,6 +339,142 @@ pub async fn update_menu(
     Ok(menu)
 }
 
+// ---------------------------------------------------------------------------
+// Entries of plugins
+// ---------------------------------------------------------------------------
+
+/// `says` as it is stored: a title trimmed, and nothing for what is as the plugin says.
+fn said(says: &EntryOverride) -> EntryOverride {
+    EntryOverride {
+        title: Some(trimmed(&says.title)).filter(|title| !title.is_empty()),
+        weight: says.weight,
+        parent: says
+            .parent
+            .as_deref()
+            .map(|parent| parent.trim().to_string()),
+        // An entry that can be overridden is one its plugin shows.
+        shown: says.shown.filter(|shown| !shown),
+    }
+}
+
+/// Everything wrong with saying `says` of the entry at `path` of `menu`, each at its own
+/// field. To say nothing of it takes away what was said, also of an entry the menu has no
+/// more.
+///
+/// # Errors
+///
+/// [`MenuError::NotFound`] when the menu has no such entry here, and to take away what was
+/// said when it has nothing of it either; [`MenuError::Invalid`] when its plugin keeps it out
+/// of menus.
+pub fn override_problems(
+    state: &AppState,
+    menu: &Menu,
+    path: &str,
+    says: &EntryOverride,
+) -> Result<Vec<Problem>, MenuError> {
+    let (registry, main) = (state.menu_registry(), MainHasEntries::on(state));
+    if entries::offered_at(registry, &menu.name, main, path).is_none() {
+        if says.is_empty() {
+            return if entries::holds(&menu.settings, path) {
+                Ok(Vec::new())
+            } else {
+                Err(MenuError::NotFound)
+            };
+        }
+        if entries::kept_out(registry, &menu.name, main, path) {
+            return Err(MenuError::Invalid(vec![problem(
+                "shown",
+                UiMessage::new(
+                    "The plugin keeps this entry out of menus. Add a link to {path} instead.",
+                )
+                .arg("path", path),
+            )]));
+        }
+        return Err(MenuError::NotFound);
+    }
+    let says = said(says);
+    let mut problems = Vec::new();
+    problems.extend(
+        says.title
+            .as_deref()
+            .and_then(|title| too_long("title", title, entries::TITLE_MAX)),
+    );
+    if !says.title.as_deref().is_none_or(entries::storable) {
+        problems.push(problem(
+            "title",
+            UiMessage::new("This holds a character that cannot be stored. Type it again."),
+        ));
+    }
+    let refused = entries::parent_refused(
+        registry,
+        &menu.name,
+        main,
+        &entries::overrides_in(&menu.settings),
+        path,
+        says.parent.as_deref(),
+        menu.max_depth,
+    );
+    problems.extend(refused.map(|why| {
+        let message = match why {
+            ParentRefused::NoEntry => UiMessage::new("Choose an entry of this menu."),
+            ParentRefused::UnderItself => {
+                UiMessage::new("An entry cannot be under itself or under one of its own.")
+            }
+            ParentRefused::TooDeep(levels) => UiMessage::new(
+                "The menu would be {levels} levels deep there, and it has {most} at the most.",
+            )
+            .arg("levels", levels.to_string())
+            .arg("most", menu.max_depth.min(DEPTH_LIMIT).to_string()),
+        };
+        problem("parent", message)
+    }));
+    Ok(problems)
+}
+
+/// Say `says`, and nothing else, of the entry a plugin put at `path` in the menu `name` of
+/// where the request is. What it says none of is as the plugin has it. The answer is what
+/// is stored.
+///
+/// # Errors
+///
+/// As [`override_problems`], and [`MenuError::NotFound`] when there is no such menu here.
+pub async fn set_override(
+    state: &AppState,
+    user: &UserContext,
+    name: &str,
+    path: &str,
+    says: &EntryOverride,
+) -> Result<EntryOverride, MenuError> {
+    let Some(menu) = Menu::find(state.db(), name).await? else {
+        return Err(MenuError::NotFound);
+    };
+    let problems = override_problems(state, &menu, path, says)?;
+    if !problems.is_empty() {
+        return Err(MenuError::Invalid(problems));
+    }
+    let stored = said(says);
+    // Asked again under the lock: another move may have come between.
+    let refused = |menu: &Menu| override_problems(state, menu, path, says).unwrap_or_default();
+    match Menu::override_entry(state.db(), name, path, &stored, refused).await? {
+        Overridden::Done => {}
+        Overridden::Unchanged => return Ok(stored),
+        Overridden::Refused(problems) => return Err(MenuError::Invalid(problems)),
+        Overridden::NoMenu => return Err(MenuError::NotFound),
+    }
+    crate::menu::invalidate_config_menus();
+    state
+        .audit_trail()
+        .record(
+            "update",
+            "menu",
+            name,
+            Some(user.id),
+            json!({ "menu": name, "entry": path, "override": &stored }),
+        )
+        .await;
+    Ok(stored)
+}
+
 /// Why the menu `name` cannot be deleted, `None` when it can: it is one every
 /// site has, or it has links, or a tile names it, on whatever stage.
 async fn in_use<'e, E>(db: E, menu: &Menu) -> Result<Option<UiMessage>>
@@ -429,7 +566,7 @@ pub async fn delete_menu(
         .rows_affected();
     // Read after the delete, so a link committed before it is seen.
     if let Some(refusal) = in_use(&mut *tx, &menu).await? {
-        return Err(MenuError::Refused(refusal));
+        return Err(MenuError::Refused(Box::new(refusal)));
     }
     if deleted == 0 {
         return Err(MenuError::NotFound);
@@ -789,10 +926,10 @@ fn unknown_field(state: &AppState, fields: &LinkFields) -> Option<Problem> {
 
 /// The refusal of a save of a link that has been saved since its editor read it.
 fn saved_since() -> MenuError {
-    MenuError::Refused(UiMessage::new(
+    MenuError::Refused(Box::new(UiMessage::new(
         "Somebody else saved this link after you opened it, so nothing was saved. Open the link \
          again to see what it says now.",
-    ))
+    )))
 }
 
 /// A failed write, told apart when what failed is that another save took the
@@ -916,10 +1053,10 @@ async fn as_drawn(state: &AppState, id: Uuid) -> Result<MenuLink, MenuError> {
 pub async fn editable_link(pool: &PgPool, id: Uuid) -> Result<MenuLink, MenuError> {
     match MenuLink::find_by_id(pool, id).await? {
         None => Err(MenuError::NotFound),
-        Some(link) if link.plugin != CORE_PLUGIN => Err(MenuError::Refused(
+        Some(link) if link.plugin != CORE_PLUGIN => Err(MenuError::Refused(Box::new(
             UiMessage::new("This link is the plugin {plugin}'s, which alone changes it.")
                 .arg("plugin", &link.plugin),
-        )),
+        ))),
         Some(link) => Ok(link),
     }
 }

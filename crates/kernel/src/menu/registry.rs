@@ -3,10 +3,12 @@
 //! Plugins register menus via the `tap_menu` tap, which returns JSON arrays
 //! of MenuDefinition objects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+
+use super::entries::Placed;
 
 /// A menu/route definition from a plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,10 @@ pub struct MenuRegistry {
     registrations: Vec<MenuDefinition>,
     /// One menu definition per path, for navigation and page lookup
     menus: HashMap<String, MenuDefinition>,
+    /// The paths of [`MenuRegistry::menus`] in the order they were first registered: the
+    /// order of plugins by weight and name and then each plugin's own, so the same on every
+    /// start.
+    order: Vec<String>,
     /// Menus organized by parent for tree building
     children: HashMap<String, Vec<String>>,
     /// Route patterns for matching (path -> menu path)
@@ -116,6 +122,7 @@ impl MenuRegistry {
         Self {
             registrations: Vec::new(),
             menus: HashMap::new(),
+            order: Vec::new(),
             children: HashMap::new(),
             routes: Vec::new(),
             rejections: Vec::new(),
@@ -187,7 +194,10 @@ impl MenuRegistry {
         }
 
         let displaced = match self.menus.get(&path) {
-            None => true,
+            None => {
+                self.order.push(path.clone());
+                true
+            }
             Some(existing) => is_get(&menu) || !is_get(existing),
         };
         if displaced {
@@ -251,9 +261,28 @@ impl MenuRegistry {
     /// Get one menu per path, which is what navigation and listings want.
     ///
     /// Where a path is registered for several methods this yields the `GET`
-    /// entry, so a listing shows the page rather than its submit handler.
+    /// entry, so a listing shows the page rather than its submit handler. In the order the
+    /// paths were registered.
     pub fn by_path(&self) -> impl Iterator<Item = &MenuDefinition> {
-        self.menus.values()
+        self.order.iter().filter_map(|path| self.menus.get(path))
+    }
+
+    /// Every place navigation has an entry at: when that was registered, the path it is under,
+    /// and the entry. A path registered under several parents is at each of them, in the place
+    /// it was first put under that one; at the top only as its [`get`](Self::get) says.
+    pub(super) fn places(&self) -> impl Iterator<Item = (usize, Option<&str>, &MenuDefinition)> {
+        let mut seen: HashSet<(Option<&str>, &str)> = HashSet::new();
+        self.registrations
+            .iter()
+            .enumerate()
+            .filter_map(move |(at, registered)| {
+                let entry = self.menus.get(&registered.path)?;
+                let parent = registered.parent.as_deref();
+                (parent.is_some() || entry.parent.is_none())
+                    .then(|| seen.insert((parent, &entry.path)))
+                    .filter(|first| *first)
+                    .map(|_| (at, parent, entry))
+            })
     }
 
     /// Get child menus of a parent path.
@@ -266,13 +295,13 @@ impl MenuRegistry {
 
     /// Get top-level menus (no parent).
     pub fn root_menus(&self) -> Vec<&MenuDefinition> {
-        self.menus
-            .values()
+        self.by_path()
             .filter(|m| m.parent.is_none() && m.visible)
             .collect()
     }
 
-    /// Root navigation entries this viewer may access, sorted by weight.
+    /// Root navigation entries this viewer may access, sorted by weight, as the plugins say
+    /// and without what a site says of them ([`super::entries`]).
     ///
     /// The `permission` field on a [`MenuDefinition`] gates visibility **per
     /// viewer**: an entry appears when it requires no permission, when the
@@ -305,14 +334,7 @@ impl MenuRegistry {
         &self,
         viewer: &crate::tap::UserContext,
     ) -> Vec<(String, MenuDefinition)> {
-        let mut menus: Vec<(String, MenuDefinition)> = self
-            .root_menus()
-            .into_iter()
-            .filter(|m| crate::plugin::site_plugins::active_here(&m.plugin))
-            .filter_map(|m| nav_entry_for(m, viewer).map(|entry| (m.path.clone(), entry)))
-            .collect();
-        menus.sort_by_key(|(_, m)| m.weight);
-        menus
+        Placed::as_registered(self).roots_for(viewer)
     }
 
     /// The navigation entries under `parent` this viewer may see, sorted by
@@ -328,15 +350,7 @@ impl MenuRegistry {
         parent: &str,
         viewer: &crate::tap::UserContext,
     ) -> Vec<(String, MenuDefinition)> {
-        let mut menus: Vec<(String, MenuDefinition)> = self
-            .children_of(parent)
-            .into_iter()
-            .filter(|m| !m.local_task)
-            .filter(|m| crate::plugin::site_plugins::active_here(&m.plugin))
-            .filter_map(|m| nav_entry_for(m, viewer).map(|entry| (m.path.clone(), entry)))
-            .collect();
-        menus.sort_by_key(|(_, m)| m.weight);
-        menus
+        Placed::as_registered(self).children_for(parent, viewer)
     }
 
     /// Every path some registered entry names as its parent.
@@ -355,8 +369,7 @@ impl MenuRegistry {
     /// user already has access to.
     pub fn local_tasks(&self, parent: &str) -> Vec<&MenuDefinition> {
         let mut tasks: Vec<&MenuDefinition> = self
-            .menus
-            .values()
+            .by_path()
             .filter(|m| m.local_task && m.visible && m.parent.as_deref() == Some(parent))
             .filter(|m| crate::plugin::site_plugins::active_here(&m.plugin))
             .collect();

@@ -80,8 +80,7 @@ jobs:
     steps:
       - name: Mint the trovato-pin-bump token
         id: app-token
-        # actions/create-github-app-token v3.4.0
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.PIN_BUMP_APP_ID }}
           private-key: ${{ secrets.PIN_BUMP_APP_PRIVATE_KEY }}
@@ -89,7 +88,7 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: main
           # The push below goes out as the app, so the pull request's checks run.
@@ -119,13 +118,16 @@ jobs:
           fi
 
       - if: steps.head.outputs.current == 'false'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # Prebuilt binary; see the sqlx-cli note in ci.yml's Test job.
+      # Prebuilt binary; see the sqlx-cli note in ci.yml's Test job. The commit
+      # also fixes the version of cargo-audit it installs. When that one can no
+      # longer read the advisory database, the audit below fails and says to
+      # move this pin (docs/RELEASING.md, "Moving an action's pin").
       - if: steps.head.outputs.current == 'false'
         name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
           tool: cargo-audit
 
@@ -144,10 +146,18 @@ jobs:
           ./scripts/security-audit.sh 2>&1 | tee audit.log
           status="${PIPESTATUS[0]}"
           set -e
-          echo "status=$status" >> "$GITHUB_OUTPUT"
           sed $'s/\033\\[[0-9;?]*[ -\/]*[@-~]//g' audit.log > audit-plain.log
+          : > findings.md
+          # A database this cargo-audit cannot read is never a clean audit,
+          # whatever it exited with.
+          if ./scripts/security-audit-issue.sh unreadable audit-plain.log > unreadable.md; then
+            [ "$status" != 0 ] || status=1
+            echo "::error file=.github/workflows/advisory-pin-bump.yml::$(tr '\n' ' ' < unreadable.md)"
+            { cat unreadable.md; echo; } > findings.md
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
           if [ "$status" != 0 ]; then
-            ./scripts/security-audit-issue.sh findings audit-plain.log > findings.md
+            ./scripts/security-audit-issue.sh findings audit-plain.log >> findings.md
             cat findings.md
           fi
 

@@ -18,7 +18,8 @@
 # (scripts/ci-check-docker-recipe.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
-# (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
+# (scripts/ci-check-no-gha-cache-to.sh), the pinned actions check
+# (scripts/ci-check-pinned-actions.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
 # run as its binary), the image contents check
 # (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
@@ -1365,6 +1366,8 @@ fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 r
 cat > "$WORK/changed-stub" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+# A shard asks for this answer alone: the others read the whole tree.
+[ "$*" = "pull_request 7 second_pass" ] || exit 3
 printf '%b' "$ANSWER"
 exit "${STUB_EXIT:-0}"
 STUB
@@ -1530,9 +1533,10 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 &/'
 
 # ── the jobs a pull request may skip (B575bv) ────────────────────────────────
-# Coverage, the theme checks and the two cluster jobs, and no other job, read
-# the `changes` job's answers; each skips only on the `false` of a `changes` job
-# that succeeded, and the job that tests the cluster never does;
+# Coverage, the theme and the administration's checks, the two cluster jobs and
+# the Pagefind Harness, and no other job, read the `changes` job's answers; each skips only on the `false` of a `changes` job
+# that succeeded, and the job that tests the cluster never does; the release build
+# (Build) reads none and never runs on a pull request (B575cf);
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
 #
@@ -1558,7 +1562,7 @@ skip_wiring() { # skip_wiring <ci.yml>
   split_jobs "$1"
   # The file names in the workflow's order, which is the order grep lists them in.
   readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
-  if [ "$readers" != "coverage admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage pagefind-harness admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
@@ -1598,6 +1602,11 @@ Shard time budget|(steps.pass2.outcome == 'success' || $one)
 EOF
   if ! job_has test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
   if ! job_has cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.harness != 'false') }}"; then echo "pagefind-harness' if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    needs: changes"; then echo "pagefind-harness does not wait for the changes job"; ok=1; fi
+  if ! job_has changes -xF '      harness: ${{ steps.decide.outputs.harness }}'; then echo "the changes job does not hand on the harness's answer"; ok=1; fi
+  # The release build reads no answer: every event but the nightly run and a pull request.
+  if ! job_has build -xF "    if: github.event_name != 'schedule' && github.event_name != 'pull_request'"; then echo "build's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
   return "$ok"
@@ -1611,6 +1620,13 @@ expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/wor
 skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
 skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
 skip_wiring_edit "the release image skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false')/needs.changes.outputs.release_image != 'false'/"
+skip_wiring_edit "the harness skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.harness != 'false')/needs.changes.outputs.harness != 'false'/"
+skip_wiring_edit "the harness skipped when the changes job failed or never ran fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/needs.changes.result != 'success' || /needs.changes.result == 'success' \&\& /"
+skip_wiring_edit "the harness skipped with a changes job that failed, for want of !cancelled(), fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/!cancelled() \&\& //"
+skip_wiring_edit "a harness that does not wait for the answer fails" "/^  pagefind-harness:\$/,/^  editor:\$/{/^    needs: changes\$/d;}"
+skip_wiring_edit "an answer on the harness that is not handed on fails" '/^      harness: /d'
+skip_wiring_edit "a release build on pull requests fails" "/^  build:\$/,/^  doc:\$/s/ \&\& github.event_name != 'pull_request'//"
+skip_wiring_edit "a release build on pushes alone fails" "/^  build:\$/,/^  doc:\$/s/if: .*/if: github.event_name == 'push'/"
 skip_wiring_edit "a Cluster job that is skipped with its image fails" "/^  cluster:\$/,/^  cluster-image:\$/s/if: .*schedule.*/if: needs.cluster-image.result == 'success'/"
 skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-cluster-source.sh/true/'
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
@@ -1899,6 +1915,141 @@ expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── ci-check-pinned-actions.sh (B681) ────────────────────────────────────────
+
+actions() { # actions <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/wf"
+}
+sha=11d5960a326750d5838078e36cf38b85af677262
+packages="permissions:
+  packages: write"
+steps="jobs:
+  a:
+    steps:"
+expect "actions: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-pinned-actions.sh"
+for workflow in docker-publish ci-image-mirror advisory-pin-bump refresh-weights; do
+  sed -E 's/^( *(- )?uses: [^ @]+@)[0-9a-f]{40}.*/\1v4/' "$ROOT/.github/workflows/$workflow.yml" > "$WORK/$workflow.yml"
+  expect "actions: $workflow.yml with movable references fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/$workflow.yml"
+done
+expect "actions: a pinned action in a writing workflow passes" 0 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0"
+expect "actions: a tag in a writing workflow fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@$sha # v4.4.0
+      - name: Log in
+        uses: docker/login-action@v3"
+if grep -qF "w.yml:8: docker/login-action@v3 is not pinned" "$WORK/out"; then pass "actions: and the file and line are named"; else fail "actions: and the file and line are named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: a tag in a read only workflow passes" 0 actions "permissions:
+  contents: read
+  packages: read
+  issues: write
+$steps
+      - uses: actions/checkout@v4"
+for grant in "contents: write" "id-token: write" "\"packages\": \"write\""; do
+  expect "actions: a job that grants $grant fails on a tag in another job" 1 actions "$steps
+      - uses: actions/checkout@v4
+  b:
+    permissions:
+      $grant"
+done
+expect "actions: a grant in an inline mapping counts" 1 actions "permissions: { issues: read, contents: write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: write-all counts" 1 actions "permissions: write-all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant in a comment does not count" 0 actions "permissions:
+  contents: read # never contents: write
+  # packages: write
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a minted app token counts" 1 actions "$steps
+      - uses: actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+expect "actions: a short SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@11d5960"
+expect "actions: a branch whose name holds a SHA fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout@v$sha"
+expect "actions: no reference at all fails" 1 actions "$packages
+$steps
+      - uses: actions/checkout"
+expect "actions: a value on the next line fails" 1 actions "$packages
+$steps
+      - uses: >-
+          actions/checkout@$sha"
+expect "actions: a quoted tag in an inline step fails" 1 actions "$packages
+$steps [{ name: x, \"uses\": 'actions/checkout@v4' }]"
+expect "actions: a quoted SHA passes" 0 actions "$packages
+$steps
+      - uses: \"actions/checkout@$sha\""
+expect "actions: a local action and a local workflow pass" 0 actions "$packages
+jobs:
+  a:
+    uses: ./.github/workflows/infrastructure.yml
+  b:
+    steps:
+      - uses: ./.github/actions/x"
+expect "actions: a reusable workflow at a branch fails" 1 actions "$packages
+jobs:
+  a:
+    uses: owner/repo/.github/workflows/x.yml@main"
+expect "actions: a docker image by tag fails" 1 actions "$packages
+$steps
+      - uses: docker://alpine:3"
+expect "actions: a docker image by digest passes" 0 actions "$packages
+$steps
+      - uses: docker://alpine:3@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+expect "actions: a # inside a quoted name hides no step" 1 actions "$packages
+$steps
+      - { name: \"Build #1\", uses: actions/checkout@v4 }"
+expect "actions: a # inside a quoted name hides no grant" 1 actions "jobs:
+  a: { name: \"Build #1\", permissions: { issues: read, contents: write }, steps: [{ uses: actions/checkout@v4 }] }"
+expect "actions: a minting action named on the next line counts" 1 actions "permissions:
+  contents: read
+$steps
+      - uses:
+          actions/create-github-app-token@$sha
+      - uses: actions/checkout@v5"
+if grep -qF "w.yml:8: actions/checkout@v5 is not pinned" "$WORK/out"; then pass "actions: and the tag after it is named"; else fail "actions: and the tag after it is named"; sed 's/^/     /' "$WORK/out"; fi
+expect "actions: an action of another name given an app's private key counts" 1 actions "$steps
+      - uses: owner/mint@$sha
+        with:
+          private-key: \${{ secrets.K }}
+      - uses: actions/checkout@v5"
+expect "actions: a script that mints an app token counts" 1 actions "$steps
+      - uses: actions/checkout@v5
+      - run: |
+          curl -X POST https://api.github.com/app/installations/\$ID/access_tokens"
+expect "actions: a script that prints a grant makes no writer" 0 actions "permissions:
+  contents: read
+$steps
+      - uses: actions/checkout@v4
+      - run: echo 'contents: write'
+      - run: |
+          permissions:
+            contents: write
+      - run: echo 'permissions: write-all'"
+expect "actions: an input named like a grant makes no writer" 0 actions "$steps
+      - uses: actions/checkout@v4
+        with:
+          contents: write"
+expect "actions: a grant over several lines of a mapping counts" 1 actions "permissions: {
+  issues: read,
+  contents:
+    write }
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a grant by alias counts" 1 actions "env: &all
+  contents: write
+permissions: *all
+$steps
+      - uses: actions/checkout@v4"
+expect "actions: a missing file fails" 1 "$ROOT/scripts/ci-check-pinned-actions.sh" "$WORK/no-such.yml"
 }
 
 recipe_cases() {
@@ -4287,6 +4438,10 @@ helper_left_nothing() {
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+# The real binary, asked as a Test shard asks: that answer and no other.
+expect "changed jobs: the second pass alone" 0 "$CI_CHANGED_JOBS" pull_request 7 second_pass
+if [ "$(grep -c "=" "$WORK/out")" = 1 ] && grep -q "^second_pass=" "$WORK/out"; then pass "changed jobs: and nothing else"; else fail "changed jobs: and nothing else"; fi
+expect "changed jobs: no other answer alone" 1 "$CI_CHANGED_JOBS" pull_request 7 harness
 expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR" -a -x "$CI_CHECK_SHARED_FILES"
 
 # ── ci-check-shared-files (B625), through scripts/changelog-check.sh ────────
@@ -5027,6 +5182,35 @@ printf 'security-audit: could not fetch https://github.com/rustsec/advisory-db.g
 expect "issue: findings of a broken audit" 0 sai findings "$WORK/audit-broken.log"
 has "issue: a broken audit is not reported as a vulnerability" "$WORK/out" "**The audit failed without reporting a vulnerability.** It did not run to"
 if grep -q "vulnerable dependency finding" "$WORK/out"; then fail "issue: and claims no vulnerable dependency"; else pass "issue: and claims no vulnerable dependency"; fi
+
+# What cargo-audit 0.23.0 prints for an advisory in a format it does not know.
+printf 'error: error loading advisory database: parse error: error parsing crates/x/RUSTSEC-2027-0001.md\nunsupported CVSS version: 5.0\n' > "$WORK/audit-unreadable.log"
+expect "issue: a database cargo-audit cannot read is recognised" 0 sai unreadable "$WORK/audit-unreadable.log"
+if grep -q "move that pin" "$WORK/out"; then pass "issue: and the message says to move the pin"; else fail "issue: and the message says to move the pin"; fi
+expect "issue: a finding is not an unreadable database" 1 sai unreadable "$WORK/audit-raw.log"
+expect "issue: nor is a database that could not be fetched" 1 sai unreadable "$WORK/audit-broken.log"
+
+# The pin bump's own step, as the workflow has it, against a stand-in audit: an
+# unreadable database is a failing audit even when cargo-audit exits 0.
+mkdir -p "$WORK/bump/scripts"
+awk '/^ +- name: /{on = ($0 ~ /name: Move the pin and audit against it$/); body = 0; next}
+  on && body { print substr($0, 11) }
+  on && /^ +run: \|$/ { body = 1 }' "$ROOT/.github/workflows/advisory-pin-bump.yml" > "$WORK/bump/step.sh"
+cp "$ROOT/scripts/security-audit-issue.sh" "$WORK/bump/scripts/"
+printf '#!/bin/sh\n' > "$WORK/bump/scripts/advisory-pin-set.sh"
+printf '#!/bin/sh\ncat "$AUDIT_LOG"\nexit "$AUDIT_EXIT"\n' > "$WORK/bump/scripts/security-audit.sh"
+chmod +x "$WORK/bump/scripts/"*.sh
+bump() { # bump <audit log> <audit exit code>: the step, its outputs in $WORK/bump/output
+  : > "$WORK/bump/output"
+  (cd "$WORK/bump" && AUDIT_LOG="$1" AUDIT_EXIT="$2" HEAD_SHA=x GITHUB_OUTPUT="$WORK/bump/output" bash -e step.sh)
+}
+expect "pin bump: the step runs on an unreadable database" 0 bump "$WORK/audit-unreadable.log" 0
+has "pin bump: it fails the audit whatever cargo-audit exited with" "$WORK/bump/output" "status=1"
+if grep -q "^::error file=.github/workflows/advisory-pin-bump.yml::.*move that pin" "$WORK/out"; then pass "pin bump: and the run says to move the pin"; else fail "pin bump: and the run says to move the pin"; sed 's/^/     /' "$WORK/out"; fi
+if grep -q "move that pin" "$WORK/bump/findings.md"; then pass "pin bump: and so do the pull request and the issue"; else fail "pin bump: and so do the pull request and the issue"; fi
+printf '    Scanning Cargo.lock for vulnerabilities\n' > "$WORK/audit-clean.log"
+expect "pin bump: the step runs on a clean audit" 0 bump "$WORK/audit-clean.log" 0
+has "pin bump: a clean audit stays clean" "$WORK/bump/output" "status=0"
 
 : > "$WORK/audit-many.log"
 for i in $(seq 1 60); do

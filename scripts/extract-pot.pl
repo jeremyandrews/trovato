@@ -9,7 +9,7 @@
 #   - Rust (crates/kernel/src/**, plugins/*/src/**): UiMessage::new("..."),
 #     .plural("...", n), and the words a form builder or handler writes
 #     (.title("..."), .description("..."), .placeholder("..."),
-#     FormElement::submit("..."), ui_html(.., "..."), text.html("..."),
+#     FormElement::submit("..."), ui_html(.., "..."), text.html("..."), text.plain("..."),
 #     i18n::text("..."), i18n::html("...")), a plugin's themed page title
 #     (ApiResponse::themed("...")), the words of a form a plugin describes in
 #     JSON ("title": "...", a submit's "value") or keeps in its `mod s`
@@ -78,7 +78,7 @@ sub scan_rust {
         qr/\.(?:title|description|placeholder)\(\s*$rs/,
         qr/FormElement::submit\(\s*$rs/,
         qr/\bui_html\(\s*[^,]+,\s*[^,]+,\s*$rs/,
-        qr/\btext\.html\(\s*$rs/,
+        qr/\btext\.(?:html|plain)\(\s*$rs/,
         qr/\bi18n::Message::new\(\s*$rs/,
         qr/\bi18n::(?:text|html)\(\s*$rs/,
         # A plugin's themed page title, which the kernel translates.
