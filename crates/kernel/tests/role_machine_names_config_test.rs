@@ -26,11 +26,7 @@ const BUILT_IN_ROLES: &str = "SELECT id, machine_name FROM roles \
      ORDER BY id";
 
 async fn scratch(label: &str) -> trovato_test_utils::ScratchDb {
-    let db = trovato_test_utils::ScratchDb::create(&format!("bg96_{label}")).await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate the scratch database");
-    db
+    common::migrated_db::migrated_scratch_db(&format!("bg96_{label}")).await
 }
 
 fn role_file(id: &str, machine: &str, label: &str) -> String {

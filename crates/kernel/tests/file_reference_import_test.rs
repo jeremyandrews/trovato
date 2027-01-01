@@ -10,6 +10,8 @@
 //! Runs against its own scratch database, as `config_import_test.rs` does,
 //! because it imports a config set and runs the temporary file cleanup.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,9 +56,8 @@ async fn old_temporary_file(pool: &sqlx::PgPool, owner: Uuid, name: &str) -> Uui
 
 #[tokio::test]
 async fn imported_item_references_and_promotes_its_file() {
-    let db = trovato_test_utils::ScratchDb::create("b72_fileref_import").await;
+    let db = common::migrated_db::migrated_scratch_db("b72_fileref_import").await;
     let pool = db.pool();
-    trovato_kernel::db::run_migrations(pool).await.unwrap();
 
     let owner = Uuid::now_v7();
     sqlx::query(

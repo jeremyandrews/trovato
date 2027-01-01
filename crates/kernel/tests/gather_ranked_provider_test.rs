@@ -64,8 +64,7 @@ async fn run(
 /// and the message names the plugin to enable.
 #[tokio::test]
 async fn import_refuses_an_unknown_ranked_provider() {
-    let db = trovato_test_utils::ScratchDb::create("rankedimport").await;
-    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let db = common::migrated_db::migrated_scratch_db("rankedimport").await;
     let dir: PathBuf = std::env::temp_dir().join(format!("trovato_ranked_{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let query = json!({
@@ -244,8 +243,7 @@ fn an_unanswered_exposed_filter_on_an_unknown_provider_still_fails() {
 /// writes neither file.
 #[tokio::test]
 async fn a_mixed_set_with_an_unknown_provider_writes_nothing() {
-    let db = trovato_test_utils::ScratchDb::create("rankedmixed").await;
-    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let db = common::migrated_db::migrated_scratch_db("rankedmixed").await;
     let dir: PathBuf = std::env::temp_dir().join(format!("trovato_mixed_{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(

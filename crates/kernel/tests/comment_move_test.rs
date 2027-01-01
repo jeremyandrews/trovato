@@ -33,30 +33,6 @@ fn admin() -> UserContext {
 // The migration
 // =============================================================================
 
-/// Migrate `pool` to just before the comments move.
-async fn migrate_to_before_the_move(pool: &PgPool) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
-        .await
-        .expect("read the migrations");
-    let first = migrator
-        .migrations
-        .iter()
-        .find(|m| m.description.replace(' ', "_") == MOVE)
-        .map(|m| m.version)
-        .expect("the migration that moves the comments");
-    migrator.migrations = migrator
-        .migrations
-        .iter()
-        .filter(|m| m.version < first)
-        .cloned()
-        .collect();
-    migrator
-        .run(pool)
-        .await
-        .expect("migrate to before the move");
-}
-
 /// The id a test gives its `n`th comment of a kind: they sort by `n`.
 fn id(kind: u8, n: u32) -> Uuid {
     Uuid::from_u128((u128::from(kind) << 120) | u128::from(n))
@@ -269,8 +245,7 @@ fn shown(html: &str) -> Vec<Uuid> {
 #[test]
 fn the_move_keeps_every_comment_where_it_was() {
     run_test(async {
-        let db = ScratchDb::create("bg11p9_move").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p9_move", MOVE).await;
         let old = seed_old(db.pool()).await;
         let before = rows(db.pool()).await;
         let threads = [
@@ -370,8 +345,7 @@ fn the_move_keeps_every_comment_where_it_was() {
 #[test]
 fn a_comment_with_the_id_of_an_item_stops_the_move() {
     run_test(async {
-        let db = ScratchDb::create("bg11p9_clash").await;
-        migrate_to_before_the_move(db.pool()).await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p9_clash", MOVE).await;
         let old = seed_old(db.pool()).await;
         sqlx::query(
             "INSERT INTO comment (id, item_id, author_id, body, status, created, changed) \
@@ -404,9 +378,8 @@ fn a_comment_with_the_id_of_an_item_stops_the_move() {
 #[test]
 fn a_stopped_move_goes_on_where_it_stopped() {
     run_test(async {
-        let db = ScratchDb::create("bg11p9_resume").await;
+        let db = common::migrated_db::scratch_db_migrated_before("bg11p9_resume", MOVE).await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         let old = seed_old(pool).await;
         let before = rows(pool).await;
         let thread = old_order(pool, old.long).await;

@@ -126,6 +126,12 @@ async fn claim_redis_db() -> u32 {
     }
 }
 
+/// How often the site's watcher reads the cache generations. A server reads
+/// them every 250 ms, and nearly every measured visit waits for two reads: that
+/// was most of what this target took (B686). What a page costs does not depend
+/// on it, since no visit is measured while a clear is on its way.
+const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// How long [`settle`] waits for the site's cache generation watcher before
 /// it fails the test: a bound for a watcher that has stopped, not a guess at
 /// how long a poll takes.
@@ -136,8 +142,13 @@ const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 /// bump clears the caches it names on the watcher's next poll, and a clear
 /// that landed between a warm visit's warm-up and its measured request would
 /// make that request read again. Event driven, so a slow runner waits longer
-/// rather than measuring early, and at once when nothing was written.
-async fn settle() {
+/// rather than measuring early, and at once when nothing was written. It waits
+/// for two polls, which [`POLL_EVERY`] keeps short.
+///
+/// # Panics
+///
+/// When the watcher has not acted within two minutes.
+pub async fn settle() {
     assert!(
         trovato_kernel::cache::generation::settled(SETTLE_WITHIN).await,
         "the performance site's cache generation watcher did not act on this \
@@ -537,6 +548,8 @@ impl PerfSite {
             .await
             .expect("enable the display example");
         let url = db.url();
+        // Read when the app starts its watcher.
+        trovato_kernel::cache::generation::set_poll_interval_for_tests(POLL_EVERY);
         let app = TestApp::for_site(|c| {
             c.database_url = url;
             c.redis_url = redis_url;
@@ -997,8 +1010,8 @@ impl Alone<'_> {
 /// [`PerfSite::alone`], and settle its writes before letting go: a cleanup
 /// runs after the test's body, outside its turn, and a write there would
 /// otherwise bump a cache generation inside another test's measured visit.
-/// For a cleanup that writes what a page reads through a cache (a site
-/// setting, a gather); one that only deletes rows of its own needs none.
+/// For a cleanup that changes what a page reads through a cache, such as a site
+/// setting or a gather, which is not always plain to see.
 pub fn defer_cleanup_alone<F, Fut>(cleanup: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
