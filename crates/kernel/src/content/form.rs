@@ -1598,10 +1598,6 @@ mod tests {
         );
     }
 
-    /// A `RecordReference` widget's placeholder shows a human label, resolved
-    /// by the route and handed to the builder — never the raw target type
-    /// machine name — and falls back to a plain "Search..." when the target's
-    /// label was not supplied (B190).
     /// With no script the empty place a form shows is the one way to another value, so
     /// one follows the last value typed. An empty one that was posted is not added to,
     /// and a value past a limit lowered meanwhile is there for its author to see.
@@ -1642,6 +1638,10 @@ mod tests {
         }
     }
 
+    /// A `RecordReference` widget's placeholder shows a human label, resolved
+    /// by the route and handed to the builder — never the raw target type
+    /// machine name — and falls back to a plain "Search..." when the target's
+    /// label was not supplied (B190).
     #[test]
     fn a_record_reference_placeholder_shows_a_human_label() {
         let ct = ContentTypeDefinition {
