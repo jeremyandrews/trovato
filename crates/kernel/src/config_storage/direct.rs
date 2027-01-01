@@ -757,13 +757,13 @@ impl DirectConfigStorage {
         };
 
         // The tag, menu link and translation types are the kernel's own, seeded
-        // on every site. Comment types are the site's too: it gives them fields,
-        // the seeded one included.
+        // on every site. The profile type and the comment types are the site's too:
+        // it gives them fields, and says who sees those of a profile.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
             .filter(|t| {
-                t.kind == crate::content::kind::COMMENT_KIND
-                    || !crate::content::kind::is_kernels_own(&t.kind)
+                use crate::content::kind::{COMMENT_KIND, PROFILE_KIND, is_kernels_own};
+                [PROFILE_KIND, COMMENT_KIND].contains(&t.kind.as_str()) || !is_kernels_own(&t.kind)
             })
             .map(config_item_type)
             .map(ConfigEntity::ItemType)

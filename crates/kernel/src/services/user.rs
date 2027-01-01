@@ -642,9 +642,10 @@ impl UserService {
         self.inner.cache.insert(id, user.clone());
         bump(CacheKind::Users);
         // What lists or shows the account's profile follows the account's state;
-        // no other listing does. (The options of a filter do not: they hold a
-        // profile's values for the person and who administers accounts alone,
-        // who see a blocked one's too.)
+        // no other listing does. (The options of a filter that are kept do not:
+        // they hold a profile's values for the person and who administers accounts
+        // alone, who see a blocked one's too. Those a site opened to others are
+        // never kept: `FacetAccess::rows_by`.)
         if user.status != before.status {
             crate::edge_cache::purge([crate::edge_cache::tags::PROFILES]);
             // And what shows it by its id, as a reference to it does.

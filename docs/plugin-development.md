@@ -794,7 +794,8 @@ Every content and profile form goes through these taps: `item_add_{type}` and
 
 **`tap_form_alter`** receives the whole form and returns it. Plugins run in
 weight order and each receives what the previous one returned, so alterations
-compose. The form is `{form_id, action, method, elements, libraries, ...}`;
+compose. The Save button of these forms has the weight 1000: give an element a lower one to
+have it above the button. The form is `{form_id, action, method, elements, libraries, ...}`;
 `elements` is an object keyed by input name, and each element has a `type`
 (`textfield`, `textarea`, `select`, `checkbox`, `hidden`, `markup`, `input`,
 `widget`, `container`, ...), `weight`, and optional `title`, `description`,
@@ -832,6 +833,9 @@ Return `{}` to accept, or `{"errors": [...]}` where each error is either a
 string (shown at the top of the form) or `{"field": "field_x", "message":
 "..."}` (shown beside that input). Any error refuses the save; nothing is
 written and the editor sees the form again with what they typed.
+
+`tap_form_alter` and `tap_form_validate` of `user_profile_form` get the values of the
+person's own profile, private ones included, as they get the account's.
 
 **`tap_form_ajax`** answers an element whose `ajax` callback names a trigger
 the kernel does not handle (the kernel's own is `add_{field}`, "Add another").
@@ -1594,7 +1598,8 @@ linking to `/user/mail/unsubscribe/{token}`; the same link is in its
 List-Unsubscribe=One-Click`, so a mail client's unsubscribe button works. The
 opt out is per member and per plugin. A member sees what they turned off on
 their account page and can resubscribe there; the plugin is only ever told
-`ERR_MAIL_OPTED_OUT`.
+`ERR_MAIL_OPTED_OUT`. It is told the same of a member who unticked "Notify me by
+email" there, which stops the mail of every plugin.
 
 Two buckets apply, and a refusal from either is `ERR_MAIL_RATE_LIMITED`:
 `mail_users`, 1000 messages an hour per plugin, and `mail_recipient`, 10 an
@@ -2279,7 +2284,9 @@ the wrong item. When the group facts cannot be read the block is sent with
 
 `item` is optional with a serde default: a plugin built before it existed
 still parses the input. A field a plugin leaves out of its result is
-`NoOpinion`, which the kernel treats as visible; any `Deny` wins.
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins. A field of a
+person's profile that the site keeps from the viewer is not asked about: a plugin
+can hide a field that the site opened and not open one it keeps.
 
 **No answer is not "no opinion".** "Visible" is what the kernel makes of a plugin
 that answered and said nothing of a field. Only the plugin knows which fields it
@@ -2298,9 +2305,14 @@ guards, so when it cannot be asked the kernel hides all of them:
   asked about elsewhere on the page included. The next request asks again.
 
 Saving an item meanwhile keeps the values its author cannot see and refuses a
-change to one. The fields a site adds to its comments follow the same rule, on every
-page, form and answer that has a comment, and `public_fields` in a comment tap is
-then empty. A comment that gives a field a new value is refused meanwhile where a
+change to one. A person's own profile is no exception: they do not see its fields
+either. `/user/profile` still saves their account, leaves the profile's fields as
+they are, and says so when a form from before the failure had changed one. The
+kernel reads whether a person wants mail itself and asks no plugin, so nobody's
+mail goes on or off.
+
+The fields a site adds to its comments follow the same rule, on every page, form and
+answer that has a comment, and `public_fields` in a comment tap is then empty. A comment that gives a field a new value is refused meanwhile where a
 plugin hears of it by a comment tap, because `public_fields` could not say what
 everybody is shown of it. That holds for administrators too. So is every new comment of
 a type with a required field that is hidden, from everyone but administrators, and from

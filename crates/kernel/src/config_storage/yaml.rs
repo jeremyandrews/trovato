@@ -3124,7 +3124,9 @@ async fn validate_tiles(
 }
 
 /// Fail every item type file that would drop a field holding values: an
-/// import never deletes content ([`crate::content::type_import`]). Read
+/// import never deletes content ([`crate::content::type_import`]). And one of the
+/// profile type with a field that would show links people entered in another
+/// ([`crate::content::profile_kind::links_left`]). Read
 /// before the first write, so the whole set stops; the write itself checks
 /// again under the type's lock.
 async fn validate_removed_fields(
@@ -3148,6 +3150,21 @@ async fn validate_removed_fields(
                 continue;
             }
         };
+        if stored.kind == crate::content::kind::PROFILE_KIND {
+            let left = async {
+                let mut conn = pool.acquire().await?;
+                let (from, to) = (&stored.settings, &item_type.settings);
+                crate::content::profile_kind::links_left(&mut conn, Some(site), from, to).await
+            };
+            let error = match left.await {
+                Ok(left) => left.map(|left| format!("{left}.")),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            failures.extend(error.map(|error| ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            }));
+        }
         let removed =
             crate::content::type_import::removed_fields(&stored.settings, &item_type.settings);
         if removed.is_empty() {
@@ -4590,7 +4607,7 @@ async fn validate_moderation_workflows(
     match ItemType::list(pool).await {
         Ok(rows) => {
             for row in rows {
-                if crate::content::moderation::is_moderated(&row.settings) {
+                if crate::content::moderation::is_moderated(&row.type_name, &row.settings) {
                     type_workflow.insert(
                         row.type_name,
                         crate::content::moderation::workflow_of(&row.settings),
@@ -4609,7 +4626,7 @@ async fn validate_moderation_workflows(
     if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
         for pe in types {
             if let ConfigEntity::ItemType(t) = &pe.entity {
-                if crate::content::moderation::is_moderated(&t.settings) {
+                if crate::content::moderation::is_moderated(&t.type_name, &t.settings) {
                     type_workflow.insert(
                         t.type_name.clone(),
                         crate::content::moderation::workflow_of(&t.settings),
@@ -4783,7 +4800,7 @@ async fn validate_moderated_items(
     };
     let workflows: HashMap<&str, _> = settings
         .iter()
-        .filter(|(_, settings)| moderation::is_moderated(settings))
+        .filter(|(name, settings)| moderation::is_moderated(name, settings))
         .map(|(name, settings)| {
             let id = moderation::workflow_of(settings);
             (name.as_str(), moderation::find_stored(value.as_ref(), &id))

@@ -1352,13 +1352,14 @@ fn a_persons_export_gives_what_they_may_see_of_their_comments() {
 fn a_gather_of_comments_beside_profiles_keeps_both_rules() {
     run_test(async {
         let app = shared_app().await;
-        let s = secret(app).await;
+        // A name that both have a field of: what is under any other is nobody's to see.
+        let s = secret_in(app, "digest_frequency").await;
         let (person, _) = account(app, "bg11p10-prof", &[]).await;
         let word = format!("ppp{}", suffix());
         let profile = profile_of(app, person).await;
         sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
             .bind(profile)
-            .bind(json!({ "mood": word }))
+            .bind(json!({ "digest_frequency": word }))
             .execute(&app.db)
             .await
             .unwrap();
@@ -1374,13 +1375,13 @@ fn a_gather_of_comments_beside_profiles_keeps_both_rules() {
 
         let listed = json!({
             "base_table": "item", "kinds": ["comment", "profile"],
-            "filters": [{ "field": "fields.mood", "operator": "contains", "value": null,
-                          "exposed": true }],
-            "sorts": [{ "field": "fields.mood", "direction": "desc" }]
+            "filters": [{ "field": "fields.digest_frequency", "operator": "contains",
+                          "value": null, "exposed": true }],
+            "sorts": [{ "field": "fields.digest_frequency", "direction": "desc" }]
         });
         let id = gather(app, listed).await;
         let found = async |cookies: &str, value: &str| {
-            let uri = format!("/api/v1/query/{id}/execute?fields.mood={value}");
+            let uri = format!("/api/v1/query/{id}/execute?fields.digest_frequency={value}");
             let answer = page(app, cookies, &uri).await;
             let total: Value = serde_json::from_str(&answer).unwrap();
             (total["total"].clone(), answer)
