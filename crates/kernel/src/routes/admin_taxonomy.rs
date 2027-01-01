@@ -1253,9 +1253,17 @@ async fn added_elements(
     posted: Option<&PostedForm>,
     action: &str,
 ) -> anyhow::Result<(Vec<(String, FormElement)>, super::item_media::FormMedia)> {
-    let (builder, media) =
-        super::item_form::field_builder(state, session, user, added, item, posted, None, action)
-            .await?;
+    let (builder, media) = super::item_form::field_builder(
+        state,
+        session,
+        user,
+        added,
+        item,
+        posted,
+        None,
+        Some(action),
+    )
+    .await?;
     let inputs = builder.without_media_uploads().field_inputs(item);
     let elements = inputs
         .into_iter()
