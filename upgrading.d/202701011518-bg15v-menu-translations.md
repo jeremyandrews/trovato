@@ -5,7 +5,9 @@ on. Every other menu link looks as it did the day before.
 
 **Words of a link that were saved before show now.** This is only for a site that ran a build
 of `main` in which menu links are items: no screen led to the words, but the address
-`/admin/content/<id>/translate`, a tool or a plugin could save some. This lists them:
+`/admin/content/<id>/translate`, a tool or a plugin could save some. Words in the
+default language, of a link that was written in another one, show now too. This lists them
+all:
 
 ```sql
 SELECT s.machine_name AS site, l.menu_name AS menu, l.title AS link,

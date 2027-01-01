@@ -316,11 +316,13 @@ A link is translated as every item is: its words in a language are an item of ki
 **Translate** on the form of a link, and **Translate** beside each row of a menu, the links
 of plugins among them.
 
-**What a link shows on a page in another language**, the first there is of:
+**What a link shows on a page**, the first there is of:
 
-1. the published words of the link in that language;
-2. the title its page has in that language, when the text of the link is the page's own
-   title, and the viewer may see the page;
+1. the published words of the link in the language of the page. In the default language
+   too: a link that was written in another one can have words in it, as the older links can
+   after the default changes;
+2. in every language but the default, the title the page of the link has in it, when the
+   text of the link is the page's own title, and the viewer may see the page;
 3. the text of the link as it was written.
 
 A draft is not drawn, nor are words that were taken off the site. Without the content
@@ -349,8 +351,11 @@ more. What the rule would need a statement for is answered with the text of the 
 
 To show a translated title for such a link, translate the link itself.
 
-The published words come in the statement that reads the links, so a page in another
-language runs as many statements as before, with ten links or ten thousand.
+The published words come in the statement that reads the links, so a page runs as many
+statements as before, with ten links or ten thousand. A site with one language, or without
+the plugin, does not ask for them.
+
+Switching the plugin on or off for a site clears the cached menus on every server.
 
 ## What other systems ship
 

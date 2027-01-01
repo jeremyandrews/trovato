@@ -942,6 +942,73 @@ fn every_change_of_the_words_reaches_every_server() {
     });
 }
 
+/// Make `language` the default, as the language screen does.
+async fn make_default(language: &str) {
+    let db = &app().db;
+    for sql in [
+        "UPDATE language SET is_default = FALSE WHERE id <> $1",
+        "UPDATE language SET is_default = TRUE WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(language).execute(db).await.unwrap();
+    }
+    app().state.reload_languages().await.unwrap();
+    trovato_kernel::menu::invalidate_config_menus();
+}
+
+/// When another language becomes the default, the links written before show their words in
+/// it, and those written since the text they were written with. A label without words of its
+/// own shows its text in the default language, whatever its page is called there.
+#[test]
+fn the_default_language_shows_the_words_of_the_links() {
+    translated_alone(async {
+        common::defer_cleanup(|| make_default("en"));
+        let a = seed_site("bg15wdefault").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let page = a.page("Hay", "/hay", 1).await;
+        a.say(page, "it", "Fieno").await;
+        a.link("farm", "Hay", "/hay", None).await;
+        let shed = a.link("farm", "Shed", "/shed", None).await;
+        a.say(barn, "it", "Fienile").await;
+        a.say_as(shed, "it", "Bozza", false).await;
+        assert_eq!(
+            a.drawn("farm", "en").await,
+            ["0 Barn /barn", "0 Hay /hay", "0 Shed /shed"]
+        );
+
+        make_default("it").await;
+        let mill = a.link("farm", "Mulino", "/mulino", None).await;
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            [
+                "0 Fienile /barn",
+                "0 Hay /hay",
+                "0 Mulino /mulino",
+                "0 Shed /shed"
+            ]
+        );
+        a.say(mill, "en", "Mill").await;
+        assert_eq!(
+            a.drawn("farm", "en").await,
+            [
+                "0 Barn /en/barn",
+                "0 Hay /hay",
+                "0 Mill /en/mulino",
+                "0 Shed /en/shed"
+            ]
+        );
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            [
+                "0 Fienile /barn",
+                "0 Hay /hay",
+                "0 Mulino /mulino",
+                "0 Shed /shed"
+            ]
+        );
+    });
+}
+
 /// A site that switches the plugin off is drawn the original links at once, and its words
 /// again when it switches it on: on the server it did so on, and on every other.
 #[test]

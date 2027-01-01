@@ -329,15 +329,16 @@ async fn load_config_menus(
     stage: Uuid,
     language: &str,
 ) -> anyhow::Result<ConfigMenus> {
-    // Words in another language are the content translation plugin's. Without it every
-    // link shows the original.
-    let translated = language != state.default_language()
-        && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
+    // Words are the content translation plugin's. Without it every link shows the original.
+    let plugin = state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
+    let translated = plugin && language != state.default_language();
+    // A link has words in the default language when it was written in another one.
+    let worded = plugin && state.known_languages().len() > 1;
     let StageMenus {
         links,
         overrides,
         words,
-    } = if translated {
+    } = if worded {
         MenuLink::find_by_stage_in(state.db(), stage, language).await?
     } else {
         MenuLink::find_by_stage(state.db(), stage).await?
@@ -407,16 +408,22 @@ async fn load_config_menus(
 /// - its title as stored.
 ///
 /// One query for every menu of the stage, made when the cache is filled: `sources`
-/// is the alias resolution the loader already holds. `translated` is whether the site
-/// has words in `language`.
+/// is the alias resolution the loader already holds. `translated` is whether pages are
+/// translated into `language`, which they are not into the default one: there a link
+/// shows its own words or its title as stored.
 async fn localize_menu_links(
     state: &AppState,
-    links: Vec<MenuLink>,
+    mut links: Vec<MenuLink>,
     sources: &HashMap<String, String>,
     language: &str,
     translated: bool,
-    mut words: HashMap<Uuid, String>,
+    words: HashMap<Uuid, String>,
 ) -> anyhow::Result<Vec<(MenuLink, Option<PageTitle>)>> {
+    for link in &mut links {
+        if let Some(own) = words.get(&link.id) {
+            crate::content::translation::overlay_title(&mut link.title, own);
+        }
+    }
     let languages = state.languages();
     if links.is_empty() || languages.prefix(language).is_empty() {
         return Ok(links.into_iter().map(|link| (link, None)).collect());
@@ -468,11 +475,6 @@ async fn localize_menu_links(
         .into_iter()
         .zip(targets)
         .map(|(mut link, target)| {
-            let original = words.remove(&link.id).map(|words| {
-                let original = link.title.clone();
-                crate::content::translation::overlay_title(&mut link.title, &words);
-                original
-            });
             let Some(id) = target else {
                 // Not an item: a gather page, a term, the front page, a plugin
                 // route. Those are served under every language's prefix.
@@ -487,14 +489,15 @@ async fn localize_menu_links(
             };
 
             link.path = format!("/{language}{}", link.path);
-            let page_title = (original.is_none() && link.title == page.original).then(|| {
-                let mut title = link.title.clone();
-                crate::content::translation::overlay_title(&mut title, &page.translated);
-                PageTitle {
-                    title,
-                    page: Arc::clone(&page.facts),
-                }
-            });
+            let page_title =
+                (!words.contains_key(&link.id) && link.title == page.original).then(|| {
+                    let mut title = link.title.clone();
+                    crate::content::translation::overlay_title(&mut title, &page.translated);
+                    PageTitle {
+                        title,
+                        page: Arc::clone(&page.facts),
+                    }
+                });
             (link, page_title)
         })
         .collect())
