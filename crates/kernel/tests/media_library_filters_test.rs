@@ -92,6 +92,10 @@ async fn build_site(label: &str) -> TestApp {
     db.keep_until_exit().await;
     let app = TestApp::with_config(|config| {
         config.database_url = database_url;
+        // Each site serves most of this file's tests, four at a time, and a
+        // page holds a connection while a seed holds another: the small pool
+        // of an app of a test's own leaves a request waiting out its acquire.
+        config.database_max_connections = 10;
         config.plugins_dirs = vec![common::project_root().join("plugins")];
         common::without_jit(config);
     })
@@ -665,6 +669,22 @@ fn mine_newest_is_one_scan_of_its_index() {
         .execute(&app.db)
         .await
         .expect("seed the other sites");
+        let (app_db, authors) = (app.db.clone(), [vec![author], others.clone()].concat());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE author_id = ANY($1)")
+                .bind(&authors)
+                .execute(&app_db)
+                .await;
+            for sql in [
+                "DELETE FROM item WHERE tenant_id IN \
+                 (SELECT md5('bg15i-site-' || n)::uuid FROM generate_series(1, 9) n)",
+                "DELETE FROM tenant WHERE id IN \
+                 (SELECT md5('bg15i-site-' || n)::uuid FROM generate_series(1, 9) n)",
+                "ALTER TABLE item RESET (autovacuum_enabled)",
+            ] {
+                let _ = sqlx::query(sql).execute(&app_db).await;
+            }
+        });
         let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
         // One row in ten is this site's, one in two hundred the viewer's, the
         // rest five other people's.
@@ -747,6 +767,272 @@ fn mine_newest_is_one_scan_of_its_index() {
                 "{path}: {plan:#}"
             );
         }
+    });
+}
+
+/// The library's "previous" link, as a browser reads it.
+fn prev_link(page: &str) -> Option<String> {
+    let at = page.find("rel=\"prev\"")?;
+    let tag = &page[page[..at].rfind("<a ").expect("the link's start")..];
+    let tag = &tag[..tag.find('>').unwrap()];
+    let href = tag.split("href=\"").nth(1).expect("the link's address");
+    Some(
+        href[..href.find('"').unwrap()]
+            .replace("&#x2F;", "/")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// A media type of its own, a copy of `base` whose fields `limited` only
+/// some roles may see, removed when the test ends: a walk filtered to it
+/// examines this test's rows alone.
+async fn type_of_its_own(app: &'static TestApp, base: &str, limited: &[&str]) -> String {
+    let name = format!("mlf{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let limited: Vec<String> = limited.iter().map(|f| (*f).to_string()).collect();
+    sqlx::query(
+        "INSERT INTO item_type SELECT (jsonb_populate_record(t, jsonb_build_object( \
+             'type', $2::text, 'label', $2::text, \
+             'settings', jsonb_set(t.settings, '{fields}', ( \
+                 SELECT jsonb_agg(CASE WHEN f->>'field_name' = ANY($3) \
+                     THEN jsonb_set(f, '{settings}', \
+                          COALESCE(f->'settings', '{}') || '{\"access\": {\"view\": true}}') \
+                     ELSE f END ORDER BY n) \
+                 FROM jsonb_array_elements(t.settings->'fields') WITH ORDINALITY a(f, n)))))).* \
+         FROM item_type t WHERE t.type = $1",
+    )
+    .bind(base)
+    .bind(&name)
+    .bind(&limited)
+    .execute(&app.db)
+    .await
+    .expect("copy the image type");
+    let type_name = name.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&type_name)
+            .execute(&app.db)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&type_name)
+            .execute(&app.db)
+            .await;
+        let _ = app.state.content_types().reload_from_db().await;
+    });
+    app.state.content_types().reload_from_db().await.unwrap();
+    name
+}
+
+/// A page of the library and how many walks its request made: each walk
+/// examines at most 5,000 rows.
+async fn walked(app: &TestApp, path: &str, cookies: &str) -> (String, usize) {
+    let (page, statements) = Box::pin(statements_of(library(app, path, cookies))).await;
+    let walks = statements
+        .iter()
+        .filter(|s| s.contains("kind = 5") && s.contains("row_number()"))
+        .count();
+    (page, walks)
+}
+
+/// 5,200 media items of a type of their own, newest first: unpublished the
+/// 1st, the 2nd and the 5,100th, French the 1st alone. Every page of a
+/// filter walks once, so no request examines more than 5,000 rows, and every
+/// page, one with no match included, links to the pages beside it: forward
+/// past the bound to an empty end and back, and back past the bound to the
+/// start, which shows the matches there rather than walking again from it.
+#[test]
+fn a_filtered_walk_keeps_its_links_and_its_bound_both_ways() {
+    run_test(async {
+        let app = site();
+        let (author, cookies) = holder(app, &[OVERVIEW]).await;
+        let own = type_of_its_own(app, "document", &[]).await;
+        // Older than every other test's media and after them by name, so no
+        // other test's walk reaches these before its own rows. French is a
+        // language of this site alone: the database is this binary's own.
+        sqlx::query(
+            "INSERT INTO language (id, label) VALUES ('fr', 'French') ON CONFLICT DO NOTHING",
+        )
+        .execute(&app.db)
+        .await
+        .expect("add French");
+        let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
+        let at: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+                               sticky, fields, language, tenant_id, kind) \
+             SELECT gen_random_uuid(), $3, 'Zz walk ' || p, $1, \
+                    CASE WHEN p IN (1, 2, 5100) THEN 0 ELSE 1 END, \
+                    1000000000 - p, 1000000000 - p, 0, 0, '{}', \
+                    CASE WHEN p = 1 THEN 'fr' ELSE 'en' END, $2, 5 \
+             FROM generate_series(1, 5200) p ORDER BY p RETURNING id",
+        )
+        .bind(author)
+        .bind(DEFAULT_TENANT_ID)
+        .bind(&own)
+        .fetch_all(&mut *seed)
+        .await
+        .expect("seed the media");
+        common::triggers::commit_with_triggers(seed, &["item"]).await;
+        // The ids by place, newest first, from 1.
+        let place = |p: usize| at[p - 1];
+
+        // Back from the end, past the bound, to the start.
+        let first_path = format!("{ADMIN}?display=table&type={own}&status=0");
+        let (first, walks) = walked(app, &first_path, &cookies).await;
+        assert_eq!(walks, 1, "{first_path}");
+        assert_eq!(listed(&first), [place(1), place(2)]);
+        let more = link_named(&first, "Continue searching").expect("continue searching");
+        let (second, walks) = walked(app, &more, &cookies).await;
+        assert_eq!(walks, 1, "{more}");
+        assert_eq!(listed(&second), [place(5100)], "{more}");
+        assert!(next_link(&second).is_none(), "the list ends there");
+        let back = prev_link(&second).expect("a way back");
+        let (between, walks) = walked(app, &back, &cookies).await;
+        assert_eq!(walks, 1, "{back}");
+        assert!(
+            listed(&between).is_empty(),
+            "no match among the 5,000 before"
+        );
+        assert!(
+            !between.contains("No media matches this filter."),
+            "{back}: the filter matches media on either side"
+        );
+        assert!(between.contains("No media on this page matches this filter."));
+        let forward = next_link(&between).expect("a way forward from an empty page");
+        assert_eq!(
+            listed(&library(app, &forward, &cookies).await),
+            [place(5100)],
+            "{forward}: forward leads back to the page it came from"
+        );
+        let start = prev_link(&between).expect("a way further back");
+        let (start_page, walks) = walked(app, &start, &cookies).await;
+        assert_eq!(
+            walks, 1,
+            "{start}: the walk back to the start is the request's only walk"
+        );
+        assert_eq!(listed(&start_page), [place(1), place(2)], "{start}");
+        assert!(prev_link(&start_page).is_none(), "{start}: the start");
+        assert!(
+            next_link(&start_page).is_some(),
+            "{start}: the list goes on"
+        );
+
+        // Forward past the bound to an empty end, and back.
+        let french = format!("{ADMIN}?display=table&type={own}&language=fr");
+        let (first, _) = walked(app, &french, &cookies).await;
+        assert_eq!(listed(&first), [place(1)]);
+        let more = link_named(&first, "Continue searching").expect("continue searching");
+        let (end, walks) = walked(app, &more, &cookies).await;
+        assert_eq!(walks, 1, "{more}");
+        assert!(listed(&end).is_empty());
+        assert!(
+            !end.contains("No media matches this filter."),
+            "{more}: the filter matched the first"
+        );
+        assert!(next_link(&end).is_none(), "{more}: the end");
+        let back = prev_link(&end).expect("an empty end keeps its way back");
+        assert_eq!(
+            listed(&library(app, &back, &cookies).await),
+            [place(1)],
+            "{back}"
+        );
+    });
+}
+
+/// "Missing alt text" lists a media item only to a viewer who may read its
+/// alternative text and its decorative mark: to anyone else that it is listed
+/// would say what those fields hold, in a table as in a grid.
+#[test]
+fn missing_alt_text_holds_to_who_may_read_it() {
+    run_test(async {
+        let app = site();
+        let limited = type_of_its_own(app, "image", &["alt", "field_alt_text", "decorative"]).await;
+        let (author, denied) = holder(app, &[OVERVIEW]).await;
+        let permissions: Vec<String> = ["alt", "field_alt_text", "decorative"]
+            .iter()
+            .map(|field| trovato_kernel::content::field_limits::permission("view", &limited, field))
+            .collect();
+        let mut granted: Vec<&str> = permissions.iter().map(String::as_str).collect();
+        granted.push(OVERVIEW);
+        let (_, allowed) = holder(app, &granted).await;
+        let now = chrono::Utc::now().timestamp();
+        let missing = media(
+            app,
+            Media {
+                author,
+                item_type: &limited,
+                title: "No words yet",
+                status: 1,
+                language: "en",
+                at: now,
+                fields: json!({ "decorative": false }),
+            },
+        )
+        .await;
+        for display in ["table", "grid"] {
+            let path = format!("{ADMIN}?display={display}&type={limited}&alt=missing");
+            assert_eq!(
+                listed(&library(app, &path, &allowed).await),
+                [missing],
+                "{path}: who may read the fields"
+            );
+            assert!(
+                listed(&library(app, &path, &denied).await).is_empty(),
+                "{path}: who may not read them"
+            );
+            let all = format!("{ADMIN}?display={display}&type={limited}");
+            assert_eq!(
+                listed(&library(app, &all, &denied).await),
+                [missing],
+                "{all}: the media item itself is listed"
+            );
+        }
+    });
+}
+
+/// The filters combine: "mine" with another person's name is nobody's media,
+/// and with one's own name one's own.
+#[test]
+fn mine_with_another_author_is_nobodys() {
+    run_test(async {
+        let app = site();
+        let own = type_of_its_own(app, "document", &[]).await;
+        let (viewer, cookies) = holder(app, &[OVERVIEW]).await;
+        let (other, _) = holder(app, &[]).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut by = Vec::new();
+        for (author, title) in [(viewer, "Mine"), (other, "Theirs")] {
+            let id = media(
+                app,
+                Media {
+                    author,
+                    item_type: &own,
+                    title,
+                    status: 1,
+                    language: "en",
+                    at: now,
+                    fields: json!({}),
+                },
+            )
+            .await;
+            by.push(id);
+        }
+        let other_name = name_of(app, other).await;
+        let viewer_name = name_of(app, viewer).await;
+        let at = |more: &str| format!("{ADMIN}?display=table&type={own}&mine=1&{more}");
+        let path = at(&format!("author={other_name}"));
+        let page = library(app, &path, &cookies).await;
+        assert!(listed(&page).is_empty(), "{path}");
+        assert!(page.contains("No media matches this filter."), "{path}");
+        let path = at(&format!("author={viewer_name}"));
+        assert_eq!(
+            listed(&library(app, &path, &cookies).await),
+            [by[0]],
+            "{path}"
+        );
+        let path = at("author=nobody-has-this-name");
+        assert!(
+            listed(&library(app, &path, &cookies).await).is_empty(),
+            "{path}"
+        );
     });
 }
 
@@ -1018,4 +1304,65 @@ fn the_browse_api_lists_media_by_cursor() {
 /// The path of a `local://` uri, as its address ends.
 fn hidden_uri_path(uri: &str) -> String {
     uri.strip_prefix("local://").unwrap_or(uri).to_string()
+}
+
+/// A file administrator browses every file, but learns of a media item only
+/// where the media rule lets them view it: another person's unpublished image
+/// that nothing uses is listed as a file, without its media item's keys, and
+/// with them to a holder of `access media overview`.
+#[test]
+fn a_file_administrator_learns_nothing_of_media_they_may_not_view() {
+    run_test(async {
+        let app = site();
+        let marker = word("bgfiles");
+        let (uploader, _) = holder(app, &[]).await;
+        let (_, files_cookies) = holder(app, &["access files"]).await;
+        let (_, seer_cookies) = holder(app, &[OVERVIEW]).await;
+        let name = format!("{marker}-quiet.png");
+        let (file, _) = upload(app, uploader, &name, "image/png", &png()).await;
+        let hidden = media(
+            app,
+            Media {
+                author: uploader,
+                item_type: "image",
+                title: "A quiet cove",
+                status: 0,
+                language: "en",
+                at: chrono::Utc::now().timestamp(),
+                fields: json!({ "file": file.to_string(), "alt": "A quiet cove at dusk",
+                                "decorative": false }),
+            },
+        )
+        .await;
+        sqlx::query("UPDATE file_managed SET media_id = $2 WHERE id = $1")
+            .bind(file)
+            .bind(hidden)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let entry = |answer: &Value| {
+            answer["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["filename"] == name.as_str())
+                .unwrap_or_else(|| panic!("the file is listed: {answer}"))
+                .clone()
+        };
+
+        let (status, answer) = browse(app, &files_cookies, &format!("q={marker}")).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let listed = entry(&answer);
+        assert_eq!(listed["id"], file.to_string(), "the file is theirs to see");
+        for key in ["media_id", "type", "alt"] {
+            assert!(listed[key].is_null(), "`{key}` is kept: {listed}");
+        }
+        assert_eq!(listed["decorative"], false);
+
+        let (status, answer) = browse(app, &seer_cookies, &format!("q={marker}")).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let listed = entry(&answer);
+        assert_eq!(listed["media_id"], hidden.to_string());
+        assert_eq!(listed["alt"], "A quiet cove at dusk");
+    });
 }
