@@ -612,9 +612,17 @@ async fn own_address(
             match state.gather().term_page(item.id, &language).await {
                 // An alias written straight to the table may name another
                 // host; the site is not left for it.
-                Ok(page) => page
+                Ok(Some(page)) => Some(page)
                     .filter(|page| super::helpers::is_local_path(page))
                     .map(|page| format!("{prefix}{page}")),
+                // A tag with no page of its own is shown on its category's
+                // page, for a viewer who may open it (BG11 part 13).
+                Ok(None) if asked == ItemAddress::Page => {
+                    super::admin_taxonomy::category_page(state, viewer, item.id)
+                        .await
+                        .map(|page| format!("{prefix}{page}"))
+                }
+                Ok(None) => None,
                 Err(e) => {
                     tracing::warn!(item_id = %item.id, error = %e, "a tag's page could not be read");
                     None

@@ -23,6 +23,7 @@ use super::profile_kind::AccountWrite;
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
 use super::translation_drafts::{self, Asked};
+use crate::cache::drop_entries::drop_entries;
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
@@ -1198,8 +1199,6 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
-                    // One site's entries are dropped by `clear_local_tenant`.
-                    .support_invalidation_closures()
                     .build(),
                 field_access_cache,
                 field_access_flushes: std::sync::atomic::AtomicU64::new(0),
@@ -10814,11 +10813,9 @@ impl ItemService {
     /// Clear this server's cached items of one site, and no other site's:
     /// what another server's [`bump_tenant`] does here.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
-        // Infallible: the cache is built with invalidation closures.
-        let _ = self
-            .inner
-            .cache
-            .invalidate_entries_if(move |_, (_, entry_tenant)| *entry_tenant == tenant);
+        drop_entries(&self.inner.cache, |_, (_, entry_tenant)| {
+            *entry_tenant == tenant
+        });
     }
 
     /// Every stage and the resolved workflow, read from Postgres.

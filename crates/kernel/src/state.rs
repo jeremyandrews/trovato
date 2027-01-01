@@ -2430,10 +2430,13 @@ impl AppState {
         match invalidation {
             Invalidation::Tenant(CacheKind::Items, tenant) => {
                 self.items().clear_local_tenant(tenant);
+                // It read a whole cache, and a poll may name many sites: let others run.
+                tokio::task::yield_now().await;
                 true
             }
             Invalidation::Tenant(CacheKind::Permissions, tenant) => {
                 self.permissions().clear_local_tenant(tenant);
+                tokio::task::yield_now().await;
                 true
             }
             Invalidation::Tenant(CacheKind::ContentTypes, tenant) => {
