@@ -9,14 +9,14 @@
 //! The kernel's jobs ([`UniqueCheckExecutor`]) then claim every value in `item_unique`,
 //! walking each site's items in the order of their ids, their open stage revisions with
 //! them, at most [`BATCH`] items in one transaction. Every write claims too meanwhile
-//! ([`asked_of`]), so a value the walk has passed cannot be taken again, and the walk and
+//! (`asked_of`), so a value the walk has passed cannot be taken again, and the walk and
 //! a write meet at the primary key. At the end either nothing was held twice, and the
 //! setting is stored and the check removed in one transaction
-//! ([`ContentTypeRegistry::finish_unique`]), or the check keeps the items that hold a
+//! (`ContentTypeRegistry::finish_unique`), or the check keeps the items that hold a
 //! value twice, and no claim.
 //!
 //! **Locks.** A batch locks its check, then its items (`FOR SHARE`), then claims, and
-//! waits for none of them longer than [`PATIENCE`]: it gives way and is tried again, so a
+//! waits for none of them longer than `PATIENCE`: it gives way and is tried again, so a
 //! save waits for one batch at most, and never for the walk. The lock
 //! `item_unique:<type>` is held alone when a check starts and when it ends, after the
 //! type's row and the check; a write of an item holds it shared, after the item's row.
@@ -473,7 +473,7 @@ impl UniqueCheckExecutor {
         .context("failed to queue a check's job")
     }
 
-    /// Run one job of `check`: batches, until it ends or the job has worked [`JOB`], when
+    /// Run one job of `check`: batches, until it ends or the job has worked `JOB`, when
     /// the next job goes on.
     ///
     /// # Errors
