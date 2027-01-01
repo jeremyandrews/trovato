@@ -1366,6 +1366,8 @@ fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 r
 cat > "$WORK/changed-stub" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+# A shard asks for this answer alone: the others read the whole tree.
+[ "$*" = "pull_request 7 second_pass" ] || exit 3
 printf '%b' "$ANSWER"
 exit "${STUB_EXIT:-0}"
 STUB
@@ -1531,9 +1533,10 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 &/'
 
 # ── the jobs a pull request may skip (B575bv) ────────────────────────────────
-# Coverage, the theme checks and the two cluster jobs, and no other job, read
-# the `changes` job's answers; each skips only on the `false` of a `changes` job
-# that succeeded, and the job that tests the cluster never does;
+# Coverage, the theme and the administration's checks, the two cluster jobs and
+# the Pagefind Harness, and no other job, read the `changes` job's answers; each skips only on the `false` of a `changes` job
+# that succeeded, and the job that tests the cluster never does; the release build
+# (Build) reads none and never runs on a pull request (B575cf);
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
 #
@@ -1559,7 +1562,7 @@ skip_wiring() { # skip_wiring <ci.yml>
   split_jobs "$1"
   # The file names in the workflow's order, which is the order grep lists them in.
   readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
-  if [ "$readers" != "coverage admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage pagefind-harness admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
@@ -1599,6 +1602,11 @@ Shard time budget|(steps.pass2.outcome == 'success' || $one)
 EOF
   if ! job_has test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
   if ! job_has cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.harness != 'false') }}"; then echo "pagefind-harness' if: is not the expected one"; ok=1; fi
+  if ! job_has pagefind-harness -xF "    needs: changes"; then echo "pagefind-harness does not wait for the changes job"; ok=1; fi
+  if ! job_has changes -xF '      harness: ${{ steps.decide.outputs.harness }}'; then echo "the changes job does not hand on the harness's answer"; ok=1; fi
+  # The release build reads no answer: every event but the nightly run and a pull request.
+  if ! job_has build -xF "    if: github.event_name != 'schedule' && github.event_name != 'pull_request'"; then echo "build's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
   if ! job_has cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
   return "$ok"
@@ -1612,6 +1620,13 @@ expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/wor
 skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
 skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
 skip_wiring_edit "the release image skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false')/needs.changes.outputs.release_image != 'false'/"
+skip_wiring_edit "the harness skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.harness != 'false')/needs.changes.outputs.harness != 'false'/"
+skip_wiring_edit "the harness skipped when the changes job failed or never ran fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/needs.changes.result != 'success' || /needs.changes.result == 'success' \&\& /"
+skip_wiring_edit "the harness skipped with a changes job that failed, for want of !cancelled(), fails" "/^  pagefind-harness:\$/,/^  editor:\$/s/!cancelled() \&\& //"
+skip_wiring_edit "a harness that does not wait for the answer fails" "/^  pagefind-harness:\$/,/^  editor:\$/{/^    needs: changes\$/d;}"
+skip_wiring_edit "an answer on the harness that is not handed on fails" '/^      harness: /d'
+skip_wiring_edit "a release build on pull requests fails" "/^  build:\$/,/^  doc:\$/s/ \&\& github.event_name != 'pull_request'//"
+skip_wiring_edit "a release build on pushes alone fails" "/^  build:\$/,/^  doc:\$/s/if: .*/if: github.event_name == 'push'/"
 skip_wiring_edit "a Cluster job that is skipped with its image fails" "/^  cluster:\$/,/^  cluster-image:\$/s/if: .*schedule.*/if: needs.cluster-image.result == 'success'/"
 skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-cluster-source.sh/true/'
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
@@ -4423,6 +4438,10 @@ helper_left_nothing() {
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+# The real binary, asked as a Test shard asks: that answer and no other.
+expect "changed jobs: the second pass alone" 0 "$CI_CHANGED_JOBS" pull_request 7 second_pass
+if [ "$(grep -c "=" "$WORK/out")" = 1 ] && grep -q "^second_pass=" "$WORK/out"; then pass "changed jobs: and nothing else"; else fail "changed jobs: and nothing else"; fi
+expect "changed jobs: no other answer alone" 1 "$CI_CHANGED_JOBS" pull_request 7 harness
 expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_GATE_ISSUES" -a -x "$FLAKE_LINT" -a -x "$CI_CHECK_PENDING_LIST" -a -x "$CI_CHECK_SITE_MANIFESTS" -a -x "$CI_CHECK_CACHE_ENV" -a -x "$CI_CHECK_SELF_HOSTED_ACTOR" -a -x "$CI_CHECK_SHARED_FILES"
 
 # ── ci-check-shared-files (B625), through scripts/changelog-check.sh ────────
