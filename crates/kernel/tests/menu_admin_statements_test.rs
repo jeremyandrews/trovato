@@ -194,33 +194,42 @@ fn overrides_of_plugin_entries_cost_no_statement() {
                 site.many_links("main", links).await;
             }
             let (visitor, owner) = (Browser::anonymous(&site.host), site.owner().await);
-            // The fewest of a few reads, as `fewest` has it: another process may clear the caches.
-            let few = async |who: &Browser, path: &str, cold: bool| {
-                let mut few = usize::MAX;
-                for _ in 0..6 {
-                    if cold {
-                        trovato_kernel::menu::clear_local_config_menus();
-                    }
-                    let (answer, statements) = statements_of(who.get(path)).await;
-                    assert_eq!(answer.status, axum::http::StatusCode::OK);
-                    few = few.min(statements);
-                }
-                few
-            };
             let menu = format!("{MENUS}/main");
-            let cost = async || {
-                (
-                    few(&visitor, "/", false).await,
-                    few(&visitor, "/", true).await,
-                    few(&owner, &menu, false).await,
-                )
+            // The fewest of some reads: warm, after the menus are cleared, and of the menu page.
+            let cost = async |fewest: &mut [usize; 3]| {
+                for (at, (who, path, cold)) in [
+                    (&visitor, "/", false),
+                    (&visitor, "/", true),
+                    (&owner, menu.as_str(), false),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    for _ in 0..4 {
+                        if cold {
+                            trovato_kernel::menu::clear_local_config_menus();
+                        }
+                        let (answer, statements) = statements_of(who.get(path)).await;
+                        assert_eq!(answer.status, axum::http::StatusCode::OK);
+                        fewest[at] = fewest[at].min(statements);
+                    }
+                }
             };
-            set(site.tenant, 0).await;
-            let none = cost().await;
-            set(site.tenant, 50).await;
-            let fifty = cost().await;
-            println!("{links} links: (warm, cold, menu page) {none:?}, with overrides {fifty:?}");
-            assert!(none.0 > 0 && none.1 > none.0, "statements are counted");
+            // Another process may clear the menus before each read of a round. A further round
+            // only brings a figure down to what the page costs, so one statement more for an
+            // override is there after the last round too.
+            let (mut none, mut fifty) = ([usize::MAX; 3], [usize::MAX; 3]);
+            for _ in 0..12 {
+                set(site.tenant, 0).await;
+                cost(&mut none).await;
+                set(site.tenant, 50).await;
+                cost(&mut fifty).await;
+                if none == fifty && none[0] < none[1] {
+                    break;
+                }
+            }
+            println!("{links} links: [warm, cold, menu page] {none:?}, with overrides {fifty:?}");
+            assert!(none[0] > 0 && none[0] < none[1], "statements are counted");
             assert_eq!(none, fifty, "{links} links");
         }
     });

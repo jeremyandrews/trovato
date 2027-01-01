@@ -112,7 +112,9 @@ fn site() -> &'static TestApp {
     })
 }
 
-/// Run `test` with no other beside it, on a site without a link or an override.
+/// Run `test` with no other beside it, on a site without a link, an override or a tile of
+/// another test. They are taken away here and not when a test ends, since the next one may
+/// have begun by then.
 fn on_site<F: std::future::Future<Output = ()>>(test: F) {
     site();
     common::run_test(async {
@@ -121,6 +123,13 @@ fn on_site<F: std::future::Future<Output = ()>>(test: F) {
             .execute(&app().db)
             .await
             .unwrap();
+        for tile in Tile::list_all(&app().db).await.expect("list the tiles") {
+            if tile.machine_name.starts_with("bg15vo_") {
+                Tile::delete(&app().db, tile.id)
+                    .await
+                    .expect("remove a tile");
+            }
+        }
         store("main", None).await;
         store("account", None).await;
         test.await;
@@ -404,7 +413,7 @@ fn an_entry_of_the_account_links_is_renamed_moved_and_hidden() {
 #[test]
 fn the_tile_of_the_main_menu_draws_the_overrides() {
     on_site(async {
-        let tile = Tile::create(
+        Tile::create(
             &app().db,
             CreateTile {
                 machine_name: format!("bg15vo_{}", suffix()),
@@ -421,11 +430,6 @@ fn the_tile_of_the_main_menu_draws_the_overrides() {
         )
         .await
         .expect("place the tile");
-        let pool = app().db.clone();
-        let id = tile.id;
-        common::defer_cleanup(move || async move {
-            let _ = Tile::delete(&pool, id).await;
-        });
         call_here(
             SET,
             json!({ "menu_name": "main", "path": "/blog", "title": "News", "weight": 8 }),
