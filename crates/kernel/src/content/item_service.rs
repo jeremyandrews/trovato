@@ -17,6 +17,7 @@ use super::field_value;
 use super::file_refs::{self, FileReferences};
 use super::item_checks::{LinkTargets, LockedCheck, Titles};
 use super::kind::{MENU_LINK_CODE, PROFILE_CODE};
+use super::media_uploads::{self, MediaUpload, NewMedia, ReadyMedia};
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
@@ -251,6 +252,22 @@ pub(crate) enum GroupPrefetch {
     Facts(Arc<crate::group::GroupTypeSet>, crate::group::GroupFacts),
     /// The facts could not be read: every governed item is denied.
     Failed,
+}
+
+/// A new item that has passed its gates, presave tap and checks
+/// ([`ItemService::ready_to_create`]), and what is written with it.
+struct ReadyItem {
+    input: CreateItem,
+    alias: crate::content::item_alias::AliasWrite,
+    refs: FileReferences,
+    moderation_state: Option<String>,
+    /// Its type's media settings, when it is a media item.
+    media: Option<crate::content::media::MediaTypeSettings>,
+    /// The seed of the group it is, when its type is a group type and the caller
+    /// gave none.
+    new_group: Option<crate::group::GroupSeed>,
+    /// What a menu link's save asks for once a plugin led it elsewhere.
+    plugins_link: Option<LinkWrite>,
 }
 
 /// What a batch of items is viewed through, read once for the batch: a media
@@ -1800,6 +1817,7 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -1822,6 +1840,7 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -1844,6 +1863,7 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             Some((menu, write)),
+            Vec::new(),
         )
         .await
     }
@@ -1858,8 +1878,67 @@ impl ItemService {
     /// `user` may change the site's menus: that alone is what putting it on Live
     /// and enabling it ask for, so the stage move and publish gates, which are
     /// content's, and a moderation workflow do not apply to it.
+    ///
+    /// `uploads` are the media items made with it, in its transaction.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn create_inner(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+        group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        menu: Option<(&str, &LinkWrite)>,
+        uploads: Vec<MediaUpload>,
+    ) -> Result<Item> {
+        let uploads = self
+            .ready_uploads(uploads, &input.item_type, input.fields.as_ref(), user)
+            .await?;
+        let ready = Box::pin(self.ready_to_create(
+            input,
+            created,
+            moderation_state,
+            user,
+            group,
+            retention_days,
+            alias,
+            menu,
+            &uploads.types(),
+        ))
+        .await?;
+        let group = group.or(ready.new_group.as_ref());
+
+        // Create the item in the database
+        let item = Item::create_with_file_refs(
+            &self.inner.pool,
+            ready.input,
+            &ready.alias,
+            Some(&ready.refs),
+            created,
+            ready.moderation_state.as_deref(),
+            group,
+            retention_days,
+            Some(self.adoption(ready.media.as_ref())),
+            menu.map(|(menu, write)| {
+                let write = ready.plugins_link.as_ref().unwrap_or(write);
+                crate::models::item::Place::Menu(menu, write)
+            }),
+            &uploads,
+        )
+        .await?;
+        self.announce_uploads(&uploads, user).await;
+        self.announce_created(&item, &ready.alias, group, user)
+            .await;
+        Ok(item)
+    }
+
+    /// A new item's gates, presave tap and checks: everything a create does
+    /// before it writes. `known` are the media items the same save makes, which
+    /// its fields may name though they are not there yet.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
+    async fn ready_to_create(
         &self,
         mut input: CreateItem,
         created: Option<i64>,
@@ -1869,7 +1948,8 @@ impl ItemService {
         retention_days: Option<i32>,
         alias: crate::content::item_alias::AliasWrite,
         menu: Option<(&str, &LinkWrite)>,
-    ) -> Result<Item> {
+        known: &HashMap<Uuid, String>,
+    ) -> Result<ReadyItem> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
         // An item that names no language is in the site's default language,
@@ -1981,7 +2061,6 @@ impl ItemService {
         }
 
         let plugins_link = menu.and_then(|(_, write)| led_by_plugin(write, input.fields.as_ref()));
-        let menu = menu.map(|(menu, write)| (menu, plugins_link.as_ref().unwrap_or(write)));
 
         // Pages are checked after presave, so what is stored is what passed.
         self.validate_page_builder_fields(
@@ -2016,7 +2095,7 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now(Some(user)),
+                LinkTargets::With(user, known),
             )
             .await?;
         // A comment is placed on its host, a menu link in its menu and a
@@ -2115,7 +2194,6 @@ impl ItemService {
                 None => None,
             },
         };
-        let group = group.or(new_group.as_ref());
 
         // The address: the one asked for, or the type's automatic one. A menu
         // link takes no automatic address.
@@ -2125,23 +2203,28 @@ impl ItemService {
             self.address_of_new(&input, created, alias).await?
         };
 
-        // Create the item in the database
-        let item = Item::create_with_file_refs(
-            &self.inner.pool,
+        Ok(ReadyItem {
             input,
-            &alias,
-            Some(&refs),
-            created,
-            moderated_state.as_deref(),
-            group,
-            retention_days,
-            Some(self.adoption(media.as_ref())),
-            menu.map(|(menu, write)| crate::models::item::Place::Menu(menu, write)),
-        )
-        .await?;
+            alias,
+            refs,
+            moderation_state: moderated_state,
+            media,
+            new_group,
+            plugins_link,
+        })
+    }
 
+    /// What follows a create that is committed: the caches and pages it makes
+    /// old, the taps that hear of it and the audit log.
+    async fn announce_created(
+        &self,
+        item: &Item,
+        alias: &crate::content::item_alias::AliasWrite,
+        group: Option<&crate::group::GroupSeed>,
+        user: &UserContext,
+    ) {
         // The address it was written at: menus and the alias lookups read it.
-        if alias != crate::content::item_alias::AliasWrite::Keep {
+        if *alias != crate::content::item_alias::AliasWrite::Keep {
             crate::menu::invalidate_config_menus();
         }
 
@@ -2159,22 +2242,153 @@ impl ItemService {
 
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
-        let item_json = told(&item).context("serialize item")?;
-        self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
-            .await;
+        match told(item) {
+            Ok(item_json) => {
+                self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
+                    .await;
+            }
+            Err(e) => warn!(item_id = %item.id, error = %e, "failed to serialize a new item"),
+        }
 
         // Fire tap_item_update_index so plugins can index the new item.
-        self.index_item(&item, user).await;
+        self.index_item(item, user).await;
 
         info!(item_id = %item.id, item_type = %item.item_type, "item created");
-        self.audit("create", item.id, Some(user), Self::audit_details(&item))
+        self.audit("create", item.id, Some(user), Self::audit_details(item))
             .await;
         // After `tap_item_insert`, so a plugin hears of the group before it
         // hears of its member.
         if let Some(group) = group {
-            group.announce(self, &item).await;
+            group.announce(self, item).await;
         }
-        Ok(item)
+    }
+
+    /// The media items `uploads` asks for, each through the create of any media
+    /// item, for a write of an item of `item_type` whose values are `fields`.
+    /// The files are stored already; nothing is written here.
+    ///
+    /// Its status is the media rule's and its type's to decide: published for
+    /// who may publish, whatever the item's own. A refusal is told beside the
+    /// field's upload ([`media_uploads::beside_the_upload`]).
+    ///
+    /// # Errors
+    ///
+    /// A refusal of one of them, or a statement's failure.
+    async fn ready_uploads(
+        &self,
+        uploads: Vec<MediaUpload>,
+        item_type: &str,
+        fields: Option<&serde_json::Value>,
+        user: &UserContext,
+    ) -> Result<NewMedia<'_>> {
+        let mut ready = NewMedia {
+            storage: self.file_storage(),
+            items: Vec::with_capacity(uploads.len()),
+        };
+        if uploads.is_empty() {
+            return Ok(ready);
+        }
+        let definitions = self.field_definitions(item_type);
+        for upload in uploads {
+            let refused = |message: &str| {
+                super::InvalidFieldValues(vec![super::field_values::FieldValueError::on_field(
+                    &media_uploads::upload_element(&upload.field),
+                    message,
+                )])
+            };
+            // The field names it, and takes its type.
+            let takes = definitions
+                .iter()
+                .find(|d| d.field_name == upload.field)
+                .filter(|d| super::media_field::is_media_field(d))
+                .is_some_and(|d| {
+                    let types = super::media_field::allowed_types(d);
+                    types.is_empty() || types.contains(&upload.media_type)
+                });
+            let named = file_refs::distinct_uuids(fields.and_then(|f| f.get(&upload.field)))
+                .contains(&upload.id);
+            if !takes || !named {
+                return Err(refused("This field does not take the uploaded file.").into());
+            }
+            let mut conn = self.inner.pool.acquire().await?;
+            let (own, _, settings, _) =
+                file_refs::load_type_checks(&mut conn, &upload.media_type, None).await?;
+            drop(conn);
+            let Some(settings) = settings.filter(|s| !s.source_field.is_empty()) else {
+                return Err(refused("This field does not take the uploaded file.").into());
+            };
+            let has = |name: &str| own.iter().any(|d| d.field_name == name);
+            let mut values = serde_json::Map::new();
+            values.insert(
+                settings.source_field.clone(),
+                serde_json::Value::from(upload.file.to_string()),
+            );
+            let words = upload.alt.as_deref().map(str::trim).unwrap_or_default();
+            if let Some(alt) = super::media::ALT_FIELDS.into_iter().find(|f| has(f))
+                && !words.is_empty()
+            {
+                values.insert(alt.to_string(), serde_json::Value::from(words));
+            }
+            if upload.decorative && has(super::media::DECORATIVE_FIELD) {
+                values.insert(
+                    super::media::DECORATIVE_FIELD.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            let input = CreateItem {
+                item_type: upload.media_type.clone(),
+                title: upload.name.clone(),
+                author_id: user.id,
+                status: None,
+                promote: None,
+                sticky: None,
+                fields: Some(serde_json::Value::Object(values)),
+                stage_id: None,
+                language: None,
+                log: None,
+            };
+            let created = Box::pin(self.ready_to_create(
+                input,
+                None,
+                None,
+                user,
+                None,
+                None,
+                crate::content::item_alias::AliasWrite::Keep,
+                None,
+                &HashMap::new(),
+            ))
+            .await
+            .map_err(|e| media_uploads::beside_the_upload(e, &upload.field))?;
+            ready.items.push(ReadyMedia {
+                id: upload.id,
+                input: created.input,
+                alias: created.alias,
+                refs: created.refs,
+                moderation_state: created.moderation_state,
+                settings: created.media,
+            });
+        }
+        Ok(ready)
+    }
+
+    /// [`Self::announce_created`] for each media item a save made, once it is
+    /// committed.
+    async fn announce_uploads(&self, uploads: &NewMedia<'_>, user: &UserContext) {
+        for media in &uploads.items {
+            match Item::find_by_id(&self.inner.pool, media.id).await {
+                Ok(Some(item)) => {
+                    self.announce_created(&item, &media.alias, None, user).await;
+                    if media.alias != crate::content::item_alias::AliasWrite::Keep {
+                        crate::models::MenuLink::led();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(item_id = %media.id, error = %e, "a new media item could not be read");
+                }
+            }
+        }
     }
 
     /// Clone an item into a new, unpublished draft (B306).
@@ -2563,6 +2777,7 @@ impl ItemService {
                 stored_status: None,
             },
             None,
+            &HashSet::new(),
         )
         .await;
         if let Err(e) = checked {
@@ -4742,6 +4957,7 @@ impl ItemService {
             crate::content::item_alias::AliasWrite::Keep,
             &LinkWrite::default(),
             user,
+            Vec::new(),
         )
         .await
     }
@@ -4765,17 +4981,8 @@ impl ItemService {
         alias: crate::content::item_alias::AliasWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(
-            id,
-            input,
-            moderation_state,
-            stage,
-            None,
-            alias,
-            &LinkWrite::default(),
-            user,
-        )
-        .await
+        self.update_with_media(id, input, moderation_state, stage, alias, Vec::new(), user)
+            .await
     }
 
     /// Every save of a menu link with what a person asks for besides its fields
@@ -4789,8 +4996,52 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<Option<Item>> {
         let keep = crate::content::item_alias::AliasWrite::Keep;
-        self.update_checked(id, input, None, None, expected, keep, write, user)
-            .await
+        self.update_checked(
+            id,
+            input,
+            None,
+            None,
+            expected,
+            keep,
+            write,
+            user,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::update_addressed`], making the media items `uploads` in the save's
+    /// own transaction ([`crate::content::media_uploads`]). `input.fields` names
+    /// each by the id its upload gives it. Nothing is made when the save is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_addressed`], and the refusal of a media item, told beside
+    /// its field's upload.
+    #[allow(clippy::too_many_arguments)] // One update's every input; a struct would only rename them.
+    pub async fn update_with_media(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
+        uploads: Vec<MediaUpload>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(
+            id,
+            input,
+            moderation_state,
+            stage,
+            None,
+            alias,
+            &LinkWrite::default(),
+            user,
+            uploads,
+        )
+        .await
     }
 
     /// [`Self::update`], only while the item is at revision `expected`: its
@@ -4819,6 +5070,7 @@ impl ItemService {
             crate::content::item_alias::AliasWrite::Keep,
             &LinkWrite::default(),
             user,
+            Vec::new(),
         )
         .await
     }
@@ -4880,11 +5132,18 @@ impl ItemService {
         alias: crate::content::item_alias::AliasWrite,
         write: &LinkWrite,
         user: &UserContext,
+        uploads: Vec<MediaUpload>,
     ) -> Result<Option<Item>> {
         self.refuse_reserved_address(&alias).await?;
         // A comment is saved by its own rule, with its own taps, and so is a
         // tag.
-        match self.load_ordinary(id).await?.map(|item| item.kind) {
+        let stored = self.load_ordinary(id).await?;
+        match stored.as_ref().map(|item| item.kind) {
+            Some(crate::content::kind::COMMENT_CODE | crate::content::kind::TAG_CODE)
+                if !uploads.is_empty() =>
+            {
+                anyhow::bail!("a comment and a tag are saved without uploads");
+            }
             Some(crate::content::kind::COMMENT_CODE) => {
                 return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
             }
@@ -4894,6 +5153,13 @@ impl ItemService {
             _ => {}
         }
         Self::gate_status(input.status)?;
+        let uploads = match &stored {
+            Some(item) => {
+                self.ready_uploads(uploads, &item.item_type, input.fields.as_ref(), user)
+                    .await?
+            }
+            None => return Ok(None),
+        };
         let mut attempt = 1;
         let mut presaved = None;
         loop {
@@ -4907,6 +5173,7 @@ impl ItemService {
                 write,
                 user,
                 &mut presaved,
+                &uploads,
             ))
             .await;
             match saved {
@@ -4914,6 +5181,10 @@ impl ItemService {
                     attempt += 1;
                     // The copy it was decided on, which may be the cache's.
                     self.inner.cache.invalidate(&id);
+                }
+                Ok(Some(item)) => {
+                    self.announce_uploads(&uploads, user).await;
+                    return Ok(Some(item));
                 }
                 saved => return saved,
             }
@@ -4941,6 +5212,7 @@ impl ItemService {
         write: &LinkWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
+        uploads: &NewMedia<'_>,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
@@ -5227,7 +5499,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now(Some(user)),
+                        LinkTargets::With(user, &uploads.types()),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -5303,6 +5575,7 @@ impl ItemService {
                 refs.as_ref()
                     .map(|refs| (self.adoption(media.as_ref()), refs)),
                 alias,
+                uploads,
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
@@ -5349,6 +5622,7 @@ impl ItemService {
                 expected,
                 alias,
                 held_first,
+                uploads,
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
@@ -5379,6 +5653,7 @@ impl ItemService {
             Some(self.adoption(media.as_ref())),
             expected,
             held_first,
+            uploads,
             link.then_some(write),
         )
         .await?;
@@ -5650,7 +5925,7 @@ impl ItemService {
         let (mut definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
         let conn = match links {
-            LinkTargets::Now(Some(writer))
+            LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _)
                 if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) =>
             {
                 // Not held while the decision takes one of its own.
@@ -5671,8 +5946,29 @@ impl ItemService {
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
         // name nothing, with whatever else it refuses.
+        let known = match links {
+            LinkTargets::With(_, made) => {
+                // Whatever field names one, whether it was uploaded for it or not.
+                let refused: Vec<_> =
+                    super::field_values::link_targets(fields, &definitions, previous)
+                        .iter()
+                        .filter_map(|target| {
+                            let named = super::field_values::NamedItem {
+                                kind: super::kind::MEDIA_CODE,
+                                item_type: made.get(&target.item)?.clone(),
+                            };
+                            target.problem(Some(&named))
+                        })
+                        .collect();
+                if !refused.is_empty() {
+                    return Err(super::InvalidFieldValues(refused).into());
+                }
+                made.keys().copied().collect()
+            }
+            _ => HashSet::new(),
+        };
         let (conn, unseen) = match links {
-            LinkTargets::Now(Some(writer))
+            LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _)
                 if crate::content::media_field::ids_in(fields, &definitions)
                     .next()
                     .is_some() =>
@@ -5684,7 +5980,7 @@ impl ItemService {
                     .await?;
                 (self.inner.pool.acquire().await?, Some(unseen))
             }
-            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Now(_) | LinkTargets::With(..) => (conn, Some(HashSet::new())),
             LinkTargets::Later => (conn, None),
         };
         let locked = crate::content::item_checks::check_item(
@@ -5699,6 +5995,7 @@ impl ItemService {
             previous,
             titles,
             unseen.as_ref(),
+            &known,
         )
         .await?;
         // Leading to a file's address is not having the file: a menu link says
@@ -8708,6 +9005,7 @@ impl ItemService {
             retention_days,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -8738,6 +9036,41 @@ impl ItemService {
             retention_days,
             alias,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::create_addressed`], making the media items `uploads` in the item's
+    /// own transaction ([`crate::content::media_uploads`]). `input.fields` names
+    /// each by the id its upload gives it. Nothing is made when the create is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_addressed`], and the refusal of a media item, told beside
+    /// its field's upload.
+    #[allow(clippy::too_many_arguments)] // One create's every input; a struct would only rename them.
+    pub async fn create_with_media(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        uploads: Vec<MediaUpload>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            retention_days,
+            alias,
+            None,
+            uploads,
         )
         .await
     }

@@ -38,6 +38,7 @@ async fn ensure_fixture_type(app: &common::TestApp) {
     .await
     .expect("seed the fixture type");
 
+    common::forget_vector_jobs_on_exit(&app.db, FIXTURE_TYPE);
     // B and C: two letters with different weights, neither the title's A.
     for (field, weight) in [("field_summary", 'B'), ("field_city", 'C')] {
         app.state

@@ -985,8 +985,7 @@ site runs no plugin migrations and resolves no `env:` value.
   why, and counted as `skipped` in the summary: a `plugin_status` file (a
   site's plugins are enabled with `trovato site plugin enable`), a `role`
   (a site's own roles are made with `trovato site role add`), a `language`,
-  `stage`, `lens`, `search_field_config` or `vote_kind` file (the
-  network's), a `variable` that is not one of a site's own settings, and
+  `stage` or `vote_kind` file (the network's), a `variable` that is not one of a site's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a site.
 - A site's own settings are `site_name`, `site_slogan`, `site_mail`,
@@ -1022,7 +1021,7 @@ site runs no plugin migrations and resolves no `env:` value.
 Without `--site`:
 
 - **An export is the main site's**, for every kind of content a site stores: item
-  types, text formats, categories, tags, gathers, aliases, files, items and their
+  types, their search weights and lenses, text formats, categories, tags, gathers, aliases, files, items and their
   translations, menus, menu links, tiles, settings and the rows of a plugin table that
   names a site. What the network has for every site (roles, languages, stages, plugins,
   a gather of no site) is in it too. A fresh install that has the same plugins

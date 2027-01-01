@@ -9,9 +9,8 @@
 //! every statement over the tables of [`KINDS`] outside a reviewed list, naming
 //! the function to use instead.
 //!
-//! A plugin's raw SQL is not looked at: the host answers its reads of the tables
-//! with the request's site's rows (`host::sql_scope::read_types_of`,
-//! `scope_categories`).
+//! A plugin's raw SQL is not looked at: the host answers its reads of the table
+//! with the request's site's rows (`host::sql_scope::read_types_of`).
 //!
 //! **Another kind of definition** divided the same way is one entry of
 //! [`KINDS`]. No database.
@@ -116,6 +115,52 @@ const KINDS: &[Kind] = &[
                 11,
                 "fixtures that put a type and its copies back after a test",
             ),
+            (
+                "crates/kernel/migrations/20270102190531_search_weights_and_lenses_per_site.sql",
+                5,
+                "whether a site has the type it weights or draws, checked and locked in a trigger, \
+                 and at the upgrade the plugin that brings a type, which is the shared row's",
+            ),
+            (
+                "crates/kernel/src/display/store.rs",
+                2,
+                "no table: the column item_type of the lens tables, in an ON CONFLICT",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["search_field_config", "site_search_field_config"],
+        instead: "In SQL select from `search_weights_of(site, type)`; in Rust use `search::weights`.",
+        since: "20270102190531",
+        allowed: &[
+            (
+                "crates/kernel/src/search/weights.rs",
+                18,
+                "the model: the rule's callers and the writes of one site's own set",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                4,
+                "which sites hold the weight of an id, asked for every site at once",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["lens_config", "site_lens_config"],
+        instead: "Use `display::store`: `resolve` for the request's site and `resolve_for` for a \
+                  job's.",
+        since: "20270102190531",
+        allowed: &[
+            (
+                "crates/kernel/src/display/store.rs",
+                11,
+                "the registry: what is shipped and each site's own, read apart and put together there",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites hold the lens of an id, asked for every site at once",
+            ),
         ],
     },
     Kind {
@@ -125,7 +170,7 @@ const KINDS: &[Kind] = &[
               name with `tenant_scope::sql_filter_tenant_strict(\"tenant_id\")`, which means the \
               main site's outside a request. In Rust use `Category::find_by_id`, \
               `Category::list` or the category service (`categories()`).",
-        since: "20270102195621",
+        since: "20270102200630",
         allowed: &[
             (
                 "crates/kernel/src/models/category.rs",

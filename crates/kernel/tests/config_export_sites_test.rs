@@ -146,7 +146,7 @@ fn write_files(files: &BTreeMap<String, Vec<u8>>) -> tempfile::TempDir {
 /// the names of its files.
 fn a_set_of(mark: &str) -> (tempfile::TempDir, Vec<String>) {
     let ids: Vec<Uuid> = (0..9).map(|_| Uuid::now_v7()).collect();
-    let [item, tag, child, alias, link, tile, file, redirect, _] = ids[..] else {
+    let [item, tag, child, alias, link, tile, file, redirect, weight] = ids[..] else {
         unreachable!()
     };
     let (kind, of) = (format!("w2_{mark}"), format!("of {mark}"));
@@ -160,6 +160,14 @@ fn a_set_of(mark: &str) -> (tempfile::TempDir, Vec<String>) {
                           "label": "Note", "translatable": true },
                         { "field_name": "field_topic", "label": "Topic",
                           "field_type": { "RecordReference": "category_term" } }] } }),
+        ),
+        (
+            format!("search_field_config.{weight}.yml"),
+            json!({ "id": weight, "bundle": kind, "field_name": "field_note", "weight": "A" }),
+        ),
+        (
+            format!("lens.{kind}.card.yml"),
+            json!({ "item_type": kind, "lens": "card", "fields": [{ "field": "field_note" }] }),
         ),
         (
             format!("text_format.{kind}.yml"),
@@ -331,8 +339,68 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
     for name in &theirs {
         assert!(own.contains_key(name), "{name} is not in the site's export");
     }
-    // Beside them only what a new site is given: its copy of the main site's type.
-    assert_eq!(marked(&own, "main"), ["item_type.w2_main.yml"]);
+    // Beside them only what a new site is given: its copy of the main site's type,
+    // with the lens and the search weight of it.
+    let given: Vec<String> = marked(&own, "main")
+        .iter()
+        .map(|file| match file.strip_prefix("search_field_config.") {
+            Some(_) => "search_field_config".to_string(),
+            None => file.clone(),
+        })
+        .collect();
+    assert_eq!(
+        given,
+        [
+            "item_type.w2_main.yml",
+            "lens.w2_main.card.yml",
+            "search_field_config"
+        ]
+    );
+
+    // What the other site then makes of that weight and that lens stays its own: the
+    // main site's export is as before, and that set, loaded again without a site,
+    // changes nothing there.
+    let edited: BTreeMap<String, Vec<u8>> = own
+        .iter()
+        .filter(|(file, _)| marked(&own, "main").contains(file) && !file.starts_with("item_type"))
+        .map(|(file, bytes)| {
+            let text = String::from_utf8_lossy(bytes)
+                .replace("weight: A", "weight: D")
+                .replace("field: field_note", "field: field_topic");
+            assert_ne!(text.as_bytes(), &bytes[..], "{file} is edited");
+            (file.clone(), text.into_bytes())
+        })
+        .collect();
+    install
+        .import(write_files(&edited).path(), Some("harbour"))
+        .await
+        .unwrap_or_else(|e| panic!("the site's edit: {e:#}"));
+    let site_has = install.export(Some("harbour")).await.1;
+    let (_, main_has) = install.export(None).await;
+    for (file, bytes) in &before {
+        assert!(main_has[file] == *bytes, "the edit reached {file}");
+    }
+    install
+        .import(write_files(&main_has).path(), None)
+        .await
+        .unwrap_or_else(|e| panic!("the main site's set again: {e:#}"));
+    let settings = |files: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, String> {
+        files
+            .iter()
+            .filter(|(f, _)| f.starts_with("lens.") || f.starts_with("search_field_config."))
+            .map(|(f, bytes)| (f.clone(), String::from_utf8_lossy(bytes).into_owned()))
+            .collect()
+    };
+    assert!(
+        settings(&site_has)
+            .values()
+            .any(|f| f.contains("weight: D"))
+    );
+    assert_eq!(
+        settings(&install.export(Some("harbour")).await.1),
+        settings(&site_has),
+        "an import without a site changed another site's weight or lens"
+    );
 
     // A fresh install with the plugin enabled, whose permissions a role of the set
     // holds, takes the set and gives it back.

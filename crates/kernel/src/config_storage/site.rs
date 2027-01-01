@@ -29,10 +29,6 @@ pub fn network_only(entity_type: &str) -> Option<&'static str> {
         ),
         entity_types::LANGUAGE => Some("languages are the network's"),
         entity_types::STAGE => Some("stages are the network's"),
-        entity_types::LENS => Some("display lenses are keyed by type name alone, so the network's"),
-        entity_types::SEARCH_FIELD_CONFIG => {
-            Some("search field configurations are keyed by type name alone, so the network's")
-        }
         entity_types::VOTE_KIND => Some("vote kinds are the network's"),
         _ => None,
     }
@@ -143,6 +139,31 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
         entity_types::CATEGORY => {
             return Some((
                 "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
+                true,
+            ));
+        }
+        // Nor a lens's, or a weight's: what is shipped is read until the site
+        // writes its own.
+        entity_types::LENS => {
+            return Some((
+                "SELECT item_type || '.' || lens, tenant_id FROM site_lens_config \
+                 WHERE item_type || '.' || lens = ANY($1)",
+                true,
+            ));
+        }
+        // A shipped weight that a site's own set leaves out is that site's to
+        // have taken away.
+        entity_types::SEARCH_FIELD_CONFIG => {
+            return Some((
+                "SELECT id::text, tenant_id FROM site_search_field_config \
+                 WHERE id::text = ANY($1) AND field_name <> '' \
+                 UNION ALL \
+                 SELECT c.id::text, o.tenant_id FROM search_field_config c \
+                 JOIN site_search_field_config o ON o.item_type = c.bundle AND o.field_name = '' \
+                 WHERE c.id::text = ANY($1) AND NOT c.superseded \
+                   AND NOT EXISTS (SELECT 1 FROM site_search_field_config f \
+                                   WHERE f.tenant_id = o.tenant_id AND f.item_type = c.bundle \
+                                     AND f.field_name = c.field_name)",
                 true,
             ));
         }

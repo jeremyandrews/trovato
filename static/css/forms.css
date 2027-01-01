@@ -343,3 +343,19 @@
     color: var(--danger);
     font-size: 0.875rem;
 }
+
+/* The search of a Media field is quieter than the form's own Save, and its
+   button stands clear of the upload below it. */
+[data-media-field] .form-submit.button--secondary {
+    background: var(--button-surface, var(--button-secondary));
+    border: 1px solid var(--button-border, var(--gray-300));
+    color: var(--text, var(--gray-700));
+}
+
+[data-media-field] .form-submit.button--secondary:hover {
+    background: var(--surface-hover, var(--button-secondary-hover));
+}
+
+[data-media-field] .form-actions {
+    margin-block: 0.5rem 1.25rem;
+}

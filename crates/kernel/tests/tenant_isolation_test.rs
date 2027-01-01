@@ -4386,11 +4386,11 @@ fn job_app() -> &'static TestApp {
                 // copy of this binary on the database: another copy's start
                 // would remove it before this app had read it.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(JOB_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the job fixture's turn");
+                // Asked for, not waited for in a statement: its holder's start
+                // waits for the migration lock, which another start may hold
+                // while it builds the audit log's index.
+                let key = common::key_of(&mut turn, JOB_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
                     .await
                     .expect("enable the fixture");
@@ -8848,7 +8848,8 @@ fn a_site_role_never_edits_a_shared_gather() {
 }
 
 /// A format named like a network permission never makes that permission a site
-/// role's to hold, and a site's search field configuration is never offered.
+/// role's to hold, and a site's owner is offered the search weights of the types
+/// the site has and of no other.
 #[test]
 fn a_site_format_named_like_a_network_permission_grants_nothing() {
     run_test(async {
@@ -8912,23 +8913,29 @@ fn a_site_format_named_like_a_network_permission_grants_nothing() {
             .expect("remove the hand stored format");
         text_format::changed(&app.db).await;
 
-        // Search field configuration is keyed by type name alone: not a site's.
+        // The search weights of a type the site has are its owner's to change
+        // there (BG57 part S11); of one only the main site has they are not.
         let name = bg4l_name("srch");
         own_type(app, tenant_a, &name, "f").await;
+        let others = bg4l_name("srchmain");
+        let main = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        own_type(app, main, &others, "f").await;
+        let (db, theirs) = (app.db.clone(), others.clone());
+        defer_cleanup(move || async move {
+            common::remove_type(&db, &theirs)
+                .await
+                .expect("remove the main site's type");
+        });
         let owner = account(app, "srchowner").await;
         member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
-        assert_eq!(
-            raw_get(
-                app,
-                &host_a,
-                &cookies,
-                &format!("/admin/structure/types/{name}/search/f/delete")
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
+        for (name, expected) in [(&name, StatusCode::OK), (&others, StatusCode::NOT_FOUND)] {
+            for page in ["search", "search/f/delete"] {
+                let path = format!("/admin/structure/types/{name}/{page}");
+                let (status, _) = raw_get(app, &host_a, &cookies, &path).await;
+                assert_eq!(status, expected, "{path}");
+            }
+        }
     });
 }
 
@@ -8979,7 +8986,7 @@ fn a_reindex_of_a_site_type_leaves_another_sites_same_name_items_alone() {
         tenant_scope::scope(scope_of(tenant_a), async {
             app.state
                 .search()
-                .reindex_bundle(&name)
+                .reindex_own_type(&name)
                 .await
                 .expect("reindex on A");
         })
@@ -9279,11 +9286,9 @@ fn plugins_app() -> &'static TestApp {
                 // rows a test holding PLUGIN_TURN_KEY in another process
                 // (the flake gate's other lane) is using: wait for its turn.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(PLUGIN_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the plugin turn");
+                // Asked for, as the job fixture's turn is.
+                let key = common::key_of(&mut turn, PLUGIN_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
                     trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
                         .await
@@ -10991,6 +10996,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
+    ("GET", "/admin/structure/types/{type}/search/restore"),
+    ("POST", "/admin/structure/types/{type}/search/restore"),
     ("GET", "/admin/structure/types/{type}/search/body/delete"),
     ("GET", "/admin/system/ai"),
     ("GET", "/admin/system/ai-assistant"),
@@ -13553,11 +13560,17 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .expect("move the item onto its site");
         }
-        // Another test, of this process or of another on this Redis, may clear the
-        // whole kind at any moment. So this goes in rounds: a round in which B is
-        // still served from its cache had no such clear, and A's entry went by A's
-        // own bump. Did a site's bump clear the whole kind, no round would end so.
+        // A site made for an account that was free clears every site's items (its
+        // own came with it), and tests that hold no turn make such sites. That
+        // says nothing about this write: then it is made again. A write that
+        // cleared the whole kind itself would do it each time, and end at the bound.
         let items = app.state.items();
+        let whole_kind = || {
+            trovato_kernel::cache::generation::current(
+                app.state.redis(),
+                trovato_kernel::cache::generation::CacheKind::Items,
+            )
+        };
         let title = |item, tenant| async move {
             tenant_scope::scope(scope_of(tenant), async {
                 items.load(item).await.unwrap().unwrap().title
@@ -13572,11 +13585,11 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .unwrap();
         };
-        let mut b_kept = false;
-        for _ in 0..10 {
-            // Both sites' items cached, as their own sites' requests do.
+        for round in 1.. {
             retitle(item_a, "bg62 site a item").await;
             retitle(item_b, "bg62 site b item").await;
+            // Both sites' items cached, as their own sites' requests do.
+            let cleared = whole_kind().await;
             items.clear_local();
             common::settle_cache_generations().await;
             assert_eq!(title(item_a, site_a).await, "bg62 site a item");
@@ -13597,13 +13610,21 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
             );
             common::settle_cache_generations().await;
 
-            assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
-            if title(item_b, site_b).await == "bg62 site b item" {
-                b_kept = true;
-                break;
+            let after = (title(item_a, site_a).await, title(item_b, site_b).await);
+            if whole_kind().await != cleared {
+                assert!(
+                    round < 40,
+                    "every write on site A clears every site's items"
+                );
+                continue;
             }
+            assert_eq!(after.0, "bg62 changed", "A is fresh");
+            assert_eq!(
+                after.1, "bg62 site b item",
+                "B is still served from its cache"
+            );
+            break;
         }
-        assert!(b_kept, "B is still served from its cache");
     });
 }
 

@@ -57,9 +57,10 @@ use crate::tools::menu_ops::{
 use super::admin_form;
 use super::admin_list::{ListQuery, page_of, sort_rows};
 use super::helpers::{
-    render_admin_template, render_not_found, render_server_error, require_permission,
+    render_admin_template, render_error, render_not_found, render_server_error, require_permission,
 };
-use super::{item_form, web_tool};
+use super::item_media::FormMedia;
+use super::{item_form, item_media, web_tool};
 
 /// Where the menus are listed.
 const BASE: &str = "/admin/structure/menus";
@@ -1407,9 +1408,13 @@ async fn render_form(
     let search_url = format!("{BASE}/{menu_name}/pages?type=");
     let editing = link_id.is_some();
     let mut form = link_form(&action, editing, parents, values, found, search_url, links);
+    let mut media = FormMedia::default();
     if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
-        match item_form::field_builder(state, session, &viewer, &added, item, posted, None).await {
-            Ok(builder) => {
+        let fields =
+            item_form::field_builder(state, session, &viewer, &added, item, posted, None, &action);
+        match fields.await {
+            Ok((builder, listed)) => {
+                media = listed;
                 let mut more =
                     crate::form::Form::new(LINK_FORM_ID).elements(builder.field_inputs(item));
                 if let Some(posted) = posted {
@@ -1427,6 +1432,7 @@ async fn render_form(
         form,
         MENU_LINK_TYPE,
         link_id,
+        &media,
         errors,
     )
     .await
@@ -1631,6 +1637,14 @@ async fn save_link(
         };
     }
     let item = editing.map(|(_, item)| item);
+    // Media for one of the fields the site added: nothing is stored or judged yet.
+    if let Some(added) = state.content_types().get(MENU_LINK_TYPE).map(added_fields) {
+        match item_media::searches(state, session, &viewer, &added, item, posted).await {
+            Ok(false) => {}
+            Ok(true) => return again(&[]).await,
+            Err(_) => return render_error("Invalid or expired form token. Please try again."),
+        }
+    }
     let mut errors = Vec::new();
     let stored_weight = editing.map_or(0, |(link, _)| link.weight);
     let weight = match parse_weight(&values.weight, stored_weight) {
