@@ -268,6 +268,7 @@ fn link(menu: &str, path: &str, title: &str) -> Row {
             hidden: false,
             plugin: "core".to_string(),
             stage_id: LIVE,
+            follows_page: false,
             created: 1000,
             changed: 2000,
         },

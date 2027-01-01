@@ -537,7 +537,16 @@ impl Provider {
 
 /// Register a passkey for the account signed in at `browser`.
 pub async fn register_passkey(browser: &mut Browser) -> WebauthnAuthenticator<SoftPasskey> {
-    let (passkey, token, body) = start_passkey(browser).await;
+    register_passkey_with(browser, json!({"current_password": PASSWORD})).await
+}
+
+/// [`register_passkey`], with `proof` as the proof that the account is its
+/// owner's (B674): `current_password`, `code` or `passkey`.
+pub async fn register_passkey_with(
+    browser: &mut Browser,
+    proof: Value,
+) -> WebauthnAuthenticator<SoftPasskey> {
+    let (passkey, token, body) = start_passkey_with(browser, proof).await;
     let done = finish_passkey(browser, &token, body).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.html);
     passkey
@@ -548,15 +557,20 @@ pub async fn register_passkey(browser: &mut Browser) -> WebauthnAuthenticator<So
 pub async fn start_passkey(
     browser: &mut Browser,
 ) -> (WebauthnAuthenticator<SoftPasskey>, String, Value) {
-    let page = browser.get("/user/passkeys").await.html;
-    let marker = r#"name="csrf-token" content=""#;
-    let from = page.find(marker).unwrap() + marker.len();
-    let token = page[from..].split('"').next().unwrap().to_string();
+    start_passkey_with(browser, json!({"current_password": PASSWORD})).await
+}
+
+/// [`start_passkey`], with `proof` as the proof.
+pub async fn start_passkey_with(
+    browser: &mut Browser,
+    proof: Value,
+) -> (WebauthnAuthenticator<SoftPasskey>, String, Value) {
+    let token = page_token(browser).await;
     let started = browser
         .send(passkey_request(
             "/user/webauthn/register/start",
             &token,
-            &json!({}),
+            &proof,
         ))
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.html);
@@ -570,6 +584,39 @@ pub async fn start_passkey(
         .unwrap();
     let token = started["csrf_token"].as_str().unwrap().to_string();
     (passkey, token, json!({"credential": credential}))
+}
+
+/// The CSRF token of the passkeys page.
+pub async fn page_token(browser: &mut Browser) -> String {
+    let page = browser.get("/user/passkeys").await.html;
+    let marker = r#"name="csrf-token" content=""#;
+    let from = page.find(marker).unwrap() + marker.len();
+    page[from..].split('"').next().unwrap().to_string()
+}
+
+/// The assertion `passkey` gives to the proof ceremony of `purpose`, for the
+/// body of the request it proves the account for.
+pub async fn passkey_proof(
+    browser: &mut Browser,
+    passkey: &mut WebauthnAuthenticator<SoftPasskey>,
+    purpose: &str,
+) -> Value {
+    let token = page_token(browser).await;
+    let started = browser
+        .send(passkey_request(
+            "/user/webauthn/proof/start",
+            &token,
+            &json!({"purpose": purpose}),
+        ))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.html);
+    let assertion = passkey
+        .do_authentication(
+            relying_party(browser.app),
+            serde_json::from_value(started.json()["options"].clone()).unwrap(),
+        )
+        .unwrap();
+    serde_json::to_value(assertion).unwrap()
 }
 
 pub async fn finish_passkey(browser: &mut Browser, token: &str, body: Value) -> Answer {
