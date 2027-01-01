@@ -1904,8 +1904,36 @@ every kind is an item.
     (`insert_tag_item`, `edit_tag_item`, `delete_tag_items`), the one
     `ItemService`'s tag writes use once they have judged the writer, so a
     category's delete takes its tags in one transaction with the tag delete's
-    code. The tag admin forms on `FormBuilder`, the `/item/{id}` redirect to
-    the category page and the guide are the second half.
+    code.
+    **Built, second half (BG11p13):** the tag admin forms keep their ids
+    (`category_tag_form`, `category_tag_delete_form`) and their own elements
+    for the label, description, slug, weight and parent, under the names they
+    had, and add every other field of the category's tag type as `FormBuilder`
+    builds it for an item form, with the field modes of the viewer; the
+    submission builder reads those back. A save is `ItemService::create_tag`
+    or `update_tag` (the added fields in `NewTag::fields` and
+    `TagChange::fields`), so the type's field checks judge it, a refused value
+    shows beside its field, the tag rule decides the writer (with the owner
+    route's key on an owner's screens) and the label, the parents and the
+    fields are one revision and one `tap_categories_term_update`; the edit
+    form links to `/item/{id}/revisions`. `/item/{id}` of a tag with no page
+    of its own answers 301 to its category's tag list for a viewer who may
+    open it, and 404 to anyone else, as before; the JSON address keeps its
+    404. A tag's config file carries its added fields under `fields`, only
+    when it has any; an import judges them with `item_checks::check_write`
+    before anything is written, rewrites the ids they name when it copies the
+    set into a site, and leaves them as they are for a file without the key.
+    The parent selector shows a tag's first parent; a save that leaves it
+    there keeps every parent (`TagChange::parent_ids` is `None`), so a second
+    parent and one of another category survive an edit. The added fields are
+    built by the item form's own builder
+    (`item_form::field_builder`), so a Media field offers the media the editor
+    may choose and a reference shows its title. They have no "add another" of
+    their own on the tag form: a repeating multi value field shows its stored
+    values and an empty slot while it has room, and a List or Media field of
+    several values is one control, as on every item form. A workflow stage
+    stays a row of `category_tag`: its form has no added fields and no
+    revisions link.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows
