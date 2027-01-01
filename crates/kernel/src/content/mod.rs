@@ -42,6 +42,7 @@ pub(crate) mod media_choices;
 pub mod media_field;
 pub mod media_library;
 pub(crate) mod media_load;
+pub mod media_uploads;
 pub mod menu_link_kind;
 pub mod menu_tree;
 pub mod moderation;
@@ -79,7 +80,8 @@ pub use filter::{
     set_site_origin, strip_html,
 };
 pub use form::{
-    FieldMode, FormBuilder, LOG_WEIGHT, STATUS_WEIGHT, SUBMIT_WEIGHT, extract_reference_id,
+    FieldMode, FormBuilder, LOG_WEIGHT, MediaUploadInput, MediaWidget, STATUS_WEIGHT,
+    SUBMIT_WEIGHT, extract_reference_id, media_parts,
 };
 pub use item_service::{
     ACCESS_CONTENT, ADMINISTER_CONTENT, AddressRefused, DELETE_REVISIONS, FileAccess,
