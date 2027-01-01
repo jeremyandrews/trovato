@@ -693,7 +693,20 @@ fn mine_newest_is_one_scan_of_its_index() {
             "ALTER TABLE item SET (autovacuum_enabled = false)",
             "ANALYZE item",
         ] {
-            sqlx::query(sql).execute(&app.db).await.expect(sql);
+            // The site's own field index builds analyze `item` in the
+            // background, and Postgres may end either statement to break the
+            // deadlock: the test's is asked again.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match sqlx::query(sql).execute(&app.db).await {
+                    Ok(_) => break,
+                    Err(e) if common::shared_type::ended_a_deadlock(&e) && attempt < 20 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(e) => panic!("{sql}: {e}"),
+                }
+            }
         }
 
         let first = format!("{ADMIN}?display=table&mine=1");
