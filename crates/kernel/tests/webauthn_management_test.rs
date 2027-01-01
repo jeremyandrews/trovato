@@ -105,23 +105,19 @@ async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
         .unwrap()
 }
 
-/// A logged-in user whose credential set starts empty, so the fixed usernames
-/// these tests use are repeatable against the persistent integration database.
-async fn fresh_user(app: &TestApp, username: &str) -> (uuid::Uuid, String) {
+/// A logged-in user of this test and this run alone: with no credential yet, and
+/// with the whole of the account's password limit, which the proof asked for
+/// before a passkey is added counts in.
+async fn fresh_user(app: &TestApp, prefix: &str) -> (uuid::Uuid, String) {
+    let username = common::username(prefix);
     let cookies = app
         .create_and_login_user(
-            username,
+            &username,
             "test-password-123",
             &format!("{username}@example.com"),
         )
         .await;
-    let user_id = user_id_of(app, username).await;
-    sqlx::query("DELETE FROM webauthn_credentials WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&app.db)
-        .await
-        .unwrap();
-    (user_id, cookies)
+    (user_id_of(app, &username).await, cookies)
 }
 
 async fn credential_ids(app: &TestApp, user_id: uuid::Uuid) -> Vec<uuid::Uuid> {
