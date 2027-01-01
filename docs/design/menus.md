@@ -282,8 +282,7 @@ settings:
 - **An entry may be registered twice**, as the page and the post of a form are, with another
   parent each time. Without an override it is drawn under both. What counts on the menu's
   page, and for what may go under what, is the place of its page. Moved, it is at the new
-  place only. When another entry is moved so that the second place would be under the entry
-  itself, that second place is not drawn.
+  place only. No entry is drawn under itself, wherever its places are.
 
 An override is exported and imported with its menu. An import refuses a file by name when
 an override in it is not of the shape above, an unknown key among them, and writes nothing

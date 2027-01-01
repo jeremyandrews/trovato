@@ -394,8 +394,7 @@ impl<'a> Placed<'a> {
     /// The entries with the overrides of each menu counted in. A parent that is no entry of
     /// the menu is passed over, and the rest of that override counts. So is the last by its
     /// path of the parents that lead round to where they start, or past the levels any menu
-    /// has, until none does. A further place of an entry that the moves put under the entry
-    /// itself is no place any more.
+    /// has, until none does.
     pub fn new<'o>(
         registry: &'a MenuRegistry,
         main: MainHasEntries,
@@ -433,20 +432,8 @@ impl<'a> Placed<'a> {
             while let Some(last) = placed.astray(&moves) {
                 moves.remove(last.as_str());
             }
-            if !moves.is_empty() {
-                let as_registered = placed.further_under_themselves();
-                for (path, parent) in moves {
-                    placed.put(path, parent);
-                }
-                // The last registered first, and each judged without those gone before it.
-                while let Some(last) = placed
-                    .further_under_themselves()
-                    .difference(&as_registered)
-                    .max()
-                    .copied()
-                {
-                    placed.nodes.retain(|node| node.order != last);
-                }
+            for (path, parent) in moves {
+                placed.put(path, parent);
             }
             placed.hide(hidden);
             placed
@@ -500,30 +487,6 @@ impl<'a> Placed<'a> {
             node.parent = parent.map(str::to_string);
             node.entry.to_mut().parent = parent.map(str::to_string);
         }
-    }
-
-    /// The [`order`](Node::order) of each place, other than an entry's own, that is under
-    /// that entry itself by way of entries that are drawn: it would have no end.
-    fn further_under_themselves(&self) -> HashSet<usize> {
-        let round = |node: &&Node<'a>| {
-            let mut seen: HashSet<&str> = HashSet::new();
-            let mut waiting = vec![node.parent.as_deref()];
-            while let Some(at) = waiting.pop() {
-                let Some(at) = at.filter(|at| seen.insert(at)) else {
-                    continue;
-                };
-                if at == node.entry.path {
-                    return true;
-                }
-                let drawn = self.nodes.iter().filter(|other| can_be_drawn(other));
-                let places = drawn.filter(|other| other.entry.path == at);
-                waiting.extend(places.map(|other| other.parent.as_deref()));
-            }
-            false
-        };
-        let further = self.nodes.iter().filter(|node| !node.is_own());
-        let drawn = further.filter(|node| can_be_drawn(node));
-        drawn.filter(round).map(|node| node.order).collect()
     }
 
     /// Hide the entries at `hidden`, and everything of their menu under them.
@@ -1175,84 +1138,6 @@ mod tests {
             .iter()
             .map(|path| levels(placed, under(placed, path), left))
             .try_fold(0, |most, deep| Some(most.max(deep? + 1)))
-    }
-
-    /// A move may put an entry under one that has a further place under it. That further
-    /// place would be under itself, so it is not drawn; every other place is.
-    #[test]
-    fn a_further_place_that_a_move_put_under_itself_is_not_drawn() {
-        let roots = |placed: &Placed<'_>| -> Vec<String> {
-            let roots = placed.roots_for(&admin()).into_iter();
-            roots.map(|(path, _)| path).collect()
-        };
-        for _ in 0..32 {
-            let registry = twice();
-            let said = overrides(json!({ "/b": { "parent": "/x" } }));
-            let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-            assert_eq!(roots(&placed), ["/a"]);
-            assert_eq!(under(&placed, "/a"), ["/y", "/x", "/z"]);
-            assert_eq!(under(&placed, "/x"), ["/b"]);
-            assert!(under(&placed, "/b").is_empty());
-            assert_eq!(levels(&placed, roots(&placed), 20), Some(3));
-
-            // A move that leads round nowhere leaves both places.
-            let said = overrides(json!({ "/b": { "parent": "/z" } }));
-            let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-            assert_eq!(under(&placed, "/b"), ["/x"]);
-            assert_eq!(under(&placed, "/a"), ["/y", "/x", "/z"]);
-        }
-
-        // Round through the further places of two: one of them goes, and that is enough.
-        let registry = registry(json!([
-            { "path": "/a", "title": "A" },
-            { "path": "/b", "title": "B" },
-            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
-            { "path": "/y", "title": "Y", "parent": "/x", "method": "POST" },
-            { "path": "/x", "title": "X", "parent": "/a" },
-            { "path": "/y", "title": "Y", "parent": "/a" }
-        ]));
-        let said = overrides(json!({ "/b": { "parent": "/y" } }));
-        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-        assert_eq!(under(&placed, "/b"), ["/x"]);
-        assert!(under(&placed, "/x").is_empty());
-        assert_eq!(levels(&placed, roots(&placed), 20), Some(4));
-
-        // A round by way of an entry its plugin keeps out of menus is not drawn, so it is
-        // neither one the plugins drew before nor one a move makes.
-        let registry = self::registry(json!([
-            { "path": "/a", "title": "A" },
-            { "path": "/x", "title": "X", "parent": "/a" },
-            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
-            { "path": "/h", "title": "H", "parent": "/x", "visible": false },
-            { "path": "/b", "title": "B", "parent": "/h" },
-            { "path": "/c", "title": "C" }
-        ]));
-        let said = overrides(json!({ "/b": { "parent": "/x" } }));
-        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-        assert_eq!(under(&placed, "/x"), ["/b"]);
-        assert!(under(&placed, "/b").is_empty());
-        assert_eq!(levels(&placed, roots(&placed), 20), Some(3));
-        let said = overrides(json!({ "/c": { "parent": "/a" } }));
-        let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-        assert_eq!(under(&placed, "/b"), ["/x"]);
-    }
-
-    /// What the plugins themselves put under itself is drawn as it was, whatever else moves.
-    #[test]
-    fn a_place_the_plugins_put_under_itself_is_left_to_them() {
-        let registry = registry(json!([
-            { "path": "/a", "title": "A" },
-            { "path": "/x", "title": "X", "parent": "/a/b", "method": "POST" },
-            { "path": "/x", "title": "X", "parent": "/a" },
-            { "path": "/a/b", "title": "B", "parent": "/x" },
-            { "path": "/c", "title": "C" }
-        ]));
-        for said in [json!({}), json!({ "/c": { "parent": "/a" } })] {
-            let said = overrides(said);
-            let placed = Placed::new(&registry, HERE, [(MAIN, &said)]);
-            assert_eq!(under(&placed, "/a/b"), ["/x"]);
-            assert_eq!(under(&placed, "/x"), ["/a/b"]);
-        }
     }
 
     /// Parents that lead round among themselves can be stored by moves that were each in

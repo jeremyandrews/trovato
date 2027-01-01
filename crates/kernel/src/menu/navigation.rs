@@ -626,8 +626,8 @@ pub(super) struct TreeNode {
 /// The one tree builder: the links under `root` (`None` for the top level),
 /// each with the links under it, in the order `nodes` is in.
 ///
-/// Depth is bounded, which keeps a parent cycle written straight into the
-/// table from recursing forever.
+/// No node is drawn under itself, nor is `root`: where it would be, it is left out with what
+/// is under it. Depth is bounded too.
 pub(super) fn build_tree<R: Requested + ?Sized>(
     nodes: &[TreeNode],
     root: Option<&str>,
@@ -637,30 +637,34 @@ pub(super) fn build_tree<R: Requested + ?Sized>(
         under: &HashMap<Option<&'a str>, Vec<&'a TreeNode>>,
         parent: Option<&'a str>,
         requested: &R,
-        depth: usize,
+        above: &mut Vec<&'a str>,
     ) -> Vec<MenuTreeLink> {
         const MAX_DEPTH: usize = 16;
-        if depth > MAX_DEPTH {
+        if above.len() > MAX_DEPTH {
             return Vec::new();
         }
-        under
-            .get(&parent)
-            .into_iter()
-            .flatten()
-            .map(|node| MenuTreeLink {
+        let mut links = Vec::new();
+        for node in under.get(&parent).into_iter().flatten() {
+            if above.contains(&node.key.as_str()) {
+                continue;
+            }
+            above.push(&node.key);
+            links.push(MenuTreeLink {
                 title: node.title.clone(),
                 path: node.path.clone(),
                 active: requested.is_active(&node.path),
-                children: level(under, Some(&node.key), requested, depth + 1),
-            })
-            .collect()
+                children: level(under, Some(&node.key), requested, above),
+            });
+            above.pop();
+        }
+        links
     }
     // Grouped once, so a menu costs what it holds and not its square.
     let mut under: HashMap<Option<&str>, Vec<&TreeNode>> = HashMap::new();
     for node in nodes {
         under.entry(node.parent.as_deref()).or_default().push(node);
     }
-    level(&under, root, requested, 0)
+    level(&under, root, requested, &mut root.into_iter().collect())
 }
 
 /// Config links as trees, one per menu name, leaving out hidden links and
@@ -845,6 +849,88 @@ pub async fn site_menus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The main menu a single site draws of `entries` with the overrides `said`, as
+    /// `/a(/b /c(/d))`.
+    fn main_entries(entries: serde_json::Value, said: serde_json::Value) -> String {
+        fn text(links: &[MenuTreeLink]) -> String {
+            let one = |link: &MenuTreeLink| match link.children.as_slice() {
+                [] => link.path.clone(),
+                under => format!("{}({})", link.path, text(under)),
+            };
+            links.iter().map(one).collect::<Vec<_>>().join(" ")
+        }
+        let plugin = vec![("p".to_string(), entries.to_string())];
+        let registry = super::super::MenuRegistry::from_tap_results(plugin);
+        let said = super::super::entries::stored(&said);
+        let placed = Placed::new(&registry, MainHasEntries(true), [("main", &said)]);
+        let viewer = UserContext::administrator(Uuid::from_u128(7), Vec::new());
+        let requested = RequestedPage::new("/none", "en", &[], false);
+        let (roots, by_parent) = plugin_trees(&placed, &viewer, &requested);
+        for (parent, tree) in &by_parent {
+            let (own, drawn) = (format!("{parent}("), text(tree));
+            assert!(!drawn.contains(&own), "{parent} is under itself: {drawn}");
+        }
+        text(&roots)
+    }
+
+    /// An entry a plugin registered at two places can be above and under another when that
+    /// one is moved. It is never drawn under itself, and nowhere else is it left out.
+    #[test]
+    fn no_entry_is_drawn_under_itself() {
+        use serde_json::json;
+        let twice = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/b", "title": "B" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" }
+        ]);
+        assert_eq!(main_entries(twice.clone(), json!({})), "/a(/x) /b(/x)");
+        let moved = json!({ "/b": { "parent": "/x" } });
+        assert_eq!(main_entries(twice, moved), "/a(/x(/b))");
+
+        // By way of an entry that its plugin, or the site, hides.
+        for (shown, hidden) in [(false, json!({})), (true, json!({ "shown": false }))] {
+            let by_way = json!([
+                { "path": "/a", "title": "A" },
+                { "path": "/x", "title": "X", "parent": "/a" },
+                { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+                { "path": "/h", "title": "H", "parent": "/x", "visible": shown },
+                { "path": "/b", "title": "B", "parent": "/h" }
+            ]);
+            let mut said = json!({ "/b": { "parent": "/x" } });
+            if shown {
+                assert_eq!(main_entries(by_way.clone(), json!({})), "/a(/x(/h(/b)))");
+                said["/h"] = hidden;
+            }
+            assert_eq!(main_entries(by_way, said), "/a(/x(/b))");
+        }
+
+        // What is hidden makes no round: the second place of `/x` stays.
+        let broken = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/y", "title": "Y", "parent": "/a" },
+            { "path": "/y", "title": "Y", "parent": "/m", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/x", "title": "X", "parent": "/y", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x", "shown": false } });
+        assert_eq!(main_entries(broken, said), "/a(/y(/x) /x)");
+
+        // Two entries at two places each: every branch goes as far as it can.
+        let two = json!([
+            { "path": "/a", "title": "A" },
+            { "path": "/m", "title": "M" },
+            { "path": "/k", "title": "K", "parent": "/m" },
+            { "path": "/b", "title": "B", "parent": "/m" },
+            { "path": "/x", "title": "X", "parent": "/b", "method": "POST" },
+            { "path": "/x", "title": "X", "parent": "/a" },
+            { "path": "/b", "title": "B", "parent": "/k", "method": "POST" }
+        ]);
+        let said = json!({ "/m": { "parent": "/x" } });
+        assert_eq!(main_entries(two, said), "/a(/x(/m(/k(/b) /b)))");
+    }
 
     /// Every site of a large network keeps its menus cached. A cache holding
     /// fewer entries than the network has sites evicts one site's menus for
