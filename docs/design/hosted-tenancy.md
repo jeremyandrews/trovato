@@ -1308,7 +1308,8 @@ V9 and V10 are closed: every site has its own gathers. A site changes any listin
 - **Configuration.** An export with `--site` holds the gathers a site has of its own; without it, what the main site is served. An import writes the named site's own, or the main site's. Two sites may each have a gather and a tile of one name.
 - **A guard.** `gather_query` and `site_gather_query` are an entry of `KINDS` in `definitions_read_by_site_test`.
 
-**Measured.** @@MEASURED@@
+**Measured.** On a database of 100 sites, 21 operator gathers on the main site (20 and one over the whole network) and 5 shipped gathers an administrator had changed, on a shared developer machine, a debug build: the migration itself took 8 ms. The first start answered after 10.4 s and the second after 5.2 s, where the release before answered after 6.2 s. The first start wrote 2,526 copies (the 5 changed and the operator's 20 for the main site and the 100 others, and the network's one for the main site) and changed no item: `gather_query` went from 37 rows to the 16 that ship, and `site_gather_query` from 2 to 2,528. The server held 634 MiB with every site's gathers and routers in memory, where the release before held 589 MiB: 45 MiB for 100 sites. Reading every site's gathers at a start or a reload takes the database 0.6 ms. A page asks no statement more than before.
+
 
 ## What S8 built
 

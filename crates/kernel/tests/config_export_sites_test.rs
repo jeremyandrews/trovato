@@ -355,7 +355,7 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
         ]
     );
 
-    // What the other site then makes of that weight and that lens stays its own: the
+    // What the other site then makes of that gather, weight and lens stays its own: the
     // main site's export is as before, and that set, loaded again without a site,
     // changes nothing there.
     let edited: BTreeMap<String, Vec<u8>> = own
@@ -364,7 +364,8 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
         .map(|(file, bytes)| {
             let text = String::from_utf8_lossy(bytes)
                 .replace("weight: A", "weight: D")
-                .replace("field: field_note", "field: field_topic");
+                .replace("field: field_note", "field: field_topic")
+                .replace("label: of main", "label: its own");
             assert_ne!(text.as_bytes(), &bytes[..], "{file} is edited");
             (file.clone(), text.into_bytes())
         })

@@ -1426,6 +1426,7 @@ async fn restore_form(
             .iter()
             .map(|route| route.path.clone())
             .chain(query.display.canonical_url.clone())
+            .chain(super::feed::served_paths(query))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
