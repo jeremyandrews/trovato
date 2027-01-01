@@ -1457,21 +1457,24 @@ impl AppState {
         // catalogue's, and which every site has of its own from now on (hosted
         // tenancy part S7). Before they are loaded and any request is answered.
         if writes {
-            let behind = crate::plugin::migration::with_pending(&db, discovered)
-                .await
-                .context("failed to read which plugins are behind")?;
-            crate::services::catalogue_split::gathers(&db, &behind)
-                .await
-                .context("failed to give every site its own gathers")?;
+            // On the heap: this future is a part of the one that starts the server,
+            // whose size is the stack every start takes.
+            Box::pin(async {
+                let behind = crate::plugin::migration::with_pending(&db, discovered)
+                    .await
+                    .context("failed to read which plugins are behind")?;
+                crate::services::catalogue_split::gathers(&db, &behind)
+                    .await
+                    .context("failed to give every site its own gathers")
+            })
+            .await?;
         }
-        gather
-            .load_queries()
+        Box::pin(gather.load_queries())
             .await
             .context("failed to load gather queries")?;
 
         // Register core default gather queries (only adds if not already in DB)
-        gather
-            .register_default_views()
+        Box::pin(gather.register_default_views())
             .await
             .context("failed to register default gather queries")?;
 

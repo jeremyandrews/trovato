@@ -336,8 +336,8 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
     for name in &theirs {
         assert!(own.contains_key(name), "{name} is not in the site's export");
     }
-    // Beside them only what a new site is given: its copy of the main site's type,
-    // with the lens and the search weight of it.
+    // Beside them only what a new site is given: its copy of the main site's gather
+    // and of its type, with the lens and the search weight of it.
     let given: Vec<String> = marked(&own, "main")
         .iter()
         .map(|file| match file.strip_prefix("search_field_config.") {
@@ -348,6 +348,7 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
     assert_eq!(
         given,
         [
+            "gather_query.w2_main.yml",
             "item_type.w2_main.yml",
             "lens.w2_main.card.yml",
             "search_field_config"

@@ -519,20 +519,7 @@ fn two_sites_write_gathers_of_one_id_and_address() {
             // The form refuses it on its own site.
             let mut fields =
                 form_fields(&browser.page("/admin/gather/create").await, "gather-form");
-            for (name, value) in [
-                ("query_id", clash.query_id.clone()),
-                ("label", clash.label.clone()),
-                (
-                    "definition_json",
-                    serde_json::to_string(&clash.definition).unwrap(),
-                ),
-                (
-                    "display_json",
-                    serde_json::to_string(&clash.display).unwrap(),
-                ),
-            ] {
-                fields = replaced(&fields, name, &value);
-            }
+            fields = filled(&fields, &clash);
             let (status, body) = browser.post("/admin/gather/create", fields).await;
             assert!(
                 status != StatusCode::SEE_OTHER && body.contains(&path),
@@ -624,20 +611,7 @@ fn a_main_written_gather_is_the_main_sites_and_a_template_is_copied() {
             let page = browser.page("/admin/gather/create").await;
             assert!(page.contains("Copy to new sites"), "no choice: {page}");
             let mut fields = form_fields(&page, "gather-form");
-            for (name, value) in [
-                ("query_id", query.query_id.clone()),
-                ("label", query.label.clone()),
-                (
-                    "definition_json",
-                    serde_json::to_string(&query.definition).unwrap(),
-                ),
-                (
-                    "display_json",
-                    serde_json::to_string(&query.display).unwrap(),
-                ),
-            ] {
-                fields = replaced(&fields, name, &value);
-            }
+            fields = filled(&fields, &query);
             fields = without(&fields, "template");
             if template {
                 fields.push_str("&template=1");
@@ -746,7 +720,10 @@ fn putting_back_and_deleting_change_one_site() {
             "a site deleted a shipped gather"
         );
 
-        let fields = replaced(&form_fields(&page, "gather-form"), "label", "Words of A");
+        let fields = filled(
+            &form_fields(&page, "gather-form"),
+            &listing(&id, "Words of A", "s7", None),
+        );
         let (status, body) = browser
             .post(&format!("/admin/gather/{id}/save"), fields)
             .await;
@@ -1033,10 +1010,12 @@ fn a_change_reaches_the_other_servers_and_one_sites_caches_alone() {
             save_on(*site, "First").await;
             heard(*site, "First").await;
         }
+        // With its language in the address: only then may a page be shared where a
+        // site has several languages.
         let get = async |server: &TestApp, host: &str| {
             let response = server
                 .request(
-                    Request::get(format!("/{path}"))
+                    Request::get(format!("/it/{path}"))
                         .header(header::HOST, host)
                         .header("accept", "text/html")
                         .body(Body::empty())
@@ -1055,28 +1034,55 @@ fn a_change_reaches_the_other_servers_and_one_sites_caches_alone() {
         let drain = async || {
             trovato_kernel::edge_cache::drain_now(&first.state).await;
         };
-        drain().await;
-        for (_, host) in &sites {
-            get(&first, host).await;
-            assert_eq!(get(&first, host).await.0.as_deref(), Some("hit"), "{host}");
+        // The pages and what is purged are Redis's, which the tests beside this one
+        // share: a purge of theirs of a tag both pages carry takes the other site's
+        // page too, and the change is made again.
+        let purged = async || -> Vec<Option<String>> {
+            let mut redis = app()
+                .state
+                .redis()
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap();
+            redis::cmd("HMGET")
+                .arg(trovato_kernel::cache::page::TAGS_KEY)
+                .arg(&["site", "items"])
+                .query_async(&mut redis)
+                .await
+                .unwrap()
+        };
+        let mut kept = false;
+        for round in 0..50 {
+            let label = format!("Change {round}");
+            drain().await;
+            let others = purged().await;
+            let mut stored = true;
+            for (_, host) in &sites {
+                get(&first, host).await;
+                stored &= get(&first, host).await.0.as_deref() == Some("hit");
+            }
+            // The builds the changes before still owe are done once each server has
+            // heard of both.
+            let builds = second.state.live_route_builds().snapshot();
+            save_on(one, &label).await;
+            heard(one, &label).await;
+            drain().await;
+            let now = second.state.live_route_builds().snapshot();
+            assert_eq!(now.full, builds.full, "every router was built again");
+            assert!(now.site(one) > builds.site(one));
+            assert_eq!(now.site(two), builds.site(two), "the other site's router");
+            for server in [&first, &second] {
+                let (_, body) = get(server, &sites[0].1).await;
+                assert!(body.contains(&label), "{body}");
+            }
+            let (marker, body) = get(&first, &sites[1].1).await;
+            assert!(body.contains("First"));
+            kept = stored && marker.as_deref() == Some("hit");
+            if kept || (stored && others == purged().await) {
+                break;
+            }
         }
-        // The builds the first changes still owe are done once each server has
-        // heard of both.
-        let builds = second.state.live_route_builds().snapshot();
-        save_on(one, "Second").await;
-        heard(one, "Second").await;
-        drain().await;
-        let now = second.state.live_route_builds().snapshot();
-        assert_eq!(now.full, builds.full, "every router was built again");
-        assert!(now.site(one) > builds.site(one));
-        assert_eq!(now.site(two), builds.site(two), "the other site's router");
-        for server in [&first, &second] {
-            let (_, body) = get(server, &sites[0].1).await;
-            assert!(body.contains("Second"), "{body}");
-        }
-        let (marker, body) = get(&first, &sites[1].1).await;
-        assert_eq!(marker.as_deref(), Some("hit"), "the other site's page went");
-        assert!(body.contains("First"));
+        assert!(kept, "the other site's page went with every change");
         for server in [first, second] {
             server.db.close().await;
         }
@@ -1219,6 +1225,26 @@ fn replaced(fields: &str, name: &str, value: &str) -> String {
         without(fields, name),
         urlencoding::encode(value)
     )
+}
+
+/// The posted `fields` of the gather form, filled in with `gather`.
+fn filled(fields: &str, gather: &GatherQuery) -> String {
+    let mut fields = fields.to_string();
+    for (name, value) in [
+        ("query_id", gather.query_id.clone()),
+        ("label", gather.label.clone()),
+        (
+            "definition_json",
+            serde_json::to_string(&gather.definition).unwrap(),
+        ),
+        (
+            "display_json",
+            serde_json::to_string(&gather.display).unwrap(),
+        ),
+    ] {
+        fields = replaced(&fields, name, &value);
+    }
+    fields
 }
 
 /// The posted `fields` without `name`.

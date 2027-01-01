@@ -1104,9 +1104,9 @@ async fn register(id: &str, comments: &str, more: Value) {
     app()
         .state
         .gather()
-        .register_query(query)
+        .ship_query(query)
         .await
-        .expect("register the gather");
+        .expect("ship the gather");
 }
 
 /// A gather over every site shows a comment's added fields to an administrator

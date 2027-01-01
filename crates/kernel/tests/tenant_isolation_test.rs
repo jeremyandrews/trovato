@@ -10930,6 +10930,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/gather/{none}/clone"),
     ("GET", "/admin/gather/{none}/delete"),
     ("GET", "/admin/gather/{none}/edit"),
+    ("GET", "/admin/gather/{none}/restore"),
+    ("POST", "/admin/gather/{none}/restore"),
     ("POST", "/admin/gather/{none}/save"),
     ("GET", "/admin/mail"),
     ("GET", "/admin/content/media"),

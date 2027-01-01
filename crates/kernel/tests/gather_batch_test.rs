@@ -877,7 +877,15 @@ fn an_export_never_crosses_sites() {
                 .map(|u| u.to_string())
                 .collect();
         let query_id = format!("gbx_ten_{}", suffix());
-        register(app, gather_over(&query_id, type_definition(&item_type))).await;
+        app.state
+            .gather()
+            .ship_query(gather_over(&query_id, type_definition(&item_type)))
+            .await
+            .expect("ship the gather");
+        let (pool, shipped) = (app.db.clone(), query_id.clone());
+        defer_cleanup(move || async move {
+            let _ = trovato_kernel::gather::store::unship(&pool, &shipped).await;
+        });
         clean_exports_of(app, &query_id);
 
         let cookies_a = login_on(app, &host_a, &admin_name).await;
