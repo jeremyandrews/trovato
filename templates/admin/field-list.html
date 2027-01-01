@@ -67,7 +67,7 @@
                     <td class="operations">
                         {%- if of_comments and field.field_name == "body" %}-{% else %}
                         {{ list::row_action(href="/admin/structure/types/" ~ content_type.machine_name ~ "/fields/" ~ field.field_name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
-                        {% if not kept_fields is containing(field.field_name) %}{{ list::delete_link(href="/admin/structure/types/" ~ content_type.machine_name ~ "/fields/" ~ field.field_name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}{% endif %}
+                        {% if not kept_fields or not kept_fields is containing(field.field_name) %}{{ list::delete_link(href="/admin/structure/types/" ~ content_type.machine_name ~ "/fields/" ~ field.field_name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}{% endif %}
                         {%- endif %}
                     </td>
                 </tr>
