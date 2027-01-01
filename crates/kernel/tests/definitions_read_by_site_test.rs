@@ -124,7 +124,7 @@ const KINDS: &[Kind] = &[
               name with `tenant_scope::sql_filter_tenant_strict(\"tenant_id\")`, which means the \
               main site's outside a request. In Rust use `Category::find_by_id`, \
               `Category::list` or the category service (`categories()`).",
-        since: "20270102185101",
+        since: "20270102195621",
         allowed: &[
             (
                 "crates/kernel/src/models/category.rs",
