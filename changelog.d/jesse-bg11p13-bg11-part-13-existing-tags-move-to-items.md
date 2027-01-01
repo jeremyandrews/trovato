@@ -11,5 +11,9 @@ their own fields.
 tag list for a viewer who may open that list, where it answered 404 to everyone;
 anyone else still gets the 404. A tag's config file carries the values of its
 added fields under `fields`, and only when it has any, so the file of every
-other tag is as before; an import of a file without the key leaves the stored
-values alone.
+other tag is as before. An import checks those values as the form does and
+fails, writing nothing, on one the field refuses; a file without the key leaves
+the stored values alone. A Media field on the tag form offers the media its
+editor may choose. An edit that leaves the parent selector at the parent it
+shows keeps every parent the tag has, a second one and one in another category
+included.

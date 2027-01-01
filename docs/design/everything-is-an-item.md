@@ -1898,10 +1898,20 @@ every kind is an item.
     of its own answers 301 to its category's tag list for a viewer who may
     open it, and 404 to anyone else, as before; the JSON address keeps its
     404. A tag's config file carries its added fields under `fields`, only
-    when it has any, and an import of a file without the key leaves them as
-    they are. The tag type's added fields have no "add another" of their own
-    on the tag form: a multi value field shows its stored values and one empty
-    slot.
+    when it has any; an import judges them with `item_checks::check_write`
+    before anything is written, rewrites the ids they name when it copies the
+    set into a site, and leaves them as they are for a file without the key.
+    The parent selector shows a tag's first parent; a save that leaves it
+    there keeps every parent (`TagChange::parent_ids` is `None`), so a second
+    parent and one of another category survive an edit. The added fields are
+    built by the item form's own builder
+    (`item_form::field_builder`), so a Media field offers the media the editor
+    may choose and a reference shows its title. They have no "add another" of
+    their own on the tag form: a repeating multi value field shows its stored
+    values and an empty slot while it has room, and a List or Media field of
+    several values is one control, as on every item form. A workflow stage
+    stays a row of `category_tag`: its form has no added fields and no
+    revisions link.
     Scope: the batched `_incompatible_` migration of every non-stage
     `category_tag` row to tag items (ids kept, one revision each, counts
     rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows

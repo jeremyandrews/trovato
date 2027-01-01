@@ -2552,7 +2552,8 @@ async fn note_of(app: &TestApp, id: Uuid) -> Option<String> {
 }
 
 /// A tag edit changes the added fields it names and no other: one another
-/// write stored meanwhile stays, and one named as null is removed.
+/// write stored while the edit waited for its category's lock stays, and one
+/// named as null is removed.
 #[test]
 fn a_tag_edit_changes_only_the_added_fields_it_names() {
     use trovato_kernel::content::tag_kind::TagChange;
@@ -2567,8 +2568,8 @@ fn a_tag_edit_changes_only_the_added_fields_it_names() {
             .await
             .expect("a tag");
         sqlx::query(
-            "UPDATE item SET fields = fields || \
-             '{\"field_colour\": \"teal\", \"field_note\": \"kept\"}'::jsonb WHERE id = $1",
+            "UPDATE item SET fields = fields || '{\"field_colour\": \"teal\"}'::jsonb \
+             WHERE id = $1",
         )
         .bind(tag.id)
         .execute(&app.db)
@@ -2578,14 +2579,35 @@ fn a_tag_edit_changes_only_the_added_fields_it_names() {
             fields: Some(serde_json::Map::from_iter([(name.to_string(), value)])),
             ..Default::default()
         };
-        let items = app.state.items();
-        items
-            .update_tag(tag.id, change("field_colour", json!("navy")), &admin())
-            .await
-            .expect("the edit")
-            .expect("the tag");
+
+        // The edit reads the tag, then waits for the category while another
+        // writer, holding it, stores a field the edit does not name.
+        let (mut tx, pid) = hold_category(app, &category).await;
+        let edit = {
+            let change = change("field_colour", json!("navy"));
+            tokio::spawn(
+                async move { app.state.items().update_tag(tag.id, change, &admin()).await },
+            )
+        };
+        wait_for_waiters(app, pid, 1).await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_note\": \"meanwhile\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        edit.await.unwrap().expect("the edit").expect("the tag");
         assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("navy"));
-        assert_eq!(note_of(app, tag.id).await.as_deref(), Some("kept"));
+        assert_eq!(
+            note_of(app, tag.id).await.as_deref(),
+            Some("meanwhile"),
+            "the other writer's field stays"
+        );
+
+        let items = app.state.items();
         items
             .update_tag(tag.id, change("field_note", Value::Null), &admin())
             .await
@@ -2642,6 +2664,10 @@ fn the_tag_screens_still_write_a_workflow_stage() {
         let edit = format!("/admin/structure/tags/{id}/edit");
         let (status, _, html) = get_page(app, &cookies, &edit).await;
         assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            !html.replace("&#x2F;", "/").contains("/revisions"),
+            "a stage has no revisions to link to: {html}"
+        );
         let (status, _, page) = post_form(
             app,
             &cookies,
@@ -2661,5 +2687,222 @@ fn the_tag_screens_still_write_a_workflow_stage() {
                 .await
                 .unwrap();
         assert_eq!((stored, weight), (format!("{label} renamed"), 3));
+    });
+}
+
+/// A tag edit that leaves the parent selector at the parent it shows keeps
+/// every parent the tag has: the second of a tag of two parents, and a parent
+/// in another category, which the move keeps and no selector could name. The
+/// form shows that parent, and the save changes only the added field.
+#[test]
+fn a_tag_form_left_at_its_parent_keeps_every_parent() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "kept", &tag_type).await;
+        let elsewhere = shared_category(app, "elsewhere").await;
+        let categories = app.state.categories();
+        let make = |category: &str, label: &str, parents: Vec<Uuid>| {
+            categories.create_tag(CreateTag {
+                parent_ids: Some(parents),
+                ..new_tag(category, label)
+            })
+        };
+        let first = make(&category, "First", vec![]).await.unwrap().id;
+        let second = make(&category, "Second", vec![]).await.unwrap().id;
+        let outside = make(&elsewhere, "Outside", vec![]).await.unwrap().id;
+        let two = make(&category, "Two", vec![first, second])
+            .await
+            .unwrap()
+            .id;
+        let across = make(&category, "Across", vec![]).await.unwrap().id;
+        // A link between categories, as the move leaves one: no write makes it.
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('parent', \
+             jsonb_build_array($2::text)) WHERE id = $1",
+        )
+        .bind(across)
+        .bind(outside.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_tag_parent (tag_id, parent_id, tenant_id) VALUES ($1, $2, $3)",
+        )
+        .bind(across)
+        .bind(outside)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let parents = async |id: Uuid| {
+            let mut ids: Vec<Uuid> = categories
+                .get_parents(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let cookies = common::owned_login(app, "bg11p13_kept", true).await.1;
+
+        for (id, label) in [(two, "Two"), (across, "Across")] {
+            let before = parents(id).await;
+            let shown = categories.get_parents(id).await.unwrap()[0].id;
+            let edit = format!("/admin/structure/tags/{id}/edit");
+            let (status, _, html) = get_page(app, &cookies, &edit).await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            let form = common::form_in(&html, "category_tag_form").expect("the edit form");
+            assert!(
+                form.contains(&format!(r#"value="{shown}" selected"#)),
+                "{label}: the selector shows the parent the tag has: {form}"
+            );
+            let slug = label.to_lowercase();
+            let (status, _, page) = post_form(
+                app,
+                &cookies,
+                &edit,
+                format!(
+                    "{}&label={label}&slug={slug}&weight=0&parent_id={shown}&field_colour=teal",
+                    common::form_fields(&html, "category_tag_form")
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{label}: {page}");
+            assert_eq!(colour_of(app, id).await.as_deref(), Some("teal"), "{label}");
+            assert_eq!(parents(id).await, before, "{label}: every parent stays");
+        }
+
+        // A parent chosen replaces them.
+        let edit = format!("/admin/structure/tags/{two}/edit");
+        let (_, _, html) = get_page(app, &cookies, &edit).await;
+        let chosen = if categories.get_parents(two).await.unwrap()[0].id == first {
+            second
+        } else {
+            first
+        };
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &edit,
+            format!(
+                "{}&label=Two&slug=two&weight=0&parent_id={chosen}&field_colour=teal",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(parents(two).await, vec![chosen]);
+    });
+}
+
+/// A tag form reads its tag type again when the type cache let go of it, so
+/// an added field's value is saved, not dropped.
+#[test]
+fn a_tag_form_saves_its_fields_when_the_type_cache_let_go() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "evicted", &tag_type).await;
+        let cookies = common::owned_login(app, "bg11p13_evicted", true).await.1;
+        let add = format!("/admin/structure/categories/{category}/tags/add");
+        let (status, _, html) = get_page(app, &cookies, &add).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        app.state.content_types().invalidate(&tag_type);
+        let (status, _, page) = post_form(
+            app,
+            &cookies,
+            &add,
+            format!(
+                "{}&label=Evicted&weight=0&field_colour=teal",
+                common::form_fields(&html, "category_tag_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE category_id = $1 AND title = 'Evicted' AND kind = 2",
+        )
+        .bind(&category)
+        .fetch_one(&app.db)
+        .await
+        .expect("the tag item");
+        assert_eq!(colour_of(app, id).await.as_deref(), Some("teal"));
+    });
+}
+
+/// A tag's config file whose added field holds a value the tag type refuses
+/// imports nothing: the import fails naming the file, and the tag, its
+/// fields and its history stay as they were.
+#[test]
+fn a_tags_config_file_with_a_refused_field_value_imports_nothing() {
+    use trovato_kernel::config_storage::yaml::{export_config, import_config};
+    run_test(async {
+        let app = shared_app().await;
+        let tag_type = tag_type_with_a_colour(app).await;
+        let category = category_of_type(app, "refused", &tag_type).await;
+        let tag = app
+            .state
+            .categories()
+            .create_tag(new_tag(&category, "Checked"))
+            .await
+            .expect("a tag");
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"field_colour\": \"teal\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind(tag.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let revisions = async || -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+                .bind(tag.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let before = revisions().await;
+
+        let out = tempfile::tempdir().expect("a directory");
+        export_config(app.config_storage().as_ref(), &app.db, out.path(), false)
+            .await
+            .expect("the export");
+        let name = format!("tag.{}.yml", tag.id);
+        let file = std::fs::read_to_string(out.path().join(&name)).expect("the tag's file");
+        assert!(file.contains("field_colour: teal"), "{file}");
+        let into = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            into.path().join(&name),
+            file.replace("field_colour: teal", "field_colour: far too long")
+                .replace("label: Checked", "label: Rechecked"),
+        )
+        .unwrap();
+        let refused = import_config(app.config_storage().as_ref(), &app.db, into.path(), false)
+            .await
+            .expect_err("a value the field refuses");
+        let failed = refused
+            .downcast_ref::<trovato_kernel::config_storage::yaml::ConfigImportFailed>()
+            .expect("a failed import");
+        let files: Vec<&str> = failed
+            .failures
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect();
+        assert_eq!(files, [name.as_str()], "{refused:#}");
+        assert_eq!(colour_of(app, tag.id).await.as_deref(), Some("teal"));
+        let stored = app
+            .state
+            .categories()
+            .get_tag(tag.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.label, "Checked");
+        assert_eq!(revisions().await, before, "nothing written");
     });
 }

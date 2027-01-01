@@ -1732,13 +1732,15 @@ impl ItemService {
             Some(extra) => {
                 let mut proposed = item.fields.clone();
                 put_extra_fields(&mut proposed, extra);
+                // Decided with the groups holding the tag, as its form was.
+                let block = self.field_access_block(item.id, user).await;
                 let kept = self
                     .gate_field_writes_for(
                         user,
                         &item.item_type,
                         Some(&proposed),
                         Some(&item.fields),
-                        None,
+                        block.as_ref(),
                     )
                     .await?
                     .unwrap_or(proposed);
@@ -1843,13 +1845,15 @@ impl ItemService {
         if !self.may_tag(&item, "update", None, user).await? {
             return Err(TagRefused::Denied.into());
         }
+        // Decided with the groups holding the tag, as every item edit is.
+        let block = self.field_access_block(item.id, user).await;
         let submitted = self
             .gate_field_writes_for(
                 user,
                 &item.item_type,
                 input.fields.as_ref(),
                 Some(&item.fields),
-                None,
+                block.as_ref(),
             )
             .await?;
         let title = input.title.unwrap_or_else(|| item.title.clone());

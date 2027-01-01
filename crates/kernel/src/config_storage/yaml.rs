@@ -564,6 +564,22 @@ pub async fn export_config(
             )
             .await?;
         }
+        // The added fields of the tags, a thousand tags a statement.
+        let mut tag_fields = HashMap::new();
+        if entity_type == entity_types::TAG {
+            let ids: Vec<Uuid> = entities
+                .iter()
+                .filter_map(|e| e.as_tag().map(|t| t.id))
+                .collect();
+            for batch in ids.chunks(1000) {
+                match Tag::extra_fields(pool, batch).await {
+                    Ok(found) => tag_fields.extend(found),
+                    Err(e) => result
+                        .warnings
+                        .push(format!("failed to get the fields of tags: {e}")),
+                }
+            }
+        }
 
         let mut count = 0usize;
 
@@ -632,15 +648,7 @@ pub async fn export_config(
                             Vec::new()
                         }
                     };
-                    let fields = match Tag::extra_fields(pool, &[tag.id]).await {
-                        Ok(mut fields) => fields.remove(&tag.id),
-                        Err(e) => {
-                            result
-                                .warnings
-                                .push(format!("failed to get the fields of tag {id}: {e}"));
-                            None
-                        }
-                    };
+                    let fields = tag_fields.remove(&tag.id);
                     match serialize_tag_entity(tag, parent_ids, fields, &mut result.warnings) {
                         Some(yaml) => yaml,
                         None => continue,
@@ -1283,7 +1291,9 @@ async fn import_set(
         }
     }
 
-    // The fields a tag's type added, where its file names them.
+    // The fields a tag's type added, where its file names them: after every
+    // other write of the set, so a reference among them finds its target and
+    // the write keeps the references index, as every item write does.
     for (filename, tag_id, fields) in &tag_fields {
         if let Err(e) = Tag::set_extra_fields(pool, *tag_id, fields).await {
             failures.push(ConfigImportFailure {
@@ -1291,15 +1301,6 @@ async fn import_set(
                 error: format!("failed to set the fields of tag {tag_id}: {e:#}"),
             });
         }
-    }
-    // A reference field among them is in the references index, as an
-    // imported item's is.
-    let with_fields: Vec<Uuid> = tag_fields.iter().map(|(_, id, _)| *id).collect();
-    if let Err(e) = crate::content::references::refresh(pool, &with_fields).await {
-        failures.push(ConfigImportFailure {
-            filename: "(tag references)".to_string(),
-            error: format!("{e:#}"),
-        });
     }
 
     // Every tag and its parents are written: each imported tag's tap, once.
@@ -1626,6 +1627,14 @@ fn rewrite_ids(
 ) -> std::result::Result<(), String> {
     for parent in &mut pe.tag_parents {
         swap_id(parent, table);
+    }
+    // A tag's added fields name items and files as an item's fields do.
+    for value in pe
+        .tag_fields
+        .iter_mut()
+        .flat_map(|fields| fields.values_mut())
+    {
+        rewrite_json(value, table)?;
     }
     match &mut pe.entity {
         ConfigEntity::Item(item) => {
@@ -2365,6 +2374,7 @@ async fn validate_references(
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
+    validate_tag_field_values(pool, parsed, &kinds, failures).await;
 }
 
 /// Refuse a translation file that holds what the translate screen refuses
@@ -3011,6 +3021,286 @@ async fn validate_item_field_values(
             Some(item_type) => l.known_problem(item_type),
             None => l.problem(named.get(&l.item)),
         }));
+        if !errors.is_empty() {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: field_values::InvalidFieldValues(errors).to_string(),
+            });
+        }
+    }
+}
+
+/// Refuse a tag file whose `fields` hold a value its tag type refuses, as
+/// [`validate_item_field_values`] does an item's: the fields the type adds
+/// beyond a tag's own, judged by the one check every item write runs, with
+/// the tag's other fields as the import leaves them. Before the first write,
+/// so a refused value imports nothing. A value the tag keeps as stored is not
+/// judged again; a kept value is written in its field's own shape.
+///
+/// A tag's type is its category's (`category.tag_type`, `tag` for a category
+/// the set brings); a type in the set wins over the stored one. One query for
+/// the categories, one for the types the set does not carry, one for the
+/// stored tags, and one each for the tags and the items the values name.
+async fn validate_tag_field_values(
+    pool: &PgPool,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    kinds: &crate::content::field_kinds::FieldKinds,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    use crate::content::{field_values, tag_kind};
+
+    let tags: Vec<(Uuid, String)> = parsed
+        .get(entity_types::TAG)
+        .into_iter()
+        .flatten()
+        .filter(|pe| pe.tag_fields.is_some())
+        .filter_map(|pe| pe.entity.as_tag())
+        .map(|t| (t.id, t.category_id.clone()))
+        .collect();
+    let Some(first_filename) = parsed
+        .get(entity_types::TAG)
+        .into_iter()
+        .flatten()
+        .find(|pe| pe.tag_fields.is_some())
+        .map(|pe| pe.filename.clone())
+    else {
+        return;
+    };
+    let mut fail = |error: String| {
+        failures.push(ConfigImportFailure {
+            filename: first_filename.clone(),
+            error,
+        });
+    };
+
+    let category_ids: Vec<String> = tags
+        .iter()
+        .map(|(_, c)| c.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let tag_types: HashMap<String, String> = match sqlx::query_as::<_, (String, String)>(
+        "SELECT id, tag_type FROM category WHERE id = ANY($1)",
+    )
+    .bind(&category_ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => return fail(format!("failed to read the tags' categories: {e:#}")),
+    };
+    let type_of = |category: &str| {
+        tag_types
+            .get(category)
+            .cloned()
+            .unwrap_or_else(|| tag_kind::TAG_TYPE.to_string())
+    };
+
+    let ids: Vec<Uuid> = tags.iter().map(|(id, _)| *id).collect();
+    let stored: HashMap<Uuid, (String, serde_json::Value)> =
+        match sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+            "SELECT id, title, fields FROM item WHERE id = ANY($1) AND kind = $2",
+        )
+        .bind(&ids)
+        .bind(crate::content::kind::TAG_CODE)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, title, fields)| (id, (title, fields)))
+                .collect(),
+            Err(e) => return fail(format!("failed to read the stored tags: {e:#}")),
+        };
+
+    // Each tag type's added fields, and its rules.
+    let checks = |name: &str, settings: &serde_json::Value, title_label: Option<&str>| {
+        let defs: Vec<FieldDefinition> = settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .collect();
+        let rules =
+            crate::content::rules::TypeRules::from_settings(name, settings, &defs, title_label);
+        let added: Vec<FieldDefinition> = defs
+            .into_iter()
+            .filter(|d| !tag_kind::OWN_FIELDS.contains(&d.field_name.as_str()))
+            .collect();
+        (added, rules)
+    };
+    let mut definitions: HashMap<String, (Vec<FieldDefinition>, crate::content::rules::TypeRules)> =
+        parsed
+            .get(entity_types::ITEM_TYPE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.as_item_type())
+            .map(|t| {
+                let judged = checks(&t.type_name, &t.settings, t.title_label.as_deref());
+                (t.type_name.clone(), judged)
+            })
+            .collect();
+    let missing: Vec<String> = tags
+        .iter()
+        .map(|(_, category)| type_of(category))
+        .filter(|t| !definitions.contains_key(t))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !missing.is_empty() {
+        match sqlx::query_as::<_, (String, serde_json::Value, Option<String>)>(
+            "SELECT type, settings, title_label FROM item_types_of($2) WHERE type = ANY($1)",
+        )
+        .bind(&missing)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => definitions.extend(rows.into_iter().map(|(name, settings, label)| {
+                let judged = checks(&name, &settings, label.as_deref());
+                (name, judged)
+            })),
+            Err(e) => return fail(format!("failed to read the tag types: {e}")),
+        }
+    }
+
+    // Each tag's fields as the import leaves them: the stored ones, with the
+    // added ones its file names in place of the stored added ones.
+    let proposed_of = |id: Uuid, fields: &serde_json::Map<String, serde_json::Value>| {
+        let mut proposed: serde_json::Map<String, serde_json::Value> = stored
+            .get(&id)
+            .and_then(|(_, f)| f.as_object().cloned())
+            .unwrap_or_default();
+        proposed.retain(|name, _| tag_kind::OWN_FIELDS.contains(&name.as_str()));
+        proposed.extend(fields.clone());
+        serde_json::Value::Object(proposed)
+    };
+    let mut judged: Vec<(usize, Uuid, String, serde_json::Value)> = Vec::new();
+    for (at, pe) in parsed
+        .get_mut(entity_types::TAG)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let (Some(fields), Some(tag)) = (&mut pe.tag_fields, pe.entity.as_tag()) else {
+            continue;
+        };
+        let tag_type = type_of(&tag.category_id);
+        let Some((defs, _)) = definitions.get(&tag_type) else {
+            continue;
+        };
+        let mut proposed = proposed_of(tag.id, fields);
+        let previous = stored.get(&tag.id).map(|(_, f)| f);
+        crate::content::field_value::canonicalize_field_values(
+            &mut proposed,
+            defs,
+            previous,
+            kinds,
+        );
+        for (name, value) in fields.iter_mut() {
+            if let Some(canonical) = proposed.get(name) {
+                *value = canonical.clone();
+            }
+        }
+        judged.push((at, tag.id, tag_type, proposed));
+    }
+
+    let mut categories: HashMap<Uuid, String> = parsed
+        .get(entity_types::TAG)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| pe.entity.as_tag())
+        .map(|t| (t.id, t.category_id.clone()))
+        .collect();
+    let previous_of = |id: &Uuid| stored.get(id).map(|(_, f)| f);
+    let unknown: Vec<Uuid> = judged
+        .iter()
+        .flat_map(|(_, id, tag_type, proposed)| {
+            definitions
+                .get(tag_type)
+                .map(|(defs, _)| field_values::category_tag_ids(proposed, defs, previous_of(id)))
+                .unwrap_or_default()
+        })
+        .filter(|id| !categories.contains_key(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let brought: HashMap<Uuid, String> = parsed
+        .get(entity_types::ITEM)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Item(item) => Some((item.id, item.item_type.clone())),
+            _ => None,
+        })
+        .collect();
+    let targets: Vec<Vec<field_values::LinkTarget>> = judged
+        .iter()
+        .map(|(_, id, tag_type, proposed)| {
+            definitions
+                .get(tag_type)
+                .map(|(defs, _)| field_values::link_targets(proposed, defs, previous_of(id)))
+                .unwrap_or_default()
+        })
+        .collect();
+    let elsewhere: Vec<Uuid> = targets
+        .iter()
+        .flatten()
+        .map(|target| target.item)
+        .filter(|id| !brought.contains_key(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => return fail(format!("failed to read the tags' references: {e:#}")),
+    };
+    match field_values::tag_categories(&mut conn, &unknown).await {
+        Ok(found) => categories.extend(found),
+        Err(e) => return fail(format!("failed to read the tags the tags name: {e:#}")),
+    }
+    let named = match field_values::named_items(&mut conn, &elsewhere).await {
+        Ok(found) => found,
+        Err(e) => return fail(format!("{e:#}")),
+    };
+    drop(conn);
+
+    let Some(files) = parsed.get(entity_types::TAG) else {
+        return;
+    };
+    for ((at, id, tag_type, proposed), links) in judged.iter().zip(targets) {
+        let (Some((defs, type_rules)), Some(pe)) = (definitions.get(tag_type), files.get(*at))
+        else {
+            continue;
+        };
+        let label = pe
+            .entity
+            .as_tag()
+            .map(|t| t.label.as_str())
+            .unwrap_or_default();
+        let kept = stored.get(id);
+        let mut errors = crate::content::item_checks::check_write(
+            defs,
+            type_rules,
+            Some(proposed),
+            kept.map(|(_, f)| f),
+            crate::content::item_checks::Titles {
+                input: label,
+                stored: kept.map(|(title, _)| title.as_str()),
+                status: Some(1),
+                stored_status: kept.map(|_| 1),
+            },
+            &categories,
+            kinds,
+        );
+        errors.extend(links.iter().filter_map(|l| match brought.get(&l.item) {
+            Some(item_type) => l.known_problem(item_type),
+            None => l.problem(named.get(&l.item)),
+        }));
+        // What the type says of a tag's own values is the tag's own writes'
+        // to judge.
+        errors.retain(|e| defs.iter().any(|d| d.field_name == e.field));
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -4683,6 +4973,57 @@ mod tests {
                 None => assert!(outcome.is_err(), "{input}"),
             }
         }
+    }
+
+    /// A tag copied into a site names the site's copies in its added fields
+    /// too, as in its parents and its id, so no field of it is left pointing
+    /// at another site's item or file.
+    #[test]
+    fn rewrite_ids_rewrites_a_tags_added_fields() {
+        let (tag, item, file, parent) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let copy = |id: Uuid| Uuid::new_v5(&Uuid::nil(), id.as_bytes());
+        let table: HashMap<Uuid, Uuid> = [tag, item, file, parent]
+            .into_iter()
+            .map(|id| (id, copy(id)))
+            .collect();
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "field_related".into(),
+            json!({ "target_id": item.to_string() }),
+        );
+        fields.insert("field_media".into(), json!([file.to_string()]));
+        fields.insert("field_link".into(), json!(format!("/item/{item}")));
+        let mut pe = ParsedEntity {
+            filename: format!("tag.{tag}.yml"),
+            entity: ConfigEntity::Tag(Tag {
+                id: tag,
+                category_id: "topics".to_string(),
+                label: "Rust".to_string(),
+                description: None,
+                slug: Some("rust".to_string()),
+                weight: 0,
+                created: 1,
+                changed: 1,
+            }),
+            tag_parents: vec![parent],
+            tag_fields: Some(fields),
+            role_permissions: None,
+        };
+        rewrite_ids(&mut pe, &table).expect("the rewrite");
+        assert_eq!(pe.entity.as_tag().map(|t| t.id), Some(copy(tag)));
+        assert_eq!(pe.tag_parents, vec![copy(parent)]);
+        let fields = pe.tag_fields.expect("the fields");
+        assert_eq!(
+            fields["field_related"],
+            json!({ "target_id": copy(item).to_string() })
+        );
+        assert_eq!(fields["field_media"], json!([copy(file).to_string()]));
+        assert_eq!(fields["field_link"], json!(format!("/item/{}", copy(item))));
     }
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);

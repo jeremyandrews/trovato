@@ -74,12 +74,25 @@ const TERM_DELETE: &[&str] = &[ADMINISTER, DELETE_TERMS];
 /// The workflow stages are tags too, in [`STAGES_CATEGORY`]; they are the
 /// stage screens' to change, so no term permission reaches them either.
 async fn reaches(state: &AppState, user: &crate::models::User, category: &Category) -> bool {
-    (category.owner_type.is_none() && category.id != STAGES_CATEGORY)
-        || state
+    reached(category, || async {
+        state
             .permissions()
             .user_has_permission(user, ADMINISTER)
             .await
             .unwrap_or(false)
+    })
+    .await
+}
+
+/// [`reaches`], for whoever `administers` says holds `administer categories`
+/// (asked only for a category a term permission does not reach): the one
+/// rule of the category screens and of the way a tag's address leads to them
+/// ([`category_page`]).
+async fn reached<F: std::future::Future<Output = bool>>(
+    category: &Category,
+    administers: impl FnOnce() -> F,
+) -> bool {
+    (category.owner_type.is_none() && category.id != STAGES_CATEGORY) || administers().await
 }
 
 /// Whether `user` holds one of `permissions`.
@@ -130,8 +143,7 @@ pub(crate) async fn category_page(
         .await
         .ok()
         .flatten()?;
-    let reached =
-        (category.owner_type.is_none() && category.id != STAGES_CATEGORY) || viewer.can(ADMINISTER);
+    let reached = reached(&category, || async { viewer.can(ADMINISTER) }).await;
     reached.then(|| format!("{CATEGORIES}/{}/tags", category.id))
 }
 
@@ -1198,51 +1210,54 @@ fn term_form(
 
 /// The fields of `category`'s tag type beyond a tag's own
 /// ([`tag_kind::OWN_FIELDS`]), as the request's site reads the type: the
-/// type with only those. `None` when the type has none, or cannot be read.
+/// type with only those. `None` when the type has none.
+///
+/// # Errors
+///
+/// The type cannot be read: a form built or saved without its fields would
+/// say nothing of them, so the caller refuses.
 async fn added_fields(
     state: &AppState,
     category: &Category,
-) -> Option<trovato_sdk::types::ContentTypeDefinition> {
-    let tag_type = match state.items().tag_type_of(&category.id).await {
-        Ok(Some(tag_type)) => tag_type,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::warn!(category = %category.id, error = %e, "failed to read the tag type");
-            return None;
-        }
+) -> anyhow::Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
+    let Some(tag_type) = state.items().tag_type_of(&category.id).await? else {
+        return Ok(None);
     };
-    let mut definition = state.content_types().get(&tag_type)?;
+    // A site's own type a cache let go of is read again.
+    let Some(mut definition) = state.content_types().get_or_load(&tag_type).await? else {
+        return Ok(None);
+    };
     definition.fields.retain(|f| {
         let name = f.field_name.as_str();
         // A field named as one of the form's own controls is not offered:
         // it stays as stored.
         !tag_kind::OWN_FIELDS.contains(&name) && !FORM_OWN.contains(&name)
     });
-    (!definition.fields.is_empty()).then_some(definition)
+    Ok((!definition.fields.is_empty()).then_some(definition))
 }
 
-/// The form elements of the `added` fields of a tag type, built by
-/// `FormBuilder` as on every item form, for `user`: what they may not see is
-/// left out, what they may not change is shown disabled. `item` is the tag
-/// item edited, `None` on the add form.
+/// The form elements of the `added` fields of a tag type, built by the item
+/// form's own `FormBuilder` ([`super::item_form::field_builder`]), so a
+/// reference shows its title and a Media field offers the media `user` may
+/// choose: what they may not see is left out, what they may not change is
+/// shown disabled. `item` is the tag item edited, `None` on the add form, and
+/// `posted` a submission shown again.
 async fn added_elements(
     state: &AppState,
+    session: &Session,
     user: &UserContext,
     added: &trovato_sdk::types::ContentTypeDefinition,
     item: Option<&crate::models::Item>,
-) -> Vec<(String, FormElement)> {
-    let modes = super::item::field_modes_for(state, user, &added.machine_name, added, item).await;
-    let builder = crate::content::FormBuilder::new(added.clone())
-        .with_field_kinds(state.field_kinds().clone())
-        .with_permitted_formats(crate::content::submission::permitted_text_formats(user))
-        .with_item_id(item.map(|i| i.id))
-        .with_field_modes(modes);
+    posted: Option<&PostedForm>,
+) -> anyhow::Result<Vec<(String, FormElement)>> {
+    let builder =
+        super::item_form::field_builder(state, session, user, added, item, posted, None).await?;
     let built = match item {
         Some(item) => builder.build_edit_form(item, ""),
         None => builder.build_add_form(""),
     };
     // The item form's own controls are the tag form's to give, or not.
-    built
+    Ok(built
         .elements
         .into_iter()
         .filter(|(name, _)| {
@@ -1265,7 +1280,7 @@ async fn added_elements(
             }
             (name, element)
         })
-        .collect()
+        .collect())
 }
 
 /// The values of the `added` fields a submission of the tag form holds,
@@ -1341,19 +1356,30 @@ async fn render_term_form(
     errors: &[ValidationError],
     urls: &TermUrls,
 ) -> Response {
-    // The parent selector: every term of the category but this one.
+    // The parent selector: every term of the category but this one, and a
+    // parent the term has of another category, which a tag kept from before
+    // can have. It shows the first parent; left at it, the save keeps every
+    // parent the term has ([`term_edit_submit`]).
     let parents = if category.hierarchy > 0 {
         let tags = state
             .categories()
             .list_tags(&category.id)
             .await
             .unwrap_or_default();
-        Some(
-            tags.into_iter()
-                .filter(|t| Some(t.id) != tag_id)
-                .map(|t| (t.id.to_string(), t.label))
-                .collect(),
-        )
+        let mut choices: Vec<(String, String)> = tags
+            .into_iter()
+            .filter(|t| Some(t.id) != tag_id)
+            .map(|t| (t.id.to_string(), t.label))
+            .collect();
+        if let Some(id) = tag_id {
+            for parent in state.categories().get_parents(id).await.unwrap_or_default() {
+                let value = parent.id.to_string();
+                if !choices.iter().any(|(v, _)| *v == value) {
+                    choices.push((value, format!("{} ({})", parent.label, parent.category_id)));
+                }
+            }
+        }
+        Some(choices)
     } else {
         None
     };
@@ -1364,7 +1390,7 @@ async fn render_term_form(
     };
     let viewer = super::helpers::user_context_for(state, user).await;
     let added = match added_fields(state, category).await {
-        Some(added) => {
+        Ok(Some(added)) => {
             let item = match tag_id {
                 Some(id) => match state.items().load(id).await {
                     Ok(item) => item,
@@ -1375,9 +1401,19 @@ async fn render_term_form(
                 },
                 None => None,
             };
-            added_elements(state, &viewer, &added, item.as_ref()).await
+            match added_elements(state, session, &viewer, &added, item.as_ref(), posted).await {
+                Ok(elements) => elements,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to build the tag's fields");
+                    return render_server_error("Failed to load the tag.");
+                }
+            }
         }
-        None => Vec::new(),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
+            return render_server_error("Failed to load the tag.");
+        }
     };
     let cancel = cancel_link(state, user, &action, &urls.list).await;
     let mut form = term_form(&action, values, parents, added, tag_id.is_some(), cancel);
@@ -1396,8 +1432,11 @@ async fn render_term_form(
     context.insert("form", &form_html);
     context.insert("urls", urls);
     context.insert("path", &action);
-    // A tag is an item: its revisions are the item's history.
-    if let Some(id) = tag_id {
+    // A tag is an item: its revisions are the item's history. A workflow
+    // stage is a row of `category_tag`, with none.
+    if let Some(id) = tag_id
+        && category.id != STAGES_CATEGORY
+    {
         context.insert("revisions", &format!("/item/{id}/revisions"));
     }
 
@@ -1524,7 +1563,7 @@ pub(crate) async fn term_add_submit(
 
     let viewer = super::helpers::user_context_for(state, &user).await;
     let fields = match added_fields(state, category).await {
-        Some(added) => {
+        Ok(Some(added)) => {
             match added_values(
                 state,
                 &viewer,
@@ -1537,7 +1576,11 @@ pub(crate) async fn term_add_submit(
                 Err(errors) => return again(errors).await,
             }
         }
-        None => serde_json::Map::new(),
+        Ok(None) => serde_json::Map::new(),
+        Err(e) => {
+            tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
+            return render_server_error("Failed to create tag.");
+        }
     };
     let new = tag_kind::NewTag {
         category_id: category.id.clone(),
@@ -1688,7 +1731,23 @@ pub(crate) async fn term_edit_submit(
             "A tag with this slug already exists in this category.",
         ));
     }
-    let parent_ids = if category.hierarchy > 0 {
+    // The selector shows the first parent the tag has. Left at it, the save
+    // keeps every parent the tag has, a second one and one of another
+    // category included, which the selector cannot name; a parent chosen
+    // replaces them.
+    let shown = match state.categories().get_parents(tag_id).await {
+        Ok(parents) => parents
+            .first()
+            .map(|p| p.id.to_string())
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the tag's parents");
+            return render_server_error("Failed to update tag.");
+        }
+    };
+    let parents_change =
+        category.hierarchy > 0 && posted.get("parent_id").unwrap_or_default() != shown;
+    let parent_ids = if parents_change {
         match parent_of(state, category, posted.get("parent_id")).await {
             Ok(parents) => parents.unwrap_or_default(),
             Err(e) => {
@@ -1720,7 +1779,7 @@ pub(crate) async fn term_edit_submit(
             slug: posted.get("slug").map(str::to_string),
             weight: values.weight.parse().ok(),
         };
-        let parents = (category.hierarchy > 0).then_some(parent_ids.as_slice());
+        let parents = parents_change.then_some(parent_ids.as_slice());
         if let Err(e) = state
             .categories()
             .update_tag_with_parents(tag_id, input, parents)
@@ -1735,7 +1794,7 @@ pub(crate) async fn term_edit_submit(
 
     let viewer = super::helpers::user_context_for(state, &user).await;
     let fields = match added_fields(state, category).await {
-        Some(added) => {
+        Ok(Some(added)) => {
             let stored = match state.items().load(tag_id).await {
                 Ok(item) => item.map(|i| i.fields),
                 Err(e) => {
@@ -1769,7 +1828,11 @@ pub(crate) async fn term_edit_submit(
                 Err(errors) => return again(errors).await,
             }
         }
-        None => None,
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(category = %category.id, error = %e, "failed to read the tag type");
+            return render_server_error("Failed to update tag.");
+        }
     };
     // The tag, its parents when the category has a hierarchy, and its added
     // fields: one edit, so one revision and one `tap_categories_term_update`.
@@ -1778,7 +1841,7 @@ pub(crate) async fn term_edit_submit(
         description: posted.get("description").map(str::to_string),
         slug: posted.get("slug").map(str::to_string),
         weight: values.weight.parse().ok(),
-        parent_ids: (category.hierarchy > 0).then_some(parent_ids),
+        parent_ids: parents_change.then_some(parent_ids),
         owner_key: urls.owner_key.clone(),
         fields,
     };
