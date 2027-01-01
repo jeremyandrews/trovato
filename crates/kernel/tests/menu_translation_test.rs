@@ -14,6 +14,7 @@ mod menu_sites;
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
+use common::form_in;
 use menu_sites::*;
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::DirectConfigStorage;
@@ -323,6 +324,83 @@ fn a_draft_and_removed_words_are_not_drawn() {
     });
 }
 
+/// Where a link leads, its parent, its place, its menu and whether it is shown are the
+/// original's in every language. The form names them, and a value sent for one is refused.
+#[test]
+fn what_is_no_word_is_the_same_in_every_language() {
+    translated(async {
+        let a = seed_site("bg15wsame").await;
+        a.menu("farm").await;
+        a.link_field("field_note", "Note", "text", false).await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let silo = a.link("farm", "Silo", "/silo", None).await;
+        let hens = a.link("farm", "Hens", "/hens", Some(silo)).await;
+        // One weight, so that what sorts them is the title.
+        for (link, words) in [(barn, "Zolla"), (silo, "Aia"), (hens, "Galline")] {
+            a.say(link, "it", words).await;
+        }
+        assert_eq!(
+            a.drawn("farm", "it").await,
+            ["0 Zolla /it/barn", "0 Aia /it/silo", "1 Galline /it/hens"]
+        );
+        let hide = json!({ "id": silo, "hidden": true });
+        a.tool("menu_link_update", hide).await.unwrap();
+        for language in ["en", "it"] {
+            assert_eq!(a.drawn("farm", language).await.len(), 1, "{language}");
+        }
+
+        let owner = a.owner().await;
+        let at = format!("{}/it", languages_of(barn));
+        let html = owner.page(&at).await;
+        let form = form_in(&html, FORM).expect("the form");
+        assert!(form.contains("name=\"field_note\""), "{form}");
+        for shared in ["parent", "weight", "link", "menu_name", "hidden"] {
+            assert!(
+                !form.contains(&format!("name=\"{shared}\"")),
+                "{shared}: {form}"
+            );
+        }
+        for named in ["Menu", "Shown in the menu", "Weight"] {
+            assert!(html.contains(named), "{named}: {html}");
+        }
+        let before = (stored(barn).await.fields, a.versions(barn, "it").await);
+        for (name, value) in [
+            ("parent", silo.to_string().as_str()),
+            ("parent_id", &silo.to_string()),
+            ("weight", "7"),
+            ("link", "/elsewhere"),
+            ("path", "/elsewhere"),
+            ("menu_name", "main"),
+            ("hidden", "1"),
+        ] {
+            let sent = [("title", "Fienile"), ("_published", "1"), (name, value)];
+            let answer = owner.submit(&at, FORM, &sent).await;
+            assert_ne!(answer.status, StatusCode::SEE_OTHER, "{name}");
+            assert!(
+                answer.body.contains("the same in every language"),
+                "{name}: {}",
+                answer.body
+            );
+        }
+        let after = (stored(barn).await.fields, a.versions(barn, "it").await);
+        assert_eq!(before, after, "nothing was saved");
+        let sent = [
+            ("title", "Fienile"),
+            ("_published", "1"),
+            ("field_note", "Nota"),
+        ];
+        saved(&owner.submit(&at, FORM, &sent).await);
+        let note: Option<String> = sqlx::query_scalar(
+            "SELECT fields->>'field_note' FROM item WHERE host_id = $1 AND kind = 8",
+        )
+        .bind(barn)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(note.as_deref(), Some("Nota"));
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Titles nobody may see
 // ---------------------------------------------------------------------------
@@ -499,6 +577,114 @@ fn a_site_has_its_own_words() {
 // ---------------------------------------------------------------------------
 // The ways in
 // ---------------------------------------------------------------------------
+
+/// The form of a link has a tab and its row an action that lead to its words, named by the
+/// link, for who may use them. The screen leads back to the form.
+#[test]
+fn the_screens_of_a_link_lead_to_its_words() {
+    translated(async {
+        let a = seed_site("bg15wways").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        let owned = a.link("farm", "Shop", "/shop", None).await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || '{\"_plugin\": \"trovato_shop\"}' WHERE id = $1",
+        )
+        .bind(owned)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.items().invalidate(owned);
+        let (menu, edit) = (format!("{MENUS}/farm"), format!("{MENUS}/farm/{barn}/edit"));
+        let keeper = ["administer site menus"];
+        let (_, keeper) = a.member("keeper", &keeper).await;
+        let owner = a.owner().await;
+        for browser in [&owner, &keeper] {
+            let list = browser.page(&menu).await;
+            for link in [barn, owned] {
+                let action = format!(
+                    "<a id=\"act-translate-{link}\" aria-labelledby=\"act-translate-{link} \
+                     row-{link}\" href=\"{}\">",
+                    languages_of(link)
+                );
+                assert!(list.contains(&action), "{action}: {list}");
+            }
+            let form = browser.page(&edit).await;
+            let to = format!("href=\"{}\"", languages_of(barn));
+            let at = form.find(&to).unwrap_or_else(|| panic!("no tab: {form}"));
+            let tab = &form[form[..at].rfind('<').unwrap()..];
+            let tab = &tab[..tab.find("</a>").unwrap()];
+            assert!(tab.contains("Translate") && tab.contains("Barn"), "{tab}");
+        }
+        let add = owner.page(&format!("{menu}/add")).await;
+        assert!(!add.contains("/translate\""), "{add}");
+
+        // Back to where the link is edited, or listed when a plugin has it.
+        for path in [languages_of(barn), format!("{}/it", languages_of(barn))] {
+            let html = owner.page(&path).await;
+            assert!(html.contains(&format!("href=\"{edit}\"")), "{path}: {html}");
+        }
+        let html = owner.page(&languages_of(owned)).await;
+        assert!(html.contains(&format!("href=\"{menu}\"")), "{html}");
+        assert!(!html.contains(&format!("{owned}/edit")), "{html}");
+
+        // Content rights open neither page, and no words of a link.
+        let (id, translator) = a
+            .member(
+                "translator",
+                &[
+                    "translate content",
+                    "edit any content",
+                    "access administration pages",
+                ],
+            )
+            .await;
+        for path in [&menu, &edit, &languages_of(barn)] {
+            assert_ne!(translator.get(path).await.status, StatusCode::OK, "{path}");
+        }
+        let words = json!({ "id": barn, "language": "it", "title": "Loro" });
+        call(a.tenant, id, "item_translation_save", words)
+            .await
+            .expect_err("no right of a link");
+
+        // Saved on the screen.
+        let at = format!("{}/it", languages_of(barn));
+        let sent = [("title", "Fienile"), ("_published", "1")];
+        saved(&keeper.submit(&at, FORM, &sent).await);
+        assert_eq!(a.drawn("farm", "it").await[0], "0 Fienile /it/barn");
+    });
+}
+
+/// A type of link that is set to a workflow has none, for the form as for the write: what
+/// is saved is published by the box.
+#[test]
+fn a_workflow_is_not_asked_of_the_words_of_a_link() {
+    translated(async {
+        let a = seed_site("bg15wflow").await;
+        a.menu("farm").await;
+        let barn = a.link("farm", "Barn", "/barn", None).await;
+        // On the site's own copy of the type.
+        a.link_field("field_note", "Note", "text", false).await;
+        let set = sqlx::query(
+            "UPDATE site_item_type SET settings = settings || '{\"moderation\": true}' \
+             WHERE type = 'menu_link' AND tenant_id = $1",
+        )
+        .bind(a.tenant)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(set.rows_affected(), 1);
+        app().state.content_types().reload_from_db().await.unwrap();
+        let owner = a.owner().await;
+        let at = format!("{}/it", languages_of(barn));
+        let html = owner.page(&at).await;
+        assert!(html.contains("name=\"_published\""), "{html}");
+        let sent = [("title", "Fienile"), ("_published", "1")];
+        saved(&owner.submit(&at, FORM, &sent).await);
+        assert_eq!(a.drawn("farm", "it").await, ["0 Fienile /it/barn"]);
+        assert!(owner.page(&languages_of(barn)).await.contains("Fienile"));
+    });
+}
 
 // ---------------------------------------------------------------------------
 // The original

@@ -1093,6 +1093,8 @@ async fn show_menu(
     context.insert("menu", &menu);
     context.insert("rows", &rows);
     context.insert("path", &action);
+    // Who may change the links may translate them, those of plugins too.
+    context.insert("translates", &super::translation_home::offered(&state));
     let overrides = entries::overrides_in(&menu.settings);
     let (registry, main) = (state.menu_registry(), MainHasEntries::on(&state));
     let listed = entries::entries_of(registry, &menu.name, main, &overrides);
@@ -1906,6 +1908,15 @@ async fn render_form(
     context.insert("editing", &link_id.is_some());
     context.insert("form", &form_html);
     context.insert("path", &action);
+    if let Some(item) = item
+        && let Some(translations) = super::translation_home::link(state, &viewer, item).await
+    {
+        let tabs = serde_json::json!([
+            { "title": "Edit", "path": &action, "active": true },
+            { "title": "Translate", "path": translations, "active": false, "of": &item.title },
+        ]);
+        context.insert("local_tasks", &tabs);
+    }
 
     render_admin_template(state, &viewer, "admin/menu-link-form.html", context).await
 }
