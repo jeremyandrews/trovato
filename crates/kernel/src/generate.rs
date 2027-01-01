@@ -641,9 +641,9 @@ pub async fn generate(
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
     // newest posts have the most, and is a second older than the one before,
     // so a post's first comment is the last of its numbers. Written as the
-    // move of the comment table writes them: with the triggers that fold a
-    // comment's words into its post off, for these statements alone, and the
-    // counts after.
+    // move of the comment table writes them: with the triggers that queue a
+    // comment's post for the static index off, for these statements alone, and
+    // the counts after.
     if comments > 0 {
         let started = Instant::now();
         let comment_sql = format!(

@@ -155,6 +155,11 @@ pub struct GatherQueryBuilder {
     added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
     /// Those of them that are a `Link` ([`Self::with_comment_link_fields`]).
     comment_link_fields: std::collections::BTreeMap<String, Vec<String>>,
+
+    /// What a full text filter asks for, by its value, and what it may read of the
+    /// comments ([`Self::with_searches`]).
+    searches: HashMap<String, crate::search::entries::Asked>,
+    comments_read: crate::search::CommentsRead,
 }
 
 impl GatherQueryBuilder {
@@ -185,6 +190,8 @@ impl GatherQueryBuilder {
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
             comment_link_fields: Default::default(),
+            searches: Default::default(),
+            comments_read: Default::default(),
         }
     }
 
@@ -213,6 +220,8 @@ impl GatherQueryBuilder {
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
             comment_link_fields: Default::default(),
+            searches: Default::default(),
+            comments_read: Default::default(),
         }
     }
 
@@ -257,6 +266,19 @@ impl GatherQueryBuilder {
         fields: std::collections::BTreeMap<String, Vec<String>>,
     ) -> Self {
         self.comment_link_fields = fields;
+        self
+    }
+
+    /// What the full text filters over `item` ask for, by the text of each
+    /// ([`super::full_text_query`]), and what they may read of the comments on an item. A
+    /// filter whose text is not among them reads the items' own words alone.
+    pub(crate) fn with_searches(
+        mut self,
+        searches: HashMap<String, crate::search::entries::Asked>,
+        comments: crate::search::CommentsRead,
+    ) -> Self {
+        self.searches = searches;
+        self.comments_read = comments;
         self
     }
 
@@ -2334,24 +2356,24 @@ impl GatherQueryBuilder {
                     );
                     return Some(sql_false());
                 }
-                // Sanitize: keep only alphanumeric + spaces, then join with &
-                let sanitized: String = value
-                    .chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == ' ' {
-                            c
-                        } else {
-                            ' '
-                        }
-                    })
-                    .collect();
-                let terms: Vec<&str> = sanitized.split_whitespace().collect();
-                if terms.is_empty() {
-                    return None;
-                }
-                let tsquery = terms.join(" & ");
+                let tsquery = super::full_text_query(&value)?;
                 // Use parameterized query to prevent SQL injection
                 let table = &self.definition.base_table;
+                // An item is found by its comments too, as the site's search finds it.
+                if table == "item"
+                    && let Some(asked) = self.searches.get(&tsquery)
+                {
+                    let content = crate::content::kind::CONTENT_KIND;
+                    let finds = if self.definition.kinds.iter().all(|k| k == content) {
+                        crate::search::entries::Finds::Content
+                    } else {
+                        crate::search::entries::Finds::EveryKind
+                    };
+                    let sql = asked.sql(finds, &self.comments_read, &|at| {
+                        format!("to_tsquery('english', ${})", at + 1)
+                    });
+                    return Some(Expr::cust_with_values(sql, asked.texts().to_vec()));
+                }
                 let sql = format!("{table}.search_vector @@ to_tsquery('english', $1)");
                 Some(Expr::cust_with_values(sql, [tsquery]))
             }

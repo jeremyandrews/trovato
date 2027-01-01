@@ -6857,8 +6857,74 @@ impl ItemService {
     ) -> crate::search::SearchVisibility {
         // The viewer's id is bound as `$3`, never written into the text, so
         // every viewer holding the same grants runs the same statement.
-        self.item_visibility(viewer, requested_stage_ids, "$3", None)
-            .await
+        let mut visibility = self
+            .item_visibility(viewer, requested_stage_ids, "$3", None)
+            .await;
+        if !visibility.titles_only {
+            visibility.comments = self.comments_read(viewer, false).await;
+            // A plugin that did not answer for the comments does not for the items.
+            visibility.titles_only = self.hides_every_field(viewer);
+        }
+        visibility
+    }
+
+    /// What of the comments a search reads for `viewer`, of the request's site or of
+    /// every site (`every_site`): their entries, which hold no field the site limits to
+    /// a role, without the fields a plugin hides. Nothing when that cannot be known: a
+    /// comment type cannot be read, or another site's are not this request's to ask
+    /// about.
+    pub(crate) async fn comments_read(
+        &self,
+        viewer: &UserContext,
+        every_site: bool,
+    ) -> crate::search::CommentsRead {
+        use crate::search::CommentsRead;
+        let sees_all = if every_site {
+            viewer.is_network_admin()
+        } else {
+            viewer.is_admin()
+        };
+        if sees_all || !(self.field_guard_missing() || self.field_access_is_decided()) {
+            return CommentsRead::default();
+        }
+        let types = match self.inner.content_types.get() {
+            Some(types) if !every_site => types.comment_types().await,
+            _ => return CommentsRead::Nothing,
+        };
+        let types = match types {
+            Ok(types) => types,
+            Err(e) => {
+                warn!(error = %e, "comment types could not be read; a search reads no comment");
+                return CommentsRead::Nothing;
+            }
+        };
+        let mut hidden = std::collections::BTreeMap::new();
+        for comment_type in types {
+            let name = comment_type.machine_name;
+            let Some(limited) = self.limits_of(&name, "view").await else {
+                return CommentsRead::Nothing;
+            };
+            let mut asked: Vec<String> = comment_type
+                .fields
+                .into_iter()
+                .map(|f| f.field_name)
+                .chain(["body".to_string()])
+                .filter(|field| !limited.contains(field))
+                .collect();
+            asked.sort();
+            asked.dedup();
+            let fields: Vec<String> = self
+                .field_access_decisions(viewer, &name, &asked, "view")
+                .await
+                .into_iter()
+                .filter(|(_, seen)| !seen)
+                .map(|(field, _)| field)
+                .collect();
+            if !fields.is_empty() {
+                hidden.insert(name, fields);
+            }
+        }
+        CommentsRead::Without(hidden)
     }
 
     /// What `viewer` may see of the media library (B437): their own
@@ -6917,6 +6983,7 @@ impl ItemService {
                 site_rule: None,
                 plugins: None,
                 titles_only: false,
+                comments: Default::default(),
             };
         }
 
@@ -6991,6 +7058,7 @@ impl ItemService {
             site_rule: Some(site_rule),
             plugins,
             titles_only: self.hides_every_field(viewer),
+            comments: Default::default(),
         }
     }
 

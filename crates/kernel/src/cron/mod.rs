@@ -2369,6 +2369,22 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "search vector queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "comment_entries",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_comment_entries(),
+            )
+            .await
+            {
+                Some(Ok(count)) => {
+                    if count > 0 {
+                        tasks_run.push(format!("comment_entries: {count}"));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "search entries of replies could not be made"),
+                None => {}
+            }
         }
         // Exports nobody downloaded in time lose their parts. Not a queue
         // drain, so it runs whoever owns the drains.
@@ -3206,6 +3222,18 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Make the search entries again of the replies to comments that were hidden or
+    /// shown, where a write left them because there are more than 10,000
+    /// (`comment_search_pending`, BG11 part 11): until this has, no search finds them.
+    /// How many it went through.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure, which leaves the rest for the next run.
+    pub async fn drain_comment_entries(&self) -> Result<i64> {
+        crate::search::entries::catch_up(&self.pool).await
+    }
+
     /// Build the search vectors an upgrade left to do later: the native consumer
     /// arm for [`crate::services::catalogue_split::VECTORS_PLUGIN`], claimed as
     /// the comment deletes are, each job one type of the site it was queued for.
@@ -3643,6 +3671,10 @@ impl CronService {
             // And the search vectors an upgrade left to do (BG57 part S5).
             if let Err(e) = self.drain_search_vectors().await {
                 warn!(error = %e, "queue-runner search vector drain failed");
+            }
+            // And the search entries of large threads (BG11 part 11).
+            if let Err(e) = self.drain_comment_entries().await {
+                warn!(error = %e, "queue-runner comment entry drain failed");
             }
         }
     }

@@ -3294,6 +3294,7 @@ impl GatherService {
                 fields.retain(|f| !is_a_comments_own(f) || limited.contains(f));
             }
         }
+        let (searches, comments_read) = self.searches_of(&builder_def, viewer).await?;
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
@@ -3309,6 +3310,7 @@ impl GatherService {
             .with_hidden_comment_fields(hidden_comment_fields, unchosen)
             .with_added_comment_fields(added_comment_fields)
             .with_comment_link_fields(comment_link_fields)
+            .with_searches(searches, comments_read)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3319,6 +3321,54 @@ impl GatherService {
                     .unwrap_or_default(),
             );
         Ok((builder, tag_fields))
+    }
+
+    /// What the full text filters of `definition` ask for, by the text of each, and what
+    /// they may read of the comments for `viewer`: a listing of items finds one by the
+    /// words of its comments, as the site's search does. No statement without such a
+    /// filter.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    async fn searches_of(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<(
+        HashMap<String, crate::search::entries::Asked>,
+        crate::search::CommentsRead,
+    )> {
+        let mut searches = HashMap::new();
+        let mut comments = crate::search::CommentsRead::default();
+        if definition.base_table != "item" {
+            return Ok((searches, comments));
+        }
+        let every_site = crosses_sites(definition);
+        for filter in definition.all_filters() {
+            if filter.operator != FilterOperator::FullTextSearch || filter.table_alias.is_some() {
+                continue;
+            }
+            let value = filter.value.as_string().unwrap_or_default();
+            let Some(text) = super::full_text_query(&value) else {
+                continue;
+            };
+            if searches.contains_key(&text) {
+                continue;
+            }
+            if searches.is_empty()
+                && let Some(items) = self.item_access.get()
+            {
+                comments = items.comments_read(viewer, every_site).await;
+            }
+            let words = super::full_text_words(&value);
+            let pieces = words.into_iter().map(|w| (w.to_string(), false)).collect();
+            let asked = crate::search::entries::Query::new(text.clone(), vec![pieces])
+                .read(&self.pool, every_site)
+                .await?;
+            searches.insert(text, asked);
+        }
+        Ok((searches, comments))
     }
 
     /// Item-access enforcement with the D-26 over-fetch/geometric-backfill loop.

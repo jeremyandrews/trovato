@@ -309,6 +309,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "comment_search_pending",
+        kind: TableKind::Site,
+        export: ExportKey::Rebuilt,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "config_revision",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1840,8 +1847,8 @@ mod tests {
         // `lens_config` and `search_field_config` are the operator's.
         // `comment_link_name` (BG11 part 10) is a both table, and
         // `search_index_incomplete` (B663) a site table beside
-        // `search_index_queue`.
-        assert_eq!(count(TableKind::Site), 90);
+        // `search_index_queue`; so is `comment_search_pending` (BG11 part 11).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 23);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);

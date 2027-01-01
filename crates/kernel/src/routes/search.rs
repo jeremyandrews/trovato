@@ -1022,6 +1022,7 @@ mod engine_tests {
             site_rule: None,
             plugins: None,
             titles_only: false,
+            comments: Default::default(),
         }
     }
 

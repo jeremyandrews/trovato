@@ -8,6 +8,7 @@
 pub const MAX_QUERY_LENGTH: usize = 1000;
 
 pub mod analytics;
+pub(crate) mod entries;
 pub mod index_queue;
 pub mod prompts;
 pub mod sentiment;
@@ -16,6 +17,7 @@ pub(crate) mod site_limits;
 pub(crate) mod snippet;
 pub mod weights;
 
+pub use entries::CommentsRead;
 pub use settings::{PriorityPage, SearchSettings};
 
 use std::sync::Arc;
@@ -129,7 +131,8 @@ pub struct SearchResult {
 /// so two rows never tie and a page boundary never repeats or skips a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SearchSort {
-    /// Best match first (the default): rank, then newest, then id.
+    /// Best match first (the default): the items that hold every word themselves
+    /// before those found by their comments, each by rank, then newest, then id.
     #[default]
     Relevance,
     /// Most recently created first.
@@ -178,7 +181,8 @@ impl SearchSort {
     /// The `ORDER BY` terms: fixed strings, never built from input.
     fn order_by(self) -> &'static str {
         match self {
-            Self::Relevance => "rank DESC, item.created DESC, item.id DESC",
+            // What holds every word itself, then what needs its comments for one.
+            Self::Relevance => "own DESC, rank DESC, item.created DESC, item.id DESC",
             Self::Newest => "item.created DESC, item.id DESC",
             Self::Oldest => "item.created ASC, item.id ASC",
             Self::Title => "lower(item.title) ASC, item.id ASC",
@@ -260,8 +264,10 @@ pub struct SearchVisibility {
     pub plugins: Option<PluginCheck>,
     /// Only titles are matched, ranked and quoted: every field is hidden from
     /// this viewer ([`crate::content::ItemService::hides_every_field`]), and the
-    /// search vector is made of them.
+    /// search vector is made of them. No comment is read then.
     pub titles_only: bool,
+    /// What of the comments on an item it is found by.
+    pub comments: CommentsRead,
 }
 
 /// The rows of a search a plugin's `tap_item_access` may decide, and how to
@@ -347,43 +353,67 @@ pub trait PluginJudge: Send + Sync {
 /// check, which logs it.
 pub const PLUGIN_REGION_LIMIT: i64 = 1_000;
 
-/// Whether an item's stored search vector holds the words searched for (`$1`).
-const MATCHES: &str = "search_vector @@ to_tsquery('english', $1)";
+/// The place in `$1`, the texts of a query ([`entries::Asked::texts`]), of the whole
+/// query: PostgreSQL counts an array from one.
+const WHOLE: &str = "to_tsquery('english', ($1::text[])[1])";
+
+/// Whether an item's stored search vector holds the whole query by itself.
+const MATCHES: &str = "item.search_vector @@ to_tsquery('english', ($1::text[])[1])";
+
+/// What a word found in a comment is worth: PostgreSQL's `ts_rank` of one word of the
+/// weight D. Everything a comment says is worth that and no more, whichever comment says
+/// it and however often, so the rank needs none of them read.
+const COMMENT_RANK: f32 = 0.060_792_7;
 
 /// The words of the item's title alone.
 const TITLE_VECTOR: &str = "to_tsvector('english', COALESCE(item.title, ''))";
 
 impl SearchVisibility {
-    /// The condition a row matches the words of `ts_query` (`$1`) by.
+    /// The condition an item is found by what `asked` asks for (`$1`, its texts) with:
+    /// its own words and those of its comments ([`entries`]).
     ///
     /// On titles alone it still reads the stored vector, which is empty for a
     /// type search does not find and has the index. It asks that one for the
     /// words only when none is excluded: a row left out for a word its title
     /// does not hold would say that a hidden field does.
-    fn matching(&self, ts_query: &str) -> String {
+    fn matching(&self, asked: &entries::Asked) -> String {
         if !self.titles_only {
-            return MATCHES.to_string();
+            return asked.sql(entries::Finds::Content, &self.comments, &|at| {
+                format!("to_tsquery('english', ($1::text[])[{}])", at + 1)
+            });
         }
-        let stored = if ts_query.contains('!') {
-            "search_vector <> ''::tsvector"
+        let whole = asked.texts().first().map_or("", String::as_str);
+        let stored = if whole.contains('!') {
+            "item.search_vector <> ''::tsvector"
         } else {
             MATCHES
         };
-        format!("{stored} AND {TITLE_VECTOR} @@ to_tsquery('english', $1)")
+        format!("{stored} AND {TITLE_VECTOR} @@ {WHOLE}")
     }
 
-    /// The words a row is ranked by.
-    fn ranked_by(&self) -> &'static str {
+    /// Whether an item holds every word itself, and its rank. One that needs a comment
+    /// for a word is ranked by the words it has, and never below what the comment is
+    /// worth ([`COMMENT_RANK`]).
+    fn ranked(&self, asked: &entries::Asked) -> (String, String) {
         if self.titles_only {
-            TITLE_VECTOR
-        } else {
-            "search_vector"
+            return (
+                "TRUE".to_string(),
+                format!("ts_rank({TITLE_VECTOR}, {WHOLE})"),
+            );
         }
+        let any = asked.any_wanted() + 1;
+        let rank = format!(
+            "CASE WHEN {MATCHES} THEN ts_rank(item.search_vector, {WHOLE}) \
+             ELSE GREATEST(ts_rank(item.search_vector, \
+                                   to_tsquery('english', ($1::text[])[{any}])), \
+                           {COMMENT_RANK}::real) END"
+        );
+        (format!("({MATCHES})"), rank)
     }
 
     /// The `WHERE` clause both search statements share, with `matching`
-    /// ([`Self::matching`]) as its condition on the words. `$1` is the query
-    /// text, `$2` the stage list and `$3` the viewer's id for their own
+    /// ([`Self::matching`]) as its condition on the words. `$1` is the texts
+    /// of the query, `$2` the stage list and `$3` the viewer's id for their own
     /// items (bound in every shape, read only by the ones that need it).
     /// Fixed strings where it can, so Postgres plans each shape on its own
     /// instead of one plan with an `OR` that never prunes.
@@ -563,13 +593,13 @@ impl SearchVisibility {
     }
 
     /// The plugins' answers on the rows of this search they may decide
-    /// (`$1` the query text, `$2` the stage list): nothing when no plugin
+    /// (`$1` the texts of the query, `$2` the stage list): nothing when no plugin
     /// answers `tap_item_access`, or when more rows than
     /// [`PLUGIN_REGION_LIMIT`] match.
     async fn plugin_correction(
         &self,
         pool: &PgPool,
-        ts_query: &str,
+        asked: &entries::Asked,
         filter: &SearchFilter,
     ) -> Result<PluginCorrection> {
         let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
@@ -599,13 +629,14 @@ impl SearchVisibility {
                     .as_deref()
                     .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
                     .unwrap_or_default(),
-                matching = self.matching(ts_query),
+                matching = self.matching(asked),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
                 restriction = filter_sql(4, 5),
             )),
         )
-        .bind(ts_query)
+        .persistent(false)
+        .bind(asked.texts())
         .bind(&self.stage_ids)
         .bind(PLUGIN_REGION_LIMIT + 1)
         .bind(&filter.types)
@@ -656,6 +687,7 @@ impl SearchVisibility {
             site_rule: None,
             plugins: None,
             titles_only: false,
+            comments: CommentsRead::default(),
         }
     }
 }
@@ -857,23 +889,8 @@ fn render_unit(unit: &Unit) -> String {
 /// which `to_tsquery('english', '')` accepts as the query with no terms,
 /// same as today.
 fn build_prefix_tsquery(text: &str) -> String {
-    let tokens = tokenize_query(text);
-
-    let mut groups: Vec<Vec<Unit>> = vec![Vec::new()];
-    for token in tokens {
-        match token {
-            Token::Or => groups.push(Vec::new()),
-            Token::Unit(unit) => {
-                if let Some(group) = groups.last_mut() {
-                    group.push(unit);
-                }
-            }
-        }
-    }
-
-    groups
+    groups_of(text)
         .into_iter()
-        .filter(|units| !units.is_empty())
         .map(|units| {
             units
                 .iter()
@@ -883,6 +900,46 @@ fn build_prefix_tsquery(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+/// The units of `text` ([`tokenize_query`]) in its groups, those between one `or` and
+/// the next; none is empty.
+fn groups_of(text: &str) -> Vec<Vec<Unit>> {
+    let mut groups: Vec<Vec<Unit>> = vec![Vec::new()];
+    for token in tokenize_query(text) {
+        match token {
+            Token::Or => groups.push(Vec::new()),
+            Token::Unit(unit) => {
+                if let Some(group) = groups.last_mut() {
+                    group.push(unit);
+                }
+            }
+        }
+    }
+    groups.retain(|units| !units.is_empty());
+    groups
+}
+
+/// The query of `text`, whole ([`build_prefix_tsquery`]) and in the pieces an item and
+/// its comments are searched by.
+fn read_query(text: &str) -> entries::Query {
+    let pieces = groups_of(text)
+        .into_iter()
+        .map(|units| {
+            units
+                .into_iter()
+                .map(|unit| {
+                    let excluded = unit.negate;
+                    let wanted = Unit {
+                        negate: false,
+                        ..unit
+                    };
+                    (render_unit(&wanted), excluded)
+                })
+                .collect()
+        })
+        .collect();
+    entries::Query::new(build_prefix_tsquery(text), pieces)
 }
 
 /// Search service for full-text content search.
@@ -1024,12 +1081,16 @@ impl SearchService {
         if query_clean.is_empty() {
             return Ok(Vec::new());
         }
-        let built_query = build_prefix_tsquery(&crate::content::page_meta::text_of(query_clean));
-        let ts_query = built_query.as_str();
-        let correction = visibility
-            .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
+        let asked = read_query(&crate::content::page_meta::text_of(query_clean))
+            .read(&self.pool, false)
             .await?;
-        let matching = visibility.matching(ts_query);
+        if asked.asks_nothing() {
+            return Ok(Vec::new());
+        }
+        let correction = visibility
+            .plugin_correction(&self.pool, &asked, &SearchFilter::default())
+            .await?;
+        let matching = visibility.matching(&asked);
         let predicate = visibility.predicate_with(&matching, &correction, 4, 5);
         let mut types = sqlx::query_scalar::<_, String>(
             // Built from the access predicate, whose names and ids the query
@@ -1038,7 +1099,8 @@ impl SearchService {
                 "SELECT DISTINCT type FROM item WHERE ({predicate}) ORDER BY type"
             )),
         )
-        .bind(ts_query)
+        .persistent(false)
+        .bind(asked.texts())
         .bind(visibility.stage_ids.as_slice())
         .bind(visibility.own_unpublished_author);
         if !correction.is_empty() {
@@ -1105,10 +1167,20 @@ impl SearchService {
         // (`kernel` finds `kerneltrap`), which is what Drupal's search did
         // before this file used `websearch_to_tsquery` at all (B307).
         let query_text = crate::content::page_meta::text_of(query_clean);
-        let built_query = build_prefix_tsquery(&query_text);
-        let ts_query = built_query.as_str();
-
-        debug!(query = %query_clean, ts_query = %ts_query, "executing search");
+        let read = read_query(&query_text);
+        debug!(query = %query_clean, asked = ?read, "executing search");
+        // Which of its words the database searches for is the database's to say.
+        let asked = read.read(&self.pool, false).await?;
+        if asked.asks_nothing() {
+            return Ok(SearchResults {
+                query: query.to_string(),
+                results: vec![],
+                total: 0,
+                offset,
+                limit,
+                no_terms: true,
+            });
+        }
 
         let (boost_types, boost_values) = settings.type_boost_arrays();
         let stage_ids = visibility.stage_ids.as_slice();
@@ -1120,10 +1192,10 @@ impl SearchService {
         // pages show.
         let limited = site_limits::limited_types(&self.pool).await?;
         let correction = visibility
-            .plugin_correction(&self.pool, ts_query, filter)
+            .plugin_correction(&self.pool, &asked, filter)
             .await?;
         let corrected = !correction.is_empty();
-        let matching = visibility.matching(ts_query);
+        let matching = visibility.matching(&asked);
         // The filter binds sit before the plugins' lists, so each statement
         // keeps one fixed numbering. The restriction is outside the access
         // predicate and outside a plugin's grant, so it can only narrow.
@@ -1133,18 +1205,19 @@ impl SearchService {
             filter_sql(4, 5)
         );
 
-        let mut count = sqlx::query_as(
+        let mut count = sqlx::query_scalar::<_, i64>(
             // Built from compile-time constants and the group predicate,
             // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
                 r#"
-                SELECT COUNT(*), numnode(to_tsquery('english', $1))
+                SELECT COUNT(*)
                 FROM item
                 WHERE {predicate}
                 "#
             )),
         )
-        .bind(ts_query)
+        .persistent(false)
+        .bind(asked.texts())
         .bind(stage_ids)
         .bind(visibility.own_unpublished_author)
         .bind(&filter.types)
@@ -1152,7 +1225,7 @@ impl SearchService {
         if corrected {
             count = count.bind(&correction.denied).bind(&correction.granted);
         }
-        let (total, terms): (i64, i32) = count
+        let total = count
             .fetch_one(&self.pool)
             .await
             .context("failed to count search results")?;
@@ -1166,6 +1239,7 @@ impl SearchService {
         // `ts_headline` over the title and body with tags stripped,
         // highlighted with fixed markers that [`snippet::render`] escapes and
         // turns into `<mark>` (B123).
+        let (own, rank) = visibility.ranked(&asked);
         let mut page = sqlx::query_as::<_, SearchResultRow>(
             // Built from compile-time constants and the group predicate,
             // whose names and ids the query builder escaped: no raw input.
@@ -1175,14 +1249,14 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank({vector}, to_tsquery('english', $1))
-                        * COALESCE(boost.factor, 1.0::real) AS rank,
+                    {own} AS own,
+                    ({rank}) * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
                         -- B123: tags stripped from the source before
                         -- highlighting; see crate::search::snippet.
                         {source},
-                        to_tsquery('english', $1),
+                        {WHOLE},
                         '{options}'
                     ) as snippet,
                     created
@@ -1194,7 +1268,6 @@ impl SearchService {
                 LIMIT $4 OFFSET $5
                 "#,
                 order = filter.sort.order_by(),
-                vector = visibility.ranked_by(),
                 source = if visibility.titles_only {
                     snippet::TITLE_SQL.to_string()
                 } else {
@@ -1203,7 +1276,8 @@ impl SearchService {
                 options = snippet::HEADLINE_OPTIONS,
             )),
         )
-        .bind(ts_query)
+        .persistent(false)
+        .bind(asked.texts())
         .bind(stage_ids)
         .bind(visibility.own_unpublished_author)
         .bind(limit)
@@ -1233,7 +1307,7 @@ impl SearchService {
             total,
             offset,
             limit,
-            no_terms: terms == 0,
+            no_terms: false,
         })
     }
 
@@ -1398,19 +1472,19 @@ mod tests {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
         assert_eq!(
             v.predicate(MATCHES),
-            "search_vector @@ to_tsquery('english', $1) \
+            "item.search_vector @@ to_tsquery('english', ($1::text[])[1]) \
              AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         );
         v.own_unpublished_author = Some(Uuid::nil());
         assert_eq!(
             v.predicate(MATCHES),
-            "search_vector @@ to_tsquery('english', $1) \
+            "item.search_vector @@ to_tsquery('english', ($1::text[])[1]) \
              AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         );
         v.admin_bypass = true;
         assert_eq!(
             v.predicate(MATCHES),
-            "search_vector @@ to_tsquery('english', $1) \
+            "item.search_vector @@ to_tsquery('english', ($1::text[])[1]) \
              AND kind = 0 AND stage_id = ANY($2)"
         );
     }
@@ -1420,15 +1494,19 @@ mod tests {
     #[test]
     fn titles_alone_ask_the_stored_vector_for_no_excluded_word() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
-        assert_eq!(v.matching("'cat':*"), MATCHES);
-        assert_eq!(v.matching("!'cat':*"), MATCHES);
+        let asked = |text: &str| read_query(text).unread();
+        for text in ["cat", "-cat"] {
+            let found = v.matching(&asked(text));
+            assert!(found.contains("item.search_vector @@"), "{found}");
+            assert!(found.contains("c.search_vector @@"), "{found}");
+        }
         v.titles_only = true;
         let title = "to_tsvector('english', COALESCE(item.title, '')) \
-                     @@ to_tsquery('english', $1)";
-        assert_eq!(v.matching("'cat':*"), format!("{MATCHES} AND {title}"));
+                     @@ to_tsquery('english', ($1::text[])[1])";
+        assert_eq!(v.matching(&asked("cat")), format!("{MATCHES} AND {title}"));
         assert_eq!(
-            v.matching("'cat':* & !'dog':*"),
-            format!("search_vector <> ''::tsvector AND {title}")
+            v.matching(&asked("cat -dog")),
+            format!("item.search_vector <> ''::tsvector AND {title}")
         );
     }
 
@@ -1475,7 +1553,7 @@ mod tests {
         v.group = Some(crate::group::GroupPredicate::nothing());
         assert_eq!(
             v.predicate(MATCHES),
-            "search_vector @@ to_tsquery('english', $1) \
+            "item.search_vector @@ to_tsquery('english', ($1::text[])[1]) \
              AND kind = 0 AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
         );
     }
