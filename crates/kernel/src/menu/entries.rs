@@ -15,7 +15,7 @@
 //!
 //! An entry is in the menu its own plugin puts it in ([`menu_of`]): under `/user` it is in
 //! `account`, under nothing in `main`. An override for an entry that is not
-//! [`offered`] here counts for nothing and is kept: its plugin may come back.
+//! `offered` here counts for nothing and is kept: its plugin may come back.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,7 +30,7 @@ use crate::tap::UserContext;
 
 /// The menu of the entries that name no parent.
 pub const MAIN: &str = "main";
-/// The menu of the entries under [`ACCOUNT_TOP`].
+/// The menu of the entries under `/user`.
 pub const ACCOUNT: &str = "account";
 /// What the entries at the top of [`ACCOUNT`] name as their parent.
 const ACCOUNT_TOP: &str = "/user";
@@ -804,7 +804,7 @@ pub fn listed<'e, 'a>(entries: &'e [Entry<'a>], path: &str) -> Option<&'e Entry<
 }
 
 /// The `overrides` of `menu` that count for nothing here, since their entry is no longer
-/// [`offered`].
+/// `offered`.
 pub fn unused<'o>(
     registry: &MenuRegistry,
     menu: &str,
