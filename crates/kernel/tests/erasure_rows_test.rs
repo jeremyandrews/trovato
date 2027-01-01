@@ -22,8 +22,7 @@ async fn snapshot(db: &sqlx::PgPool, account: Uuid) -> BTreeMap<String, Value> {
 #[test]
 fn registered_account_rows_are_erased_and_bystander_rows_survive() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("account_erasure_rows").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("account_erasure_rows").await;
         let app = TestApp::with_config(|config| config.database_url = db.url()).await;
         for plugin in [
             "trovato_content_locking",

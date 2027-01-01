@@ -31,7 +31,7 @@ binaries (336 in `trovato-kernel`, plus `search-index` and
 | WASM compilation cache for tests | Measured, saved nothing a run can see. Reverted. |
 | Integration targets under nextest | Not tried, see "Cuts not made". |
 | Fewer test binaries | Not tried: it is the largest remaining sink (see "What is left"). |
-| Template database | Not needed: migrations are not a measurable share. |
+| Template database | Not needed then: migrations were not a measurable share. Shipped since (B686, "What B686 changed"). |
 
 ## Baseline
 
@@ -98,6 +98,9 @@ sidecar shared with everything else. The 20 slowest tests of one 3 lane run are
 in "Slowest tests".
 
 ### One app start
+
+These are the numbers from before B686, which about halved them ("What B686
+changed" below).
 
 An app start is most of a small target. On CI's hosted runners, with four
 cores, the start of `shared_app()` took a median of 1.35 s over 358 starts, each
@@ -285,7 +288,43 @@ now 61 percent of the cycle.
   `Cargo.toml`, which the task leaves to another run.
 - **A migrated template database.** Migrations are checked once per binary and
   the check is about 0.03 s of the app start, so they cannot be 5 percent of
-  anything.
+  anything. (True of the shared database. Not of the scratch databases: by
+  2026-12-31 some fifty targets applied every migration to an empty one, many
+  once for each test. See "What B686 changed".)
+
+## What B686 changed
+
+The suite had grown to 5,800 to 6,300 s of normalized test time over both
+passes. Measured on CI on 2027-01-01, three runs of both passes with `main` and
+the branch one after the other on the same runners, each shard on the scale of
+`main`'s weights:
+
+| Run | `main` | With B686 | Longest shard, wall time, `main` | With B686 |
+|---|---|---|---|---|
+| 53076735767 | 6,447 s | 4,087 s | 1,560 s | 1,006 s |
+| 53076756030 | 6,388 s | 4,088 s | 1,505 s | 972 s |
+| 53076776527 | 6,638 s | 4,023 s | 1,693 s | 986 s |
+
+The longest shard was 494 s inside the 1,500 s wall ceiling (`shard_wall`), which
+`main` crossed in all three.
+
+- **The app start.** The median process of a small target that still has an app of
+  its own takes 0.9 s, from 1.8 s. The fixture opens its connections when a test
+  asks for one, where it opened 25 first, and the dev profile optimizes the few
+  dependencies a start and a query spend their time in
+  ([docs/testing-ci.md](../testing-ci.md), "Dependencies optimized").
+- **Groups.** 105 small targets share eight apps
+  (`.config/ci-test-groups.txt`): 53 s over both passes, from 421 s.
+- **Migrated templates.** A test that needs a database of its own copies one that
+  holds every migration, or every migration up to the one it is about
+  (`migrated_db`). About fifty files applied them all again, often in each test.
+- **The expensive targets.** [docs/testing-ci.md](../testing-ci.md), "Writing a
+  test that costs little", lists what each spent its time on.
+
+A change that makes every target faster does not show in the normalized total by
+itself: a shard divides its times by how fast its runner looks against
+`.config/ci-test-weights.txt`, so the runner looks faster instead. The weights
+were measured again with this change for that reason.
 
 ## Failures that depend on how the suite is run
 

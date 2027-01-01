@@ -25,7 +25,7 @@
 //! - Graceful handling of missing plugins directory
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use trovato_kernel::host;
@@ -66,22 +66,39 @@ fn create_runtime_custom_config() {
     );
 }
 
+/// Where the in tree plugins are.
+fn plugins_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("plugins")
+}
+
+/// A runtime that loaded every in tree plugin, one for the tests that look at
+/// what was loaded: compiling them all takes the runner ten seconds.
+///
+/// # Panics
+///
+/// If the load fails. It must not, even when some plugins have issues.
+async fn every_plugin() -> &'static PluginRuntime {
+    static LOADED: tokio::sync::OnceCell<PluginRuntime> = tokio::sync::OnceCell::const_new();
+    LOADED
+        .get_or_init(|| async {
+            let mut runtime =
+                PluginRuntime::new(&PluginConfig::default()).expect("Failed to create runtime");
+            let result = runtime.load_all(&plugins_dir()).await;
+            assert!(result.is_ok(), "Failed to load plugins: {:?}", result.err());
+            runtime
+        })
+        .await
+}
+
 /// Test loading plugins from a directory.
 #[tokio::test]
 async fn load_plugins_from_directory() {
-    let mut runtime =
-        PluginRuntime::new(&PluginConfig::default()).expect("Failed to create runtime");
-
-    let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("plugins");
-
-    // Should not fail even if some plugins have issues
-    let result = runtime.load_all(&plugins_dir).await;
-    assert!(result.is_ok(), "Failed to load plugins: {:?}", result.err());
+    let runtime = every_plugin().await;
 
     // Blog plugin should be loaded
     assert!(
@@ -993,14 +1010,8 @@ fn load_admits_declared_host_import() {
 /// (`["db", "logging"]` + `raw_sql`).
 #[tokio::test]
 async fn in_tree_plugins_load_with_declared_subsets() {
-    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("runtime");
-    let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("plugins");
-    runtime.load_all(&plugins_dir).await.expect("load_all");
+    let runtime = every_plugin().await;
+    let plugins_dir = plugins_dir();
 
     // Every in-tree plugin dir that ships BOTH a manifest and a matching compiled
     // `<name>.wasm` must have loaded under its declared subset. (`ritrovo_importer`

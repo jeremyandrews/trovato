@@ -947,10 +947,7 @@ fn the_rebuild_yields_exactly_the_incremental_rows() {
 #[test]
 fn the_rebuild_writes_the_rows_of_the_nil_id() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg15b_nil").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("bg15b_nil").await;
         let pool = db.pool();
         sqlx::query(
             "INSERT INTO item_type (type, label, plugin, settings) VALUES ($1, $1, 'core', $2)",
@@ -1047,10 +1044,7 @@ fn uses_index(plan: &Value, index: &str) -> bool {
 #[test]
 fn the_per_item_read_and_the_published_probe_use_their_indexes() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("bg15b_plans").await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate");
+        let db = common::migrated_db::migrated_scratch_db("bg15b_plans").await;
         let pool = db.pool();
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \

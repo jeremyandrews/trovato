@@ -19,9 +19,7 @@ const PASSWORD: &str = "demo-test-password-0";
 /// An app on a migrated scratch database of its own, with its own uploads
 /// directory; both go when the first two are dropped.
 async fn app(label: &str) -> (ScratchDb, tempfile::TempDir, TestApp) {
-    ScratchDb::drop_stale(label).await;
-    let db = ScratchDb::create(label).await;
-    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let db = common::migrated_db::migrated_scratch_db(label).await;
     let uploads = tempfile::tempdir().unwrap();
     let (url, dir) = (db.url(), uploads.path().to_path_buf());
     let app = TestApp::with_config(|c| {

@@ -20,6 +20,8 @@
 //!
 //! Requires Postgres and Redis.
 
+mod common;
+
 use axum::Json;
 use axum::routing::get;
 use sqlx::PgPool;
@@ -37,10 +39,7 @@ struct ScratchDb(trovato_test_utils::ScratchDb);
 
 impl ScratchDb {
     async fn new(label: &str) -> Self {
-        let db = trovato_test_utils::ScratchDb::create(&format!("update_{label}")).await;
-        trovato_kernel::db::run_migrations(db.pool())
-            .await
-            .expect("migrate the scratch database");
+        let db = common::migrated_db::migrated_scratch_db(&format!("update_{label}")).await;
         Self(db)
     }
 
