@@ -741,9 +741,10 @@ fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
         let app = shared_app().await;
         ensure_log(&app.db).await;
         let items = service_from(app, &copy_naming(&["menu_link"]));
-        // What a run that failed before this left behind.
-        heard_as_sent(&app.db, "menu_link").await;
+        // Every site's links are of one type, so what is heard is asked for by this link:
+        // its id, and its title for the presave, which is given no id.
         let title = format!("Told {}", suffix());
+        let again = format!("Told again {}", suffix());
         let path = format!("/told-{}", suffix());
         let link = items
             .create_menu_link(
@@ -757,6 +758,8 @@ fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
             .await
             .expect("a menu link");
         let id = link.id;
+        let marks = [id.to_string(), title.clone(), again.clone()];
+        forget_heard(&app.db, &marks);
         let db = app.db.clone();
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM item WHERE id = $1")
@@ -780,7 +783,7 @@ fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
             ..serde_json::from_value(json!({})).unwrap()
         };
         items
-            .update(id, change("Told again"), &admin())
+            .update(id, change(&again), &admin())
             .await
             .expect("change it")
             .expect("the link");
@@ -808,10 +811,11 @@ fn no_payload_has_the_kernels_own_keys_of_a_menu_link() {
         }
         assert!(items.delete(id, &admin()).await.expect("delete it"));
 
-        let heard: Vec<(String, String)> = heard_as_sent(&app.db, "menu_link").await;
+        let heard = heard_naming(&app.db, &marks).await;
         let taps: Vec<&str> = heard.iter().map(|(tap, _)| tap.as_str()).collect();
         assert_eq!(taps, ["presave", "insert", "presave", "update", "delete"]);
         for (tap, payload) in &heard {
+            let payload = payload.to_string();
             for key in ["_path", "_plugin", "_under"] {
                 assert!(
                     !payload.contains(&format!("\"{key}\"")),
