@@ -223,7 +223,9 @@ The clear by site was moka's `invalidate_entries_if` at first. That registers a
 condition which reads check until one background scan has gone over the cache. An
 entry whose write was on its way when the scan ran escaped both and was served
 until its time limit: with four other threads on the cache, up to 1 clear in 100
-left its entry. `clippy.toml` refuses that method now.
+left its entry. `clippy.toml` refuses that method now. A load that read
+the old row before the write and stores it after the clear is still not caught (see
+"Invalidation guarantee").
 
 ### What is converted
 

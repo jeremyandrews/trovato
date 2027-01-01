@@ -1,1 +1,1 @@
-A cached item or permission that was changed is always dropped when a server clears that site's cache: now and then one stayed, and was served for up to five minutes (items) or `CACHE_TTL` (permissions).
+A cached item or permission that was changed is always dropped when a server clears that site's cache: now and then one stayed, and was served until its time limit, by default five minutes for an item and one minute for permissions.
