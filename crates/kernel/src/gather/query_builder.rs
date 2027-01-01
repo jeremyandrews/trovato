@@ -865,21 +865,28 @@ impl GatherQueryBuilder {
     /// either: which rows match, their order and their number would tell what the
     /// field holds. Every other row is filtered as before.
     fn add_profile_field_rule(&self, query: &mut SelectStatement) {
-        use crate::content::profile_kind::{shown_fields, shown_open_fields};
+        use crate::content::profile_kind::{
+            shown_fields, shown_open_fields, shows_every_profile_to,
+        };
         let lists = super::access::ListedKinds::of(&self.definition);
         if !(lists.profiles || lists.translations) {
             return;
         }
+        let every_site = self.definition.network_wide;
+        let viewer = self.viewer.as_ref();
+        // Every field of a profile of the request's site is open to them.
+        let all_here = viewer.is_some_and(|v| shows_every_profile_to(v, false));
         let rule = match self.steered_by() {
             SteeredBy::Fields(names) if names.is_empty() => None,
             // Nobody's own is among them.
-            _ if self.profiles_withheld => shown_fields(None),
+            _ if self.profiles_withheld => shown_fields(None, every_site),
+            _ if all_here => shown_open_fields(viewer, every_site),
             SteeredBy::Fields(names)
                 if names.iter().all(|n| self.shown_profile_fields.contains(n)) =>
             {
-                shown_open_fields(self.viewer.as_ref())
+                shown_open_fields(viewer, every_site)
             }
-            _ => shown_fields(self.viewer.as_ref()),
+            _ => shown_fields(viewer, every_site),
         };
         if let Some(rule) = rule {
             query.and_where(rule);

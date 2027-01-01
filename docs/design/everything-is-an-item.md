@@ -1052,7 +1052,8 @@ Built as follows.
   plugin is asked. So a limit or a plugin can take a field away and never open one.
 - **The setting is a site's own**, as the profile type is. A read that crosses sites
   (`network_wide`) shows no field of a profile of another site than the request's, whose
-  type is the one that is read.
+  type is the one that is read, and chooses and orders none by one. Only a network
+  administrator is shown them: `administer users` is a permission on one site's accounts.
 - **A field without the setting is private**, and so is one with a word the kernel does
   not know. The field screen and a config import refuse such a word. The kernel's six
   fields are private always.
@@ -1063,6 +1064,11 @@ Built as follows.
   viewer's own, and that one too while a plugin that guards fields is missing or does not
   answer. A joined profile is reached by nobody, whatever its fields say. A list of
   translations asks only when a profile has one.
+- **A link to an item** in a profile reads as empty wherever a gather reads the field
+  without asking who may open the item: in a filter, an order, a part of the link, the
+  choices of a filter, and in the words a translation has for it. So it is for comments,
+  by the same code (`gather/item_links.rs`), for everybody. A row shows the link to who may
+  open the item.
 - **The values a filter offers** come from the fields the viewer is shown, and those of an
   open field are read each time and never kept, so a closed field, a changed value and a
   blocked person are gone from them at once.

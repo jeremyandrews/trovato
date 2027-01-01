@@ -8682,7 +8682,7 @@ impl ItemService {
     ) -> ProfileRows {
         use crate::content::kind::{PROFILE_TYPE, TRANSLATION_KIND};
         let mut found = ProfileRows::default();
-        if super::profile_kind::shows_fields_to(PROFILE_TYPE, user, false) {
+        if super::profile_kind::shows_every_profile_to(user, crosses_sites) {
             return found;
         }
         let mut asked = Vec::new();

@@ -296,17 +296,18 @@ impl GatherService {
                 _ => (None, false),
             };
             let rule = |sql| format!(" AND ({})", crate::group::rules::render(sql));
+            // Options are the site's own, also of a gather of every site.
             if withheld {
                 // A guard of fields is missing or silent: nobody's gives one, the
                 // viewer's own neither.
-                shown_fields(None).map(|none| ProfileFacets {
+                shown_fields(None, false).map(|none| ProfileFacets {
                     shown: Default::default(),
                     open: rule(none.clone()),
                     closed: rule(none),
                 })
             } else {
-                shown_fields(Some(viewer))
-                    .zip(shown_open_fields(Some(viewer)))
+                shown_fields(Some(viewer), false)
+                    .zip(shown_open_fields(Some(viewer), false))
                     .map(|(closed, open)| ProfileFacets {
                         shown: shown.unwrap_or_default(),
                         open: rule(open),
@@ -316,7 +317,7 @@ impl GatherService {
         } else {
             None
         };
-        // Options are the site's own, also of a gather of every site.
+        // Of the site's own types, as above.
         let comments = self.comment_type_fields(definition, false).await?;
         let links = self.item_link_fields(definition, &comments, false).await?;
         Ok(FacetAccess {

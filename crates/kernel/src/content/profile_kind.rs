@@ -56,7 +56,8 @@
 //! any plugin is asked, so either can only take away. A gather that chooses or orders
 //! profiles by a field asks the same thing before it runs
 //! (`ItemService::shown_profile_fields`). Each site has its own profile type, so the
-//! row's site decides: a read that crosses sites shows no field of a profile of another.
+//! row's site decides: a read that crosses sites shows no field of a profile of another,
+//! but to who administers the network (`shows_every_profile_to`).
 //!
 //! # Not content
 //!
@@ -216,11 +217,11 @@ pub(crate) fn open_to(
 
 /// The rows of `item` whose fields `viewer` may be shown, as far as profiles go:
 /// no profile of another person, nor a translation of one. `None` when `viewer`
-/// is shown every profile's fields ([`shows_fields_to`]). For a statement whose
-/// rows, their order or their number say something of a field that is not open to
-/// them: see [`shown_open_fields`].
-pub(crate) fn shown_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
-    if viewer.is_some_and(|v| shows_fields_to(PROFILE_TYPE, v, false)) {
+/// is shown every profile's fields ([`shows_every_profile_to`], which is told whether
+/// the statement reads `every_site`). For a statement whose rows, their order or their
+/// number say something of a field that is not open to them: see [`shown_open_fields`].
+pub(crate) fn shown_fields(viewer: Option<&UserContext>, every_site: bool) -> Option<SimpleExpr> {
+    if viewer.is_some_and(|v| shows_every_profile_to(v, every_site)) {
         return None;
     }
     // The nil account has no profile.
@@ -241,9 +242,12 @@ pub(crate) fn shown_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
 /// [`shown_fields`], for a statement that reads fields open to `viewer` alone: the
 /// profiles of the request's site besides, whose type was asked. A gather of every site
 /// lists others, each with a type of its own, and none of them is read by this one.
-pub(crate) fn shown_open_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
+pub(crate) fn shown_open_fields(
+    viewer: Option<&UserContext>,
+    every_site: bool,
+) -> Option<SimpleExpr> {
     let here = column("item", "tenant_id").eq(crate::tenant_scope::write_tenant());
-    shown_fields(viewer).map(|rule| rule.or(here))
+    shown_fields(viewer, every_site).map(|rule| rule.or(here))
 }
 
 /// Whether a profile of `site`, or with `None` of any site, has a translation.
@@ -865,6 +869,16 @@ pub(crate) fn is_own(item: &Item, viewer: &UserContext) -> bool {
 /// opens them, and no other.
 pub(crate) fn shows_fields_to(item_type: &str, viewer: &UserContext, own: bool) -> bool {
     item_type != PROFILE_TYPE || own || viewer.is_admin() || viewer.can(ADMINISTER_USERS)
+}
+
+/// Whether `viewer` may be shown every field of every profile a read finds: of the
+/// request's site, or of every site (`every_site`). Who administers the accounts of one
+/// site administers no others, so there only who administers the network is.
+pub(crate) fn shows_every_profile_to(viewer: &UserContext, every_site: bool) -> bool {
+    match every_site {
+        true => viewer.is_network_admin(),
+        false => shows_fields_to(PROFILE_TYPE, viewer, false),
+    }
 }
 
 /// Refuse to make an item of `kind` as another item is made.
