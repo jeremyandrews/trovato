@@ -156,6 +156,7 @@ pub async fn own_site(label: &str) -> OwnSite {
     .await
     .expect("create a site of the test's own");
     let tenant = created.tenant.id;
+    crate::owner_role_without_second_factor(&app.db, tenant).await;
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in SITE_ROWS {

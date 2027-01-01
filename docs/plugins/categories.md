@@ -61,6 +61,26 @@ The plugin's own menu entries name `/admin/categories` and
 `/admin/categories/:id/terms`; those addresses are not served. Use the
 `/admin/structure/categories` screens above.
 
+## Several sites on one install
+
+Every site has its own categories, and its owner looks after them under
+**Structure, Categories** on the site's own address:
+
+- A new site starts with its own **Tags**, **Topics** and **Stages**, with the
+  names they have on the main site then, and no tags.
+- The owner may rename, describe, reorder (**Weight**, lower first) and delete any
+  of them but **Stages**, and add new ones. No other site sees the change, the
+  main site included, and what the main site changes reaches no other site.
+- **Stages** holds the workflow stages, which are the main site's. On a site it
+  can be read and not changed.
+- Two sites may have a category of the same machine name, and a tag of the same
+  URL slug in it: each site's pages, lists, forms and search show its own.
+- Deleting a category deletes the tags that site has in it, and no other site's.
+
+The operator gives a site a copy of any other category of the main site, without
+its tags, with `trovato site adopt-template <site> category <machine name>`
+([hosting several sites](../deployment/hosted-tenancy.md#a-sites-categories)).
+
 ## Permissions
 
 - `administer categories`: everything, every category included.

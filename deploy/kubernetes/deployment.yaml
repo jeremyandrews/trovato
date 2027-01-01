@@ -41,6 +41,9 @@ spec:
           ports:
             - name: http
               containerPort: 3000
+          # The secret `trovato` holds DATABASE_URL, REDIS_URL and ENCRYPTION_KEY
+          # (`openssl rand -hex 32`): administrators need a second factor, and an
+          # authenticator app needs the key, the same one on every server.
           envFrom:
             - secretRef:
                 name: trovato

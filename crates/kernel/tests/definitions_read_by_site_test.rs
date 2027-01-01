@@ -110,7 +110,7 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/host/sql_scope_tests.rs",
-                3,
+                2,
                 "the statements the host rewrites to the site's own types",
             ),
             (
@@ -173,6 +173,65 @@ const KINDS: &[Kind] = &[
                 "crates/kernel/src/config_storage/site.rs",
                 1,
                 "which sites hold the lens of an id, asked for every site at once",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["category"],
+        instead: "Every site has a category of one machine name. In SQL over tags join \
+              `category c ON c.id = i.category_id AND c.tenant_id = i.tenant_id`; find one by its \
+              name with `tenant_scope::sql_filter_tenant_strict(\"tenant_id\")`, which means the \
+              main site's outside a request. In Rust use `Category::find_by_id`, \
+              `Category::list` or the category service (`categories()`).",
+        since: "20270102200630",
+        allowed: &[
+            (
+                "crates/kernel/src/models/category.rs",
+                11,
+                "the model: each names the site, and a tag's category is joined by both",
+            ),
+            (
+                "crates/kernel/src/content/tag_kind.rs",
+                6,
+                "the tags of one site, whose category is found or joined by site and name, and the \
+                 tag type an import gives the category of one site",
+            ),
+            (
+                "crates/kernel/src/services/site_templates.rs",
+                5,
+                "the main site's categories and the copy of one site, each by its tenant id",
+            ),
+            (
+                "crates/kernel/src/content/owned_vocabulary.rs",
+                2,
+                "a new vocabulary with its site, and the terms' owners joined by both",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites have the names of an import, read with each site",
+            ),
+            (
+                "crates/kernel/src/config_storage/yaml.rs",
+                3,
+                "the names of an import that only other sites have, for a warning; the main \
+                 site's, for the command that copies one; and the tag types of the categories of \
+                 the one site exported or imported into, read with that site",
+            ),
+            (
+                "crates/kernel/src/host/db.rs",
+                2,
+                "a unit test's plugin statement, which the host limits to the main site",
+            ),
+            (
+                "crates/kernel/src/host/sql_scope_tests.rs",
+                8,
+                "the statements the host rewrites to one site's categories",
+            ),
+            (
+                "crates/kernel-test-common/src/own_site.rs",
+                1,
+                "the cleanup of a test's own site, by its tenant id",
             ),
         ],
     },

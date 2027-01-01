@@ -1976,18 +1976,15 @@ impl ContentTypeRegistry {
         Ok(labels_changed)
     }
 
-    /// `category` if a category with that machine name exists.
+    /// `category` if this request's site has a category of that machine name.
     async fn existing_category(&self, category: &str) -> Result<String, AddFieldError> {
         if category.is_empty() {
             return Err(AddFieldError::CategoryRequired);
         }
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM category WHERE id = $1)")
-                .bind(category)
-                .fetch_one(&self.inner.pool)
-                .await
-                .context("failed to look the category up")?;
-        if exists {
+        if crate::models::Category::exists(&self.inner.pool, category)
+            .await
+            .context("failed to look the category up")?
+        {
             Ok(category.to_string())
         } else {
             Err(AddFieldError::UnknownCategory {

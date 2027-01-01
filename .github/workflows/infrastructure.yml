@@ -3,7 +3,8 @@ name: Infrastructure
 # deploy/aws (BG16): tofu fmt and validate, tflint, trivy config with zero
 # findings, the rendered and the committed EKS manifests through kubeconform,
 # the alert rules, the platform's policies against an API server,
-# shellcheck, no static AWS key in a workflow, pinned base images. Nothing is
+# shellcheck, no static AWS key in a workflow, pinned base images, and
+# pinned actions in the workflows that can publish or write. Nothing is
 # planned or applied, and the job has no AWS credentials at all.
 #
 # Called, never triggered by itself, so the tools' versions and checksums are

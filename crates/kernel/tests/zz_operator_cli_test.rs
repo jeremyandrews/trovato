@@ -343,7 +343,13 @@ async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&s
 /// starts here, so none depends on another having installed it first.
 async fn migrated(label: &str) -> ScratchDb {
     trovato_kernel::tls::install_crypto_provider();
-    common::migrated_db::migrated_scratch_db(label).await
+    let db = common::migrated_db::migrated_scratch_db(label).await;
+    // These tests sign in as the installer's administrator with a password
+    // alone, at an address where passkeys work, to test the commands; the
+    // second factor its role requires by default would hold it
+    // (`common::admin_role_without_second_factor` says why).
+    common::admin_role_without_second_factor(db.pool()).await;
+    db
 }
 
 #[derive(sqlx::FromRow)]

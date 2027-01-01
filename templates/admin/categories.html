@@ -46,7 +46,7 @@
                 <td>{{ tag_counts[cat.id] | default(value=0) }}</td>
                 <td class="operations">
                     {{ list::row_action(href="/admin/structure/categories/" ~ cat.id ~ "/tags", text=t(s="List tags", ctx="row action"), id="act-tags-" ~ key, row_id="row-" ~ key) }}
-                    {% if administers %}
+                    {% if administers and (changes_stages or cat.id != "stages") %}
                     {{ list::row_action(href="/admin/structure/categories/" ~ cat.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
                     {{ list::delete_link(href="/admin/structure/categories/" ~ cat.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}
                     {% endif %}
