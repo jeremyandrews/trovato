@@ -135,6 +135,15 @@ async fn upgrade_with_a_lost_tag(pool: &PgPool) {
         .expect("the upgrade");
 }
 
+/// Held by a test that stores a lens and by one that starts a second server. A process
+/// holds the stored lenses once, as it has one server; the second, on a database of its
+/// own, puts that database's in their place.
+fn one_server_reads_lenses() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn suffix() -> String {
     Uuid::now_v7().simple().to_string()[20..].to_string()
 }
@@ -1359,6 +1368,7 @@ fn a_sites_import_leaves_the_stages_alone() {
 /// does the full text, whose lens draws the tag field itself.
 #[test]
 fn a_feed_prints_no_other_sites_and_no_hidden_label() {
+    let _one_server = one_server_reads_lenses();
     run_test(async {
         let (a, b) = (seed_site("s8fa").await, seed_site("s8fb").await);
         let m = suffix();
@@ -2216,8 +2226,16 @@ const UNTOUCHED: &[&str] = &[
 /// Every site reads after the upgrade the categories, tags, items, listings and
 /// stages it read before: with categories of the main site, a site with tags in
 /// one, a site's own category, owned ones and a stage in use.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_upgrade_changes_nothing_any_site_reads() {
+#[test]
+fn the_upgrade_changes_nothing_any_site_reads() {
+    // Until its server is gone, the tasks it runs beside the test with it.
+    let _one_server = one_server_reads_lenses();
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(what_the_sites_read_before_and_after());
+}
+
+async fn what_the_sites_read_before_and_after() {
     let install = Install::on(before_the_upgrade("bg57s8_upgrade").await);
     let pool = install.db.pool().clone();
     let (one, two, three) = (
