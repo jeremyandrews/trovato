@@ -178,11 +178,6 @@ impl Filters {
             || self.missing_alt.is_some()
             || self.words.is_some()
     }
-
-    /// Whether anything at all is filtered.
-    pub fn any(&self) -> bool {
-        self.item_type.is_some() || self.author.is_some() || self.bounded(LibrarySort::Newest)
-    }
 }
 
 /// Which page to read.
@@ -221,7 +216,10 @@ pub struct LibraryPage {
 ///
 /// A page before a row that is not full, and an unfiltered one after a row
 /// that is empty, become the first page: rows were deleted since the link was
-/// drawn, and a short or empty page would hide that the list goes on.
+/// drawn, and a short or empty page would hide that the list goes on. A
+/// filtered one that walked back to the start shows what it found there
+/// instead, so no request examines more than [`EXAMINED`] rows, and a filtered
+/// page with no match still links to the pages on either side of it.
 ///
 /// # Errors
 ///
@@ -242,7 +240,14 @@ pub async fn page(
         Turn::First => false,
         // A filtered walk that found nothing after a row has found the end.
         Turn::After(_) => got.rows.is_empty() && !read.bounded,
-        Turn::Before(_) => got.rows.len() < PER_PAGE && got.examined_to.is_none(),
+        // A filtered walk back to the start shows what it found there: a
+        // second walk from the start could examine another EXAMINED rows in
+        // the same request. Only one that examined nothing starts over.
+        Turn::Before(_) => {
+            got.rows.len() < PER_PAGE
+                && got.examined_to.is_none()
+                && (!read.bounded || got.first_examined.is_none())
+        }
     };
     let turn = if start_over { Turn::First } else { turn };
     if start_over {
@@ -250,9 +255,19 @@ pub async fn page(
     }
     let rows = got.rows;
     let mut page = LibraryPage::default();
-    match turn {
+    match &turn {
         Turn::First | Turn::After(_) => {
-            page.previous = rows.first().filter(|_| turn != Turn::First).cloned();
+            page.previous = match &turn {
+                Turn::After(from) => rows
+                    .first()
+                    .cloned()
+                    // A filtered page with no match keeps its way back: the
+                    // page before ends before the first row examined, which
+                    // follows the row this page starts after.
+                    .or_else(|| got.first_examined.clone())
+                    .or_else(|| Some(from.clone())),
+                _ => None,
+            };
             if got.more {
                 page.next = rows.last().cloned();
             } else if let Some(examined) = got.examined_to {
@@ -261,7 +276,10 @@ pub async fn page(
             }
         }
         Turn::Before(_) => {
-            page.next = rows.last().cloned();
+            // A page with no match keeps its way forward: the page after
+            // starts after the first row examined, which is the row just
+            // before the one this page ends before.
+            page.next = rows.last().cloned().or_else(|| got.first_examined.clone());
             page.previous = if got.more {
                 rows.first().cloned()
             } else {
@@ -284,6 +302,9 @@ struct Found {
     /// The last row examined, when a bounded walk met its bound with fewer
     /// than a page of matches.
     examined_to: Option<Cursor>,
+    /// The first row a bounded walk examined, a match or not: where a page
+    /// with no match links back to. `None` when it examined nothing.
+    first_examined: Option<Cursor>,
 }
 
 /// How a page is read.
@@ -317,6 +338,7 @@ impl Read<'_> {
             .context("read a page of the media library")?;
         let mut rows = Vec::with_capacity(fetched.len());
         let mut examined_to = None;
+        let mut first_examined = None;
         let mut ordered = Vec::with_capacity(fetched.len());
         for row in fetched {
             let key = if sort.by_name() {
@@ -342,6 +364,9 @@ impl Read<'_> {
             if self.bounded && n == bound {
                 examined_to = Some(cursor.clone());
             }
+            if self.bounded && n == 1 {
+                first_examined = Some(cursor.clone());
+            }
             if hit {
                 rows.push(cursor);
             }
@@ -358,6 +383,7 @@ impl Read<'_> {
             rows,
             more,
             examined_to,
+            first_examined,
         })
     }
 
@@ -442,8 +468,10 @@ impl Read<'_> {
         }
         let hit = tests.join(" AND ");
         // The walk: the sort's index, EXAMINED rows at most, each tested and
-        // numbered in its order. The page is the first matches, and the last
-        // row examined when the walk got that far.
+        // numbered in its order. The page is the first matches, the first
+        // row examined, and the last when the walk got that far. A page and
+        // one match more, and the first row examined when it is no match,
+        // are PER_PAGE + 2 rows; fewer matches leave room for the last.
         (
             format!(
                 "SELECT walk.id, walk.key, walk.hit, walk.n FROM (\
@@ -451,7 +479,7 @@ impl Read<'_> {
                  row_number() OVER (ORDER BY {key} {direction}, item.id {direction}) AS n \
                  FROM item WHERE item.tenant_id = $1 AND {media}{scope} \
                  ORDER BY {key} {direction}, item.id {direction} LIMIT {EXAMINED}) walk \
-                 WHERE walk.hit OR walk.n = {EXAMINED} LIMIT {}",
+                 WHERE walk.hit OR walk.n = 1 OR walk.n = {EXAMINED} LIMIT {}",
                 PER_PAGE + 2
             ),
             binds,
@@ -594,7 +622,7 @@ mod tests {
              FROM item WHERE item.tenant_id = $1 AND item.kind = 5 AND item.type = $2 \
              AND (lower(item.title), item.id) > ($3, $4) \
              ORDER BY lower(item.title) ASC, item.id ASC LIMIT 5000) walk \
-             WHERE walk.hit OR walk.n = 5000 LIMIT 52"
+             WHERE walk.hit OR walk.n = 1 OR walk.n = 5000 LIMIT 52"
         );
     }
 }

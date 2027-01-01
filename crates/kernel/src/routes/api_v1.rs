@@ -531,7 +531,8 @@ async fn autocomplete_tags(
 ///
 /// Each entry is a file, as before (`id` is the file's, `url` its address),
 /// with what the media item that owns it says: `media_id`, `type`, `alt` and
-/// `decorative`, the last two only where the viewer may read those fields.
+/// `decorative`, all four only where the viewer may view that media item and
+/// the last two only where they may read those fields.
 /// Beside `data`, `total`, `page` and `per_page`, `next` is the cursor of the
 /// page after, `null` on the last.
 async fn browse_media(
@@ -627,6 +628,42 @@ async fn browse_media(
     {
         Ok(found) => found,
         Err(e) => return failed(e, "failed to list media"),
+    };
+
+    // A file a viewer may browse can belong to a media item they may not
+    // view: a file administrator sees every file, and a file an item uses
+    // is not its media item. Who does not see every media item learns of
+    // the media item only where the media rule lets them view it.
+    let files = if crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(&viewer)) {
+        files
+    } else {
+        let ids: Vec<Uuid> = files.iter().filter_map(|f| f.media_id).collect();
+        let owners = match crate::models::Item::find_by_ids(state.db(), &ids).await {
+            Ok(owners) => owners,
+            Err(e) => return failed(e, "failed to load the media items of browsed files"),
+        };
+        let mut viewable = std::collections::HashSet::new();
+        for owner in &owners {
+            match state.items().check_access(owner, "view", &viewer).await {
+                Ok(true) => {
+                    viewable.insert(owner.id);
+                }
+                Ok(false) => {}
+                Err(e) => return failed(e, "failed to decide a browsed file's media item"),
+            }
+        }
+        files
+            .into_iter()
+            .map(|mut browsed| {
+                if browsed.media_id.is_some_and(|id| !viewable.contains(&id)) {
+                    browsed.media_id = None;
+                    browsed.media_type = None;
+                    browsed.alt = None;
+                    browsed.decorative = false;
+                }
+                browsed
+            })
+            .collect()
     };
 
     // What a media item says its picture shows comes from fields its type

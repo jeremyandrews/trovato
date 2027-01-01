@@ -98,6 +98,8 @@
 </div>
 {% elif library.searching %}
 <p class="media-library__searching">{{ t(s="No match yet among the media searched so far.") }}</p>
+{% elif library.filtered and (library.previous_url or library.next_url) %}
+<p class="media-library__searching">{{ t(s="No media on this page matches this filter.") }}</p>
 {% elif library.filtered %}
 {{ list::empty(message=t(s="No media matches this filter."), add_url=library.clear_url, add_label=t(s="Clear filter")) }}
 {% else %}

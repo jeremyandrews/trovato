@@ -266,34 +266,73 @@ impl MediaViewer {
     }
 }
 
-/// The `WHERE` of the media statements after `/*TENANT*/`, and the next free
-/// placeholder. A [`MediaScope::VisibleTo`] binds `$1` and `$2` before the
-/// filters.
+/// A value [`media_filters`] binds, in its placeholder's order.
+enum MediaBind {
+    Id(Uuid),
+    Ids(Vec<Uuid>),
+    Small(i16),
+    Text(String),
+}
+
+/// Bind `binds` to `query`, one of sqlx's query builders, in order.
+macro_rules! bind_media {
+    ($query:expr, $binds:expr) => {{
+        let mut query = $query;
+        for bind in $binds {
+            query = match bind {
+                MediaBind::Id(id) => query.bind(id),
+                MediaBind::Ids(ids) => query.bind(ids),
+                MediaBind::Small(n) => query.bind(n),
+                MediaBind::Text(text) => query.bind(text),
+            };
+        }
+        query
+    }};
+}
+
+/// A `LIKE` pattern that matches `text` literally, between `before` and
+/// `after`.
+fn like_literal(before: &str, text: &str, after: &str) -> String {
+    format!(
+        "{before}{}{after}",
+        text.replace('%', "\\%").replace('_', "\\_")
+    )
+}
+
+/// The `WHERE` of the media statements after `/*TENANT*/`, the next free
+/// placeholder, and the values its placeholders bind, in order. A
+/// [`MediaScope::VisibleTo`] binds `$1` and `$2` before the filters.
 fn media_filters(
-    status: bool,
-    mime_prefix: bool,
-    search: bool,
+    status: Option<FileStatus>,
+    mime_prefix: Option<&str>,
+    search: Option<&str>,
     scope: &MediaScope,
-) -> (String, u8) {
+) -> (String, u8, Vec<MediaBind>) {
     let mut sql = String::new();
+    let mut binds = Vec::new();
     let mut param_idx: u8 = 1;
     if let MediaScope::VisibleTo(viewer) = scope {
         sql.push_str(viewer.clause());
+        binds.push(MediaBind::Id(viewer.viewer_id));
+        binds.push(MediaBind::Ids(viewer.stage_ids.clone()));
         param_idx = 3;
     }
-    if status {
+    if let Some(status) = status {
         sql.push_str(&format!(" AND status = ${param_idx}"));
+        binds.push(MediaBind::Small(status as i16));
         param_idx += 1;
     }
-    if mime_prefix {
+    if let Some(prefix) = mime_prefix {
         sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
+        binds.push(MediaBind::Text(like_literal("", prefix, "%")));
         param_idx += 1;
     }
-    if search {
+    if let Some(search) = search {
         sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
+        binds.push(MediaBind::Text(like_literal("%", search, "%")));
         param_idx += 1;
     }
-    (sql, param_idx)
+    (sql, param_idx, binds)
 }
 
 /// How the browse API orders files.
@@ -1453,12 +1492,7 @@ impl FileService {
         let mut sql = tenant_scoped(
             "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE 1=1/*TENANT*/",
         );
-        let (filters, mut param_idx) = media_filters(
-            status.is_some(),
-            mime_prefix.is_some(),
-            search.is_some(),
-            scope,
-        );
+        let (filters, mut param_idx, binds) = media_filters(status, mime_prefix, search, scope);
         sql.push_str(&filters);
 
         let order = match sort {
@@ -1471,23 +1505,9 @@ impl FileService {
         param_idx += 1;
         sql.push_str(&format!(" OFFSET ${param_idx}"));
 
-        let mut query = sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql));
-
-        if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
-        }
-        if let Some(s) = status {
-            query = query.bind(s as i16);
-        }
-        if let Some(prefix) = mime_prefix {
-            let like_pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        if let Some(q) = search {
-            let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        query = query.bind(limit).bind(offset);
+        let query = bind_media!(sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql)), binds)
+            .bind(limit)
+            .bind(offset);
 
         let rows = query
             .fetch_all(&self.pool)
@@ -1513,12 +1533,7 @@ impl FileService {
         after: Option<&BrowseCursor>,
         limit: i64,
     ) -> Result<(Vec<BrowsedFile>, Option<BrowseCursor>)> {
-        let (filters, mut param_idx) = media_filters(
-            status.is_some(),
-            mime_prefix.is_some(),
-            search.is_some(),
-            scope,
-        );
+        let (filters, mut param_idx, binds) = media_filters(status, mime_prefix, search, scope);
         let key = sort.key();
         let direction = if sort.descending() { "DESC" } else { "ASC" };
         let mut past = String::new();
@@ -1543,21 +1558,7 @@ impl FileService {
              ORDER BY f.{key} {direction}, f.id {direction}",
             alt = crate::content::media::alt_sql("m"),
         ));
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
-        }
-        if let Some(s) = status {
-            query = query.bind(s as i16);
-        }
-        if let Some(prefix) = mime_prefix {
-            let like_pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        if let Some(q) = search {
-            let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
+        let mut query = bind_media!(sqlx::query(AssertSqlSafe(sql)), binds);
         if let Some(cursor) = after {
             query = match &cursor.key {
                 BrowseKey::Number(n) => query.bind(*n),
@@ -1614,30 +1615,10 @@ impl FileService {
         scope: &MediaScope,
     ) -> Result<i64> {
         let mut sql = tenant_scoped("SELECT COUNT(*) FROM file_managed WHERE 1=1/*TENANT*/");
-        let (filters, _) = media_filters(
-            status.is_some(),
-            mime_prefix.is_some(),
-            search.is_some(),
-            scope,
-        );
+        let (filters, _, binds) = media_filters(status, mime_prefix, search, scope);
         sql.push_str(&filters);
 
-        let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
-
-        if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
-        }
-        if let Some(s) = status {
-            query = query.bind(s as i16);
-        }
-        if let Some(prefix) = mime_prefix {
-            let like_pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        if let Some(q) = search {
-            let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
+        let query = bind_media!(sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)), binds);
 
         let count = query
             .fetch_one(&self.pool)

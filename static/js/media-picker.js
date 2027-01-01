@@ -20,6 +20,11 @@
   var callback = null;
   // The `next` of the last page loaded: where "Load more" goes on from.
   var currentAfter = null;
+  // Each load's number: only the newest one's answer is shown, so an answer
+  // for an earlier search never lands in the grid or moves `currentAfter`.
+  var loads = 0;
+  // Whether a "Load more" is on its way: a second click waits for it.
+  var loadingMore = false;
   var currentType = '';
   var currentSearch = '';
 
@@ -169,7 +174,10 @@
   }
 
   function loadMedia(replace) {
+    if (!replace && loadingMore) return;
     var grid = document.getElementById('media-picker-grid');
+    var mine = ++loads;
+    loadingMore = !replace;
     if (replace) {
       grid.innerHTML =
         '<p class="media-picker-grid-message">' + escapeHtml(tr('Loading...')) + '</p>';
@@ -183,11 +191,16 @@
 
     Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
       .then(function(data) {
+        if (mine !== loads) return;
+        loadingMore = false;
         if (replace) grid.innerHTML = '';
+        var loadMore = modal.querySelector('.media-picker-load-more');
 
         if (data.data.length === 0 && replace) {
           grid.innerHTML =
             '<p class="media-picker-grid-message">' + escapeHtml(tr('No media found.')) + '</p>';
+          currentAfter = null;
+          loadMore.hidden = true;
           return;
         }
 
@@ -226,11 +239,12 @@
         });
 
         // Show/hide "Load more" button
-        var loadMore = modal.querySelector('.media-picker-load-more');
         currentAfter = data.next || null;
         loadMore.hidden = !currentAfter;
       })
       .catch(function() {
+        if (mine !== loads) return;
+        loadingMore = false;
         if (replace) {
           grid.innerHTML =
             '<p class="media-picker-grid-message--error">' + escapeHtml(tr('Failed to load media.')) + '</p>';

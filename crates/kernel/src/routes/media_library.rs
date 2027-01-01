@@ -351,19 +351,21 @@ async fn library(
     let known = asked
         .item_type
         .is_none_or(|t| types.iter().any(|(def, _)| def.machine_name == t));
-    // Another author is found by name; one nobody has authors nothing.
-    let author = if asked.mine {
-        Some(Some(user.id))
-    } else if let Some(name) = asked.author {
-        match crate::models::User::find_by_name(state.db(), name).await {
-            Ok(found) => Some(found.map(|account| account.id)),
+    // Another author is found by name; one nobody has authors nothing. The
+    // filters combine, so "mine" with someone else's name is nobody's.
+    let author = match asked.author {
+        None => asked.mine.then_some(Some(user.id)),
+        Some(name) => match crate::models::User::find_by_name(state.db(), name).await {
+            Ok(found) => Some(
+                found
+                    .map(|account| account.id)
+                    .filter(|id| !asked.mine || *id == user.id),
+            ),
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "failed to find a media author");
                 return render_server_error("Failed to load media library.");
             }
-        }
-    } else {
-        None
+        },
     };
     let filters = Filters {
         item_type: asked.item_type.map(str::to_string),
@@ -393,7 +395,16 @@ async fn library(
         }
     };
     let viewer = user_context_for(state, &user).await;
-    let rows = match rows_of(state, &viewer, &types, &listed.ids, display).await {
+    let rows = match rows_of(
+        state,
+        &viewer,
+        &types,
+        &listed.ids,
+        display,
+        asked.missing_alt,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "failed to read a page of media");
@@ -673,6 +684,10 @@ async fn authors_starting(state: &AppState, typed: &str) -> Vec<String> {
 /// files a grid pictures, the authors a table names), each in one statement
 /// at most, by primary key. An item deleted since the page was read is left
 /// out.
+///
+/// With `alt_filtered`, the page is of missing alternative text, and a row
+/// whose alternative text or decorative mark the viewer may not read is left
+/// out too: that it matched would tell what those fields hold.
 async fn rows_of(
     state: &AppState,
     viewer: &UserContext,
@@ -682,6 +697,7 @@ async fn rows_of(
     )],
     ids: &[Uuid],
     display: Display,
+    alt_filtered: bool,
 ) -> anyhow::Result<Vec<Row>> {
     let type_of: HashMap<&str, (&str, Option<&MediaTypeSettings>)> = types
         .iter()
@@ -708,8 +724,10 @@ async fn rows_of(
     // What a grid shows of each item comes from fields a type may keep from
     // some viewers: its picture from the source field, what the picture
     // shows from the alternative text and the decorative mark. A table shows
-    // none of them.
-    let asked: Vec<(Uuid, String, Vec<String>)> = if grid {
+    // none of them, but a page of missing alternative text is held to the
+    // last two whatever its display.
+    let decided = grid || alt_filtered;
+    let asked: Vec<(Uuid, String, Vec<String>)> = if decided {
         items
             .iter()
             .map(|item| {
@@ -725,7 +743,7 @@ async fn rows_of(
     } else {
         Vec::new()
     };
-    let access = if grid {
+    let access = if decided {
         state
             .items()
             .field_access_decisions_page(viewer, &asked, "view", &Default::default())
@@ -771,11 +789,14 @@ async fn rows_of(
         let picture = file.and_then(|id| files.get(&id)).and_then(|file| {
             pictures.of_file(file, || state.files().storage().public_url(&file.uri))
         });
-        let alt_shown = grid
-            && media::ALT_FIELDS
-                .iter()
-                .chain([&media::DECORATIVE_FIELD])
-                .all(|name| may_read.get(*name).copied().unwrap_or(false));
+        let alt_readable = media::ALT_FIELDS
+            .iter()
+            .chain([&media::DECORATIVE_FIELD])
+            .all(|name| may_read.get(*name).copied().unwrap_or(false));
+        if alt_filtered && !alt_readable {
+            continue;
+        }
+        let alt_shown = grid && alt_readable;
         let edit = state
             .items()
             .check_access(item, "edit", viewer)

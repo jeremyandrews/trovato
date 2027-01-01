@@ -30,6 +30,11 @@
     var callback = null;
     // The `next` of the last page loaded: where "Load more" goes on from.
     var after = null;
+    // Each load's number: only the newest one's answer is shown, so an
+    // answer for an earlier search never lands in the grid or moves `after`.
+    var loads = 0;
+    // Whether a "Load more" is on its way: a second click waits for it.
+    var loadingMore = false;
     var type = '';
     var query = '';
     var chosen = null;
@@ -130,7 +135,10 @@
     }
 
     function load(replace) {
+        if (!replace && loadingMore) return;
         var grid = dialog.querySelector('#admin-picker-grid');
+        var mine = ++loads;
+        loadingMore = !replace;
         if (replace) {
             grid.textContent = '';
             status(tr('Loading…'));
@@ -142,6 +150,8 @@
         if (query) params.set('q', query);
         Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
             .then(function (data) {
+                if (mine !== loads) return;
+                loadingMore = false;
                 var items = (data && data.data) || [];
                 items.forEach(function (item) {
                     var li = el('li', { class: 'admin-picker__cell' });
@@ -165,6 +175,8 @@
                 dialog.querySelector('.admin-picker__more').hidden = !after;
             })
             .catch(function () {
+                if (mine !== loads) return;
+                loadingMore = false;
                 status(tr('The media could not be loaded.'));
             });
     }

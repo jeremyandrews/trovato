@@ -1060,7 +1060,8 @@ A page of the media library's files: `id` (the file's), `filename`,
 (the media type), `alt` (its alternative text, `""` when it is marked
 decorative, `null` when nobody has said) and `decorative`. `alt` and
 `decorative` are `null` and `false` for a caller who may not read those fields,
-and the four are `null` or `false` for a file no media item owns.
+and the four are `null` or `false` for a file no media item owns or whose
+media item the caller may not view.
 
 The list is read by cursor. Beside `data`, `total`, `page` (always 1) and
 `per_page`, the answer has `next`: pass it as `after` for the page after, and
