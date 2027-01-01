@@ -262,7 +262,10 @@ fn the_old_alt_text_form_is_gone() {
         assert!(page.contains("alt=\"A blue square\""), "{page}");
         let page = page.replace("&#x2F;", "/");
         assert!(
-            page.contains(&format!("href=\"/admin/content/media/{}/edit\"", shown.media)),
+            page.contains(&format!(
+                "href=\"/admin/content/media/{}/edit\"",
+                shown.media
+            )),
             "{page}"
         );
         let (status, _) = post(
@@ -293,7 +296,10 @@ fn the_accessibility_report_links_to_the_media_item() {
         assert_eq!(status, StatusCode::OK);
         let page = page.replace("&#x2F;", "/");
         assert!(
-            page.contains(&format!("href=\"/admin/content/media/{}/edit\"", missing.media)),
+            page.contains(&format!(
+                "href=\"/admin/content/media/{}/edit\"",
+                missing.media
+            )),
             "{page}"
         );
         assert!(!page.contains(&decorative.filename), "{page}");

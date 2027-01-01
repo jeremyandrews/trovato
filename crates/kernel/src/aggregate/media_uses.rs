@@ -23,7 +23,7 @@
 //! reads a marked row's item beside the count.
 //!
 //! The same writes move [`super::MEDIA_USES`], every row naming a media item
-//! whatever its source, field or stage ([`apply_counts`]): each statement that
+//! whatever its source, field or stage (`apply_counts`): each statement that
 //! inserts or deletes rows returns them, and the count moves by what it
 //! returned. The parent rows that the children of a deleted menu link move to
 //! (`content::menu_tree`) name menu links, never media, and are left out.

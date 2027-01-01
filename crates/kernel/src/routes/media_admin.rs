@@ -5,7 +5,7 @@
 //!   the type with the file upload as its source field's widget. The add and
 //!   edit forms are `admin_content`'s, under the library's addresses
 //!   (`admin_content::Place`); the edit page shows "used in" below the form
-//!   ([`used_in_view`]).
+//!   (`used_in_view`).
 //! - `/admin/content/media/{id}/delete` confirms one delete. A media item a
 //!   published Live item or an open stage revision uses is refused, naming up
 //!   to ten of the items using it that the viewer may view; a holder of
