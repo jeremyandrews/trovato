@@ -25,6 +25,11 @@ const DAY: i64 = 86_400;
 /// about to assert on. Held in every process on the database.
 static ENFORCE: common::SiteLock = common::SiteLock::new("retention");
 
+/// A replay of the erasures deletes every account that is back, also one another
+/// test just put back and is about to have replayed itself. `site_audit_test` takes
+/// the same name.
+static REPLAY: common::SiteLock = common::SiteLock::new("erasure_replay");
+
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -569,6 +574,7 @@ fn the_item_form_offers_the_window_to_a_holder_of_the_permission() {
 #[test]
 fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
     run_test(async {
+        REPLAY.hold().await;
         let app = shared_app().await;
         let (id, name) = account(app, "retledger").await;
         let now = chrono::Utc::now().timestamp();

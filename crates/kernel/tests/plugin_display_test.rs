@@ -421,7 +421,7 @@ async fn end(app: &TestApp) {
         .execute(&app.db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM lens_config WHERE item_type = $1")
+    sqlx::query("DELETE FROM site_lens_config WHERE item_type = $1")
         .bind(PERSON)
         .execute(&app.db)
         .await
@@ -451,11 +451,9 @@ async fn lens_lock() -> sqlx::PgConnection {
     let mut conn = sqlx::PgConnection::connect(&database_url)
         .await
         .expect("a lock connection");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(LENS_LOCK)
-        .execute(&mut conn)
-        .await
-        .expect("take the lens lock");
+    // Asked for, not waited for in a statement: whoever holds it may be starting
+    // an app with the stock plugins, which builds an index.
+    common::wait_for_key(&mut conn, LENS_LOCK).await;
     conn
 }
 
@@ -994,7 +992,7 @@ fn a_saved_lens_configuration_wins_over_the_preset() {
             .await
             .unwrap();
         let stored: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM lens_config WHERE item_type = $1 AND lens = 'card'",
+            "SELECT count(*) FROM site_lens_config WHERE item_type = $1 AND lens = 'card'",
         )
         .bind(PERSON)
         .fetch_one(&app.db)

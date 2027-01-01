@@ -89,6 +89,8 @@ const LISTED_ON = {
   // Only a shipped type the site has changed offers it, from its edit page. The
   // seeded site has changed one, the page type (fixtures/bg57s5).
   '/admin/structure/types/{type}/restore': '/admin/structure/types/page/edit',
+  // Only a type whose search weights the site set offers it: the page type again.
+  '/admin/structure/types/{type}/search/restore': '/admin/structure/types/page/search',
   // An image set's pages are linked from the image styles list, beside the
   // styles (B478h).
   '/admin/config/image-styles/sets/{name}/edit': '/admin/config/image-styles',

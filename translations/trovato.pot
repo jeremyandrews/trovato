@@ -64,7 +64,7 @@ msgstr ""
 msgid "- Select -"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2596
+#: crates/kernel/src/routes/admin_content_type.rs:2582
 msgid "- The theme's sizes -"
 msgstr ""
 
@@ -139,6 +139,10 @@ msgstr ""
 
 #: templates/user/oauth-consent.html:31
 msgid "A change it makes is only a proposal until a person applies it."
+msgstr ""
+
+#: templates/admin/search-config.html:86
+msgid "A change of the weights reaches the content already there at the next cron run. Reindex all content of this type to apply it now."
 msgstr ""
 
 #: templates/admin/config/performance.html:23
@@ -345,7 +349,7 @@ msgstr ""
 msgid "A regular expression the whole title must match, such as [A-Z].* for a title that starts with a capital letter. Empty: any title."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2470
+#: crates/kernel/src/routes/admin_content_type.rs:2456
 msgid "A regular expression the whole value must match, such as [a-z]+ for lowercase letters only. Empty: any value."
 msgstr ""
 
@@ -459,7 +463,7 @@ msgstr ""
 msgid "A token lets a program use the site's API as you."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:452
+#: crates/kernel/src/routes/admin_content_type.rs:438
 #: crates/kernel/src/routes/admin_taxonomy.rs:313
 msgid "A unique machine-readable name. Can only contain lowercase letters, numbers, and underscores."
 msgstr ""
@@ -780,13 +784,13 @@ msgstr ""
 msgid "Add endpoint"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1521
+#: crates/kernel/src/routes/admin_content_type.rs:1507
 #: templates/admin/field-list.html:7
 msgid "Add field"
 msgstr ""
 
 #: templates/admin/field-access.html:15
-#: templates/admin/search-config.html:69
+#: templates/admin/search-config.html:73
 msgid "Add fields first"
 msgstr ""
 
@@ -1016,10 +1020,6 @@ msgstr ""
 msgid "Advanced settings"
 msgstr ""
 
-#: templates/admin/search-config.html:82
-msgid "After changing search configuration, reindex all content of this type to apply the changes."
-msgstr ""
-
 #: templates/admin/stage-publish-compare.html:11
 msgid "After:"
 msgstr ""
@@ -1133,7 +1133,7 @@ msgstr ""
 msgid "Allow it only if you started this yourself, just now, and you know that address."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:671
+#: crates/kernel/src/routes/admin_content_type.rs:657
 msgid "Allow release as anonymous"
 msgstr ""
 
@@ -1159,8 +1159,8 @@ msgstr ""
 msgid "Allowed tags"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2485
-#: crates/kernel/src/routes/admin_content_type.rs:2609
+#: crates/kernel/src/routes/admin_content_type.rs:2471
+#: crates/kernel/src/routes/admin_content_type.rs:2595
 msgid "Allowed values"
 msgstr ""
 
@@ -1865,8 +1865,8 @@ msgstr ""
 msgid "Categories"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1512
-#: crates/kernel/src/routes/admin_content_type.rs:2527
+#: crates/kernel/src/routes/admin_content_type.rs:1498
+#: crates/kernel/src/routes/admin_content_type.rs:2513
 #: crates/kernel/src/routes/admin_mail.rs:287
 #: templates/admin/reports/mail-detail.html:55
 msgid "Category"
@@ -1980,10 +1980,11 @@ msgstr ""
 
 #: templates/admin/confirm.html:10
 #: templates/admin/content-type-restore.html:4
+#: templates/admin/search-weights-restore.html:4
 msgid "Check what will happen before going on."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2400
+#: crates/kernel/src/routes/admin_content_type.rs:2386
 msgid "Checked whenever an item is saved with a new value in this field, through the form, the API or an import. Values saved before a rule is set are kept, and the item still saves while the value is left as it is."
 msgstr ""
 
@@ -2232,7 +2233,7 @@ msgstr ""
 msgid "Comment deleted"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:543
+#: crates/kernel/src/routes/admin_content_type.rs:529
 #: templates/admin/comments.html:96
 msgid "Comment settings"
 msgstr ""
@@ -2241,7 +2242,7 @@ msgstr ""
 msgid "Comment status"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:548
+#: crates/kernel/src/routes/admin_content_type.rs:534
 #: crates/kernel/src/routes/item_form.rs:1423
 #: templates/admin/comments.html:8
 #: templates/elements/comments.html:5
@@ -2260,7 +2261,7 @@ msgstr ""
 msgid "Comments by this account: {count}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:578
+#: crates/kernel/src/routes/admin_content_type.rs:564
 msgid "Comments per page"
 msgstr ""
 
@@ -2490,7 +2491,7 @@ msgstr ""
 msgid "Count {parameter} from 0 (keeps older links working)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2412
+#: crates/kernel/src/routes/admin_content_type.rs:2398
 msgid "Counted after leading and trailing spaces are removed. Empty: no minimum."
 msgstr ""
 
@@ -2562,7 +2563,7 @@ msgstr ""
 msgid "Create new account"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:616
+#: crates/kernel/src/routes/admin_content_type.rs:602
 msgid "Create new revision by default"
 msgstr ""
 
@@ -2783,7 +2784,7 @@ msgstr ""
 msgid "Default theme"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2542
+#: crates/kernel/src/routes/admin_content_type.rs:2528
 msgid "Default time zone"
 msgstr ""
 
@@ -3062,7 +3063,7 @@ msgstr ""
 msgid "Dependencies"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:501
+#: crates/kernel/src/routes/admin_content_type.rs:487
 msgid "Describe this content type. The text will be displayed on the content type administration page."
 msgstr ""
 
@@ -3074,7 +3075,7 @@ msgstr ""
 msgid "Described at its own address"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:500
+#: crates/kernel/src/routes/admin_content_type.rs:486
 #: crates/kernel/src/routes/admin_menu.rs:741
 #: crates/kernel/src/routes/admin_stage.rs:264
 #: crates/kernel/src/routes/admin_taxonomy.rs:340
@@ -3162,7 +3163,7 @@ msgstr ""
 msgid "Display configuration"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:560
+#: crates/kernel/src/routes/admin_content_type.rs:546
 msgid "Display mode"
 msgstr ""
 
@@ -3172,7 +3173,7 @@ msgstr ""
 msgid "Display name"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:567
+#: crates/kernel/src/routes/admin_content_type.rs:553
 msgid "Display order"
 msgstr ""
 
@@ -3810,7 +3811,7 @@ msgstr ""
 msgid "Fewest sections"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3501
+#: crates/kernel/src/routes/admin_content_type.rs:3490
 #: templates/admin/field-access.html:28
 #: templates/admin/plugin-list.html:161
 #: templates/admin/search-config.html:27
@@ -3834,12 +3835,12 @@ msgstr ""
 msgid "Field is empty — nothing to transform."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1878
+#: crates/kernel/src/routes/admin_content_type.rs:1864
 #: templates/admin/field-list.html:24
 msgid "Field type"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1880
+#: crates/kernel/src/routes/admin_content_type.rs:1866
 msgid "Field types cannot be changed after creation."
 msgstr ""
 
@@ -3938,7 +3939,7 @@ msgstr ""
 msgid "Filter: {filter} (fixed for a built-in format)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2706
+#: crates/kernel/src/routes/admin_content_type.rs:2692
 msgid "Filterable and sortable"
 msgstr ""
 
@@ -4165,6 +4166,19 @@ msgstr ""
 msgid "Get in touch"
 msgstr ""
 
+#: templates/admin/search-weights-restore.html:8
+msgid "Go back to the search weights this content type came with? Every weight this site set or removed is lost."
+msgstr ""
+
+#: crates/kernel/src/routes/admin_content_type.rs:4058
+#: templates/admin/search-config.html:69
+msgid "Go back to the shipped weights"
+msgstr ""
+
+#: templates/admin/search-weights-restore.html:3
+msgid "Go back to the shipped weights of {name}"
+msgstr ""
+
 #: templates/admin/roles.html:9
 msgid "Go to the permissions"
 msgstr ""
@@ -4354,7 +4368,7 @@ msgstr ""
 msgid "How often this server runs cron on its own, with no external caller needed. The default is 300 (five minutes); 0 turns the built-in scheduler off."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2563
+#: crates/kernel/src/routes/admin_content_type.rs:2549
 msgid "How people edit this field"
 msgstr ""
 
@@ -4403,7 +4417,7 @@ msgstr ""
 msgid "If an account has that username or email address, it is now a member of this site with the roles chosen."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2674
+#: crates/kernel/src/routes/admin_content_type.rs:2660
 msgid "If checked, this field must be filled in when creating or editing content."
 msgstr ""
 
@@ -4467,7 +4481,7 @@ msgstr ""
 msgid "Image sets, {count} in all"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2595
+#: crates/kernel/src/routes/admin_content_type.rs:2581
 msgid "Image style"
 msgstr ""
 
@@ -4521,7 +4535,7 @@ msgstr ""
 msgid "In content"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2630
+#: crates/kernel/src/routes/admin_content_type.rs:2616
 msgid "In other languages"
 msgstr ""
 
@@ -4533,7 +4547,7 @@ msgstr ""
 msgid "In reply to {name}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:568
+#: crates/kernel/src/routes/admin_content_type.rs:554
 msgid "In threaded mode this orders the threads; replies stay under the comment they answer, in the order they were written."
 msgstr ""
 
@@ -4545,11 +4559,11 @@ msgstr ""
 msgid "In use by"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3476
+#: crates/kernel/src/routes/admin_content_type.rs:3465
 msgid "Include comments in search"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3465
+#: crates/kernel/src/routes/admin_content_type.rs:3454
 msgid "Include this content type in search"
 msgstr ""
 
@@ -4557,7 +4571,7 @@ msgstr ""
 msgid "Includes (sub-queries)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2442
+#: crates/kernel/src/routes/admin_content_type.rs:2428
 msgid "Inclusive. Empty: no limit."
 msgstr ""
 
@@ -4569,23 +4583,23 @@ msgstr ""
 msgid "Index queued"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1907
+#: crates/kernel/src/routes/admin_content_type.rs:1893
 msgid "Index: being dropped."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1893
+#: crates/kernel/src/routes/admin_content_type.rs:1879
 msgid "Index: building"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1891
+#: crates/kernel/src/routes/admin_content_type.rs:1877
 msgid "Index: built."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1904
+#: crates/kernel/src/routes/admin_content_type.rs:1890
 msgid "Index: failed."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1901
+#: crates/kernel/src/routes/admin_content_type.rs:1887
 msgid "Index: queued."
 msgstr ""
 
@@ -4718,11 +4732,11 @@ msgstr ""
 msgid "Items"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:638
+#: crates/kernel/src/routes/admin_content_type.rs:624
 msgid "Items move between the chosen workflow's states by transitions each role is granted (use <workflow> transition …). A save into a state that is not the default revision, over a published item, waits beside it: visitors keep seeing the published version until a later transition publishes it."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:590
+#: crates/kernel/src/routes/admin_content_type.rs:576
 msgid "Items of this type have their own page"
 msgstr ""
 
@@ -4808,8 +4822,8 @@ msgid "Korean"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:363
-#: crates/kernel/src/routes/admin_content_type.rs:1481
-#: crates/kernel/src/routes/admin_content_type.rs:2513
+#: crates/kernel/src/routes/admin_content_type.rs:1467
+#: crates/kernel/src/routes/admin_content_type.rs:2499
 #: crates/kernel/src/routes/admin_image_style.rs:387
 #: crates/kernel/src/routes/admin_image_style.rs:1022
 #: ...
@@ -4947,7 +4961,7 @@ msgstr ""
 msgid "Learn more"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:702
+#: crates/kernel/src/routes/admin_content_type.rs:688
 msgid "Leave a page out of the sitemap when this field is checked"
 msgstr ""
 
@@ -5096,7 +5110,7 @@ msgstr ""
 msgid "List of posts"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:690
+#: crates/kernel/src/routes/admin_content_type.rs:676
 msgid "List this type's pages in the sitemap"
 msgstr ""
 
@@ -5238,7 +5252,7 @@ msgstr ""
 msgid "Longest title, in characters"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2432
+#: crates/kernel/src/routes/admin_content_type.rs:2418
 msgid "Longest value, in characters"
 msgstr ""
 
@@ -5294,16 +5308,16 @@ msgstr ""
 msgid "MIME Type"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:451
-#: crates/kernel/src/routes/admin_content_type.rs:1492
-#: crates/kernel/src/routes/admin_content_type.rs:1875
+#: crates/kernel/src/routes/admin_content_type.rs:437
+#: crates/kernel/src/routes/admin_content_type.rs:1478
+#: crates/kernel/src/routes/admin_content_type.rs:1861
 #: crates/kernel/src/routes/admin_image_style.rs:372
 #: crates/kernel/src/routes/admin_image_style.rs:997
 #: ...
 msgid "Machine name"
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:585
+#: crates/kernel/src/routes/gather_admin.rs:594
 msgid "Machine name (e.g., \"site.recent_posts\"). Lowercase letters, numbers, dots, colons, hyphens and underscores. Cannot be changed after creation."
 msgstr ""
 
@@ -5315,7 +5329,7 @@ msgstr ""
 msgid "Machine name: {name}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1877
+#: crates/kernel/src/routes/admin_content_type.rs:1863
 msgid "Machine names cannot be changed after creation."
 msgstr ""
 
@@ -5469,7 +5483,7 @@ msgstr ""
 msgid "Media not shown to visitors, because it is not published or is in a group: {names}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2583
+#: crates/kernel/src/routes/admin_content_type.rs:2569
 msgid "Media types"
 msgstr ""
 
@@ -5510,13 +5524,13 @@ msgstr ""
 msgid "Menu: {name}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:714
+#: crates/kernel/src/routes/admin_content_type.rs:700
 #: templates/admin/menus.html:7
 #: templates/admin/menus.html:27
 msgid "Menus"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:719
+#: crates/kernel/src/routes/admin_content_type.rs:705
 msgid "Menus an item can be added to"
 msgstr ""
 
@@ -5576,7 +5590,7 @@ msgstr ""
 msgid "Models"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:637
+#: crates/kernel/src/routes/admin_content_type.rs:623
 msgid "Moderate content of this type"
 msgstr ""
 
@@ -5591,7 +5605,7 @@ msgstr ""
 msgid "Moderation state"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:656
+#: crates/kernel/src/routes/admin_content_type.rs:642
 msgid "Moderation workflow"
 msgstr ""
 
@@ -5677,7 +5691,7 @@ msgid "My groups"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_profile.rs:617
-#: crates/kernel/src/routes/admin_content_type.rs:489
+#: crates/kernel/src/routes/admin_content_type.rs:475
 #: crates/kernel/src/routes/admin_language.rs:325
 #: crates/kernel/src/routes/admin_taxonomy.rs:329
 #: crates/kernel/src/routes/admin_taxonomy.rs:1093
@@ -5931,7 +5945,7 @@ msgid "No custom fields defined yet."
 msgstr ""
 
 #: templates/admin/field-access.html:15
-#: templates/admin/search-config.html:69
+#: templates/admin/search-config.html:73
 msgid "No custom fields defined."
 msgstr ""
 
@@ -5945,6 +5959,10 @@ msgstr ""
 
 #: templates/admin/stage-compare.html:39
 msgid "No field differs from Live."
+msgstr ""
+
+#: templates/admin/search-weights-restore.html:15
+msgid "No field has a weight of its own then."
 msgstr ""
 
 #: templates/admin/files.html:64
@@ -6409,7 +6427,7 @@ msgstr ""
 msgid "Number of previous conversation turns to include (0 = no history)."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2683
+#: crates/kernel/src/routes/admin_content_type.rs:2669
 msgid "Number of values"
 msgstr ""
 
@@ -6522,7 +6540,7 @@ msgstr ""
 msgid "One link for each language ticked, to this same page in that language. None ticked means every language. The language being read is always shown, and the tile is hidden when only one is left."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:703
+#: crates/kernel/src/routes/admin_content_type.rs:689
 msgid "One of this type's checkbox fields. Empty lists every page of the type."
 msgstr ""
 
@@ -6566,11 +6584,11 @@ msgstr ""
 msgid "One time secret"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2610
+#: crates/kernel/src/routes/admin_content_type.rs:2596
 msgid "One value per line, as key|label (a line with no | uses the text as both). Values already saved that name a key you remove here are not changed."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2486
+#: crates/kernel/src/routes/admin_content_type.rs:2472
 msgid "One value per line; a value must be one of them. Empty: any value."
 msgstr ""
 
@@ -6654,7 +6672,7 @@ msgstr ""
 msgid "Open the {language} translation"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:549
+#: crates/kernel/src/routes/admin_content_type.rs:535
 msgid "Open: readers with permission may comment. Closed: existing comments are shown and no new ones are taken. Hidden: no comments are shown and none are taken."
 msgstr ""
 
@@ -7059,7 +7077,7 @@ msgstr ""
 msgid "Pattern the title matches"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2469
+#: crates/kernel/src/routes/admin_content_type.rs:2455
 msgid "Pattern the value matches"
 msgstr ""
 
@@ -7276,7 +7294,7 @@ msgid "Pressing / anywhere outside a text field opens search. Turn it off if it 
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_chat.rs:247
-#: crates/kernel/src/routes/admin_content_type.rs:528
+#: crates/kernel/src/routes/admin_content_type.rs:514
 #: crates/kernel/src/routes/comment.rs:337
 #: crates/kernel/src/routes/item_form.rs:116
 #: crates/kernel/src/routes/item_form.rs:381
@@ -7284,7 +7302,7 @@ msgstr ""
 msgid "Preview"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:523
+#: crates/kernel/src/routes/admin_content_type.rs:509
 msgid "Preview before submitting"
 msgstr ""
 
@@ -7359,7 +7377,7 @@ msgstr ""
 msgid "Promoted to front page"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:623
+#: crates/kernel/src/routes/admin_content_type.rs:609
 msgid "Promoted to front page by default"
 msgstr ""
 
@@ -7424,7 +7442,7 @@ msgstr ""
 msgid "Published (1 published, 0 not)"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:609
+#: crates/kernel/src/routes/admin_content_type.rs:595
 msgid "Published by default"
 msgstr ""
 
@@ -7457,7 +7475,7 @@ msgstr ""
 msgid "Published. The stage was not deleted: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:604
+#: crates/kernel/src/routes/admin_content_type.rs:590
 #: crates/kernel/src/routes/item_form.rs:1236
 msgid "Publishing options"
 msgstr ""
@@ -7471,7 +7489,7 @@ msgstr ""
 msgid "Purge the CDN"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1347
+#: crates/kernel/src/routes/admin_content_type.rs:1333
 #: templates/admin/content-type-form.html:10
 msgid "Put back as shipped"
 msgstr ""
@@ -7505,7 +7523,7 @@ msgstr ""
 msgid "Query"
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:584
+#: crates/kernel/src/routes/gather_admin.rs:593
 msgid "Query ID"
 msgstr ""
 
@@ -7739,11 +7757,11 @@ msgstr ""
 msgid "Registration failed."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3565
+#: crates/kernel/src/routes/admin_content_type.rs:3554
 msgid "Reindex all content"
 msgstr ""
 
-#: templates/admin/search-config.html:81
+#: templates/admin/search-config.html:85
 msgid "Reindex content"
 msgstr ""
 
@@ -7854,7 +7872,7 @@ msgstr ""
 msgid "Remove this rule"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3915
+#: crates/kernel/src/routes/admin_content_type.rs:3928
 msgid "Remove weight"
 msgstr ""
 
@@ -7977,12 +7995,12 @@ msgstr ""
 msgid "Require an uppercase letter"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2673
+#: crates/kernel/src/routes/admin_content_type.rs:2659
 #: templates/admin/field-list.html:25
 msgid "Required"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1513
+#: crates/kernel/src/routes/admin_content_type.rs:1499
 msgid "Required for a category reference: the field holds tags of this category."
 msgstr ""
 
@@ -8232,7 +8250,7 @@ msgstr ""
 msgid "Rules across fields"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2399
+#: crates/kernel/src/routes/admin_content_type.rs:2385
 msgid "Rules for the value"
 msgstr ""
 
@@ -8271,7 +8289,7 @@ msgstr ""
 #: crates/kernel/src/content/form.rs:449
 #: crates/kernel/src/routes/admin.rs:804
 #: crates/kernel/src/routes/admin.rs:864
-#: crates/kernel/src/routes/admin_content_type.rs:2721
+#: crates/kernel/src/routes/admin_content_type.rs:2707
 #: crates/kernel/src/routes/admin_field_access.rs:277
 #: ...
 msgid "Save"
@@ -8296,8 +8314,8 @@ msgstr ""
 msgid "Save configuration"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:738
-#: crates/kernel/src/routes/admin_content_type.rs:844
+#: crates/kernel/src/routes/admin_content_type.rs:724
+#: crates/kernel/src/routes/admin_content_type.rs:830
 msgid "Save content type"
 msgstr ""
 
@@ -8388,7 +8406,7 @@ msgstr ""
 msgid "Save scheduler setting"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3484
+#: crates/kernel/src/routes/admin_content_type.rs:3473
 msgid "Save search settings"
 msgstr ""
 
@@ -8550,7 +8568,7 @@ msgstr ""
 msgid "Search weight of each field"
 msgstr ""
 
-#: crates/kernel/src/routes/search.rs:714
+#: crates/kernel/src/routes/search.rs:717
 #: templates/form/widget--record_reference.html:25
 #: templates/script-text.html:120
 msgid "Search..."
@@ -8811,7 +8829,7 @@ msgstr ""
 msgid "Set the maximum tokens per period for each role. Enter 0 for unlimited. A blank anonymous limit uses 100,000 tokens per period. Other blank role limits are unlimited."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3514
+#: crates/kernel/src/routes/admin_content_type.rs:3503
 msgid "Set weight"
 msgstr ""
 
@@ -8853,7 +8871,7 @@ msgstr ""
 msgid "Shortest title, in characters"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2411
+#: crates/kernel/src/routes/admin_content_type.rs:2397
 msgid "Shortest value, in characters"
 msgstr ""
 
@@ -8901,7 +8919,7 @@ msgstr ""
 msgid "Show results without JavaScript"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2660
+#: crates/kernel/src/routes/admin_content_type.rs:2646
 msgid "Show the item's own value in these translations"
 msgstr ""
 
@@ -9092,7 +9110,7 @@ msgstr ""
 msgid "Site wide limit"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:685
+#: crates/kernel/src/routes/admin_content_type.rs:671
 msgid "Sitemap"
 msgstr ""
 
@@ -9295,7 +9313,7 @@ msgstr ""
 msgid "Sticky at top of lists"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:630
+#: crates/kernel/src/routes/admin_content_type.rs:616
 msgid "Sticky at top of lists by default"
 msgstr ""
 
@@ -9351,7 +9369,7 @@ msgstr ""
 msgid "Subjects to decline"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:511
+#: crates/kernel/src/routes/admin_content_type.rs:497
 msgid "Submission form settings"
 msgstr ""
 
@@ -9674,7 +9692,7 @@ msgstr ""
 msgid "The field and its values stay on the content type. Delete it from the type's fields when it is no longer wanted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2528
+#: crates/kernel/src/routes/admin_content_type.rs:2514
 msgid "The field holds tags of this category. Values already saved are not changed; the next save of the field is checked against the category chosen here."
 msgstr ""
 
@@ -9718,7 +9736,7 @@ msgstr ""
 msgid "The human-readable name of this category."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:490
+#: crates/kernel/src/routes/admin_content_type.rs:476
 msgid "The human-readable name of this content type."
 msgstr ""
 
@@ -9824,7 +9842,7 @@ msgstr ""
 msgid "The menu would be {levels} levels deep there, and it has {most} at the most."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:720
+#: crates/kernel/src/routes/admin_content_type.rs:706
 msgid "The menus the item form offers under Menu settings. None ticked leaves the menu settings out of the form. A menu that already has a link to an item is always offered for that item."
 msgstr ""
 
@@ -10064,7 +10082,7 @@ msgstr ""
 msgid "The stored API key can no longer be read, so nothing is sent to this provider."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2597
+#: crates/kernel/src/routes/admin_content_type.rs:2583
 msgid "The style this field's images are shown through, when the image styles plugin is enabled."
 msgstr ""
 
@@ -10108,7 +10126,7 @@ msgstr ""
 msgid "The type stays as it is, because the body does."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2584
+#: crates/kernel/src/routes/admin_content_type.rs:2570
 msgid "The types of media this field takes. Leave all unchecked for every type. Media already chosen is not changed."
 msgstr ""
 
@@ -10124,7 +10142,7 @@ msgstr ""
 msgid "The username of the site's owner. The site gets its own account of this name, holding the site's owner role; it has no password until one is set with `trovato user reset-password --site`."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2661
+#: crates/kernel/src/routes/admin_content_type.rs:2647
 msgid "The values stay in the translations and are shown again if you change this back."
 msgstr ""
 
@@ -10148,7 +10166,7 @@ msgstr ""
 msgid "The widths to make, in pixels, separated by commas: 400, 800, 1200. A browser picks the smallest that fills the space the image has. None wider than the original is offered."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2543
+#: crates/kernel/src/routes/admin_content_type.rs:2529
 msgid "The zone the time zone select starts on for new values. Leave empty for UTC."
 msgstr ""
 
@@ -10225,6 +10243,10 @@ msgstr ""
 
 #: templates/admin/content-type-restore.html:13
 msgid "These fields go:"
+msgstr ""
+
+#: templates/admin/search-weights-restore.html:10
+msgid "These fields have a weight then:"
 msgstr ""
 
 #: templates/admin/stage-discard.html:10
@@ -10325,7 +10347,7 @@ msgstr ""
 msgid "This format is edited as plain text."
 msgstr ""
 
-#: crates/kernel/src/routes/gather_admin.rs:653
+#: crates/kernel/src/routes/gather_admin.rs:662
 msgid "This gather uses filter groups or a summary (group_by, aggregates, having, distinct), which this builder cannot show. Saving is off here, because saving would lose them. Change it where it is defined: its config file or the plugin that installs it."
 msgstr ""
 
@@ -10482,6 +10504,10 @@ msgstr ""
 msgid "This site cannot send email: no mail transport is configured. Set SMTP_HOST (with SMTP_PORT, SMTP_FROM_EMAIL and the credentials it needs) or choose a mail transport provider with SLOT_MAIL_TRANSPORT, then restart the server."
 msgstr ""
 
+#: templates/admin/search-config.html:69
+msgid "This site has its own weights for this content type."
+msgstr ""
+
 #: templates/admin/ai-no-provider-line.html:3
 msgid "This site has no AI provider, so it has no AI."
 msgstr ""
@@ -10615,7 +10641,7 @@ msgstr ""
 msgid "Title"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:516
+#: crates/kernel/src/routes/admin_content_type.rs:502
 msgid "Title field label"
 msgstr ""
 
@@ -10938,7 +10964,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_access_rules.rs:121
 #: crates/kernel/src/routes/admin_content.rs:376
-#: crates/kernel/src/routes/admin_content_type.rs:1503
+#: crates/kernel/src/routes/admin_content_type.rs:1489
 #: crates/kernel/src/routes/admin_reports.rs:603
 #: crates/kernel/src/routes/admin_search.rs:336
 #: ...
@@ -10985,15 +11011,15 @@ msgstr ""
 msgid "URL slug"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:591
+#: crates/kernel/src/routes/admin_content_type.rs:577
 msgid "Unchecked, an item of this type answers 404 at its own address (to an administrator, its page with a warning), is left out of the sitemap, and is left out of search. It still appears where it is embedded, referenced or listed."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3477
+#: crates/kernel/src/routes/admin_content_type.rs:3466
 msgid "Unchecked, an item of this type is no longer found by words that appear only in its published comments."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3466
+#: crates/kernel/src/routes/admin_content_type.rs:3455
 msgid "Unchecked, no item of this type is found by site search, in the browser index or on the server."
 msgstr ""
 
@@ -11314,7 +11340,7 @@ msgstr ""
 msgid "View {title}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:587
+#: crates/kernel/src/routes/admin_content_type.rs:573
 #: crates/kernel/src/routes/admin_stage.rs:272
 #: templates/admin/menu-links.html:38
 #: templates/admin/menu-links.html:100
@@ -11344,7 +11370,7 @@ msgid "Warning"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:311
-#: crates/kernel/src/routes/gather_admin.rs:652
+#: crates/kernel/src/routes/gather_admin.rs:661
 #: templates/admin/config/site.html:20
 #: templates/admin/elements/content-lock.html:11
 #: templates/admin/gather-builder.html:27
@@ -11356,7 +11382,7 @@ msgstr ""
 msgid "Webhook endpoints"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3509
+#: crates/kernel/src/routes/admin_content_type.rs:3498
 #: crates/kernel/src/routes/admin_language.rs:312
 #: crates/kernel/src/routes/admin_menu.rs:1369
 #: crates/kernel/src/routes/admin_menu.rs:1756
@@ -11365,7 +11391,7 @@ msgstr ""
 msgid "Weight"
 msgstr ""
 
-#: templates/admin/search-config.html:75
+#: templates/admin/search-config.html:79
 msgid "Weight a field"
 msgstr ""
 
@@ -11541,7 +11567,7 @@ msgstr ""
 msgid "When a newer release exists an administrator sees a banner on the dashboard, styled as an alarm if the release announces itself as a security release. Nobody but an administrator sees it, and no page render ever makes the request."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:672
+#: crates/kernel/src/routes/admin_content_type.rs:658
 msgid "When a person deletes their account they may choose to keep their posts and comments without their name. Untick this to delete items of this type (and comments on them) with the account regardless of that choice."
 msgstr ""
 
@@ -11598,7 +11624,7 @@ msgstr ""
 msgid "Whether tags can have parent tags."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:529
+#: crates/kernel/src/routes/admin_content_type.rs:515
 msgid "Whether the item form offers a Preview button, and whether an item must be previewed before it can be saved."
 msgstr ""
 
@@ -11610,7 +11636,7 @@ msgstr ""
 msgid "Which built-in recovery paths this site offers. Plugins can add their own methods; those are configured by the plugin, not here."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:657
+#: crates/kernel/src/routes/admin_content_type.rs:643
 msgid "Which workflow's states and transitions this type's items move through. Workflows are defined through config import."
 msgstr ""
 
@@ -12050,7 +12076,7 @@ msgstr ""
 msgid "always published"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:2382
+#: crates/kernel/src/routes/admin_content_type.rs:2368
 msgid "and {count} more"
 msgstr ""
 
@@ -12620,11 +12646,11 @@ msgid_plural "{count} are held back."
 msgstr[0] ""
 msgstr[1] ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:1273
+#: crates/kernel/src/routes/admin_content_type.rs:1259
 msgid "{count} item already has a title these title rules refuse. It keeps its title, and still saves while the title is left as it is."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content_type.rs:3171
+#: crates/kernel/src/routes/admin_content_type.rs:3157
 msgid "{count} item already holds a value this field now refuses. It keeps its value, and still saves while the value is left as it is."
 msgstr ""
 

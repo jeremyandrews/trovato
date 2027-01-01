@@ -235,6 +235,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | content types and fields | POST | `/admin/structure/types/{type}/search` | `admin_content_type::save_search_switches` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/search/add` | `admin_content_type::add_search_config` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/search/reindex` | `admin_content_type::reindex_content_type` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search/restore` | `admin_content_type::restore_search_weights_submit` | `search_weights_restore` |
 | content types and fields | POST | `/admin/structure/types/{type}/search/{field}/delete` | `admin_content_type::remove_search_config` | pending |
 | categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto` | `admin_pathauto::save_pathauto_config` | pending |
 | categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto/regenerate` | `admin_pathauto::regenerate_aliases` | pending |
