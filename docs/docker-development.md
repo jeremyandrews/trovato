@@ -198,7 +198,7 @@ POSTGRES_BIND=0.0.0.0
 REDIS_BIND=0.0.0.0
 ```
 
-The password is set when the volume is new; changing it in `.env` later does not change it in the database. Use letters and digits only, because compose puts it into the server's `DATABASE_URL` as it is. An address of one network card, such as `192.168.1.10`, opens the port on that network alone.
+The password is set when the volume is new; changing it in `.env` later does not change it in the database. One with a `$`, a `#` or a space goes between single quotes in `.env`. An address of one network card, such as `192.168.1.10`, opens the port on that network alone.
 
 ---
 

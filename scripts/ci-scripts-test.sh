@@ -2846,7 +2846,8 @@ expect "self hosted: a directory with no workflow fails" 1 "$ROOT/scripts/ci-che
 # away in turn. The tree's path has a space in it, so the rewrite must quote it.
 # Whoever runs this owns the whole tree, so what is root's in the image is told
 # apart by a stand-in for `[ -O ]`, and a shipped directory by being read only.
-# `run` with no entrypoint is the server on a volume of root's.
+# Whether a file can be written is read from its mode, because root can write them
+# all. `run` with a volume is the server on one of root's.
 
 mkdir -p "$WORK/img/bin"
 cat > "$WORK/img/bin/docker" <<'STUB'
@@ -2858,14 +2859,21 @@ case "$1 $2" in
     exit 0 ;;
 esac
 if [ "$3" != --entrypoint ]; then
-  echo "${IMG_REFUSAL-  chown -R 10001:10001 /app/uploads}"
-  exit "${IMG_STARTS:-1}"
+  case "$*" in
+    *"/shared/pagefind:mode=700"*) chown="-R 10001:10001 /shared/pagefind" volume=closed ;;
+    *"--tmpfs /shared:"*) chown="10001:10001 /shared" volume=around ;;
+    *) chown="-R 10001:10001 /app/uploads" volume=uploads ;;
+  esac
+  if [ "${IMG_STARTS:-}" = "$volume" ]; then exit 0; fi
+  if [ "${IMG_SILENT:-}" = "$volume" ]; then echo "Permission denied"; else echo "  chown $chown"; fi
+  exit 1
 fi
 # run --rm --entrypoint sh <image> -c <script>
 script=${!#}
 script=${script//\/app\//\"\$IMG_ROOT\"/}
 script=${script//\/data\//\"\$IMG_ROOT\"/data/}
 script=${script//\/shared/\"\$IMG_ROOT\"/shared}
+script=${script//\[ -w \"\$f\" \]/[ -n \"\$(find \"\$f\" -prune -perm -200)\" ]}
 script=${script//\[ -O \"\$f\" \]/[ \"\$f\" = \"\$IMG_OWNED\" ]}
 # macOS find has no -readable.
 script=${script//! -readable/! -perm -400}
@@ -2928,10 +2936,36 @@ expect "image: a template nobody can read fails" 1 img x:local
 img_tree; img_ship; mkdir "$WORK/img/with space/app/static/css"; chmod a-w "$WORK/img/with space/app/static/css"
 expect "image: shipped files the server could replace fail" 1 img x:local
 img_tree; img_ship
-IMG_STARTS=0 expect "image: starting on a volume of root's fails" 1 img x:local
-IMG_REFUSAL="Permission denied" expect "image: a refusal without the chown fails" 1 img x:local
-has "image: and prints what it said" "$WORK/out" "Permission denied"
+for volume in uploads around closed; do
+  IMG_STARTS=$volume expect "image: starting on a volume of root's fails ($volume)" 1 img x:local
+  IMG_SILENT=$volume expect "image: a refusal without the chown fails ($volume)" 1 img x:local
+  has "image: and prints what it said ($volume)" "$WORK/out" "Permission denied"
+done
 chmod -R u+rwX "$WORK/img/with space/app"
+
+# ── docs/deployment/container-user.md ────────────────────────────────────────
+# The command that opens a volume's directories while servers run: it has to fail
+# when one could not be changed, or a rollout goes on with directories closed.
+# Run as the page has it, on a small tree, with a stand-in chown and chmod.
+HANDOVER="$ROOT/docs/deployment/container-user.md"
+mkdir -p "$WORK/hand/bin" "$WORK/hand/shared/one" "$WORK/hand/shared/two/three"
+for c in chown chmod; do
+  printf '#!/bin/sh\necho "%s $*" >> "$HAND_LOG"\n[ "$HAND_FAIL" != %s ]\n' "$c" "$c" > "$WORK/hand/bin/$c"
+  chmod +x "$WORK/hand/bin/$c"
+done
+HAND_CMD=$(sed -nE 's/^ *(find \/shared .*)$/\1/p' "$HANDOVER")
+hand() { : > "$WORK/hand/log"; (cd "$WORK/hand" && HAND_LOG="$WORK/hand/log" HAND_FAIL="${1:-}" PATH="$WORK/hand/bin:$PATH" sh -c "${HAND_CMD//\/shared/shared}"); }
+expect "handover: the command on the page runs" 0 hand
+expect "handover: one chown and one chmod, however many directories" 0 test "$(cut -d' ' -f1 "$WORK/hand/log" | sort | tr '\n' ' ')" = "chmod chown "
+expect "handover: every directory is in both" 0 test "$(grep -c 'shared.*shared/one' "$WORK/hand/log")" = 2
+expect "handover: a directory that keeps its owner fails" 1 hand chown
+expect "handover: one that keeps its mode fails" 1 hand chmod
+# The Job's list of arguments is the same command.
+HAND_JOB=$(sed -n '/command: \["find"/,/\]/p' "$HANDOVER" | tr -d '\n' | sed -e 's/^ *command: \[//' -e 's/\]$//' -e 's/, */ /g' -e 's/"//g')
+expect "handover: the Kubernetes Job runs the same command" 0 test "$HAND_JOB" = "$HAND_CMD"
+# A service behind a profile, as `trovato` in docker-compose.yml, stays down
+# unless it is named.
+expect "handover: compose starts the service it stopped" 1 grep -nE '^ *docker compose up -d *$' "$HANDOVER"
 
 # ── the Cluster job's image (B575by) ─────────────────────────────────────────
 # ci-cluster-source.sh: `prebuilt` only when everything says so, and an error

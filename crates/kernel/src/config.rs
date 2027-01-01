@@ -1197,17 +1197,21 @@ fn written_dirs(config: &Config) -> Vec<WrittenDir> {
         });
     }
     let pagefind = &config.runtime.pagefind_output_dir;
+    // An index somebody published here is one this server would leave stale for
+    // ever. Without one, search is the only thing missing. One that may not even
+    // be looked at counts as published.
+    let published = pagefind
+        .join(trovato_search_index::bundle::ENTRY_FILE)
+        .try_exists()
+        .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
     dirs.push(WrittenDir {
         path: pagefind.clone(),
         setting: "PAGEFIND_OUTPUT_DIR",
         recursive: true,
-        // An index somebody published here is one this server would leave
-        // stale for ever. Without one, search is the only thing missing.
-        required: pagefind
-            .join(trovato_search_index::bundle::ENTRY_FILE)
-            .exists(),
+        required: published,
     });
-    // The index is built in a directory beside the output directory.
+    // The index is built in a directory beside the output directory, so a
+    // published one is as stale without this as without its own.
     dirs.push(WrittenDir {
         path: pagefind
             .parent()
@@ -1215,7 +1219,7 @@ fn written_dirs(config: &Config) -> Vec<WrittenDir> {
             .map_or_else(|| PathBuf::from("."), PathBuf::from),
         setting: "PAGEFIND_OUTPUT_DIR (the build directory beside it)",
         recursive: false,
-        required: false,
+        required: published,
     });
     dirs
 }
@@ -1227,14 +1231,24 @@ fn written_dirs(config: &Config) -> Vec<WrittenDir> {
 ///
 /// # Errors
 ///
-/// When the uploads, or a published search index, belong to another user, as
-/// they do on a volume an image that ran as root wrote. The message names each
-/// such directory and the `chown` to run.
+/// When the uploads, a published search index or the directory it is built in
+/// belong to another user, as they do on a volume an image that ran as root
+/// wrote. The message names each such directory and the `chown` to run.
 pub fn check_written_dirs(config: &Config) -> Result<()> {
+    check_dirs(&written_dirs(config), process_owner(), &dir_is_writable)
+}
+
+/// [`check_written_dirs`] for the user and group `me`, with `probe` to say
+/// whether a directory can be written.
+fn check_dirs(
+    dirs: &[WrittenDir],
+    me: (u32, u32),
+    probe: &dyn Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
     let mut foreign = Vec::new();
     let mut refused = false;
-    for dir in written_dirs(config) {
-        let Err(e) = dir_is_writable(&dir.path) else {
+    for dir in dirs {
+        let Err(e) = probe(&dir.path) else {
             continue;
         };
         tracing::warn!(
@@ -1243,14 +1257,13 @@ pub fn check_written_dirs(config: &Config) -> Result<()> {
             "{} is not writable; set it, or DATA_DIR, to a writable directory",
             dir.setting
         );
-        if let Some(found) = foreign_dir(&dir, &e) {
+        if let Some(found) = foreign_dir(dir, &e, me.0) {
             refused |= dir.required;
             foreign.push(found);
         }
     }
     if refused {
-        let (uid, gid) = process_owner();
-        anyhow::bail!(foreign_dirs_message(&foreign, uid, gid));
+        anyhow::bail!(foreign_dirs_message(&foreign, me.0, me.1));
     }
     Ok(())
 }
@@ -1264,34 +1277,37 @@ struct ForeignDir {
     recursive: bool,
     /// Whether `path` is there: what is owned is its nearest parent otherwise.
     exists: bool,
+    /// Whether it may hold other programs' files (`/var/lib`), so that no
+    /// command here gives it away.
+    shared: bool,
     /// The user and group of what is there.
     owner: (u32, u32),
 }
 
-/// `dir` as a [`ForeignDir`], when that is why `error` came back. Not for a
-/// read only file system or a broken mount, which no `chown` mends.
+/// `dir` as a [`ForeignDir`], when `error` came back because it is not the user
+/// `me`'s. Not for a read only file system or a broken mount, which no `chown`
+/// mends.
 #[cfg(unix)]
-fn foreign_dir(dir: &WrittenDir, error: &std::io::Error) -> Option<ForeignDir> {
+fn foreign_dir(dir: &WrittenDir, error: &std::io::Error, me: u32) -> Option<ForeignDir> {
     use std::os::unix::fs::MetadataExt;
     if error.kind() != std::io::ErrorKind::PermissionDenied {
         return None;
     }
     let path = std::path::absolute(&dir.path).ok()?;
     // The whole file system is never the server's to be given.
-    path.parent()?;
+    let root = path.parent().is_none();
+    if root && dir.recursive {
+        return None;
+    }
     let (found, meta) = path
         .ancestors()
         .find_map(|p| std::fs::metadata(p).ok().map(|meta| (p, meta)))?;
-    // A directory given away by itself has to be a volume's own top: beside a
-    // search index elsewhere stand other programs' files (`/var/lib`).
-    if !dir.recursive {
-        let above = std::fs::metadata(path.parent()?).ok()?;
-        if found != path || above.dev() == meta.dev() {
-            return None;
-        }
-    }
-    (meta.uid() != process_owner().0).then(|| ForeignDir {
-        exists: found == path,
+    let exists = found == path;
+    (meta.uid() != me).then(|| ForeignDir {
+        exists,
+        // Beside a search index elsewhere than at a volume's own top can stand
+        // other programs' files.
+        shared: !dir.recursive && exists && (root || !is_mount_point(&path)),
         setting: dir.setting,
         recursive: dir.recursive,
         owner: (meta.uid(), meta.gid()),
@@ -1300,8 +1316,42 @@ fn foreign_dir(dir: &WrittenDir, error: &std::io::Error) -> Option<ForeignDir> {
 }
 
 #[cfg(not(unix))]
-fn foreign_dir(_dir: &WrittenDir, _error: &std::io::Error) -> Option<ForeignDir> {
+fn foreign_dir(_dir: &WrittenDir, _error: &std::io::Error, _me: u32) -> Option<ForeignDir> {
     None
+}
+
+/// Whether something is mounted on `path`. Linux lists its mounts; elsewhere a
+/// mount is told by its device, which misses a bind mount of the same one.
+#[cfg(unix)]
+fn is_mount_point(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    if let Ok(mounts) = std::fs::read("/proc/self/mountinfo") {
+        return lists_mount_point(&mounts, &real);
+    }
+    let device = |p: &std::path::Path| std::fs::metadata(p).ok().map(|meta| meta.dev());
+    real.parent()
+        .is_none_or(|above| device(above) != device(&real))
+}
+
+/// Whether `mountinfo`, as Linux writes `/proc/self/mountinfo`, has a mount on
+/// `path`. The fifth field is the path, with `\040` for a space and the like.
+#[cfg(unix)]
+fn lists_mount_point(mountinfo: &[u8], path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut escaped = Vec::new();
+    for &byte in path.as_os_str().as_bytes() {
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+            escaped.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        } else {
+            escaped.push(byte);
+        }
+    }
+    mountinfo
+        .split(|&b| b == b'\n')
+        .any(|line| line.split(|&b| b == b' ').nth(4) == Some(escaped.as_slice()))
 }
 
 /// The user and group this process runs as.
@@ -1319,6 +1369,7 @@ fn process_owner() -> (u32, u32) {
 /// What the operator is told: whose each directory is, and the one command
 /// that hands them all to the user and group the server runs as.
 fn foreign_dirs_message(dirs: &[ForeignDir], uid: u32, gid: u32) -> String {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     // Quoted for a shell only when it has to be.
     let quoted = |path: &std::path::Path| {
         let text = path.display().to_string();
@@ -1326,7 +1377,7 @@ fn foreign_dirs_message(dirs: &[ForeignDir], uid: u32, gid: u32) -> String {
         if text.chars().all(plain) {
             text
         } else {
-            format!("'{}'", text.replace('\'', r"'\''"))
+            quote(&text)
         }
     };
     let join = |keep: &dyn Fn(&&ForeignDir) -> bool| -> String {
@@ -1358,19 +1409,36 @@ fn foreign_dirs_message(dirs: &[ForeignDir], uid: u32, gid: u32) -> String {
     if !whole.is_empty() {
         commands.push(format!("chown -R {uid}:{gid}{whole}"));
     }
-    let alone = join(&|d| !d.recursive);
+    let alone = join(&|d| !d.recursive && !d.shared);
     if !alone.is_empty() {
         commands.push(format!("chown {uid}:{gid}{alone}"));
     }
-    format!(
-        "the server runs as user {uid}, group {gid}, and may not write its own files:{listed}\n\
-         Run this once as root where those directories are, then start the server again:\n  {}\n\
-         In Docker, with the image and the name of this container:\n  \
-         docker run --rm --user 0:0 --volumes-from CONTAINER --entrypoint sh IMAGE -c \"{}\"\n\
-         On Kubernetes, and to upgrade with servers running: docs/deployment/container-user.md",
-        commands.join(" && "),
-        commands.join(" && "),
-    )
+    let mut message = format!(
+        "the server runs as user {uid}, group {gid}, and may not write its own files:{listed}\n"
+    );
+    if !commands.is_empty() {
+        let command = commands.join(" && ");
+        message.push_str(&format!(
+            "Run this once as root where those directories are, then start the server again:\n  \
+             {command}\n\
+             In Docker, with the image and the name of this container:\n  \
+             docker run --rm --user 0:0 --volumes-from CONTAINER --entrypoint sh IMAGE -c {}\n",
+            // A second time: the shell this is typed in reads it before sh does.
+            quote(&command)
+        ));
+    }
+    for d in dirs.iter().filter(|d| d.shared) {
+        message.push_str(&format!(
+            "{} may hold other files, so no command here gives it away. Set \
+             PAGEFIND_OUTPUT_DIR to a directory inside one that is user {uid}'s, or let \
+             user {uid} write in it.\n",
+            d.path.display()
+        ));
+    }
+    message.push_str(
+        "On Kubernetes, and to upgrade with servers running: docs/deployment/container-user.md",
+    );
+    message
 }
 
 /// Create `dir` if missing, then prove a file can be written in it.
@@ -2331,6 +2399,7 @@ mod config_tests {
             setting,
             recursive,
             exists,
+            shared: false,
             owner: (0, 0),
         };
         let message = foreign_dirs_message(
@@ -2354,6 +2423,101 @@ mod config_tests {
         }
     }
 
+    /// The command for Docker passes two shells, and a directory's name must
+    /// reach the second as it is: nothing in it is run or expanded by the first.
+    #[cfg(unix)]
+    #[test]
+    fn the_docker_command_survives_the_shell_it_is_typed_in() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let name = r#"a $HOME "b" `touch ran` $(touch ran) it's \ c"#;
+        let path = tmp.path().join(name);
+        let message = foreign_dirs_message(
+            &[ForeignDir {
+                path: path.clone(),
+                setting: "UPLOADS_DIR",
+                recursive: true,
+                exists: false,
+                shared: false,
+                owner: (0, 0),
+            }],
+            10001,
+            10001,
+        );
+        let line = message
+            .lines()
+            .find(|l| l.contains("docker run"))
+            .expect("a docker line");
+        // `docker` runs its last argument as the container's sh would, and the
+        // chown, which needs root, is left out.
+        let script = format!(
+            "docker() {{ for a; do :; done; sh -c \"chown() {{ :; }}; $a\"; }}\n{}",
+            line.trim()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(tmp.path())
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success(), "{out:?}");
+        assert!(path.is_dir(), "{name:?} was not made by {line}");
+        assert!(!tmp.path().join("ran").exists(), "the name was run");
+    }
+
+    /// Every mount is found, one of the same device and one with a space in its
+    /// name among them, and nothing beside or under a mount is taken for one.
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_point_is_read_from_the_list_of_mounts() {
+        let list = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            40 22 8:1 /srv/a /data rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+            41 40 8:1 /srv/b /data/my\\040volume rw - ext4 /dev/sda1 rw\n";
+        let has = |path: &str| lists_mount_point(list, std::path::Path::new(path));
+        assert!(has("/data") && has("/data/my volume"));
+        assert!(!has("/dat") && !has("/data/pagefind") && !has("/srv/a"));
+    }
+
+    /// The server does not start with a published index it cannot build again,
+    /// be it the index or the directory beside it that another user owns, and
+    /// starts with a warning while there is no index.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_index_that_cannot_be_rebuilt_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().canonicalize().expect("a real path");
+        let config = with_db(&[("DATA_DIR", data.to_str().expect("UTF-8"))]);
+        for dir in ["uploads", "pagefind"] {
+            std::fs::create_dir(data.join(dir)).expect("its directories");
+        }
+        // Somebody else than who owns what this test made.
+        let (uid, gid) = process_owner();
+        let start = |denied: &std::path::Path| {
+            check_dirs(&written_dirs(&config), (uid + 1, gid), &|dir| {
+                if dir == denied {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        start(&data).expect("no index yet: search alone is missing");
+        std::fs::write(data.join("pagefind/pagefind-entry.json"), b"{}").expect("the entry");
+        let beside = start(&data).expect_err("nowhere to build").to_string();
+        let index = start(&data.join("pagefind"))
+            .expect_err("nowhere to publish")
+            .to_string();
+        assert!(
+            index.contains(&format!("chown -R {}:{gid} ", uid + 1)),
+            "{index}"
+        );
+        // Not a volume's top: named, and not given away.
+        assert!(
+            beside.contains(&format!("{} (PAGEFIND_OUTPUT_DIR", data.display()))
+                && beside.contains("Set PAGEFIND_OUTPUT_DIR")
+                && !beside.contains("chown"),
+            "{beside}"
+        );
+    }
+
     /// Only another user's directory is refused with a `chown`: one that is
     /// this user's own, or refused for another reason, is not.
     #[cfg(unix)]
@@ -2367,15 +2531,20 @@ mod config_tests {
             recursive,
             required: true,
         };
+        let me = process_owner().0;
         let denied = Error::from(ErrorKind::PermissionDenied);
         let own = dir(tmp.path().join("uploads"), true);
-        assert!(foreign_dir(&own, &denied).is_none());
+        assert!(foreign_dir(&own, &denied, me).is_none());
         let root = dir("/".into(), true);
-        assert!(foreign_dir(&root, &denied).is_none(), "never the root");
+        assert!(foreign_dir(&root, &denied, me).is_none(), "never the root");
         let read_only = Error::from(ErrorKind::ReadOnlyFilesystem);
-        assert!(foreign_dir(&dir("/etc".into(), true), &read_only).is_none());
+        assert!(foreign_dir(&dir("/etc".into(), true), &read_only, me).is_none());
         // Beside other programs' files, not a volume of its own.
-        assert!(foreign_dir(&dir("/usr/bin".into(), false), &denied).is_none());
+        let beside = foreign_dir(&dir("/usr/bin".into(), false), &denied, me + 1);
+        assert!(beside.expect("root's").shared);
+        // An index at `/pagefind` is built in `/`, which is a mount and nobody's to give.
+        let top = foreign_dir(&dir("/".into(), false), &denied, me + 1);
+        assert!(top.expect("root's").shared);
     }
 
     /// Uploads in a directory need it; a search index only once there is one.
@@ -2399,7 +2568,7 @@ mod config_tests {
         );
         std::fs::create_dir(tmp.path().join("pagefind")).expect("the index");
         std::fs::write(tmp.path().join("pagefind/pagefind-entry.json"), b"{}").expect("the entry");
-        assert!(required(&config)[1].1);
+        assert!(required(&config)[1].1 && required(&config)[2].1);
         check_written_dirs(&config).expect("its own directories pass");
     }
 

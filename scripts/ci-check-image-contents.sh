@@ -11,9 +11,9 @@
 #
 #   ./scripts/ci-check-image-contents.sh trovato-cluster:local
 #
-# The image is run with its entrypoint replaced by sh, and once as it is, when
-# it stops before it would connect to anything, so no database or Redis is needed. DOCKER names the docker command (the scripts
-# test feeds it a stub).
+# The image is run with its entrypoint replaced by sh, and then as a server that
+# stops before it would connect to anything, so no database or Redis is needed.
+# DOCKER names the docker command (the scripts test feeds it a stub).
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
@@ -74,15 +74,32 @@ fi
 
 # A volume an image that ran as root wrote. The server looks at it before it
 # connects to the database, so the address here is never used.
-if out=$("$DOCKER" run --rm --tmpfs /app/uploads:mode=755 -e DATABASE_URL=postgres://nobody@127.0.0.1:1/none "$IMAGE" 2>&1); then
-  echo "::error::image $IMAGE started on an uploads volume that belongs to root"
-  exit 1
-fi
-case "$out" in
-  *"chown -R 10001:10001 /app/uploads"*) echo "image $IMAGE refuses a volume of root's and names the chown" ;;
-  *)
-    printf '%s\n' "$out"
-    echo "::error::image $IMAGE did not name the chown for an uploads volume that belongs to root (above)"
+# refuses <what it is started on> <the chown to name> <docker run arguments>
+refuses() {
+  local what=$1 chown=$2 out
+  shift 2
+  if out=$("$DOCKER" run --rm "$@" 2>&1); then
+    echo "::error::image $IMAGE started on $what"
     exit 1
-    ;;
-esac
+  fi
+  case "$out" in
+    *"$chown"*) echo "image $IMAGE refuses $what and names the chown" ;;
+    *)
+      printf '%s\n' "$out"
+      echo "::error::image $IMAGE did not name the chown for $what (above)"
+      exit 1
+      ;;
+  esac
+}
+NO_DATABASE=DATABASE_URL=postgres://nobody@127.0.0.1:1/none
+refuses "an uploads volume of root's" "chown -R 10001:10001 /app/uploads" \
+  --tmpfs /app/uploads:mode=755 -e "$NO_DATABASE" "$IMAGE"
+# The index is built in the directory above its own, so a published one needs both.
+OWN=uid=10001,gid=10001
+refuses "a volume of root's around a published index" "chown 10001:10001 /shared" \
+  --tmpfs /shared:mode=755 --tmpfs "/shared/uploads:$OWN" --tmpfs "/shared/pagefind:$OWN" \
+  -e DATA_DIR=/shared -e "$NO_DATABASE" --entrypoint sh "$IMAGE" \
+  -c 'echo "{}" > /shared/pagefind/pagefind-entry.json && exec ./trovato'
+refuses "an index only root may look at" "chown -R 10001:10001 /shared/pagefind" \
+  --tmpfs "/shared:$OWN" --tmpfs "/shared/uploads:$OWN" --tmpfs /shared/pagefind:mode=700 \
+  -e DATA_DIR=/shared -e "$NO_DATABASE" "$IMAGE"

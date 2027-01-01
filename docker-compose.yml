@@ -71,9 +71,10 @@ services:
     ports:
       - "3001:3000"
     environment:
-      # The variables the postgres service reads. They go into an address, so a
-      # password of letters and digits needs no escaping (openssl rand -hex 24).
-      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}:${POSTGRES_PASSWORD:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
+      # The variables the postgres service reads. The password is not in the
+      # address, where a / or a @ in it would end it.
+      PGPASSWORD: ${POSTGRES_PASSWORD:-trovato}
+      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
       REDIS_URL: redis://redis:6379
       DATABASE_MAX_CONNECTIONS: "10"
       # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
@@ -105,7 +106,8 @@ services:
     ports:
       - "3000:3000"
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}:${POSTGRES_PASSWORD:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-trovato}
+      DATABASE_URL: postgres://${POSTGRES_USER:-trovato}@postgres:5432/${POSTGRES_DB:-trovato}
       REDIS_URL: redis://redis:6379
       # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
       RUST_LOG: info,sqlx=warn

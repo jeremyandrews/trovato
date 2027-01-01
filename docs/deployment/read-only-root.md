@@ -22,6 +22,7 @@ docker run --read-only --tmpfs /tmp \
 At startup the server checks that each directory it writes exists or can be
 created and is writable, and logs one warning per failure naming the setting
 to change (`UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR`). It refuses to start when it cannot
-write the uploads, or when a search index already there belongs to another user. A
+write the uploads, or when a search index already there, or the directory above it, belongs to another
+user. A
 volume that an image running as root wrote is
 [handed over once](container-user.md#handing-over-a-volume).

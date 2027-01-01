@@ -42,8 +42,10 @@ among them, do not: hand those over.
 
 ## Handing over a volume
 
-A server whose uploads, or whose search index, belong to another user refuses to
-start, names each directory and prints the `chown` to run. To do it before you
+A server whose uploads belong to another user refuses to start, names each directory
+and prints the `chown` to run. So does a server with a
+published search index, where that or the directory above it belongs to another user:
+the next index is built there. To do it before you
 upgrade, stop the servers and run one of these. Give it the directory the volume is
 mounted on, and the tag of the new release for `TAG`.
 
@@ -60,7 +62,7 @@ Compose, with the service's name for `SERVICE`:
 docker compose stop SERVICE
 docker compose run --rm --no-deps --user 0:0 --entrypoint chown SERVICE \
   -R 10001:10001 /app/uploads
-docker compose up -d
+docker compose up -d SERVICE
 ```
 
 Kubernetes, for the example manifests and their claim `trovato-shared`:
@@ -126,16 +128,20 @@ pass their group on:
    shared volume, in the way of the section above:
 
    ```sh
-   find /shared -type d -exec chown 10001:10001 {} \; -exec chmod g+rwxs {} \;
+   find /shared -type d -exec chown 10001:10001 {} + -exec chmod g+rwxs {} +
    ```
 
    On Kubernetes that is the same Job, without the `kubectl scale`, and with this
    command:
 
    ```yaml
-   command: ["find", "/shared", "-type", "d", "-exec", "chown", "10001:10001", "{}", ";",
-             "-exec", "chmod", "g+rwxs", "{}", ";"]
+   command: ["find", "/shared", "-type", "d", "-exec", "chown", "10001:10001", "{}", "+",
+             "-exec", "chmod", "g+rwxs", "{}", "+"]
    ```
+
+   It has to succeed (`kubectl logs job/trovato-volume-owner` says why it did not).
+   Run it again when it names a directory that was deleted meanwhile, as the search
+   index's build directories are. Go on only when it reported nothing.
 
 3. Roll out the new release, one server at a time. Old and new servers now read,
    change and delete each other's files, the search index included.
