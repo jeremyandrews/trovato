@@ -750,7 +750,8 @@ impl Linked {
     }
 
     /// Run `save`, and store `extra` in the comment once it waits for the comment's
-    /// row: after it was judged, before it is written.
+    /// row: after it was judged, before it is written. An index that another test builds
+    /// concurrently waits for this transaction too, as for every open one, by its virtual id.
     async fn meanwhile<T>(&self, app: &TestApp, extra: Value, save: impl Future<Output = T>) -> T {
         let mut other = app.db.begin().await.unwrap();
         let holder: i32 = sqlx::query_scalar(
@@ -770,8 +771,9 @@ impl Linked {
         let store = async {
             loop {
                 let waits: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks held JOIN pg_locks waits \
+                     ON waits.transactionid = held.transactionid AND NOT waits.granted \
+                     WHERE held.pid = $1 AND held.granted)",
                 )
                 .bind(holder)
                 .fetch_one(&app.db)
