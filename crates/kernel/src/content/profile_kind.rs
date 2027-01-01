@@ -346,7 +346,7 @@ pub(crate) fn makes_closed_unique(
 /// the parts of its sections.
 fn file_parts(field: &serde_json::Value) -> HashSet<String> {
     fn walk(field: &serde_json::Value, at: &str, found: &mut HashSet<String>) {
-        if matches!(field["field_type"].as_str(), Some("Media" | "File")) {
+        if matches!(field_type(field).as_str(), Some("Media" | "File")) {
             found.insert(at.to_string());
         }
         let sections = field["settings"]["section_types"].as_array();
@@ -1099,6 +1099,33 @@ mod tests {
             no_links(&of(json!("TextLong")), &text),
             [("site".to_string(), false)]
         );
+    }
+
+    /// So is a picture or a file, in the field itself and in a part of its sections.
+    #[test]
+    fn a_file_is_refused_in_either_spelling() {
+        for kind in ["Media", "File"] {
+            for kind in [json!(kind), json!({ kind: null })] {
+                let whole = json!({"field_name": "photo", "field_type": kind, "settings": {}});
+                let parts = json!({"field_name": "about", "field_type": "PageBuilder",
+                    "settings": {"section_types": [{"machine_name": "top", "fields": [whole]}]}});
+                for field in [whole, parts] {
+                    let next = json!({"fields": [field]});
+                    let refused = refuse_changing_own_fields(&json!({}), &next).unwrap_err();
+                    assert!(refused.to_string().contains("picture or file"), "{refused}");
+                }
+            }
+        }
+    }
+
+    /// A field of the kernel's own is kept when a file writes its type the other way.
+    #[test]
+    fn the_kernels_field_is_the_same_in_either_spelling() {
+        let of =
+            |kind: Value| json!({"fields": [{"field_name": "notify_email", "field_type": kind}]});
+        let (short, long) = (of(json!("Boolean")), of(json!({"Boolean": null})));
+        refuse_changing_own_fields(&short, &long).unwrap();
+        refuse_changing_own_fields(&short, &of(json!("TextLong"))).unwrap_err();
     }
 
     #[test]
