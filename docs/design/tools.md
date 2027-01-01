@@ -317,6 +317,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `menu_link_create` | write | as `menu_list` (`path`: a path of the site, or a whole `http`, `https`, `mailto` or `tel` address; or `page`: the id of a page the caller may view, followed at whatever address it has; `fields`: values of the fields the site added to its links) |
 | `menu_link_update` | write | as `menu_link_create` (a field left out stays as it is; a path the link has already changes nothing without `as_written`; with `revision`, only while the link is at that revision; never a link a plugin owns) |
 | `menu_link_delete` | destructive | as `menu_list` (never a link a plugin owns) |
+| `menu_override_set` | write | as `menu_list` (the title, weight, parent and visibility of an entry a plugin put in the menu; a field left out is as the plugin says, and with none of them nothing is said of it any more) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)

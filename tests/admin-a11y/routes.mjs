@@ -77,6 +77,8 @@ const LISTED_ON = {
   // before it have none.
   '/admin/structure/menus/{menu}/{id}/edit': '/admin/structure/menus/partner_links',
   '/admin/structure/menus/{menu}/{id}/delete': '/admin/structure/menus/partner_links',
+  // The entries plugins put in the main menu.
+  '/admin/structure/menus/{menu}/override': '/admin/structure/menus/main',
   // The one item scripts/seed-translation.sh translates (BG167d). Its older
   // Italian version links its comparison with the current one.
   '/admin/content/{id}/translate/{lang}': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate',
@@ -108,7 +110,7 @@ const LISTED_ON = {
 };
 
 /** Routes that open nothing without their query: it is kept from the link. */
-const WITH_QUERY = new Set(['/admin/content/{id}/translate/{lang}/revisions/compare']);
+const WITH_QUERY = new Set(['/admin/content/{id}/translate/{lang}/revisions/compare', '/admin/structure/menus/{menu}/override']);
 
 /** Pages that link to no instance of a route, and where one is found. */
 const SOURCES = {

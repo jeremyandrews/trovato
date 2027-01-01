@@ -496,7 +496,7 @@ administrator property to open these screens.
 | `/admin/structure/types/{type}/restore`, which puts a type the site changed back as shipped | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
-| `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
+| `/admin/structure/menus` and all the routes of menus, links and entries of plugins under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |

@@ -183,6 +183,7 @@ it.
 | Template menu variables (`menus_by_name`, `menus_by_parent`, `menus_tree`) and caching | developer | `crates/kernel/src/menu/navigation.rs` | no | not taught: Ritrovo's page.html reads `main_menu` and `menus` instead |
 | Stock page.html navigation (dropdowns, mobile menu button) | user | `static/js/site-nav.js` | no (ritrovo page--front.html overrides) | not taught: Ritrovo's page.html replaces the stock navigation |
 | Plugin menus (`tap_menu`, MenuRegistry, GET and POST on one path) | developer | `crates/kernel/src/menu/registry.rs` | yes: ritrovo_forms.info.toml (tap_menu) | P2.2; P3.5 |
+| Entries of plugins in the main and account menus, renamed, moved or hidden by the site | admin | `crates/kernel/src/menu/entries.rs` | no | not taught: Ritrovo draws menus in page.html |
 | Tile label required on the server | admin | `crates/kernel/src/routes/tile_admin.rs` | no | not taught: internal (no user or developer action) |
 
 ## Templates and theming

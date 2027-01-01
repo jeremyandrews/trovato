@@ -20,6 +20,15 @@ fn own_links(sql: &str) -> String {
     crate::services::site_menu::without_seeded_links(&scoped(sql))
 }
 
+/// What the menus of a stage are drawn from ([`MenuLink::find_by_stage`]).
+#[derive(Debug, Default)]
+pub struct StageMenus {
+    /// Every link, ordered by menu name, weight and title.
+    pub links: Vec<MenuLink>,
+    /// What the site says of the entries plugins put in a menu, by the menu's name.
+    pub overrides: std::collections::BTreeMap<String, crate::menu::entries::Overrides>,
+}
+
 /// Menu link record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct MenuLink {
@@ -308,24 +317,52 @@ impl MenuLink {
     }
 
     /// Every menu link of a stage, in every menu, ordered by menu name, weight
-    /// and title: what navigation is built from, in one query.
-    pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(own_links(concat!(
+    /// and title, and what the site says of the entries of plugins: what navigation is
+    /// built from, in one query.
+    ///
+    /// Each half is ordered by itself, so that the links are read as they would be alone.
+    pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<StageMenus> {
+        /// A link, or with `overrides` a menu whose name is the link's.
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            link: MenuLink,
+            overrides: Option<serde_json::Value>,
+        }
+        let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(own_links(concat!(
             r#"
-            SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
+            (SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed,
+                    NULL::jsonb AS overrides
             FROM "#,
             links!(),
             r#" menu_link
             WHERE stage_id = $1 /*TENANT*//*SEEDED*/
+            ORDER BY menu_name ASC, weight ASC, title ASC, id ASC)
+            UNION ALL
+            (SELECT '00000000-0000-0000-0000-000000000000'::uuid, name, '', '', NULL, 0, FALSE, '', $1, 0, 0,
+                    settings->'overrides'
+            FROM menu
+            WHERE tenant_id = $2 AND name IN ('main', 'account') AND settings ? 'overrides')
             ORDER BY menu_name ASC, weight ASC, title ASC, id ASC
             "#,
         ))))
         .bind(stage_id)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(pool)
         .await
         .context("failed to fetch menu links by stage")?;
 
-        Ok(links)
+        let mut menus = StageMenus::default();
+        for Row { link, overrides } in rows {
+            match overrides {
+                None => menus.links.push(link),
+                Some(overrides) => {
+                    let overrides = crate::menu::entries::stored(&overrides);
+                    menus.overrides.insert(link.menu_name, overrides);
+                }
+            }
+        }
+        Ok(menus)
     }
 
     /// [`Self::find_by_stage`], and which of them lead to `page`: those written with

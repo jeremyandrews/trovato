@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::menu::entries::{self, EntryOverride};
 use crate::tenant_scope::write_tenant;
 
 /// The menus every site has, by name and label: offered whether or not the
@@ -301,6 +302,62 @@ impl Menu {
         Ok(Relabelled::Done(wanted))
     }
 
+    /// Store what here says of the entry a plugin put at `path` in the menu `name`, or with
+    /// nothing said take away what was. The rest of the menu stays as it is.
+    ///
+    /// `refused` is asked with the menu as it is under its lock, which two changes of its
+    /// entries take in turn: what it answers is why nothing is stored. A standard menu
+    /// without a record is given one.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be written.
+    pub async fn override_entry<P>(
+        pool: &PgPool,
+        name: &str,
+        path: &str,
+        over: &EntryOverride,
+        refused: impl FnOnce(&Self) -> Vec<P>,
+    ) -> Result<Overridden<P>> {
+        if !over.is_empty()
+            && let Some((_, label)) = STANDARD_MENUS.iter().find(|(menu, _)| *menu == name)
+        {
+            Self::named(name, label).insert(pool).await?;
+        }
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let stored: Option<Self> = sqlx::query_as(
+            "SELECT name, label, description, max_depth, link_types, settings FROM menu \
+             WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
+        )
+        .bind(write_tenant())
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock a menu")?;
+        let Some(mut menu) = stored else {
+            // Nothing is said of the entries of a menu without a record.
+            return Ok(if over.is_empty() && is_standard(name) {
+                Overridden::Done
+            } else {
+                Overridden::NoMenu
+            });
+        };
+        let problems = refused(&menu);
+        if !problems.is_empty() {
+            return Ok(Overridden::Refused(problems));
+        }
+        entries::put_in(&mut menu.settings, path, over).context("failed to write an override")?;
+        sqlx::query("UPDATE menu SET settings = $3 WHERE tenant_id = $1 AND name = $2")
+            .bind(write_tenant())
+            .bind(name)
+            .bind(&menu.settings)
+            .execute(&mut *tx)
+            .await
+            .context("failed to store an override")?;
+        tx.commit().await.context("failed to commit a menu")?;
+        Ok(Overridden::Done)
+    }
+
     /// Delete the record of the menu `name` of here, its links or not.
     ///
     /// # Errors
@@ -355,6 +412,17 @@ pub enum Relabelled {
     Done(i32),
     /// Nothing is changed: its links have this many levels, more than were asked for.
     TooShallow(i32),
+    /// There is no such menu.
+    NoMenu,
+}
+
+/// What [`Menu::override_entry`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overridden<P> {
+    /// It is stored.
+    Done,
+    /// Nothing is changed, for these reasons.
+    Refused(Vec<P>),
     /// There is no such menu.
     NoMenu,
 }

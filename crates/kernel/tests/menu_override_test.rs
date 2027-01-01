@@ -399,7 +399,8 @@ fn an_entry_of_the_account_links_is_renamed_moved_and_hidden() {
     });
 }
 
-/// The tile that shows the main menu of a site without links draws the same entries.
+/// The tile that shows the main menu as the navigation bar draws the same entries, on a site
+/// without links.
 #[test]
 fn the_tile_of_the_main_menu_draws_the_overrides() {
     on_site(async {
@@ -410,7 +411,7 @@ fn the_tile_of_the_main_menu_draws_the_overrides() {
                 label: "Main menu".to_string(),
                 region: Some("navigation".to_string()),
                 tile_type: Some("menu".to_string()),
-                config: Some(json!({ "menu_name": "main" })),
+                config: Some(json!({ "menu_name": "main", "display": "main_nav" })),
                 visibility: Some(json!({})),
                 weight: Some(0),
                 status: Some(1),

@@ -9,8 +9,10 @@
 //!
 //! Plugin-registered navigation (`tap_menu`) is not rows at all: it lives in
 //! the in-memory [`MenuRegistry`](crate::menu::MenuRegistry), rebuilt from the
-//! plugins at startup. It is listed read-only, attributed to its plugin, with
-//! no edit or delete affordance. A link that some plugin inserted
+//! plugins at startup. The list of all of it is read-only. A menu's page lists the
+//! entries that are in that menu, and what the site says of one, another title, place
+//! or weight or that it is hidden, is kept in the menu's record
+//! ([`crate::menu::entries`]). A link that some plugin inserted
 //! and stamped with its own name is treated the same way: shown, labelled, not
 //! editable here. `core` is what this form writes and what it will edit.
 //!
@@ -39,11 +41,11 @@ use crate::content::submission::{
     PostedForm, build_item_fields_with_kinds, permitted_text_formats,
 };
 use crate::form::{FormElement, FormState, ValidationError};
+use crate::i18n::UiMessage;
+use crate::menu::entries::{self, Entry, EntryOverride, MainHasEntries, Shown};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, Menu, MenuLink, User};
-use crate::plugin::site_plugins::{self, SitePolicy};
 use crate::services::menu_edit::{self, CORE_PLUGIN, FoundPage, LinkFields, MenuError, MenuFields};
-use crate::services::people::site;
 use crate::services::site_menu::permission_here;
 use crate::services::tile_edit::Problem;
 use crate::services::type_admin;
@@ -51,7 +53,8 @@ use crate::state::AppState;
 use crate::tap::UserContext;
 use crate::tools::ToolError;
 use crate::tools::menu_ops::{
-    MENU_CREATE, MENU_DELETE, MENU_LINK_CREATE, MENU_LINK_DELETE, MENU_LINK_UPDATE, MENU_UPDATE,
+    MENU_CREATE, MENU_DELETE, MENU_LINK_CREATE, MENU_LINK_DELETE, MENU_LINK_UPDATE,
+    MENU_OVERRIDE_SET, MENU_UPDATE,
 };
 
 use super::admin_form;
@@ -75,6 +78,9 @@ const LINK_FORM_ID: &str = "menu_link_form";
 
 /// The id of the form that confirms a link's deletion.
 const DELETE_FORM_ID: &str = "menu_link_delete_form";
+
+/// The id of the form that says how an entry of a plugin looks.
+const OVERRIDE_FORM_ID: &str = "menu_override_form";
 
 /// The menu listing's sortable columns. The list is sorted in memory, so the
 /// second value is only the key's name.
@@ -277,6 +283,8 @@ struct PluginEntry {
     plugin: String,
     parent: Option<String>,
     weight: i32,
+    /// The menu on whose page it can be changed.
+    menu: Option<&'static str>,
 }
 
 // =============================================================================
@@ -415,15 +423,14 @@ async fn links_to_hang_under(
 /// a form. On a site's own host, only the entries of the plugins the site runs, without those the operator
 /// assigned to it, which no site role is shown (`plugin::site_plugins`).
 fn plugin_entries(state: &AppState) -> Vec<PluginEntry> {
-    let mut entries: Vec<PluginEntry> = state
-        .menu_registry()
+    let (registry, main) = (state.menu_registry(), MainHasEntries::on(state));
+    let mut entries: Vec<PluginEntry> = registry
         .by_path()
-        .filter(|menu| {
-            site().is_none()
-                || (site_plugins::active_here(&menu.plugin)
-                    && site_plugins::policy_of(&menu.plugin) != SitePolicy::OperatorAssigned)
-        })
+        .filter(|menu| entries::named_here(&menu.plugin))
         .map(|menu| PluginEntry {
+            menu: [entries::MAIN, entries::ACCOUNT]
+                .into_iter()
+                .find(|name| entries::offered_at(registry, name, main, &menu.path).is_some()),
             path: menu.path.clone(),
             title: menu.title.clone(),
             plugin: menu.plugin.clone(),
@@ -1078,8 +1085,441 @@ async fn show_menu(
     context.insert("menu", &menu);
     context.insert("rows", &rows);
     context.insert("path", &action);
+    let overrides = entries::overrides_in(&menu.settings);
+    let (registry, main) = (state.menu_registry(), MainHasEntries::on(&state));
+    let listed = entries::entries_of(registry, &menu.name, main, &overrides);
+    context.insert("entries", &entry_rows(&menu.name, &listed));
+    let unused: Vec<UnusedRow<'_>> = entries::unused(registry, &menu.name, main, &overrides)
+        .into_iter()
+        .map(|(path, says)| UnusedRow {
+            path,
+            href: override_address(&menu.name, path),
+            hides: says.shown == Some(false),
+            says,
+        })
+        .collect();
+    context.insert("unused", &unused);
+    context.insert(
+        "links_instead",
+        &(menu.name == entries::MAIN && !links.is_empty()),
+    );
 
     render_admin_template(&state, &viewer, "admin/menu-links.html", context).await
+}
+
+// ---------------------------------------------------------------------------
+// Entries of plugins
+// ---------------------------------------------------------------------------
+
+/// One entry a plugin put in the menu, on the menu's page. What the site changed stands
+/// beside what the plugin says.
+#[derive(Debug, Serialize)]
+struct EntryRow<'a> {
+    path: &'a str,
+    title: &'a str,
+    /// The plugin's title, when the site gave it another.
+    plugin_title: Option<&'a str>,
+    /// The title of the entry it is under, `None` at the top level.
+    parent: Option<&'a str>,
+    /// Where the plugin has it, when the site moved it: `""` for the top level.
+    plugin_parent: Option<&'a str>,
+    weight: i32,
+    /// The plugin's weight, when the site gave it another.
+    plugin_weight: Option<i32>,
+    /// `yes`, `no`, or `above` when an entry above it is not drawn.
+    shown: &'static str,
+    plugin: &'a str,
+    depth: usize,
+    /// Where it is changed.
+    href: String,
+}
+
+/// An override of an entry the menu does not have here.
+#[derive(Debug, Serialize)]
+struct UnusedRow<'a> {
+    path: &'a str,
+    says: &'a EntryOverride,
+    hides: bool,
+    href: String,
+}
+
+/// Where the form is that changes the entry at `path` of `menu`. The path is in the query,
+/// since it has slashes of its own.
+fn override_address(menu: &str, path: &str) -> String {
+    format!("{BASE}/{menu}/override?path={}", urlencoding::encode(path))
+}
+
+/// The title the entry at `path` has on the screens: its own, or its path when it is not
+/// listed.
+fn entry_title<'a>(entries: &'a [Entry<'_>], path: &'a str) -> &'a str {
+    entries
+        .iter()
+        .find(|entry| entry.plugin_says.path == path)
+        .map_or(path, |entry| entry.title.as_str())
+}
+
+/// Where the plugin of `entry` has it, as the title of the entry above or `None` at the top of
+/// the menu.
+fn plugins_place<'a>(
+    entries: &'a [Entry<'_>],
+    menu: &str,
+    entry: &'a Entry<'_>,
+) -> Option<&'a str> {
+    entry
+        .plugin_says
+        .parent
+        .as_deref()
+        .filter(|parent| !entries::is_top(menu, parent))
+        .map(|parent| entry_title(entries, parent))
+}
+
+fn entry_rows<'a>(menu: &str, entries: &'a [Entry<'_>]) -> Vec<EntryRow<'a>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let plugin_says = entry.plugin_says;
+            let place = plugins_place(entries, menu, entry);
+            let parent = entry
+                .parent
+                .as_deref()
+                .map(|parent| entry_title(entries, parent));
+            EntryRow {
+                path: &plugin_says.path,
+                title: &entry.title,
+                plugin_title: Some(plugin_says.title.as_str())
+                    .filter(|title| *title != entry.title),
+                parent,
+                plugin_parent: (parent != place).then(|| place.unwrap_or_default()),
+                weight: entry.weight,
+                plugin_weight: Some(plugin_says.weight).filter(|weight| *weight != entry.weight),
+                shown: match entry.shown {
+                    Shown::Yes => "yes",
+                    Shown::No => "no",
+                    Shown::HiddenAbove => "above",
+                },
+                plugin: &plugin_says.plugin,
+                depth: entry.depth,
+                href: override_address(menu, &plugin_says.path),
+            }
+        })
+        .collect()
+}
+
+/// What the form of an entry shows in its fields: what the site says, or what was typed.
+#[derive(Debug, Clone, Default)]
+struct OverrideValues {
+    title: String,
+    /// A path, [`AT_THE_TOP`], or empty for the plugin's place.
+    parent: String,
+    weight: String,
+    hidden: bool,
+}
+
+/// What the select posts for the top level of the menu. No path of an entry is like it.
+const AT_THE_TOP: &str = "top";
+
+/// What the choice of whether the entry is shown posts to hide it.
+const HIDE: &str = "no";
+
+/// The button that takes the override away.
+const RESET: &str = "reset";
+
+impl OverrideValues {
+    fn of(says: &EntryOverride) -> Self {
+        Self {
+            title: says.title.clone().unwrap_or_default(),
+            parent: match says.parent.as_deref() {
+                None => String::new(),
+                Some("") => AT_THE_TOP.to_string(),
+                Some(parent) => parent.to_string(),
+            },
+            weight: says
+                .weight
+                .map(|weight| weight.to_string())
+                .unwrap_or_default(),
+            hidden: says.shown == Some(false),
+        }
+    }
+
+    fn posted(posted: &PostedForm) -> Self {
+        let value = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            title: value("title"),
+            parent: value("parent"),
+            weight: value("weight"),
+            hidden: posted.get("shown") == Some(HIDE),
+        }
+    }
+
+    /// What they say, and what is wrong with the weight when it is no number.
+    fn says(&self) -> (EntryOverride, Option<Problem>) {
+        let weight = self.weight.trim();
+        let weight = (!weight.is_empty()).then(|| weight.parse::<i32>());
+        let says = EntryOverride {
+            title: Some(self.title.trim().to_string()).filter(|title| !title.is_empty()),
+            weight: weight.clone().and_then(Result::ok),
+            parent: match self.parent.trim() {
+                "" => None,
+                AT_THE_TOP => Some(String::new()),
+                parent => Some(parent.to_string()),
+            },
+            shown: self.hidden.then_some(false),
+        };
+        let no_number = matches!(weight, Some(Err(_))).then(|| Problem {
+            field: "weight",
+            message: UiMessage::new("Weight must be a whole number."),
+        });
+        (says, no_number)
+    }
+}
+
+/// The controls of the entry `editing` of `menu`: a field left blank is as the plugin says.
+fn override_fields(
+    text: &super::admin_nav::AdminText,
+    menu: &Menu,
+    entries: &[Entry<'_>],
+    editing: &Entry<'_>,
+    values: &OverrideValues,
+    settings: String,
+) -> [(&'static str, FormElement); 4] {
+    let says = |what: &str| text.plain("As the plugin says ({value})", &[("value", what)]);
+    let top = text.plain("Top level", &[]);
+    let place = plugins_place(entries, &menu.name, editing).unwrap_or(&top);
+    let mut parents = vec![
+        (String::new(), says(place)),
+        (AT_THE_TOP.to_string(), top.clone()),
+    ];
+    // Not the entry itself, nor what is under it, which follows it.
+    let mut inside = None;
+    for entry in entries {
+        if inside.is_some_and(|depth| entry.depth > depth) {
+            continue;
+        }
+        inside = (entry.plugin_says.path == editing.plugin_says.path).then_some(entry.depth);
+        if inside.is_none() {
+            parents.push((
+                entry.plugin_says.path.clone(),
+                format!("{}{}", "— ".repeat(entry.depth), entry.title),
+            ));
+        }
+    }
+    // What is stored stays stored, though it counts for nothing now.
+    if let Some(stored) = editing.says.parent.as_deref()
+        && !stored.is_empty()
+        && !parents.iter().any(|(path, _)| path == stored)
+    {
+        parents.push((
+            stored.to_string(),
+            text.plain("{path} (not used now)", &[("path", stored)]),
+        ));
+    }
+    let weight = editing.plugin_says.weight.to_string();
+    [
+        (
+            "title",
+            FormElement::textfield()
+                .title("Title")
+                .description(text.plain(
+                    "Blank is what the plugin says: {title}. A title typed here is the same in \
+                     every language.",
+                    &[("title", &editing.plugin_says.title)],
+                ))
+                .default_value(values.title.clone())
+                .attribute("maxlength", entries::TITLE_MAX.to_string())
+                .weight(0),
+        ),
+        (
+            "parent",
+            FormElement::select(parents)
+                .data_options()
+                .placeholder("")
+                .title("Under")
+                .description(
+                    "The entry of this menu it is under. Itself and what is under it are not \
+                     offered.",
+                )
+                .default_value(values.parent.clone())
+                .suffix(settings)
+                .weight(1),
+        ),
+        (
+            "weight",
+            FormElement::input("number")
+                .title("Weight")
+                .description(text.plain(
+                    "Its place among the entries beside it: a lower weight comes first. Blank is \
+                     what the plugin says: {weight}.",
+                    &[("weight", &weight)],
+                ))
+                .default_value(values.weight.clone())
+                .attribute("step", "1")
+                .weight(2),
+        ),
+        (
+            "shown",
+            FormElement::select(vec![
+                (String::new(), says(&text.plain("Shown", &[]))),
+                (HIDE.to_string(), text.plain("Hidden", &[])),
+            ])
+            .data_options()
+            .placeholder("")
+            .title("Show in the menu")
+            .description(
+                "Hidden, what is under it is not shown either. The page it leads to stays as it \
+                 is, and so does who may open it.",
+            )
+            .default_value(if values.hidden { HIDE } else { "" })
+            .weight(3),
+        ),
+    ]
+}
+
+/// The form of the entry at `path` of `menu`. For an entry the menu does not have here, what
+/// is stored of it and the button that takes it away.
+async fn render_override_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    menu: &Menu,
+    path: &str,
+    values: Option<&OverrideValues>,
+    errors: &[ValidationError],
+) -> Response {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, BASE).await;
+    let overrides = entries::overrides_in(&menu.settings);
+    let (registry, main) = (state.menu_registry(), MainHasEntries::on(state));
+    let listed = entries::entries_of(registry, &menu.name, main, &overrides);
+    let editing = listed.iter().find(|entry| entry.plugin_says.path == path);
+    let stored = overrides.get(path);
+    if editing.is_none() && stored.is_none() {
+        return render_not_found();
+    }
+    let action = override_address(&menu.name, path);
+    let cancel = cancel_link(state, user, &format!("{BASE}/{}", menu.name)).await;
+    let mut form = crate::form::Form::new(OVERRIDE_FORM_ID).action(&action);
+    if let Some(editing) = editing {
+        let values = values
+            .cloned()
+            .unwrap_or_else(|| OverrideValues::of(&editing.says));
+        let settings = settings_link(state, user, menu).await;
+        for (name, field) in override_fields(&text, menu, &listed, editing, &values, settings) {
+            form = form.element(name, field);
+        }
+        let reset = stored.map_or_else(String::new, |_| {
+            format!(
+                r#"<button type="submit" name="{RESET}" value="1" formnovalidate class="button button--secondary">{}</button>"#,
+                text.html("Use what the plugin says", &[])
+            )
+        });
+        form = form.element(
+            "op",
+            FormElement::submit("Save")
+                .suffix(format!("{reset}{cancel}"))
+                .weight(10),
+        );
+    } else {
+        form = form.element(
+            RESET,
+            FormElement::submit("Remove")
+                .attribute("class", "button--danger")
+                .suffix(cancel)
+                .weight(10),
+        );
+    }
+    let form_html = match admin_form::render_in(state, session, &viewer, &text, form, errors).await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("menu", menu);
+    context.insert("entry", path);
+    context.insert("title", &editing.map(|entry| entry.title.as_str()));
+    context.insert(
+        "plugin",
+        &editing.map(|entry| entry.plugin_says.plugin.as_str()),
+    );
+    context.insert("says", &stored);
+    context.insert(
+        "hides",
+        &stored.is_some_and(|says| says.shown == Some(false)),
+    );
+    context.insert("form", &form_html);
+    context.insert("path", &format!("{BASE}/{}/override", menu.name));
+    render_admin_template(state, &viewer, "admin/menu-override.html", context).await
+}
+
+/// The form that says how an entry of a plugin looks.
+///
+/// GET /admin/structure/menus/{menu}/override?path=
+async fn override_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let (user, menu) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let path = params.get("path").map(String::as_str).unwrap_or_default();
+    render_override_form(&state, &session, &user, &menu, path, None, &[]).await
+}
+
+/// Say how an entry of a plugin looks, or take back what was said.
+///
+/// POST /admin/structure/menus/{menu}/override?path=
+async fn override_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    const FIELDS: [&str; 4] = ["title", "parent", "weight", "shown"];
+    let (user, menu) = match require_stored_menu(&state, &session, &name).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let path = params.get("path").map(String::as_str).unwrap_or_default();
+    let posted = PostedForm(pairs);
+    let values = OverrideValues::posted(&posted);
+    let (says, no_number) = if posted.get(RESET).is_some() {
+        (EntryOverride::default(), None)
+    } else {
+        values.says()
+    };
+    let mut problems = match menu_edit::override_problems(&state, &menu, path, &says) {
+        Ok(problems) => problems,
+        Err(MenuError::Invalid(problems)) => problems,
+        Err(_) => return render_not_found(),
+    };
+    problems.extend(no_number);
+    let again = async |errors: &[ValidationError]| {
+        render_override_form(&state, &session, &user, &menu, path, Some(&values), errors).await
+    };
+    let errors = in_order(as_errors(&state, &user, problems).await, &FIELDS);
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, OVERRIDE_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return again(&errors).await,
+            Err(Err(response)) => return response,
+        };
+    let mut input = serde_json::json!(says);
+    input["menu_name"] = serde_json::json!(name);
+    input["path"] = serde_json::json!(path);
+    match web_tool::run(&state, user.id, MENU_OVERRIDE_SET, input).await {
+        Ok(_) => {
+            admin_form::submitted(&state, &user, &form_state, &posted).await;
+            Redirect::to(&format!("{BASE}/{name}")).into_response()
+        }
+        // Another change came after the check.
+        Err(error) => match unsaved(&error, "Failed to save the entry.") {
+            Ok(errors) => again(&errors).await,
+            Err(response) => response,
+        },
+    }
 }
 
 /// The Cancel link beside a form's button, back to `href`, in the viewer's
@@ -1981,6 +2421,10 @@ pub fn router() -> Router<AppState> {
             get(add_link_form).post(add_link_submit.erased()),
         )
         .route("/admin/structure/menus/{menu}/pages", get(suggest_pages))
+        .route(
+            "/admin/structure/menus/{menu}/override",
+            get(override_form).post(override_submit.erased()),
+        )
         .route(
             "/admin/structure/menus/{menu}/{id}/edit",
             get(edit_link_form).post(edit_link_submit.erased()),

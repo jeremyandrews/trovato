@@ -4,7 +4,8 @@
 //!
 //! # The cache
 //!
-//! Every menu link of a stage is read in one query, every path's alias
+//! Every menu link of a stage is read in one query, which also reads what the site says of
+//! the entries of plugins ([`super::entries`]), every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
 //! with a TTL, keyed by site (in `host` mode), stage and language, so a warm render costs no menu,
@@ -29,8 +30,10 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::MenuDefinition;
+use super::entries::{MainHasEntries, Overrides, Placed};
 use crate::metrics::CacheName;
 use crate::models::MenuLink;
+use crate::models::menu_link::StageMenus;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -109,7 +112,7 @@ fn config_menus_cache() -> ConfigMenusCache {
 }
 
 /// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, one
-/// for each link and each alias it holds, and [`DOCS_PAGE_WEIGHT`] for each
+/// for each link, each alias and each override of an entry it holds, and [`DOCS_PAGE_WEIGHT`] for each
 /// page [`ConfigMenus::docs_pages`] may come to hold: it is filled after the
 /// entry is weighed.
 fn config_menus_weight(menus: &ConfigMenus) -> u32 {
@@ -117,6 +120,7 @@ fn config_menus_weight(menus: &ConfigMenus) -> u32 {
         .links
         .len()
         .saturating_add(menus.sources.len())
+        .saturating_add(menus.overrides.values().map(BTreeMap::len).sum())
         .saturating_add(menus.top_level("docs").count() * DOCS_PAGE_WEIGHT);
     u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))
 }
@@ -175,6 +179,8 @@ pub struct ConfigMenus {
     links: Vec<CachedLink>,
     /// What each link path that is an alias stands for.
     sources: HashMap<String, String>,
+    /// What the site says of the entries plugins put in its menus, by menu.
+    overrides: BTreeMap<String, Overrides>,
     /// The pages the top level of the `docs` menu leads to, by the link's path
     /// as drawn: read when a page first draws them ([`super::docs::cards`])
     /// and dropped with the menus.
@@ -289,7 +295,7 @@ async fn load_config_menus(
     stage: Uuid,
     language: &str,
 ) -> anyhow::Result<ConfigMenus> {
-    let links = MenuLink::find_by_stage(state.db(), stage).await?;
+    let StageMenus { links, overrides } = MenuLink::find_by_stage(state.db(), stage).await?;
 
     // One alias lookup for both uses: the viewer filter asks what a path
     // without its query stands for, localization what the path as written does.
@@ -319,6 +325,7 @@ async fn load_config_menus(
             .map(|(link, follow_path)| CachedLink { link, follow_path })
             .collect(),
         sources,
+        overrides,
         docs_pages: tokio::sync::OnceCell::new(),
     })
 }
@@ -697,7 +704,7 @@ fn config_trees(
         .collect()
 }
 
-/// Plugin entries this viewer may see as trees: the root entries, and the
+/// The `placed` plugin entries this viewer may see as trees: the root entries, and the
 /// entries under every parent path, keyed by that path.
 ///
 /// An entry's own children hang under it, so `/user`'s list carries the
@@ -708,12 +715,11 @@ fn config_trees(
 /// that language ([`path_in_language`]). The registered path stays the key, so
 /// `menus_by_parent` is looked up the same way in every language.
 fn plugin_trees(
-    state: &AppState,
+    placed: &Placed<'_>,
     viewer: &UserContext,
     requested: &RequestedPage<'_>,
 ) -> (Vec<MenuTreeLink>, BTreeMap<String, Vec<MenuTreeLink>>) {
-    let registry = state.menu_registry();
-    let parents: Vec<String> = registry.parent_paths().map(str::to_string).collect();
+    let parents: Vec<String> = placed.parents().into_iter().map(str::to_string).collect();
     let in_language = |path: String| -> String {
         if !requested.prefixed {
             return path;
@@ -726,14 +732,14 @@ fn plugin_trees(
         title: entry.title,
         path: in_language(entry.path),
     };
-    let mut nodes: Vec<TreeNode> = registry
-        .root_entries_for(viewer)
+    let mut nodes: Vec<TreeNode> = placed
+        .roots_for(viewer)
         .into_iter()
         .map(|entry| node(None, entry))
         .collect();
     for parent in &parents {
         nodes.extend(
-            registry
+            placed
                 .children_for(parent, viewer)
                 .into_iter()
                 .map(|entry| node(Some(parent), entry)),
@@ -807,9 +813,20 @@ pub async fn site_menus(
         &known_languages,
         !languages.prefix(language).is_empty(),
     );
-    let (mut menus_tree, menus_by_parent) = plugin_trees(state, viewer, &requested);
-    let mut menus = state.menu_registry().root_menus_for(viewer);
-    if state.runtime().tenant_resolution == crate::middleware::TenantResolution::Host {
+    let main = MainHasEntries::on(state);
+    let overrides = config.overrides.iter();
+    let placed = Placed::new(
+        state.menu_registry(),
+        main,
+        overrides.map(|(menu, overrides)| (menu.as_str(), overrides)),
+    );
+    let (mut menus_tree, menus_by_parent) = plugin_trees(&placed, viewer, &requested);
+    let mut menus: Vec<MenuDefinition> = placed
+        .roots_for(viewer)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    if !main.0 {
         menus.clear();
         menus_tree.clear();
     }
