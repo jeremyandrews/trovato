@@ -15,8 +15,9 @@
 # only names of modes `npm test` runs, and both of the standing ones among them
 # (STANDING_MODES in the rule, the one place that names them): many specs run in
 # `light` alone. Anything else, `all`, an answer nobody can read or a rule whose
-# standing modes cannot be read, is every mode. Exits 1 when `npm test` names
-# none.
+# standing modes cannot be read, is every mode. So is `none`, the answer that
+# skips the checks: from a job that succeeded it skips this one too, so here it
+# comes only from a job that then failed. Exits 1 when `npm test` names none.
 #
 # There are two parts, for two modes as for four. That keeps each under 20
 # minutes on a slow runner (docs/admin/accessibility.md), and two modes in one
