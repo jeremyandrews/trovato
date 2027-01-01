@@ -23,8 +23,8 @@ use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app};
 use profiles::{
     HEAL, PASSWORD, SHIPPED, admin, change, forget, forget_heard, heard_naming, input, menu_with,
-    nothing_left, on, one_profile, owner, person, profile_type, profiles, remove_site, save_at,
-    unhealed,
+    nothing_left, on, one_profile, open_form, owner, person, profile_type, profiles, remove_site,
+    save_at, unhealed,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -225,6 +225,7 @@ fn an_import_makes_the_profile_and_its_delete_removes_it() {
         import(line, false).await.expect("import it again");
         assert_eq!(one_profile(&app.db, id, "a second import").await, profile);
 
+        open_form(app, id).await;
         let delete = json!({ "type": "delete", "kind": "user", "id": id }).to_string();
         import(delete, false).await.expect("delete the account");
         nothing_left(&app.db, id, profile).await;
@@ -1281,8 +1282,12 @@ where
         let released = app.state.users().release_preview(id).await.unwrap();
         assert_eq!(released.unwrap().items, 1, "{turn}: the post alone");
 
+        open_form(app, id).await;
+        let others = open_form(app, editor).await;
         delete(app, id).await;
         nothing_left(&app.db, id, profile).await;
+        let theirs = app.state.forms().load_state(&others).await.unwrap();
+        assert!(theirs.is_some(), "{turn}: the form of somebody else");
         let links: Vec<String> = sqlx::query_scalar(
             "SELECT COALESCE(fields->>'_path', fields->'link'->>'uri') FROM item \
              WHERE kind = 7 AND menu_name = $1",
@@ -1317,6 +1322,31 @@ fn deleting_everything_deletes_the_profile() {
             delete(app, id).await;
         })
         .await;
+    });
+}
+
+/// The cleanup of old forms holds some of the account's while it is deleted: the deletion
+/// does not wait for it, as the two would then wait for each other's.
+#[test]
+fn deleting_an_account_does_not_wait_for_the_cleanup_of_forms() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_forms").await;
+        let (held, free) = (open_form(app, id).await, open_form(app, id).await);
+        let mut cleanup = app.db.begin().await.unwrap();
+        sqlx::query("DELETE FROM form_state_cache WHERE form_build_id = $1")
+            .bind(&held)
+            .execute(&mut *cleanup)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), delete(app, id))
+            .await
+            .expect("the deletion waits for nobody");
+        cleanup.commit().await.unwrap();
+        for form in [held, free] {
+            let left = app.state.forms().load_state(&form).await.unwrap();
+            assert!(left.is_none());
+        }
     });
 }
 
@@ -1875,7 +1905,8 @@ fn a_filters_options_hold_no_hidden_field_of_a_profile() {
         let tag = Uuid::now_v7();
         for account in [id, other] {
             let profile = one_profile(&app.db, account, "the account").await;
-            let fields = json!({ "digest_frequency": mark, "topics": [tag] });
+            // In fields every profile has: what is under another name is nobody's to see.
+            let fields = json!({ "digest_frequency": mark, "notify_push": [tag] });
             set_fields(&app.db, profile, fields.clone()).await;
             common::translate(&app.db, profile, "it", "Profilo", fields).await;
         }
@@ -1903,10 +1934,10 @@ fn a_filters_options_hold_no_hidden_field_of_a_profile() {
                     .unwrap();
                 let tags = gather
                     .fetch_faceted_reachable_tag_ids(
-                        "fields.topics",
+                        "fields.notify_push",
                         "",
                         &[],
-                        "fields.topics",
+                        "fields.notify_push",
                         &Default::default(),
                         &access,
                     )

@@ -78,6 +78,7 @@ pub fn to_mcp_error(error: &ToolError) -> McpError {
         ToolError::ProposalRequired => {
             McpError::invalid_request("a person must apply this change".to_string(), None)
         }
+        ToolError::Unavailable { message } => McpError::internal_error(message.clone(), None),
         ToolError::Internal => McpError::internal_error("internal error".to_string(), None),
     }
 }

@@ -70,6 +70,10 @@ BEGIN
         VALUES (replace(u::text,'-',''),'test','club',u::text) ON CONFLICT DO NOTHING;
         INSERT INTO security_audit_log (id,user_id,actor_id,kind,ip_address)
         VALUES (u,u,u,'test.audit','203.0.113.47') ON CONFLICT DO NOTHING;
+        INSERT INTO form_state_cache (form_build_id,form_id,state,created,updated)
+        VALUES (u::text,'user_profile_form',
+                jsonb_build_object('form_id','user_profile_form','form_build_id',u,'values','{}'::jsonb,'user_id',u),
+                extract(epoch FROM now())::bigint,extract(epoch FROM now())::bigint);
         INSERT INTO group_relationship(id,group_id,kind,target_type,target_id,owner_id,created)
         VALUES (u,shared_item,'member','user',u,u,1);
     END LOOP;

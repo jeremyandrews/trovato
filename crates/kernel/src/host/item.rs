@@ -810,6 +810,9 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(search) = services.search_service() else {
                         return host_errors::ERR_ITEM_SERVICE_UNAVAILABLE;
                     };
+                    if search.has_too_many_words(&input.query).await {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    }
                     let stages = caller.data().request.read_stages().to_vec();
                     let limit = input.limit.unwrap_or(10).clamp(1, MAX_SEARCH_ITEMS_LIMIT);
                     let offset = input.offset.unwrap_or(0).max(0);
@@ -930,7 +933,9 @@ fn translation_error_code(e: &anyhow::Error) -> i32 {
             | TranslationRefused::OwnLanguage
             | TranslationRefused::Title
             | TranslationRefused::LongTitle
-            | TranslationRefused::Fields,
+            | TranslationRefused::Fields
+            | TranslationRefused::UnstorableTitle
+            | TranslationRefused::UnstorableFields,
         ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),
     }

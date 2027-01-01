@@ -1151,9 +1151,12 @@ fn a_network_wide_gather_shows_no_added_field() {
                 .expect("a comment");
             words.push((ours, format!("oslo{}", suffix())));
         }
+        let asked = json!({ "field": "search_vector", "operator": "full_text_search",
+                            "value": words[2].0 });
         let gathers: Vec<(String, Value)> = vec![
             ("listed".to_string(), json!({})),
             ("of any type".to_string(), json!({ "item_type": null })),
+            ("searched".to_string(), json!({ "filters": [asked] })),
         ]
         .into_iter()
         .chain(["mood", "place"].into_iter().flat_map(|field| {
@@ -1221,7 +1224,7 @@ fn a_network_wide_gather_shows_no_added_field() {
                 told[1].1 > 0,
                 "{what}: an administrator is given the rows: {told:?}"
             );
-            if ["filtered", "joined", "exists"]
+            if ["searched", "filtered", "joined", "exists"]
                 .iter()
                 .any(|w| what.ends_with(w))
             {

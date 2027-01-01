@@ -950,9 +950,9 @@ needs it.
   view, with the `menu` rows (their `max_depth` and code link overrides) and
   the stage overlay joined in the same statement; one for the aliases of the
   targets and paths, which is skipped when no link has one, as today; and, for
-  a language other than the default, one for the translations, reading the
-  link items' own translations and the targets' translated titles in one
-  statement. **Today**: `performance_counts/` records one cold menu
+  a language other than the default, one for the targets' translated titles and who may
+  see them. The link items' own translations come with the links, in the first.
+  **Today**: `performance_counts/` records one cold menu
   statement (`select:menu_link:17337ab4`) because its seed has no links, two
   with links, three in another language. **After**: the same, one, two and
   three. Warm pages run **0** menu statements, as today. Per viewer filtering
@@ -1662,8 +1662,8 @@ store), BG11u (stages for non content kinds).
    the first page. The rows' items follow by primary key, then the files a
    grid pictures or the authors a table names. Search's own statements ask
    for content by kind, so the vector of kind 5 changes no search result. Its
-   postings are in `idx_item_listed_search` too, which keeps every kind but
-   translations, so a public search for a word many media hold reads their
+   postings are in `idx_item_words` too, which keeps every kind but
+   translations and comments, so a public search for a word many media hold reads their
    postings before its kind test drops them; BG15i, which first reads the
    words, weighs that against the statements that list every kind.
    Scope: `GET /admin/content/media` and `GET /media`; `/admin/media` 301;
@@ -2192,6 +2192,8 @@ store), BG11u (stages for non content kinds).
       statement. Tests: `menu_override_test`, `menu_override_sites_test` and
       `menu_admin_statements_test`. An entry its plugin keeps out of menus is not put in one.
     - The weight of a link is edited on its form, and not in the list.
+    - Links are translated on the one screen of every kind, and every menu is drawn in the
+      language of the page ([menus.md](menus.md#languages)). Tests: `menu_translation_test`.
 
 ### Aliases and redirects
 

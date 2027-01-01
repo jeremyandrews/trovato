@@ -16,6 +16,7 @@ pub mod field_index;
 pub mod field_sql;
 mod gather_service;
 mod handlers;
+pub(crate) mod item_links;
 pub mod joinable;
 #[doc(hidden)]
 pub mod lean_spec;
@@ -72,4 +73,22 @@ pub use types::{
 #[inline(never)]
 pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
     Box::pin(make())
+}
+
+/// The time a statement of a site's gather may take; a search's may take as long.
+pub(crate) const SITE_STATEMENT_TIMEOUT: &str = "10s";
+
+/// The words a full text filter's `value` asks for, each on its own: letters and digits,
+/// whatever stands between them.
+fn full_text_words(value: &str) -> Vec<&str> {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// [`full_text_words`] as `to_tsquery` text that asks for all of them; `None` with none.
+fn full_text_query(value: &str) -> Option<String> {
+    let words = full_text_words(value);
+    (!words.is_empty()).then(|| words.join(" & "))
 }

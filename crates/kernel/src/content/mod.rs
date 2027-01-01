@@ -38,6 +38,7 @@ pub(crate) mod item_service;
 pub mod item_taps;
 pub mod item_write;
 pub mod kind;
+pub(crate) mod link_pages;
 pub mod media;
 pub(crate) mod media_choices;
 pub mod media_field;

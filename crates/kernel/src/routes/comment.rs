@@ -1241,8 +1241,7 @@ async fn comment_type_for(state: &AppState, item_id: Uuid) -> String {
 /// The one place every comment surface reads an item's comment settings
 /// through: the thread, every write route (the form and the JSON API,
 /// replies included), the comment listing API and the search index (the last
-/// through the `item_search_vector` SQL function, which reads the same
-/// column directly).
+/// in SQL, `crate::search::entries`, which reads the same column directly).
 pub(crate) async fn settings_for_item(
     state: &AppState,
     item: &crate::models::Item,

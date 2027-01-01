@@ -1236,11 +1236,9 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     in another language ran one more already, for the address after the language, and
     an item's page another, for the item's own words.
     Still to do:
-    - **Menu links** have the screen, its access and their place in the admin, and
-      no tab yet. Their rows are items since BG15 part 20, which changed no
-      screen; the new menu screens (BG15 part 21) add the link to
-      `languages_path` beside each row, and the menus of
-      `menu::item_links` show the translated text already.
+    - **Menu links** are done (BG15 part 21): a tab on the form of a link, **Translate**
+      beside each row of a menu, and every menu drawn in the words of the page's
+      language. [Menus](menus.md#languages) has the rules.
     - **Tags** wait for their move (BG11 part 13). It gives them a line in
       `translation_home::Home::of`, and a tab on the form of a term.
     - **Profiles** are items (BG11 part 14), and their fields can be translated: a
