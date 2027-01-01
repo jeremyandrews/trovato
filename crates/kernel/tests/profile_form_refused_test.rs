@@ -630,12 +630,12 @@ fn a_form_shown_again_opens_the_fields_a_stored_value_opens() {
         assert_eq!(open(&again), [true, true], "shown again: {again}");
         // What was typed in decides, where it was.
         let typed = [&refused[..], &[("field_town", "Assen")]].concat();
-        let again = post_only(&site, &ada, &html, &typed).await;
+        let again = post_only(&site, &ada, &again, &typed).await;
         assert!(again.contains("valid timezone"), "{again}");
         assert_eq!(open(&again), [false, true], "Assen: {again}");
         // A box that was there and is not ticked.
         let typed = [&refused[..], &[("_shown_field_runs", "1")]].concat();
-        let again = post_only(&site, &ada, &html, &typed).await;
+        let again = post_only(&site, &ada, &again, &typed).await;
         assert!(again.contains("valid timezone"), "{again}");
         assert_eq!(open(&again), [true, false], "not ticked: {again}");
     });

@@ -166,7 +166,7 @@ pub(crate) async fn field_elements(
     let titles = reference_titles(state, user, definition, stored, posted, &modes).await;
     let language = active_language(state, session).await;
     let shown = posted
-        .map(|posted| shown(definition, stored, &modes, posted))
+        .map(|posted| shown(definition, stored, &editable(definition, &modes), posted))
         .unwrap_or_default();
     FormBuilder::new(definition.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -210,7 +210,14 @@ pub(crate) async fn field_builder(
         super::item_media::form_media(state, user, content_type, item, posted, &modes, action)
             .await?;
     let shown = posted
-        .map(|posted| shown(content_type, stored, &modes, posted))
+        .map(|posted| {
+            shown(
+                content_type,
+                stored,
+                &editable(content_type, &modes),
+                posted,
+            )
+        })
         .unwrap_or_default();
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
@@ -250,29 +257,37 @@ pub(crate) async fn field_builder(
     Ok((builder, media))
 }
 
-/// Whether each field of `content_type` with a `visible_when` condition shows
-/// for what `posted` says, as a save of it decides: with no script this is how
-/// an editor reaches a field that another one opens.
-fn shown(
+/// The fields of `content_type` a form of these `modes` has an input for.
+fn editable(
     content_type: &ContentTypeDefinition,
-    stored: Option<&Value>,
     modes: &HashMap<String, FieldMode>,
-    posted: &PostedForm,
-) -> HashMap<String, bool> {
-    let stored = stored.and_then(Value::as_object);
-    let rendered: Vec<String> = content_type
+) -> Vec<String> {
+    content_type
         .fields
         .iter()
         .map(|f| &f.field_name)
         .filter(|name| modes.get(*name).copied().unwrap_or_default() == FieldMode::Editable)
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// Whether each field of `content_type` with a `visible_when` condition shows
+/// for what `posted` says of the fields that were `rendered`, and what is `stored`
+/// says of the others, as a save of it decides: with no script this is how an editor
+/// reaches a field that another one opens.
+pub(super) fn shown(
+    content_type: &ContentTypeDefinition,
+    stored: Option<&Value>,
+    rendered: &[String],
+    posted: &PostedForm,
+) -> HashMap<String, bool> {
+    let stored = stored.and_then(Value::as_object);
     content_type
         .fields
         .iter()
         .filter(|f| f.visible_when_condition().is_some())
         .map(|f| {
-            let shown = is_visible(f, content_type, stored, &rendered, Some(posted));
+            let shown = is_visible(f, content_type, stored, rendered, Some(posted));
             (f.field_name.clone(), shown)
         })
         .collect()

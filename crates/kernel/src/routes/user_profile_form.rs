@@ -480,7 +480,7 @@ pub(super) async fn build(
         }
         let typed = posted
             .map(|posted| typed_of(posted, &content_type.fields, typed_in, state.field_kinds()));
-        let (builder, _) = super::item_form::field_builder(
+        let (mut builder, _) = super::item_form::field_builder(
             state,
             session,
             user,
@@ -491,6 +491,13 @@ pub(super) async fn build(
             None,
         )
         .await?;
+        // A field that was not typed in shows what is stored, and opens others by it.
+        if let Some(typed) = &typed {
+            let typed_in: Vec<String> = typed_in.keys().cloned().collect();
+            let stored = Some(&item.fields);
+            let shown = super::item_form::shown(&content_type, stored, &typed_in, typed);
+            builder = builder.with_shown(shown);
+        }
         let mut elements = builder.build_fields_from(Some(&item.fields), FIRST);
         let as_shown = as_posted::untouched(&elements);
         let all = &content_type.fields;
