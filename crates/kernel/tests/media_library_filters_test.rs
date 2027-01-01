@@ -17,9 +17,10 @@
 //! person without them still gets their own uploads and the media an item
 //! they may view uses.
 //!
-//! The tests that seed thousands of rows each have a scratch database of
-//! their own, so no other test's rows move their pages; the rest share one.
-//! All go when the process exits.
+//! The tests share a scratch database of this binary's own, but the 6,000
+//! rows one filter matches once and the statistics that are rewritten, which
+//! share another: nobody else's media may lead that first page. Both go when
+//! the process exits.
 //!
 //! Requires Postgres + Redis.
 
@@ -51,22 +52,11 @@ fn site() -> &'static TestApp {
     on(&SITE, "mlfshared")
 }
 
-/// The site of 6,000 media items one filter matches once.
-fn bounded_site() -> &'static TestApp {
+/// The site of the 6,000 media items one filter matches once, newer than any
+/// other of its media, and of the statistics that are rewritten.
+fn seeded_site() -> &'static TestApp {
     static SITE: OnceLock<TestApp> = OnceLock::new();
-    on(&SITE, "mlfbound")
-}
-
-/// The site of 3,600 media items a word matches 1,200 of.
-fn words_site() -> &'static TestApp {
-    static SITE: OnceLock<TestApp> = OnceLock::new();
-    on(&SITE, "mlfwords")
-}
-
-/// The site whose planner statistics are rewritten.
-fn planned_site() -> &'static TestApp {
-    static SITE: OnceLock<TestApp> = OnceLock::new();
-    on(&SITE, "mlfplan")
+    on(&SITE, "mlfseeded")
 }
 
 fn on(cell: &'static OnceLock<TestApp>, label: &'static str) -> &'static TestApp {
@@ -521,14 +511,14 @@ fn each_filter_narrows_the_library() {
 #[test]
 fn a_rare_match_continues_past_the_bound() {
     run_test(async {
-        let app = bounded_site();
+        let app = seeded_site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
         let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                                sticky, fields, language, tenant_id, kind) \
              SELECT gen_random_uuid(), 'image', 'Shore ' || n, $1, \
-                    CASE WHEN n = 0 THEN 0 ELSE 1 END, 1600000000 + n, 1600000000 + n, \
+                    CASE WHEN n = 0 THEN 0 ELSE 1 END, 1700000000 + n, 1700000000 + n, \
                     0, 0, '{}', 'en', $2, 5 \
              FROM generate_series(0, 5999) n",
         )
@@ -547,7 +537,7 @@ fn a_rare_match_continues_past_the_bound() {
         };
         let target = seeded("SELECT id FROM item WHERE author_id = $1 AND status = 0").await;
         let fifth_thousand =
-            seeded("SELECT id FROM item WHERE author_id = $1 AND created = 1600001000").await;
+            seeded("SELECT id FROM item WHERE author_id = $1 AND created = 1700001000").await;
         let app_db = app.db.clone();
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
@@ -564,7 +554,7 @@ fn a_rare_match_continues_past_the_bound() {
         );
         let more = link_named(&first, "Continue searching").expect("continue searching");
         assert!(
-            more.contains(&format!("after={fifth_thousand}.1600001000")),
+            more.contains(&format!("after={fifth_thousand}.1700001000")),
             "it continues from the 5,000th row examined: {more}"
         );
         assert!(more.contains("status=0"), "it keeps the filter: {more}");
@@ -575,13 +565,16 @@ fn a_rare_match_continues_past_the_bound() {
     });
 }
 
-/// 3,600 media items, a word in every third: its first page is a full page of
-/// matches in the sort's order, and its pages hold all 1,200 once each.
+/// 3,600 media items, a word in the name of every third: its first page by name
+/// is a full page of matches, after the 2,400 names before them, and its pages
+/// hold all 1,200 once each, in the order of their names.
 #[test]
 fn a_common_word_pages_through_every_match() {
     run_test(async {
-        let app = words_site();
+        let app = site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
+        // Nobody else's, and after "Harbour" by name.
+        let beacon = word("zb");
         let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
@@ -589,11 +582,12 @@ fn a_common_word_pages_through_every_match() {
              SELECT gen_random_uuid(), 'image', t.title, $1, 1, 1600000000 + n, \
                     1600000000 + n, 0, 0, '{}', 'en', $2, 5, to_tsvector('english', t.title) \
              FROM generate_series(1, 3600) n, \
-                  LATERAL (SELECT CASE WHEN n % 3 = 0 THEN 'Lighthouse ' ELSE 'Harbour ' END \
+                  LATERAL (SELECT CASE WHEN n % 3 = 0 THEN $3 || ' ' ELSE 'Harbour ' END \
                                   || n AS title) t",
         )
         .bind(author)
         .bind(DEFAULT_TENANT_ID)
+        .bind(&beacon)
         .execute(&mut *seed)
         .await
         .expect("seed the media");
@@ -606,16 +600,17 @@ fn a_common_word_pages_through_every_match() {
                 .await;
         });
         let expected: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE author_id = $1 AND title LIKE 'Lighthouse %' \
-             ORDER BY created DESC, id DESC",
+            "SELECT id FROM item WHERE author_id = $1 AND title LIKE $2 || ' %' \
+             ORDER BY lower(title), id",
         )
         .bind(author)
+        .bind(&beacon)
         .fetch_all(&app.db)
         .await
         .unwrap();
         assert_eq!(expected.len(), 1200);
 
-        let mut at = format!("{ADMIN}?display=table&q=lighthouse");
+        let mut at = format!("{ADMIN}?display=table&sort=name&q={beacon}");
         let mut rows = Vec::new();
         let mut pages = 0;
         loop {
@@ -626,7 +621,7 @@ fn a_common_word_pages_through_every_match() {
             match next_link(&page) {
                 Some(next) => {
                     assert_eq!(shown.len(), 50, "{at}: a full page of matches");
-                    assert!(next.contains("q=lighthouse"), "{next}");
+                    assert!(next.contains(&format!("q={beacon}")), "{next}");
                     at = next;
                 }
                 None => {
@@ -638,7 +633,7 @@ fn a_common_word_pages_through_every_match() {
         }
         let seen: HashSet<Uuid> = rows.iter().copied().collect();
         assert_eq!(seen.len(), rows.len(), "a row came twice");
-        assert_eq!(rows, expected, "every match once, newest first");
+        assert_eq!(rows, expected, "every match once, by name");
     });
 }
 
@@ -656,7 +651,7 @@ fn nodes(plan: &Value, all: &mut Vec<Value>) {
 #[test]
 fn mine_newest_is_one_scan_of_its_index() {
     run_test(async {
-        let app = planned_site();
+        let app = seeded_site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
         let mut others = Vec::new();
         for _ in 0..5 {
