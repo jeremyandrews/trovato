@@ -1056,6 +1056,85 @@ mod tests {
         assert_eq!(sections[2].get("weight").unwrap().as_i64().unwrap(), 2);
     }
 
+    /// What `process_compound_fields` makes of `posted`, a value of a field of `text`
+    /// sections: the bodies with their weights, or what is wrong.
+    fn processed(posted: &serde_json::Value) -> Result<Vec<(String, i64)>, Vec<String>> {
+        let field = make_field_def(vec!["text"], None, None, vec![text_schema()]);
+        let name = field.field_name.clone();
+        let mut fields = serde_json::Map::new();
+        fields.insert(name.clone(), serde_json::json!(posted.to_string()));
+        let errors = process_compound_fields(&mut fields, &[field]);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let of = |section: &serde_json::Value| {
+            let body = section["data"]["body"].as_str().unwrap_or_default();
+            (body.to_string(), section["weight"].as_i64().unwrap())
+        };
+        let sections = fields[&name]["sections"].as_array().expect("sections");
+        Ok(sections.iter().map(of).collect())
+    }
+
+    /// A form posts sections nobody changed as they are stored, and they were shown in
+    /// the order of their weights.
+    #[test]
+    fn sections_are_kept_in_the_order_of_their_weights() {
+        let section = |body: &str, weight: serde_json::Value| serde_json::json!({ "type": "text", "weight": weight, "data": { "body": body } });
+        let none = serde_json::Value::Null;
+        for (weights, order) in [
+            ([5.into(), 2.into(), 9.into()], ["B", "A", "C"]),
+            ([1.into(), 1.into(), 0.into()], ["C", "A", "B"]),
+            ([3.into(), none, (-1).into()], ["C", "B", "A"]),
+            ([2.5.into(), "2".into(), 1e12.into()], ["B", "A", "C"]),
+        ] {
+            let all: Vec<_> = ["A", "B", "C"]
+                .into_iter()
+                .zip(weights.clone())
+                .map(|(body, weight)| section(body, weight))
+                .collect();
+            let kept = processed(&serde_json::json!({ "sections": all })).unwrap();
+            let expected: Vec<_> = order.into_iter().map(str::to_string).zip(0..).collect();
+            assert_eq!(kept, expected, "{weights:?}");
+        }
+    }
+
+    /// One that is stored without a weight or its data is read as one of weight 0 that
+    /// holds nothing, and the others are checked with it.
+    #[test]
+    fn a_section_without_a_weight_or_data_is_checked_with_the_others() {
+        let whole = serde_json::json!({ "type": "text", "data": { "body": "A" } });
+        let kept = processed(&serde_json::json!({ "sections": [whole.clone()] })).unwrap();
+        assert_eq!(kept, [("A".to_string(), 0)]);
+        for (broken, wrong) in [
+            (serde_json::json!({ "type": "text" }), "is required"),
+            (
+                serde_json::json!({ "type": "text", "weight": 3, "data": null }),
+                "is required",
+            ),
+            (
+                serde_json::json!({ "type": "none of them" }),
+                "unknown type",
+            ),
+            (serde_json::json!({ "data": {} }), "invalid"),
+            (serde_json::json!("text"), "invalid"),
+        ] {
+            let posted = serde_json::json!({ "sections": [whole.clone(), broken.clone()] });
+            let errors = processed(&posted).expect_err("nothing passes unchecked");
+            assert!(errors[0].contains(wrong), "{broken}: {errors:?}");
+        }
+        for unreadable in [
+            serde_json::json!({ "sections": "text" }),
+            serde_json::json!([{ "type": "text" }]),
+            serde_json::json!("text"),
+        ] {
+            let errors = processed(&unreadable).expect_err("nothing passes unchecked");
+            assert!(errors[0].contains("invalid"), "{unreadable}: {errors:?}");
+        }
+        for nothing in [serde_json::json!({}), serde_json::json!({ "sections": [] })] {
+            assert_eq!(processed(&nothing).unwrap(), [], "{nothing}");
+        }
+    }
+
     #[test]
     fn process_compound_fields_parses_json_string() {
         let field_defs = vec![FieldDefinition {

@@ -1325,6 +1325,31 @@ fn deleting_everything_deletes_the_profile() {
     });
 }
 
+/// The cleanup of old forms holds some of the account's while it is deleted: the deletion
+/// does not wait for it, as the two would then wait for each other's.
+#[test]
+fn deleting_an_account_does_not_wait_for_the_cleanup_of_forms() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_forms").await;
+        let (held, free) = (open_form(app, id).await, open_form(app, id).await);
+        let mut cleanup = app.db.begin().await.unwrap();
+        sqlx::query("DELETE FROM form_state_cache WHERE form_build_id = $1")
+            .bind(&held)
+            .execute(&mut *cleanup)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), delete(app, id))
+            .await
+            .expect("the deletion waits for nobody");
+        cleanup.commit().await.unwrap();
+        for form in [held, free] {
+            let left = app.state.forms().load_state(&form).await.unwrap();
+            assert!(left.is_none());
+        }
+    });
+}
+
 #[test]
 fn deleting_an_account_whose_posts_are_reassigned_deletes_the_profile() {
     run_test(async {

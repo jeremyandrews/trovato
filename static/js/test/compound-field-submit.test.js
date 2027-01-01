@@ -207,6 +207,38 @@ test('a section that is moved, dragged, removed or added is posted', () => {
   assert.deepEqual(places(page), ['Rome', 'Assen', undefined, '']);
 });
 
+test('a section that is replaced or moved is posted though it looks the same', () => {
+  // `pace` is no subfield of the type any more: the page shows nothing of it.
+  const old = (pace) => ({ type: 'run', weight: 0, data: { where: '', miles: '', wet: false, pace } });
+  let page = load(JSON.stringify({ sections: [old('fast')] }));
+  page.button(0, 'remove').fire('click');
+  page.add.fire('click');
+  page.submit();
+  assert.deepEqual(page.said(), [
+    { type: 'run', weight: 0, data: { where: '', miles: '', wet: false } },
+  ]);
+
+  const twins = JSON.stringify({ sections: [old('fast'), { ...old('slow'), weight: 1 }] });
+  page = load(twins);
+  page.button(0, 'move-down').fire('click');
+  page.submit();
+  assert.notEqual(page.hidden.value, twins);
+
+  // Dragged over the other, with the end of the drag never heard.
+  page = load(twins);
+  const [first, second] = page.sections.children;
+  const found = page.sections.querySelector;
+  const event = { preventDefault() {}, dataTransfer: {}, clientY: 9 };
+  first.fire('dragstart', event);
+  page.sections.querySelector = () => first;
+  second.getBoundingClientRect = () => ({ top: 0, height: 10 });
+  second.fire('dragover', event);
+  page.sections.querySelector = found;
+  page.submit();
+  assert.equal(page.sections.children[1], first, 'it was moved');
+  assert.notEqual(page.hidden.value, twins);
+});
+
 test('a value a script writes into the hidden input itself stays', () => {
   const page = load(STORED);
   const own = JSON.stringify({ sections: [{ type: 'run', weight: 0, data: { where: 'Own' } }] });
