@@ -595,6 +595,11 @@ Every entry carries:
   the body through its text format. Every link and image address in it is
   absolute, built from the site's address as the entry link is, and markup
   that only works on the site (scripts, forms and their buttons) is left out.
+  A post with no text, only an image, carries the image.
+
+A full text feed carries fewer entries than `items` when its newest posts
+weigh more than 8 MiB of stored data together: the newest that fit, and
+always at least one. No entry is cut short.
 
 An entry is drawn from its whole item, its type, fields and text format,
 whatever columns the gather lists: an item gather that lists `id`, `title` and

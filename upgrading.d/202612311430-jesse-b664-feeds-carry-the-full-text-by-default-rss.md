@@ -15,6 +15,8 @@ body's value now carries the summary and the text it lacked. Links and images
 inside the text are absolute. A reader gets nothing the same visitor could not
 see on the site: the same posts, and of each only the fields that visitor may
 see.
+A full text feed whose newest posts together hold more than 8 MiB carries
+fewer entries, never a shortened one.
 
 **What to do:** nothing, if the full text is what you want. To keep a feed to
 the summary, open its gather at **Structure, Gathers** (`/admin/gather`),

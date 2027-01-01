@@ -1116,9 +1116,7 @@ fn rows_within(rows: &[&serde_json::Value], budget: usize) -> usize {
         match value {
             serde_json::Value::String(s) => s.len(),
             serde_json::Value::Array(values) => values.iter().map(weight).sum(),
-            serde_json::Value::Object(map) => {
-                map.iter().map(|(k, v)| k.len() + weight(v)).sum()
-            }
+            serde_json::Value::Object(map) => map.iter().map(|(k, v)| k.len() + weight(v)).sum(),
             _ => 8,
         }
     }
@@ -2536,10 +2534,12 @@ mod tests {
         let photo = "<div class=\"field\"><p><IMG src=\"/files/p.jpg\" alt=\"\"></p></div>";
         let only_photo = lens(vec![field("<p>A summary.</p>"), field(photo)]);
         assert_eq!(
-            EntryText::from_lens(&only_photo, true).content_html.as_deref(),
+            EntryText::from_lens(&only_photo, true)
+                .content_html
+                .as_deref(),
             Some(photo)
         );
-        // A class that merely starts like an element's name is not one.
+        // An element whose name only starts like an image's is not one.
         let no_image = lens(vec![field("<p>A summary.</p>"), field("<imgx></imgx>")]);
         assert_eq!(EntryText::from_lens(&no_image, true).content_html, None);
         assert_eq!(
@@ -3125,7 +3125,11 @@ mod tests {
         );
         assert_eq!(
             srcset_candidates(" /a,b.jpg, /c.jpg 100w,/d.jpg (x, y) 2x ,"),
-            vec![("/a,b.jpg", ""), ("/c.jpg", "100w"), ("/d.jpg", "(x, y) 2x")]
+            vec![
+                ("/a,b.jpg", ""),
+                ("/c.jpg", "100w"),
+                ("/d.jpg", "(x, y) 2x")
+            ]
         );
         assert_eq!(srcset_candidates(" , "), Vec::<(&str, &str)>::new());
 
@@ -3146,7 +3150,8 @@ mod tests {
     /// the newest rows that fit, never fewer than one, none cut short.
     #[test]
     fn a_full_text_response_carries_fewer_entries_past_its_budget() {
-        let row = |n: usize| serde_json::json!({ "fields": { "body": { "value": "x".repeat(n) } } });
+        let row =
+            |n: usize| serde_json::json!({ "fields": { "body": { "value": "x".repeat(n) } } });
         let rows = [row(400), row(400), row(400)];
         let refs: Vec<&serde_json::Value> = rows.iter().collect();
         assert_eq!(rows_within(&refs, 10_000), 3, "all fit");
