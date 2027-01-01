@@ -295,18 +295,18 @@ now 61 percent of the cycle.
 ## What B686 changed
 
 The suite had grown to 5,800 to 6,300 s of normalized test time over both
-passes. Measured on CI with `main` and the branch one after the other on the same
-six runners (run 53064877067, 2027-01-01), each shard on `main`'s scale:
+passes. Measured on CI on 2027-01-01, three runs of both passes with `main` and
+the branch one after the other on the same runners, each shard on the scale of
+`main`'s weights:
 
-| Shard | `main` | With B686 |
-|---|---|---|
-| 1 | 993 s | 628 s |
-| 2 | 1,035 s | 595 s |
-| 3 | 1,074 s | 698 s |
-| 4 | 1,113 s | 687 s |
-| 5 | 1,015 s | 730 s |
-| 6 | 1,092 s | 730 s |
-| All | 6,321 s | 4,069 s |
+| Run | `main` | With B686 | Longest shard, wall time, `main` | With B686 |
+|---|---|---|---|---|
+| 53076735767 | 6,447 s | 4,087 s | 1,560 s | 1,006 s |
+| 53076756030 | 6,388 s | 4,088 s | 1,505 s | 972 s |
+| 53076776527 | 6,638 s | 4,023 s | 1,693 s | 986 s |
+
+The longest shard was 494 s inside the 1,500 s wall ceiling (`shard_wall`), which
+`main` crossed in all three.
 
 - **The app start.** The median process of a small target that still has an app of
   its own takes 0.9 s, from 1.8 s. The fixture opens its connections when a test

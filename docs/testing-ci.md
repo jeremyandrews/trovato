@@ -805,6 +805,23 @@ their slot. The incremental data also added 13 GiB to `target/`, which the
 slot script deletes whole over 40 GiB. It would be worth another look if a
 slot were ever tied to a branch.
 
+**A cold slot does not reliably fit the job's 21 minutes.** Measured on
+2027-01-01 from empty target directories, the same sources one build after the
+other on a runner that shared its machine (run 53086527769, B686):
+
+| Dev profile | Plugins | Integration build | CPU |
+|---|---|---|---|
+| Before B686 | 58 s | 1001 s | 5371 s |
+| With the crates B686 optimizes | 100 s | 1144 s | 5438 s |
+
+The claim, the pack and the upload are about 170 s more, so a cold job takes 20.5
+to 23.5 minutes, before B686 too. The crates B686 added are 1.2% of the CPU time;
+the rest of the difference follows the machine's load, which the wall time of one
+pair cannot tell apart. A job cancelled after its build leaves the slot
+warm, so running it again passes. What would end it is a slot that never starts
+empty, such as one seeded from another slot's `target/`, and that is the runner image's
+`claim-slot.sh`, not this repository's.
+
 **Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
 it, and every run goes back to `ubuntu-latest` at once; reverting the pull
 request that added the routing (S25d) removes the path altogether.
