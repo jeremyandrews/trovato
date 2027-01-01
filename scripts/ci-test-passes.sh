@@ -27,8 +27,9 @@ if [ "$1" = pull_request ]; then
     ci_tools_build || true
   fi
   if [ -n "${CI_CHANGED_JOBS:-}" ]; then
-    # Its own outputs and summary are the `changes` job's to write.
-    answer=$(env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY "$CI_CHANGED_JOBS" "$1" "$2") || answer=""
+    # Its own outputs and summary are the `changes` job's to write. This answer
+    # alone: the others read the whole tree, which no shard needs.
+    answer=$(env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY "$CI_CHANGED_JOBS" "$1" "$2" second_pass) || answer=""
   fi
   line=$(grep '^second_pass=' <<< "$answer" || true)
   echo "${line:-the rule gave no answer, so the tests run twice}"
