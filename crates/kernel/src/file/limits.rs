@@ -173,6 +173,17 @@ impl UploadLimitSummary {
         format_size(self.max)
     }
 
+    /// The largest file of a type `takes` answers for, of those that may be
+    /// uploaded; `max` when it answers for none.
+    pub fn largest_of(&self, takes: impl Fn(&str) -> bool) -> u64 {
+        super::MIME_TYPE_GROUPS
+            .iter()
+            .filter(|(mime, _)| takes(mime))
+            .map(|(mime, _)| self.by_mime.get(*mime).copied().unwrap_or(self.max))
+            .max()
+            .unwrap_or(self.max)
+    }
+
     /// `by_mime` as the JSON object a form script reads.
     pub fn by_mime_json(&self) -> String {
         serde_json::to_string(&self.by_mime).unwrap_or_else(|_| "{}".to_string())
@@ -185,6 +196,21 @@ mod tests {
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn the_largest_file_is_that_of_the_types_taken() {
+        let limits = UploadLimitSummary {
+            max: 100,
+            by_mime: [("image/png", 5), ("image/jpeg", 7), ("application/pdf", 9)]
+                .map(|(mime, limit)| (mime.to_string(), limit))
+                .into(),
+        };
+        let pictures = |mime: &str| mime == "image/png" || mime == "image/jpeg";
+        assert_eq!(limits.largest_of(pictures), 7);
+        assert_eq!(limits.largest_of(|mime| mime.starts_with("image/")), 100);
+        assert_eq!(limits.largest_of(|_| true), 100);
+        assert_eq!(limits.largest_of(|_| false), 100);
     }
 
     #[test]

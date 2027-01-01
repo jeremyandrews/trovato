@@ -48,14 +48,14 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin.rs:427
 #: crates/kernel/src/routes/admin.rs:1061
-#: crates/kernel/src/routes/admin_content.rs:376
-#: crates/kernel/src/routes/admin_content.rs:383
-#: crates/kernel/src/routes/admin_content.rs:399
+#: crates/kernel/src/routes/admin_content.rs:377
+#: crates/kernel/src/routes/admin_content.rs:384
+#: crates/kernel/src/routes/admin_content.rs:400
 #: ...
 msgid "- Any -"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:724
+#: crates/kernel/src/routes/admin_content.rs:725
 msgid "- Any not published -"
 msgstr ""
 
@@ -72,7 +72,7 @@ msgstr ""
 msgid "/about"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:2088
+#: crates/kernel/src/routes/item_form.rs:2198
 msgid "/about-us"
 msgstr ""
 
@@ -169,6 +169,10 @@ msgstr ""
 msgid "A few words on how it speaks, for example cheerful and patient."
 msgstr ""
 
+#: crates/kernel/src/routes/item_media.rs:606
+msgid "A file may have up to {size}."
+msgstr ""
+
 #: templates/script-text.html:164
 msgid "A fixed value"
 msgstr ""
@@ -181,7 +185,7 @@ msgstr ""
 msgid "A gather query lists content: what it draws from, how it is filtered and sorted, and how the results are shown."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1745
+#: crates/kernel/src/routes/admin_menu.rs:1746
 msgid "A hidden link is not shown, and neither are the links under it."
 msgstr ""
 
@@ -213,7 +217,7 @@ msgstr ""
 msgid "A link leads to a page or to a path, not to both."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1692
+#: crates/kernel/src/routes/admin_menu.rs:1693
 msgid "A link to a page follows the page when its address changes."
 msgstr ""
 
@@ -233,6 +237,10 @@ msgstr ""
 #: crates/kernel/src/services/site_roles.rs:842
 #: crates/kernel/src/tools/role_ops.rs:326
 msgid "A machine name is lowercase letters, digits and underscores."
+msgstr ""
+
+#: crates/kernel/src/routes/item_media.rs:442
+msgid "A media item you may not see"
 msgstr ""
 
 #: crates/kernel/src/services/menu_edit.rs:232
@@ -284,7 +292,7 @@ msgstr ""
 msgid "A passkey sign-in cannot be phished; an emailed recovery code can. Whichever recovery paths you leave on set the real strength of every account on this site. A high-assurance deployment should turn email recovery off and require saved codes or a plugin-provided method."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1710
+#: crates/kernel/src/routes/admin_menu.rs:1711
 msgid "A path of this site beginning with /, such as /about, or a whole address beginning with https://, http://, mailto: or tel:. A path that does not resolve is saved and returns 404 when followed, so check it."
 msgstr ""
 
@@ -472,7 +480,7 @@ msgstr ""
 msgid "A username, an email address or a client address to test."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1180
+#: crates/kernel/src/routes/item_form.rs:1290
 msgid "A username. Leave empty for yourself."
 msgstr ""
 
@@ -612,6 +620,14 @@ msgstr ""
 
 #: templates/admin/recovery.html:7
 msgid "Account recovery"
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:655
+msgid "Account temporarily locked due to too many failed attempts."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:633
+msgid "Account temporarily locked. Try again in {minutes} minutes."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_search_index.rs:456
@@ -1168,7 +1184,7 @@ msgstr ""
 msgid "Also changes {languages}: {fields}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1687
+#: crates/kernel/src/routes/admin_content.rs:1779
 msgid "Also copy translations"
 msgstr ""
 
@@ -1195,6 +1211,10 @@ msgstr ""
 
 #: templates/admin/file-details.html:28
 msgid "Alternative text"
+msgstr ""
+
+#: crates/kernel/src/content/form.rs:718
+msgid "Alternative text of the uploaded image"
 msgstr ""
 
 #: templates/admin/search-config.html:38
@@ -1286,7 +1306,7 @@ msgstr ""
 msgid "Anonymous"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2197
+#: crates/kernel/src/routes/item.rs:2259
 msgid "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock."
 msgstr ""
 
@@ -1342,7 +1362,7 @@ msgstr ""
 msgid "Applies to everyone whose roles have no limit of their own."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:72
+#: crates/kernel/src/routes/admin_content.rs:73
 #: crates/kernel/src/routes/admin_proposals.rs:210
 #: crates/kernel/src/routes/gather.rs:2284
 #: templates/assistant/conversation.html:75
@@ -1398,7 +1418,7 @@ msgstr ""
 msgid "Are you sure you want to delete this tag?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2637
+#: crates/kernel/src/routes/item.rs:2728
 msgid "Are you sure you want to delete {title}?"
 msgstr ""
 
@@ -1410,7 +1430,7 @@ msgstr ""
 msgid "Areas you may use"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1285
+#: crates/kernel/src/routes/admin_menu.rs:1286
 msgid "As the plugin says ({value})"
 msgstr ""
 
@@ -1490,11 +1510,11 @@ msgstr ""
 msgid "Author"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1179
+#: crates/kernel/src/routes/item_form.rs:1289
 msgid "Authored by"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1187
+#: crates/kernel/src/routes/item_form.rs:1297
 msgid "Authored on (UTC)"
 msgstr ""
 
@@ -1552,7 +1572,7 @@ msgstr ""
 #: templates/user/connected-apps.html:43
 #: templates/user/delete-confirm.html:14
 #: templates/user/delete.html:22
-#: templates/user/passkeys.html:130
+#: templates/user/passkeys.html:158
 #: templates/user/sessions.html:77
 #: ...
 msgid "Back to my account"
@@ -1657,7 +1677,7 @@ msgstr ""
 msgid "Before:"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1322
+#: crates/kernel/src/routes/admin_menu.rs:1323
 msgid "Blank is what the plugin says: {title}. A title typed here is the same in every language."
 msgstr ""
 
@@ -1773,7 +1793,7 @@ msgstr ""
 msgid "Bulk (priority {priority})"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:50
+#: crates/kernel/src/routes/admin_content.rs:51
 msgid "Bulk action"
 msgstr ""
 
@@ -1860,7 +1880,7 @@ msgstr ""
 msgid "Change password"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1752
+#: crates/kernel/src/routes/item_form.rs:1862
 msgid "Change the link “{title}”"
 msgstr ""
 
@@ -1884,7 +1904,7 @@ msgstr ""
 msgid "Change this item's fields and publishing options, then save."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:621
+#: crates/kernel/src/routes/item_form.rs:660
 msgid "Change to"
 msgstr ""
 
@@ -1908,7 +1928,7 @@ msgstr ""
 msgid "Changed"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:398
+#: crates/kernel/src/routes/admin_content.rs:399
 msgid "Changed in stage"
 msgstr ""
 
@@ -2043,6 +2063,10 @@ msgstr ""
 msgid "Choose one of this site's tiles."
 msgstr ""
 
+#: crates/kernel/src/content/form.rs:704
+msgid "Choose the file again. It was not kept."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_network.rs:1172
 msgid "Choose to enable or disable the site."
 msgstr ""
@@ -2100,7 +2124,7 @@ msgstr ""
 msgid "Client id"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1691
+#: crates/kernel/src/routes/admin_content.rs:1783
 msgid "Clone"
 msgstr ""
 
@@ -2130,12 +2154,14 @@ msgstr ""
 msgid "Code"
 msgstr ""
 
-#: crates/kernel/src/routes/sign_in.rs:959
-#: crates/kernel/src/routes/two_factor.rs:103
+#: crates/kernel/src/routes/sign_in.rs:966
+#: crates/kernel/src/routes/two_factor.rs:97
+#: crates/kernel/src/services/account_proof.rs:1000
+#: templates/user/passkeys.html:107
 msgid "Code from your app, or a recovery code"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:87
+#: crates/kernel/src/routes/two_factor.rs:81
 msgid "Code from your authenticator app"
 msgstr ""
 
@@ -2206,12 +2232,12 @@ msgstr ""
 msgid "Comment settings"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1319
+#: crates/kernel/src/routes/item_form.rs:1429
 msgid "Comment status"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:548
-#: crates/kernel/src/routes/item_form.rs:1313
+#: crates/kernel/src/routes/item_form.rs:1423
 #: templates/admin/comments.html:8
 #: templates/elements/comments.html:5
 msgid "Comments"
@@ -2439,7 +2465,7 @@ msgstr ""
 msgid "Copy it now."
 msgstr ""
 
-#: crates/kernel/src/content/item_service.rs:2378
+#: crates/kernel/src/content/item_service.rs:2592
 msgid "Copy of {title}"
 msgstr ""
 
@@ -2449,6 +2475,10 @@ msgstr ""
 
 #: templates/admin/comment-form.html:4
 msgid "Correct a comment's subject or text, or change whether it is shown on the site."
+msgstr ""
+
+#: crates/kernel/src/routes/webauthn.rs:456
+msgid "Could not start passkey verification."
 msgstr ""
 
 #: templates/admin/gather-builder.html:88
@@ -2605,7 +2635,8 @@ msgid "Current Usage"
 msgstr ""
 
 #: crates/kernel/src/routes/auth.rs:1981
-#: crates/kernel/src/routes/two_factor.rs:72
+#: crates/kernel/src/services/account_proof.rs:1010
+#: templates/user/passkeys.html:115
 msgid "Current password"
 msgstr ""
 
@@ -2621,7 +2652,7 @@ msgstr ""
 msgid "Current state"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:598
+#: crates/kernel/src/routes/item_form.rs:637
 msgid "Current state:"
 msgstr ""
 
@@ -2755,7 +2786,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin_access_rules.rs:145
 #: crates/kernel/src/routes/admin_ai_provider.rs:471
 #: crates/kernel/src/routes/admin_alias.rs:133
-#: crates/kernel/src/routes/admin_content.rs:84
+#: crates/kernel/src/routes/admin_content.rs:85
 #: ...
 msgid "Delete"
 msgstr ""
@@ -2768,7 +2799,7 @@ msgstr ""
 msgid "Delete access rule"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1379
+#: crates/kernel/src/routes/item_form.rs:1489
 msgid "Delete after (days)"
 msgstr ""
 
@@ -2852,7 +2883,7 @@ msgstr ""
 msgid "Delete the redirect from {source}?"
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:3597
+#: crates/kernel/src/routes/item.rs:3688
 #: templates/admin/revisions.html:74
 msgid "Delete the revision of {date}"
 msgstr ""
@@ -2911,7 +2942,7 @@ msgstr ""
 msgid "Delete the {status} rule for {type} {mask}? This cannot be undone."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1384
+#: crates/kernel/src/routes/item_form.rs:1494
 msgid "Delete this item this many days after it was created. Leave empty to keep it. If you set a default on your account page, an empty box on a new item takes that default."
 msgstr ""
 
@@ -3030,7 +3061,7 @@ msgstr ""
 msgid "Describe this content type. The text will be displayed on the content type administration page."
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:333
+#: crates/kernel/src/content/form.rs:444
 msgid "Describe your changes..."
 msgstr ""
 
@@ -3039,7 +3070,7 @@ msgid "Described at its own address"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:500
-#: crates/kernel/src/routes/admin_menu.rs:733
+#: crates/kernel/src/routes/admin_menu.rs:734
 #: crates/kernel/src/routes/admin_stage.rs:264
 #: crates/kernel/src/routes/admin_taxonomy.rs:340
 #: crates/kernel/src/routes/admin_taxonomy.rs:1101
@@ -3475,7 +3506,7 @@ msgstr ""
 msgid "Email service is not configured. Set the SMTP_HOST environment variable and restart the server."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1007
+#: crates/kernel/src/routes/recovery.rs:1025
 msgid "Emailed recovery code"
 msgstr ""
 
@@ -3874,7 +3905,7 @@ msgstr ""
 msgid "Fill in the fields and save to create the item."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:730
+#: crates/kernel/src/routes/admin_content.rs:731
 #: crates/kernel/src/routes/admin_list.rs:615
 #: crates/kernel/src/routes/admin_text_format.rs:374
 #: crates/kernel/src/routes/media_library.rs:427
@@ -3914,7 +3945,7 @@ msgstr ""
 msgid "Find active calls for papers with deadlines, topics, and direct submission links. Get your talk accepted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1841
+#: crates/kernel/src/routes/admin_menu.rs:1842
 msgid "Find pages"
 msgstr ""
 
@@ -3949,6 +3980,10 @@ msgstr ""
 
 #: templates/admin/categories.html:41
 msgid "Flat"
+msgstr ""
+
+#: templates/script-text.html:189
+msgid "Follow your device's prompt…"
 msgstr ""
 
 #: templates/script-text.html:80
@@ -4229,8 +4264,8 @@ msgstr ""
 msgid "Hero"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1362
-#: crates/kernel/src/routes/admin_menu.rs:1744
+#: crates/kernel/src/routes/admin_menu.rs:1363
+#: crates/kernel/src/routes/admin_menu.rs:1745
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:123
 #: templates/admin/menu-links.html:157
@@ -4242,7 +4277,7 @@ msgstr ""
 msgid "Hidden with the entry above it"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1367
+#: crates/kernel/src/routes/admin_menu.rs:1368
 msgid "Hidden, what is under it is not shown either. The page it leads to stays as it is, and so does who may open it."
 msgstr ""
 
@@ -4298,7 +4333,7 @@ msgstr ""
 msgid "How long the runner waits between passes. From 1 to 3600; the default is 5."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:742
+#: crates/kernel/src/routes/admin_menu.rs:743
 msgid "How many levels deep links may nest, from 1 to 16. A menu with one level is a flat list."
 msgstr ""
 
@@ -4636,6 +4671,10 @@ msgstr ""
 msgid "It may have been copied incompletely."
 msgstr ""
 
+#: crates/kernel/src/content/form.rs:729
+msgid "It needs no alternative text."
+msgstr ""
+
 #: templates/user/tokens.html:29
 msgid "It will not be shown again: once you leave or reload this page, the only way to use a token you did not copy is to revoke it and create another."
 msgstr ""
@@ -4695,7 +4734,7 @@ msgstr ""
 msgid "Items permanently deleted: {count}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1349
+#: crates/kernel/src/routes/admin_menu.rs:1350
 msgid "Its place among the entries beside it: a lower weight comes first. Blank is what the plugin says: {weight}."
 msgstr ""
 
@@ -4778,7 +4817,7 @@ msgid "Label is required."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_alias.rs:106
-#: crates/kernel/src/routes/admin_content.rs:419
+#: crates/kernel/src/routes/admin_content.rs:420
 #: crates/kernel/src/routes/admin_language.rs:254
 #: crates/kernel/src/routes/admin_redirect.rs:217
 #: templates/admin/aliases.html:26
@@ -4919,7 +4958,7 @@ msgstr ""
 msgid "Leave empty for no limit."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1190
+#: crates/kernel/src/routes/item_form.rs:1300
 msgid "Leave empty for now."
 msgstr ""
 
@@ -4931,8 +4970,12 @@ msgstr ""
 msgid "Leave empty to inherit: {value}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1679
+#: crates/kernel/src/routes/item_form.rs:1789
 msgid "Leave empty to use the title."
+msgstr ""
+
+#: crates/kernel/src/content/form.rs:684
+msgid "Leave it empty for the newest media."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:273
@@ -5010,7 +5053,7 @@ msgstr ""
 msgid "Link"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:422
+#: crates/kernel/src/content/form.rs:539
 msgid "Link text"
 msgstr ""
 
@@ -5028,7 +5071,7 @@ msgstr ""
 msgid "Links in the {name} menu"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1695
+#: crates/kernel/src/routes/item_form.rs:1805
 msgid "Links with a lower weight are listed first."
 msgstr ""
 
@@ -5194,7 +5237,7 @@ msgstr ""
 msgid "Longest value, in characters"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1736
+#: crates/kernel/src/routes/admin_menu.rs:1737
 msgid "Lower sorts first among siblings. Ties break on title."
 msgstr ""
 
@@ -5402,6 +5445,7 @@ msgstr ""
 msgid "May do"
 msgstr ""
 
+#: crates/kernel/src/content/form.rs:629
 #: templates/macros/media.html:76
 msgid "Media"
 msgstr ""
@@ -5416,7 +5460,7 @@ msgstr ""
 msgid "Media item"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:445
+#: crates/kernel/src/routes/item_form.rs:484
 msgid "Media not shown to visitors, because it is not published or is in a group: {names}"
 msgstr ""
 
@@ -5448,12 +5492,12 @@ msgstr ""
 msgid "Menu"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1678
+#: crates/kernel/src/routes/item_form.rs:1788
 msgid "Menu link title"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1566
-#: crates/kernel/src/routes/item_form.rs:1665
+#: crates/kernel/src/routes/admin_menu.rs:1567
+#: crates/kernel/src/routes/item_form.rs:1775
 msgid "Menu settings"
 msgstr ""
 
@@ -5536,8 +5580,8 @@ msgstr ""
 msgid "Moderated content"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:723
-#: crates/kernel/src/routes/item_form.rs:591
+#: crates/kernel/src/routes/admin_content.rs:724
+#: crates/kernel/src/routes/item_form.rs:630
 #: templates/admin/content-moderated.html:24
 msgid "Moderation state"
 msgstr ""
@@ -5560,11 +5604,11 @@ msgstr ""
 msgid "Most discussed this week"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:741
+#: crates/kernel/src/routes/admin_menu.rs:742
 msgid "Most levels"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1561
+#: crates/kernel/src/routes/admin_menu.rs:1562
 msgid "Most levels in this menu: {levels}."
 msgstr ""
 
@@ -5592,7 +5636,7 @@ msgstr ""
 msgid "Move section up"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:659
+#: crates/kernel/src/routes/item_form.rs:698
 msgid "Move to stage"
 msgstr ""
 
@@ -5644,7 +5688,7 @@ msgstr ""
 msgid "Name it gives itself"
 msgstr ""
 
-#: templates/user/passkeys.html:101
+#: templates/user/passkeys.html:129
 msgid "Name this device (optional)"
 msgstr ""
 
@@ -5930,7 +5974,7 @@ msgstr ""
 msgid "No image styles yet."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2036
+#: crates/kernel/src/routes/admin_content.rs:2128
 msgid "No items selected."
 msgstr ""
 
@@ -5990,6 +6034,10 @@ msgstr ""
 msgid "No page not found has been recorded yet."
 msgstr ""
 
+#: templates/script-text.html:188
+msgid "No passkey was used. Try again."
+msgstr ""
+
 #: templates/user/passkeys.html:95
 msgid "No passkeys registered yet."
 msgstr ""
@@ -5998,7 +6046,7 @@ msgstr ""
 msgid "No permissions assigned."
 msgstr ""
 
-#: crates/kernel/src/routes/sign_in.rs:960
+#: crates/kernel/src/routes/sign_in.rs:967
 msgid "No phone? Enter one of the recovery codes you saved when you turned two-factor authentication on. If you have none left, contact the site's administrator."
 msgstr ""
 
@@ -6319,11 +6367,11 @@ msgstr ""
 msgid "Nothing to publish: this stage holds no changes."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2025
+#: crates/kernel/src/routes/admin_content.rs:2117
 msgid "Nothing was changed: \"{value}\" is not a valid item id."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2057
+#: crates/kernel/src/routes/admin_content.rs:2149
 msgid "Nothing was moved: choose a stage."
 msgstr ""
 
@@ -6581,7 +6629,7 @@ msgstr ""
 msgid "Open in OpenStreetMap"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:426
+#: crates/kernel/src/content/form.rs:543
 #: crates/kernel/src/content/rich_text.rs:108
 #: crates/kernel/src/settings_schema/form.rs:290
 #: templates/script-text.html:105
@@ -6652,6 +6700,14 @@ msgstr ""
 
 #: templates/admin/gather-builder.html:83
 msgid "Optional. When set, pager links and filter form actions use this URL instead of {path}, for example {example}."
+msgstr ""
+
+#: templates/user/passkeys.html:120
+msgid "Or leave it empty, and your device asks for one of your existing passkeys first."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:1014
+msgid "Or leave it empty, and your device asks for one of your passkeys first."
 msgstr ""
 
 #: templates/user/delete.html:30
@@ -6742,7 +6798,7 @@ msgstr ""
 msgid "Owner: {owner}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1839
+#: crates/kernel/src/routes/admin_menu.rs:1840
 #: templates/admin/who-can.html:19
 msgid "Page"
 msgstr ""
@@ -6785,11 +6841,11 @@ msgstr ""
 msgid "Pager"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1633
+#: crates/kernel/src/routes/admin_menu.rs:1634
 msgid "Pages found"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1831
+#: crates/kernel/src/routes/admin_menu.rs:1832
 msgid "Pages found for “{typed}”: {count}. Type more of the title if the page you want is not here."
 msgstr ""
 
@@ -6913,8 +6969,8 @@ msgstr ""
 msgid "Parent is not a valid menu link."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1723
-#: crates/kernel/src/routes/item_form.rs:1687
+#: crates/kernel/src/routes/admin_menu.rs:1724
+#: crates/kernel/src/routes/item_form.rs:1797
 #: templates/admin/menu-links.html:36
 msgid "Parent link"
 msgstr ""
@@ -6935,6 +6991,10 @@ msgstr ""
 msgid "Parent tag"
 msgstr ""
 
+#: templates/script-text.html:191
+msgid "Passkey registered."
+msgstr ""
+
 #: templates/user/login.html:33
 msgid "Passkey sign-in isn't available on this site — it needs a secure address (HTTPS or a hostname), not a bare IP address."
 msgstr ""
@@ -6943,6 +7003,10 @@ msgstr ""
 #: templates/user/passkeys.html:7
 #: templates/user/two-factor.html:110
 msgid "Passkeys"
+msgstr ""
+
+#: crates/kernel/src/routes/webauthn.rs:464
+msgid "Passkeys are not available on this site."
 msgstr ""
 
 #: templates/user/passkeys.html:27
@@ -6961,7 +7025,7 @@ msgstr ""
 #: crates/kernel/src/routes/auth.rs:242
 #: crates/kernel/src/routes/auth.rs:1033
 #: crates/kernel/src/routes/install.rs:238
-#: templates/user/passkeys.html:112
+#: templates/user/passkeys.html:140
 msgid "Password"
 msgstr ""
 
@@ -6973,7 +7037,7 @@ msgstr ""
 msgid "Patch"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1709
+#: crates/kernel/src/routes/admin_menu.rs:1710
 #: crates/kernel/src/routes/admin_search.rs:370
 #: templates/admin/menu-links.html:97
 #: templates/admin/menu-links.html:142
@@ -7209,8 +7273,8 @@ msgstr ""
 #: crates/kernel/src/routes/admin_ai_chat.rs:247
 #: crates/kernel/src/routes/admin_content_type.rs:528
 #: crates/kernel/src/routes/comment.rs:337
-#: crates/kernel/src/routes/item_form.rs:102
-#: crates/kernel/src/routes/item_form.rs:281
+#: crates/kernel/src/routes/item_form.rs:116
+#: crates/kernel/src/routes/item_form.rs:381
 #: ...
 msgid "Preview"
 msgstr ""
@@ -7286,7 +7350,7 @@ msgstr ""
 msgid "Profile surface: {surface}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1132
+#: crates/kernel/src/routes/item_form.rs:1242
 msgid "Promoted to front page"
 msgstr ""
 
@@ -7320,7 +7384,7 @@ msgstr ""
 msgid "Protocol"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1671
+#: crates/kernel/src/routes/item_form.rs:1781
 msgid "Provide a menu link"
 msgstr ""
 
@@ -7344,7 +7408,7 @@ msgstr ""
 msgid "Publish {label} to Live?"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:316
+#: crates/kernel/src/content/form.rs:427
 #: crates/kernel/src/content/translation_history.rs:119
 #: crates/kernel/src/routes/admin_translation.rs:172
 #: templates/admin/stage-publish-result.html:40
@@ -7389,7 +7453,7 @@ msgid "Published. The stage was not deleted: {reason}"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:604
-#: crates/kernel/src/routes/item_form.rs:1126
+#: crates/kernel/src/routes/item_form.rs:1236
 msgid "Publishing options"
 msgstr ""
 
@@ -7592,7 +7656,7 @@ msgstr ""
 msgid "Recovery lets you set a new password and nothing else."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1020
+#: crates/kernel/src/routes/recovery.rs:1038
 msgid "Recovery paths offered"
 msgstr ""
 
@@ -7648,7 +7712,8 @@ msgstr ""
 msgid "Region: {region}"
 msgstr ""
 
-#: templates/user/passkeys.html:105
+#: templates/user/passkeys.html:104
+#: templates/user/passkeys.html:133
 #: templates/user/two-factor.html:112
 msgid "Register a passkey"
 msgstr ""
@@ -7663,6 +7728,10 @@ msgstr ""
 
 #: templates/user/passkeys.html:34
 msgid "Registering a passkey needs JavaScript, because the browser performs the cryptographic ceremony itself."
+msgstr ""
+
+#: templates/script-text.html:190
+msgid "Registration failed."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3565
@@ -7691,7 +7760,7 @@ msgstr ""
 msgid "Remember me"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1424
+#: crates/kernel/src/routes/admin_menu.rs:1425
 #: plugins/trovato_book/src/lib.rs:367
 #: plugins/trovato_groups/src/lib.rs:62
 #: templates/admin/ai-provider-form.html:18
@@ -7722,8 +7791,8 @@ msgstr ""
 msgid "Remove model {number}"
 msgstr ""
 
-#: templates/user/passkeys.html:120
-#: templates/user/passkeys.html:124
+#: templates/user/passkeys.html:148
+#: templates/user/passkeys.html:152
 msgid "Remove my password"
 msgstr ""
 
@@ -7995,7 +8064,7 @@ msgstr ""
 msgid "Resumed {name}."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1373
+#: crates/kernel/src/routes/item_form.rs:1483
 msgid "Retention"
 msgstr ""
 
@@ -8017,7 +8086,7 @@ msgstr ""
 msgid "Review and publish"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:332
+#: crates/kernel/src/content/form.rs:443
 msgid "Revision log message"
 msgstr ""
 
@@ -8186,7 +8255,7 @@ msgstr ""
 msgid "Runs on this site"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1014
+#: crates/kernel/src/routes/recovery.rs:1032
 msgid "SMTP is not configured, so this path is inert regardless of this setting."
 msgstr ""
 
@@ -8194,7 +8263,7 @@ msgstr ""
 msgid "Satisfied"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:338
+#: crates/kernel/src/content/form.rs:449
 #: crates/kernel/src/routes/admin.rs:804
 #: crates/kernel/src/routes/admin.rs:864
 #: crates/kernel/src/routes/admin_content_type.rs:2721
@@ -8297,7 +8366,7 @@ msgstr ""
 msgid "Save queue runner setting"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1045
+#: crates/kernel/src/routes/recovery.rs:1063
 msgid "Save recovery settings"
 msgstr ""
 
@@ -8355,7 +8424,7 @@ msgstr ""
 msgid "Saved in {stage}. Not on Live until the stage is published."
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1026
+#: crates/kernel/src/routes/recovery.rs:1044
 msgid "Saved recovery codes"
 msgstr ""
 
@@ -8619,7 +8688,7 @@ msgstr ""
 msgid "Send test email"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1011
+#: crates/kernel/src/routes/recovery.rs:1029
 msgid "Sends a one-time code to the address on the account. Phishable."
 msgstr ""
 
@@ -8791,7 +8860,7 @@ msgstr ""
 msgid "Show as"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1366
+#: crates/kernel/src/routes/admin_menu.rs:1367
 msgid "Show in the menu"
 msgstr ""
 
@@ -8851,7 +8920,7 @@ msgstr ""
 msgid "Showing {from} to {to} of {total}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1361
+#: crates/kernel/src/routes/admin_menu.rs:1362
 #: templates/admin/menu-links.html:54
 #: templates/admin/menu-links.html:123
 msgid "Shown"
@@ -8886,7 +8955,7 @@ msgid "Sidebar"
 msgstr ""
 
 #: crates/kernel/src/routes/auth.rs:261
-#: crates/kernel/src/routes/sign_in.rs:972
+#: crates/kernel/src/routes/sign_in.rs:979
 #: templates/admin/user-form.html:21
 msgid "Sign in"
 msgstr ""
@@ -9077,7 +9146,7 @@ msgstr ""
 msgid "Some fields this gather filters or sorts on are not indexed. The gather works, but on a large site it reads every item of its type to answer, and will be slow."
 msgstr ""
 
-#: crates/kernel/src/routes/webauthn.rs:1250
+#: crates/kernel/src/routes/webauthn.rs:1438
 msgid "Some of your passkeys were made for the site's old domain and no longer work here."
 msgstr ""
 
@@ -9199,7 +9268,7 @@ msgstr ""
 #: crates/kernel/src/routes/admin.rs:426
 #: crates/kernel/src/routes/admin.rs:857
 #: crates/kernel/src/routes/admin.rs:1060
-#: crates/kernel/src/routes/admin_content.rs:382
+#: crates/kernel/src/routes/admin_content.rs:383
 #: crates/kernel/src/routes/admin_mail.rs:258
 #: ...
 msgid "Status"
@@ -9217,7 +9286,7 @@ msgstr ""
 msgid "Status: {status}"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1139
+#: crates/kernel/src/routes/item_form.rs:1249
 msgid "Sticky at top of lists"
 msgstr ""
 
@@ -9373,7 +9442,7 @@ msgstr ""
 msgid "Tags in {category}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:64
+#: crates/kernel/src/routes/admin_content.rs:65
 msgid "Target stage"
 msgstr ""
 
@@ -9430,7 +9499,7 @@ msgstr ""
 msgid "Text for AI assistants"
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:923
+#: crates/kernel/src/content/form.rs:1145
 #: crates/kernel/src/routes/tile_admin.rs:651
 msgid "Text format"
 msgstr ""
@@ -9480,6 +9549,10 @@ msgstr ""
 msgid "That is too large"
 msgstr ""
 
+#: templates/script-text.html:187
+msgid "That passkey was not accepted. Try again."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_network.rs:1231
 msgid "That plugin cannot be assigned to a site: it is not enabled on the network, or its policy is required or network only."
 msgstr ""
@@ -9524,11 +9597,11 @@ msgstr ""
 msgid "The boost for {type} must be a number from {min} to {max}."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1921
+#: crates/kernel/src/routes/admin_content.rs:2013
 msgid "The bulk action stopped: {reason}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1925
+#: crates/kernel/src/routes/admin_content.rs:2017
 msgid "The bulk action was cancelled after {processed} of {total} items."
 msgstr ""
 
@@ -9584,7 +9657,7 @@ msgstr ""
 msgid "The endpoint is sent each event chosen here and no other."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1337
+#: crates/kernel/src/routes/admin_menu.rs:1338
 msgid "The entry of this menu it is under. Itself and what is under it are not offered."
 msgstr ""
 
@@ -9676,11 +9749,11 @@ msgstr ""
 msgid "The last ten changes to the AI switch, newest first"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1817
+#: crates/kernel/src/routes/admin_menu.rs:1818
 msgid "The link leads to a page you may not see, at {address}. Type the beginning of another page's title to change that."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1724
+#: crates/kernel/src/routes/admin_menu.rs:1725
 msgid "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered."
 msgstr ""
 
@@ -9927,6 +10000,10 @@ msgstr ""
 msgid "The region must be a region's machine name."
 msgstr ""
 
+#: crates/kernel/src/services/account_proof.rs:925
+msgid "The request is not one this site understands."
+msgstr ""
+
 #: templates/admin/who-can.html:7
 msgid "The roles whose members may open an administration page. Change them on the Permissions page."
 msgstr ""
@@ -9975,7 +10052,7 @@ msgstr ""
 msgid "The site {name} has been created."
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:88
+#: crates/kernel/src/routes/two_factor.rs:82
 msgid "The six digits the app shows for this site."
 msgstr ""
 
@@ -10007,7 +10084,7 @@ msgstr ""
 msgid "The text served at /llms.txt, as plain text. Leave empty and /llms.txt answers 404."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1680
+#: crates/kernel/src/routes/admin_menu.rs:1681
 msgid "The text the link shows."
 msgstr ""
 
@@ -10037,6 +10114,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_user.rs:412
 msgid "The unique username for this account."
+msgstr ""
+
+#: crates/kernel/src/content/form.rs:728
+msgid "The uploaded image is decorative"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_network.rs:313
@@ -10178,7 +10259,7 @@ msgstr ""
 msgid "This account has neither a password nor a passkey, so there is nothing to verify against."
 msgstr ""
 
-#: templates/user/passkeys.html:127
+#: templates/user/passkeys.html:155
 msgid "This account has no password."
 msgstr ""
 
@@ -10207,6 +10288,7 @@ msgstr ""
 msgid "This app registered itself, so nobody at this site has checked its name."
 msgstr ""
 
+#: templates/script-text.html:186
 #: templates/user/passkeys.html:39
 msgid "This browser does not support passkeys."
 msgstr ""
@@ -10235,7 +10317,7 @@ msgstr ""
 msgid "This entry changed since you looked at it. Nothing was removed; check what goes with it again."
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:409
+#: crates/kernel/src/content/form.rs:526
 msgid "This field is in a text format you may not use, so it cannot be changed here."
 msgstr ""
 
@@ -10259,7 +10341,7 @@ msgstr ""
 msgid "This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:282
+#: crates/kernel/src/routes/item_form.rs:382
 msgid "This is a preview. It has not been saved."
 msgstr ""
 
@@ -10311,7 +10393,7 @@ msgstr ""
 msgid "This menu's links are {levels} levels deep. Move the deepest ones up first, or allow {levels} levels or more."
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:1743
+#: crates/kernel/src/routes/item_form.rs:1853
 msgid "This page is also in {menu} as a link to {path}."
 msgstr ""
 
@@ -10513,8 +10595,8 @@ msgid "Timezone"
 msgstr ""
 
 #: crates/kernel/src/content/translation_history.rs:122
-#: crates/kernel/src/routes/admin_menu.rs:1321
-#: crates/kernel/src/routes/admin_menu.rs:1679
+#: crates/kernel/src/routes/admin_menu.rs:1322
+#: crates/kernel/src/routes/admin_menu.rs:1680
 #: crates/kernel/src/routes/admin_translation.rs:220
 #: plugins/trovato_groups/src/lib.rs:771
 #: ...
@@ -10541,6 +10623,15 @@ msgstr ""
 #: templates/admin/reports/mail.html:42
 #: templates/admin/revisions.html:34
 msgid "To"
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:477
+#: templates/user/passkeys.html:126
+msgid "To confirm that this is your account, sign out, sign in again, and come back here within 10 minutes."
+msgstr ""
+
+#: templates/user/passkeys.html:120
+msgid "To confirm that this is your account."
 msgstr ""
 
 #: templates/admin/gather-builder.html:51
@@ -10628,7 +10719,7 @@ msgstr ""
 msgid "Top Users — {period}"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1286
+#: crates/kernel/src/routes/admin_menu.rs:1287
 #: templates/admin/menu-links.html:52
 #: templates/admin/menu-links.html:116
 #: templates/admin/menu-links.html:155
@@ -10766,11 +10857,11 @@ msgstr ""
 msgid "Turn off all AI?"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:112
+#: crates/kernel/src/routes/two_factor.rs:106
 msgid "Turn off two-factor authentication"
 msgstr ""
 
-#: crates/kernel/src/routes/two_factor.rs:94
+#: crates/kernel/src/routes/two_factor.rs:88
 msgid "Turn on"
 msgstr ""
 
@@ -10834,7 +10925,7 @@ msgid "Two-factor authentication is on."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_access_rules.rs:121
-#: crates/kernel/src/routes/admin_content.rs:375
+#: crates/kernel/src/routes/admin_content.rs:376
 #: crates/kernel/src/routes/admin_content_type.rs:1503
 #: crates/kernel/src/routes/admin_reports.rs:603
 #: crates/kernel/src/routes/admin_search.rs:336
@@ -10846,11 +10937,11 @@ msgstr ""
 msgid "Type boosts"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:2067
+#: crates/kernel/src/routes/admin_menu.rs:2073
 msgid "Type the beginning of the page's title first."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1824
+#: crates/kernel/src/routes/admin_menu.rs:1825
 msgid "Type the beginning of the page's title."
 msgstr ""
 
@@ -10865,7 +10956,7 @@ msgstr ""
 msgid "URL"
 msgstr ""
 
-#: crates/kernel/src/routes/item_form.rs:2087
+#: crates/kernel/src/routes/item_form.rs:2197
 msgid "URL Alias"
 msgstr ""
 
@@ -10894,7 +10985,7 @@ msgstr ""
 msgid "Unchecked, no item of this type is found by site search, in the browser index or on the server."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1336
+#: crates/kernel/src/routes/admin_menu.rs:1337
 #: templates/admin/menu-links.html:98
 #: templates/admin/menu-links.html:144
 #: templates/admin/menu-override.html:16
@@ -10935,7 +11026,7 @@ msgstr ""
 msgid "Unknown"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:2011
+#: crates/kernel/src/routes/admin_content.rs:2103
 msgid "Unknown action: {action}"
 msgstr ""
 
@@ -10989,6 +11080,10 @@ msgstr ""
 
 #: templates/script-text.html:139
 msgid "Upload New"
+msgstr ""
+
+#: crates/kernel/src/content/form.rs:697
+msgid "Upload a file"
 msgstr ""
 
 #: plugins/test_plugin_api/src/lib.rs:109
@@ -11076,7 +11171,7 @@ msgstr ""
 msgid "Use this theme"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1412
+#: crates/kernel/src/routes/admin_menu.rs:1413
 msgid "Use what the plugin says"
 msgstr ""
 
@@ -11137,7 +11232,7 @@ msgstr ""
 msgid "Users"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1027
+#: crates/kernel/src/routes/recovery.rs:1045
 msgid "Users generate codes and keep them. No email, no second device."
 msgstr ""
 
@@ -11251,8 +11346,8 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:3509
 #: crates/kernel/src/routes/admin_language.rs:312
-#: crates/kernel/src/routes/admin_menu.rs:1348
-#: crates/kernel/src/routes/admin_menu.rs:1735
+#: crates/kernel/src/routes/admin_menu.rs:1349
+#: crates/kernel/src/routes/admin_menu.rs:1736
 #: crates/kernel/src/routes/admin_stage.rs:293
 #: ...
 msgid "Weight"
@@ -11262,7 +11357,7 @@ msgstr ""
 msgid "Weight a field"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1270
+#: crates/kernel/src/routes/admin_menu.rs:1271
 msgid "Weight must be a whole number."
 msgstr ""
 
@@ -11346,7 +11441,7 @@ msgstr ""
 msgid "What opens each administration page"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:723
+#: crates/kernel/src/routes/admin_menu.rs:724
 msgid "What people call this menu, such as Opening hours."
 msgstr ""
 
@@ -11370,12 +11465,16 @@ msgstr ""
 msgid "What the AI should refuse to discuss, for example legal advice."
 msgstr ""
 
+#: crates/kernel/src/content/form.rs:719
+msgid "What the image shows, for people who cannot see it."
+msgstr ""
+
 #: templates/admin/form/theme-images-body.html:13
 #: templates/admin/form/theme-images-body.html:20
 msgid "What the logo says, usually the site's name."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:734
+#: crates/kernel/src/routes/admin_menu.rs:735
 msgid "What the menu is for. Only the people who edit menus see it."
 msgstr ""
 
@@ -11475,7 +11574,7 @@ msgstr ""
 msgid "Where the page shows the tiles you placed in {first}. On a phone they are always in the main column."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1691
+#: crates/kernel/src/routes/admin_menu.rs:1692
 msgid "Where this link leads"
 msgstr ""
 
@@ -11577,6 +11676,10 @@ msgstr ""
 msgid "Without this, a write over the JSON API waits as a proposal a person applies. It never applies over MCP."
 msgstr ""
 
+#: crates/kernel/src/content/form.rs:683
+msgid "Words to find"
+msgstr ""
+
 #: crates/kernel/src/routes/stage_ui.rs:190
 msgid "Work in"
 msgstr ""
@@ -11660,7 +11763,7 @@ msgstr ""
 msgid "You can register more than one, so losing a single device does not lock you out."
 msgstr ""
 
-#: templates/user/passkeys.html:116
+#: templates/user/passkeys.html:144
 msgid "You can remove it and sign in with passkeys alone — but only once you also have a recovery method, so a lost device cannot lock you out permanently."
 msgstr ""
 
@@ -11684,7 +11787,7 @@ msgstr ""
 msgid "You cannot rename or delete a role carrying permissions you do not hold."
 msgstr ""
 
-#: crates/kernel/src/content/form.rs:854
+#: crates/kernel/src/content/form.rs:1076
 msgid "You do not have permission to edit this layout."
 msgstr ""
 
@@ -11726,7 +11829,7 @@ msgstr[1] ""
 msgid "You need an authenticator app, such as the one in your password manager or on your phone."
 msgstr ""
 
-#: templates/user/passkeys.html:127
+#: templates/user/passkeys.html:155
 msgid "You sign in with passkeys."
 msgstr ""
 
@@ -11754,6 +11857,14 @@ msgstr ""
 msgid "Your API tokens."
 msgstr ""
 
+#: crates/kernel/src/routes/webauthn.rs:535
+msgid "Your account changed while the passkey was being made. Start again."
+msgstr ""
+
+#: templates/user/passkeys.html:111
+msgid "Your account has an authenticator app, so a passkey is added only with one of its codes."
+msgstr ""
+
 #: templates/user/login-verify.html:15
 msgid "Your account has two-factor authentication. Enter the code your authenticator app shows now."
 msgstr ""
@@ -11762,7 +11873,7 @@ msgstr ""
 msgid "Your account has {items} authored items and {files} uploaded files. The archive includes these along with your profile, roles, comments and session details."
 msgstr ""
 
-#: templates/user/passkeys.html:115
+#: templates/user/passkeys.html:143
 msgid "Your account still has a password."
 msgstr ""
 
@@ -11792,6 +11903,14 @@ msgstr ""
 
 #: templates/elements/comments.html:13
 msgid "Your comment was submitted and is awaiting review."
+msgstr ""
+
+#: templates/user/passkeys.html:124
+msgid "Your device asks for one of your existing passkeys first, then makes the new one."
+msgstr ""
+
+#: crates/kernel/src/services/account_proof.rs:1038
+msgid "Your device asks for one of your existing passkeys first."
 msgstr ""
 
 #: plugins/trovato_contact/src/lib.rs:276
@@ -11996,7 +12115,7 @@ msgstr ""
 msgid "e.g. Deploy script"
 msgstr ""
 
-#: templates/user/passkeys.html:103
+#: templates/user/passkeys.html:131
 msgid "e.g. Work laptop"
 msgstr ""
 
@@ -12172,6 +12291,10 @@ msgstr ""
 msgid "not indexed: the main site has another kind of field of this name."
 msgstr ""
 
+#: crates/kernel/src/routes/item_media.rs:443
+msgid "not shown to visitors"
+msgstr ""
+
 #: templates/admin/stage-compare.html:23
 msgid "on Live, goes"
 msgstr ""
@@ -12291,7 +12414,7 @@ msgstr ""
 msgid "waiting for another index build"
 msgstr ""
 
-#: crates/kernel/src/routes/recovery.rs:1088
+#: crates/kernel/src/routes/recovery.rs:1106
 msgid "which ways back into an account the sign-in page offers to everyone who has lost access."
 msgstr ""
 
@@ -12859,7 +12982,7 @@ msgstr ""
 msgid "{page} needs the permission “{permission}”."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_menu.rs:1313
+#: crates/kernel/src/routes/admin_menu.rs:1314
 msgid "{path} (not used now)"
 msgstr ""
 
@@ -12988,15 +13111,15 @@ msgstr ""
 msgid "{type} records"
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1165
+#: crates/kernel/src/routes/admin_content.rs:1208
 msgid "{type} {title} has been created."
 msgstr ""
 
-#: crates/kernel/src/routes/item.rs:2795
+#: crates/kernel/src/routes/item.rs:2886
 msgid "{type} {title} has been deleted."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_content.rs:1537
+#: crates/kernel/src/routes/admin_content.rs:1629
 msgid "{type} {title} has been updated."
 msgstr ""
 

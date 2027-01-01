@@ -616,7 +616,11 @@ fn a_passkey_account_deletes_itself_after_a_real_assertion() {
             .request_with_cookies(
                 Request::post("/user/webauthn/register/start")
                     .header("x-csrf-token", &csrf)
-                    .body(Body::empty())
+                    .header("content-type", "application/json")
+                    // The proof that the account is its owner's (B674).
+                    .body(Body::from(
+                        serde_json::json!({"current_password": PASSWORD}).to_string(),
+                    ))
                     .unwrap(),
                 &account.cookies,
             )

@@ -35,6 +35,12 @@ pub const SESSION_WEBAUTHN_REG: &str = "webauthn_reg";
 /// Session key holding the in-flight passkey **authentication** ceremony.
 pub const SESSION_WEBAUTHN_AUTH: &str = "webauthn_auth";
 
+/// Session key holding the in-flight assertion that proves an account is its
+/// owner's before a factor is added to it (B674). Neither the sign in key nor
+/// the deletion one: a ceremony of either kind is never taken for this one,
+/// nor this one for either.
+pub const SESSION_WEBAUTHN_PROOF: &str = "webauthn_proof";
+
 /// How long an in-flight ceremony stays usable, in seconds.
 ///
 /// The browser-side timeout `webauthn-rs` puts in the challenge options is
@@ -53,6 +59,33 @@ pub struct PendingRegistration {
     /// The account the ceremony was started for. Re-checked at `/finish` so a
     /// ceremony started as one user can never be completed as another.
     pub user_id: uuid::Uuid,
+    /// What proved, at `/start`, that the account is its owner's. `/finish`
+    /// asks again whether it would be accepted now. A ceremony stored by a
+    /// server from before B674 has none, and is refused.
+    #[serde(default)]
+    pub proof: Option<crate::services::account_proof::Proven>,
+}
+
+/// An in-flight assertion asked for as the proof that an account is its
+/// owner's (B674), under [`SESSION_WEBAUTHN_PROOF`]. Its own type, so that a
+/// sign in or a deletion ceremony is never read as one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingProof {
+    /// The `webauthn-rs` ceremony state.
+    pub state: PasskeyAuthentication,
+    /// Unix seconds when this ceremony stops being accepted.
+    pub expires_at: i64,
+    /// The account whose passkeys were offered. The assertion proves nothing
+    /// for any other.
+    pub user_id: uuid::Uuid,
+    /// What the proof is for: a proof for one change is not one for another.
+    pub purpose: crate::services::account_proof::Purpose,
+    /// The relying party id the passkeys offered work under.
+    pub rp_id: String,
+    /// A random id, claimed once in Redis when the assertion is checked, so
+    /// that two requests holding one copy of the session cannot both use it.
+    #[serde(default)]
+    pub nonce: String,
 }
 
 /// An in-flight authentication ceremony, plus the kernel's own expiry stamp.
