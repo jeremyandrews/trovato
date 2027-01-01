@@ -41,8 +41,8 @@ files themselves are at `/admin/content/files`.
   `administer media` also sees how many uses it has, and how many uses on the
   page are in items they may not view.
 - **Delete** asks first. A media item a published item or an item in a
-  stage uses is not deleted, from here or from any other delete: the page
-  says so and names up to ten of the items using it. A holder of `administer media` may tick **Delete even if used**; the
+  stage uses is not deleted, from here or from the generic delete of an
+  item, its tool or a plugin: the page says so and names up to ten of the items using it. A holder of `administer media` may tick **Delete even if used**; the
   items keep a reference to nothing, which their pages skip. A media item only
   unpublished items use is deleted once you confirm; the page names them.
 - Deleting a media item removes its files and their image style derivatives

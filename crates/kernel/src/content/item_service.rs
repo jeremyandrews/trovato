@@ -5843,8 +5843,29 @@ impl ItemService {
         Ok(())
     }
 
-    /// Delete an item with tap_item_delete invocation.
+    /// Delete an item with tap_item_delete invocation. A media item goes
+    /// whatever uses it, as the kernel's own deletes need (retention, the
+    /// command line, a test's cleanup); the deletes a user or a plugin asks
+    /// for go through [`Self::delete_unless_used`].
     pub async fn delete(&self, id: Uuid, user: &UserContext) -> Result<bool> {
+        self.delete_with(id, user, true).await
+    }
+
+    /// [`Self::delete`], refusing a media item a published Live item or an
+    /// open stage revision uses with [`super::media_usage::MediaInUse`]: the
+    /// generic item delete, its tool and a plugin's `delete-item`. Only the
+    /// media library forces it (`media_usage::delete`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`], and [`super::media_usage::MediaInUse`].
+    pub async fn delete_unless_used(&self, id: Uuid, user: &UserContext) -> Result<bool> {
+        self.delete_with(id, user, false).await
+    }
+
+    /// [`Self::delete`], with `used_media` saying whether a used media item
+    /// goes anyway.
+    async fn delete_with(&self, id: Uuid, user: &UserContext, used_media: bool) -> Result<bool> {
         Self::refuse_if_too_deep()?;
         // Load item
         let Some(item) = self.load_ordinary(id).await? else {
@@ -5867,12 +5888,12 @@ impl ItemService {
         if item.kind == PROFILE_CODE {
             return Err(super::profile_kind::ProfileRefused::GoesWithAccount.into());
         }
-        // A media item is refused while used, whoever asks: only the media
-        // library's delete may force it (`media_usage::delete`). Its files'
-        // bytes are erased by the file cleanup, which has their addresses.
+        // A media item checks its uses under its row lock, and takes its files'
+        // rows with it; their bytes are erased by the file cleanup, which has
+        // their addresses.
         if item.kind == crate::content::kind::MEDIA_CODE {
             use super::media_usage::{MediaDelete, MediaInUse};
-            return match self.delete_media(&item, user, false).await? {
+            return match self.delete_media(&item, user, used_media).await? {
                 MediaDelete::Deleted(_) => Ok(true),
                 MediaDelete::Gone => Ok(false),
                 MediaDelete::Used(uses) => Err(MediaInUse(uses).into()),

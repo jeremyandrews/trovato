@@ -1018,9 +1018,9 @@ fn the_two_delete_checks_are_index_only_scans_of_limit_one() {
 // Every way in
 // =============================================================================
 
-/// The generic delete of an item, its tool and `ItemService::delete` refuse a
-/// media item a published page or an open stage revision uses, whoever asks:
-/// only the media library's delete forces it.
+/// The generic delete of an item, its tool and `ItemService::delete_unless_used`
+/// refuse a media item a published page or an open stage revision uses,
+/// whoever asks: only the media library's delete forces it.
 #[test]
 fn every_other_delete_of_a_used_media_item_is_refused() {
     use trovato_kernel::content::media_usage::MediaInUse;
@@ -1041,13 +1041,13 @@ fn every_other_delete_of_a_used_media_item_is_refused() {
         .await;
 
         for who in [&editor_ctx, &admin()] {
-            let refused = app.state.items().delete(media, who).await;
+            let refused = app.state.items().delete_unless_used(media, who).await;
             assert!(
                 refused
                     .as_ref()
                     .err()
                     .is_some_and(|e| e.downcast_ref::<MediaInUse>().is_some()),
-                "ItemService::delete: {refused:?}"
+                "delete_unless_used: {refused:?}"
             );
         }
         let tool = trovato_kernel::tools::invoke(
@@ -1092,7 +1092,11 @@ fn every_other_delete_of_a_used_media_item_is_refused() {
             .await
             .expect("the stage save")
             .expect("the item");
-        let refused = app.state.items().delete(staged, &editor_ctx).await;
+        let refused = app
+            .state
+            .items()
+            .delete_unless_used(staged, &editor_ctx)
+            .await;
         assert!(
             refused
                 .as_ref()
@@ -1137,7 +1141,8 @@ fn a_use_written_while_the_delete_runs_refuses_it() {
         .unwrap();
 
         let state = app.state.clone();
-        let deleting = tokio::spawn(async move { state.items().delete(media, &admin()).await });
+        let deleting =
+            tokio::spawn(async move { state.items().delete_unless_used(media, &admin()).await });
         // The delete is waiting on the media item's row.
         let mut waited = 0u32;
         loop {

@@ -1727,9 +1727,11 @@ store), BG11u (stages for non content kinds).
    The delete is `ItemService::delete_media`: the uses are checked again in its
    transaction once it holds the media item's row, which a new reference must
    share, and the rows of its files go in that transaction, their addresses
-   queued in `pending_file_erasure` until their bytes are gone. Every delete of
-   a media item goes through it, so the generic delete, its tool, a plugin and
-   the command line are refused a used one; only the library forces. "Used in"
+   queued in `pending_file_erasure` until their bytes are gone. The generic
+   delete, its tool and a plugin's `delete-item` go through it unforced
+   (`ItemService::delete_unless_used`), so they are refused a used one; the
+   library forces for `administer media`, and the kernel's own deletes
+   (retention, the command line) go as before. "Used in"
    pages by a cursor anchored on the last row shown, with a count of the rows
    read past it, so an address never names an item the reader may not view.
    `media_uses` counts every `item_reference` row naming a media item, moved

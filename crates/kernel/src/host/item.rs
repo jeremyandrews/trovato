@@ -167,6 +167,8 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
             .is_some()
         || e.downcast_ref::<crate::content::kind::LiveOnly>().is_some()
         || e.is::<crate::content::profile_kind::ProfileRefused>()
+        // A delete of a used media item, refused as a profile's delete is.
+        || e.is::<crate::content::media_usage::MediaInUse>()
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
             .is_some()
     {
@@ -554,7 +556,7 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             Err(code) => return code,
                         };
 
-                    match items.delete(id, &writer).await {
+                    match items.delete_unless_used(id, &writer).await {
                         Ok(true) => 0,
                         Ok(false) => host_errors::ERR_ITEM_NOT_FOUND,
                         Err(e) => write_error_code(&e),

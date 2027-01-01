@@ -903,7 +903,7 @@ fn item_delete() -> Tool {
             let deleted = ctx
                 .state
                 .items()
-                .delete(id, &ctx.user)
+                .delete_unless_used(id, &ctx.user)
                 .await
                 .map_err(|e| item_error(e, id))?;
             if deleted {
