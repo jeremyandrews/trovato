@@ -112,7 +112,7 @@ changed or were wrong are marked **changed**.
   with a type and name filter and an `OFFSET` pager. `GET
   /api/v1/media/browse` (`crates/kernel/src/routes/api_v1.rs`) lists the same
   rows, also by `OFFSET`. Part 7 replaced the page with the media library; the
-  browse API is part 8's.
+  browse API is part 8's. **Built since (BG15i)**: it pages by cursor.
 - **Changed**: there is a picker, two in fact, both over files:
   `static/js/media-picker.js` (front end) and
   `static/js/admin-media-picker.js` (admin pages, a native `<dialog>` with
@@ -571,6 +571,11 @@ BG11a's Kind step requires.
   and lists the media the viewer may use; it adds `media_id`, `type`, `alt`,
   `decorative`, `thumbnail_url` and a `next` cursor, takes `after`, and
   answers 400 for `page` above 1. It feeds the picker.
+  As built (BG15i), it still admits any signed in caller, so no editor's
+  picker stops working: a holder of `access media overview`, `edit any media`
+  or `administer media` gets every media item's file, published or not, and
+  anyone else what it listed for them before (their own uploads and the
+  media an item they may view uses).
 
 ## The Media field and the media picker
 
@@ -1681,7 +1686,22 @@ store), BG11u (stages for non content kinds).
    grid display and `/media` second.
    Waits on: BG15g. Unblocks: BG15i, BG15j, BG15l.
 
-8. **Library filters and the browse API (BG15i).**
+8. **Library filters and the browse API (BG15i).** **Built.** The filters are
+   `Filters` in `crates/kernel/src/content/media_library.rs`. Type is in every
+   sort's index, and one author ("mine", or another by name) has
+   `idx_item_media_author_created`, read newest or oldest first without a type.
+   Any other filter is a column of the page's one statement: the sort's index
+   is walked under `LIMIT 5000`, each row tested and numbered, and the page is
+   the first 51 matches, or the 5,000th row when it got that far (the
+   "continue searching" cursor). Words are `@@` against kind 5's vector with
+   `plainto_tsquery`, tested per row the same way; no hint replaces the
+   results. The author field offers, through a `datalist`, the names that
+   start with what was typed and the authors the page names, so it needs no
+   script. `/api/v1/media/browse` stays a list of files (`id` the file's), with
+   today's scope and `total`, now read by keyset on the chosen sort with the
+   media item of each row joined by primary key; a holder of the three media
+   permissions reads every media item's file through `MediaViewer`, as since
+   BG15g. The two old pickers follow `next`.
    Scope: the filters (status, language, author, "mine", missing alt, words)
    with the 5,000 row bound and "continue searching"; the word search cap;
    `/api/v1/media/browse` on media items (permission, "may use", `after`, the

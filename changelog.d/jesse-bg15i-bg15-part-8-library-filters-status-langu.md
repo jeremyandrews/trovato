@@ -1,0 +1,1 @@
+The media library narrows by words, type, status, language, author, "mine" and missing alt text, each page examining at most 5,000 media items and offering "continue searching" when it finds fewer than a page. **API change**: `/api/v1/media/browse` pages by `after` and `next`, answers 400 for `page` above 1, and adds `media_id`, `type`, `alt` and `decorative` to each entry.

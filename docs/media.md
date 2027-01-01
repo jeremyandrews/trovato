@@ -17,8 +17,18 @@ is the same list in the site's theme, for editors who work there.
   text", and an icon for anything else. **Table** shows the name, type, author,
   status and when it was last changed. The choice is remembered for you, in
   both places.
-- Sort by newest, oldest, name (A to Z or Z to A) or recently changed, and
-  choose one type with **Type**.
+- Sort by newest, oldest, name (A to Z or Z to A) or recently changed.
+- Narrow the list with **Words** (in the name, alternative text, caption or
+  file name), **Type**, **Status**, **Language** (on a site of more than one),
+  **Author** (the field offers the names that start with what you typed),
+  **Mine** and **Missing alt text** (images with no alternative text that are
+  not marked decorative, published or not). The filters combine, and stay on
+  the sorts and the pager.
+- **Type** alone, and **Mine** or **Author** sorted by age without a type,
+  read an index. Any other filter searches at most 5,000 media items a page:
+  when it finds fewer than a page among them it shows those with **Continue
+  searching**, which goes on from where it stopped. Matches are not ranked or
+  counted.
 - A page holds 50, with "Next page" and "Previous page" and no page numbers.
   An older link to a numbered page opens the first one.
 - The name opens the edit form, for someone who may edit that media item.

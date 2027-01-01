@@ -1036,14 +1036,29 @@ caller may browse. A `type` of another kind without a field that declares it
 answers an empty page.
 
 ```
-GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest
+GET /api/v1/media/browse?per_page=24&type=image&q=logo&sort=newest
+GET /api/v1/media/browse?per_page=24&type=image&q=logo&sort=newest&after=<next>
 ```
 
-A page of the media library: `id`, `filename`, `mime_type`, `size`, `url`,
-`thumbnail_url`, `created`. Requires a signed-in caller. A holder of `access
-files` or `administer files` gets every file; anyone else gets the files they
-uploaded and the files an item they may view references, on the stages the
-request reads.
+A page of the media library's files: `id` (the file's), `filename`,
+`mime_type`, `size`, `url` (the file's address), `thumbnail_url` and
+`created`, and what the media item that owns the file says: `media_id`, `type`
+(the media type), `alt` (its alternative text, `""` when it is marked
+decorative, `null` when nobody has said) and `decorative`. `alt` and
+`decorative` are `null` and `false` for a caller who may not read those fields,
+and the four are `null` or `false` for a file no media item owns.
+
+The list is read by cursor. Beside `data`, `total`, `page` (always 1) and
+`per_page`, the answer has `next`: pass it as `after` for the page after, and
+it is `null` on the last. `page` above 1, or an `offset` above 0, answers 400.
+`type` is `image`, `document` or `all`; `q` searches file names; `sort` is
+`newest` (the default), `oldest`, `name` or `size`.
+
+Requires a signed-in caller. A holder of `access files` or `administer files`
+gets every file; a holder of `access media overview`, `edit any media` or
+`administer media` gets the file of every media item, published or not; anyone
+else gets the files they uploaded and the files an item they may view
+references, on the stages the request reads.
 
 ---
 
