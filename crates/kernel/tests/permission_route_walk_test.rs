@@ -298,6 +298,10 @@ fn subject_of(permission: &str) -> Vec<&str> {
 fn configuration_not_principal_kind_decides_every_write_route() {
     run_test(async {
         let app = shared_app().await;
+        // One process at a time grants to the anonymous role: another copy of this
+        // test would take a grant away under this one's walk.
+        static GRANTS: common::SiteLock = common::SiteLock::new("anonymous_role_grants");
+        GRANTS.hold().await;
         let (writes, route_count) = registered_writes();
         assert!(
             writes.len() > 100,
