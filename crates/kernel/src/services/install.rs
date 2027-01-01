@@ -172,7 +172,10 @@ async fn create_administrator(
 /// The role the installer's account holds, found by its machine name: `administrator` when it is
 /// already a role with the every permission setting or has no members (the
 /// migration creates it), else a role of a free name, so installing never
-/// promotes the existing members of an ordinary role of that name.
+/// promotes the existing members of an ordinary role of that name. A role it
+/// makes, or gives the every permission setting, requires a second factor as
+/// such a role does by default (B676); one that already has the setting is
+/// left as it is.
 ///
 /// # Errors
 ///
@@ -193,6 +196,7 @@ pub async fn administrator_role_in(tx: &mut sqlx::PgConnection) -> Result<uuid::
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            crate::models::Role::require_factor_by_default(&mut *tx, id).await?;
             return Ok(id);
         }
         Some(_) => "site administrator",
@@ -209,10 +213,14 @@ pub async fn administrator_role_in(tx: &mut sqlx::PgConnection) -> Result<uuid::
         candidate = format!("{name} {n}");
     }
     Ok(sqlx::query_scalar::<_, uuid::Uuid>(
-        "INSERT INTO roles (id, name, is_admin) VALUES ($1, $2, true) RETURNING id",
+        "INSERT INTO roles (id, name, is_admin, requires_second_factor, second_factor_by_default) \
+         VALUES ($1, $2, true, $3, $3) RETURNING id",
     )
     .bind(uuid::Uuid::now_v7())
-    .bind(candidate)
+    .bind(&candidate)
+    .bind(crate::models::role::requires_factor_by_default(
+        &candidate, true, false,
+    ))
     .fetch_one(&mut *tx)
     .await?)
 }

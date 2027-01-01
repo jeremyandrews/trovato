@@ -172,6 +172,10 @@ there on every start:
   done yet (an interrupted earlier run, or the web installer's first step run
   by hand) completes only the missing step; it never creates a second
   administrator.
+- **Says when `ENCRYPTION_KEY` is missing.** The administrator's role requires a
+  second factor, and an authenticator app needs the key. The command writes no
+  configuration and never makes or prints a key: without one it says to set
+  `ENCRYPTION_KEY` to the output of `openssl rand -hex 32` and restart.
 - **Migrates first.** Like the other commands here, it runs pending kernel
   migrations before touching anything else, or refuses with
   `trovato migrate`'s own message when `MIGRATE_ON_START=false` and the schema
