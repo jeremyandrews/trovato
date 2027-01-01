@@ -726,10 +726,14 @@ nothing changes on upgrade) let anonymous pages be marked
 (`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
 CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
 
-`PAGE_CACHE_TTL` (seconds, unset or `0` is off, at most `86400`) keeps rendered
-anonymous pages in Redis and serves them to every server until a write that
-changed one is recorded, or the time runs out; a write is applied within about
-a second. The same Redis holds sessions: size `maxmemory` for both.
+`PAGE_CACHE_TTL` (seconds, `300` when unset, `0` is off, at most `86400`) keeps
+rendered anonymous pages in Redis and serves them to every server until a write
+that changed one purges it, on its own site alone, or the time runs out; a write
+is applied within about a second. The same Redis holds sessions, so no page is
+stored while Redis uses 75% of its `maxmemory` or more (512 MiB with none): set
+`maxmemory` to what sessions need plus what pages should have, over three
+quarters. See the "Page cache" section of
+[docs/deployment/cdn.md](docs/deployment/cdn.md).
 
 ## Configuration Export/Import
 
