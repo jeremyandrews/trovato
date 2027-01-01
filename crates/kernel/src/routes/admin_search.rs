@@ -579,6 +579,10 @@ async fn render(
         .list_all()
         .await
         .into_iter()
+        // A comment is never a result: it is found as the item it is on.
+        .filter(|t| {
+            state.content_types().kind_of(&t.machine_name) != crate::content::kind::COMMENT_KIND
+        })
         .map(|t| TypeRow {
             value: values
                 .type_boosts
