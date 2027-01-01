@@ -1,4 +1,5 @@
-/* RecordReference autocomplete styles */
+/* RecordReference autocomplete styles. The colours are the page's own, with the
+   browser's for a page that has none, so the list follows light and dark. */
 
 .record-reference-field {
   position: relative;
@@ -8,14 +9,16 @@
   display: none;
   position: absolute;
   z-index: 100;
+  box-sizing: border-box;
   width: 100%;
-  max-height: 200px;
+  max-height: 16rem;
   overflow-y: auto;
-  background: #fff;
-  border: 1px solid #ccc;
+  background: var(--surface-raised, Canvas);
+  color: var(--text, CanvasText);
+  border: 1px solid var(--border-strong, currentColor);
   border-top: none;
   border-radius: 0 0 4px 4px;
-  box-shadow: 0 2px 8px rgba(0,0,0,.1);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .2);
 }
 
 .record-ref-result {
@@ -25,12 +28,27 @@
 }
 
 .record-ref-result:hover {
-  background: #e8f4fd;
+  background: var(--surface-hover, Canvas);
+  text-decoration: underline;
+}
+
+/* The one Enter takes. The bar says so where colours are replaced. */
+.record-ref-result[aria-selected="true"] {
+  background: var(--surface-hover, Canvas);
+  outline: 2px solid var(--focus, Highlight);
+  outline-offset: -2px;
+}
+
+.record-ref-detail {
+  display: block;
+  color: var(--text-muted, inherit);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
 }
 
 .record-ref-hint {
   padding: 8px 12px;
   font-size: 0.9rem;
-  color: #666;
+  color: var(--text-muted, inherit);
   font-style: italic;
 }

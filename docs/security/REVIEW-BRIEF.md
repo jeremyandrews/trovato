@@ -404,7 +404,8 @@ sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
   that carries `second_factor_required`.
 - The required action gate (`middleware/required_action.rs`) reads that flag from the
   session alone. A held session reaches the two factor pages, the passkey page and the
-  two registration routes, by the methods they take, sign out and static files. A
+  two registration routes, by the methods they take, sign out and static files. It gives
+  the proof the table below asks for, like any session. A
   password that must change comes first.
 - The flag goes when the account sets a factor up in that session, or when no role
   requires one any more. If the account got a factor elsewhere, the session stays held
@@ -427,7 +428,7 @@ factor is never replaced, and only a current code or an unused recovery code
 removes it, spent in the same transaction; every checked code counts in the
 account's `password` limit, refused when Redis cannot be read; no form tap is
 handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
-account's current password, when it has one; turning the factor on ends every other
+proof below; turning the factor on ends every other
 session of the account, which was made without a code, and a sign in is in the
 account's device list before it looks for a factor once more, so one that overlaps is
 stopped or ended. *Known:* the browser that turns the factor on keeps its session id,
@@ -435,13 +436,72 @@ so a copy of its cookie lives on as its session does. Ending sessions goes by th
 device list, one session id for each device, looked at after a request is handled: an
 older session forked by two sign ins at once, or under an id the list has not seen yet,
 has one more request, as after a password change. In it, as before the factor was on,
-it could add a passkey or a token. Further, an account without a password
-is not asked for one, so whoever holds an open session of it can set a factor up.
-Registering a passkey asks for neither a password nor a code, on any account: whoever
-holds an open session of one can add a passkey of their own and later sign in with it
-without a code. It stays until it is revoked, or removed with a second factor reset. Guesses are bounded by
+it could add a token. Guesses are bounded by
 the lock and by 5 a minute for an account, with no daily limit. API tokens and OAuth
 clients have no second factor of their own.
+
+**Adding a way in asks for a proof** (B674, `services/account_proof.rs`). An open
+session is not enough to register a passkey, set up an authenticator app, make
+account recovery codes or link an external provider: each asks, in the same request,
+for the proof the account gives, first match wins:
+
+| The account | Proof accepted |
+|---|---|
+| has a confirmed authenticator app | a current code or an unused recovery code; the password alone is not enough |
+| no app, a role requires a second factor, a passkey that works here | one of those passkeys; the password alone is not enough |
+| no app, a password | the password, or a passkey that works here if it has one |
+| no app, no password, a passkey that works here | one of those passkeys |
+| none of these (an external provider only, or passkeys of an old domain) | a sign in made in this session less than 10 minutes ago |
+
+*Invariants:*
+
+- `accepted` says which proofs an account may give and `check` holds the one given
+  against them; every route that adds a way in calls both, and an error reading the
+  database or Redis is a refusal. `POST /user/webauthn/register/start`,
+  `POST /user/recovery-codes/generate` (JSON: `current_password`, `code` or
+  `passkey`), `POST /user/two-factor/setup` and the link form of
+  `/user/linked-accounts` (form fields) check it before anything is made. A JSON
+  refusal is 403 with a stable `code` (`proof_required` with the `proofs` the account
+  may give, `proof_wrong`, `proof_locked`, `sign_in_again`), or 429 at the limit; a
+  form route draws its page again with the reason at the field, 422. Either way it is
+  an `account.proof_refused` event with its reason and purpose, never the value, and
+  so is a `proof/start` on an account that may not give a passkey. An account whose
+  proof is a recent sign in sends an empty body (or no field) and is accepted.
+- The password is checked against the hash read with the rest of the account in the
+  same request, never against the cached `User` the session loaded.
+- The linked account forms are account forms (`user_external_link`,
+  `user_external_unlink`): a plugin's alteration is discarded, and no form tap or
+  AJAX trigger is handed the password or code.
+- A passkey proves through a ceremony of its own, `POST /user/webauthn/proof/start`,
+  under its own session key: single use, tied to the account, the purpose and the
+  relying party id, with the 300 s expiry. Only passkeys that work under the current
+  relying party id are offered, and the signature counter is checked as at sign in. A
+  sign in, deletion or registration ceremony is never read as one, nor one as them.
+  Its random nonce is claimed in Redis (`SET NX`) before the assertion is checked, so
+  of two requests that loaded the same session one is refused, whatever the
+  authenticator's counter; Redis unavailable refuses.
+- A wrong password or code counts in the account's `password` limit and in the lockout
+  counters of a sign in, codes under their own name too; a right one clears nothing. A
+  code is spent under the account's row lock, so one code proves one request.
+- The stored registration ceremony records which proof was given, the passkey that
+  gave it, and a digest of the password hash and of the app's sealed secret.
+  `/register/finish` reads the account again under its row lock, in the transaction
+  that stores the passkey, and refuses (`proof_no_longer_accepted`) when that proof
+  would not be accepted now (an app turned on, a role began to require a factor), when
+  the password changed or the app was replaced, when the passkey that proved it no
+  longer works here, or when the ceremony holds no proof (a server from before). A
+  held session keeps its own refusal there.
+- With an app on, `POST /user/two-factor/setup` is refused before anything is stored.
+- When the session signed in is written in `routes/sign_in.rs`, the one place a session
+  is made. A session without it, or with a time in the future, is not recent.
+  Removing the password (`/user/password/remove`) or a passkey
+  (`/user/passkeys/{id}/revoke`) deletes it, so a session cannot take an account's
+  other proofs away and be left holding a recent sign in as the one that remains.
+
+*Known:* an open session can still create an API token, which acts as the account.
+Whoever holds an open session of an account that had no password, no app and no
+working passkey when it signed in, less than ten minutes ago, can add a passkey: that
+sign in is the only proof such an account has.
 
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a

@@ -380,8 +380,8 @@ pub(crate) enum Place<'a> {
     /// ([`crate::content::comment_kind`]).
     Host(Uuid, &'a str),
     /// A menu link, in this menu of the site
-    /// ([`crate::content::menu_link_kind`]).
-    Menu(&'a str),
+    /// ([`crate::content::menu_link_kind`]), and what its save asks for besides.
+    Menu(&'a str, &'a super::menu_link_store::LinkWrite),
     /// A tag, in this category of the site
     /// ([`crate::content::tag_kind`]).
     Category(&'a str),
@@ -714,8 +714,13 @@ impl Item {
     ) -> Result<Self> {
         let item_id = Uuid::now_v7();
         let mut tx = pool.begin().await.context("failed to start transaction")?;
-        if let Some(Place::Menu(menu)) = place {
-            crate::content::menu_link_kind::hold_menu(&mut tx, menu).await?;
+        if let Some(Place::Menu(menu, write)) = place {
+            if write.make_menu {
+                let site = crate::tenant_scope::write_tenant();
+                super::menu_link_store::hold_menus(&mut tx, site, &[menu]).await?;
+            } else {
+                crate::content::menu_link_kind::hold_menu(&mut tx, menu).await?;
+            }
         }
         let led = Self::create_in(
             &mut tx,
@@ -764,8 +769,10 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         place: Option<Place<'_>>,
     ) -> Result<bool> {
-        if let (Some(Place::Menu(_)), Some(fields)) = (&place, &mut input.fields) {
+        let mut led_anew = false;
+        if let (Some(Place::Menu(_, write)), Some(fields)) = (&place, &mut input.fields) {
             super::menu_link_store::keep_own_keys(None, fields);
+            led_anew = write.settle(tx, None, fields).await?;
         }
         // The menus of the links its address leads here, before any row.
         let led = alias.hold_menus_for_new(tx).await?;
@@ -773,7 +780,7 @@ impl Item {
         let revision_id = Uuid::now_v7();
         let (host, thread, menu, category) = match place {
             Some(Place::Host(host, thread)) => (Some(host), Some(thread), None, None),
-            Some(Place::Menu(menu)) => (None, None, Some(menu), None),
+            Some(Place::Menu(menu, _)) => (None, None, Some(menu), None),
             Some(Place::Category(category)) => (None, None, None, Some(category)),
             None => (None, None, None, None),
         };
@@ -894,6 +901,14 @@ impl Item {
             crate::content::item_write::WriteStage::Row,
         )
         .await?;
+        if led_anew {
+            super::menu_link_store::refuse_drawn_path(
+                tx,
+                item_id,
+                super::menu_link_store::Checks::All,
+            )
+            .await?;
+        }
 
         Ok(led)
     }
@@ -918,6 +933,7 @@ impl Item {
             None,
             None,
             HeldFirst::Nothing,
+            None,
         )
         .await
     }
@@ -958,6 +974,7 @@ impl Item {
     /// before its row ([`crate::content::menu_tree`]). Without, a menu link whose
     /// menu another write holds is written again from the start with it. So is an
     /// item whose address turns out to change once it is locked, the menus first.
+    /// `write` is what the save of a menu link asks for besides its fields.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -972,6 +989,7 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
         first: HeldFirst,
+        write: Option<&super::menu_link_store::LinkWrite>,
     ) -> Result<Option<Self>> {
         let mut input = input;
         let mut link = first == HeldFirst::Menu;
@@ -1009,6 +1027,7 @@ impl Item {
                 adoption,
                 expected,
                 menu.as_deref(),
+                write,
                 Some(held),
             )
             .await;
@@ -1046,7 +1065,8 @@ impl Item {
     /// when the request's site has no such item. The caller invalidates the
     /// navigation cache once the transaction commits. With `expected`, the
     /// locked row's current revision must be that one. `menu` is a menu link's
-    /// menu, which the caller has locked ([`crate::content::menu_tree`]).
+    /// menu, which the caller has locked ([`crate::content::menu_tree`]), and
+    /// `write` what the save of one asks for besides its fields.
     ///
     /// # Errors
     ///
@@ -1072,6 +1092,7 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
         menu: Option<&str>,
+        write: Option<&super::menu_link_store::LinkWrite>,
         held: Option<bool>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
@@ -1139,10 +1160,16 @@ impl Item {
         // What the row held, for the side effects of what it now holds: its
         // field map only when the input replaces it.
         let item_type = current.item_type;
+        let mut led_anew = false;
         let (fields, replaced) = match input.fields {
             Some(mut fields) => {
                 if current.kind == crate::content::kind::MENU_LINK_CODE {
                     super::menu_link_store::keep_own_keys(Some(&current.fields), &mut fields);
+                    if let Some(write) = write {
+                        led_anew = write
+                            .settle(tx, Some((id, &current.fields)), &mut fields)
+                            .await?;
+                    }
                 }
                 (fields, Some(current.fields))
             }
@@ -1278,6 +1305,10 @@ impl Item {
             Some(listing),
         )
         .await?;
+        if led_anew {
+            super::menu_link_store::refuse_drawn_path(tx, id, super::menu_link_store::Checks::All)
+                .await?;
+        }
 
         Ok(true)
     }

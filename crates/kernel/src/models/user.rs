@@ -886,6 +886,12 @@ impl User {
         verify_against(&self.pass, password)
     }
 
+    /// Verify a password against `hash`, a stored hash the caller read
+    /// itself; never for an empty one (an account with no password).
+    pub fn verify_against_hash(hash: &str, password: &str) -> bool {
+        verify_against(hash, password)
+    }
+
     /// Whether the stored hash is a Drupal one an import wrote
     /// ([`legacy_password`]), which a successful sign in replaces.
     #[must_use]

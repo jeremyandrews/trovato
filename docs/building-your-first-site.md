@@ -83,6 +83,8 @@ Navigation appears automatically in the site header. Out of the box you'll see:
 
 A top-level menu entry from any plugin appears in the navigation bar, sorted by weight, for every visitor who may see it. Once the site has a `main` menu (built under **Admin > Structure > Menus**), the header draws that menu instead of the plugin entries.
 
+A link in a menu leads to **A page of this site**, picked by the beginning of its title and followed when its address changes, or to **A path or web address**. A link you make in the **Menu settings** of a page's own form leads to that page. To keep more about each link, add fields behind **Fields of menu links** on the list of menus. A link that has no value yet for a field you made required is asked for it the next time its own form is saved.
+
 The navigation also shows account links:
 - **Logged in as {name}**, **Profile** and **Logout** for signed-in users, and **Admin** for those who may use the admin area
 - **Login** for anonymous visitors

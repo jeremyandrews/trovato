@@ -9,6 +9,11 @@
 -#}
 <template id="script-text" data-trovato-text>
 <span data-s="Close">{{ t(s="Close") }}</span>
+<span data-s="Suggestions">{{ t(s="Suggestions") }}</span>
+<span data-s="Nothing found">{{ t(s="Nothing found") }}</span>
+<span data-s="{title} chosen">{{ t(s="{title} chosen") }}</span>
+<span data-s="1 suggestion. Use the arrow keys to choose it.">{{ t(s="1 suggestion. Use the arrow keys to choose it.") }}</span>
+<span data-s="{count} suggestions. Use the arrow keys to choose one.">{{ t(s="{count} suggestions. Use the arrow keys to choose one.") }}</span>
 <span data-s="I understand this cannot be undone">{{ t(s="I understand this cannot be undone") }}</span>
 <span data-s="Choose media">{{ t(s="Choose media") }}</span>
 <span data-s="Browse existing">{{ t(s="Browse existing") }}</span>
@@ -178,6 +183,12 @@
 <span data-s="Zoom in">{{ t(s="Zoom in") }}</span>
 <span data-s="Zoom out">{{ t(s="Zoom out") }}</span>
 <span data-s="The map's background could not be loaded. The places and their links still work.">{{ t(s="The map's background could not be loaded. The places and their links still work.") }}</span>
+<span data-s="This browser does not support passkeys.">{{ t(s="This browser does not support passkeys.") }}</span>
+<span data-s="That passkey was not accepted. Try again.">{{ t(s="That passkey was not accepted. Try again.") }}</span>
+<span data-s="No passkey was used. Try again.">{{ t(s="No passkey was used. Try again.") }}</span>
+<span data-s="Follow your device's prompt…">{{ t(s="Follow your device's prompt…") }}</span>
+<span data-s="Registration failed.">{{ t(s="Registration failed.") }}</span>
+<span data-s="Passkey registered.">{{ t(s="Passkey registered.") }}</span>
 </template>
 {#- The tile server the map behaviour draws on (docs/design/display.md, "Maps"): written only on a page with a map, by the kernel from the operator's settings (routes::helpers::merge_page_assets inserts `map_tiles`), never from a page's own markup. static/js/behaviours/map.js reads the last one on the page. -#}
 {%- if map_tiles is defined and map_tiles %}

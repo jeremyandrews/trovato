@@ -7,6 +7,7 @@
 
 pub mod access_rule;
 pub mod account_access;
+pub mod account_proof;
 pub mod ai_assistant;
 pub mod ai_chat;
 pub mod ai_profile;
