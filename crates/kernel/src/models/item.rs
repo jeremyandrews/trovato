@@ -9,6 +9,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
+use crate::content::media_uploads::NewMedia;
 
 /// Item columns needed for a site listing, without the content document.
 #[derive(sqlx::FromRow)]
@@ -681,6 +682,7 @@ impl Item {
             None,
             None,
             None,
+            &NewMedia::default(),
         )
         .await
     }
@@ -694,6 +696,7 @@ impl Item {
     /// in it too, after `adoption` gives the files its `File` values attach a
     /// media item each ([`crate::content::media::adopt_files`]). `place` is where
     /// an item of a placed kind is; a menu is held until the item is stored.
+    /// `uploads` are the media items made with it, written before it.
     ///
     /// # Errors
     ///
@@ -711,6 +714,7 @@ impl Item {
         retention_days: Option<i32>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         place: Option<Place<'_>>,
+        uploads: &NewMedia<'_>,
     ) -> Result<Self> {
         let item_id = Uuid::now_v7();
         let mut tx = pool.begin().await.context("failed to start transaction")?;
@@ -721,6 +725,12 @@ impl Item {
             } else {
                 crate::content::menu_link_kind::hold_menu(&mut tx, menu).await?;
             }
+        }
+        if !uploads.is_empty() {
+            // The menus of the item's own address come before any row, and the
+            // media items are rows.
+            alias.hold_menus_for_new(&mut tx).await?;
+            uploads.write(&mut tx).await?;
         }
         let led = Self::create_in(
             &mut tx,
@@ -933,6 +943,7 @@ impl Item {
             None,
             None,
             HeldFirst::Nothing,
+            &NewMedia::default(),
             None,
         )
         .await
@@ -974,7 +985,10 @@ impl Item {
     /// before its row ([`crate::content::menu_tree`]). Without, a menu link whose
     /// menu another write holds is written again from the start with it. So is an
     /// item whose address turns out to change once it is locked, the menus first.
-    /// `write` is what the save of a menu link asks for besides its fields.
+    ///
+    /// `uploads` are the media items made with the save, written once those are
+    /// held: a new row refers to its author. `write` is what the save of a menu link
+    /// asks for besides its fields.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -989,6 +1003,7 @@ impl Item {
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
         first: HeldFirst,
+        uploads: &NewMedia<'_>,
         write: Option<&super::menu_link_store::LinkWrite>,
     ) -> Result<Option<Self>> {
         let mut input = input;
@@ -1014,6 +1029,7 @@ impl Item {
                     crate::content::profile_kind::hold_language(&mut tx, account).await?;
                 }
             }
+            uploads.write(&mut tx).await?;
             let written = Self::update_in(
                 &mut tx,
                 id,
@@ -1659,6 +1675,7 @@ impl Item {
             None,
             &crate::content::item_alias::AliasWrite::Keep,
             HeldFirst::Nothing,
+            &NewMedia::default(),
         )
         .await
     }
@@ -1886,6 +1903,7 @@ impl Item {
     /// `alias` is written on the item's row in the same transaction, after
     /// those checks: the draft's address is the item's at once, as before
     /// addresses were revision values, and a refusal writes neither.
+    /// `uploads` are the media items made with the save, written once `first` is held.
     /// Of `first`, the account of a profile is held before the row; a menu link
     /// has no drafts. Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
@@ -1902,6 +1920,7 @@ impl Item {
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
         first: HeldFirst,
+        uploads: &NewMedia<'_>,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut sure = false;
@@ -1918,6 +1937,7 @@ impl Item {
                     crate::content::profile_kind::hold_language(&mut tx, account).await?;
                 }
             }
+            uploads.write(&mut tx).await?;
             // Only an item the request's site can see takes a revision.
             let Some(row) = Self::lock_row(&mut tx, id).await? else {
                 anyhow::bail!("item not found: {id}");
@@ -2049,6 +2069,7 @@ impl Item {
             None,
             None,
             &crate::content::item_alias::AliasWrite::Keep,
+            &NewMedia::default(),
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -2062,8 +2083,9 @@ impl Item {
     /// The revision's unique values are claimed for the stage
     /// ([`crate::content::item_write::apply_row_effects`]) in the same
     /// transaction, after `adoption` gives the files its `File` values attach
-    /// a media item each ([`crate::content::media::adopt_files`]). Returns the
-    /// revision's id, title and fields.
+    /// a media item each ([`crate::content::media::adopt_files`]).
+    /// `uploads` are the media items made with the save, written before it.
+    /// Returns the revision's id, title and fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_stage_revision_checked(
         pool: &PgPool,
@@ -2083,10 +2105,12 @@ impl Item {
             &crate::content::file_refs::FileReferences,
         )>,
         alias: &crate::content::item_alias::AliasWrite,
+        uploads: &NewMedia<'_>,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
+        uploads.write(&mut tx).await?;
         // The revision takes its item's site; another site's item takes none.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");

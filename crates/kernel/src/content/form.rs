@@ -84,9 +84,14 @@ pub struct FormBuilder {
     /// The hint a `category_term` field limited to `vocabulary_owner` shows
     /// in place of suggestions while the form's owner field is empty.
     owner_hint: String,
-    /// What each `Media` field's select lists, by field name: a media item's id
-    /// and its words. The route resolves them.
-    media_choices: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// What each `Media` field shows, by field name. The route resolves it.
+    media: std::collections::HashMap<String, MediaWidget>,
+    /// How many slots a multi value field shows at least, by field name
+    /// (`with_slots`).
+    slots: std::collections::HashMap<String, usize>,
+    /// Whether each field with a `visible_when` condition shows, by field name
+    /// (`with_shown`).
+    shown: std::collections::HashMap<String, bool>,
     /// Per-field render mode, keyed by field name. A field with no entry is
     /// [`FieldMode::Editable`].
     field_modes: std::collections::HashMap<String, FieldMode>,
@@ -119,9 +124,73 @@ pub const LOG_WEIGHT: i32 = 950;
 /// Weight of the submit button: last.
 pub const SUBMIT_WEIGHT: i32 = 1000;
 
-/// What a `Media` field's select says it offers.
-const MEDIA_HELP: &str = "The media chosen already come first, then only the newest 50 media \
-                          items you may use.";
+/// What one `Media` field shows on a form: the media it lists, its search and
+/// its upload ([`FormBuilder::with_media`]).
+#[derive(Debug, Clone, Default)]
+pub struct MediaWidget {
+    /// The media listed, each its id and its words, the chosen ones first.
+    pub options: Vec<(String, String)>,
+    /// What the select says beside itself: how to choose from it, or why it is
+    /// empty.
+    pub help: Option<&'static str>,
+    /// The line saying there may be more than is listed, escaped. Where a search
+    /// for older media goes on stays in the form's state, on the server.
+    pub older: Option<String>,
+    /// The words last searched for.
+    pub words: String,
+    /// The upload; `None` for a person who may not create media.
+    pub upload: Option<MediaUploadInput>,
+    /// The address the form posts to, for its buttons to come back to the field.
+    pub action: String,
+}
+
+/// The upload of a [`MediaWidget`].
+#[derive(Debug, Clone, Default)]
+pub struct MediaUploadInput {
+    /// The MIME types the field's media types take, as an `accept` attribute;
+    /// `None` for any.
+    pub accept: Option<String>,
+    /// Whether a type the field takes holds an alternative text.
+    pub alt: bool,
+    /// Whether a type the field takes can be marked decorative.
+    pub decorative: bool,
+    /// The line saying how large a file may be, escaped.
+    pub limit: Option<String>,
+    /// Whether a file was sent with the form this one is shown again for.
+    pub again: bool,
+}
+
+/// The parts of a `Media` field's widget on a form, and the names they post.
+///
+/// Each part also carries a `data-media-…` attribute, and the fieldset holding
+/// them `data-media-field`, for a script to find them by.
+pub mod media_parts {
+    /// The fieldset of `field`'s widget. Its select has the field's own name.
+    pub fn group(field: &str) -> String {
+        format!("{field}--media")
+    }
+    /// The words to search for.
+    pub fn words(field: &str) -> String {
+        format!("{field}--words")
+    }
+    /// The button that searches.
+    pub fn find(field: &str) -> String {
+        format!("{field}--find")
+    }
+    /// The line saying there may be more.
+    pub fn more(field: &str) -> String {
+        format!("{field}--more")
+    }
+    /// The button that lists older media; its value is where they start.
+    pub fn older(field: &str) -> String {
+        format!("{field}--older")
+    }
+    /// The checkbox saying the uploaded picture is decoration.
+    pub fn decorative(field: &str) -> String {
+        format!("{field}--decorative")
+    }
+    pub use crate::content::media_uploads::{alt_element as alt, upload_element as upload};
+}
 
 impl FormBuilder {
     /// Create a new form builder for a content type.
@@ -138,7 +207,9 @@ impl FormBuilder {
             publish_allowed: false,
             layout_allowed: false,
             field_kinds: Default::default(),
-            media_choices: Default::default(),
+            media: Default::default(),
+            slots: Default::default(),
+            shown: Default::default(),
             upload_limit: None,
             title_optional: false,
             posted: None,
@@ -152,31 +223,6 @@ impl FormBuilder {
     pub fn with_posted(mut self, posted: Option<&super::submission::PostedForm>) -> Self {
         self.posted = posted.cloned();
         self
-    }
-
-    /// The places the repeating field `field` shows, each with what is stored for
-    /// it, and whether another value fits. A form shown again has those the
-    /// submission filled. One is left empty while another value fits.
-    fn slots<'v>(
-        &self,
-        field: &FieldDefinition,
-        value: Option<&'v serde_json::Value>,
-        mode: FieldMode,
-    ) -> (Vec<Option<&'v serde_json::Value>>, bool) {
-        let mut slots: Vec<_> = field_value::form_values(value)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let editable = mode == FieldMode::Editable;
-        let posted = self.posted.as_ref().filter(|_| editable);
-        if let Some(filled) = posted.and_then(|p| p.slots_of(&field.field_name)) {
-            slots.resize(filled, None);
-        }
-        let room = usize::try_from(field.cardinality).map_or(true, |max| slots.len() < max);
-        if room && editable {
-            slots.push(None);
-        }
-        (slots, room)
     }
 
     /// What the control `input` of `field` shows: what is stored, or for a
@@ -265,13 +311,53 @@ impl FormBuilder {
         self
     }
 
-    /// Supply what each `Media` field's select lists, keyed by field name.
-    pub fn with_media_choices(
-        mut self,
-        choices: std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> Self {
-        self.media_choices = choices;
+    /// Supply what each `Media` field shows, keyed by field name.
+    pub fn with_media(mut self, media: std::collections::HashMap<String, MediaWidget>) -> Self {
+        self.media = media;
         self
+    }
+
+    /// Show at least this many slots of each multi value field, by field name,
+    /// up to its cardinality: a form shown again keeps the values a script made
+    /// room for.
+    pub fn with_slots(mut self, slots: std::collections::HashMap<String, usize>) -> Self {
+        self.slots = slots;
+        self
+    }
+
+    /// Whether each field with a `visible_when` condition shows on a form shown
+    /// again, by field name: what was posted decides it. The stored values decide
+    /// it for a field that is not named.
+    pub fn with_shown(mut self, shown: std::collections::HashMap<String, bool>) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    /// The slots of a multi value field on a form: its stored values, then one
+    /// empty while there is room, and as many more as the form is to show.
+    fn slots_of<'v>(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&'v serde_json::Value>,
+        mode: FieldMode,
+    ) -> (Vec<Option<&'v serde_json::Value>>, bool) {
+        let stored = field_value::form_values(value);
+        let most = usize::try_from(field.cardinality).unwrap_or(usize::MAX);
+        let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
+        if mode == FieldMode::Editable {
+            let least = self.slots.get(&field.field_name).copied().unwrap_or(0);
+            let wanted = (slots.len() + 1).max(least).min(most);
+            while slots.len() < wanted {
+                slots.push(None);
+            }
+        }
+        let filled = slots.iter().flatten().count().max(
+            self.slots
+                .get(&field.field_name)
+                .copied()
+                .unwrap_or_default(),
+        );
+        (slots, filled < most)
     }
 
     /// Name the item the form edits (see the `item_id` field).
@@ -416,13 +502,16 @@ impl FormBuilder {
             match field.visible_when_condition() {
                 None => built.extend(elements),
                 Some(when) => {
-                    let shown = crate::content::submission::is_visible(
-                        field,
-                        &self.content_type,
-                        stored.and_then(serde_json::Value::as_object),
-                        &[],
-                        None,
-                    );
+                    let shown = self.shown.get(&field.field_name).copied();
+                    let shown = shown.unwrap_or_else(|| {
+                        crate::content::submission::is_visible(
+                            field,
+                            &self.content_type,
+                            stored.and_then(serde_json::Value::as_object),
+                            &[],
+                            None,
+                        )
+                    });
                     built.push((
                         format!("{}--when", field.field_name),
                         visible_when_wrapper(&when, shown, weight, elements),
@@ -454,6 +543,9 @@ impl FormBuilder {
     ) -> Vec<(String, FormElement)> {
         if matches!(field.field_type, FieldType::Plugin { .. }) {
             return self.plugin_elements(field, value, mode, weight);
+        }
+        if matches!(field.field_type, FieldType::Media) {
+            return vec![self.media_elements(field, value, mode, weight)];
         }
         let name = &field.field_name;
         if !crate::content::field_values::stores_a_list(field) {
@@ -527,12 +619,7 @@ impl FormBuilder {
             return vec![(name.clone(), widget.weight(weight))];
         }
 
-        // Several media are one select too: all that can be chosen is listed.
-        if matches!(field.field_type, FieldType::Media) {
-            return vec![(name.clone(), self.widget(field, value, mode).weight(weight))];
-        }
-
-        let (slots, room) = self.slots(field, value, mode);
+        let (slots, room) = self.slots_of(field, value, mode);
 
         let mut container = FormElement::container()
             .title(field.label.clone())
@@ -562,6 +649,134 @@ impl FormBuilder {
             container = container.child(input, widget.weight(delta_weight));
         }
         vec![(name.clone(), container)]
+    }
+
+    /// A `Media` field: its select, its search and its upload, in one fieldset
+    /// named for the field. The select lists the media chosen; "Find media"
+    /// builds the form again with it listing others too. A field the viewer may
+    /// only see is the select alone, disabled.
+    fn media_elements(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+        weight: i32,
+    ) -> (String, FormElement) {
+        let name = &field.field_name;
+        let mut select = self.widget(field, value, mode);
+        let Some(media) = self.media.get(name).filter(|_| mode == FieldMode::Editable) else {
+            return (name.clone(), select.weight(weight));
+        };
+        // An upload answers a required field as well as a choice does, so the
+        // browser may not ask for the choice; the server asks for either.
+        select.required = false;
+        select = select
+            .title("Media")
+            .attribute("data-media-select", name.clone());
+        if let Some(help) = media.help {
+            select = select.description(help);
+        }
+        let back = format!("{}#{}", media.action, media_parts::group(name));
+        // A search changes nothing, so it asks for no valid form.
+        let button = |label: &str, part: &str| {
+            FormElement::submit(label)
+                .attribute("class", "button--secondary")
+                .attribute(part, name.clone())
+                .attribute("formnovalidate", "formnovalidate")
+                .attribute("formaction", back.clone())
+        };
+        let mut group = FormElement::fieldset()
+            .title(field.label.clone())
+            .weight(weight)
+            .attribute("id", media_parts::group(name))
+            .attribute("data-media-field", name.clone())
+            .attribute("data-cardinality", field.cardinality.to_string())
+            .attribute(
+                "data-media-types",
+                crate::content::media_field::allowed_types(field).join(" "),
+            )
+            .child(name.clone(), select.weight(0));
+        if field.required {
+            group = group.description(if media.upload.is_some() {
+                "Required: choose a media item or upload a file."
+            } else {
+                "Required: choose a media item."
+            });
+        }
+        if let Some(line) = &media.older {
+            let id = media_parts::more(name);
+            group = group
+                .child(
+                    id.clone(),
+                    FormElement::markup(format!(
+                        r#"<p class="form-item__description" id="{id}" data-media-more="{name}">{line}</p>"#
+                    ))
+                    .weight(1),
+                )
+                .child(
+                    media_parts::older(name),
+                    button("Show older", "data-media-older")
+                        .attribute("value", "1")
+                        .attribute("aria-describedby", id)
+                        .weight(2),
+                );
+        }
+        group = group
+            .child(
+                media_parts::words(name),
+                FormElement::input("search")
+                    .title("Words to find")
+                    .description("Leave it empty for the newest media.")
+                    .attribute("data-media-words", name.clone())
+                    .default_value(media.words.clone())
+                    .weight(3),
+            )
+            .child(
+                media_parts::find(name),
+                button("Find media", "data-media-find").weight(4),
+            );
+        let Some(upload) = &media.upload else {
+            return (media_parts::group(name), group);
+        };
+        let mut file = FormElement::file()
+            .title("Upload a file")
+            .attribute("data-media-upload", name.clone())
+            .weight(5);
+        if let Some(accept) = &upload.accept {
+            file = file.attribute("accept", accept.clone());
+        }
+        if upload.again {
+            file = file.description("Choose the file again. It was not kept.");
+        }
+        group = group.child(media_parts::upload(name), file);
+        if let Some(limit) = &upload.limit {
+            group = group.child(
+                format!("{name}--limit"),
+                FormElement::markup(format!(r#"<p class="form-item__description">{limit}</p>"#))
+                    .weight(6),
+            );
+        }
+        if upload.alt {
+            group = group.child(
+                media_parts::alt(name),
+                FormElement::textfield()
+                    .title("Alternative text of the uploaded image")
+                    .description("What the image shows, for people who cannot see it.")
+                    .attribute("data-media-alt", name.clone())
+                    .weight(7),
+            );
+        }
+        if upload.decorative {
+            group = group.child(
+                media_parts::decorative(name),
+                FormElement::checkbox()
+                    .title("The uploaded image is decorative")
+                    .description("It needs no alternative text.")
+                    .attribute("data-media-decorative", name.clone())
+                    .weight(8),
+            );
+        }
+        (media_parts::group(name), group)
     }
 
     /// A plugin kind field: every part is an element built from the kind's
@@ -617,7 +832,7 @@ impl FormBuilder {
             return vec![(name.clone(), container)];
         }
 
-        let (slots, room) = self.slots(field, value, mode);
+        let (slots, room) = self.slots_of(field, value, mode);
         container = container.attribute("data-cardinality", field.cardinality);
         if field.cardinality > 0 {
             container = container.attribute("data-max-items", field.cardinality);
@@ -800,33 +1015,25 @@ impl FormBuilder {
                 FormElement::select(options).default_value(text)
             }
             FieldType::Telephone => FormElement::input("tel").default_value(text),
-            // The media chosen and the newest others, in one plain select. BG15l
-            // replaces it with the media picker.
+            // The media the form lists, in one plain select (`media_elements`).
             FieldType::Media => {
                 let chosen: Vec<String> = crate::content::file_refs::distinct_uuids(value)
                     .iter()
                     .map(ToString::to_string)
                     .collect();
-                let mut choices = self
-                    .media_choices
-                    .get(&field.field_name)
-                    .cloned()
-                    .unwrap_or_default();
-                // A form no route gave choices still keeps what is stored.
-                let listed: std::collections::HashSet<&str> =
-                    choices.iter().map(|(choice, _)| choice.as_str()).collect();
-                let mut options: Vec<(String, String)> = chosen
-                    .iter()
-                    .filter(|id| !listed.contains(id.as_str()))
-                    .map(|id| (id.clone(), id.clone()))
-                    .collect();
-                options.append(&mut choices);
+                let options: Vec<(String, String)> = match self.media.get(&field.field_name) {
+                    // All there is to choose from: a stored one that is missing
+                    // was left out by the editor.
+                    Some(media) => media.options.clone(),
+                    // A form no route gave choices still keeps what is stored.
+                    None => chosen.iter().map(|id| (id.clone(), id.clone())).collect(),
+                };
                 let select = if crate::content::field_values::stores_a_list(field) {
                     FormElement::multi_select(options).default_value(serde_json::json!(chosen))
                 } else {
                     FormElement::select(options).default_value(text)
                 };
-                select.data_options().description(MEDIA_HELP)
+                select.data_options()
             }
             FieldType::RecordReference(target_type) => {
                 let id = text;
