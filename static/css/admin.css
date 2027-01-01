@@ -1590,6 +1590,11 @@
         min-inline-size: 10rem;
     }
 
+    /* A checkbox among the filters keeps its own size, beside its label. */
+    .filter-form.form input[type="checkbox"] {
+        min-inline-size: 0;
+    }
+
     .filter-form.form .form-actions {
         display: flex;
         flex-wrap: wrap;
