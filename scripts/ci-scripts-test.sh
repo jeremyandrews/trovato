@@ -1407,7 +1407,8 @@ if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budget
 
 # The last Admin accessibility job runs whatever became of its parts, a
 # cancelled run included, and its own check is run here on each outcome: only
-# modes, a kernel and parts that all succeeded pass.
+# modes, a kernel and parts that all succeeded pass, or a skip the `changes` job
+# succeeded in saying, with a kernel that passed (B575cd).
 a11y_verdict_always() {
   awk '
     /^  admin-a11y-all:/ { on = 1; next }
@@ -1428,6 +1429,19 @@ awk '/^  admin-a11y-all:/ { on = 1; next } on && /^  [a-z]/ { exit }
 expect "admin a11y: the modes, the kernel and every part passed" 0 env RESULTS="success success success" bash -e "$WORK/a11y-verdict.sh"
 for results in "success success failure" "success success cancelled" "success success skipped" "success failure skipped" "success cancelled skipped" "failure success skipped" "cancelled success skipped" "skipped success skipped" "success success " ""; do
   expect "admin a11y: '$results' fails" 1 env RESULTS="$results" bash -e "$WORK/a11y-verdict.sh"
+done
+a11y_verdict() { env CHANGES="$1" RULE="$2" RESULTS="$3" bash -e "$WORK/a11y-verdict.sh"; }
+expect "admin a11y: a skip the changes job said passes" 0 a11y_verdict success none "skipped success skipped"
+for results in "skipped failure skipped" "skipped cancelled skipped" "skipped skipped skipped" "success success success" "success success failure" "success success cancelled" "success success skipped" "failure success skipped" "cancelled success skipped" "skipped success failure" "skipped success success" ""; do
+  expect "admin a11y: '$results' where a skip was said fails" 1 a11y_verdict success none "$results"
+done
+for changes in failure cancelled skipped ""; do
+  expect "admin a11y: a skip from a changes job that is '$changes' fails" 1 a11y_verdict "$changes" none "skipped success skipped"
+  expect "admin a11y: every part passing after a changes job that is '$changes' passes" 0 a11y_verdict "$changes" none "success success success"
+done
+for rule in all '["light","rtl"]' "" '"none"' "none none"; do
+  expect "admin a11y: everything skipped on an answer of '$rule' fails" 1 a11y_verdict success "$rule" "skipped success skipped"
+  expect "admin a11y: every part passing on an answer of '$rule' passes" 0 a11y_verdict success "$rule" "success success success"
 done
 
 # The Test and Coverage jobs split over the same shards (B619a), Coverage's with
@@ -1550,9 +1564,16 @@ skip_wiring() { # skip_wiring <ci.yml>
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
-  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
+  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none') }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
   if ! job_has admin-a11y-modes -F './scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "admin-a11y-modes does not run ci-admin-a11y-modes.sh"; ok=1; fi
   if ! job_has admin-a11y -xF '      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}'; then echo "the administration's parts are not told the modes"; ok=1; fi
+  if ! job_has admin-a11y -xF "    if: \${{ !cancelled() && needs.admin-a11y-modes.result == 'success' && needs.a11y-kernel.result == 'success' }}"; then echo "admin-a11y's if: is not the expected one"; ok=1; fi
+  # In the step that gives the verdict and in the one that works the modes out.
+  local input
+  for input in 'RULE: ${{ needs.changes.outputs.admin_modes }}' 'CHANGES: ${{ needs.changes.result }}'; do
+    if [ "$(grep -cxF "          $input" "$WORK/jobs/admin-a11y-all")" != 2 ]; then echo "a step of admin-a11y-all is not told the answer: $input"; ok=1; fi
+  done
+  if [ "$(grep -cxF "        if: \${{ !cancelled() && needs.a11y-kernel.result == 'success' && steps.modes.outputs.skip != 'true' }}" "$WORK/jobs/admin-a11y-all")" != 3 ]; then echo "admin-a11y-all counts tests on a skip, or not otherwise"; ok=1; fi
   if ! job_has admin-a11y-all -F './scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"'; then echo "admin-a11y-all does not run ci-admin-a11y-result.sh"; ok=1; fi
   if ! job_has admin-a11y-all -xF '          MODES: ${{ steps.modes.outputs.modes }}'; then echo "admin-a11y-all does not hold the reports to the modes it worked out itself"; ok=1; fi
   # The Test shards' passes: the condition of each step in the chain. What
@@ -1596,6 +1617,13 @@ skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
 skip_wiring_edit "the administration's modes skipped when the changes job is fail" "/^  admin-a11y-modes:\$/,/^  admin-a11y:\$/s/if: .*/if: needs.changes.result == 'success'/"
+skip_wiring_edit "the administration's checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.admin_modes != 'none')/needs.changes.outputs.admin_modes != 'none'/"
+skip_wiring_edit "the administration's parts starting when their kernel failed fail" "/^  admin-a11y:\$/,/^  admin-a11y-all:\$/s/ && needs.a11y-kernel.result == 'success'//"
+for input in RULE CHANGES; do
+  skip_wiring_edit "a verdict on the administration that is not told $input fails" "/^      - name: Every part passed\$/,/^        run:/{/^          $input: /d;}"
+  skip_wiring_edit "a last job whose modes step is not told $input fails" "/^        id: modes\$/,/^        run:/{/^          $input: /d;}"
+done
+skip_wiring_edit "a last job that leaves the count of the tests out for another reason fails" "s/steps.modes.outputs.skip != 'true'/steps.modes.outputs.skip == 'false'/"
 skip_wiring_edit "parts of the administration that are not told the modes fail" '/^      MODES: /d'
 skip_wiring_edit "a last job that takes the administration's modes from the parts' job fails" 's/steps.modes.outputs.modes/needs.admin-a11y-modes.outputs.modes/'
 skip_wiring_edit "a last job that does not work the administration's modes out fails" 's/ci-admin-a11y-result.sh/true/'
@@ -1656,6 +1684,17 @@ expect "admin a11y: the modes are said to be checked last, and only then" 0 last
 sed 's/^      - name: Say which modes were checked$/&\
         if: ${{ !cancelled() }}/' "$ROOT/.github/workflows/ci.yml" > "$WORK/said.yml"
 expect "admin a11y: saying so after a failed part fails" 1 last_step "$WORK/said.yml"
+# A skip: nothing is counted, and the last step says why.
+expect "admin result: a skip passes" 0 admin_result none success ""
+has "admin result: and the tests are not counted" "$WORK/admin.out" "skip=true"
+has "admin result: and the last step says why nothing was checked" "$WORK/admin.out" 'checked=The administration'"'"'s checks did not run: every file this pull request changes is on the list of paths that cannot change the administration (the job Which checks this change needs). They run in full on `main`.'
+expect "admin result: a skip with parts that were given modes fails" 1 admin_result none success "$PAIR"
+if [ -s "$WORK/admin.out" ]; then fail "admin result: and says no skip"; else pass "admin result: and says no skip"; fi
+for changes in failure cancelled skipped; do
+  expect "admin result: a skip from a changes job that is $changes fails" 1 admin_result none "$changes" ""
+  expect "admin result: every mode on a skip from a changes job that is $changes passes" 0 admin_result none "$changes" "$MODES4"
+  if grep -q "^skip=" "$WORK/admin.out"; then fail "admin result: and its tests are counted"; else pass "admin result: and its tests are counted"; fi
+done
 expect "admin result: every mode on main passes" 0 admin_result "" skipped "$MODES4"
 expect "admin result: every mode after a failed changes job passes" 0 admin_result "$PAIR" failure "$MODES4"
 expect "admin result: two modes after a failed changes job fail" 1 admin_result "$PAIR" failure "$PAIR"
