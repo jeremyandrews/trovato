@@ -350,8 +350,11 @@ viewer may not be served, or an id naming no file, is left out of both.
 
 `routes::comment::render_thread` builds `elements/comments.html`'s context; the
 reply, edit and delete pages (`comment-page.html`) build the same shape for one
-comment through `comment_for_page`. Each comment in `comments` (and the single
-`comment` the other pages carry) is:
+comment. Each comment in `comments` (and the single `comment` the other pages
+carry) is as below. The reply page also has `preview` when the writer asked for
+one: the comment being written, which has no `id` yet, with `author_name`,
+`created`, `subject`, `body_html`, `fields` and `fields_html`, each as in this
+table.
 
 | Key | What it holds |
 |---|---|
@@ -361,6 +364,8 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe`. It is the one field here that is printed escaped, where `body_html` is printed with `| safe` for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
+| `comment.fields_html` | The fields the comment's type adds, drawn by its display settings, without those this viewer may not see. Printed with `| safe`. Empty when there are none. |
+| `comment.fields` | The same values by field name, for a template that draws them itself. They are what was typed: print them with autoescape on. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
 | `comment.in_reply_to` | From depth 4, the name of the author of the comment it answers when that comment is on the same page; absent on the single-comment pages. |
 | `comment.in_reply_to_earlier_page` | From depth 4, true when the comment it answers is on an earlier page of the thread. |

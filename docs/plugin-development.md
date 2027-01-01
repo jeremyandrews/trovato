@@ -2083,6 +2083,32 @@ it out. A plugin without the key gets the payload it always got, with no
   Saving one fires `tap_user_update`, once, as a change of the account does, beside
   `tap_item_update` for a plugin that names `profile`.
 
+A comment tap gets the whole comment: `id`, `item_id`, `parent_id`, `author_id`,
+`subject`, `body`, `body_format`, `status`, `created`, `changed`, `tombstone` and
+`depth`. A site may add fields to its comments. When the comment has a value in
+one, the payload also has `fields`, an object of the values by field name:
+
+```rust
+#[plugin_tap]
+pub fn tap_comment_insert(comment: serde_json::Value) -> serde_json::Value {
+    if let Some(rating) = comment["fields"]["rating"].as_i64() {
+        // A comment with a rating.
+    }
+    serde_json::json!({})
+}
+```
+
+The names are the site's, so read one only where a setting of your plugin names
+it. The values are all there, those limited to a role too: do not show them to
+somebody without asking. When the comment's type adds fields, the payload also has
+`public_fields`: what a visitor who is not signed in is shown of them, value by value
+under the field's name, and `null` for one that has nothing to show. A link to an
+item that visitor may not open is not in it, its text included. A link to one they
+may open has a `title`, its own or else the item's in the item's own language, and
+not the item's id. This holds for a link to an item picked as one: an address that was
+typed, `/item/<id>` too, is there as typed. A field that points at an item or a tag is
+left out. Send no other value to a service outside the site.
+
 ### Implementing Access Control
 
 ```rust
@@ -2250,7 +2276,29 @@ change to one. A person's own profile is no exception: they do not see its field
 either. `/user/profile` still saves their account, leaves the profile's fields as
 they are, and says so when a form from before the failure had changed one. The
 kernel reads whether a person wants mail itself and asks no plugin, so nobody's
-mail goes on or off. No cache keeps a page made without its fields. The static search
+mail goes on or off.
+
+The fields a site adds to its comments follow the same rule, on every page, form and
+answer that has a comment, and `public_fields` in a comment tap is then empty. A comment that gives a field a new value is refused meanwhile where a
+plugin hears of it by a comment tap, because `public_fields` could not say what
+everybody is shown of it. That holds for administrators too. So is every new comment of
+a type with a required field that is hidden, from everyone but administrators, and from
+them as well where a plugin hears of it; a reference field (to items or tags) is not
+in a comment tap, and keeps no administrator from commenting. Both say that comments cannot be taken at the
+moment. A comment form that was open when the plugin failed is refused too when
+something was typed into such a field, and keeps what was typed.
+
+The words of a comment stay on its pages: like a title, they are shown by
+the rules of the comment, and this tap is not asked about them there. What does ask
+about `body` leaves them out: listings made with Gather, the item tools, the version
+screens and the host functions that give a plugin an item. JSON sent to
+`/item/{id}/edit` with another `body` is refused. On a page, a gather whose own filter
+reads the `body`, `parent` or `tombstone` of comments goes on listing while a plugin
+fails, also where a plugin that hides one of them emptied it before; a filter its reader
+fills in, and an order, by one of them is left out. One with a filter that takes its
+value from the address lists nothing. A background export of such a gather
+may then hold no comments. No cache
+keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.
 The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
 `trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and

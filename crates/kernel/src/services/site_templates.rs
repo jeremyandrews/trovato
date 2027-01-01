@@ -335,6 +335,50 @@ async fn copy_item_type_in(
     Ok(true)
 }
 
+/// Give the site `tenant` the comment type `template` names for its comments,
+/// unless the site has it, on `conn`: a content type names a comment type of its
+/// own site. The name of the one that was copied.
+///
+/// # Errors
+///
+/// When the site has a type of that name that is no comment type, or the main
+/// site has no such template, or a statement fails.
+async fn copy_comment_type_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    template: &ItemType,
+) -> Result<Option<String>> {
+    let named = crate::content::comment_fields::type_of(Some(&template.settings));
+    let comments = |t: &ItemType| t.kind == crate::content::kind::COMMENT_KIND;
+    // A network may have a type of its own of the name the kernel's comment type
+    // has: comments then have the kernel's fields alone, and there is none to copy.
+    let kernels = named == crate::content::comment_kind::COMMENT_TYPE;
+    match ItemType::find_for(&mut *conn, tenant, named).await? {
+        Some(own) if kernels || comments(&own) => return Ok(None),
+        Some(_) => bail!(
+            "the comments of {:?} are of the comment type {named:?}, and the site has a type of \
+             that name which is none",
+            template.type_name
+        ),
+        None => {}
+    }
+    let Some(row) = ItemType::hold_shared(&mut *conn, named)
+        .await?
+        .filter(|row| row.template && comments(&row.item_type))
+    else {
+        if kernels {
+            return Ok(None);
+        }
+        bail!(
+            "the comments of {:?} are of the comment type {named:?}, which the main site does not \
+             have",
+            template.type_name
+        );
+    };
+    copy_item_type_in(conn, tenant, &row.item_type).await?;
+    Ok(Some(named.to_string()))
+}
+
 /// Copy every template into the new site `tenant`, on its creation's own
 /// transaction, after the roles every site has were seeded: each item type the
 /// main site wrote, and each ordinary network role holding a permission a site
@@ -449,6 +493,7 @@ async fn adopt_item_type(
         .execute(&mut *tx)
         .await
         .context("failed to wait for the item types")?;
+    ItemType::wait_for_site_deletions(&mut tx).await?;
     // Held, so that the copy is of the template as it is when this commits.
     let template = match ItemType::hold_shared(&mut tx, name).await? {
         Some(row) if row.template => row.item_type,
@@ -457,6 +502,12 @@ async fn adopt_item_type(
     };
     let mut fields = crate::content::type_import::field_names(&template.settings);
     let mut reindexed = false;
+    // Only where the site takes the template's settings: one that keeps its own
+    // type keeps the comment type that names.
+    let takes = replace || ItemType::find_own(&mut *tx, tenant, name).await?.is_none();
+    if takes {
+        copy_comment_type_in(&mut tx, tenant, &template).await?;
+    }
     let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
         Adopted::Copied { holds: fields }
     } else {
@@ -560,6 +611,15 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         else {
             continue;
         };
+        // The comment type it names first: a content type names one of its site.
+        let named = crate::content::comment_fields::type_of(Some(&template.item_type.settings));
+        if let Some(comments) = ItemType::hold_shared(&mut tx, named).await?
+            && comments.template
+            && comments.item_type.kind == crate::content::kind::COMMENT_KIND
+        {
+            crate::services::catalogue_split::copy_to_sites(&mut tx, &comments.item_type, false)
+                .await?;
+        }
         let given =
             crate::services::catalogue_split::copy_to_sites(&mut tx, &template.item_type, false)
                 .await?;

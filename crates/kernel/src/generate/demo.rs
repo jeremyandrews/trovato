@@ -708,6 +708,7 @@ pub async fn seed(
                     &crate::content::comment_kind::ImportedComment {
                         id: comment_id,
                         host_id: item,
+                        item_type: crate::content::comment_kind::COMMENT_TYPE,
                         parent_id: parents.last().copied(),
                         author_id: crate::services::tenant_service::site_account_id(
                             tenant,
@@ -786,6 +787,7 @@ pub async fn seed(
                         hidden: false,
                         plugin: crate::plugin::names::CORE.to_string(),
                         stage_id: crate::models::stage::LIVE_STAGE_ID,
+                        follows_page: false,
                         created: 0,
                         changed: 0,
                     })

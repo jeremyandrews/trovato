@@ -89,6 +89,62 @@ carries the next one in its own `X-CSRF-Token` header; send that one next.
 `Trovato.fetch` in `static/js/trovato.js` does both. A request authenticated by
 a bearer token needs no CSRF token.
 
+### Adding a passkey, an app or recovery codes
+
+A session alone does not add a way into its account. `POST /user/webauthn/register/start`
+and `POST /user/recovery-codes/generate` take, in their JSON body, the proof the account
+gives: `current_password`, `code` (a string: a code from the app or an unused recovery
+code), or `passkey`, the assertion of one of the account's passkeys. Which one is accepted
+depends on the account: a code when it has an authenticator app; a passkey when a role
+requires a second factor and it has a passkey that works on this site; the password, or a
+passkey, when it has a password; a passkey when it has only a passkey; and otherwise a sign
+in made in this session less than 10 minutes ago, with an empty body.
+
+```
+POST /user/webauthn/register/start
+Content-Type: application/json
+X-CSRF-Token: <token>
+
+{"current_password": "secret"}
+```
+
+Every start needs its own proof. Without one, or with one of a kind the account may not
+give, the answer is `403`:
+
+```json
+{
+  "code": "proof_required",
+  "message": "Current password is required.",
+  "request_id": "…",
+  "proofs": ["password"],
+  "field": "current_password"
+}
+```
+
+`proofs` lists what the account may give (`code`, `passkey`, `password`,
+`recent_sign_in`). A wrong password, code or assertion answers `403` with
+`"code": "proof_wrong"`, a locked account `"code": "proof_locked"`, a sign in that is too
+old `"code": "sign_in_again"`, and the account's limit of 5 a minute `429`. A wrong
+password or code counts toward the sign in lock, as at sign in.
+
+For a passkey, first `POST /user/webauthn/proof/start` with
+`{"purpose": "add_passkey"}` (or `"set_up_app"`, `"recovery_codes"`, `"link_provider"`).
+The answer holds `options` for `navigator.credentials.get()`, offering only the passkeys
+that work on this site, and the next `csrf_token`. Send what the browser returns as
+`passkey`. It proves one request, of that purpose, for that account, within five minutes.
+
+`POST /user/webauthn/register/finish` refuses with `403` `"code": "proof_no_longer_accepted"`
+when the account changed after the start in a way the proof would not be accepted for now:
+an app was turned on or replaced, a role began to require a second factor, the password
+changed, or the passkey that gave the proof was removed.
+
+Removing the password or a passkey ends the session's recent sign in: an account left
+with neither signs in again before it adds one.
+
+The pages `/user/two-factor` and `/user/linked-accounts` ask the same, in form fields of
+the same names (the assertion as JSON in `passkey_proof`). They are pages, not JSON: a
+refused proof draws the page again, `422`, with the reason at the field.
+
 ### Bearer Tokens
 
 For external frontends, Bearer tokens avoid cookie/CORS complexity.
@@ -304,6 +360,11 @@ GET /api/v1/item/{item_id}/comments?page=1&per_page=20&include=author
 }
 ```
 
+When the comment's type adds fields ([comment items](design/Design-Content-Model.md#comment-items)),
+the object also has `fields`, their values by field name, without those the
+caller may not see: `"fields": {"rating": 4}`. It is absent when there is
+nothing to show. This holds for every answer that carries a comment.
+
 ### Create Comment
 
 Requires authentication. `subject` is optional plain text (never a text
@@ -315,6 +376,12 @@ Content-Type: application/json
 
 {"subject": "Re: the article", "body": "Nice article!", "parent_id": null}
 ```
+
+`fields` holds the values of the fields the comment type of the item's content
+type adds: `{"body": "Nice article!", "fields": {"rating": 4}}`. A name the type
+does not add is a 400. A value that breaks a field's constraints is a 422 whose
+`details` name the field and the code (`required`, `min`, `max` and so on), as
+for an item, and a field the caller may not write is refused.
 
 **Response (201):** Comment object.
 
@@ -328,7 +395,10 @@ GET /api/v1/comment/{id}?include=author
 
 Requires authentication. Must be comment author or admin. `subject` absent
 leaves it unchanged; present (including `""`) replaces it, independently of
-`body` — a request can change one without the other.
+`body`, so a request can change one without the other. `fields` changes the fields
+it names and leaves the others as they are; `null` empties one. A field you may see
+but not change is refused, and so is the whole request: nothing of it is saved. So
+send the fields you change, not all of those you read.
 
 ```
 PUT /api/v1/comment/{id}

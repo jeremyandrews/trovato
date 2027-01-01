@@ -2420,6 +2420,7 @@ async fn resolve_item_references(
                     }),
                 type_label: None,
                 excerpt: None,
+                comment: item.kind == crate::content::kind::COMMENT_CODE,
             },
             item_type: item.item_type.clone(),
             title: item.title.clone(),

@@ -16,75 +16,15 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use common::{TestApp, run_test};
 use field_guard_site::{OPEN, PRIVATE, PUBLIC, SECRET, Site, TYPE};
-use field_guard_site::{admin, get, make_item, make_note, member, visitor};
+use field_guard_site::{admin, asked_by_a_plugin, break_guard, gather, get, holds_no_field};
+use field_guard_site::{make_item, make_note, member, page, visitor};
 use serde_json::{Value, json};
-use trovato_kernel::gather::types::GatherQuery;
 use trovato_kernel::models::{Item, UpdateItem};
 use trovato_kernel::routes::api_search::{ResultRef, build_results_context};
 use trovato_kernel::search::SearchSettings;
 use trovato_kernel::services::ai_chat::ChatConfig;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
-
-/// Break the guard's module, as a bad copy of a release does.
-fn break_guard(site: &Site) {
-    std::fs::write(site.guard_file("wasm"), "not a module").unwrap();
-}
-
-/// A gather of the notes, its title and both fields in each row, with a feed.
-async fn gather(app: &TestApp, id: &str, more: Value) {
-    let mut definition = json!({
-        "base_table": "item",
-        "item_type": TYPE,
-        "fields": [
-            { "field_name": "title" },
-            { "field_name": format!("fields.{PRIVATE}"), "label": "Private" },
-            { "field_name": format!("fields.{PUBLIC}"), "label": "Public" },
-            { "field_name": "fields" },
-            { "field_name": "id" },
-        ],
-        "stage_aware": true,
-    });
-    for (key, value) in more.as_object().unwrap() {
-        definition[key] = value.clone();
-    }
-    let mut query: GatherQuery = serde_json::from_value(json!({
-        "query_id": id,
-        "label": id,
-        "definition": definition,
-        "display": { "items_per_page": 10 },
-        "plugin": "core",
-        "created": 0,
-        "changed": 0,
-    }))
-    .unwrap();
-    query.display.feed = Some(
-        serde_json::from_value(
-            json!({ "path": format!("/{id}.xml"), "items": 20, "full_content": true }),
-        )
-        .unwrap(),
-    );
-    app.state
-        .gather()
-        .register_query(query)
-        .await
-        .expect("register the gather");
-}
-
-/// The body of a page, which must be `200`.
-async fn page(app: &TestApp, path: &str, cookies: &str) -> String {
-    let (status, body) = get(app, path, cookies).await;
-    assert_eq!(status, 200, "{path}: {body}");
-    body
-}
-
-fn holds_no_field(what: &str, text: &str) {
-    assert!(
-        !text.contains(SECRET),
-        "{what} gives the private value: {text}"
-    );
-    assert!(!text.contains(OPEN), "{what} gives a field: {text}");
-}
 
 /// Every page and answer a visitor can ask for, and what a member's token,
 /// an AI prompt and the export read.
@@ -486,6 +426,53 @@ fn field_lookups(app: &TestApp) -> u64 {
         .sum()
 }
 
+/// Who may change the menus changes the text and the address of a link while the
+/// guard is missing: they are what every link has, no field a site added.
+#[test]
+fn a_menu_link_is_still_changed_by_who_may_change_the_menus() {
+    run_test(async {
+        let site = Site::guarded("bg15v_guard_link").await;
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        let link = trovato_kernel::models::MenuLink::create(
+            &app.db,
+            serde_json::from_value(json!({
+                "menu_name": "main", "title": "Before", "path": "/before"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("make a link");
+        // The permission of this host, and no role that holds every one.
+        let keeper = ["access administration pages", "administer menus"];
+        let cookies = common::user_holding(&app, "keeper", &keeper).await.1;
+        let path = format!("/admin/structure/menus/main/{}/edit", link.id);
+        let form = page(&app, &path, &cookies).await;
+        let mut body = url::form_urlencoded::Serializer::new(String::new());
+        for hidden in ["_token", "revision", "path_shown"] {
+            let value = common::input_value_in(&form, hidden).unwrap_or_default();
+            body.append_pair(hidden, &value);
+        }
+        body.append_pair(
+            "_form_build_id",
+            &common::form_build_id(&form, "menu_link_form"),
+        )
+        .append_pair("title", "After")
+        .append_pair("path", "/after")
+        .append_pair("weight", "9");
+        let request = Request::post(&path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.finish()))
+            .unwrap();
+        let answer = app.request_with_cookies(request, &cookies).await;
+        assert_eq!(answer.status(), axum::http::StatusCode::SEE_OTHER);
+        let after = Item::find_by_id(&app.db, link.id).await.unwrap().unwrap();
+        assert_eq!(after.title, "After");
+        assert_eq!(after.fields["link"], json!({ "uri": "/after" }));
+        assert_eq!(after.fields["weight"], json!(9));
+    });
+}
+
 /// Send the edit form of `note` as `cookies`' account gets it, retitled, with
 /// `more` after it.
 async fn submit_form(
@@ -549,44 +536,6 @@ fn a_preview_shows_no_hidden_field() {
             assert_eq!(refused == 0, broken, "the control: {refused}");
         }
     });
-}
-
-/// What `trovato:kernel/item-api` gives a plugin acting for `user`.
-async fn asked_by_a_plugin(app: &TestApp, user: UserContext, func: &str, input: &str) -> String {
-    use trovato_kernel::plugin::{DbPolicy, PluginState, limits::ResourceLimits};
-    use trovato_kernel::tap::{RequestServices, RequestState};
-    let data: String = input.bytes().map(|b| format!("\\{b:02x}")).collect();
-    let probe = format!(
-        r#"(module
-  (import "trovato:kernel/item-api" "{func}" (func $ask (param i32 i32 i32 i32) (result i32)))
-  (memory (export "memory") 8)
-  (data (i32.const 0) "{data}")
-  (func (export "run") (result i32)
-    (call $ask (i32.const 0) (i32.const {}) (i32.const 8192) (i32.const 65536))))"#,
-        input.len()
-    );
-    let engine = wasmtime::Engine::default();
-    let mut linker = wasmtime::Linker::new(&engine);
-    trovato_kernel::host::register_all(&mut linker).unwrap();
-    let module = wasmtime::Module::new(&engine, probe).unwrap();
-    let services =
-        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
-    services.set_item_service(app.state.items());
-    let state = PluginState::with_db_policy(
-        RequestState::new(user, services),
-        "asker".to_string(),
-        std::sync::Arc::new(DbPolicy::default()),
-        ResourceLimits::default(),
-    );
-    let mut store = wasmtime::Store::new(&engine, state);
-    let asker = linker.instantiate_async(&mut store, &module).await.unwrap();
-    let run = asker.get_typed_func::<(), i32>(&mut store, "run").unwrap();
-    let wrote = run.call_async(&mut store, ()).await.unwrap();
-    let wrote = usize::try_from(wrote).unwrap_or_else(|_| panic!("{func} answered {wrote}"));
-    let mut answer = vec![0; wrote];
-    let memory = asker.get_memory(&mut store, "memory").unwrap();
-    memory.read(&store, 8192, &mut answer).unwrap();
-    String::from_utf8(answer).unwrap()
 }
 
 /// Another plugin reads items for the account it acts for, so it is given what

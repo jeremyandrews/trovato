@@ -26,6 +26,7 @@ use crate::state::AppState;
 use crate::tap::UserContext;
 
 use super::helpers::{PageId, html_escape};
+use super::item_media::ItemPost;
 
 /// The revision list's one revert form. Each row's Revert button joins it
 /// through its `form` attribute and posts to its own revision's address with
@@ -189,10 +190,11 @@ pub struct ItemSubmission {
     /// Published flag.
     pub status: Option<i16>,
     /// Dynamic content fields, from a JSON body. A form body leaves this
-    /// `None` and carries [`Self::posted`] instead.
+    /// `None` and carries [`field@Self::posted`] instead.
     pub fields: Option<serde_json::Value>,
-    /// Every pair of a form body, for the forms pipeline; `None` on JSON.
-    pub posted: Option<crate::content::submission::PostedForm>,
+    /// Every pair of a form body and the files sent with it, for the forms
+    /// pipeline; `None` on JSON.
+    pub posted: Option<ItemPost>,
     /// Revision log message.
     pub log: Option<String>,
     /// URL alias, update path only.
@@ -215,6 +217,11 @@ pub struct ItemSubmission {
 }
 
 impl ItemSubmission {
+    /// Every pair of a form body; `None` on JSON.
+    fn posted(&self) -> Option<&crate::content::submission::PostedForm> {
+        self.posted.as_ref().map(|post| &post.form)
+    }
+
     /// The retention window this submission asks for: the outer `None` when
     /// it said nothing, `Some(None)` for none, `Some(Some(days))` for a
     /// window. A value that is not a window is a 400. Whether this user may
@@ -240,9 +247,9 @@ impl ItemSubmission {
         }
     }
 
-    /// Build a submission from a decoded urlencoded form body.
-    fn from_form(pairs: Vec<(String, String)>) -> Self {
-        let form = crate::content::submission::PostedForm(pairs);
+    /// Build a submission from a decoded form body.
+    fn from_form(post: ItemPost) -> Self {
+        let form = &post.form;
         let get = |name: &str| form.get(name).map(str::to_string);
 
         Self {
@@ -263,11 +270,11 @@ impl ItemSubmission {
             url_alias: get("url_alias"),
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
-            comment_mode: super::item_form::requested_comment_mode(&form),
+            comment_mode: super::item_form::requested_comment_mode(form),
             retention_days: form
                 .contains(super::item_form::RETENTION_RENDERED)
                 .then(|| get(super::item_form::RETENTION_FIELD).unwrap_or_default()),
-            posted: Some(form),
+            posted: Some(post),
         }
     }
 
@@ -307,10 +314,13 @@ impl ItemSubmission {
     }
 }
 
-impl<S: Send + Sync> axum::extract::FromRequest<S> for ItemSubmission {
+impl axum::extract::FromRequest<AppState> for ItemSubmission {
     type Rejection = AppError;
 
-    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(
+        req: axum::extract::Request,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
         let content_type = req
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
@@ -318,11 +328,10 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for ItemSubmission {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if content_type.starts_with("application/x-www-form-urlencoded") {
-            let Form(form) = Form::<Vec<(String, String)>>::from_request(req, state)
-                .await
-                .map_err(|e| AppError::bad_request(format!("invalid form body: {e}")))?;
-            return Ok(Self::from_form(form));
+        if content_type.starts_with("application/x-www-form-urlencoded")
+            || super::item_media::is_multipart(&req)
+        {
+            return Ok(Self::from_form(ItemPost::from_request(req, state).await?));
         }
 
         // Everything else keeps the pre-existing JSON behaviour, including the
@@ -349,6 +358,12 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     }
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
+    }
+    // A comment's value nobody can say who is shown, while a guard of fields fails.
+    if let Some(refused @ crate::content::comment_kind::CommentRefused::Unavailable) =
+        e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
+    {
+        return AppError::with_status(StatusCode::SERVICE_UNAVAILABLE, refused.to_string());
     }
     // An item that is not content saved in a stage, or moved to one: the
     // client's to fix.
@@ -1214,7 +1229,7 @@ async fn view_item(
     let item_html = format!("{launchers}{item_html}");
 
     // The comment thread, under the item. Empty when comments are disabled.
-    let comments_html = Box::pin(super::comment::render_thread(
+    let comments = Box::pin(super::comment::render_thread(
         &state,
         &session,
         &item,
@@ -1224,7 +1239,14 @@ async fn view_item(
         thread_place,
     ))
     .await;
-    let item_html = format!("{item_html}{comments_html}");
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &comments.stylesheets,
+        &comments.scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
+    let item_html = format!("{item_html}{}", comments.html);
 
     let page_html = state
         .theme()
@@ -1778,9 +1800,13 @@ async fn item_form_page(
 /// form state, the submission builder, `tap_form_validate`); a refusal
 /// re-renders the form with its errors. A JSON body keeps its contract: the
 /// `X-CSRF-Token` header, and `fields` sent as is.
-enum Submitted {
-    /// Save this, then (for a form) dispatch `tap_form_submit` for this state.
-    Fields(Option<serde_json::Value>, Option<crate::form::FormState>),
+enum Submitted<'a> {
+    /// Save this, with (for a form) its uploads, then dispatch
+    /// `tap_form_submit` for it.
+    Fields(
+        Option<serde_json::Value>,
+        Option<Box<super::item_form::Processed<'a>>>,
+    ),
     /// The form, re-rendered with what refused it, or under a preview of
     /// what was submitted: a page to answer with, and nothing to save.
     Refused(Response),
@@ -1819,16 +1845,16 @@ async fn validate_json_fields(
     }
 }
 
-async fn submitted_fields(
+async fn submitted_fields<'a>(
     state: &AppState,
     session: &Session,
     headers: &HeaderMap,
     user: &UserContext,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
     item: Option<&crate::models::Item>,
-    request: &ItemSubmission,
-) -> Result<Submitted, AppError> {
-    let Some(ref posted) = request.posted else {
+    request: &'a ItemSubmission,
+) -> Result<Submitted<'a>, AppError> {
+    let Some(ref post) = request.posted else {
         crate::routes::helpers::require_csrf_header(session, headers)
             .await
             .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
@@ -1836,10 +1862,32 @@ async fn submitted_fields(
         validate_json_fields(state, user, content_type, request, item.map(|i| i.id)).await?;
         return Ok(Submitted::Fields(request.fields.clone(), None));
     };
-    match super::item_form::process(state, session, user, content_type, item, posted).await {
+    let posted = &post.form;
+    match super::item_media::searches(state, session, user, content_type, item, posted).await {
+        Ok(false) => {}
+        // Media were asked for: the form again, listing what is found.
+        Ok(true) => {
+            return Ok(Submitted::Refused(
+                item_form_page(
+                    state,
+                    session,
+                    user,
+                    content_type,
+                    item,
+                    Some(posted),
+                    &[],
+                    None,
+                )
+                .await?,
+            ));
+        }
+        Err(_) => return Err(AppError::forbidden("Invalid or missing CSRF token")),
+    }
+    match super::item_form::process(state, session, user, content_type, item, post).await {
         // A preview: the submission rendered above the form shown again,
         // and nothing saved.
-        Ok((_, fields)) if super::item_form::wants_preview(posted) => {
+        Ok(processed) if super::item_form::wants_preview(posted) => {
+            let fields = processed.without_uploads();
             let title = posted.get("title").unwrap_or_default().trim().to_string();
             let preview = super::item_form::render_preview(
                 state,
@@ -1865,9 +1913,11 @@ async fn submitted_fields(
                 .await?,
             ))
         }
-        Ok((form_state, fields)) => Ok(Submitted::Fields(
-            Some(serde_json::Value::Object(fields)),
-            Some(form_state),
+        Ok(mut processed) => Ok(Submitted::Fields(
+            Some(serde_json::Value::Object(std::mem::take(
+                &mut processed.fields,
+            ))),
+            Some(Box::new(processed)),
         )),
         Err(crate::form::ProcessError::Csrf) => {
             Err(AppError::forbidden("Invalid or missing CSRF token"))
@@ -1963,7 +2013,7 @@ async fn create_item(
         return Err(AppError::not_found("content type"));
     };
 
-    let (fields, form_state) = match submitted_fields(
+    let (fields, mut processed) = match submitted_fields(
         &state,
         &session,
         &headers,
@@ -1974,7 +2024,7 @@ async fn create_item(
     )
     .await?
     {
-        Submitted::Fields(fields, form_state) => (fields, form_state),
+        Submitted::Fields(fields, processed) => (fields, processed),
         Submitted::Refused(page) => return Ok(page),
     };
 
@@ -2007,7 +2057,29 @@ async fn create_item(
     let publishing = form_publishing(&state, &request).await?;
     // An empty box takes the author's own default, as no field does.
     let retention = request.retention()?.flatten();
+    // The files are stored last: nothing but the save itself can refuse it now.
+    let sent = processed
+        .as_mut()
+        .map(|p| std::mem::take(&mut p.uploads))
+        .unwrap_or_default();
+    let uploads = match super::item_media::store(&state, &user, sent).await {
+        Ok(uploads) => uploads,
+        Err(errors) => {
+            return item_form_page(
+                &state,
+                &session,
+                &user,
+                &content_type,
+                None,
+                request.posted(),
+                &errors,
+                None,
+            )
+            .await;
+        }
+    };
     let created = serde_json::json!({
+        "uploads": uploads,
         "content_type": item_type,
         "title": title,
         "status": request.status,
@@ -2035,6 +2107,9 @@ async fn create_item(
     )
     .await
     .and_then(super::web_tool::item_of);
+    if saved.is_err() {
+        super::item_media::discard(&state, &uploads).await;
+    }
     let item = match saved {
         Ok(item) => item,
         // A value refused (an address another item holds, a field's check)
@@ -2042,7 +2117,7 @@ async fn create_item(
         // stays the 403 it is on every write.
         Err(e) => {
             if let (Some(posted), true, Some(errors)) = (
-                request.posted.as_ref(),
+                request.posted(),
                 matches!(e, crate::tools::ToolError::InvalidInput { .. }),
                 super::web_tool::form_errors(&e),
             ) {
@@ -2062,16 +2137,16 @@ async fn create_item(
         }
     };
 
-    if let Some(posted) = request.posted.as_ref() {
+    if let Some(posted) = request.posted() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
 
-    if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
+    if let Some(processed) = processed {
         state
             .forms()
             .submitted(
-                &form_state,
-                posted,
+                &processed.form_state,
+                &processed.posted,
                 Some(item.id),
                 &super::item_form::tap_state(&state, &user),
             )
@@ -2251,7 +2326,7 @@ async fn form_publishing(
     state: &AppState,
     request: &ItemSubmission,
 ) -> Result<super::item_form::Publishing, AppError> {
-    let Some(posted) = request.posted.as_ref() else {
+    let Some(posted) = request.posted() else {
         return Ok(super::item_form::Publishing::default());
     };
     super::item_form::requested_publishing(state, posted)
@@ -2290,6 +2365,16 @@ async fn refuse_unless_may_edit(
     Err(super::helpers::refusal_for(user, "Access denied"))
 }
 
+/// Where a comment is edited, for an item form asked for one or posted for one: its own
+/// form, which keeps from its editor what they may not see of it. `None` for any other
+/// item.
+pub(super) fn comments_own_form(item: &Item) -> Option<Response> {
+    (item.kind == crate::content::kind::COMMENT_CODE).then(|| {
+        let prefix = crate::i18n::request_language_prefix();
+        Redirect::to(&format!("{prefix}/comment/{}/edit", item.id)).into_response()
+    })
+}
+
 /// Display edit item form.
 async fn edit_item_form(
     State(state): State<AppState>,
@@ -2306,6 +2391,9 @@ async fn edit_item_form(
         .ok_or_else(|| AppError::not_found("Item"))?;
 
     Box::pin(refuse_unless_may_edit(&state, &user, &item)).await?;
+    if let Some(own) = comments_own_form(&item) {
+        return Ok(own);
+    }
 
     let content_type = state
         .content_types()
@@ -2358,8 +2446,11 @@ async fn update_item(
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is. The edit decision comes before the form
     // pipeline, which re-renders the form from the stored item.
-    let (fields, form_state) = if request.posted.is_some() {
+    let (fields, mut processed) = if request.posted.is_some() {
         refuse_unless_may_edit(&state, &user, &stored).await?;
+        if let Some(own) = comments_own_form(&stored) {
+            return Ok(own);
+        }
         let content_type = state
             .content_types()
             .get_or_load(&stored.item_type)
@@ -2377,7 +2468,7 @@ async fn update_item(
         )
         .await?
         {
-            Submitted::Fields(fields, form_state) => (fields, form_state),
+            Submitted::Fields(fields, processed) => (fields, processed),
             Submitted::Refused(page) => return Ok(page),
         }
     } else {
@@ -2396,7 +2487,20 @@ async fn update_item(
                 .await
                 .unwrap_or(false)
         {
-            check_json_fields(&content_type, request.fields.as_ref(), Some(&stored), &user)?;
+            // A comment's field that they may not edit is refused by its name when it
+            // is saved: judged here, a guess of what it holds would be told from another.
+            let mut judged = request.fields.clone();
+            if stored.kind == crate::content::kind::COMMENT_CODE
+                && let Some(fields) = judged.as_mut().and_then(|f| f.as_object_mut())
+            {
+                let names: Vec<String> = fields.keys().cloned().collect();
+                let items = state.items();
+                let may = items
+                    .accessible_fields_of(&user, &stored, &names, "edit")
+                    .await;
+                fields.retain(|name, _| may.contains(name));
+            }
+            check_json_fields(&content_type, judged.as_ref(), Some(&stored), &user)?;
             // Same refusal a plugin's `tap_form_validate` gives the HTML form,
             // for the field(s) it owns.
             validate_json_fields(&state, &user, &content_type, &request, Some(id)).await?;
@@ -2419,8 +2523,34 @@ async fn update_item(
     // item leaves it: the tool refuses a different one from a stage. An empty
     // box clears it, which the tool spells 0.
     let requested_retention = request.retention()?;
+    // The files are stored last: nothing but the save itself can refuse it now.
+    let sent = processed
+        .as_mut()
+        .map(|p| std::mem::take(&mut p.uploads))
+        .unwrap_or_default();
+    let uploads = match super::item_media::store(&state, &user, sent).await {
+        Ok(uploads) => uploads,
+        Err(errors) => {
+            let content_type = state
+                .content_types()
+                .get(&stored.item_type)
+                .ok_or_else(|| AppError::not_found("content type"))?;
+            return item_form_page(
+                &state,
+                &session,
+                &user,
+                &content_type,
+                Some(&stored),
+                request.posted(),
+                &errors,
+                None,
+            )
+            .await;
+        }
+    };
     let updated = serde_json::json!({
         "id": id,
+        "uploads": uploads,
         "title": request.title,
         "status": request.status,
         "fields": fields,
@@ -2438,7 +2568,7 @@ async fn update_item(
         // removes it there, and Live's stays until the stage is published.
         "url_alias": request.url_alias,
     });
-    match super::web_tool::run_for(
+    let saved = super::web_tool::run_for(
         &state,
         user.id,
         token.as_ref().map(|t| &t.0),
@@ -2446,20 +2576,23 @@ async fn update_item(
         updated,
     )
     .await
-    .and_then(super::web_tool::item_of)
-    {
+    .and_then(super::web_tool::item_of);
+    if saved.is_err() {
+        super::item_media::discard(&state, &uploads).await;
+    }
+    match saved {
         Ok(item) => {
             release_edit_lock(&state, &user, id).await;
-            if let Some(posted) = request.posted.as_ref() {
+            if let Some(posted) = request.posted() {
                 super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
 
-            if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
+            if let Some(processed) = processed {
                 state
                     .forms()
                     .submitted(
-                        &form_state,
-                        posted,
+                        &processed.form_state,
+                        &processed.posted,
                         Some(item.id),
                         &super::item_form::tap_state(&state, &user),
                     )
@@ -2512,7 +2645,7 @@ async fn update_item(
             // check) comes back on the form, beside the field it names; a
             // write gate stays the 403 it is on every write.
             if let (Some(posted), true, Some(errors), Some(content_type)) = (
-                request.posted.as_ref(),
+                request.posted(),
                 matches!(e, crate::tools::ToolError::InvalidInput { .. }),
                 super::web_tool::form_errors(&e),
                 state.content_types().get(&stored.item_type),

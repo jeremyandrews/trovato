@@ -304,6 +304,27 @@ works and the password signs in to the pages that set up a new one, and nothing
 else. If what they lost is their only passkey, tick the box that removes their
 passkeys: while one that works here is left, the password is refused.
 
+### Adding a passkey or an app asks who it is
+
+An open session is not enough to add a way into an account. Registering a passkey at
+`/user/passkeys`, setting up an app at `/user/two-factor`, making account recovery codes
+and linking an external provider at `/user/linked-accounts` each ask first, in the same
+step, for the proof the account gives:
+
+| The account | What it is asked for |
+|---|---|
+| has an authenticator app | a code from the app, or an unused recovery code; the password is not enough |
+| no app, a role requires a second factor, a passkey that works here | one of its passkeys; the password is not enough |
+| no app, a password | the current password, or one of its passkeys |
+| no app, no password, a passkey that works here | one of its passkeys |
+| none of these (signs in through an external provider, or only has passkeys of an old domain) | a sign in less than 10 minutes ago in this browser; otherwise sign out, sign in again and come back |
+
+The page shows the field it needs before the button is pressed. A wrong password or code
+counts toward the account's sign in lock and its limit of 5 a minute, as at sign in, and
+is recorded as `account.proof_refused` with the reason. A session held for a second factor
+(below) is asked the same, and adds nothing to an account that got a factor meanwhile.
+Somebody who has none of these and whose sign in is too old signs out and in again.
+
 ### Requiring a second factor
 
 The role form has **Requires a second factor**, on every role but `anonymous`, the
@@ -542,6 +563,10 @@ A role that may change a field must also be able to see it, so a save that ticks
 A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role it concerned: for a site's own type that site's roles, for a network type every role but those of a site with a type of its own by that name.
 
 A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. On a site's own host a long text field named `body` or `field_body` that is limited to see on one of the site's own types is left out of the search itself: such an item is found by its title alone. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+
+Of a comment type the screen lists the fields the type adds, and no others. The body of a comment, like its subject, is for everybody who may read the comment.
+
+In a person's own [data export](user-data-export.md), a comment they wrote has the added fields they may see, by their roles on the comment's site: a field limited to others is left out, also when a moderator filled it in, and so is what is kept from a field that was deleted. Their content has every field stored with it, limited ones too.
 
 Rules by role inside a group are not on this screen yet.
 

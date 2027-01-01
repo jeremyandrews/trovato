@@ -53,16 +53,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use tracing::{debug, info};
+use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use super::comment_fields;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
-use super::item_checks::{LinkTargets, Titles};
-use super::item_service::ItemService;
+use super::item_checks::{LinkTargets, Titles, without};
+use super::item_service::{FieldAccessItem, ItemService};
 use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
+use crate::display::link_targets::drop_unsent;
 use crate::models::comment::{CommentStatus, normalize_subject};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Comment, CreateItem, Item, ItemType, UpdateItem};
@@ -145,6 +148,15 @@ pub struct CommentNotice<'a> {
     >,
 }
 
+/// What the values of a comment form are judged as.
+#[derive(Debug, Clone, Copy)]
+pub enum JudgedAs<'a> {
+    /// A new comment of this type.
+    New(&'a str),
+    /// An edit of this comment, by a form that showed these links.
+    Edit(Uuid, &'a Map<String, Value>),
+}
+
 /// An edit of a comment: what is `None` stays as it is.
 pub use crate::models::UpdateComment as CommentChange;
 
@@ -157,6 +169,13 @@ pub struct CommentItem {
     pub comment: Comment,
     /// Its thread key.
     pub thread: String,
+    /// The comment type it is of.
+    #[serde(skip)]
+    pub item_type: String,
+    /// The fields its type adds ([`comment_fields`]), as stored: no field
+    /// access is decided. Absent when it holds none.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
 }
 
 /// Why a comment write was refused.
@@ -183,9 +202,16 @@ pub enum CommentRefused {
     Fixed,
     /// Not one of the four comment statuses.
     UnknownStatus,
-    /// The type `comment` is not the kernel's: this site named a type of its
-    /// own so.
+    /// A value for something that is no field its type adds to a comment.
+    UnknownField,
+    /// A text in a format the writer may not use.
+    Format,
+    /// The type the host's comments are of is not there, or is no comment
+    /// type: this site named a type of its own `comment`.
     NoCommentType,
+    /// A plugin that guards fields is missing or fails: a field a new comment must
+    /// fill in is hidden, or nobody can say who is shown a value.
+    Unavailable,
 }
 
 impl std::fmt::Display for CommentRefused {
@@ -201,7 +227,10 @@ impl std::fmt::Display for CommentRefused {
             Self::NoHost => "A comment is posted on an item",
             Self::Fixed => "A comment's author and date cannot be changed",
             Self::UnknownStatus => "Not a comment status",
+            Self::UnknownField => "A comment has no such field",
+            Self::Format => "You may not use that text format",
             Self::NoCommentType => "This site has no comment type",
+            Self::Unavailable => "Comments cannot be taken at the moment",
         })
     }
 }
@@ -313,6 +342,7 @@ pub struct ThreadPage {
 pub(crate) struct Row {
     id: Uuid,
     host_id: Uuid,
+    item_type: String,
     author_id: Uuid,
     title: String,
     fields: Value,
@@ -326,8 +356,69 @@ pub(crate) struct Row {
 }
 
 /// The columns of [`Row`], of the row named `r`.
-pub(crate) const COLUMNS: &str = "r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, \
-     r.changed, r.thread";
+pub(crate) const COLUMNS: &str = "r.id, r.host_id, r.type AS item_type, r.author_id, r.title, r.fields, \
+     r.status, r.created, r.changed, r.thread";
+
+/// A comment item is read as its comment.
+impl std::ops::Deref for CommentItem {
+    type Target = Comment;
+
+    fn deref(&self) -> &Comment {
+        &self.comment
+    }
+}
+
+impl CommentItem {
+    /// A comment of `item_type` with `fields` that is stored nowhere: what a
+    /// preview draws.
+    pub(crate) fn preview(item_type: String, fields: CommentFields) -> Self {
+        let mut fields = fields.unwrap_or_default();
+        fields.retain(|_, value| !value.is_null());
+        Self {
+            comment: Comment {
+                id: Uuid::now_v7(),
+                item_id: Uuid::nil(),
+                parent_id: None,
+                author_id: Uuid::nil(),
+                subject: None,
+                body: String::new(),
+                body_format: DEFAULT_FORMAT.to_string(),
+                status: CommentStatus::Published.as_i16(),
+                created: 0,
+                changed: 0,
+                tombstone: false,
+                depth: 0,
+            },
+            thread: String::new(),
+            item_type,
+            fields,
+        }
+    }
+
+    /// The JSON the comment taps are sent: the comment, `fields`, what it holds in
+    /// those its type adds, when it holds any, and `public`, what everybody is
+    /// shown of them, under `public_fields` when the type adds any.
+    fn payload(
+        &self,
+        fields: &Map<String, Value>,
+        public: Option<Map<String, Value>>,
+    ) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            #[serde(flatten)]
+            comment: &'a Comment,
+            #[serde(skip_serializing_if = "Map::is_empty")]
+            fields: &'a Map<String, Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            public_fields: Option<Map<String, Value>>,
+        }
+        serde_json::to_string(&Payload {
+            comment: &self.comment,
+            fields,
+            public_fields: public,
+        })
+    }
+}
 
 impl From<Row> for CommentItem {
     fn from(row: Row) -> Self {
@@ -351,15 +442,36 @@ impl From<Row> for CommentItem {
                 depth: i16::try_from(row.thread.matches('.').count()).unwrap_or(i16::MAX),
             },
             thread: row.thread,
+            item_type: row.item_type,
+            fields: comment_fields::extras_of(&row.fields),
         }
     }
 }
 
 /// A new comment's title and fields, checked by the rules of its type.
 struct CheckedComment {
+    item_type: String,
     title: String,
     fields: Value,
     refs: super::file_refs::FileReferences,
+}
+
+/// Values for the fields a comment type adds, by name, a null taking one away;
+/// `None` says nothing of any.
+pub type CommentFields = Option<Map<String, Value>>;
+
+/// Put `extra` over `fields`, a comment's.
+fn put_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) {
+    let Some(fields) = fields.as_object_mut() else {
+        return;
+    };
+    for (name, value) in extra.into_iter().flatten() {
+        if value.is_null() {
+            fields.remove(name);
+        } else {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
 }
 
 /// The `body` field of a comment.
@@ -627,6 +739,25 @@ async fn queue_notice<'a>(
     Ok(Some(email))
 }
 
+/// A visitor who is not signed in, and which fields of a comment they may see.
+struct PublicView {
+    visitor: UserContext,
+    may: std::collections::HashMap<String, bool>,
+}
+
+/// Those of `added` a plugin is told the public value of: not a reference to an item or
+/// a tag, which holds nothing but an id.
+fn told_to_plugins<'a>(
+    added: impl IntoIterator<Item = &'a FieldDefinition>,
+) -> impl Iterator<Item = &'a FieldDefinition> {
+    added.into_iter().filter(|field| {
+        !matches!(
+            field.field_type,
+            FieldType::RecordReference(_) | FieldType::CategoryReference(_)
+        )
+    })
+}
+
 /// The place of comment `id` and its status, as stored: `(host, key, status)`.
 async fn place_of(conn: &mut PgConnection, id: Uuid) -> Result<Option<(Uuid, String, i16)>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -815,6 +946,8 @@ pub(crate) async fn remove_in(
 pub struct ImportedComment<'a> {
     pub id: Uuid,
     pub host_id: Uuid,
+    /// Its type; one that is stored keeps its own.
+    pub item_type: &'a str,
     pub parent_id: Option<Uuid>,
     pub author_id: Uuid,
     pub title: &'a str,
@@ -867,7 +1000,7 @@ pub async fn place_import(conn: &mut PgConnection, comment: &ImportedComment<'_>
          h.id, $11 FROM item h WHERE h.id = $10",
     )
     .bind(comment.id)
-    .bind(COMMENT_TYPE)
+    .bind(comment.item_type)
     .bind(comment.title)
     .bind(comment.author_id)
     .bind(comment.status)
@@ -1306,7 +1439,7 @@ const KEYS_AT_ONCE: usize = 1_000;
 
 /// The columns of [`Row`] a walk reads: where a comment is and whether it is
 /// seen, without its words.
-const PLACES: &str = "r.id, r.host_id, r.author_id, ''::text AS title, '{}'::jsonb AS fields, \
+const PLACES: &str = "r.id, r.host_id, r.type AS item_type, r.author_id, ''::text AS title, '{}'::jsonb AS fields, \
      r.status, r.created, r.changed, r.thread";
 
 /// Where the page after the first `skip` comments of the thread starts, for a
@@ -1568,7 +1701,7 @@ impl ItemService {
     /// [`CommentRefused`] or [`super::InvalidFieldValues`], with nothing
     /// written; or a statement's failure.
     pub async fn create_comment(&self, new: NewComment, user: &UserContext) -> Result<CommentItem> {
-        self.post_comment(new, None, None, user).await
+        self.post_comment(new, None, None, None, user).await
     }
 
     /// [`Self::create_comment`], with the status the caller has already asked
@@ -1581,6 +1714,7 @@ impl ItemService {
     pub async fn post_comment(
         &self,
         new: NewComment,
+        fields: CommentFields,
         status: Option<CommentStatus>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -1598,7 +1732,8 @@ impl ItemService {
         if host.stage_id != LIVE_STAGE_ID {
             return Err(CommentRefused::LiveOnly.into());
         }
-        if self.comment_mode(&host).await? != CommentMode::Open {
+        let (mode, item_type) = self.comment_rules(&host).await?;
+        if mode != CommentMode::Open {
             return Err(CommentRefused::Closed.into());
         }
         if let Some(parent) = new.parent_id {
@@ -1611,7 +1746,17 @@ impl ItemService {
                 Some(_) => {}
             }
         }
-        let checked = self.check_new_comment(&new).await?;
+        let asked = item_type.clone();
+        let checked = async {
+            let fields = self
+                .gate_comment_fields(&item_type, fields, None, user)
+                .await?;
+            self.check_new_comment(&new, item_type, fields).await
+        };
+        let checked = match checked.await {
+            Ok(checked) => checked,
+            Err(e) => return Err(self.or_unavailable(e, &asked, user).await),
+        };
         self.authorize_new_file_references(None, &checked.refs, user)
             .await?;
         // Signed in, as the comment routes ask: a visitor's comments would all be
@@ -1651,14 +1796,16 @@ impl ItemService {
         else {
             return Err(CommentRefused::HostNotFound.into());
         };
-        let checked = self.check_new_comment(&new).await?;
+        let (_, item_type) = self.comment_rules(&host).await?;
+        let checked = self.check_new_comment(&new, item_type, None).await?;
         self.store_comment(new, checked, author, status, &host.language, None, user)
             .await
     }
 
-    /// What the rules of the comment type refuse of a subject and a body, or
-    /// `None`: what a form is told before it is saved, and what a save of the
-    /// same values is refused with. `stored` is the comment an edit is of.
+    /// What the rules of the comment type refuse of a subject, a body and the
+    /// fields the type adds, or `None`: what a form is told before it is saved,
+    /// and what a save of the same values by `user` is refused with. `judged` says of
+    /// which type, or of which comment an edit is.
     ///
     /// # Errors
     ///
@@ -1667,12 +1814,19 @@ impl ItemService {
         &self,
         subject: Option<&str>,
         body: &str,
-        stored: Option<Uuid>,
+        mut extra: CommentFields,
+        judged: JudgedAs<'_>,
+        user: &UserContext,
     ) -> Result<Option<super::InvalidFieldValues>> {
-        let stored = match stored {
-            Some(id) => self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
-            None => None,
+        let (stored, of_type, shown) = match judged {
+            JudgedAs::Edit(id, shown) => (
+                self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
+                COMMENT_TYPE,
+                Some(shown),
+            ),
+            JudgedAs::New(item_type) => (None, item_type, None),
         };
+        let item_type = stored.as_ref().map_or(of_type, |i| i.item_type.as_str());
         let title = normalize_subject(subject).unwrap_or_default();
         let mut fields = stored
             .as_ref()
@@ -1681,10 +1835,15 @@ impl ItemService {
             .as_str()
             .unwrap_or(DEFAULT_FORMAT)
             .to_string();
+        if let Some(sent) = &mut extra {
+            let unshown = self.unshown_links(user, item_type, &fields).await?;
+            drop_unsent(sent, &unshown, &fields);
+        }
         fields[BODY] = body_value(body, &format);
+        put_fields(&mut fields, extra.as_ref());
         let checked = self
             .checked_file_references(
-                COMMENT_TYPE,
+                item_type,
                 stored.as_ref().map(|i| i.id),
                 Some(&mut fields),
                 stored.as_ref().map(|i| &i.fields),
@@ -1694,17 +1853,56 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Now(None),
+                LinkTargets::Comment(user, extra.as_ref(), shown),
             )
             .await;
         match checked {
             Ok(_) => Ok(None),
-            Err(e) => e.downcast::<super::InvalidFieldValues>().map(Some),
+            Err(e) => {
+                let e = match judged {
+                    JudgedAs::New(item_type) => self.or_unavailable(e, item_type, user).await,
+                    JudgedAs::Edit(..) => e,
+                };
+                e.downcast::<super::InvalidFieldValues>().map(Some)
+            }
         }
     }
 
-    /// The title and fields an import writes for a comment, by the rules of its
-    /// type; `stored` is the comment it changes.
+    /// `refused`, why a new comment of the type `item_type` by `user` is not taken, or
+    /// [`CommentRefused::Unavailable`] when no comment of theirs could be: a plugin that
+    /// guards fields is missing or fails, and hides a field the comment must fill in.
+    async fn or_unavailable(
+        &self,
+        refused: anyhow::Error,
+        item_type: &str,
+        user: &UserContext,
+    ) -> anyhow::Error {
+        if !refused.is::<super::InvalidFieldValues>() && !refused.is::<super::WriteDenied>() {
+            return refused;
+        }
+        let definition = self.definition_of(item_type).await.ok().flatten();
+        let required: Vec<String> = definition
+            .and_then(comment_fields::extra_definition)
+            .iter()
+            .flat_map(|definition| &definition.fields)
+            .filter(|field| field.required)
+            .map(|field| field.field_name.clone())
+            .collect();
+        for operation in ["view", "edit"] {
+            // Asked first: the failure may be found only now.
+            let may = self
+                .field_access_decisions(user, item_type, &required, operation)
+                .await;
+            if may.values().any(|may| !may) && self.hides_every_field(user) {
+                return CommentRefused::Unavailable.into();
+            }
+        }
+        refused
+    }
+
+    /// The title and fields an import writes for a comment, by the rules of
+    /// `item_type`, whose own fields get the values `extra` names; `stored` is
+    /// the comment it changes.
     ///
     /// # Errors
     ///
@@ -1712,8 +1910,13 @@ impl ItemService {
     pub(crate) async fn check_imported_comment(
         &self,
         new: &NewComment,
+        item_type: &str,
+        extra: CommentFields,
         stored: Option<(&str, &Value)>,
     ) -> Result<(String, Value, super::file_refs::FileReferences)> {
+        if let Some(extra) = extra.as_ref().filter(|e| !e.is_empty()) {
+            self.refuse_unknown_fields(item_type, extra).await?;
+        }
         let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
         let mut fields = stored.map_or_else(|| json!({}), |(_, fields)| fields.clone());
         fields[BODY] = body_value(
@@ -1723,9 +1926,10 @@ impl ItemService {
         if let Some(parent) = new.parent_id {
             fields[PARENT] = json!(parent);
         }
+        put_fields(&mut fields, extra.as_ref());
         let (refs, _, _, kind) = self
             .checked_file_references(
-                COMMENT_TYPE,
+                item_type,
                 None,
                 Some(&mut fields),
                 stored.map(|(_, fields)| fields),
@@ -1744,8 +1948,14 @@ impl ItemService {
         Ok((title, fields, refs))
     }
 
-    /// The title and fields of a new comment, by the rules of its type.
-    async fn check_new_comment(&self, new: &NewComment) -> Result<CheckedComment> {
+    /// The title and fields of a new comment, by the rules of `item_type`, its
+    /// type, whose own fields are `extra`.
+    async fn check_new_comment(
+        &self,
+        new: &NewComment,
+        item_type: String,
+        extra: CommentFields,
+    ) -> Result<CheckedComment> {
         let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
         let mut fields = json!({
             BODY: body_value(
@@ -1756,9 +1966,10 @@ impl ItemService {
         if let Some(parent) = new.parent_id {
             fields[PARENT] = json!(parent);
         }
+        put_fields(&mut fields, extra.as_ref());
         let (refs, _, _, kind) = self
             .checked_file_references(
-                COMMENT_TYPE,
+                &item_type,
                 None,
                 Some(&mut fields),
                 None,
@@ -1775,6 +1986,7 @@ impl ItemService {
             return Err(CommentRefused::NoCommentType.into());
         }
         Ok(CheckedComment {
+            item_type,
             title,
             fields,
             refs,
@@ -1794,13 +2006,18 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<CommentItem> {
         let CheckedComment {
+            item_type,
             title,
             fields,
             refs,
         } = checked;
         let host = new.host_id;
+        let tap = "tap_comment_insert";
+        let public = self
+            .public_view(tap, &item_type, &fields, &Value::Null)
+            .await?;
         let input = CreateItem {
-            item_type: COMMENT_TYPE.to_string(),
+            item_type,
             title,
             author_id: author,
             status: Some(status.as_i16()),
@@ -1870,7 +2087,7 @@ impl ItemService {
             "a comment held its host's count"
         );
 
-        self.comment_written("create", "tap_comment_insert", &made.comment, user)
+        self.comment_written("create", tap, &made, public, user)
             .await?;
         Ok(made)
     }
@@ -1899,11 +2116,127 @@ impl ItemService {
         ))
     }
 
-    /// Whether `host` takes comments: its own setting, else its type's.
-    async fn comment_mode(&self, host: &Item) -> Result<CommentMode> {
+    /// Whether `host` takes comments, by its own setting, else its type's, and
+    /// the type a new comment on it is of.
+    async fn comment_rules(&self, host: &Item) -> Result<(CommentMode, String)> {
         let row = ItemType::find_by_type(&self.inner.pool, &host.item_type).await?;
-        let of_type = CommentSettings::of(row.as_ref().map(|t| &t.settings)).mode;
-        Ok(effective_mode(host.comment_mode.as_deref(), of_type))
+        let settings = row.as_ref().map(|t| &t.settings);
+        let mode = effective_mode(
+            host.comment_mode.as_deref(),
+            CommentSettings::of(settings).mode,
+        );
+        Ok((mode, comment_fields::type_of(settings).to_string()))
+    }
+
+    /// The values `submitted` gives the fields the type `item_type` adds, a null
+    /// taking one away, once `user` may write each: refused for a name the type
+    /// adds no field by, for a field they may not write, whatever is sent for it
+    /// and whatever is stored, and for a text in a format they may not use.
+    /// `stored` is what an edited comment holds: a value sent as it is stored, and as
+    /// `user` is shown it, is no change. An empty one for a link they are not shown is
+    /// left out ([`Self::unshown_links`]).
+    async fn gate_comment_fields(
+        &self,
+        item_type: &str,
+        submitted: CommentFields,
+        stored: Option<&Value>,
+        user: &UserContext,
+    ) -> Result<CommentFields> {
+        let Some(mut submitted) = submitted.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        self.refuse_unknown_fields(item_type, &submitted).await?;
+        self.refuse_unwritable_fields(item_type, &submitted, user, &["edit"])
+            .await?;
+        let stored = stored.unwrap_or(&Value::Null);
+        let unshown = self.unshown_links(user, item_type, stored).await?;
+        drop_unsent(&mut submitted, &unshown, stored);
+        let stored: Map<String, Value> = submitted
+            .keys()
+            .filter(|name| !unshown.contains(name))
+            .filter_map(|name| Some((name.clone(), stored.get(name)?.clone())))
+            .collect();
+        let formats = super::submission::permitted_text_formats(user);
+        let allowed = |value: &Value| {
+            value["format"]
+                .as_str()
+                .is_none_or(|format| formats.iter().any(|f| f == format))
+        };
+        for (name, value) in &submitted {
+            let written = match value {
+                Value::Array(values) => values.iter().all(allowed),
+                value => allowed(value),
+            };
+            if !written && stored.get(name) != Some(value) {
+                return Err(CommentRefused::Format.into());
+            }
+        }
+        // A null for what is not there changes nothing, whoever sends it.
+        let submitted: Map<String, Value> = submitted
+            .into_iter()
+            .filter(|(name, value)| !value.is_null() || stored.contains_key(name))
+            .collect();
+        let gated = self
+            .gate_field_writes_for(
+                user,
+                item_type,
+                Some(&Value::Object(submitted)),
+                Some(&Value::Object(stored)),
+                None,
+            )
+            .await?;
+        Ok(match gated {
+            Some(Value::Object(fields)) => Some(fields),
+            _ => None,
+        })
+    }
+
+    /// Refuse a value for a field of `submitted` that `user` may do none of
+    /// `operations` to, by the field's name alone: a refusal that came only when
+    /// the value differs from the stored one would tell a writer who may not see
+    /// the field what it holds, or whether it holds anything.
+    async fn refuse_unwritable_fields(
+        &self,
+        item_type: &str,
+        submitted: &Map<String, Value>,
+        user: &UserContext,
+        operations: &[&str],
+    ) -> Result<()> {
+        let mut refused: Vec<String> = submitted.keys().cloned().collect();
+        for operation in operations {
+            if refused.is_empty() {
+                return Ok(());
+            }
+            let may = self
+                .field_access_decisions(user, item_type, &refused, operation)
+                .await;
+            refused.retain(|name| may.get(name) != Some(&true));
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        refused.sort();
+        Err(super::WriteDenied::Fields(refused).into())
+    }
+
+    /// Refuse a value for what is no field the comment type `item_type` adds.
+    async fn refuse_unknown_fields(
+        &self,
+        item_type: &str,
+        submitted: &Map<String, Value>,
+    ) -> Result<()> {
+        let mut conn = self.inner.pool.acquire().await?;
+        let (definitions, ..) =
+            super::file_refs::load_type_checks(&mut conn, item_type, None).await?;
+        let known = |name: &String| {
+            definitions
+                .iter()
+                .any(|d| d.field_name == *name && comment_fields::is_extra(d))
+        };
+        if submitted.keys().all(known) {
+            return Ok(());
+        }
+        Err(CommentRefused::UnknownField.into())
     }
 
     /// The comment item `id`, whatever its status; `None` for anything else.
@@ -1934,19 +2267,24 @@ impl ItemService {
         change: CommentChange,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
-        self.change_comment(id, change, true, None, user).await
+        self.change_comment(id, change, None, None, true, None, user)
+            .await
     }
 
     /// [`Self::update_comment`], queueing `notice` with it. With `ask` false it
-    /// decides no access: the caller has, or it is the site's own write.
+    /// decides no access: the caller has, or it is the site's own write. `shown` are the
+    /// links the form showed that gives `extra`, `None` when it is no form's.
     ///
     /// # Errors
     ///
     /// As [`Self::update_comment`].
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn change_comment(
         &self,
         id: Uuid,
         change: CommentChange,
+        extra: CommentFields,
+        shown: Option<&Map<String, Value>>,
         ask: bool,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -1957,12 +2295,21 @@ impl ItemService {
         else {
             return Ok(None);
         };
-        let edited = |fields: &Value| {
-            if change.body.is_none() && change.body_format.is_none() {
+        let sent = extra.clone();
+        let extra = self
+            .gate_comment_fields(&item.item_type, extra, Some(&item.fields), user)
+            .await?;
+        let edited = |stored: &Value| {
+            let rewritten = change.body.is_some() || change.body_format.is_some();
+            if !rewritten && extra.is_none() {
                 return None;
             }
-            let stored = &fields[BODY];
-            let mut fields = fields.clone();
+            let mut fields = stored.clone();
+            put_fields(&mut fields, extra.as_ref());
+            if !rewritten {
+                return Some(fields);
+            }
+            let stored = &stored[BODY];
             fields[BODY] = body_value(
                 change
                     .body
@@ -1991,7 +2338,8 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        self.save_comment(&item, input, edited, None, notice, user)
+        let sent = sent.as_ref();
+        self.save_comment(&item, input, edited, sent, shown, None, notice, user)
             .await
     }
 
@@ -2020,20 +2368,51 @@ impl ItemService {
         input.title = input
             .title
             .map(|t| normalize_subject(Some(&t)).unwrap_or_default());
-        let submitted = self
+        // A whole item sent back as it was read holds the fields its reader may
+        // see and not change: those are judged by their values below. One they may
+        // not see either is refused whatever is sent for it.
+        if let Some(Value::Object(sent)) = &input.fields {
+            let mut added = sent.clone();
+            added.retain(|name, _| !comment_fields::OWN.contains(&name.as_str()));
+            // Nobody may see what is held under the name of no field, which says
+            // nothing of who may write it.
+            let names: Vec<String> = added.keys().cloned().collect();
+            for name in self.undeclared_on_a_comment(&item.item_type, &names).await {
+                added.remove(&name);
+            }
+            self.refuse_unwritable_fields(&item.item_type, &added, user, &["edit", "view"])
+                .await?;
+        }
+        let given = input.fields.take();
+        let sent = given.as_ref().and_then(Value::as_object);
+        let mut unshown = Vec::new();
+        if sent.is_some() {
+            unshown = self
+                .unshown_links(user, &item.item_type, &item.fields)
+                .await?;
+        }
+        let mut submitted = self
             .gate_field_writes_for(
                 user,
                 &item.item_type,
-                input.fields.take().as_ref(),
-                Some(&item.fields),
+                given.as_ref(),
+                Some(&without(&item.fields, &unshown)),
                 None,
             )
             .await?;
-        // What says where it is, and that it was erased, no save changes.
+        if let Some(Value::Object(submitted)) = &mut submitted {
+            drop_unsent(submitted, &unshown, &item.fields);
+            unshown.retain(|name| !submitted.contains_key(name));
+        }
+        // What says where it is, and that it was erased, no save changes, nor a link
+        // its writer is not shown and says nothing of.
         let edited = |stored: &Value| {
             let mut fields = submitted.clone()?;
             if let Some(fields) = fields.as_object_mut() {
-                for kept in [PARENT, TOMBSTONE] {
+                for kept in [PARENT, TOMBSTONE]
+                    .into_iter()
+                    .chain(unshown.iter().map(String::as_str))
+                {
                     match stored.get(kept) {
                         Some(value) => fields.insert(kept.to_string(), value.clone()),
                         None => fields.remove(kept),
@@ -2043,7 +2422,7 @@ impl ItemService {
             Some(fields)
         };
         if self
-            .save_comment(&item, input, edited, expected, None, user)
+            .save_comment(&item, input, edited, sent, None, expected, None, user)
             .await?
             .is_none()
         {
@@ -2090,13 +2469,17 @@ impl ItemService {
     /// Check and store a comment's update, and move the counts by what its
     /// status changes. `edited` makes the new fields of the stored ones, or
     /// `None` when they stay: asked for the check, and again of the locked row,
-    /// so an edit builds on what another has just stored.
+    /// so an edit builds on what another has just stored. `sent` is what `user` sent
+    /// for the fields, before the links they are not shown were put back, and `shown` the
+    /// links the form showed them.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn save_comment(
         &self,
         item: &Item,
         mut input: UpdateItem,
         edited: impl Fn(&Value) -> Option<Value>,
+        sent: Option<&Map<String, Value>>,
+        shown: Option<&Map<String, Value>>,
         expected: Option<Uuid>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -2113,7 +2496,7 @@ impl ItemService {
         let fields = |stored: &Value| edited(stored).or_else(|| retitled.then(|| stored.clone()));
         input.fields = fields(&item.fields);
         let title = input.title.clone().unwrap_or_else(|| item.title.clone());
-        let (refs, check, _, _) = self
+        let (refs, mut check, _, _) = self
             .checked_file_references(
                 &item.item_type,
                 Some(item.id),
@@ -2125,9 +2508,17 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Now(Some(user)),
+                LinkTargets::Comment(user, sent, shown),
             )
             .await?;
+        let tap = "tap_comment_update";
+        let public = match &input.fields {
+            Some(fields) => {
+                self.public_view(tap, &item.item_type, fields, &item.fields)
+                    .await?
+            }
+            None => None,
+        };
         let refs = input.fields.is_some().then_some(&refs);
         if let Some(refs) = refs {
             let had = super::file_refs::extract_file_references(&item.fields, check.definitions());
@@ -2158,7 +2549,10 @@ impl ItemService {
             None => None,
         };
         if current.fields != item.fields {
-            input.fields = fields(&current.fields);
+            let given = std::mem::replace(&mut input.fields, fields(&current.fields));
+            if let (Some(fields), Some(given)) = (&mut input.fields, &given) {
+                check.links_moved(fields, given, &item.fields, &current.fields);
+            }
         }
         let found = Item::update_in(
             &mut tx,
@@ -2172,6 +2566,7 @@ impl ItemService {
             Some(&check),
             None,
             expected,
+            None,
             None,
             None,
         )
@@ -2196,7 +2591,7 @@ impl ItemService {
         if let Some(email) = woken {
             email.wake();
         }
-        self.comment_written("update", "tap_comment_update", &saved.comment, user)
+        self.comment_written("update", tap, &saved, public, user)
             .await?;
         Ok(Some(saved))
     }
@@ -2238,7 +2633,7 @@ impl ItemService {
         let Some(existing) = self.comment(id).await? else {
             return Ok(false);
         };
-        self.dispatch_comment_tap("tap_comment_delete", &existing.comment, user)
+        self.dispatch_comment_tap("tap_comment_delete", &existing, None, user)
             .await?;
 
         let host = existing.comment.item_id;
@@ -2348,7 +2743,7 @@ impl ItemService {
             return Ok(ThreadPage::default());
         };
         if !self.check_access(&host, "view", user).await?
-            || self.comment_mode(&host).await? == CommentMode::Hidden
+            || self.comment_rules(&host).await?.0 == CommentMode::Hidden
         {
             return Ok(ThreadPage::default());
         }
@@ -2458,17 +2853,40 @@ impl ItemService {
     }
 
     /// Send a comment to one of the comment taps, as a comment of the
-    /// `comment` table is sent, and to the item tap of the same moment for
-    /// the plugins that hear of comment items ([`super::item_taps`]), as the
-    /// item it is.
+    /// `comment` table was sent, with the fields its type adds under `fields`
+    /// and what everybody is shown of them under `public_fields`, and to the item
+    /// tap of the same moment for the plugins that hear of comment items
+    /// ([`super::item_taps`]), as the item it is. `public` is what was decided of a
+    /// visitor before the write, when it was asked.
     async fn dispatch_comment_tap(
         &self,
         tap: &str,
-        comment: &Comment,
+        comment: &CommentItem,
+        public: Option<PublicView>,
         user: &UserContext,
     ) -> Result<()> {
-        let json = serde_json::to_string(comment).context("serialize comment")?;
-        self.dispatch_write_tap(tap, &json, user).await;
+        // Nothing is asked for a payload no plugin is sent.
+        if self.inner.dispatcher.registry().has_tap(tap) {
+            // Of a type that cannot be read a plugin is told no added field, and
+            // nothing of who sees them.
+            let definition = self.definition_of(&comment.item_type).await;
+            let definition = definition.unwrap_or_else(|e| {
+                let item_type = comment.item_type.as_str();
+                tracing::error!(error = %e, item_type, "failed to read a comment type");
+                None
+            });
+            let definition = definition.and_then(comment_fields::extra_definition);
+            let added = definition.map(|d| d.fields).unwrap_or_default();
+            let mut fields = comment.fields.clone();
+            fields.retain(|name, _| added.iter().any(|f| f.field_name == *name));
+            let public = self.public_values(comment, &added, public).await;
+            let public = (!added.is_empty()).then_some(public);
+            let json = comment
+                .payload(&fields, public)
+                .context("serialize comment")?;
+            self.dispatch_write_tap(tap, &json, user).await;
+        }
+        let comment = &comment.comment;
         let item_tap = match tap {
             "tap_comment_insert" => "tap_item_insert",
             "tap_comment_update" => "tap_item_update",
@@ -2486,17 +2904,167 @@ impl ItemService {
         Ok(())
     }
 
+    /// A visitor of the request's site who is not signed in, with what the
+    /// anonymous role holds there; with nothing where that cannot be read, who is
+    /// shown no more.
+    async fn a_visitor(&self) -> UserContext {
+        use crate::models::Role;
+        let site = crate::tenant_scope::tenant()
+            .filter(|site| *site != crate::models::tenant::DEFAULT_TENANT_ID);
+        let held = match site {
+            Some(site) => Role::site_anonymous_permissions(&self.inner.pool, site).await,
+            None => {
+                let role = crate::models::role::well_known::ANONYMOUS_ROLE_ID;
+                Role::get_permissions(&self.inner.pool, role).await
+            }
+        };
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = held.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "failed to read what a visitor may do");
+            Vec::new()
+        });
+        visitor
+    }
+
+    /// The fields among `names` that a comment of the type `item_type` adds and
+    /// `viewer` may view, by the decision its pages ask, for the type and not for one
+    /// comment: a name the type has no field of is not among them. An error is a
+    /// type that cannot be read.
+    pub(crate) async fn viewable_added_fields(
+        &self,
+        viewer: &UserContext,
+        item_type: &str,
+        names: &[String],
+    ) -> Result<Vec<FieldDefinition>> {
+        let types = self.inner.content_types.get().context("no item types")?;
+        let mut adds = types
+            .get_or_load(item_type)
+            .await?
+            .and_then(comment_fields::extra_definition)
+            .map(|definition| definition.fields)
+            .unwrap_or_default();
+        adds.retain(|field| names.contains(&field.field_name));
+        let names: Vec<String> = adds.iter().map(|f| f.field_name.clone()).collect();
+        // What a page sends for a comment, which is in no group: a rule that
+        // needs a role in one denies.
+        let block = FieldAccessItem { groups: Vec::new() };
+        let may = self
+            .field_access_decisions_for(viewer, item_type, &names, "view", Some(&block))
+            .await;
+        adds.retain(|field| may.get(&field.field_name) == Some(&true));
+        Ok(adds)
+    }
+
+    /// What a visitor may see of the fields a comment of the type `item_type` adds, asked
+    /// before a write that gives one of them another value than it has in `stored`:
+    /// `None` when none is given or no plugin hears of the comment by `tap`. What a
+    /// plugin is told everybody is shown ([`Self::public_values`]) would otherwise lack
+    /// a value the next page shows, and a spam check would never read it.
+    ///
+    /// # Errors
+    ///
+    /// [`CommentRefused::Unavailable`] when a plugin that guards fields is missing or
+    /// does not answer; a type that cannot be read.
+    async fn public_view(
+        &self,
+        tap: &str,
+        item_type: &str,
+        fields: &Value,
+        stored: &Value,
+    ) -> Result<Option<PublicView>> {
+        let given = |name: &String| {
+            let (new, old) = (&fields[name.as_str()], &stored[name.as_str()]);
+            comment_fields::says_something(new) && new != old
+        };
+        let own = |name: &String| comment_fields::OWN.contains(&name.as_str());
+        let mut held = fields.as_object().into_iter().flat_map(Map::keys);
+        if !held.any(|name| !own(name) && given(name))
+            || !self.inner.dispatcher.registry().has_tap(tap)
+        {
+            return Ok(None);
+        }
+        let definition = self.definition_of(item_type).await?;
+        let added = definition.and_then(comment_fields::extra_definition);
+        let names: Vec<String> = told_to_plugins(added.iter().flat_map(|d| &d.fields))
+            .map(|field| field.field_name.clone())
+            .collect();
+        if !names.iter().any(given) {
+            return Ok(None);
+        }
+        let visitor = self.a_visitor().await;
+        let may = self
+            .answered_field_decisions(&visitor, item_type, &names, "view", None, false)
+            .await
+            .ok_or(CommentRefused::Unavailable)?;
+        Ok(Some(PublicView { visitor, may }))
+    }
+
+    /// What a visitor who is not signed in is shown of the fields `added` that
+    /// the type of `comment` adds, value by value: a field limited to some roles is
+    /// not in it, one that holds nothing for a visitor to see is null, and a link
+    /// to an item they may not open is left out, its text included. No id is told:
+    /// a link to an item has its text alone, or that item's title when it has none,
+    /// and a reference to an item or a tag is not in it at all.
+    async fn public_values(
+        &self,
+        comment: &CommentItem,
+        added: &[FieldDefinition],
+        decided: Option<PublicView>,
+    ) -> Map<String, Value> {
+        use crate::display::link_targets;
+        let added: Vec<FieldDefinition> = told_to_plugins(added).cloned().collect();
+        let names: Vec<String> = added.iter().map(|f| f.field_name.clone()).collect();
+        if names.is_empty() {
+            return Map::new();
+        }
+        let PublicView { visitor, may } = match decided {
+            Some(decided) => decided,
+            None => {
+                let visitor = self.a_visitor().await;
+                let may = self
+                    .field_access_decisions(&visitor, &comment.item_type, &names, "view")
+                    .await;
+                PublicView { visitor, may }
+            }
+        };
+        let public: Map<String, Value> = names
+            .into_iter()
+            .filter(|name| may.get(name) == Some(&true))
+            .map(|name| {
+                let value = comment.fields.get(&name).cloned().unwrap_or_default();
+                (name, value)
+            })
+            .collect();
+        let mut public = Value::Object(public);
+        link_targets::as_texts(self, &visitor, &mut public, &added).await;
+        let Value::Object(mut values) = public else {
+            return Map::new();
+        };
+        for field in &added {
+            // One whose links are all left out is as one that holds nothing.
+            if may.get(&field.field_name) == Some(&true) {
+                values
+                    .entry(field.field_name.clone())
+                    .or_insert(Value::Null);
+            }
+        }
+        values
+    }
+
     /// What follows a committed write: the host's pages are out of date, the
     /// plugins hear of it, and it is audited.
     async fn comment_written(
         &self,
         action: &str,
         tap: &str,
-        comment: &Comment,
+        written: &CommentItem,
+        public: Option<PublicView>,
         user: &UserContext,
     ) -> Result<()> {
+        let comment = &written.comment;
         self.purge_host(comment.item_id);
-        self.dispatch_comment_tap(tap, comment, user).await?;
+        self.dispatch_comment_tap(tap, written, public, user)
+            .await?;
         info!(comment_id = %comment.id, item_id = %comment.item_id, action, "comment written");
         self.audit_comment(action, comment.id, comment.item_id, user)
             .await;
@@ -2638,6 +3206,7 @@ mod tests {
                 host_id: Uuid::nil(),
                 author_id: Uuid::nil(),
                 title: String::new(),
+                item_type: "comment".to_string(),
                 fields: json!({}),
                 status: 1,
                 created: 7,

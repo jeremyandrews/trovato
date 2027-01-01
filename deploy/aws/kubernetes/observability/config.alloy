@@ -18,6 +18,14 @@ prometheus.relabel "keep" {
     target_label  = "slo"
     replacement   = "write"
   }
+  // A cron call answers when its whole run is over, and nobody waits for it: it
+  // is counted by itself (CronFailing), not among the writes.
+  rule {
+    source_labels = ["method", "path"]
+    regex         = "POST;/cron/.+"
+    target_label  = "slo"
+    replacement   = "cron"
+  }
   // The rest of the requests by number only: which page a visitor read is not
   // Grafana's to know, and no rule asks.
   rule {

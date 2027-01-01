@@ -27,6 +27,7 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use super::role_ops::{as_caller, changed_here};
+use crate::content::comment_fields::used_for_links;
 use crate::content::field_limits::{self, FieldLimits};
 use crate::content::profile_kind;
 use crate::models::ItemType;
@@ -144,6 +145,23 @@ pub fn stored_rules(
         }
     }
     out
+}
+
+/// The fields of `content_type` a limit can be set on: every one, or of a comment
+/// type those it adds. A comment's own text is shown and written by the rules of
+/// the comment, which no limit on a field changes.
+pub fn limited_fields(
+    state: &AppState,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+) -> Vec<trovato_sdk::types::FieldDefinition> {
+    let of_comments = state.content_types().kind_of(&content_type.machine_name)
+        == crate::content::kind::COMMENT_KIND;
+    content_type
+        .fields
+        .iter()
+        .filter(|field| !of_comments || crate::content::comment_fields::is_extra(field))
+        .cloned()
+        .collect()
 }
 
 /// Why a set of rules cannot be saved.
@@ -358,7 +376,7 @@ async fn resolve(ctx: &ToolContext, input: &FieldAccessSetInput) -> Result<Resol
         .content_types()
         .get(&input.content_type)
         .ok_or_else(not_found)?;
-    let fields = content_type.fields.clone();
+    let fields = limited_fields(&ctx.state, &content_type);
     let roles = roles_with_grants(&ctx.state).await.map_err(internal)?;
     let stored = stored_rules(&input.content_type, &fields, &roles);
     let mut rules = stored.clone();
@@ -780,26 +798,25 @@ fn content_type_restore() -> Tool {
         ADMINISTER_SITE,
         |ctx: ToolContext, input: ContentTypeRestoreInput| async move {
             let type_name = input.content_type.clone();
-            let changes = to_restore(&ctx, &input).await?;
-            // First, as a field's deletion does (B531): a field of the name made
-            // later never inherits a grant.
-            for field in &changes.fields_lost {
-                ctx.state
-                    .roles()
-                    .revoke_field_permissions(&type_name, Some(field))
-                    .await
-                    .map_err(internal)?;
-            }
-            if !ctx
+            let Some(fields_removed) = ctx
                 .state
                 .content_types()
                 .restore(&type_name)
                 .await
-                .map_err(internal)?
-            {
+                .map_err(|e| match used_for_links(&e) {
+                    Some(message) => ToolError::Conflict {
+                        message,
+                        detail: None,
+                    },
+                    None => internal(e),
+                })?
+            else {
                 return Err(ToolError::not_found(format!(
                     "this site has not changed a shipped content type named {type_name}"
                 )));
+            };
+            if !fields_removed.is_empty() {
+                ctx.state.permissions().invalidate_all();
             }
             // A decision cached under the site's limits goes now, everywhere.
             ctx.state.items().flush_field_access_cache();
@@ -815,7 +832,7 @@ fn content_type_restore() -> Tool {
             tracing::info!(log_type = "config", user_id = %ctx.user.id, content_type = %type_name, "content type put back as shipped");
             Ok(ContentTypeRestoreOutput {
                 content_type: type_name,
-                fields_removed: changes.fields_lost,
+                fields_removed,
                 reindexed,
             })
         },

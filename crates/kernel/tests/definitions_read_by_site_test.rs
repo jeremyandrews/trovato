@@ -45,8 +45,15 @@ const KINDS: &[Kind] = &[Kind {
     allowed: &[
         (
             "crates/kernel/src/models/item_type.rs",
-            27,
-            "the model: the rule itself, its writes and its reads of one table by design",
+            29,
+            "the model: the rule itself, its writes and its reads of one table by design, \
+             the comment types of every site for a listing over all of them among them",
+        ),
+        (
+            "crates/kernel/migrations/20270102190556_comment_link_names.sql",
+            7,
+            "the trigger on both tables: each row is held to its own site's names of links, and a \
+             deleted copy to the shared row its site reads then",
         ),
         (
             "crates/kernel/src/services/catalogue_split.rs",

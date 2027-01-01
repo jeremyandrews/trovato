@@ -80,6 +80,40 @@ async fn render_boxed(
     render_in(state, session, &viewer, &text, form, errors).await
 }
 
+/// [`render`] of a form that has the fields of an item of `item_type`, `item` or a
+/// new one, so that "Add another" knows whose field it adds a value to, and a search of
+/// a `Media` field what `media` listed.
+#[allow(clippy::too_many_arguments)] // One form, whose item it is and what it shows.
+pub(crate) async fn render_for_item(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    item_type: &str,
+    item: Option<uuid::Uuid>,
+    media: &super::item_media::FormMedia,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
+    let mut form_state = FormState::new(form.form_id.clone(), "");
+    form_state.user_id = Some(viewer.id);
+    form_state.item_type = Some(item_type.to_string());
+    form_state.item_id = item;
+    media.remember(&mut form_state);
+    let text = super::admin_nav::AdminText::for_page(state, viewer, "/admin/").await;
+    let form = state
+        .forms()
+        .build(
+            form,
+            session,
+            &super::item_form::tap_state(state, viewer),
+            form_state,
+        )
+        .await
+        .map_err(display_failed)?;
+    text.scope(|| state.theme().render_form_with_errors(&form, errors))
+        .map_err(display_failed)
+}
+
 /// [`render`] for a caller that already holds the viewer and the page's
 /// admin text, so several forms on one page look them up once.
 pub async fn render_in(
@@ -90,7 +124,29 @@ pub async fn render_in(
     form: Form,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
-    let form = build_for(state, session, viewer, form).await?;
+    render_in_with(
+        state,
+        session,
+        viewer,
+        text,
+        form,
+        errors,
+        Default::default(),
+    )
+    .await
+}
+
+/// [`render_in`], saving `extra` in the form's state ([`build_with`]).
+pub(crate) async fn render_in_with(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    text: &super::admin_nav::AdminText,
+    form: Form,
+    errors: &[ValidationError],
+    extra: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<String, Response> {
+    let form = build_with(state, session, viewer, form, extra).await?;
     text.scope(|| state.theme().render_form_with_errors(&form, errors))
         .map_err(display_failed)
 }
@@ -108,7 +164,19 @@ pub async fn render_as(
     form: Form,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
-    let form = build_for(state, session, viewer, form).await?;
+    render_as_with(state, session, viewer, form, errors, Default::default()).await
+}
+
+/// [`render_as`], saving `extra` in the form's state ([`build_with`]).
+pub(crate) async fn render_as_with(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    errors: &[ValidationError],
+    extra: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<String, Response> {
+    let form = build_with(state, session, viewer, form, extra).await?;
     state
         .theme()
         .render_form_with_errors(&form, errors)
@@ -129,25 +197,9 @@ pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow:
     state.theme().render_form(&form)
 }
 
-/// `form` through `FormService::build` for `viewer`, without rendering it:
-/// the step [`render_in`] and [`render_as`] share.
-async fn build_for(
-    state: &AppState,
-    session: &Session,
-    viewer: &UserContext,
-    form: Form,
-) -> Result<Form, Response> {
-    build_with(
-        state,
-        session,
-        viewer,
-        form,
-        std::collections::HashMap::new(),
-    )
-    .await
-}
-
-/// [`build_for`], saving `extra` in the form's state, where [`check`] hands
+/// `form` through `FormService::build` for `viewer`, without rendering it: the
+/// step [`render_in`] and [`render_as`] share. `extra` is saved in the form's
+/// state, where [`check`] hands
 /// it back with the submission of this one build: for a value a later step
 /// must keep exactly as an earlier step checked it.
 pub(crate) async fn build_with(
@@ -262,6 +314,24 @@ async fn check_as_boxed(
     form_id: &str,
     extra: Vec<ValidationError>,
 ) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
+    let judge = |_: &FormState| {
+        if extra.is_empty() { Ok(()) } else { Err(extra) }
+    };
+    check_with(state, session, viewer, posted, form_id, judge)
+        .await
+        .map(|(form_state, ())| form_state)
+}
+
+/// [`check_as`] with the caller's own validation run on the saved form state, which
+/// says what the form showed: what it makes of the submission is handed back.
+pub(crate) async fn check_with<T>(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    posted: &PostedForm,
+    form_id: &str,
+    judge: impl FnOnce(&FormState) -> Result<T, Vec<ValidationError>>,
+) -> Result<(FormState, T), Result<Vec<ValidationError>, Response>> {
     let result = state
         .forms()
         .process(
@@ -272,16 +342,14 @@ async fn check_as_boxed(
             |form_state| {
                 if form_state.form_id != form_id {
                     Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)])
-                } else if extra.is_empty() {
-                    Ok(())
                 } else {
-                    Err(extra)
+                    judge(form_state)
                 }
             },
         )
         .await;
     match result {
-        Ok((form_state, ())) => Ok(form_state),
+        Ok(checked) => Ok(checked),
         Err(refused) => Err(to_show_again(refused)),
     }
 }

@@ -1765,12 +1765,11 @@ store), BG11u (stages for non content kinds).
       hidden since never blocks a save, also one that adds another.
     - Imports, configuration imports and comments have no writer to ask, or no
       form field: they are judged by kind, type and site alone.
-    - The widget is a select of the media chosen and the newest 50. BG15l
-      replaces it.
+    - The widget was a select of the media chosen and the newest 50. BG15l
+      replaced it.
 
-11. **The picker without JavaScript (BG15l).**
-    Scope: the widget's markup: the select of the chosen and the newest of
-    each allowed type, the "Find media" rebuild keeping form state, the upload
+11. **The picker without JavaScript (BG15l).** **Built.**
+    Scope: the widget's markup: the select of the chosen, the "Find media" rebuild keeping form state, the upload
     input with alt text creating the media item on submit; its server side
     handling for every cardinality.
     Migration: none.
@@ -1781,6 +1780,54 @@ store), BG11u (stages for non content kinds).
     with the other values kept and the select filtered; the select lists the
     newest of two allowed types merged. Fails on `main`.
     Waits on: BG15h, BG15k. Unblocks: BG15m.
+    As built:
+    - The first render lists the chosen media alone, in one statement for every
+      `Media` field of the form, and none when nothing is chosen. The newest are
+      listed once they are asked for. The number of statements that read the
+      chosen media is therefore the same however many fields and types the form
+      has; how long they take still grows with what is chosen. The size limit
+      of an upload is read once for the form, and only when a field that can be
+      changed takes a file.
+    - A search is one statement: for each allowed type one scan of
+      `idx_item_media_type_created`, or one of `idx_item_media_created` for a
+      field that takes every type, merged. The 5,000 rows are shared between the
+      types. The scan orders by site first, with the site given as a list of one,
+      so no index on the time alone can serve it and read through other items.
+    - "Show older" is offered when the list is full or the bound ended the
+      search. It goes on after the last media item listed, or the last looked
+      at, so there is no `OFFSET`. That place is kept in the form's state and is
+      not on the page, because it may name a media item the editor may not see.
+    - What each field lists is kept in the form's state, on the server. A form
+      shown again for any reason (a search, an error, a preview) lists the same
+      media, and a search changes only its own field. It also shows or hides each
+      field with a `visible_when` condition for what was posted, so with no
+      script a field another one opens is reached by any button that brings the
+      form back.
+    - A browser sends the form's first submit button for Enter. The form starts
+      with a hidden one that saves, or searches when the words of a field were
+      changed, as "Find media" stands before "Save". Which input Enter was pressed
+      in is not known to the server. The browser checks the required inputs
+      first, as for "Save"; "Find media" itself asks for none.
+    - A form that offers an upload is sent as `multipart/form-data`. Its body may
+      be as large as an upload only for a person who may create media. For anyone
+      else the bytes of a file are not read, and sending one is refused.
+    - `content::media_uploads` makes the media items in the transaction of the
+      item's save, after the same checks as any media item (`ItemService`), and
+      the tools `item_create` and `item_update` take them as `uploads`. Every
+      field that names one is held to its media type. The file
+      is stored just before, and removed when the save is refused.
+    - A refusal by the media type's rules is shown beside the part it is about:
+      the alternative text at its input, anything else at the file input.
+    - The type of an upload is the allowed type that takes its MIME type most
+      closely, and the source's default type when several do.
+    - A preview makes no media item, so it does not show an upload.
+    - Comments, tags and menu links offer no upload, as each is saved by its own
+      rules. The search works on the form of a menu link too.
+    - For the script of BG15m each part has a `data-` attribute and the group an
+      id: `data-media-field`, `data-cardinality` and `data-media-types` on the
+      fieldset `<field>--media`, then `data-media-select`, `data-media-words`,
+      `data-media-find`, `data-media-older`, `data-media-more`,
+      `data-media-upload`, `data-media-alt` and `data-media-decorative`.
 
 12. **The media picker dialog (BG15m).** The part later work waits on.
     Scope: one picker script replacing `media-picker.js` and
@@ -2099,6 +2146,19 @@ store), BG11u (stages for non content kinds).
     **Split if needed**: the menu admin and the item form first; deletion with
     children promoted, old config import and overrides second.
     Waits on: BG15u. Unblocks: mega menu rendering, BG15zb.
+    As built:
+    - The menu screens and tools save a link through `ItemService`. The permission stays
+      `administer menus`, or `administer site menus` on a site's own host: no
+      permission on items lets somebody in or keeps somebody out.
+    - The link form is built by `FormBuilder` for the fields a site added. The page a
+      link leads to is picked by its title, and `max_depth` is on the menu's form.
+      [menus.md](menus.md#where-a-link-leads-to-the-people-who-edit-it) has the rules.
+    - The menu settings of an item's form stay on `MenuLinkService`: they write
+      a link beside the item's own save, on the item's stage.
+    - Deleting a page with its links, the children lifted, and the import of old
+      `menu_link.*.yml` came with BG15u. Overrides of plugin entries are a change of
+      their own.
+    - The weight of a link is edited on its form, and not in the list.
 
 ### Aliases and redirects
 

@@ -1,0 +1,56 @@
+<div class="comment-page comment-page--delete">
+    <h1>Delete comment</h1>
+    <p class="comment-page__item"><a href="&#x2F;item&#x2F;ID">On HOST</a></p>
+
+    
+    
+
+<article class="comment" id="comment-ID">
+    <h2 class="comment__heading">
+        <span class="comment__author">WRITER</span>
+        <time>WHEN</time>
+        <span class="comment__subject">Said</span>
+    </h2>
+    
+    <div class="comment__body">
+        First remark 
+    </div>
+    
+</article>
+
+    
+
+    
+    
+
+    
+    <form id="comment_delete" action="/comment/ID/delete" method="post" class="form comment-delete-form" data-form-pipeline>
+    
+    <input type="hidden" name="_token" value="TOKEN">
+    <input type="hidden" name="_form_build_id" value="BUILD">
+    
+
+    
+
+    
+
+    
+
+    <div class="form-item form-item--markup">
+    <p>Are you sure you want to delete this comment? Any replies to it will be deleted too. This action cannot be undone.</p> 
+</div>
+<div class="form-actions">
+    <button
+        type="submit"
+        id="op"
+        name="op"
+        class="form-submit button button--primary"
+        
+        
+    >
+        Delete
+    </button>
+    <a href="/item/ID#comment-ID" class="button">Cancel</a> 
+</div>
+ 
+</form>

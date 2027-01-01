@@ -17,6 +17,7 @@ use super::field_value;
 use super::file_refs::{self, FileReferences};
 use super::item_checks::{LinkTargets, LockedCheck, Titles};
 use super::kind::{MENU_LINK_CODE, PROFILE_CODE};
+use super::media_uploads::{self, MediaUpload, NewMedia, ReadyMedia};
 use super::moderation::{self, ModerationWorkflow};
 use super::profile_kind::AccountWrite;
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
@@ -25,12 +26,45 @@ use super::translation_drafts::{self, Asked};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
+use crate::models::menu_link_store::{LinkWrite, OWN_KEYS, without_own_keys};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
 use crate::plugin::field_guards;
 use crate::tap::{RequestServices, RequestState, TapDispatcher, TapResult, UserContext};
 use trovato_sdk::types::{AccessResult, FieldAccessResult};
+
+/// `fields`, those of an item of `kind`, as a plugin is sent them: without the keys
+/// of a menu link that only the kernel reads.
+fn shown_fields(kind: i16, fields: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    if kind == MENU_LINK_CODE {
+        without_own_keys(fields)
+    } else {
+        std::borrow::Cow::Borrowed(fields)
+    }
+}
+
+/// The JSON of `item` a plugin is sent ([`shown_fields`]).
+pub(crate) fn told(item: &Item) -> serde_json::Result<String> {
+    match shown_fields(item.kind, &item.fields) {
+        std::borrow::Cow::Borrowed(_) => serde_json::to_string(item),
+        std::borrow::Cow::Owned(fields) => serde_json::to_string(&Item {
+            fields,
+            ..item.clone()
+        }),
+    }
+}
+
+/// What the save of a menu link asks for once a plugin's presave led the link
+/// elsewhere than `write` does: the plugin's is stored. `None` when none did.
+fn led_by_plugin(write: &LinkWrite, fields: Option<&serde_json::Value>) -> Option<LinkWrite> {
+    let asked = write.leads.as_ref()?.value();
+    let given = fields.and_then(|fields| fields.get(super::menu_link_kind::LINK));
+    (given != Some(&asked)).then(|| LinkWrite {
+        leads: None,
+        ..write.clone()
+    })
+}
 
 /// Decode a view tap's raw output into the HTML fragment it means.
 ///
@@ -189,7 +223,7 @@ pub(super) struct ItemServiceInner {
     /// The loaded content types, whose fields carry the limits a site builder
     /// set (B531). Set once by `AppState`; a service built without it knows no
     /// limit.
-    content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
+    pub(super) content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
     /// Whether a path is open to a viewer ([`ItemService::set_path_gate`]).
     path_gate: std::sync::OnceLock<PathGate>,
     /// The file store, which a media item's source reads an image's
@@ -222,6 +256,22 @@ pub(crate) enum GroupPrefetch {
     Facts(Arc<crate::group::GroupTypeSet>, crate::group::GroupFacts),
     /// The facts could not be read: every governed item is denied.
     Failed,
+}
+
+/// A new item that has passed its gates, presave tap and checks
+/// ([`ItemService::ready_to_create`]), and what is written with it.
+struct ReadyItem {
+    input: CreateItem,
+    alias: crate::content::item_alias::AliasWrite,
+    refs: FileReferences,
+    moderation_state: Option<String>,
+    /// Its type's media settings, when it is a media item.
+    media: Option<crate::content::media::MediaTypeSettings>,
+    /// The seed of the group it is, when its type is a group type and the caller
+    /// gave none.
+    new_group: Option<crate::group::GroupSeed>,
+    /// What a menu link's save asks for once a plugin led it elsewhere.
+    plugins_link: Option<LinkWrite>,
 }
 
 /// What a batch of items is viewed through, read once for the batch: a media
@@ -531,9 +581,12 @@ fn field_access_denies(vote: &FieldAccessResult) -> bool {
 /// (denied). A key absent from `decisions` was not asked about and is kept. No-op if
 /// `fields` is not a JSON object. Pure — the field-filtering primitive the seam
 /// helpers share.
+/// The keys of a menu link that only the kernel reads go too.
 fn apply_field_decisions(fields: &mut serde_json::Value, decisions: &HashMap<String, bool>) {
     if let Some(obj) = fields.as_object_mut() {
-        obj.retain(|k, _| decisions.get(k).copied().unwrap_or(true));
+        obj.retain(|k, _| {
+            decisions.get(k).copied().unwrap_or(true) && !OWN_KEYS.contains(&k.as_str())
+        });
     }
 }
 
@@ -1112,6 +1165,15 @@ pub enum RevisionDeleted {
     Failed(anyhow::Error),
 }
 
+/// The pattern of a text that starts with `prefix`, its `%` and `_` taken literally.
+fn starts_with(prefix: &str) -> String {
+    let literal = prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("{literal}%")
+}
+
 impl ItemService {
     /// Create a new item service.
     ///
@@ -1342,7 +1404,14 @@ impl ItemService {
     ) {
         if let Some(audit) = self.inner.audit.get() {
             let actor = user.and_then(|u| u.actor().account_id());
-            audit.record(action, "item", id, actor, details).await;
+            // The log has always named a menu link as one.
+            let entity = match details["type"].as_str() {
+                Some(super::menu_link_kind::MENU_LINK_TYPE) => {
+                    super::menu_link_kind::MENU_LINK_TYPE
+                }
+                _ => "item",
+            };
+            audit.record(action, entity, id, actor, details).await;
         }
     }
 
@@ -1756,6 +1825,7 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -1778,6 +1848,7 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -1789,6 +1860,7 @@ impl ItemService {
         input: CreateItem,
         user: &UserContext,
         menu: &str,
+        write: &LinkWrite,
     ) -> Result<Item> {
         self.create_inner(
             input,
@@ -1798,7 +1870,8 @@ impl ItemService {
             None,
             None,
             crate::content::item_alias::AliasWrite::Keep,
-            Some(menu),
+            Some((menu, write)),
+            Vec::new(),
         )
         .await
     }
@@ -1808,12 +1881,72 @@ impl ItemService {
     /// it gets the seed of one `user` creates, so whoever creates a group by
     /// any route becomes its first member (BG128).
     ///
-    /// `menu` is the menu a menu link is made in, whose caller has decided that
+    /// `menu` is the menu a menu link is made in, with what its save asks for that
+    /// its fields cannot say, whose caller has decided that
     /// `user` may change the site's menus: that alone is what putting it on Live
     /// and enabling it ask for, so the stage move and publish gates, which are
     /// content's, and a moderation workflow do not apply to it.
+    ///
+    /// `uploads` are the media items made with it, in its transaction.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn create_inner(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+        group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        menu: Option<(&str, &LinkWrite)>,
+        uploads: Vec<MediaUpload>,
+    ) -> Result<Item> {
+        let uploads = self
+            .ready_uploads(uploads, &input.item_type, input.fields.as_ref(), user)
+            .await?;
+        let ready = Box::pin(self.ready_to_create(
+            input,
+            created,
+            moderation_state,
+            user,
+            group,
+            retention_days,
+            alias,
+            menu,
+            &uploads.types(),
+        ))
+        .await?;
+        let group = group.or(ready.new_group.as_ref());
+
+        // Create the item in the database
+        let item = Item::create_with_file_refs(
+            &self.inner.pool,
+            ready.input,
+            &ready.alias,
+            Some(&ready.refs),
+            created,
+            ready.moderation_state.as_deref(),
+            group,
+            retention_days,
+            Some(self.adoption(ready.media.as_ref())),
+            menu.map(|(menu, write)| {
+                let write = ready.plugins_link.as_ref().unwrap_or(write);
+                crate::models::item::Place::Menu(menu, write)
+            }),
+            &uploads,
+        )
+        .await?;
+        self.announce_uploads(&uploads, user).await;
+        self.announce_created(&item, &ready.alias, group, user)
+            .await;
+        Ok(item)
+    }
+
+    /// A new item's gates, presave tap and checks: everything a create does
+    /// before it writes. `known` are the media items the same save makes, which
+    /// its fields may name though they are not there yet.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
+    async fn ready_to_create(
         &self,
         mut input: CreateItem,
         created: Option<i64>,
@@ -1822,8 +1955,9 @@ impl ItemService {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         alias: crate::content::item_alias::AliasWrite,
-        menu: Option<&str>,
-    ) -> Result<Item> {
+        menu: Option<(&str, &LinkWrite)>,
+        known: &HashMap<Uuid, String>,
+    ) -> Result<ReadyItem> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
         // An item that names no language is in the site's default language,
@@ -1894,7 +2028,10 @@ impl ItemService {
         let presave_json = serde_json::json!({
             "item_type": input.item_type,
             "title": input.title,
-            "fields": input.fields,
+            "fields": input.fields.as_ref().map(|fields| match menu {
+                Some(_) => without_own_keys(fields),
+                None => std::borrow::Cow::Borrowed(fields),
+            }),
             "status": input.status,
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
@@ -1931,6 +2068,8 @@ impl ItemService {
             }
         }
 
+        let plugins_link = menu.and_then(|(_, write)| led_by_plugin(write, input.fields.as_ref()));
+
         // Pages are checked after presave, so what is stored is what passed.
         self.validate_page_builder_fields(
             &input.item_type,
@@ -1964,14 +2103,14 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now(Some(user)),
+                LinkTargets::With(user, known),
             )
             .await?;
         // A comment is placed on its host, a menu link in its menu and a
         // translation on its original, which this input cannot name.
         match menu {
             None => super::menu_link_kind::refuse_unplaced(kind.as_deref())?,
-            Some(menu) => {
+            Some((menu, _)) => {
                 if kind.as_deref() != Some(crate::content::kind::MENU_LINK_KIND) {
                     return Err(super::menu_link_kind::MenuLinkRefused::NoMenuLinkType.into());
                 }
@@ -2063,7 +2202,6 @@ impl ItemService {
                 None => None,
             },
         };
-        let group = group.or(new_group.as_ref());
 
         // The address: the one asked for, or the type's automatic one. A menu
         // link takes no automatic address.
@@ -2073,23 +2211,28 @@ impl ItemService {
             self.address_of_new(&input, created, alias).await?
         };
 
-        // Create the item in the database
-        let item = Item::create_with_file_refs(
-            &self.inner.pool,
+        Ok(ReadyItem {
             input,
-            &alias,
-            Some(&refs),
-            created,
-            moderated_state.as_deref(),
-            group,
-            retention_days,
-            Some(self.adoption(media.as_ref())),
-            menu.map(crate::models::item::Place::Menu),
-        )
-        .await?;
+            alias,
+            refs,
+            moderation_state: moderated_state,
+            media,
+            new_group,
+            plugins_link,
+        })
+    }
 
+    /// What follows a create that is committed: the caches and pages it makes
+    /// old, the taps that hear of it and the audit log.
+    async fn announce_created(
+        &self,
+        item: &Item,
+        alias: &crate::content::item_alias::AliasWrite,
+        group: Option<&crate::group::GroupSeed>,
+        user: &UserContext,
+    ) {
         // The address it was written at: menus and the alias lookups read it.
-        if alias != crate::content::item_alias::AliasWrite::Keep {
+        if *alias != crate::content::item_alias::AliasWrite::Keep {
             crate::menu::invalidate_config_menus();
         }
 
@@ -2107,22 +2250,153 @@ impl ItemService {
 
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
-        self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
-            .await;
+        match told(item) {
+            Ok(item_json) => {
+                self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
+                    .await;
+            }
+            Err(e) => warn!(item_id = %item.id, error = %e, "failed to serialize a new item"),
+        }
 
         // Fire tap_item_update_index so plugins can index the new item.
-        self.index_item(&item, user).await;
+        self.index_item(item, user).await;
 
         info!(item_id = %item.id, item_type = %item.item_type, "item created");
-        self.audit("create", item.id, Some(user), Self::audit_details(&item))
+        self.audit("create", item.id, Some(user), Self::audit_details(item))
             .await;
         // After `tap_item_insert`, so a plugin hears of the group before it
         // hears of its member.
         if let Some(group) = group {
-            group.announce(self, &item).await;
+            group.announce(self, item).await;
         }
-        Ok(item)
+    }
+
+    /// The media items `uploads` asks for, each through the create of any media
+    /// item, for a write of an item of `item_type` whose values are `fields`.
+    /// The files are stored already; nothing is written here.
+    ///
+    /// Its status is the media rule's and its type's to decide: published for
+    /// who may publish, whatever the item's own. A refusal is told beside the
+    /// field's upload ([`media_uploads::beside_the_upload`]).
+    ///
+    /// # Errors
+    ///
+    /// A refusal of one of them, or a statement's failure.
+    async fn ready_uploads(
+        &self,
+        uploads: Vec<MediaUpload>,
+        item_type: &str,
+        fields: Option<&serde_json::Value>,
+        user: &UserContext,
+    ) -> Result<NewMedia<'_>> {
+        let mut ready = NewMedia {
+            storage: self.file_storage(),
+            items: Vec::with_capacity(uploads.len()),
+        };
+        if uploads.is_empty() {
+            return Ok(ready);
+        }
+        let definitions = self.field_definitions(item_type);
+        for upload in uploads {
+            let refused = |message: &str| {
+                super::InvalidFieldValues(vec![super::field_values::FieldValueError::on_field(
+                    &media_uploads::upload_element(&upload.field),
+                    message,
+                )])
+            };
+            // The field names it, and takes its type.
+            let takes = definitions
+                .iter()
+                .find(|d| d.field_name == upload.field)
+                .filter(|d| super::media_field::is_media_field(d))
+                .is_some_and(|d| {
+                    let types = super::media_field::allowed_types(d);
+                    types.is_empty() || types.contains(&upload.media_type)
+                });
+            let named = file_refs::distinct_uuids(fields.and_then(|f| f.get(&upload.field)))
+                .contains(&upload.id);
+            if !takes || !named {
+                return Err(refused("This field does not take the uploaded file.").into());
+            }
+            let mut conn = self.inner.pool.acquire().await?;
+            let (own, _, settings, _) =
+                file_refs::load_type_checks(&mut conn, &upload.media_type, None).await?;
+            drop(conn);
+            let Some(settings) = settings.filter(|s| !s.source_field.is_empty()) else {
+                return Err(refused("This field does not take the uploaded file.").into());
+            };
+            let has = |name: &str| own.iter().any(|d| d.field_name == name);
+            let mut values = serde_json::Map::new();
+            values.insert(
+                settings.source_field.clone(),
+                serde_json::Value::from(upload.file.to_string()),
+            );
+            let words = upload.alt.as_deref().map(str::trim).unwrap_or_default();
+            if let Some(alt) = super::media::ALT_FIELDS.into_iter().find(|f| has(f))
+                && !words.is_empty()
+            {
+                values.insert(alt.to_string(), serde_json::Value::from(words));
+            }
+            if upload.decorative && has(super::media::DECORATIVE_FIELD) {
+                values.insert(
+                    super::media::DECORATIVE_FIELD.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            let input = CreateItem {
+                item_type: upload.media_type.clone(),
+                title: upload.name.clone(),
+                author_id: user.id,
+                status: None,
+                promote: None,
+                sticky: None,
+                fields: Some(serde_json::Value::Object(values)),
+                stage_id: None,
+                language: None,
+                log: None,
+            };
+            let created = Box::pin(self.ready_to_create(
+                input,
+                None,
+                None,
+                user,
+                None,
+                None,
+                crate::content::item_alias::AliasWrite::Keep,
+                None,
+                &HashMap::new(),
+            ))
+            .await
+            .map_err(|e| media_uploads::beside_the_upload(e, &upload.field))?;
+            ready.items.push(ReadyMedia {
+                id: upload.id,
+                input: created.input,
+                alias: created.alias,
+                refs: created.refs,
+                moderation_state: created.moderation_state,
+                settings: created.media,
+            });
+        }
+        Ok(ready)
+    }
+
+    /// [`Self::announce_created`] for each media item a save made, once it is
+    /// committed.
+    async fn announce_uploads(&self, uploads: &NewMedia<'_>, user: &UserContext) {
+        for media in &uploads.items {
+            match Item::find_by_id(&self.inner.pool, media.id).await {
+                Ok(Some(item)) => {
+                    self.announce_created(&item, &media.alias, None, user).await;
+                    if media.alias != crate::content::item_alias::AliasWrite::Keep {
+                        crate::models::MenuLink::led();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(item_id = %media.id, error = %e, "a new media item could not be read");
+                }
+            }
+        }
     }
 
     /// Clone an item into a new, unpublished draft (B306).
@@ -2511,6 +2785,7 @@ impl ItemService {
                 stored_status: None,
             },
             None,
+            &HashSet::new(),
         )
         .await;
         if let Err(e) = checked {
@@ -3284,6 +3559,22 @@ impl ItemService {
         .fetch_optional(&self.inner.pool)
         .await
         .context("failed to load item translation")
+    }
+
+    /// The definition of `item_type`, loaded when it is not yet: `None` for no
+    /// such type, or from a service built without the registry.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub(super) async fn definition_of(
+        &self,
+        item_type: &str,
+    ) -> Result<Option<trovato_sdk::types::ContentTypeDefinition>> {
+        match self.inner.content_types.get() {
+            Some(types) => types.get_or_load(item_type).await,
+            None => Ok(None),
+        }
     }
 
     /// The fields of `item_type`, from the loaded types: what a translation of
@@ -4249,7 +4540,7 @@ impl ItemService {
             return Ok(());
         }
         self.profile_saved(item, user).await;
-        let item_json = serde_json::to_string(item).context("serialize item")?;
+        let item_json = told(item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_update", item.kind, &item_json, user)
             .await;
         Ok(())
@@ -4578,7 +4869,7 @@ impl ItemService {
         self.filter_item_fields(&mut item, user, "view").await;
 
         // Invoke tap_item_view for rendering transformations
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
+        let item_json = told(&item).context("serialize item")?;
         let results = match self.kind_heard("tap_item_view", item.kind).await {
             Some(kind) => {
                 self.inner
@@ -4709,7 +5000,9 @@ impl ItemService {
             None,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            &LinkWrite::default(),
             user,
+            Vec::new(),
         )
         .await
     }
@@ -4740,7 +5033,9 @@ impl ItemService {
                 None,
                 crate::content::item_alias::AliasWrite::Keep,
                 Some(account),
+                &LinkWrite::default(),
                 account.actor,
+                Vec::new(),
             )
             .await?;
         match (saved, account.written()) {
@@ -4811,8 +5106,69 @@ impl ItemService {
         alias: crate::content::item_alias::AliasWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, moderation_state, stage, None, alias, None, user)
+        self.update_with_media(id, input, moderation_state, stage, alias, Vec::new(), user)
             .await
+    }
+
+    /// Every save of a menu link with what a person asks for besides its fields
+    /// ([`Self::update_link`]).
+    pub(super) async fn update_as_link(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        write: &LinkWrite,
+        expected: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let keep = crate::content::item_alias::AliasWrite::Keep;
+        self.update_checked(
+            id,
+            input,
+            None,
+            None,
+            expected,
+            keep,
+            None,
+            write,
+            user,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::update_addressed`], making the media items `uploads` in the save's
+    /// own transaction ([`crate::content::media_uploads`]). `input.fields` names
+    /// each by the id its upload gives it. Nothing is made when the save is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_addressed`], and the refusal of a media item, told beside
+    /// its field's upload.
+    #[allow(clippy::too_many_arguments)] // One update's every input; a struct would only rename them.
+    pub async fn update_with_media(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
+        uploads: Vec<MediaUpload>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(
+            id,
+            input,
+            moderation_state,
+            stage,
+            None,
+            alias,
+            None,
+            &LinkWrite::default(),
+            user,
+            uploads,
+        )
+        .await
     }
 
     /// [`Self::update`], only while the item is at revision `expected`: its
@@ -4840,7 +5196,9 @@ impl ItemService {
             Some(expected),
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            &LinkWrite::default(),
             user,
+            Vec::new(),
         )
         .await
     }
@@ -4901,12 +5259,20 @@ impl ItemService {
         expected: Option<Uuid>,
         alias: crate::content::item_alias::AliasWrite,
         account: Option<&AccountWrite<'_>>,
+        write: &LinkWrite,
         user: &UserContext,
+        uploads: Vec<MediaUpload>,
     ) -> Result<Option<Item>> {
         self.refuse_reserved_address(&alias).await?;
         // A comment is saved by its own rule, with its own taps, and so is a
         // tag.
-        match self.load_ordinary(id).await?.map(|item| item.kind) {
+        let stored = self.load_ordinary(id).await?;
+        match stored.as_ref().map(|item| item.kind) {
+            Some(crate::content::kind::COMMENT_CODE | crate::content::kind::TAG_CODE)
+                if !uploads.is_empty() =>
+            {
+                anyhow::bail!("a comment and a tag are saved without uploads");
+            }
             Some(crate::content::kind::COMMENT_CODE) => {
                 return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
             }
@@ -4916,6 +5282,13 @@ impl ItemService {
             _ => {}
         }
         Self::gate_status(input.status)?;
+        let uploads = match &stored {
+            Some(item) => {
+                self.ready_uploads(uploads, &item.item_type, input.fields.as_ref(), user)
+                    .await?
+            }
+            None => return Ok(None),
+        };
         let mut attempt = 1;
         let mut presaved = None;
         loop {
@@ -4927,8 +5300,10 @@ impl ItemService {
                 expected,
                 &alias,
                 account,
+                write,
                 user,
                 &mut presaved,
+                &uploads,
             ))
             .await;
             match saved {
@@ -4936,6 +5311,10 @@ impl ItemService {
                     attempt += 1;
                     // The copy it was decided on, which may be the cache's.
                     self.inner.cache.invalidate(&id);
+                }
+                Ok(Some(item)) => {
+                    self.announce_uploads(&uploads, user).await;
+                    return Ok(Some(item));
                 }
                 saved => return saved,
             }
@@ -4961,8 +5340,10 @@ impl ItemService {
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
         account: Option<&AccountWrite<'_>>,
+        write: &LinkWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
+        uploads: &NewMedia<'_>,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
@@ -5168,7 +5549,10 @@ impl ItemService {
         let presave_json = serde_json::json!({
             "item_type": existing.item_type,
             "title": input.title.as_deref().unwrap_or(&existing.title),
-            "fields": input.fields.as_ref().unwrap_or(&existing.fields),
+            "fields": shown_fields(
+                existing.kind,
+                input.fields.as_ref().unwrap_or(&existing.fields),
+            ),
             "status": input.status.unwrap_or(existing.status),
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
@@ -5202,6 +5586,8 @@ impl ItemService {
             }
         }
         *presaved = Some((presave_input, presave_results));
+        let plugins_link = led_by_plugin(write, input.fields.as_ref());
+        let write = plugins_link.as_ref().unwrap_or(write);
 
         self.validate_page_builder_fields(
             &existing.item_type,
@@ -5267,7 +5653,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now(Some(user)),
+                        LinkTargets::With(user, &uploads.types()),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -5343,6 +5729,7 @@ impl ItemService {
                 refs.as_ref()
                     .map(|refs| (self.adoption(media.as_ref()), refs)),
                 alias,
+                uploads,
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
@@ -5354,7 +5741,7 @@ impl ItemService {
             staged.status = status;
             staged.stage_id = stage;
             info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
-            let item_json = serde_json::to_string(&staged).context("serialize item")?;
+            let item_json = told(&staged).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", staged.kind, &item_json, user)
                 .await;
             let mut details = Self::audit_details(&staged);
@@ -5389,6 +5776,7 @@ impl ItemService {
                 expected,
                 alias,
                 held_first,
+                uploads,
             )
             .await?;
             if *alias != crate::content::item_alias::AliasWrite::Keep {
@@ -5424,6 +5812,8 @@ impl ItemService {
             Some(self.adoption(media.as_ref())),
             expected.or(laid_over),
             held_first,
+            uploads,
+            link.then_some(write),
         )
         .await
         .map_err(|e| {
@@ -5449,7 +5839,7 @@ impl ItemService {
                 self.profile_saved(i, user).await;
             }
             // tap_item_update is a notification, as tap_item_insert is.
-            let item_json = serde_json::to_string(i).context("serialize item")?;
+            let item_json = told(i).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
                 .await;
 
@@ -5564,7 +5954,7 @@ impl ItemService {
             if item.kind == crate::content::kind::TAG_CODE {
                 continue;
             }
-            let mut input = serde_json::to_value(item)?;
+            let mut input: serde_json::Value = serde_json::from_str(&told(item)?)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
                 .dispatch_item_tap("tap_item_delete", item.kind, &input.to_string(), actor)
@@ -5626,7 +6016,7 @@ impl ItemService {
 
         // tap_item_delete is a notification: it cannot abort the delete, and
         // what a handler returns is not read (BL-88).
-        let item_json = serde_json::to_string(&item).context("serialize item")?;
+        let item_json = told(&item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
             .await;
 
@@ -5700,14 +6090,63 @@ impl ItemService {
             ));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let (definitions, type_rules, media, kind) =
+        let (mut definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
+        let mut seen = previous.map(std::borrow::Cow::Borrowed);
+        if let (LinkTargets::Comment(writer, sent, shown), Some(stored)) = (links, previous) {
+            type_rules.shown = shown.cloned().unwrap_or_default();
+            // Not held while the decision takes one of its own.
+            drop(conn);
+            let hidden =
+                crate::display::link_targets::hidden_in(self, writer, &definitions, stored).await;
+            // A list is kept whatever is sent.
+            let (new, kept) = hidden.iter().cloned().partition::<Vec<_>, _>(|name| {
+                !stored[name].is_array()
+                    && !super::constraints::is_empty(sent.and_then(|sent| sent.get(name)))
+            });
+            seen = Some(crate::content::item_checks::without(stored, &new));
+            (type_rules.unseen, type_rules.kept) = (hidden, kept);
+            conn = self.inner.pool.acquire().await?;
+        }
+        if let LinkTargets::Now(Some(writer)) | LinkTargets::With(writer, _) = links
+            && kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND)
+        {
+            // Not held while the decision takes one of its own.
+            drop(conn);
+            self.ask_only_what_is_shown(item_type, item, writer, &mut definitions, &mut type_rules)
+                .await;
+            conn = self.inner.pool.acquire().await?;
+        }
+        let previous = seen.as_deref();
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
         // name nothing, with whatever else it refuses.
+        let known = match links {
+            LinkTargets::With(_, made) => {
+                // Whatever field names one, whether it was uploaded for it or not.
+                let refused: Vec<_> =
+                    super::field_values::link_targets(fields, &definitions, previous)
+                        .iter()
+                        .filter_map(|target| {
+                            let named = super::field_values::NamedItem {
+                                kind: super::kind::MEDIA_CODE,
+                                item_type: made.get(&target.item)?.clone(),
+                            };
+                            target.problem(Some(&named))
+                        })
+                        .collect();
+                if !refused.is_empty() {
+                    return Err(super::InvalidFieldValues(refused).into());
+                }
+                made.keys().copied().collect()
+            }
+            _ => HashSet::new(),
+        };
         let (conn, unseen) = match links {
             LinkTargets::Now(Some(writer))
+            | LinkTargets::With(writer, _)
+            | LinkTargets::Comment(writer, ..)
                 if crate::content::media_field::ids_in(fields, &definitions)
                     .next()
                     .is_some() =>
@@ -5719,7 +6158,9 @@ impl ItemService {
                     .await?;
                 (self.inner.pool.acquire().await?, Some(unseen))
             }
-            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Now(_) | LinkTargets::With(..) | LinkTargets::Comment(..) => {
+                (conn, Some(HashSet::new()))
+            }
             LinkTargets::Later => (conn, None),
         };
         let locked = crate::content::item_checks::check_item(
@@ -5734,14 +6175,85 @@ impl ItemService {
             previous,
             titles,
             unseen.as_ref(),
+            &known,
         )
         .await?;
-        Ok((
-            file_refs::extract_file_references(fields, locked.definitions()),
-            locked,
-            media,
-            kind,
-        ))
+        // Leading to a file's address is not having the file: a menu link says
+        // where it leads, and the file stays as public as it was.
+        let refs = match fields.as_object() {
+            Some(all) if kind.as_deref() == Some(crate::content::kind::MENU_LINK_KIND) => {
+                let mut held = all.clone();
+                held.remove(super::menu_link_kind::LINK);
+                file_refs::extract_file_references(&held.into(), locked.definitions())
+            }
+            _ => file_refs::extract_file_references(fields, locked.definitions()),
+        };
+        Ok((refs, locked, media, kind))
+    }
+
+    /// Take out of the checks of a menu link that it has a value `writer` cannot give on
+    /// its form: that of a field with the name of a control of it, and of one a limit
+    /// keeps from them ([`super::menu_link_kind::added_fields`]). A field of a link is
+    /// asked for where a person can see that it is.
+    async fn ask_only_what_is_shown(
+        &self,
+        item_type: &str,
+        item: Option<Uuid>,
+        writer: &UserContext,
+        definitions: &mut [trovato_sdk::types::FieldDefinition],
+        rules: &mut super::rules::TypeRules,
+    ) {
+        use super::menu_link_kind::{KERNEL_FIELDS, takes_name};
+        use super::rules::TypeRule;
+        // A rule that names the title means the link's own, which is on the form. A field
+        // of that name is not.
+        for field in definitions.iter_mut() {
+            field.required &= !takes_name(item_type, &field.field_name);
+        }
+        let asked: Vec<String> = definitions
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.field_name.clone())
+            .chain(rules.rules.iter().flat_map(|rule| match rule {
+                TypeRule::AtLeastOne(names) => names.clone(),
+                TypeRule::RequiredWhen(rule) => vec![rule.field.clone()],
+                TypeRule::Compare(_) => Vec::new(),
+            }))
+            .filter(|name| !KERNEL_FIELDS.contains(&name.as_str()))
+            .collect();
+        let (mut not_shown, limited): (Vec<String>, Vec<String>) = asked
+            .into_iter()
+            .partition(|name| takes_name(item_type, name) && name != super::rules::TITLE);
+        if !limited.is_empty() {
+            let block = match item {
+                Some(id) => self.field_access_block(id, writer).await,
+                None => None,
+            };
+            for operation in ["view", "edit"] {
+                let allowed = self
+                    .field_access_decisions_for(
+                        writer,
+                        item_type,
+                        &limited,
+                        operation,
+                        block.as_ref(),
+                    )
+                    .await;
+                not_shown.extend(
+                    allowed
+                        .into_iter()
+                        .filter_map(|(name, allowed)| (!allowed).then_some(name)),
+                );
+            }
+        }
+        for field in definitions.iter_mut() {
+            field.required &= !not_shown.contains(&field.field_name);
+        }
+        rules.rules.retain(|rule| match rule {
+            TypeRule::AtLeastOne(names) => !names.iter().all(|name| not_shown.contains(name)),
+            TypeRule::RequiredWhen(rule) => !not_shown.contains(&rule.field),
+            TypeRule::Compare(_) => true,
+        });
     }
 
     /// The items a write adds to its `Media` fields that `writer` may not view.
@@ -6424,22 +6936,39 @@ impl ItemService {
             .map(|n| (*n).to_string())
             .collect();
         // One decision per distinct (type, group context) of the page (B485b).
+        // A comment's text has the one name: the other is no field of it, which
+        // is a name nobody is shown and says nothing of the text.
+        let mut names_of: HashMap<String, Vec<String>> = HashMap::new();
+        for r in &visible {
+            if !names_of.contains_key(&r.item_type) {
+                let gone = self
+                    .undeclared_on_a_comment(&r.item_type, &body_names)
+                    .await;
+                let mut names = body_names.clone();
+                names.retain(|name| !gone.contains(name));
+                names_of.insert(r.item_type.clone(), names);
+            }
+        }
         let rows: Vec<(Uuid, String, Vec<String>)> = visible
             .iter()
-            .map(|r| (r.id, r.item_type.clone(), body_names.clone()))
+            .map(|r| {
+                let names = names_of.get(&r.item_type).unwrap_or(&body_names);
+                (r.id, r.item_type.clone(), names.clone())
+            })
             .collect();
         let decisions = self
             .field_access_decisions_page(viewer, &rows, "view", &ProfileRows::default())
             .await;
-        let redact: HashSet<Uuid> = visible
+        // By the names asked for that row: one that was not asked denies nothing.
+        let redact: HashSet<Uuid> = rows
             .iter()
             .zip(&decisions)
-            .filter(|(_, decisions)| {
-                body_names
+            .filter(|((_, _, asked), decisions)| {
+                asked
                     .iter()
                     .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(false))
             })
-            .map(|(r, _)| r.id)
+            .map(|((id, ..), _)| *id)
             .collect();
         for r in &mut visible {
             if redact.contains(&r.id) {
@@ -7942,6 +8471,47 @@ impl ItemService {
             .is_none()
     }
 
+    /// Those of `names` that a limit of the type `item_type` keeps `user` from, whatever
+    /// a plugin says: every one they hold no grant for when the type cannot be read.
+    pub(crate) async fn limited_from(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        names: &[String],
+        operation: &str,
+    ) -> Vec<String> {
+        if user.is_admin() || user.is_background() {
+            return Vec::new();
+        }
+        let limits = self.limits_of(item_type, operation).await;
+        let granted = |name: &str| {
+            let grant = crate::content::field_limits::permission(operation, item_type, name);
+            user.has_permission(&grant)
+        };
+        names
+            .iter()
+            .filter(|name| limits.as_ref().is_none_or(|limited| limited.contains(name)))
+            .filter(|name| !granted(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Those of `names` that are no field of the comment type `item_type`, whose
+    /// values nobody is shown ([`ContentTypeRegistry::undeclared_on_a_comment`]):
+    /// none for an item of another kind.
+    ///
+    /// [`ContentTypeRegistry::undeclared_on_a_comment`]: super::type_registry::ContentTypeRegistry::undeclared_on_a_comment
+    pub(super) async fn undeclared_on_a_comment(
+        &self,
+        item_type: &str,
+        names: &[String],
+    ) -> Vec<String> {
+        match self.inner.content_types.get() {
+            Some(types) => types.undeclared_on_a_comment(item_type, names).await,
+            None => Vec::new(),
+        }
+    }
+
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
     pub(crate) fn field_access_is_decided(&self) -> bool {
@@ -8274,7 +8844,8 @@ impl ItemService {
     /// them all, uncached (B663). `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
-    /// Admin bypasses entirely. Cache-hit fields are served from the cache;
+    /// Admin bypasses entirely, but for what a comment holds under a name its type
+    /// has no field of, which nobody may view. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// and allows the rest, and **every** missed field's decision is written
@@ -8317,7 +8888,7 @@ impl ItemService {
     /// [`Self::field_access_decisions_on`], or `None` when a plugin that guards
     /// fields did not load, or did not answer now or earlier in this request:
     /// nobody but an administrator may then view or edit any of them.
-    async fn answered_field_decisions(
+    pub(super) async fn answered_field_decisions(
         &self,
         user: &UserContext,
         item_type: &str,
@@ -8347,11 +8918,17 @@ impl ItemService {
         if field_names.is_empty() && !decisions.is_empty() {
             return Some(decisions);
         }
+        // What a comment holds under a name its type has no field of is shown to
+        // nobody, an administrator included.
+        if operation == "view" {
+            let gone = self.undeclared_on_a_comment(item_type, field_names).await;
+            decisions.extend(gone.into_iter().map(|name| (name, false)));
+        }
 
         // Admin bypass — every field is visible, no dispatch, no cache traffic.
         if user.is_admin() {
             for name in field_names {
-                decisions.insert(name.clone(), true);
+                decisions.entry(name.clone()).or_insert(true);
             }
             return Some(decisions);
         }
@@ -8368,11 +8945,9 @@ impl ItemService {
         // cache or plugin: a limited field the viewer holds no grant for is
         // denied whatever a plugin would say, and a plugin may still deny the
         // rest.
-        let limits = if user.is_background() {
-            Some(Vec::new())
-        } else {
-            self.limits_of(item_type, operation).await
-        };
+        let limited = self
+            .limited_from(user, item_type, field_names, operation)
+            .await;
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
         // Read before the dispatch, the epoch of the plugins each site runs
@@ -8387,12 +8962,10 @@ impl ItemService {
         );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
-            if limits.as_ref().is_none_or(|limited| limited.contains(name))
-                && !user.is_background()
-                && !user.has_permission(&crate::content::field_limits::permission(
-                    operation, item_type, name,
-                ))
-            {
+            if decisions.contains_key(name) {
+                continue;
+            }
+            if limited.contains(name) {
                 decisions.insert(name.clone(), false);
                 continue;
             }
@@ -8599,7 +9172,9 @@ impl ItemService {
     /// - submitted with the identical value ⇒ accepted, so a form that
     ///   round-tripped a value is not an error;
     /// - **absent** ⇒ copied back from `stored`, because a JSON update replaces
-    ///   the whole object and leaving a field out would otherwise erase it;
+    ///   the whole object and leaving a field out would otherwise erase it. The
+    ///   same, whoever writes, for what a comment holds under a name its type has
+    ///   no field of;
     /// - submitted as `null` where the stored value is not ⇒ a different value
     ///   like any other, so refused: an explicit removal is still a change.
     ///
@@ -8656,6 +9231,14 @@ impl ItemService {
                 names.push(key.clone());
             }
         }
+        // The right to change the menus is the right to change what every link
+        // has. A limit is about the fields a site added.
+        let limited = |name: &String| {
+            item_type != super::menu_link_kind::MENU_LINK_TYPE
+                || !(super::menu_link_kind::KERNEL_FIELDS.contains(&name.as_str())
+                    || OWN_KEYS.contains(&name.as_str()))
+        };
+        names.retain(limited);
         // With none, only a draft's own values may be at stake.
         if names.is_empty()
             && !(draft_obj.is_some_and(|draft| !draft.is_empty()) && self.hides_every_field(user))
@@ -8674,6 +9257,7 @@ impl ItemService {
                     names = submitted_obj.keys().chain(draft.keys()).cloned().collect();
                     names.sort_unstable();
                     names.dedup();
+                    names.retain(limited);
                 }
                 HashMap::new()
             }
@@ -8681,10 +9265,18 @@ impl ItemService {
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
+        // What a comment holds under a name its type has no field of was not
+        // shown to whoever wrote this, so that they do not send it says nothing.
+        let unsent: Vec<String> = names
+            .iter()
+            .filter(|name| !submitted_obj.contains_key(*name))
+            .cloned()
+            .collect();
+        let unshown = self.undeclared_on_a_comment(item_type, &unsent).await;
         for name in &names {
             // Every name has a decision when the plugins answered; one without is
             // not editable.
-            if decisions.get(name).copied().unwrap_or(false) {
+            if decisions.get(name).copied().unwrap_or(false) && !unshown.contains(name) {
                 continue;
             }
             match (
@@ -8708,6 +9300,35 @@ impl ItemService {
             return Err(WriteDenied::Fields(refused));
         }
         Ok(Some(serde_json::Value::Object(out)))
+    }
+
+    /// The `Link` fields of the comment type `item_type` in which `user` is shown
+    /// nothing: `stored` has no value there, or a link to an item they may not open or
+    /// that is gone. An empty value they send for one says nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the type cannot be read.
+    pub(super) async fn unshown_links(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        stored: &serde_json::Value,
+    ) -> Result<Vec<String>> {
+        use crate::display::link_targets::{hidden_in, link_fields};
+        let Some(types) = self.inner.content_types.get() else {
+            return Ok(Vec::new());
+        };
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(Vec::new());
+        };
+        let mut unshown = hidden_in(self, user, &definition.fields, stored).await;
+        unshown.extend(
+            link_fields(&definition.fields)
+                .filter(|name| stored.get(name).is_none())
+                .map(str::to_string),
+        );
+        Ok(unshown)
     }
 
     /// Decide the `status` an item write may store, refusing a published state
@@ -8876,6 +9497,7 @@ impl ItemService {
             retention_days,
             crate::content::item_alias::AliasWrite::Keep,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -8906,6 +9528,41 @@ impl ItemService {
             retention_days,
             alias,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::create_addressed`], making the media items `uploads` in the item's
+    /// own transaction ([`crate::content::media_uploads`]). `input.fields` names
+    /// each by the id its upload gives it. Nothing is made when the create is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_addressed`], and the refusal of a media item, told beside
+    /// its field's upload.
+    #[allow(clippy::too_many_arguments)] // One create's every input; a struct would only rename them.
+    pub async fn create_with_media(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        uploads: Vec<MediaUpload>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            retention_days,
+            alias,
+            None,
+            uploads,
         )
         .await
     }
@@ -9638,6 +10295,50 @@ impl ItemService {
             .await
     }
 
+    /// Published content on Live whose title starts with `prefix`, whatever its
+    /// type, in title order, at most `limit`: the candidates a menu link's form
+    /// offers, before the caller's access decides which of them it may
+    /// ([`Self::filter_viewable`]). `prefix` and `group` are as in
+    /// [`Self::title_prefix_candidates`].
+    ///
+    /// The bounds on the title are what the title index answers; the pattern is what
+    /// decides. The upper one is the prefix with the character that sorts after
+    /// every other. A prefix that ends in a digit has none: titles are sorted by the
+    /// number, so "Item 10" is not next to "Item 1".
+    pub(crate) async fn pages_titled(
+        &self,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        const SORTED: &str = "lower(title) COLLATE trovato_natural";
+        let pattern = starts_with(prefix);
+        let group = group
+            .map(|g| format!(" AND {}", g.to_sql()))
+            .unwrap_or_default();
+        let below = if prefix.chars().next_back().is_some_and(char::is_numeric) {
+            ""
+        } else {
+            " AND lower(title) COLLATE trovato_natural < lower($1 || U&'\\FFFF') COLLATE trovato_natural"
+        };
+        sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
+             FROM item WHERE {SORTED} >= lower($1) COLLATE trovato_natural{below} \
+             AND title ILIKE $2 AND status = 1 AND stage_id = $3 AND {kind}{tenant}{group} \
+             ORDER BY {SORTED}, id LIMIT $4",
+            kind = crate::content::kind::listable_predicate(),
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(prefix)
+        .bind(&pattern)
+        .bind(crate::models::stage::LIVE_STAGE_ID)
+        .bind(limit)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to find pages by title")
+    }
+
     /// [`Self::title_prefix_candidates`] for a reference field that declares
     /// `item_type` its target, whatever that type's kind: the caller has
     /// checked the declaration, and cuts the rows of another kind to what the
@@ -9686,13 +10387,7 @@ impl ItemService {
         } else {
             format!(" AND {}", crate::content::kind::referable_predicate())
         };
-        let pattern = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let pattern = starts_with(prefix);
         let group = group
             .map(|g| format!(" AND {}", g.to_sql()))
             .unwrap_or_default();
@@ -9741,7 +10436,8 @@ impl ItemService {
     /// Every revision's `fields` is cut to what `accessible_fields(.., "view")`
     /// allows, in one batched decision over the names all of them carry. A field
     /// the user may not see is therefore absent from every snapshot, and a
-    /// comparison of two snapshots cannot report it even as removed.
+    /// comparison of two snapshots cannot report it even as removed. Nor can it a
+    /// comment's link to an item the user may not open.
     pub async fn load_revisions(
         &self,
         item_id: Uuid,
@@ -9798,8 +10494,40 @@ impl ItemService {
                 }
             }
         }
+        if item.kind == crate::content::kind::COMMENT_CODE {
+            self.drop_hidden_links(&item.item_type, &mut revisions, user)
+                .await
+                .map_err(RevisionAccess::Failed)?;
+        }
 
         Ok(ItemRevisions { item, revisions })
+    }
+
+    /// Take out of `revisions`, of a comment of the type `item_type`, every link to an
+    /// item `user` may not open, or to none, asking once about the items of all of them.
+    async fn drop_hidden_links(
+        &self,
+        item_type: &str,
+        revisions: &mut [ItemRevision],
+        user: &UserContext,
+    ) -> Result<()> {
+        use crate::display::link_targets::{drop_hidden, named, viewable};
+        let types = self.inner.content_types.get().context("no content types")?;
+        let Some(definition) = types.get_or_load(item_type).await? else {
+            return Ok(());
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for revision in &*revisions {
+            named(&revision.fields, &definition.fields, &mut ids);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let shown = viewable(self, user, &ids).await;
+        for revision in revisions {
+            drop_hidden(&mut revision.fields, &definition.fields, &shown);
+        }
+        Ok(())
     }
 
     /// The Live history of item `item_id`, or the versions of it that are asked
@@ -10008,7 +10736,7 @@ impl ItemService {
         let background =
             crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         match self.load(item_id).await {
-            Ok(Some(item)) => match serde_json::to_string(&item) {
+            Ok(Some(item)) => match told(&item) {
                 Ok(json) => {
                     self.dispatch_item_tap("tap_item_update_index", item.kind, &json, &background)
                         .await;

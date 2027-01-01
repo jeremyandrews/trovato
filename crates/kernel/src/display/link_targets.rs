@@ -15,11 +15,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::ItemService;
+use crate::content::constraints::is_empty;
 use crate::content::field_value::link_target;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, UrlAlias};
@@ -51,7 +52,8 @@ pub(crate) fn named(fields: &Value, definitions: &[FieldDefinition], ids: &mut B
     }
 }
 
-fn link_fields(definitions: &[FieldDefinition]) -> impl Iterator<Item = &str> {
+/// The names of the `Link` fields among `definitions`.
+pub(crate) fn link_fields(definitions: &[FieldDefinition]) -> impl Iterator<Item = &str> {
     definitions
         .iter()
         .filter(|d| matches!(d.field_type, FieldType::Link))
@@ -103,6 +105,28 @@ pub(crate) async fn without_hidden(state: &AppState, viewer: &UserContext, item:
     drop_hidden(&mut item.fields, &definitions, &shown);
 }
 
+/// The `Link` fields of `fields` that hold a link to an item `viewer` may not view, or
+/// to none: all of them when the items cannot be read.
+pub(crate) async fn hidden_in(
+    items: &ItemService,
+    viewer: &UserContext,
+    definitions: &[FieldDefinition],
+    fields: &Value,
+) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    named(fields, definitions, &mut ids);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let shown = viewable(items, viewer, &ids).await;
+    let mut seen = fields.clone();
+    drop_hidden(&mut seen, definitions, &shown);
+    link_fields(definitions)
+        .filter(|name| seen.get(name) != fields.get(name))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Which of the items `ids` `viewer` may view, in a fixed number of statements.
 /// None when they cannot be read.
 pub(crate) async fn viewable(
@@ -110,11 +134,18 @@ pub(crate) async fn viewable(
     viewer: &UserContext,
     ids: &BTreeSet<Uuid>,
 ) -> HashSet<Uuid> {
-    shown_items(items, viewer, ids)
-        .await
-        .into_iter()
-        .map(|item| item.id)
-        .collect()
+    let shown = shown_items(items, viewer, ids).await;
+    shown.into_iter().map(|item| item.id).collect()
+}
+
+/// [`viewable`], for a caller that says so when the items cannot be read.
+pub(crate) async fn try_viewable(
+    items: &ItemService,
+    viewer: &UserContext,
+    ids: &BTreeSet<Uuid>,
+) -> anyhow::Result<HashSet<Uuid>> {
+    let shown = try_shown_items(items, viewer, ids).await?;
+    Ok(shown.into_iter().map(|item| item.id).collect())
 }
 
 /// Take out of `fields` every link to an item that is not in `shown`.
@@ -128,27 +159,91 @@ pub(crate) fn drop_hidden(
     });
 }
 
-/// The items `ids` that `viewer` may view.
+/// Take out of `sent`, the fields a write gives, what it says nothing with: an empty
+/// value for one of the `unshown` links ([`ItemService::unshown_links`]), or any
+/// where `stored` has a list, which no definition allows and which stays whole. The
+/// comment keeps what it has there when it is written.
+pub(crate) fn drop_unsent(sent: &mut Map<String, Value>, unshown: &[String], stored: &Value) {
+    sent.retain(|name, value| {
+        !unshown.contains(name) || !(is_empty(Some(value)) || stored[name.as_str()].is_array())
+    });
+}
+
+/// `fields` for a reader who is to know what `viewer` is shown and not what it
+/// leads to: each link to an item has the text a page prints, its own or else the
+/// item's title in the item's own language, and no item. One to an item `viewer`
+/// may not view, or to none, is taken out.
+pub(crate) async fn as_texts(
+    items: &ItemService,
+    viewer: &UserContext,
+    fields: &mut Value,
+    definitions: &[FieldDefinition],
+) {
+    let mut ids = BTreeSet::new();
+    named(fields, definitions, &mut ids);
+    let titles: HashMap<Uuid, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        shown_items(items, viewer, &ids)
+            .await
+            .into_iter()
+            .map(|item| (item.id, item.title))
+            .collect()
+    };
+    each_link(fields, definitions, |value| {
+        let target = link_target(value);
+        let Some(link) = value.as_object_mut() else {
+            return true;
+        };
+        if let Some(id) = target {
+            let Some(title) = titles.get(&id) else {
+                return false;
+            };
+            if is_untitled(link) {
+                link.insert("title".to_string(), Value::String(title.clone()));
+            }
+        }
+        // One that names an item in a way a write refuses leads nowhere.
+        link.remove("target_item").is_none() || target.is_some() || link.contains_key("uri")
+    });
+}
+
+/// Whether a link has no text of its own.
+fn is_untitled(link: &serde_json::Map<String, Value>) -> bool {
+    link.get("title")
+        .and_then(Value::as_str)
+        .is_none_or(|title| title.trim().is_empty())
+}
+
+/// The items `ids` that `viewer` may view, none when they cannot be read.
 async fn shown_items(items: &ItemService, viewer: &UserContext, ids: &BTreeSet<Uuid>) -> Vec<Item> {
+    try_shown_items(items, viewer, ids)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to load the items links name");
+            Vec::new()
+        })
+}
+
+/// The items `ids` that `viewer` may view.
+async fn try_shown_items(
+    items: &ItemService,
+    viewer: &UserContext,
+    ids: &BTreeSet<Uuid>,
+) -> anyhow::Result<Vec<Item>> {
     // The page is drawn again when one of them changes, one that is not shown
     // now included.
     for id in ids {
         crate::edge_cache::tags::record_item(*id);
     }
     let ids: Vec<Uuid> = ids.iter().copied().collect();
-    let found = match items.load_many(&ids).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load the items links name");
-            return Vec::new();
-        }
-    };
+    let found = items.load_many(&ids).await?;
     let allowed = items.access_batch(&found, "view", viewer).await;
-    found
+    Ok(found
         .into_iter()
         .zip(allowed)
         .filter_map(|(item, allowed)| allowed.then_some(item))
-        .collect()
+        .collect())
 }
 
 /// Give each value of the `Link` fields of `fields` to `keep`, and take out
@@ -275,11 +370,7 @@ impl LinkTargets {
         };
         link.remove("target_item");
         link.insert("uri".to_string(), Value::String(target.address.clone()));
-        let untitled = link
-            .get("title")
-            .and_then(Value::as_str)
-            .is_none_or(|title| title.trim().is_empty());
-        if untitled {
+        if is_untitled(link) {
             link.insert("title".to_string(), Value::String(target.title.clone()));
         }
         true

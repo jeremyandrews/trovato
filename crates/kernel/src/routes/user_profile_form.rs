@@ -137,47 +137,25 @@ async fn own(state: &AppState, user: &UserContext) -> Option<Own> {
     })
 }
 
-/// Make room in `item` for each value `posted` has of a field of several that was
-/// `typed_in`, so the form that is shown again has an element for it.
-fn make_room(
-    item: &mut Item,
-    content_type: &ContentTypeDefinition,
+/// What `posted` says of the fields of `all` that were `typed_in`: the form that is shown
+/// again shows every other as it is stored.
+fn typed_of(
     posted: &PostedForm,
+    all: &[FieldDefinition],
     typed_in: &TypedIn,
-) {
-    let Some(fields) = item.fields.as_object_mut() else {
-        return;
-    };
-    let several = content_type
-        .fields
-        .iter()
-        .filter(|f| crate::content::field_values::stores_a_list(f))
-        .filter(|f| typed_in.contains_key(&f.field_name));
-    for field in several {
-        let start = format!("{}[", field.field_name);
-        let last = posted
-            .0
-            .iter()
-            .filter_map(|(name, _)| name.strip_prefix(&start)?.split_once(']')?.0.parse().ok())
-            .max()
-            .unwrap_or(0_usize)
-            .min(MOST_SHOWN_AGAIN);
-        let held = fields
-            .entry(field.field_name.clone())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if held.is_null() {
-            *held = Value::Array(Vec::new());
-        }
-        if let Some(values) = held.as_array_mut()
-            && values.len() < last
-        {
-            values.resize(last, Value::String(String::new()));
-        }
-    }
+    kinds: &FieldKinds,
+) -> PostedForm {
+    let mut typed = posted.clone();
+    typed.0.retain(|pair| {
+        all.iter()
+            .filter(|field| typed_in.contains_key(&field.field_name))
+            .any(|field| {
+                let one = std::slice::from_ref(pair);
+                said_of(field, all, one, kinds).next().is_some()
+            })
+    });
+    typed
 }
-
-/// The most elements a field of several values gets for what was posted of it.
-const MOST_SHOWN_AGAIN: usize = 200;
 
 /// The name of the element that says the form showed the field `name`.
 fn shown(name: &str) -> String {
@@ -497,21 +475,23 @@ pub(super) async fn build(
         let mut modes =
             super::item::field_modes_for(state, user, PROFILE_TYPE, &content_type, Some(&item))
                 .await;
-        if let Some(posted) = posted {
+        if posted.is_some() {
             keep_what_was_typed(state, user, &mut item, &mut modes, typed_in);
-            make_room(&mut item, &content_type, posted, typed_in);
         }
-        let builder = super::item_form::field_builder(
+        let typed = posted
+            .map(|posted| typed_of(posted, &content_type.fields, typed_in, state.field_kinds()));
+        let (builder, _) = super::item_form::field_builder(
             state,
             session,
             user,
             &content_type,
             Some(&item),
-            posted,
-            modes,
+            typed.as_ref(),
+            Some(modes),
+            "/user/profile",
         )
         .await?;
-        let mut elements = builder.elements(Some(&item), FIRST);
+        let mut elements = builder.build_fields_from(Some(&item.fields), FIRST);
         let as_shown = as_posted::untouched(&elements);
         let all = &content_type.fields;
         let first_shown: Map<String, Value> = all
