@@ -33,11 +33,10 @@ use trovato_kernel::redis_conn::BoundedRedis;
 const BOUND: Duration = Duration::from_secs(30);
 
 /// CPU the whole test process may spend while one call is stuck. An idle
-/// await costs microseconds; a busy loop costs a second per second.
+/// await costs microseconds; a busy loop costs a second per second. The tests
+/// wait side by side, so a loop that spins under one of them is charged to
+/// every test waiting beside it too, and none is charged less than its own.
 const CPU_ALLOWANCE: Duration = Duration::from_millis(1500);
-
-/// One test at a time, so the CPU measurement is this test's own.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[path = "common/fake_redis.rs"]
 mod fake_redis;
@@ -75,7 +74,6 @@ async fn must_return<T: std::fmt::Debug>(
 /// One ordinary command over a kernel connection: open it the way every
 /// kernel caller does ([`BoundedRedis::bounded_connection`]) and send a `GET`.
 async fn command(mode: Mode) {
-    let _serial = SERIAL.lock().await;
     let url = fake_redis(mode).await;
     let client = redis::Client::open(url.as_str()).unwrap();
     let what = format!("a GET over a bounded connection against {mode:?}");
@@ -112,7 +110,6 @@ async fn a_command_to_a_redis_that_resets_comes_back() {
 /// the incident's run never returned, and the next ten hours of cron ticks were
 /// all skipped behind it.
 async fn cron_run(mode: Mode) {
-    let _serial = SERIAL.lock().await;
     let url = fake_redis(mode).await;
     // The run must give up on the lock before it ever reaches the database,
     // so the pool is lazy and never connects.
@@ -153,7 +150,6 @@ async fn a_cron_run_against_a_redis_that_resets_comes_back() {
 /// itself wait out the timeout and fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_comes_back_after_going_silent_is_used_again() {
-    let _serial = SERIAL.lock().await;
     let url = fake_redis(Mode::SilentThenHealthy).await;
     let client = redis::Client::open(url.as_str()).unwrap();
     let get = || async {
@@ -174,7 +170,6 @@ async fn a_peer_that_comes_back_after_going_silent_is_used_again() {
 /// bound per caller ahead of it (TP11).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callers_waiting_on_a_hung_connect_share_one_bound() {
-    let _serial = SERIAL.lock().await;
     let url = fake_redis(Mode::Silent).await;
     let client = redis::Client::open(url.as_str()).unwrap();
     let started = Instant::now();

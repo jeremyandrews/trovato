@@ -12,6 +12,8 @@
 //! `GatherService`, the layer that owns the cache and the reload, without going
 //! through HTTP.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -28,11 +30,8 @@ use trovato_test_utils::ScratchDb;
 /// `AppState::new` takes from `CACHE_TTL_GATHER_QUERIES`. Before B349 that was
 /// also the registry cache's time-to-live; now it is only the reload interval.
 async fn gather_with_ttl(label: &str, ttl: Duration) -> (ScratchDb, Arc<GatherService>) {
-    let db = ScratchDb::create(label).await;
+    let db = common::migrated_db::migrated_scratch_db(label).await;
     let pool = db.pool().clone();
-    trovato_kernel::db::run_migrations(&pool)
-        .await
-        .expect("run kernel migrations");
 
     let categories =
         CategoryService::new(pool.clone(), Duration::from_secs(60), Default::default());

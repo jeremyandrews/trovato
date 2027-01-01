@@ -948,10 +948,7 @@ fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assign
             &item_type_yaml(&type_name, &workflow_id),
         );
 
-        let source = trovato_test_utils::ScratchDb::create(&format!("modwf_src_{suffix}")).await;
-        trovato_kernel::db::run_migrations(source.pool())
-            .await
-            .expect("migrate the source database");
+        let source = common::migrated_db::migrated_scratch_db(&format!("modwf_src_{suffix}")).await;
         let source_storage =
             trovato_kernel::config_storage::DirectConfigStorage::new(source.pool().clone());
         trovato_kernel::config_storage::yaml::import_config(
@@ -973,10 +970,7 @@ fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assign
         .await
         .expect("export the source database");
 
-        let target = trovato_test_utils::ScratchDb::create(&format!("modwf_tgt_{suffix}")).await;
-        trovato_kernel::db::run_migrations(target.pool())
-            .await
-            .expect("migrate the target database");
+        let target = common::migrated_db::migrated_scratch_db(&format!("modwf_tgt_{suffix}")).await;
         let target_storage =
             trovato_kernel::config_storage::DirectConfigStorage::new(target.pool().clone());
         trovato_kernel::config_storage::yaml::import_config(

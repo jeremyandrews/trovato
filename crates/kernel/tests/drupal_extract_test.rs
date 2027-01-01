@@ -6,6 +6,8 @@
 //! imported into is another. Both are dropped when the test ends, and the
 //! output directories are removed with their `TempDir`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -141,10 +143,7 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
     assert_eq!(json["site_key"], "fixture-site");
 
     // The output loads into a fresh Trovato database.
-    let trovato = trovato_test_utils::ScratchDb::create("drupal_extract_into").await;
-    trovato_kernel::db::run_migrations(trovato.pool())
-        .await
-        .unwrap();
+    let trovato = common::migrated_db::migrated_scratch_db("drupal_extract_into").await;
     let storage = DirectConfigStorage::new(trovato.pool().clone());
     import_config(&storage, trovato.pool(), &out.path().join("config"), false)
         .await

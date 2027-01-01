@@ -1496,11 +1496,15 @@ pub struct GatherFeed {
     #[serde(default = "default_feed_items")]
     pub items: u32,
 
-    /// Carry each item's whole body as well as its summary: RSS
-    /// `content:encoded` and Atom `<content type="html">`, rendered through the
-    /// body's text format the way the item page renders it. Off by default, so
-    /// a feed is a list of summaries that links back to the site.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Carry each item's whole text as well as its summary: RSS
+    /// `content:encoded` and Atom `<content type="html">`, drawn through the
+    /// `feed` lens the way the item page draws its fields (the body through
+    /// its text format). On unless a feed says `false` (B664), so a reader
+    /// shows each post in full; `false` keeps the summary alone, which sends
+    /// readers to the site for the rest. Always written, true or false,
+    /// wherever a gather is saved or exported, so the owner's choice is never
+    /// lost: a feed saved before the value was always written reads as true.
+    #[serde(default = "default_true")]
     pub full_content: bool,
 }
 
@@ -2927,5 +2931,47 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "format": "list", "offset": "three" }))
                 .unwrap();
         assert_eq!(after.layout.offset, 0);
+    }
+
+    fn feed_of(feed: serde_json::Value) -> GatherFeed {
+        serde_json::from_value(feed).unwrap()
+    }
+
+    /// B664: a feed that does not say otherwise carries the full text,
+    /// including every feed saved before the setting was always written.
+    #[test]
+    fn a_feed_without_the_setting_carries_the_full_text() {
+        assert!(feed_of(serde_json::json!({ "path": "/rss/a.xml" })).full_content);
+        assert!(
+            feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": true })).full_content
+        );
+        assert!(
+            !feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": false }))
+                .full_content
+        );
+    }
+
+    /// B664: the choice is always written, so a feed whose owner chose the
+    /// summary keeps it through a save and a read.
+    #[test]
+    fn a_feeds_choice_is_always_written() {
+        for full in [true, false] {
+            let feed = feed_of(serde_json::json!({ "path": "/rss/a.xml", "full_content": full }));
+            let written = serde_json::to_value(&feed).unwrap();
+            assert_eq!(
+                written["full_content"],
+                serde_json::json!(full),
+                "{written}"
+            );
+            assert_eq!(feed_of(written).full_content, full);
+        }
+        let display: QueryDisplay = serde_json::from_value(serde_json::json!({
+            "feed": { "path": "/rss/a.xml", "full_content": false }
+        }))
+        .unwrap();
+        let yaml = serde_yml::to_string(&display).unwrap();
+        assert!(yaml.contains("full_content: false"), "{yaml}");
+        let back: QueryDisplay = serde_yml::from_str(&yaml).unwrap();
+        assert!(!back.feed.unwrap().full_content);
     }
 }
