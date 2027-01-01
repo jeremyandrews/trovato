@@ -47,6 +47,11 @@ pages that were kept for visitors too. A listing that filters or sorts people by
 leaves out, for a viewer who may not see that field, everybody but themselves. While a
 plugin that decides field access is missing or fails, it leaves them out as well.
 
+A link field that names an item of the site shows the link to who may open that item.
+Listings cannot filter or sort people by such a link, offer it as a choice, or show its
+text alone: there the field counts as empty, for administrators too. A link to an address
+works as any value does.
+
 The six fields about notifications offer no choice: how somebody is told of things is
 always their own. People fill in their profile on their account page, `/user/profile`,
 which says under each field who sees it, with "at most" where a limit of the field, or a

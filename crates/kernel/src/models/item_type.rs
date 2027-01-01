@@ -349,23 +349,24 @@ impl ItemType {
             .context("failed to list item types")
     }
 
-    /// Every comment type of every site, the shared ones and each site's own,
+    /// Every type of `kind` of every site, the shared ones and each site's own,
     /// each with the settings of its row: for a listing over all the sites.
     ///
     /// # Errors
     ///
     /// The statement's failure.
-    pub(crate) async fn comment_types_of_every_site(
+    pub(crate) async fn types_of_every_site(
         pool: &PgPool,
+        kind: &str,
     ) -> Result<Vec<(String, serde_json::Value)>> {
         sqlx::query_as(
             "SELECT type, settings FROM item_type WHERE kind = $1 \
              UNION ALL SELECT type, settings FROM site_item_type WHERE kind = $1",
         )
-        .bind(crate::content::kind::COMMENT_KIND)
+        .bind(kind)
         .fetch_all(pool)
         .await
-        .context("failed to read every site's comment types")
+        .with_context(|| format!("failed to read every site's types of the kind '{kind}'"))
     }
 
     /// Every site's own types, with their owner, or only `site`'s: for the

@@ -203,7 +203,8 @@ A site may give comments fields of its own
   part of the value such as `fields.see.title`, a join of `item`, the choices of a
   filter), a `Link` field of a comment that names an item reads as empty for
   everybody, an administrator too, also when everybody may open the item. A link to
-  an address is read there as any value is.
+  an address is read there as any value is. A `Link` field of a profile is read by the
+  same rule (`gather/item_links.rs`); the links of content are found as they are stored.
 - A comment saved by somebody who may not open an item it links to keeps the link:
   a field left out or cleared stays as it is, and a new value takes the place of the
   link. So does a link to an item that is gone. An empty value for a link field in

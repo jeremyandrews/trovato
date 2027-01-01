@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::access::ListedKinds;
 use super::gather_service::GatherService;
 use super::handlers::is_safe_identifier;
+use super::item_links::{ItemLinkFields, MayHold};
 use super::types::{FilterOperator, QueryDefinition};
 use crate::access::ViewerFacts;
 use crate::access::decide::{ACCESS_CONTENT, has_permission};
@@ -33,6 +34,9 @@ pub struct FacetAccess {
     rows: String,
     /// Whether an option list read under this rule may be cached.
     shareable: bool,
+    /// The links to items that no option says anything of
+    /// (`GatherQueryBuilder::with_item_link_fields`), and the rows that may hold one.
+    links: (ItemLinkFields, MayHold),
     /// What else holds where profiles or translations are listed to a viewer who is not
     /// shown every field of them.
     profiles: Option<ProfileFacets>,
@@ -69,6 +73,22 @@ impl FacetAccess {
             &profiles.closed
         };
         (format!("{}{rule}", self.rows), self.shareable && !open)
+    }
+
+    /// The conditions an option query that reads `fields` adds: [`Self::rows_by`], and no
+    /// row that holds a link to an item in one of them, as the rows of a gather are not
+    /// chosen by one.
+    pub(super) fn option_rows<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> String {
+        let fields: Vec<&str> = fields.into_iter().collect();
+        let (mut rows, _) = self.rows_by(fields.iter().copied());
+        let (links, may) = &self.links;
+        for name in fields.into_iter().map(super::access::governing_field) {
+            if let Some(linking) = links.hold("item", name, *may) {
+                let linking = crate::group::rules::render(linking);
+                rows.push_str(&format!(" AND NOT ({linking})"));
+            }
+        }
+        rows
     }
 
     /// This rule without the items of `types`: those on which a field an
@@ -138,7 +158,8 @@ impl GatherService {
     ///
     /// # Errors
     ///
-    /// When the stages cannot be read for a gather that is not stage aware.
+    /// When the stages cannot be read for a gather that is not stage aware, or the type
+    /// of a comment or a profile for one that lists them.
     pub async fn facet_access(
         &self,
         definition: &QueryDefinition,
@@ -152,6 +173,7 @@ impl GatherService {
             return Ok(FacetAccess {
                 rows: " AND FALSE".to_string(),
                 shareable: false,
+                links: Default::default(),
                 profiles: None,
             });
         }
@@ -294,9 +316,13 @@ impl GatherService {
         } else {
             None
         };
+        // Options are the site's own, also of a gather of every site.
+        let comments = self.comment_type_fields(definition, false).await?;
+        let links = self.item_link_fields(definition, &comments, false).await?;
         Ok(FacetAccess {
             rows,
             shareable,
+            links: (links, MayHold::base_of(definition)),
             profiles,
         })
     }
@@ -319,6 +345,7 @@ mod tests {
         let access = FacetAccess {
             rows: " AND TRUE".to_string(),
             shareable: true,
+            links: Default::default(),
             profiles: None,
         };
         let rows = |access: FacetAccess| access.rows_by(["topic"]).0;

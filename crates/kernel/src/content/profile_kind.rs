@@ -102,6 +102,19 @@ fn original_profile(table: &str, host: &str) -> SelectStatement {
         .take()
 }
 
+/// That a row of `table` is a translation of a profile for which `holds` says so, which
+/// is given what this calls the profile.
+pub(crate) fn original_profile_that(
+    table: &str,
+    holds: impl FnOnce(&str) -> SimpleExpr,
+) -> SimpleExpr {
+    let mut original = original_profile(table, "host_id");
+    original.and_where(holds(ORIGINAL));
+    column(table, "kind")
+        .eq(TRANSLATION_CODE)
+        .and(Expr::exists(original))
+}
+
 /// No profile, nor a translation of one, for a statement on `item` that reads
 /// what a person wrote, translations included: a profile is not their content.
 pub(crate) const NO_PROFILE_SQL: &str = "kind <> 4 AND NOT (kind = 8 AND EXISTS \

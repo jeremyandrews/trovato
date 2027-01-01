@@ -171,8 +171,8 @@ pub struct GatherQueryBuilder {
     /// The fields each comment type adds, by its name
     /// ([`Self::with_added_comment_fields`]).
     added_comment_fields: std::collections::BTreeMap<String, Vec<String>>,
-    /// Those of them that are a `Link` ([`Self::with_comment_link_fields`]).
-    comment_link_fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// The `Link` fields of comments and profiles ([`Self::with_item_link_fields`]).
+    item_link_fields: super::item_links::ItemLinkFields,
 }
 
 impl GatherQueryBuilder {
@@ -204,7 +204,7 @@ impl GatherQueryBuilder {
             hidden_comment_fields: Default::default(),
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
-            comment_link_fields: Default::default(),
+            item_link_fields: Default::default(),
         }
     }
 
@@ -234,7 +234,7 @@ impl GatherQueryBuilder {
             hidden_comment_fields: Default::default(),
             unchosen_comment_fields: Default::default(),
             added_comment_fields: Default::default(),
-            comment_link_fields: Default::default(),
+            item_link_fields: Default::default(),
         }
     }
 
@@ -270,15 +270,14 @@ impl GatherQueryBuilder {
         self
     }
 
-    /// Name the `Link` fields each comment type adds. Who may see the item such a
-    /// link leads to is asked once a row is read, which a statement cannot, so
-    /// wherever one reads the field, a comment that holds a link to an item in it
-    /// reads as one that holds none, for everybody ([`Self::links_an_item`]).
-    pub(crate) fn with_comment_link_fields(
+    /// Name the `Link` fields of comments and of profiles: wherever a statement reads
+    /// one, a row that holds a link to an item in it reads as one that holds none
+    /// ([`super::item_links`]).
+    pub(crate) fn with_item_link_fields(
         mut self,
-        fields: std::collections::BTreeMap<String, Vec<String>>,
+        fields: super::item_links::ItemLinkFields,
     ) -> Self {
-        self.comment_link_fields = fields;
+        self.item_link_fields = fields;
         self
     }
 
@@ -1519,39 +1518,22 @@ impl GatherQueryBuilder {
                 || self.definition.kinds.iter().any(|k| k == kind))
     }
 
-    /// That a row of `table` is a comment whose `Link` field `name` holds a link to
-    /// an item; `None` where no row is one, so that a field that is no `Link` is
-    /// read as its index does.
+    /// That a row of `table` is a comment or a profile whose `Link` field `name` holds
+    /// a link to an item ([`super::item_links::ItemLinkFields::hold`]).
     fn links_an_item(&self, table: &str, name: &str) -> Option<SimpleExpr> {
-        let linking: Vec<String> = self
-            .comment_link_fields
-            .iter()
-            .filter(|(_, fields)| fields.iter().any(|f| f == name))
-            .map(|(name, _)| name.clone())
-            .collect();
-        if linking.is_empty() || !self.may_hold_comments(table) {
-            return None;
-        }
-        let column = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
-        let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
-        let comment = comment.and(column("type").is_in(linking));
-        Some(if is_safe_identifier(table) && is_safe_identifier(name) {
-            // As `field_sql::links_item_sql`.
-            comment.and(Expr::cust_with_exprs(
-                "COALESCE(jsonb_path_exists($1 -> $2::text, $3::jsonpath), FALSE)",
-                [
-                    column("fields").into(),
-                    Expr::val(name).into(),
-                    Expr::val("lax $.target_item").into(),
-                ],
-            ))
-        } else {
-            comment
-        })
+        let may = match table == self.definition.base_table {
+            true => super::item_links::MayHold::base_of(&self.definition),
+            // A joined profile is nobody's to read ([`Self::no_joined_profile`]).
+            false => super::item_links::MayHold {
+                comments: self.may_hold_comments(table),
+                ..Default::default()
+            },
+        };
+        self.item_link_fields.hold(table, name, may)
     }
 
-    /// That a row of `table` is a comment that reads as one holding nothing in what
-    /// `read` reads: [`Self::undeclared`], or [`Self::links_an_item`].
+    /// That a row of `table` is a comment or a profile that reads as one holding nothing
+    /// in what `read` reads: [`Self::undeclared`], or [`Self::links_an_item`].
     fn unread(&self, table: &str, read: super::access::Reads<'_>) -> Option<SimpleExpr> {
         let links = match read {
             super::access::Reads::Field(name) => self.links_an_item(table, name),
@@ -1571,8 +1553,8 @@ impl GatherQueryBuilder {
         }
     }
 
-    /// `value`, which reads the field `path` of `table`: NULL of a comment that
-    /// reads as holding nothing there ([`Self::unread`]).
+    /// `value`, which reads the field `path` of `table`: NULL of a comment or a profile
+    /// that reads as holding nothing there ([`Self::unread`]).
     fn unless_unread(&self, table: &str, path: &str, value: SimpleExpr) -> SimpleExpr {
         let read = super::access::Reads::Field(super::access::governing_field(path));
         Self::unless(self.unread(table, read), value)
@@ -1602,9 +1584,9 @@ impl GatherQueryBuilder {
                 Expr::val(serde_json::Value::Object(having).to_string()).into(),
                 column("type").into(),
                 Expr::val(serde_json::json!(own).to_string()).into(),
-                Expr::val(serde_json::json!(self.comment_link_fields).to_string()).into(),
+                Expr::val(serde_json::json!(self.item_link_fields.comments()).to_string()).into(),
                 column("fields").into(),
-                Expr::val("lax $.target_item").into(),
+                Expr::val(super::item_links::TO_AN_ITEM).into(),
             ],
         );
         let comment = column("kind").eq(crate::content::kind::COMMENT_CODE);
@@ -2234,7 +2216,7 @@ impl GatherQueryBuilder {
         let condition = self.build_condition(filter, scope)?;
         let table = filter.table_alias.as_deref().or(scope);
         let table = table.unwrap_or(&self.definition.base_table);
-        // A comment that reads as holding nothing in the field.
+        // A comment or a profile that reads as holding nothing in the field.
         Some(
             match self.unread(table, super::access::Reads::of_filter(filter)) {
                 None => condition,

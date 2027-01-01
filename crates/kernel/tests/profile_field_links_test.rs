@@ -455,7 +455,11 @@ fn a_translation_of_a_profile_tells_nothing_of_its_links() {
                 "it",
                 json!({ "_words": { "field_site": { "title": SECRET } } }),
             ),
-            ("fr", json!({ "field_site": world.secret(SECRET) })),
+            (
+                "fr",
+                json!({ "field_site": world.secret(SECRET),
+                    "field_sites": [world.secret(SECRET)] }),
+            ),
         ] {
             words.push(common::translate(db, world.ada.profile, language, "P", fields).await);
         }
