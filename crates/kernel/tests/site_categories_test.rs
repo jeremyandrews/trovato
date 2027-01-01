@@ -1351,7 +1351,8 @@ fn a_sites_import_leaves_the_stages_alone() {
 // ---------------------------------------------------------------------------
 
 /// A feed prints the labels of its own site's tags alone: not of another site's
-/// tag whose id an item's text holds, nor of a category its reader may not see.
+/// tag whose id an item's text holds, nor of a category its reader may not see. Nor
+/// does the full text, whose lens draws the tag field itself.
 #[test]
 fn a_feed_prints_no_other_sites_and_no_hidden_label() {
     run_test(async {
@@ -1387,6 +1388,35 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
                 .await
                 .unwrap();
         }
+        // The same two in the tag field, which the site's `feed` lens draws in the full
+        // text; an entry with the site's own tag shows that it does.
+        let lens = serde_json::from_value(
+            json!({ "fields": [{ "field": "field_note" }, { "field": "field_topic" }] }),
+        )
+        .unwrap();
+        let kind = story_type().await;
+        a.on(async {
+            let fields = app()
+                .state
+                .content_types()
+                .get(kind)
+                .expect("the type")
+                .fields;
+            trovato_kernel::display::store::save(&app().db, kind, "feed", &lens, &fields)
+                .await
+                .expect("the site's feed lens")
+                .expect("a valid lens");
+        })
+        .await;
+        for (n, tag) in [(2, theirs), (3, hidden), (4, ours)] {
+            let story = make_story(&a, &format!("Entry {n} {m}"), ours).await;
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(story)
+                .bind(json!({ "field_note": format!("Summary {n}"), "field_topic": tag }))
+                .execute(&app().db)
+                .await
+                .unwrap();
+        }
         let query: GatherQuery = serde_json::from_value(json!({
             "query_id": format!("s8_feed_{m}"),
             "label": "A feed",
@@ -1404,15 +1434,31 @@ fn a_feed_prints_no_other_sites_and_no_hidden_label() {
         for path in ["feed.xml", "feed.atom"] {
             let (status, body) = serve(&a, router.clone(), &format!("/s8feed{m}/{path}")).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
-            for n in 0..2 {
+            for n in 0..5 {
                 assert!(body.contains(&format!("Entry {n} {m}")), "{path}: {body}");
             }
-            assert!(body.contains(&format!("Ours {m}")), "{path}: {body}");
-            for not_ours in ["Theirs", "Hidden"] {
-                assert!(
-                    !body.contains(&format!("{not_ours} {m}")),
-                    "{path} prints {not_ours}: {body}"
-                );
+            let full_text: Vec<&str> = if path == "feed.xml" {
+                body.split("<content:encoded>").skip(1).collect()
+            } else {
+                body.split("<content ").skip(1).collect()
+            };
+            let full_text: Vec<&str> = full_text
+                .iter()
+                .map(|t| t.split("</content").next().unwrap())
+                .collect();
+            assert!(
+                full_text.iter().any(|t| t.contains(&format!("Ours {m}"))),
+                "{path}: the full text draws the tag field: {body}"
+            );
+            for not_ours in ["Theirs", "Hidden", "Private", "Of B"] {
+                let name = match not_ours {
+                    "Theirs" | "Hidden" => format!("{not_ours} {m}"),
+                    category => format!(">{category}<"),
+                };
+                assert!(!body.contains(&name), "{path} prints {not_ours}: {body}");
+            }
+            for address in ["/theirs", "/hidden", &private] {
+                assert!(!body.contains(address), "{path} links {address}: {body}");
             }
         }
     });
