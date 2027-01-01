@@ -399,6 +399,21 @@ struct SiteB {
     shared_tag: Uuid,
 }
 
+/// Give `site`, and no other, its own copy of the main site's category `id`.
+async fn give_category(app: &TestApp, id: &str, site: Uuid) {
+    let made = sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, tenant_id) \
+         SELECT id, label, hierarchy, weight, $2 FROM category WHERE id = $1 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(site)
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(&app.db)
+    .await
+    .expect("the site's own category");
+    assert_eq!(made.rows_affected(), 1, "{id}");
+}
+
 /// Callers take [`ensure_item_type`] first, before any site is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -445,8 +460,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
     let shared_category = format!("bg4d_shared_{suffix}");
-    // The shared vocabulary is every site's, so its own label carries no
-    // marker; B's vocabulary and every tag do.
+    // Every site has a vocabulary of the shared one's name, so its label carries
+    // no marker; B's vocabulary and every tag do.
     for (id, label) in [
         (&category, format!("{marker} {category}")),
         (&shared_category, format!("shared {shared_category}")),
@@ -493,9 +508,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         tags.push(tag.id);
     }
 
-    // Move all of it onto B. The shared category stays on the default
-    // tenant: it stands for a vocabulary every site uses, B's tag in it is
-    // still B's alone.
+    // Move all of it onto B, whose tag is in B's own category of the shared
+    // name. A caller gives the other site its own (`share_name`).
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs with the triggers off, in one
     // transaction of its own.
@@ -539,18 +553,21 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .await
         .expect("second revision current");
     common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
-    sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
-        .bind(tenant)
-        .bind(&category)
-        .execute(&app.db)
-        .await
-        .expect("move category onto B");
+    for id in [&category, &shared_category] {
+        give_category(app, id, tenant).await;
+    }
     sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = ANY($2) AND kind = 2")
         .bind(tenant)
         .bind(&tags)
         .execute(&app.db)
         .await
         .expect("move tags onto B");
+    sqlx::query("DELETE FROM category WHERE id = $1 AND tenant_id <> $2")
+        .bind(&category)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .expect("B alone has its category");
     // Nothing cached from the seed may answer for the database.
     app.state.items().invalidate(item);
     app.state.categories().invalidate_cache(&category);
@@ -1192,6 +1209,7 @@ fn a_request_on_site_a_never_reaches_site_b() {
         let (host_a, tenant_a) = seed_site(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_site(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         // A's own things, whose forms the form rows post to B's paths.
         let own = seed_b(app, tenant_a, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
@@ -1322,6 +1340,7 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-sa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-sb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let user = admin_context();
         let on_a = Scope {
             tenant: tenant_a,
@@ -1951,6 +1970,7 @@ fn a_site_cannot_change_what_it_only_sees() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-oa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-ob", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -2023,9 +2043,10 @@ fn a_site_cannot_change_what_it_only_sees() {
         if !matches!(stage_renamed, Ok(None)) {
             failures.push(format!("renaming a stage on A reported {stage_renamed:?}"));
         }
-        if !matches!(vocabulary_renamed, Ok(None)) {
+        // A's own of the name, and nobody else's (below).
+        if !matches!(vocabulary_renamed, Ok(Some(_))) {
             failures.push(format!(
-                "renaming a shared vocabulary on A reported {vocabulary_renamed:?}"
+                "renaming A's vocabulary of a shared name reported {vocabulary_renamed:?}"
             ));
         }
         match expanded {
@@ -2046,14 +2067,16 @@ fn a_site_cannot_change_what_it_only_sees() {
                 "a stage changed from A: {stage_parents} parent(s), label {stage_label}"
             ));
         }
-        let vocabulary: String = sqlx::query_scalar("SELECT label FROM category WHERE id = $1")
-            .bind(&b.shared_category)
-            .fetch_one(&app.db)
-            .await
-            .expect("the shared vocabulary");
-        if !vocabulary.starts_with("shared ") {
+        let renamed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tenant_id FROM category WHERE id = $1 AND label NOT LIKE 'shared %'",
+        )
+        .bind(&b.shared_category)
+        .fetch_all(&app.db)
+        .await
+        .expect("the vocabularies of the shared name");
+        if renamed != [tenant_a] {
             failures.push(format!(
-                "the shared vocabulary changed from A: {vocabulary}"
+                "renaming A's vocabulary of a shared name changed it on {renamed:?}"
             ));
         }
         // Outside a request the expansion is what it was.
@@ -2088,6 +2111,7 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
         let (_host_a, tenant_a) = seed_site(app, "bg4d-pa", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4d-pb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        give_category(app, &b.shared_category, tenant_a).await;
         let on_a = Scope {
             tenant: tenant_a,
             network_host: false,
@@ -4053,7 +4077,7 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
         .await
         .expect("B's item");
 
-        // A network category, so both sites see it, with a tag on B only.
+        // A category each site has of one name, with a tag on B only.
         let category = format!("bg4f_shared_{suffix}");
         app.state
             .categories()
@@ -4066,6 +4090,16 @@ fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
             })
             .await
             .expect("network category");
+        for site in [tenant_a, tenant_b] {
+            sqlx::query(
+                "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, $1, 1, $2)",
+            )
+            .bind(&category)
+            .bind(site)
+            .execute(&app.db)
+            .await
+            .expect("the site's own of the name");
+        }
         {
             let db = app.db.clone();
             let category = category.clone();
@@ -13001,8 +13035,9 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
              UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
-             UNION ALL SELECT 'item_type.' || template_id || '.yml' FROM template_origin \
-             WHERE tenant_id = $1 AND kind = 'item_type'",
+             UNION ALL SELECT kind || '.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND (kind = 'item_type' \
+                   OR (kind = 'category' AND template_id <> 'stages'))",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -13154,7 +13189,8 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
             // Keyed by a UUID another site holds: remapped, not refused.
-            .filter(|r| !["item.", "url_alias.", "menu_link."].iter().any(|p| r.file.starts_with(p)))
+            // A category is each site's own of any name (S8).
+            .filter(|r| !["item.", "url_alias.", "menu_link.", "category."].iter().any(|p| r.file.starts_with(p)))
             .map(|r| {
                 // A tag's id is remapped, and its category is B's, so A has none.
                 let refusal = match r.file.split('.').next() {
@@ -13421,12 +13457,14 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .await
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
-        // menu the site was made with, and its copy of every template.
+        // menu the site was made with, its copy of every template, and its
+        // categories but the stages', which are the main site's.
         let made_with: i64 = sqlx::query_scalar(common::menu_links::sql(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM {links} l WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM category WHERE tenant_id = $1 AND id <> 'stages')",
         ))
         .bind(tenant_a)
         .fetch_one(&app.db)

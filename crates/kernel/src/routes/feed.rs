@@ -1253,7 +1253,7 @@ async fn serve_feed(
             .filter(|id| seen.insert(*id))
             .collect()
     };
-    let terms = load_term_labels(&state, &term_ids).await;
+    let terms = load_term_labels(&state, &viewer, &term_ids).await;
 
     let rss_path = filled(&config.path);
     // Resolved before the validators, not after: the channel link is part of
@@ -1430,23 +1430,25 @@ fn author_name(display_name: Option<&str>, name: Option<&str>) -> Option<String>
     }
 }
 
-/// Load the labels of every taxonomy term the entries reference, in one query.
-async fn load_term_labels(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, String> {
+/// The labels of the category terms `ids` name that `viewer` may read, in one
+/// query: a tag of the feed's own site, or a workflow stage, whose category the
+/// owned vocabulary read rule shows them, as everywhere a term is printed
+/// ([`crate::display::listing::load_terms`]). Any text of a row that is a UUID is
+/// asked for, so an id may name anything.
+async fn load_term_labels(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    ids: &[Uuid],
+) -> HashMap<Uuid, String> {
     if ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Result<Vec<(Uuid, String)>, _> =
-        sqlx::query_as("SELECT id, label FROM category_tag_rows WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(state.db())
-            .await;
-    match rows {
-        Ok(rows) => rows.into_iter().collect(),
-        Err(e) => {
+    crate::content::owned_vocabulary::visible_labels(state, viewer, ids)
+        .await
+        .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "failed to load terms for feed");
             HashMap::new()
-        }
-    }
+        })
 }
 
 /// The row's item id, whatever JSON shape the query's field config produced.

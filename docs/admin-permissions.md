@@ -328,8 +328,19 @@ Somebody who has none of these and whose sign in is too old signs out and in aga
 ### Requiring a second factor
 
 The role form has **Requires a second factor**, on every role but `anonymous`, the
-administrator role included. It is off until somebody ticks it. "Applies the next
-time each person signs in. People signed in now are not affected until then."
+administrator role included. "Applies the next time each person signs in. People signed in
+now are not affected until then."
+
+**Who is asked by default.** Every role with the every permission setting (the network's
+`administrator`, and any other you give that setting), every hosted site's `owner` role, and
+every role made from now on, whether at the form (where the box starts ticked), by an API
+token, an MCP client, `trovato site role add` or a config import. Not `authenticated`, on the
+network or on a site: everybody with an account holds it, so it would ask every commenter for
+an app; an administrator may still tick it. Not a new site's `author` and `moderator` roles,
+which are what its ordinary members get, nor `anonymous` and `system`. Giving an existing role
+the every permission setting turns the requirement on with it, unless the same change turns it
+off. An administrator may untick it on any role. An upgrade turns it on for the administrator
+roles and site owner roles that exist and leaves every other role as it was.
 
 It counts for every role an account holds: a network role, a hosted site's own role
 on that site, and `authenticated`, which everybody signed in holds. The network's
@@ -347,7 +358,13 @@ account with such a role:
   and nothing else, until it has set up an app or registered a passkey there. A page
   leads there, anything else answers 403 `second_factor_setup_required`. Signing out
   works. An expired password is changed first. When it is done, the account's other
-  sessions end.
+  sessions end, and the page with the recovery codes leads on to the page the person
+  asked for when they signed in.
+
+A JSON sign in at `POST /user/login/json` that is held answers 200 with
+`required_action` and `location`, and the session it makes gets 403
+`second_factor_setup_required` everywhere else. API tokens and OAuth clients are never
+held.
 
 A passkey registered under another address, such as the one before a domain move, does
 not count: whoever had only that one is held, and the password alone sets up a new
@@ -365,21 +382,33 @@ reset, and `trovato user reset-second-factor`, still take it off.
 
 **What a server needs.** An authenticator app needs `ENCRYPTION_KEY`. Without it people
 can still register a passkey, and the role form warns. Where passkeys do not work
-either, the setting cannot be turned on.
+either, nobody could set a factor up, so nobody is locked out:
+
+- a requirement that came by default, from the upgrade or because the role was made with
+  it, holds nobody at sign in there. The status report, a message on every admin page and
+  a warning in the log at startup say so. The moment a factor can be set up (the key is
+  set, or the site is served where passkeys work), it holds again, at each person's next
+  sign in.
+- a requirement somebody ticked by hand on an existing role holds as it always did, and
+  ticking it there is refused.
 
 **Who may change it.** Only an administrator (on a hosted site, an owner) at the role's
 form in a browser; anybody else sees the box and cannot change it. The same goes for
-deleting a role that has it, which takes the requirement away. No API token, MCP client or
-assistant can do either, or propose to. Taking the role away from an account is still
+deleting a role that has it, by hand or by default, which takes the requirement away:
+a role made with the box left ticked is one only an administrator deletes. No API token, MCP client or
+assistant can turn it on or off, or propose to; a role one of them makes gets the default, and so
+does one made by somebody who manages roles without being an administrator, so only an
+administrator deletes those too.
+Taking the role away from an account is still
 whoever manages that account's to do. A change is recorded as
 `role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a
-new role with the box ticked, look for the second, on its `role.created` or on a
-`role.changed` beside it. A config import, which
+new role that requires one, look for `requires_second_factor_now` on its `role.created`. A config import, which
 takes a shell, records neither.
 
-**Config files** carry it as `requires_second_factor` in `role.<id>.yml`. A file that
-does not say, such as one exported before the setting existed, leaves the role as it is:
-to turn it off by import, the file has to say `false`.
+**Config files** carry it as `requires_second_factor` in `role.<id>.yml`, and a value
+there always wins. A file that does not say, such as one exported before the setting
+existed, leaves a stored role as it is, and a role the import makes gets the default: to
+turn it off by import, the file has to say `false`, and it stays off at every later import.
 
 **If nobody can get in.** An administrator without a factor is held, not refused, and
 sets one up. One who lost the only passkey:
