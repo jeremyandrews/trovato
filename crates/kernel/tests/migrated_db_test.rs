@@ -22,10 +22,9 @@ const ROLE: &str = "TROVATO_MIGRATED_DB_TEST_ROLE";
 /// What a child prints before the name of its database.
 const MARK: &str = "scratch database: ";
 
-/// How many databases a child hands over to be dropped as it exits. With its
-/// template they are more than the four the exit drops at once, so that a
-/// thread there takes a second one.
-const EXIT_DATABASES: i64 = 4;
+/// How many databases a child hands over to be dropped as it exits: more than
+/// the four the exit drops at once, so that a thread there takes a second one.
+const EXIT_DATABASES: i64 = 5;
 
 /// Take a migrated database, and [`EXIT_DATABASES`] that are dropped only as
 /// the process exits, say the first one's name, and end as `role` says.
@@ -379,13 +378,13 @@ async fn check_runs() {
     let killed_tag = ready(killed, "killed");
     assert_eq!(
         count(&mut admin, &living_tag).await,
-        2 + EXIT_DATABASES,
-        "template and databases"
+        1 + EXIT_DATABASES,
+        "its databases"
     );
     assert_eq!(
         count(&mut admin, &killed_tag).await,
-        2 + EXIT_DATABASES,
-        "template and databases"
+        1 + EXIT_DATABASES,
+        "its databases"
     );
     killed.kill().unwrap();
     killed.wait().unwrap();
@@ -415,7 +414,7 @@ async fn check_runs() {
     assert_eq!(count(&mut admin, &failing_tag).await, 0, "the failed run");
     assert_eq!(
         count(&mut admin, &living_tag).await,
-        2 + EXIT_DATABASES,
+        1 + EXIT_DATABASES,
         "the living run"
     );
     let former_left: bool =
@@ -429,4 +428,80 @@ async fn check_runs() {
     drop(living.stdin.take());
     assert!(living.wait().unwrap().success(), "this child passes");
     assert_eq!(count(&mut admin, &living_tag).await, 0, "the passed run");
+}
+
+/// The databases on the server whose name starts with `prefix`.
+async fn named(admin: &mut PgConnection, prefix: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT datname::text FROM pg_database WHERE starts_with(datname, $1) ORDER BY datname",
+    )
+    .bind(prefix)
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+/// A standing template is built once for all who ask, is there under its name
+/// only once it is complete, and goes when it is old and nobody holds it.
+#[test]
+fn a_standing_template_is_built_once_and_whole() {
+    use std::sync::atomic::AtomicUsize;
+    use trovato_test_utils::{ScratchDb, ScratchRun, standing_template};
+
+    common::run_test(async {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let prefix = format!("trovato_standing_probe{id}");
+        clean_up_prefix(prefix.clone());
+        let mut admin = PgConnection::connect(&trovato_test_utils::env::database_url())
+            .await
+            .unwrap();
+        // One that no process holds and that says nothing of when it was made.
+        let forgotten = format!("{prefix}old");
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {forgotten}")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let run = ScratchRun::begin_scratch_run().await;
+        let key = format!("probe{id}new");
+
+        let broken = {
+            let key = key.clone();
+            tokio::spawn(async move {
+                let run = ScratchRun::begin_scratch_run().await;
+                standing_template(&run, &key, |_| async { panic!("this build fails") }).await
+            })
+        };
+        assert!(broken.await.is_err());
+        assert!(
+            !named(&mut admin, &prefix)
+                .await
+                .contains(&format!("{prefix}new")),
+            "a build that failed keeps nothing"
+        );
+
+        let builds = AtomicUsize::new(0);
+        let build = |pool: sqlx::PgPool| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            async move {
+                sqlx::raw_sql("CREATE TABLE probe (n int); INSERT INTO probe VALUES (7)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let (one, two) = tokio::join!(
+            standing_template(&run, &key, build),
+            standing_template(&run, &key, build)
+        );
+        assert_eq!(one, two);
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "one of them built it");
+        assert_eq!(named(&mut admin, &prefix).await, std::slice::from_ref(&one));
+
+        let copy = ScratchDb::create_from_template(&run.scratch_label("probe"), &one).await;
+        let n: i32 = sqlx::query_scalar("SELECT n FROM probe")
+            .fetch_one(copy.pool())
+            .await
+            .unwrap();
+        assert_eq!(n, 7);
+    });
 }

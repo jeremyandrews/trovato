@@ -99,12 +99,7 @@ async fn before_the_move(label: &str) -> ScratchDb {
 
 /// The database [`before_the_move`] copies.
 async fn make_before_the_move(label: &str) -> ScratchDb {
-    let db = ScratchDb::create(label).await;
-    migrations_before(move_versions().first().copied())
-        .await
-        .run(db.pool())
-        .await
-        .unwrap();
+    let db = common::migrated_db::scratch_db_migrated_before(label, MOVE).await;
     sqlx::raw_sql(
         "DELETE FROM menu_link; \
          INSERT INTO language (id, label, weight, is_default, direction) \

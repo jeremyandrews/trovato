@@ -1214,13 +1214,7 @@ fn the_command_lines_changes_to_a_site_are_in_its_trail() {
         let expected = |rows: &[(&str, &str, &str)]| -> Vec<Row> {
             rows.iter()
                 .map(|(action, kind, id)| {
-                    (
-                        (*action).into(),
-                        (*kind).into(),
-                        (*id).into(),
-                        true,
-                        None,
-                    )
+                    ((*action).into(), (*kind).into(), (*id).into(), true, None)
                 })
                 .collect()
         };

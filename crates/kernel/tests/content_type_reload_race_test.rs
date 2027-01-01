@@ -38,11 +38,8 @@ async fn registry_with_interval(
     label: &str,
     interval: Duration,
 ) -> (ScratchDb, ContentTypeRegistry) {
-    let db = ScratchDb::create(label).await;
+    let db = common::migrated_db::migrated_scratch_db(label).await;
     let pool = db.pool().clone();
-    trovato_kernel::db::run_migrations(&pool)
-        .await
-        .expect("run kernel migrations");
     let registry = ContentTypeRegistry::new(pool, interval, Default::default());
     registry
         .create("known", "Known", None, serde_json::json!({}))
@@ -228,9 +225,8 @@ fn external_changes_arrive_and_client_listings_survive_a_delayed_reload() {
         // fixture before giving this app a database of its own.
         let shared_url = std::env::var("DATABASE_URL").unwrap();
         common::ensure_database_migrated(&shared_url).await;
-        let db = ScratchDb::create("ct_reload_app").await;
+        let db = common::migrated_db::migrated_scratch_db("ct_reload_app").await;
         let url = db.url();
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
         common::defer_cleanup(move || async move { drop(db) });
         let app = TestApp::with_config(|config| {
             config.database_url = url;

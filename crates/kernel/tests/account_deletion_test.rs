@@ -812,10 +812,7 @@ async fn the_active_admin_count_is_exact_and_excludes_the_anonymous_sentinel() {
     // `ScratchDb` drops the database in `Drop`, so a failing assertion below
     // does not leave one on the server — which is what the hand-rolled
     // create-use-drop this replaced did on every red run.
-    let scratch = trovato_test_utils::ScratchDb::create("admincount").await;
-    trovato_kernel::db::run_migrations(scratch.pool())
-        .await
-        .expect("migrate");
+    let scratch = common::migrated_db::migrated_scratch_db("admincount").await;
     let pool = scratch.pool().clone();
 
     // A fresh site has no administrator at all: the installer makes the first one.

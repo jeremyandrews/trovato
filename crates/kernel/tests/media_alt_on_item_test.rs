@@ -335,9 +335,8 @@ async fn migrations(before: bool) -> Migrator {
 /// A database as the release before left it, with the default media types.
 async fn before_the_drop(label: &str) -> ScratchDb {
     trovato_test_utils::env::load_dotenv();
-    let db = ScratchDb::create(label).await;
+    let db = common::migrated_db::scratch_db_migrated_before(label, DROP).await;
     let pool = db.pool();
-    migrations(true).await.run(pool).await.unwrap();
     for file in ["005_media_types.sql", "006_image_alt_text_rule.sql"] {
         let path = common::project_root()
             .join("plugins/trovato_media/migrations")

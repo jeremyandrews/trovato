@@ -573,11 +573,10 @@ fn site_listings_leave_pending_migrations_alone() {
 #[test]
 fn revoking_visitor_access_delivers_one_edge_purge() {
     run_test(async {
-        let db = trovato_test_utils::ScratchDb::create("site_revoke").await;
+        let db = common::migrated_db::migrated_scratch_db("site_revoke").await;
         let pool = db.pool().clone();
         let url = db.url();
         defer_cleanup(move || async move { drop(db) });
-        trovato_kernel::db::run_migrations(&pool).await.unwrap();
         let (site, _) = seed_site(&pool, "bg52c-edge").await;
         let work = tempfile::tempdir().unwrap();
         let plugin = "trovato_cdn_purge_http";

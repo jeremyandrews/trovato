@@ -23,7 +23,6 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::theme::choice::{self, Writer};
-use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network-front.test";
@@ -227,9 +226,7 @@ fn frame(page: &str) -> [&str; 2] {
 fn the_network_serves_its_landing_page_and_a_second_load_changes_nothing() {
     run_test(async {
         let root = common::project_root();
-        ScratchDb::drop_stale("networkfront").await;
-        let db = ScratchDb::create("networkfront").await;
-        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let db = common::migrated_db::migrated_scratch_db("networkfront").await;
         let uploads = tempfile::tempdir().unwrap();
         let (url, dir) = (db.url(), uploads.path().to_path_buf());
         // Starting the server is what installs and enables the plugins that are

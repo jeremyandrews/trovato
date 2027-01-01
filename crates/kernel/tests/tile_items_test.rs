@@ -1306,11 +1306,8 @@ fn generate_writes_the_same_tile_items_for_one_seed() {
     run_test(async {
         let mut sets = Vec::new();
         for name in ["bg15n_gen_a", "bg15n_gen_b"] {
-            let db = trovato_test_utils::ScratchDb::create(name).await;
+            let db = common::migrated_db::migrated_scratch_db(name).await;
             let pool = db.pool();
-            trovato_kernel::db::run_migrations(pool)
-                .await
-                .expect("migrate");
             sqlx::query(
                 "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
                  VALUES ('blog', 'Blog', '', true, 'Title', 'core', '{\"fields\": []}')",
