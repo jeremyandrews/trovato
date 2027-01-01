@@ -194,13 +194,13 @@ async fn run_trovato(database_url: &str, args: &[&str], stdin: &str) -> (bool, S
     )
 }
 
-/// An empty database with every kernel migration run on it, as a new install
-/// has: not the template copy, which the migrations ran on once for many tests.
+/// A database with every kernel migration run on it from empty, as a new
+/// install has: a copy of the template this process migrated once, which no
+/// fixture has touched (`common::admin_role_without_second_factor` runs only
+/// where a `TestApp` is built).
 async fn fresh_database(label: &str) -> ScratchDb {
     trovato_kernel::tls::install_crypto_provider();
-    let db = ScratchDb::create(label).await;
-    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
-    db
+    common::migrated_db::migrated_scratch_db(label).await
 }
 
 // ---------------------------------------------------------------------------
@@ -762,21 +762,31 @@ async fn a_role_made_on_the_command_line_gets_the_default() {
         .execute(pool)
         .await
         .unwrap();
-    let (ok, said) = run_trovato(
-        &db.url(),
-        &[
-            "site",
-            "role",
-            "add",
-            "club",
-            "stewards",
-            "--permission",
-            "access content",
-        ],
-        "",
-    )
-    .await;
+    // The two commands touch different roles, so they run at once.
+    let url = db.url();
+    let add = |role: &'static str| {
+        let url = url.clone();
+        async move {
+            run_trovato(
+                &url,
+                &[
+                    "site",
+                    "role",
+                    "add",
+                    "club",
+                    role,
+                    "--permission",
+                    "access content",
+                ],
+                "",
+            )
+            .await
+        }
+    };
+    let ((ok, said), (members_ok, members_said)) =
+        tokio::join!(add("stewards"), add("authenticated"));
     assert!(ok, "{said}");
+    assert!(members_ok, "{members_said}");
     let stewards: bool = sqlx::query_scalar(
         "SELECT requires_second_factor FROM roles WHERE tenant_id = $1 \
          AND machine_name = 'stewards'",
@@ -787,21 +797,6 @@ async fn a_role_made_on_the_command_line_gets_the_default() {
     .unwrap();
     assert!(stewards, "a role made on the command line has no default");
     // Adding to the site's `authenticated` makes no role and changes nothing.
-    let (ok, said) = run_trovato(
-        &db.url(),
-        &[
-            "site",
-            "role",
-            "add",
-            "club",
-            "authenticated",
-            "--permission",
-            "access content",
-        ],
-        "",
-    )
-    .await;
-    assert!(ok, "{said}");
     let members: bool = sqlx::query_scalar(
         "SELECT requires_second_factor FROM roles WHERE tenant_id = $1 \
          AND machine_name = 'authenticated'",
@@ -820,8 +815,12 @@ async fn a_role_made_on_the_command_line_gets_the_default() {
 fn a_config_import_gives_a_new_role_the_default_and_keeps_an_explicit_false() {
     use trovato_kernel::config_storage::yaml::import_config;
     run_test(async {
-        let url = own_database("b676_config").await;
-        let app = app_on(url, |config| config.encryption_key = Some(KEY.into())).await;
+        // The shared app: its roles have names of the test's own, removed when it ends.
+        let app = app();
+        let (unsaid_name, plain_name) = (
+            common::owned_name("b676unsaid"),
+            common::owned_name("b676plain"),
+        );
         let storage = app.config_storage().as_ref();
         let import = async |id: Uuid, text: String| {
             let dir = tempfile::tempdir().unwrap();
@@ -832,9 +831,10 @@ fn a_config_import_gives_a_new_role_the_default_and_keeps_an_explicit_false() {
         };
 
         let unsaid = Uuid::now_v7();
+        common::track_test_role(&app.db, unsaid);
         import(
             unsaid,
-            format!("id: {unsaid}\nmachine_name: unsaid\nlabel: Unsaid\n"),
+            format!("id: {unsaid}\nmachine_name: {unsaid_name}\nlabel: {unsaid_name}\n"),
         )
         .await;
         assert!(
@@ -843,8 +843,9 @@ fn a_config_import_gives_a_new_role_the_default_and_keeps_an_explicit_false() {
         );
 
         let off = Uuid::now_v7();
+        common::track_test_role(&app.db, off);
         let text = format!(
-            "id: {off}\nmachine_name: plain\nlabel: Plain\nrequires_second_factor: false\n"
+            "id: {off}\nmachine_name: {plain_name}\nlabel: {plain_name}\nrequires_second_factor: false\n"
         );
         import(off, text.clone()).await;
         assert!(
@@ -859,7 +860,7 @@ fn a_config_import_gives_a_new_role_the_default_and_keeps_an_explicit_false() {
         // A file that does not say leaves the stored role as it is.
         import(
             off,
-            format!("id: {off}\nmachine_name: plain\nlabel: Plain\n"),
+            format!("id: {off}\nmachine_name: {plain_name}\nlabel: {plain_name}\n"),
         )
         .await;
         assert!(
