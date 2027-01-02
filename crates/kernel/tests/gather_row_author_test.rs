@@ -17,6 +17,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use common::own_site::host_app;
 use common::{TestApp, run_test, shared_app};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
@@ -508,51 +509,75 @@ fn includes_nest_three_deep() {
 // Query count: one query for the whole page, never one per row
 // -------------------------------------------------------------------------
 
-struct Events(Arc<Mutex<Vec<String>>>);
+struct Statements(Arc<Mutex<Vec<String>>>);
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+/// The text of an `sqlx::query` event: sqlx leaves `db.statement` empty when
+/// the whole statement fits in `summary`.
+#[derive(Default)]
+struct StatementText {
+    summary: String,
+    full: String,
+}
+
+impl tracing::field::Visit for StatementText {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        match field.name() {
+            "summary" => self.summary = text,
+            "db.statement" => self.full = text,
+            _ => {}
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        self.0
-            .lock()
-            .unwrap()
-            .push(event.metadata().target().to_string());
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut text = StatementText::default();
+        event.record(&mut text);
+        let statement = if text.full.is_empty() {
+            text.summary
+        } else {
+            text.full
+        };
+        self.0.lock().unwrap().push(statement);
     }
 }
 
-/// `run`'s own result, and the number of `sqlx::query` statements it issued.
-///
-/// Panics if it counted none: every gather reads the database, so a count of
-/// zero means the capture missed the statements, not that there were none.
-async fn statement_count<F: std::future::Future<Output = T>, T>(run: F) -> (T, usize) {
+/// The rows of `marker`'s gather on `app`, and the `sqlx::query` statements
+/// the gather issued. Every cache of `app` is cleared first, or read again
+/// where a clear reloads it (the content types), so each call starts alike.
+async fn cold_gather(app: &TestApp, marker: &str) -> (Vec<serde_json::Value>, Vec<String>) {
     common::scoped_subscribers_see_every_callsite();
+    app.state.clear_local_caches().await;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
-    let result = run.with_subscriber(subscriber).await;
-    let count = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|t| *t == "sqlx::query")
-        .count();
-    assert!(
-        count > 0,
-        "setup: the scoped subscriber saw no sqlx::query statement for a gather that \
-         reads the database, so it is not capturing"
-    );
-    (result, count)
+    let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
+    let rows = gather_rows(app, marker, Vec::new(), profile_viewer())
+        .with_subscriber(subscriber)
+        .await;
+    let statements = std::mem::take(&mut *seen.lock().unwrap());
+    (rows, statements)
 }
 
 /// The defect this guards against: a per-row author lookup grows with the
 /// row count. A 20-row gather costs the same statements whether one author
 /// wrote every row or each row has its own.
+///
+/// Counted on `host_app`, which no other test of this file uses, and not on
+/// the shared app: an author a neighbour's gather has put in the user cache
+/// costs no lookup, and `includes_nest_three_deep` takes any account there is
+/// for its author, which can be this test's.
 #[test]
 fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
     run_test(async {
-        let app = shared_app().await;
+        let app = host_app();
 
         let one_marker = format!("rowauthorcount{}", Uuid::now_v7().simple());
         let one_author = format!("b166gathercount-one-{}", Uuid::now_v7().simple());
@@ -571,9 +596,7 @@ fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
             create_item(app, &one_marker, &format!("{n}"), one_author_id).await;
         }
 
-        let (one_rows, one_count) =
-            statement_count(gather_rows(app, &one_marker, Vec::new(), profile_viewer())).await;
-        assert_eq!(one_rows.len(), 20);
+        let (one_rows, one) = cold_gather(app, &one_marker).await;
 
         let many_marker = format!("rowauthorcount{}", Uuid::now_v7().simple());
         for n in 1..=20 {
@@ -588,14 +611,25 @@ fn a_gather_costs_the_same_queries_for_one_author_as_for_twenty() {
             create_item(app, &many_marker, &format!("{n}"), id).await;
         }
 
-        let (many_rows, many_count) =
-            statement_count(gather_rows(app, &many_marker, Vec::new(), profile_viewer())).await;
-        assert_eq!(many_rows.len(), 20);
-
+        let (many_rows, many) = cold_gather(app, &many_marker).await;
+        // Checked after both gathers, so that any failure shows both.
+        let both = format!(
+            "one author:\n{}\ntwenty distinct authors:\n{}",
+            one.join("\n"),
+            many.join("\n"),
+        );
+        // Every gather reads the database, so no statement means the capture
+        // missed them, not that there were none.
+        assert!(
+            !one.is_empty() && !many.is_empty(),
+            "setup: the scoped subscriber saw no sqlx::query statement for a gather that \
+             reads the database, so it is not capturing\n{both}"
+        );
+        assert_eq!((one_rows.len(), many_rows.len()), (20, 20), "{both}");
         assert_eq!(
-            one_count, many_count,
-            "a gather's queries must not grow with its row count: {one_count} for one \
-             author, {many_count} for twenty distinct authors"
+            one.len(),
+            many.len(),
+            "a gather's queries must not grow with its authors\n{both}"
         );
     });
 }
