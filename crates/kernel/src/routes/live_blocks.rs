@@ -15,7 +15,7 @@
 //!   own `POST` routes as its `action`. Its ids are made the block's own, so two
 //!   copies on one page do not mix.
 //!
-//! A submission that fails its checks is answered by [`show_failed`]: the page
+//! A submission that fails its checks is answered by `show_failed`: the page
 //! the block is on, drawn again for the same visitor, with the errors and what
 //! they typed in that block, under 422. In the editor and the previews
 //! ([`LiveMode::Preview`], [`LiveMode::Canvas`]) a form is drawn switched off: no token is minted and
