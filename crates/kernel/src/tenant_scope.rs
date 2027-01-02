@@ -198,8 +198,7 @@ pub const PER_SITE_VIEWS: &[&str] = &[
 
 /// Kernel tables whose rows name their site in `tenant_id` but which no
 /// plugin reads by site: the job queue (`NULL` for a network wide job) and
-/// the settings revisions, and the gather definitions (`NULL` for a shared
-/// gather, hosted tenancy part 5). A plugin's own SQL over them names no
+/// the settings revisions, and each site's own gathers. A plugin's own SQL over them names no
 /// site, so on a site host the kernel adds it (BG54b: read as the site's
 /// rows and the network's, written as the site's only); a plugin reaches its
 /// jobs through the `queue` host interface. The search
@@ -221,7 +220,7 @@ pub const PER_SITE_VIEWS: &[&str] = &[
 pub const SITE_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
-    "gather_query",
+    "site_gather_query",
     "item_embeddings",
     "search_daily",
     "search_query_daily",
@@ -512,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_plugins_sql_over_site_owned_gathers_is_scoped_on_a_site_host() {
-        assert!(is_refused_on_site_host("gather_query"));
+        assert!(is_refused_on_site_host("site_gather_query"));
     }
 
     #[test]

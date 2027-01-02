@@ -878,6 +878,20 @@ fn a_proposal_about_a_profile_is_for_the_person_and_account_administrators() {
         // Another person's that both may see, and one of an administrator.
         let post = make_item(app, a.admin, "Reviewed").await;
         mcp_proposal(app, a.admin, "item_publish", json!({"id": post})).await;
+        // A translation of anything but a profile has a title, or asking is no proposal.
+        let untitled = json!({"id": post, "language": "it", "fields": {}});
+        let admin = token_principal(app, a.admin).await;
+        let refused = invoke(
+            &app.state,
+            &admin,
+            Channel::Mcp,
+            "item_translation_save",
+            untitled,
+            Mode::Execute,
+        )
+        .await
+        .expect_err("a translation without a title");
+        assert!(format!("{refused:?}").contains("/title"), "{refused:?}");
         let asked = json!({"id": profile, "language": "it", "title": secret, "fields": {}});
         let theirs = mcp_proposal(app, a.admin, "item_translation_save", asked).await;
         let made: Vec<Uuid> =

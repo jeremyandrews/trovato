@@ -164,7 +164,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
         let _ = limiter.reset("site", &tenant.to_string()).await;
         let _ = limiter.reset("site_writes", &tenant.to_string()).await;
         let owned: Vec<String> =
-            sqlx::query_scalar("SELECT query_id FROM gather_query WHERE tenant_id = $1")
+            sqlx::query_scalar("SELECT query_id FROM site_gather_query WHERE tenant_id = $1")
                 .bind(tenant)
                 .fetch_all(&db)
                 .await
@@ -176,7 +176,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
             "DELETE FROM config_stage_association WHERE target_revision_id IN \
              (SELECT id FROM config_revision WHERE tenant_id = $1)",
             "DELETE FROM config_revision WHERE tenant_id = $1",
-            "DELETE FROM gather_query WHERE tenant_id = $1",
+            "DELETE FROM site_gather_query WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
             "DELETE FROM item_embed_status WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM url_alias WHERE tenant_id = $1",

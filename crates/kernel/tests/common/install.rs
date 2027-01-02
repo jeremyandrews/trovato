@@ -75,12 +75,17 @@ impl Install {
 
     /// Start a server, as an upgrade or a restart does.
     pub async fn start(&self) -> AppState {
+        self.try_start().await.expect("the server starts")
+    }
+
+    /// [`Self::start`], with what stopped it.
+    pub async fn try_start(&self) -> anyhow::Result<AppState> {
         let mut config = trovato_kernel::config::Config::from_env().expect("config");
         config.templates_dirs = vec![self.templates.clone()];
         config.runtime.static_dirs = Vec::new();
         config.database_url = self.db.url();
         config.plugins_dirs = vec![self.plugins.clone()];
         config.database_max_connections = 5;
-        AppState::new(&config).await.expect("the server starts")
+        AppState::new(&config).await
     }
 }

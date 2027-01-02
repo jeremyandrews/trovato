@@ -240,8 +240,17 @@ BEGIN
                   jsonb_build_object('field_type', jsonb_build_object('RecordReference', old))));
 
         -- Listings of the type, tiles shown on its pages, groups that hold it.
-        UPDATE gather_query SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
-            WHERE definition ->> 'item_type' = old AND (site IS NULL OR tenant_id = site);
+        -- (Where the upgrade has stopped later, a site's own listings are in their own table.)
+        IF to_regclass('site_gather_query') IS NULL THEN
+            UPDATE gather_query SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
+                WHERE definition ->> 'item_type' = old AND (site IS NULL OR tenant_id = site);
+        ELSE
+            UPDATE gather_query SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
+                WHERE definition ->> 'item_type' = old AND site IS NULL;
+            UPDATE site_gather_query
+                SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
+                WHERE definition ->> 'item_type' = old AND (site IS NULL OR tenant_id = site);
+        END IF;
         -- (Where the upgrade has stopped later, a tile's rules are its placement's.)
         IF to_regclass('tile') IS NOT NULL THEN
             UPDATE tile SET visibility = jsonb_set(visibility, '{item_types}', (
