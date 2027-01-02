@@ -40,9 +40,9 @@ use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, PgPool};
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition};
 
-use super::GatherService;
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::{GatherQuery, GatherService};
 use crate::content::ContentTypeRegistry;
 
 /// The field setting that marks a field for indexing.
@@ -83,11 +83,13 @@ pub fn has_own_setting(def: &FieldDefinition) -> bool {
         .is_some()
 }
 
-/// Every `(item type, field)` a registered gather filters or sorts on,
-/// including exposed and contextual filters and filter groups.
-pub fn fields_used_by_gathers(gather: &GatherService) -> HashSet<(String, String)> {
+/// Every `(item type, field)` one of `gathers` filters or sorts on, including
+/// exposed and contextual filters and filter groups. The indexes are every site's,
+/// so what has one is decided by [`GatherService::every_query`]; a screen asks for
+/// [`GatherService::list_queries`], and says nothing of another site's listings.
+pub fn fields_used_by(gathers: &[GatherQuery]) -> HashSet<(String, String)> {
     let mut used = HashSet::new();
-    for query in gather.list_queries() {
+    for query in gathers {
         let def = &query.definition;
         let Some(item_type) = def.item_type.as_deref() else {
             continue;
@@ -284,7 +286,7 @@ pub async fn reconcile(
         .reload_from_db()
         .await
         .context("reloading gathers to reconcile field indexes")?;
-    let done = reconcile_rows(pool, &types.list(), &fields_used_by_gathers(gather)).await?;
+    let done = reconcile_rows(pool, &types.list(), &fields_used_by(&gather.every_query())).await?;
     turn.commit().await?;
     Ok(done)
 }
@@ -1105,7 +1107,7 @@ pub async fn unindexed_fields(
     let Some(def) = types.get(item_type) else {
         return Vec::new();
     };
-    let used = fields_used_by_gathers(gather);
+    let used = fields_used_by(&gather.list_queries());
     let states = statuses(pool, item_type).await.unwrap_or_default();
     let mut keys: Vec<&str> = definition
         .all_filters()

@@ -399,16 +399,12 @@ async fn tag_page_gather(prefix: &str, category: &str) -> GatherQuery {
         "plugin": "core"
     }))
     .expect("the gather");
-    main_site()
-        .on(app().state.gather().register_query(query.clone()))
+    app()
+        .state
+        .gather()
+        .ship_query(query.clone())
         .await
-        .expect("register the gather");
-    sqlx::query("UPDATE gather_query SET tenant_id = NULL WHERE query_id = $1")
-        .bind(&query.query_id)
-        .execute(&app().db)
-        .await
-        .unwrap();
-    app().state.gather().refresh_local().await.unwrap();
+        .expect("ship the gather");
     query
 }
 
@@ -2996,7 +2992,8 @@ const UNTOUCHED: &[&str] = &[
     "SELECT * FROM item_tag_index ORDER BY 1, 2, 3",
     "SELECT * FROM category_tag ORDER BY id",
     "SELECT * FROM stage_config ORDER BY 1",
-    "SELECT * FROM gather_query ORDER BY query_id",
+    "SELECT query_id, label, description, definition, display, plugin, created, changed \
+       FROM gather_query ORDER BY query_id",
 ];
 
 /// Every site reads after the upgrade the categories, tags, items, listings and

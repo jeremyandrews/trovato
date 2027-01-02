@@ -40,7 +40,7 @@ async fn listing(site: &ProfileSite, people: &[&Person], filter: Option<Value>) 
     site.within(gather.register_query(query)).await.unwrap();
     let (db, owned) = (site.app.db.clone(), id.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(owned)
             .execute(&db)
             .await;

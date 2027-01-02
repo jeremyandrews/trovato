@@ -1072,7 +1072,7 @@ async fn import_set(
         &mut failures,
     )
     .await?;
-    validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
+    validate_gather_feeds(storage, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
@@ -2121,8 +2121,7 @@ async fn narrow_to_site(
             }
 
             // A row named from outside the set is one of the site's own: a
-            // menu link's parent, and the machine name of a tile it does not
-            // have yet.
+            // menu link's parent.
             if entity_type == entity_types::MENU_LINK {
                 let parents: Vec<String> = kept
                     .iter()
@@ -2139,29 +2138,6 @@ async fn narrow_to_site(
                             pe,
                             format!(
                                 "its parent menu link {parent} is another site's or the network's"
-                            ),
-                        ));
-                    }
-                }
-            }
-            if entity_type == entity_types::TILE {
-                let names: Vec<String> = kept
-                    .iter()
-                    .filter_map(|pe| match &pe.entity {
-                        ConfigEntity::Tile(t) => Some(t.machine_name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let taken = super::site::tile_names_held_elsewhere(pool, site, &names).await?;
-                for pe in &kept {
-                    if let ConfigEntity::Tile(t) = &pe.entity
-                        && taken.contains(&t.machine_name)
-                    {
-                        failures.push(refuse(
-                            pe,
-                            format!(
-                                "tile machine name '{}' is held by another site or the network",
-                                t.machine_name
                             ),
                         ));
                     }
@@ -2591,15 +2567,10 @@ async fn refuse_parents_of_other_sites(
 /// gathers as they will stand once the set is written (the stored ones, each
 /// replaced by the set's copy of the same id, and the set's new ones).
 ///
-/// Compared by audience, in the mode the install runs
-/// ([`ConfigStorage::host_mode`]): a stored gather keeps its owner, a new one
-/// takes the import's ([`super::DirectConfigStorage::new_gather_owner`]: the
-/// `--site` site, or shared). In `host` mode a site's own gather meets the
-/// shared gathers and that site's own alone, as on its host; on a single site
-/// every gather meets every other.
+/// Compared with what the import's site is served alone: its own gathers and the
+/// catalogue's. Another site may give a feed of its own the same path.
 async fn validate_gather_feeds(
     storage: &dyn ConfigStorage,
-    pool: &PgPool,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
@@ -2620,69 +2591,34 @@ async fn validate_gather_feeds(
     if incoming.is_empty() {
         return;
     }
-    let read_failed = |failures: &mut Vec<ConfigImportFailure>, e: &dyn std::fmt::Display| {
-        failures.push(ConfigImportFailure {
-            filename: "(gather queries)".to_string(),
-            error: format!("failed to read the stored gathers: {e:#}"),
-        });
-    };
     let stored = match storage.list(entity_types::GATHER_QUERY, None).await {
         Ok(stored) => stored,
-        Err(e) => return read_failed(failures, &e),
-    };
-    let owners: HashMap<String, Option<Uuid>> = match sqlx::query_as::<_, (String, Option<Uuid>)>(
-        "SELECT query_id, tenant_id FROM gather_query",
-    )
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows.into_iter().collect(),
-        Err(e) => return read_failed(failures, &e),
-    };
-    let owner_of = |query_id: &str| match owners.get(query_id) {
-        Some(stored) => *stored,
-        None => super::DirectConfigStorage::new_gather_owner(),
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(gather queries)".to_string(),
+                error: format!("failed to read the stored gathers: {e:#}"),
+            });
+            return;
+        }
     };
     let replaced: HashSet<&str> = every.iter().map(|(_, q)| q.query_id.as_str()).collect();
-    let after: Vec<(GatherQuery, Option<Uuid>)> = stored
+    let after: Vec<GatherQuery> = stored
         .into_iter()
         .filter_map(ConfigEntity::into_gather_query)
         .filter(|q| !replaced.contains(q.query_id.as_str()))
         .chain(every.iter().map(|(_, q)| (*q).clone()))
-        .map(|q| {
-            let owner = owner_of(&q.query_id);
-            (q, owner)
-        })
         .collect();
-    let audiences = crate::gather::GatherAudiences::split(after);
-    let host_mode = storage.host_mode();
-
-    let mut refused = Vec::new();
     for (filename, query) in &incoming {
-        for refusal in crate::gather::GatherService::feed_path_refusals(
+        for error in crate::gather::GatherService::feed_path_refusals(
             &query.query_id,
             &query.display,
-            owner_of(&query.query_id),
-            &audiences,
-            host_mode,
+            &after,
         ) {
-            refused.push((*filename, refusal));
+            failures.push(ConfigImportFailure {
+                filename: (*filename).to_string(),
+                error,
+            });
         }
-    }
-    // Only a refusal naming another site reads that site's name.
-    let sites: Vec<Uuid> = refused.iter().filter_map(|(_, r)| r.other_site()).collect();
-    let names = site_machine_names(pool, &sites).await;
-    let site_name = |site: Uuid| {
-        names
-            .get(&site)
-            .cloned()
-            .unwrap_or_else(|| site.to_string())
-    };
-    for (filename, refusal) in refused {
-        failures.push(ConfigImportFailure {
-            filename: filename.to_string(),
-            error: refusal.message(&site_name),
-        });
     }
 }
 

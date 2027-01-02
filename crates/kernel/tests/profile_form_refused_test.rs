@@ -644,6 +644,11 @@ fn an_old_media_field_is_a_list_to_choose_from() {
             .await;
         let ada = site.person("pfphoto").await;
         let other = site.person("pfphotob").await;
+        // The type its picture is of, which only the media plugin ships.
+        sqlx::query("SELECT media_type_ensure('image')")
+            .execute(&site.app.db)
+            .await
+            .unwrap();
         let picture = async |title: &str, by: Uuid| -> Uuid {
             sqlx::query_scalar(
                 "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, \

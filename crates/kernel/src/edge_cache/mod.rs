@@ -105,6 +105,17 @@ where
         .add(tags, false);
 }
 
+/// Record that something any page of the site `site` may show changed, and nothing
+/// any other site shows. Outside a request's site (a single site, a job) that is
+/// every page there is.
+pub fn purge_of_site(site: uuid::Uuid) {
+    if crate::tenant_scope::current().is_some() {
+        purge([tags::of_site_tag(site)]);
+    } else {
+        purge([tags::SITE]);
+    }
+}
+
 /// Record that everything changed: a stage publish, or an explicit "purge
 /// everything" from the admin.
 pub fn purge_everything() {

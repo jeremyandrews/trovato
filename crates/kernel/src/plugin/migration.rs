@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use tracing::{debug, info, warn};
 
@@ -29,6 +29,34 @@ pub async fn get_applied_migrations(
             .await?;
 
     Ok(rows.iter().map(|r| r.get("migration")).collect())
+}
+
+/// The plugins among `plugins` with a migration that has not run here.
+///
+/// # Errors
+///
+/// When the applied migrations cannot be read.
+pub async fn with_pending(
+    pool: &sqlx::PgPool,
+    plugins: &crate::migrate::PluginSet,
+) -> Result<HashSet<String>> {
+    let applied: HashSet<(String, String)> =
+        sqlx::query_as("SELECT plugin::text, migration::text FROM plugin_migration")
+            .fetch_all(pool)
+            .await
+            .context("failed to read the applied plugin migrations")?
+            .into_iter()
+            .collect();
+    Ok(plugins
+        .iter()
+        .filter(|(name, (info, _))| {
+            info.migrations
+                .files
+                .iter()
+                .any(|file| !applied.contains(&((*name).clone(), file.clone())))
+        })
+        .map(|(name, _)| name.clone())
+        .collect())
 }
 
 /// Run pending migrations for a single plugin.

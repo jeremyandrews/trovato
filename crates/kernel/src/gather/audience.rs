@@ -1,131 +1,96 @@
-//! Which gathers share one set of paths (hosted tenancy, BG55).
+//! Which gathers share one set of addresses (hosted tenancy, BG55 and part S7).
 //!
-//! A shared gather (no owner) is served on every host; a site's own gather
-//! (`gather_query.tenant_id` set) only on that site's host. The live routes
-//! build one router per audience from this split (`routes::live`), and the
-//! checks that refuse a gather path another gather holds before a save (the
-//! admin form and `trovato config import`) compare by the same split, so the
-//! routers and the checks never disagree about who can collide with whom.
+//! A site is served its own gathers and the catalogue's, its own in place of the
+//! catalogue's of the same id, and nothing of another site's. The live routes
+//! build one router per site from this split (`routes::live`), and the checks
+//! that refuse an address another gather holds before a save (the admin form and
+//! `trovato config import`) compare by it too, so the routers and the checks never
+//! disagree about who can collide with whom.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use uuid::Uuid;
 
 use super::types::GatherQuery;
 
-/// The gathers of an install split by owner: the shared ones, served on every
-/// host, and each site's own, served on that site's host alone.
+/// The gathers of an install: what the code ships, and each site's own.
 #[derive(Debug, Clone, Default)]
 pub struct GatherAudiences {
-    /// The gathers no site owns.
-    pub shared: Vec<GatherQuery>,
+    /// The catalogue's gathers.
+    pub catalogue: Vec<GatherQuery>,
     /// Each site's own gathers, by site id.
-    pub owned: BTreeMap<Uuid, Vec<GatherQuery>>,
+    pub sites: BTreeMap<Uuid, Vec<GatherQuery>>,
 }
 
 impl GatherAudiences {
-    /// Split `gathers`, each with the site that owns it (`None` when shared).
-    pub fn split(gathers: impl IntoIterator<Item = (GatherQuery, Option<Uuid>)>) -> Self {
-        let mut audiences = Self::default();
-        for (query, owner) in gathers {
-            match owner {
-                Some(owner) => audiences.owned.entry(owner).or_default().push(query),
-                None => audiences.shared.push(query),
-            }
-        }
-        audiences
+    /// The gathers `site` is served, in the order in which two that ask for one
+    /// address get it: its own by id, then the catalogue's by id.
+    pub fn of(&self, site: Uuid) -> Vec<&GatherQuery> {
+        let own = self.sites.get(&site).map_or(&[][..], Vec::as_slice);
+        served(&self.catalogue, own)
     }
+}
 
-    /// The gathers a gather owned by `owner` (`None` for shared) is served
-    /// beside, each with its own owner: what its paths must not collide with.
-    ///
-    /// In `host` mode a site's own gather meets the shared gathers and that
-    /// site's own, and a shared gather meets every gather, since it is served
-    /// on every site. Outside `host` mode every gather meets every other.
-    pub fn beside(
-        &self,
-        owner: Option<Uuid>,
-        host_mode: bool,
-    ) -> Vec<(&GatherQuery, Option<Uuid>)> {
-        let mut beside: Vec<(&GatherQuery, Option<Uuid>)> =
-            self.shared.iter().map(|query| (query, None)).collect();
-        for (site, own) in &self.owned {
-            if !host_mode || owner.is_none() || owner == Some(*site) {
-                beside.extend(own.iter().map(|query| (query, Some(*site))));
-            }
-        }
-        beside
-    }
+/// What a site with the gathers `own` is served beside `catalogue`, in the order
+/// of [`GatherAudiences::of`].
+pub fn served<'a>(catalogue: &'a [GatherQuery], own: &'a [GatherQuery]) -> Vec<&'a GatherQuery> {
+    let by_id = |mut queries: Vec<&'a GatherQuery>| {
+        queries.sort_by(|a, b| a.query_id.cmp(&b.query_id));
+        queries
+    };
+    let replaced: HashSet<&str> = own.iter().map(|query| query.query_id.as_str()).collect();
+    let mut all = by_id(own.iter().collect());
+    all.extend(by_id(
+        catalogue
+            .iter()
+            .filter(|query| !replaced.contains(query.query_id.as_str()))
+            .collect(),
+    ));
+    all
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn query(id: &str) -> GatherQuery {
+    fn query(id: &str, label: &str) -> GatherQuery {
         GatherQuery {
             query_id: id.to_string(),
-            label: id.to_string(),
-            description: None,
-            definition: Default::default(),
-            display: Default::default(),
-            plugin: "core".to_string(),
-            created: 0,
-            changed: 0,
+            label: label.to_string(),
+            ..Default::default()
         }
     }
 
-    fn ids(beside: &[(&GatherQuery, Option<Uuid>)]) -> Vec<String> {
-        let mut ids: Vec<String> = beside.iter().map(|(q, _)| q.query_id.clone()).collect();
-        ids.sort();
-        ids
-    }
-
-    fn audiences() -> (GatherAudiences, Uuid, Uuid) {
+    #[test]
+    fn a_site_is_served_its_own_first_and_no_other_sites() {
         let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let audiences = GatherAudiences::split([
-            (query("shared"), None),
-            (query("one_a"), Some(one)),
-            (query("one_b"), Some(one)),
-            (query("two_a"), Some(two)),
-        ]);
-        (audiences, one, two)
-    }
-
-    #[test]
-    fn a_sites_own_gather_meets_the_shared_gathers_and_its_sites_own() {
-        let (audiences, one, two) = audiences();
+        let audiences = GatherAudiences {
+            catalogue: vec![query("m", "shipped"), query("a", "shipped")],
+            sites: BTreeMap::from([
+                (one, vec![query("z", "one"), query("m", "one")]),
+                (two, vec![query("z", "two")]),
+            ]),
+        };
+        let names = |site: Uuid| -> Vec<(String, String)> {
+            audiences
+                .of(site)
+                .into_iter()
+                .map(|q| (q.query_id.clone(), q.label.clone()))
+                .collect()
+        };
+        let pair = |id: &str, label: &str| (id.to_string(), label.to_string());
         assert_eq!(
-            ids(&audiences.beside(Some(one), true)),
-            ["one_a", "one_b", "shared"]
+            names(one),
+            [pair("m", "one"), pair("z", "one"), pair("a", "shipped")]
         );
-        assert_eq!(ids(&audiences.beside(Some(two), true)), ["shared", "two_a"]);
-        // A site that owns nothing yet meets the shared gathers alone.
         assert_eq!(
-            ids(&audiences.beside(Some(Uuid::from_u128(3)), true)),
-            ["shared"]
+            names(two),
+            [pair("z", "two"), pair("a", "shipped"), pair("m", "shipped")]
         );
-    }
-
-    #[test]
-    fn a_shared_gather_meets_every_gather() {
-        let (audiences, _, two) = audiences();
-        let beside = audiences.beside(None, true);
-        assert_eq!(ids(&beside), ["one_a", "one_b", "shared", "two_a"]);
-        assert!(
-            beside
-                .iter()
-                .any(|(q, owner)| q.query_id == "two_a" && *owner == Some(two)),
-            "each gather keeps its owner"
-        );
-    }
-
-    #[test]
-    fn outside_host_mode_every_gather_meets_every_other() {
-        let (audiences, one, _) = audiences();
+        // A site that owns nothing is served the catalogue.
         assert_eq!(
-            ids(&audiences.beside(Some(one), false)),
-            ["one_a", "one_b", "shared", "two_a"]
+            names(Uuid::from_u128(3)),
+            [pair("a", "shipped"), pair("m", "shipped")]
         );
     }
 }

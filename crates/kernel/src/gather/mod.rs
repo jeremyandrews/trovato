@@ -24,6 +24,8 @@ pub mod page_size;
 mod paging;
 mod query_builder;
 pub mod ranked;
+mod registry;
+pub mod store;
 mod tag_cursor;
 pub mod term_taps;
 pub mod types;
@@ -42,8 +44,8 @@ pub use extension::{
 pub use facet::{FacetAccess, OptionValues};
 #[allow(unused_imports)]
 pub use gather_service::{
-    ExportPlan, ExportRefusal, ExportWindow, FeedPathRefusal, GatherConfig, GatherService,
-    MAX_ITEMS_PER_PAGE, PluginScope, VocabularyViewCheck,
+    AddressTaken, ExportPlan, ExportRefusal, ExportWindow, GatherConfig, GatherService,
+    MAX_ITEMS_PER_PAGE, PluginScope, Standing, VocabularyViewCheck,
 };
 #[allow(unused_imports)]
 pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler};

@@ -486,6 +486,10 @@ pub async fn resolve_tenant(
                 network_host,
             };
             request.extensions_mut().insert(context);
+            // A write that is one site's purges that site's responses alone.
+            crate::edge_cache::tags::record_tag(&crate::edge_cache::tags::of_site_tag(
+                scope.tenant,
+            ));
             return crate::tenant_scope::scope(scope, next.run(request)).await;
         }
     };
