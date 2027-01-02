@@ -1306,6 +1306,7 @@ async fn item_page(
         &canonical_path,
         query.comment.as_deref(),
         thread_place,
+        crate::services::privacy_notice::form_line(&context),
     ))
     .await;
     super::helpers::merge_page_assets(

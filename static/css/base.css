@@ -555,6 +555,30 @@ a {
     margin-inline-start: 0.5rem;
 }
 
+/* The site's privacy notice: its link in every page's footer (base.html),
+   and the line above the button of a form that collects personal data. */
+.privacy-notice {
+    box-sizing: border-box;
+    margin: 1rem auto 0;
+    padding-inline: 1.25rem;
+    padding-block-end: 1rem;
+    font-size: 0.875rem;
+    text-align: center;
+}
+
+.form-privacy {
+    margin-block: 1rem;
+    font-size: 0.875rem;
+}
+
+.privacy-notice a,
+.form-privacy a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    line-height: 1.5rem;
+    text-decoration: underline;
+}
+
 /* Pager — list-based variant used by gather templates */
 .pager__items {
     display: flex;

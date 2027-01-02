@@ -1068,8 +1068,25 @@ async fn render_register_form(
                 .await
                 .unwrap_or_default(),
         );
+    }
+    super::helpers::add_site_mail_notice(state, &mut context);
+    // Before the form, which says where the site's privacy notice is.
+    super::helpers::inject_site_context_for(
+        state,
+        session,
+        &viewer,
+        &mut context,
+        "/user/register",
+    )
+    .await;
+    if success.is_none() {
         let mut form =
             build_register_form(values, &super::helpers::password_minlength(state).await);
+        form = crate::services::privacy_notice::with_line(
+            form,
+            crate::services::privacy_notice::form_line(&context),
+            99,
+        );
         if super::external_login::prefill(session).await.is_some() {
             form.elements.remove("password");
             form.elements.remove("confirm_password");
@@ -1083,15 +1100,6 @@ async fn render_register_form(
             Err(refusal) => return refusal,
         }
     }
-    super::helpers::add_site_mail_notice(state, &mut context);
-    super::helpers::inject_site_context_for(
-        state,
-        session,
-        &viewer,
-        &mut context,
-        "/user/register",
-    )
-    .await;
 
     match state.theme().tera().render("user/register.html", &context) {
         Ok(html) => Html(html).into_response(),
