@@ -163,6 +163,35 @@ pub struct GroupService {
 /// tenant the event ran in (`None` outside a scope).
 pub type EventProbe = Arc<dyn Fn(&str, Option<Uuid>) + Send + Sync>;
 
+/// Tell every server, and what is kept outside them, that the rules of the group
+/// type `name` of one site changed, `items` being its groups and what is in them
+/// ([`crate::search::index_queue::group_type_items`]). After the commit, and after
+/// this server's own copy was read again.
+pub(crate) async fn announce_type(pool: &PgPool, name: &str, items: &[Uuid]) {
+    // The whole kind: a list of every site's rows on the main site depends on
+    // the types of each.
+    bump(CacheKind::GroupTypes);
+    // Any page may hold a menu, which shows the title of a page in a group or not.
+    crate::edge_cache::purge([
+        crate::edge_cache::tags::ITEMS,
+        crate::edge_cache::tags::SITE,
+    ]);
+    // The static search index is built as the anonymous visitor, and the
+    // change can show or hide the type's groups and content to them:
+    // queue those items, after the reload, so the drain renders them
+    // under the new rules.
+    let queued: Vec<crate::search::index_queue::Queued> = items
+        .iter()
+        .copied()
+        .map(crate::search::index_queue::Queued::upsert)
+        .collect();
+    for chunk in queued.chunks(crate::search::index_queue::MAX_ENQUEUE) {
+        if let Err(e) = crate::search::index_queue::enqueue(pool, chunk, "group_type").await {
+            tracing::warn!(error = %e, group_type = %name, "failed to queue a group type's items for the search index");
+        }
+    }
+}
+
 impl GroupService {
     /// A service over `items`, whose rule source it shares.
     pub fn new(
@@ -206,28 +235,7 @@ impl GroupService {
             tracing::warn!(error = %e, "failed to reload group types after a write");
             self.rules().clear();
         }
-        bump(CacheKind::GroupTypes);
-        // Any page may hold a menu, which shows the title of a page in a group or not.
-        crate::edge_cache::purge([
-            crate::edge_cache::tags::ITEMS,
-            crate::edge_cache::tags::SITE,
-        ]);
-        // The static search index is built as the anonymous visitor, and the
-        // change can show or hide the type's groups and content to them:
-        // queue those items, after the reload, so the drain renders them
-        // under the new rules.
-        let queued: Vec<crate::search::index_queue::Queued> = items
-            .iter()
-            .copied()
-            .map(crate::search::index_queue::Queued::upsert)
-            .collect();
-        for chunk in queued.chunks(crate::search::index_queue::MAX_ENQUEUE) {
-            if let Err(e) =
-                crate::search::index_queue::enqueue(&self.pool, chunk, "group_type").await
-            {
-                tracing::warn!(error = %e, group_type = %name, "failed to queue a group type's items for the search index");
-            }
-        }
+        announce_type(&self.pool, name, items).await;
     }
 
     // -----------------------------------------------------------------------

@@ -1188,14 +1188,19 @@ async fn adopt_group_type(
     };
     tx.commit().await?;
 
+    let items = crate::search::index_queue::group_type_items(pool, name, tenant)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to find a group type's items for the search index");
+            Vec::new()
+        });
+    crate::group::service::announce_type(pool, name, &items).await;
     use crate::cache::generation::{CacheKind, bump_tenant};
-    bump_tenant(CacheKind::GroupTypes, tenant);
     if !item_types.is_empty() {
         bump_tenant(CacheKind::ContentTypes, tenant);
         bump_tenant(CacheKind::Lenses, tenant);
         site_roles::roles_changed(tenant);
     }
-    crate::edge_cache::purge([crate::edge_cache::tags::of_site_tag(tenant)]);
     let audit = AuditTrail::offline(pool.clone()).await;
     for (item_type, drawn) in item_types {
         store::purge_lenses(tenant, &item_type, &drawn.lenses);

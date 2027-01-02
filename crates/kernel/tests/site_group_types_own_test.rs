@@ -930,18 +930,33 @@ fn adopting_a_group_type_copies_what_it_is_made_of() {
         }
         let (_, member_is) = person(&site, "member").await;
         let (_, manager_is) = person(&site, "manager").await;
-        group_on(&site, &name, &holds, &member_is, &manager_is).await;
+        let group = group_on(&site, &name, &holds, &member_is, &manager_is).await;
 
         let mut ours = club(&name, &holds);
         ours.label = "Ours".to_string();
         save(&site, &ours).await.unwrap();
         assert_eq!(adopt(false).await, site_templates::Adopted::Unchanged);
         assert_eq!(type_of(&site, &name).await, Some(ours));
+        // What the anonymous search index says of its groups follows the rules
+        // they have from now on.
+        sqlx::query("DELETE FROM search_index_queue WHERE item_id = $1")
+            .bind(group.id)
+            .execute(&app().db)
+            .await
+            .unwrap();
         assert!(matches!(
             adopt(true).await,
             site_templates::Adopted::Replaced { .. }
         ));
         assert_eq!(type_of(&site, &name).await, Some(club(&name, &holds)));
+        let queued: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM search_index_queue WHERE item_id = $1)",
+        )
+        .bind(group.id)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert!(queued, "the search index keeps the group as it was");
         // One whose groups hold what the template no longer does is refused.
         save(&main, &shut(&name)).await.unwrap();
         let refused =
