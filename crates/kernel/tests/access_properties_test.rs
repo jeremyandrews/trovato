@@ -154,6 +154,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
 fn stage() -> impl Strategy<Value = StageFacts> {
     prop_oneof![
         1 => Just(StageFacts::Missing),
+        1 => Just(StageFacts::OfAnotherSite),
         4 => prop_oneof![
             Just(StageVisibilityFact::Public),
             Just(StageVisibilityFact::Accessible),
@@ -808,7 +809,7 @@ proptest! {
         }
         f.plugins.push(PluginVerdict::GrantUnpublished);
         let d = decide_item_access(&f);
-        let closed = f.stage == StageFacts::Missing
+        let closed = f.stage.is_missing()
             || (is_internal(&f) && !f.viewer.authenticated);
         let expected = match f.item.original {
             Some(o) if !closed => {
@@ -869,7 +870,7 @@ proptest! {
         }
         f.plugins.push(PluginVerdict::GrantUnpublished);
         let d = decide_item_access(&f);
-        let closed = f.stage == StageFacts::Missing
+        let closed = f.stage.is_missing()
             || (is_internal(&f) && !f.viewer.authenticated);
         let person = own && f.viewer.authenticated && !f.viewer.background;
         let expected = !closed

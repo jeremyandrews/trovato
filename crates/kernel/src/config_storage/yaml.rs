@@ -1043,8 +1043,10 @@ async fn import_set(
         narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
     } else {
         leave_other_sites_tags(pool, &mut parsed, &mut result.warnings).await?;
+        leave_other_sites_stages(pool, &mut parsed, &mut result.warnings).await?;
         refuse_parents_of_other_sites(pool, &parsed, &mut failures).await?;
     }
+    refuse_stages_of_other_sites(pool, site, &mut parsed, &mut failures).await?;
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
         files = parsed_total,
@@ -1534,6 +1536,12 @@ async fn remap_ids(
     result: &mut ConfigOpResult,
     failures: &mut Vec<ConfigImportFailure>,
 ) -> Result<()> {
+    // A stage's own file says all its tag file does.
+    if let Some(tags) = parsed.get_mut(entity_types::TAG) {
+        let before = tags.len();
+        tags.retain(|pe| pe.entity.as_tag().is_none_or(|t| t.category_id != "stages"));
+        result.skipped += before - tags.len();
+    }
     let mut table = HashMap::new();
     for entity_type in REMAPPED_TYPES {
         let Some(entities) = parsed.get(*entity_type) else {
@@ -1557,6 +1565,18 @@ async fn remap_ids(
             }
         }
     }
+    let stages = stages_as_the_sites_own(pool, site, parsed).await?;
+    for pe in parsed.get(entity_types::STAGE).into_iter().flatten() {
+        if let ConfigEntity::Stage(stage) = &pe.entity
+            && stages.contains_key(&stage.id)
+        {
+            *result
+                .remapped
+                .entry(entity_types::STAGE.to_string())
+                .or_default() += 1;
+        }
+    }
+    table.extend(stages);
     if !table.is_empty() {
         for pe in parsed.values_mut().flatten() {
             if let Err(e) = rewrite_ids(pe, &table) {
@@ -1570,6 +1590,174 @@ async fn remap_ids(
         }
     }
     refuse_other_sites_items(storage, pool, site, parsed, failures).await?;
+    Ok(())
+}
+
+/// The stage a config entity is on, for the kinds that name one.
+fn stage_named_by(entity: &mut ConfigEntity) -> Option<&mut Uuid> {
+    match entity {
+        ConfigEntity::UrlAlias(alias) => Some(&mut alias.stage_id),
+        ConfigEntity::MenuLink(link) => Some(&mut link.stage_id),
+        ConfigEntity::Tile(tile) => Some(&mut tile.stage_id),
+        _ => None,
+    }
+}
+
+/// Which stage of `site` each stage a set holds or names is, where that is another id: the
+/// stage the site has of the file's name, or the copy it has of the one named (the
+/// upgrade's, or an earlier import's), or a new one of its own. Live is every site's, and a
+/// stage of the site's stays what it is.
+async fn stages_as_the_sites_own(
+    pool: &PgPool,
+    site: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+) -> Result<HashMap<Uuid, Uuid>> {
+    let mut names: HashMap<Uuid, Option<String>> = HashMap::new();
+    for pe in parsed.values_mut().flatten() {
+        if let ConfigEntity::Stage(stage) = &pe.entity {
+            names.insert(stage.id, Some(stage.machine_name.clone()));
+        } else if let Some(stage) = stage_named_by(&mut pe.entity) {
+            names.entry(*stage).or_default();
+        }
+    }
+    names.remove(&crate::models::stage::LIVE_STAGE_ID);
+    if names.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<Uuid> = names.keys().copied().collect();
+    let derived: Vec<Uuid> = ids
+        .iter()
+        .map(|id| Uuid::new_v5(&site, id.as_bytes()))
+        .collect();
+    // Who has each id, and what the site has for it.
+    let held: HashMap<Uuid, Uuid> =
+        sqlx::query_as("SELECT id, tenant_id FROM category_tag_rows WHERE id = ANY($1)")
+            .bind([ids.as_slice(), derived.as_slice()].concat())
+            .fetch_all(pool)
+            .await
+            .context("failed to read which sites hold the stages of the set")?
+            .into_iter()
+            .collect();
+    let own: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT tag_id, local_name::text, copied_from FROM site_stage WHERE tenant_id = $1",
+    )
+    .bind(site)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the site's stages")?;
+    let mut table = HashMap::new();
+    for (id, name) in names {
+        if held.get(&id) == Some(&site) {
+            continue;
+        }
+        let copy = Uuid::new_v5(&site, id.as_bytes());
+        let here = own
+            .iter()
+            .find(|(_, local, _)| name.as_ref() == Some(local))
+            .or_else(|| own.iter().find(|(tag, _, _)| *tag == copy))
+            .or_else(|| own.iter().find(|(_, _, from)| *from == Some(id)))
+            .map(|(tag, _, _)| *tag);
+        if let Some(here) = here {
+            table.insert(id, here);
+        } else if name.is_some() && held.contains_key(&id) {
+            table.insert(id, copy);
+        }
+    }
+    Ok(table)
+}
+
+/// Fail each file that puts a row in a stage of another site than the row's own, or, on a
+/// site's own import, in one that is neither stored nor in the set: the database refuses
+/// the row, with part of the set written.
+///
+/// A row is of the site the set is imported into, but one that is stored stays where it is:
+/// the main site's import may hold other sites' rows, as an export of every site's has them.
+/// Such a row in a stage of the main site's goes to the copy its site has of it.
+async fn refuse_stages_of_other_sites(
+    pool: &PgPool,
+    site: Option<Uuid>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let arriving: HashSet<Uuid> = parsed
+        .get(entity_types::STAGE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Stage(stage) => Some(stage.id),
+            _ => None,
+        })
+        .collect();
+    let mut named: Vec<(&str, Uuid, &mut Uuid)> = Vec::new();
+    for pe in parsed.values_mut().flatten() {
+        let row = match &pe.entity {
+            ConfigEntity::UrlAlias(alias) => alias.id,
+            ConfigEntity::MenuLink(link) => link.id,
+            ConfigEntity::Tile(tile) => tile.id,
+            _ => continue,
+        };
+        if let Some(stage) = stage_named_by(&mut pe.entity)
+            && *stage != crate::models::stage::LIVE_STAGE_ID
+        {
+            named.push((&pe.filename, row, stage));
+        }
+    }
+    if named.is_empty() {
+        return Ok(());
+    }
+    let into = site.unwrap_or(DEFAULT_TENANT_ID);
+    let rows: Vec<Uuid> = named.iter().map(|(_, row, _)| *row).collect();
+    let site_of: HashMap<Uuid, Uuid> = sqlx::query_as(
+        "SELECT id, tenant_id FROM url_alias WHERE id = ANY($1) \
+         UNION ALL SELECT id, tenant_id FROM item WHERE id = ANY($1)",
+    )
+    .bind(&rows)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites the rows of the set are of")?
+    .into_iter()
+    .collect();
+    let ids: Vec<Uuid> = named.iter().map(|(_, _, stage)| **stage).collect();
+    let copies: HashMap<(Uuid, Uuid), Uuid> = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+        "SELECT tenant_id, copied_from, tag_id FROM site_stage WHERE copied_from = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    .context("failed to read the sites' copies of the stages the set names")?
+    .into_iter()
+    .map(|(site, from, copy)| ((site, from), copy))
+    .collect();
+    let held: HashMap<Uuid, Uuid> =
+        sqlx::query_as("SELECT id, tenant_id FROM category_tag_rows WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+            .context("failed to read which sites hold the stages the set names")?
+            .into_iter()
+            .collect();
+    for (filename, row, named) in named {
+        let stage = *named;
+        let of = site_of.get(&row).copied().unwrap_or(into);
+        let open = match held.get(&stage) {
+            Some(holder) if *holder == of => true,
+            _ if of != into => match copies.get(&(of, stage)) {
+                Some(copy) => {
+                    *named = *copy;
+                    true
+                }
+                None => false,
+            },
+            Some(_) => false,
+            None => site.is_none() || arriving.contains(&stage),
+        };
+        if !open {
+            failures.push(ConfigImportFailure {
+                filename: filename.to_string(),
+                error: format!("it is in the stage {stage}, which the site does not have"),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1771,6 +1959,9 @@ fn rewrite_ids(
     for parent in &mut pe.tag_parents {
         swap_id(parent, table);
     }
+    if let Some(stage) = stage_named_by(&mut pe.entity) {
+        swap_id(stage, table);
+    }
     // A tag's added fields name items and files as an item's fields do.
     for value in pe
         .tag_fields
@@ -1803,6 +1994,7 @@ fn rewrite_ids(
             rewrite_json(&mut t.visibility, table)?;
         }
         ConfigEntity::Tag(t) => swap_id(&mut t.id, table),
+        ConfigEntity::Stage(s) => swap_id(&mut s.id, table),
         ConfigEntity::File(f) => swap_id(&mut f.id, table),
         ConfigEntity::Variable { value, .. } => rewrite_json(value, table)?,
         ConfigEntity::PluginRow(row) => {
@@ -1863,6 +2055,7 @@ async fn narrow_to_site(
             .filter(|shape| !shape.columns.iter().any(|c| c == "tenant_id"))
             .map(|_| "this plugin table names no site, so its rows are the network's");
         let mut kept = Vec::new();
+        let mut lives = Vec::new();
         for mut pe in std::mem::take(entities) {
             let reason = type_reason.map(str::to_string).or(match &pe.entity {
                 ConfigEntity::Variable { key, .. } => super::site::variable_not_per_site(
@@ -1886,13 +2079,31 @@ async fn narrow_to_site(
                 let stored = storage.load(entity_type, &category.id).await?;
                 if !same_as_stored(pool, stored.as_ref(), &pe).await? {
                     result.warnings.push(format!(
-                        "skipped {}: the category 'stages' holds the workflow stages, which \
-                         are the main site's",
+                        "skipped {}: the category 'stages' holds the workflow stages and stays \
+                         as the site has it",
                         pe.filename
                     ));
                     result.skipped += 1;
                     continue;
                 }
+            }
+            // Live is every site's: of its file a site takes whether its new content
+            // lands there, and nothing else.
+            if let ConfigEntity::Stage(stage) = &mut pe.entity
+                && stage.id == crate::models::stage::LIVE_STAGE_ID
+            {
+                let live = Stage::find_by_id(pool, stage.id).await?;
+                match live {
+                    Some(live) if stage.is_default && !live.is_default => {
+                        *stage = Stage {
+                            is_default: true,
+                            ..live
+                        };
+                        lives.push(pe);
+                    }
+                    _ => result.skipped += 1,
+                }
+                continue;
             }
             if let (ConfigEntity::PluginRow(row), Some(shape)) = (&mut pe.entity, &shape) {
                 row.row
@@ -1927,7 +2138,7 @@ async fn narrow_to_site(
                     ));
                 } else if held.network.contains(&id) {
                     // What every site inherits, as the file says it (a built
-                    // in text format, a `stages` tag): the site has it.
+                    // in text format): the site has it.
                     result.warnings.push(format!(
                         "skipped {}: the network holds it as the file says, and the site \
                          inherits it",
@@ -1974,6 +2185,7 @@ async fn narrow_to_site(
                 }
             }
         }
+        kept.extend(lives);
         *entities = kept;
     }
     Ok(())
@@ -2166,10 +2378,12 @@ async fn site_rows(
     {
         return Ok(Vec::new());
     }
-    // The category of the workflow stages is no site's to change.
+    // The category of the workflow stages is no site's to change, and a stage's own file
+    // says all its tag would.
     let entities: Vec<ConfigEntity> = entities
         .into_iter()
         .filter(|entity| entity.as_category().is_none_or(|c| c.id != "stages"))
+        .filter(|entity| entity.as_tag().is_none_or(|t| t.category_id != "stages"))
         .collect();
     // A site's variables are read from its own settings already.
     if entity_type == entity_types::VARIABLE {
@@ -2302,6 +2516,40 @@ async fn leave_other_sites_tags(
              files, import a folder that holds only that site's own files into the site"
         ));
     }
+    Ok(())
+}
+
+/// Take the stages of another site than the main one out of a set imported without
+/// `--site`, with a warning for each: a stage never moves to another site.
+async fn leave_other_sites_stages(
+    pool: &PgPool,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let Some(stages) = parsed.get_mut(entity_types::STAGE) else {
+        return Ok(());
+    };
+    let ids: Vec<String> = stages.iter().map(|pe| pe.entity.id()).collect();
+    let elsewhere: HashSet<String> = sqlx::query_scalar(
+        "SELECT id::text FROM category_tag WHERE id::text = ANY($1) AND tenant_id <> $2",
+    )
+    .bind(&ids)
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which sites have the stages of the set")?
+    .into_iter()
+    .collect();
+    stages.retain(|pe| {
+        let left = elsewhere.contains(&pe.entity.id());
+        if left {
+            warnings.push(format!(
+                "left out {}: the stage is another site's, and stays as it is there",
+                pe.filename
+            ));
+        }
+        !left
+    });
     Ok(())
 }
 

@@ -420,6 +420,7 @@ fn stage() -> impl Strategy<Value = StageFacts> {
     ];
     prop_oneof![
         1 => Just(StageFacts::Missing),
+        1 => Just(StageFacts::OfAnotherSite),
         12 => (prop::sample::select(vec!["live", "draft", "review"]), visibility).prop_map(
             |(name, visibility)| StageFacts::Found {
                 machine_name: name.to_string(),

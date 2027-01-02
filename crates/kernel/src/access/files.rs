@@ -50,7 +50,7 @@ use super::sql::{content_rule, fast_path_on, live_stage};
 use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE, listable_predicate_on};
 use crate::group::GroupPredicate;
 
-/// The row aliased `alias` is on Live, or on a stage that exists and, when
+/// The row aliased `alias` is on Live, or on a stage that exists on its own site and, when
 /// `open_to_all`, is not an Internal one: the item check's stage step, with
 /// the stage read in the statement. A visibility the kernel does not know is
 /// Internal, as [`crate::models::stage::StageVisibility`] reads it.
@@ -63,7 +63,7 @@ fn on_a_stage(alias: &str, open_to_all: bool) -> String {
     format!(
         "({alias}.stage_id = {live} OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
-         WHERE sc.tag_id = {alias}.stage_id{visible}))",
+         WHERE sc.tag_id = {alias}.stage_id AND ct.tenant_id = {alias}.tenant_id{visible}))",
         live = live_stage(),
     )
 }
@@ -294,7 +294,7 @@ fn other_holders(file: &str, reading: Reading) -> String {
 /// compile the statement (PostgreSQL's JIT) on every request.
 pub(crate) fn held_by_others(file: &str, reading: Reading) -> String {
     format!(
-        "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id {})",
+        "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id, h.tenant_id {})",
         other_holders(file, reading)
     )
 }
@@ -419,7 +419,7 @@ fn undecided_sql(
     format!(
         "SELECT o.* FROM ({of_owner}) o WHERE {owner_shown} \
          UNION ALL \
-         SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
+         SELECT s.* FROM (SELECT h.id, h.stage_id, h.tenant_id {holders} AND NOT f.open) h \
          JOIN LATERAL ({of_holder}) s ON {holder_shown}",
         of_owner = through("f.media_id"),
         of_holder = through("h.id"),

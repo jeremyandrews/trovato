@@ -241,6 +241,15 @@ impl Site {
         name
     }
 
+    /// A stage of the site's own.
+    pub async fn stage(&self, prefix: &str) -> Uuid {
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            common::create_test_stage(app(), prefix),
+        )
+        .await
+    }
+
     /// Put a link on a stage, as a stage's own link is.
     pub async fn to_stage(&self, id: Uuid, stage: Uuid) {
         sqlx::query("UPDATE item SET stage_id = $2 WHERE id = $1")

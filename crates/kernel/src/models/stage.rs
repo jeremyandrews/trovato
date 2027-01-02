@@ -1,7 +1,9 @@
 //! Stage model and CRUD operations.
 //!
 //! Stages represent publishing workflow states, stored as category tags
-//! in the `category_tag` table with stage-specific metadata in `stage_config`.
+//! in the `category_tag` table with stage-specific metadata in `stage_config`. Live is one stage
+//! for every site; any other is the stage of one site, which its tag names. A stage of another
+//! site than the main one has its name and its default mark in `site_stage`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump};
+use crate::gather::category_service::bump_site;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::routes::helpers::is_valid_machine_name;
+use crate::tenant_scope::write_tenant;
 
 /// Deterministic UUID for the "live" stage tag, matching the migration seed.
 ///
@@ -22,6 +27,10 @@ use crate::routes::helpers::is_valid_machine_name;
 pub const LIVE_STAGE_ID: Uuid = Uuid::from_bytes([
     0x01, 0x93, 0xa5, 0xa0, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ]);
+
+/// The machine name of Live, which no stage of a site may have: the access rules know Live
+/// by it.
+const LIVE_NAME: &str = "live";
 
 /// Stage visibility level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,14 +108,19 @@ pub struct Stage {
     /// Optional description (category_tag.description).
     pub description: Option<String>,
 
-    /// Machine-readable identifier (stage_config.machine_name).
+    /// Machine-readable identifier, unique on its site.
     pub machine_name: String,
 
     /// Visibility level (stage_config.visibility).
     pub visibility: StageVisibility,
 
-    /// Whether this is the default stage for new content (stage_config.is_default).
+    /// Whether new content of the site in scope lands here when nothing names a stage.
     pub is_default: bool,
+
+    /// Whether the upgrade that gave each site its own stages copied this one from a stage
+    /// every site had.
+    #[serde(skip)]
+    pub copied: bool,
 
     /// Sort weight (category_tag.weight).
     pub weight: i16,
@@ -129,6 +143,7 @@ struct StageRow {
     machine_name: String,
     visibility: String,
     is_default: bool,
+    copied: bool,
     weight: i16,
     created: i64,
     changed: i64,
@@ -143,6 +158,7 @@ impl From<StageRow> for Stage {
             machine_name: row.machine_name,
             visibility: StageVisibility::from(row.visibility.as_str()),
             is_default: row.is_default,
+            copied: row.copied,
             weight: row.weight,
             created: row.created,
             changed: row.changed,
@@ -240,11 +256,91 @@ pub struct UpdateStage {
     pub weight: Option<i16>,
 }
 
+/// A stage's columns as its site reads them: its own name (`site_stage.local_name`, never
+/// the generated one `stage_config` keeps) and whether new content of the site lands on
+/// it. `$1` is the site. Live is every site's. Ends in a condition to add to.
+macro_rules! stage_of_site {
+    ($more:literal) => {
+        concat!(
+            "SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
+             COALESCE(s.local_name, sc.machine_name)::text AS machine_name, sc.visibility, \
+             ct.id = default_stage_of($1) AS is_default, s.copied_from IS NOT NULL AS copied \
+             FROM category_tag ct JOIN stage_config sc ON sc.tag_id = ct.id \
+             LEFT JOIN site_stage s ON s.tag_id = ct.id \
+             WHERE ct.category_id = 'stages' \
+               AND (ct.tenant_id = $1 OR ct.id = '0193a5a0-0000-7000-8000-000000000001')",
+            $more
+        )
+    };
+}
+
+/// What a change of a stage is refused for, in words for the person who asked.
+#[derive(Debug, thiserror::Error)]
+pub enum StageRefused {
+    /// Live belongs to every site, so only the main site changes it.
+    #[error(
+        "Live is shared by every site, so only the main site changes it. A site can make it \
+         its default."
+    )]
+    LiveIsShared,
+    /// Live is the one public stage.
+    #[error("only Live is public: choose internal or accessible")]
+    OnlyLiveIsPublic,
+    /// `live` names Live alone.
+    #[error("the name \"live\" is the Live stage's: choose another")]
+    NamedLive,
+}
+
+/// The name `stage_config` keeps for a stage: the main site's own, and for another site's
+/// one made from its id, since that column is unique over the install and the release
+/// before sites had stages reads it. Nothing shows it.
+fn stored_name(site: Uuid, id: Uuid, machine_name: &str) -> String {
+    if site == DEFAULT_TENANT_ID {
+        machine_name.to_string()
+    } else {
+        format!("s_{}", id.simple())
+    }
+}
+
+/// Take the default mark off whichever stage of `site` has it, before another takes it:
+/// one stage a site, which two partial unique indexes hold.
+async fn clear_default(conn: &mut sqlx::PgConnection, site: Uuid) -> Result<()> {
+    if site == DEFAULT_TENANT_ID {
+        sqlx::query("UPDATE stage_config SET is_default = false WHERE is_default")
+            .execute(conn)
+            .await
+    } else {
+        sqlx::query("UPDATE site_stage SET is_default = false WHERE is_default AND tenant_id = $1")
+            .bind(site)
+            .execute(conn)
+            .await
+    }
+    .context("failed to clear the previous default stage")?;
+    Ok(())
+}
+
+/// A machine name a stage of `site` may have.
+fn check_name(site: Uuid, machine_name: &str) -> Result<()> {
+    if !is_valid_machine_name(machine_name) {
+        anyhow::bail!(
+            "invalid machine_name {machine_name:?}: must be lowercase alphanumeric with \
+             underscores, starting with a letter"
+        );
+    }
+    if site != DEFAULT_TENANT_ID && machine_name == LIVE_NAME {
+        return Err(StageRefused::NamedLive.into());
+    }
+    Ok(())
+}
+
+/// The stages of items, by the item's id and its stage's: see [`Stage::of_items`].
+pub type StagesOfItems = std::collections::HashMap<(Uuid, Uuid), (Stage, bool)>;
+
 impl Stage {
-    /// Create a new stage (inserts into both `category_tag` and `stage_config`).
+    /// Create a new stage of the site in scope.
     ///
     /// Validates `machine_name` (lowercase alphanumeric + underscores, starts with letter)
-    /// and `visibility` (must be "internal", "public", or "accessible").
+    /// and `visibility` ("internal" or "accessible": Live is the one public stage).
     pub async fn create(pool: &PgPool, input: CreateStage) -> Result<Self> {
         Self::create_with_id(pool, Uuid::now_v7(), input).await
     }
@@ -257,63 +353,88 @@ impl Stage {
     /// try to create it again, colliding on `machine_name`), and make export not
     /// round-trip.
     pub async fn create_with_id(pool: &PgPool, id: Uuid, input: CreateStage) -> Result<Self> {
-        // Stages are the network's workflow, shared by every site: written on
-        // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
-        // Validate machine_name format
-        if !is_valid_machine_name(&input.machine_name) {
-            anyhow::bail!(
-                "invalid machine_name {:?}: must be lowercase alphanumeric with underscores, starting with a letter",
-                input.machine_name
-            );
-        }
+        let site = write_tenant();
+        check_name(site, &input.machine_name)?;
 
         let now = chrono::Utc::now().timestamp();
-        let visibility_str = input.visibility.unwrap_or_else(|| "internal".to_string());
-        // Validate visibility — reject unknown values rather than silently defaulting
-        let _visibility: StageVisibility = visibility_str
+        // Reject an unknown visibility rather than silently defaulting.
+        let visibility: StageVisibility = input
+            .visibility
+            .as_deref()
+            .unwrap_or("internal")
             .parse()
             .context("invalid visibility for new stage")?;
+        if visibility == StageVisibility::Public && id != LIVE_STAGE_ID {
+            return Err(StageRefused::OnlyLiveIsPublic.into());
+        }
         let is_default = input.is_default.unwrap_or(false);
         let weight = input.weight.unwrap_or(0);
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
+        // A site has its `stages` category from its making; one that lost it gets it back.
+        if site != DEFAULT_TENANT_ID {
+            sqlx::query(
+                "INSERT INTO category (tenant_id, id, label, description, hierarchy, weight, \
+                                       tag_type) \
+                 SELECT $1, id, label, description, hierarchy, weight, tag_type FROM category \
+                 WHERE tenant_id = $2 AND id = 'stages' ON CONFLICT DO NOTHING",
+            )
+            .bind(site)
+            .bind(DEFAULT_TENANT_ID)
+            .execute(&mut *tx)
+            .await
+            .context("failed to give the site its stages category")?;
+        }
+
         sqlx::query(
-            r#"
-            INSERT INTO category_tag (id, category_id, label, description, weight, created, changed)
-            VALUES ($1, 'stages', $2, $3, $4, $5, $6)
-            "#,
+            "INSERT INTO category_tag (id, category_id, label, description, weight, created, \
+                                       changed, tenant_id) \
+             VALUES ($1, 'stages', $2, $3, $4, $5, $5, $6)",
         )
         .bind(id)
         .bind(&input.label)
         .bind(&input.description)
         .bind(weight)
         .bind(now)
-        .bind(now)
+        .bind(site)
         .execute(&mut *tx)
         .await
         .context("failed to insert stage tag")?;
 
+        if is_default {
+            clear_default(&mut tx, site).await?;
+        }
+
         sqlx::query(
-            r#"
-            INSERT INTO stage_config (tag_id, machine_name, visibility, is_default)
-            VALUES ($1, $2, $3, $4)
-            "#,
+            "INSERT INTO stage_config (tag_id, machine_name, visibility, is_default) \
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(id)
-        .bind(&input.machine_name)
-        .bind(&visibility_str)
-        .bind(is_default)
+        .bind(stored_name(site, id, &input.machine_name))
+        .bind(visibility.as_str())
+        .bind(is_default && site == DEFAULT_TENANT_ID)
         .execute(&mut *tx)
         .await
         .context("failed to insert stage config")?;
 
+        if site != DEFAULT_TENANT_ID {
+            sqlx::query(
+                "INSERT INTO site_stage (tag_id, tenant_id, local_name, is_default) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(site)
+            .bind(&input.machine_name)
+            .bind(is_default)
+            .execute(&mut *tx)
+            .await
+            .context("failed to insert the site's stage")?;
+        }
+
         tx.commit().await.context("failed to commit transaction")?;
-        // A stage is a tag in the `stages` category.
-        bump(CacheKind::Categories);
+        // A stage is a tag in the site's `stages` category.
+        bump_site();
         crate::gather::term_taps::inserted_id(pool, id).await;
 
         Self::find_by_id(pool, id)
@@ -321,36 +442,78 @@ impl Stage {
             .ok_or_else(|| anyhow::anyhow!("failed to fetch created stage"))
     }
 
-    /// Find a stage by UUID.
+    /// The stage of the site in scope, or Live, with this UUID. Another site's is none.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let row = sqlx::query_as::<_, StageRow>(
-            r#"
-            SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed,
-                   sc.machine_name, sc.visibility, sc.is_default
-            FROM category_tag ct
-            JOIN stage_config sc ON ct.id = sc.tag_id
-            WHERE ct.category_id = 'stages' AND ct.id = $1
-            "#,
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to fetch stage by id")?;
+        let row = sqlx::query_as::<_, StageRow>(stage_of_site!(" AND ct.id = $2"))
+            .bind(write_tenant())
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to fetch stage by id")?;
 
         Ok(row.map(Stage::from))
     }
 
-    /// Find a stage by machine name.
-    pub async fn find_by_machine_name(pool: &PgPool, machine_name: &str) -> Result<Option<Self>> {
-        let row = sqlx::query_as::<_, StageRow>(
-            r#"
-            SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed,
-                   sc.machine_name, sc.visibility, sc.is_default
-            FROM category_tag ct
-            JOIN stage_config sc ON ct.id = sc.tag_id
-            WHERE ct.category_id = 'stages' AND sc.machine_name = $1
-            "#,
+    /// The stage `stage` for the stored item `item`, and whether it is one the item may be
+    /// on: Live, or a stage of the item's own site. The item's site is asked and not the
+    /// one in scope, since work outside a request reads every site's items; an item that is
+    /// not stored is the site's in scope.
+    pub async fn of_item(pool: &PgPool, stage: Uuid, item: Uuid) -> Result<Option<(Self, bool)>> {
+        Ok(Self::of_items(pool, &[(item, stage)])
+            .await?
+            .remove(&(item, stage)))
+    }
+
+    /// [`Self::of_item`] for each of `items` (an item's id and its stage's) in one
+    /// statement, without those whose stage does not exist.
+    pub async fn of_items(pool: &PgPool, items: &[(Uuid, Uuid)]) -> Result<StagesOfItems> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            item: Uuid,
+            #[sqlx(flatten)]
+            stage: StageRow,
+            own: bool,
+        }
+        let (ids, stages): (Vec<Uuid>, Vec<Uuid>) = items.iter().copied().unzip();
+        let rows = sqlx::query_as::<_, Row>(
+            "WITH here AS MATERIALIZED \
+                 (SELECT a.item, a.stage, COALESCE(i.tenant_id, $1) AS site \
+                  FROM UNNEST($2::uuid[], $3::uuid[]) AS a(item, stage) \
+                  LEFT JOIN item i ON i.id = a.item) \
+             SELECT here.item, \
+             ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
+             COALESCE(s.local_name, sc.machine_name)::text AS machine_name, sc.visibility, \
+             ct.id = default_stage_of(here.site) AS is_default, \
+             s.copied_from IS NOT NULL AS copied, \
+             stage_is_open_to(ct.id, here.site) AS own \
+             FROM here JOIN category_tag ct ON ct.id = here.stage \
+             JOIN stage_config sc ON sc.tag_id = ct.id \
+             LEFT JOIN site_stage s ON s.tag_id = ct.id \
+             WHERE ct.category_id = 'stages'",
         )
+        .bind(write_tenant())
+        .bind(ids)
+        .bind(stages)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch items' stages")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let stage = Stage::from(row.stage);
+                ((row.item, stage.id), (stage, row.own))
+            })
+            .collect())
+    }
+
+    /// The stage of the site in scope, or Live, with this machine name: the name the site
+    /// gave it.
+    pub async fn find_by_machine_name(pool: &PgPool, machine_name: &str) -> Result<Option<Self>> {
+        let row = sqlx::query_as::<_, StageRow>(stage_of_site!(
+            " AND COALESCE(s.local_name, sc.machine_name) = $2"
+        ))
+        .bind(write_tenant())
         .bind(machine_name)
         .fetch_optional(pool)
         .await
@@ -359,126 +522,58 @@ impl Stage {
         Ok(row.map(Stage::from))
     }
 
-    /// List all stages ordered by weight.
+    /// Which stages the site in scope has, by weight: Live and its own. What every screen,
+    /// tool, rule and import asks.
     pub async fn list_all(db: impl sqlx::PgExecutor<'_>) -> Result<Vec<Self>> {
-        let rows = sqlx::query_as::<_, StageRow>(
-            r#"
-            SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed,
-                   sc.machine_name, sc.visibility, sc.is_default
-            FROM category_tag ct
-            JOIN stage_config sc ON ct.id = sc.tag_id
-            WHERE ct.category_id = 'stages'
-            ORDER BY ct.weight ASC, ct.label ASC
-            "#,
-        )
-        .fetch_all(db)
-        .await
-        .context("failed to list stages")?;
+        let rows =
+            sqlx::query_as::<_, StageRow>(stage_of_site!(" ORDER BY ct.weight ASC, ct.label ASC"))
+                .bind(write_tenant())
+                .fetch_all(db)
+                .await
+                .context("failed to list stages")?;
 
         Ok(rows.into_iter().map(Stage::from).collect())
     }
 
-    /// Update a stage's label.
-    pub async fn update_label(pool: &PgPool, id: Uuid, label: &str) -> Result<bool> {
-        // Stages are the network's workflow, shared by every site: written on
-        // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
-        let now = chrono::Utc::now().timestamp();
-
-        let result = sqlx::query(
-            "UPDATE category_tag SET label = $1, changed = $2 WHERE id = $3 AND category_id = 'stages'",
-        )
-        .bind(label)
-        .bind(now)
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to update stage label")?;
-        bump(CacheKind::Categories);
-        if result.rows_affected() > 0 {
-            crate::gather::term_taps::updated_id(pool, id).await;
-        }
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Update a stage's visibility.
-    ///
-    /// Validates that `visibility` is one of "internal", "public", or "accessible".
-    pub async fn update_visibility(pool: &PgPool, id: Uuid, visibility: &str) -> Result<bool> {
-        // Stages are the network's workflow, shared by every site: written on
-        // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
-        // Validate visibility before writing to DB
-        let _: StageVisibility = visibility
-            .parse()
-            .context("invalid visibility for stage update")?;
-
-        let result = sqlx::query("UPDATE stage_config SET visibility = $1 WHERE tag_id = $2")
-            .bind(visibility)
-            .bind(id)
-            .execute(pool)
+    /// Where new content of the site in scope lands when nothing names a stage: its
+    /// default, or Live. A statement that stores an item asks the same database function
+    /// itself, `default_stage_of`.
+    pub async fn default_of_site(db: impl sqlx::PgExecutor<'_>) -> Result<Uuid> {
+        sqlx::query_scalar("SELECT default_stage_of($1)")
+            .bind(write_tenant())
+            .fetch_one(db)
             .await
-            .context("failed to update stage visibility")?;
-
-        if result.rows_affected() > 0 {
-            let now = chrono::Utc::now().timestamp();
-            sqlx::query("UPDATE category_tag SET changed = $1 WHERE id = $2")
-                .bind(now)
-                .bind(id)
-                .execute(pool)
-                .await
-                .context("failed to update stage changed timestamp")?;
-            bump(CacheKind::Categories);
-        }
-
-        Ok(result.rows_affected() > 0)
+            .context("failed to read the default stage")
     }
 
-    /// Apply an update across both of a stage's tables.
+    /// Apply an update to a stage of the site in scope.
     ///
     /// One transaction, because a stage is two rows and a half-applied edit is a
     /// stage whose label and visibility disagree about which stage it is.
     ///
-    /// Three rules the form does not get to bypass, enforced here so the CLI and
+    /// Four rules the form does not get to bypass, enforced here so the CLI and
     /// any future caller get them too:
     ///
-    /// - **The Live stage stays public.** `stage_config` has a partial unique index
-    ///   on `visibility = 'public'`, so exactly one stage can be public, and the
-    ///   render layer resolves published content through it. Demoting it would take
-    ///   the site's published content off the site.
-    /// - **Exactly one default.** Setting `is_default` clears it everywhere else in
-    ///   the same transaction, which is also what the partial unique index on
-    ///   `is_default = true` requires. Clearing the last one is refused: new
-    ///   content has to land somewhere.
+    /// - **The Live stage stays public, and is the only public one.** `stage_config` has a
+    ///   partial unique index on `visibility = 'public'`, and the render layer resolves
+    ///   published content through it. Demoting it would take every site's published
+    ///   content off the site.
+    /// - **Live is every site's.** Another site than the main one can make it its own
+    ///   default and change nothing of it.
+    /// - **Exactly one default a site.** Setting `is_default` clears it on the site's other
+    ///   stages in the same transaction, which is also what the partial unique indexes
+    ///   require. Clearing the last one is refused: new content has to land somewhere.
     /// - **A machine name is a machine name.** Same rule as creation.
     ///
     /// # Errors
     ///
     /// Returns an error when a rule above is broken or the write fails. Returns
-    /// `Ok(None)` when no such stage exists.
+    /// `Ok(None)` when the site has no such stage.
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateStage) -> Result<Option<Self>> {
-        // Stages are the network's workflow, shared by every site: written on
-        // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
+        let site = write_tenant();
         let Some(existing) = Self::find_by_id(pool, id).await? else {
             return Ok(None);
         };
-
-        if let Some(machine_name) = input.machine_name.as_deref()
-            && !is_valid_machine_name(machine_name)
-        {
-            anyhow::bail!(
-                "invalid machine_name {machine_name:?}: must be lowercase alphanumeric with \
-                 underscores, starting with a letter"
-            );
-        }
 
         let visibility = match input.visibility.as_deref() {
             Some(raw) => {
@@ -488,6 +583,9 @@ impl Stage {
                     anyhow::bail!(
                         "the live stage must stay public: published content is resolved through it"
                     );
+                }
+                if id != LIVE_STAGE_ID && parsed == StageVisibility::Public {
+                    return Err(StageRefused::OnlyLiveIsPublic.into());
                 }
                 parsed
             }
@@ -502,34 +600,57 @@ impl Stage {
             );
         }
 
-        let label = input.label.unwrap_or(existing.label);
-        let machine_name = input.machine_name.unwrap_or(existing.machine_name);
-        let description = input.description.unwrap_or(existing.description);
+        let label = input.label.unwrap_or_else(|| existing.label.clone());
+        let machine_name = input
+            .machine_name
+            .unwrap_or_else(|| existing.machine_name.clone());
+        let description = input
+            .description
+            .unwrap_or_else(|| existing.description.clone());
         let weight = input.weight.unwrap_or(existing.weight);
         let now = chrono::Utc::now().timestamp();
+
+        if site != DEFAULT_TENANT_ID && id == LIVE_STAGE_ID {
+            if label != existing.label
+                || machine_name != existing.machine_name
+                || description.as_deref().unwrap_or_default()
+                    != existing.description.as_deref().unwrap_or_default()
+                || weight != existing.weight
+            {
+                return Err(StageRefused::LiveIsShared.into());
+            }
+            // Live is the default of a site none of whose stages is marked.
+            if is_default && !existing.is_default {
+                let mut conn = pool
+                    .acquire()
+                    .await
+                    .context("failed to reach the database")?;
+                clear_default(&mut conn, site).await?;
+                bump_site();
+            }
+            return Self::find_by_id(pool, id).await;
+        }
+        check_name(site, &machine_name)?;
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         // Clear any other default first: the partial unique index would otherwise
         // reject the write, and "there is exactly one default" is the invariant
         // this is maintaining rather than a side effect.
-        if is_default {
-            sqlx::query("UPDATE stage_config SET is_default = false WHERE tag_id <> $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to clear the previous default stage")?;
+        if is_default && !existing.is_default {
+            clear_default(&mut tx, site).await?;
         }
 
         sqlx::query(
             "UPDATE category_tag SET label = $1, description = $2, weight = $3, changed = $4 \
-             WHERE id = $5 AND category_id = 'stages'",
+             WHERE id = $5 AND category_id = 'stages' AND tenant_id = $6",
         )
         .bind(&label)
         .bind(&description)
         .bind(weight)
         .bind(now)
         .bind(id)
+        .bind(site)
         .execute(&mut *tx)
         .await
         .context("failed to update stage tag")?;
@@ -538,16 +659,31 @@ impl Stage {
             "UPDATE stage_config SET machine_name = $1, visibility = $2, is_default = $3 \
              WHERE tag_id = $4",
         )
-        .bind(&machine_name)
+        .bind(stored_name(site, id, &machine_name))
         .bind(visibility.as_str())
-        .bind(is_default)
+        .bind(is_default && site == DEFAULT_TENANT_ID)
         .bind(id)
         .execute(&mut *tx)
         .await
         .context("failed to update stage config")?;
 
+        if site != DEFAULT_TENANT_ID {
+            sqlx::query("UPDATE site_stage SET local_name = $2, is_default = $3 WHERE tag_id = $1")
+                .bind(id)
+                .bind(&machine_name)
+                .bind(is_default)
+                .execute(&mut *tx)
+                .await
+                .context("failed to update the site's stage")?;
+        }
+
         tx.commit().await.context("failed to commit transaction")?;
-        bump(CacheKind::Categories);
+        if id == LIVE_STAGE_ID {
+            // Every site's.
+            bump(CacheKind::Categories);
+        } else {
+            bump_site();
+        }
         crate::gather::term_taps::updated_id(pool, id).await;
 
         Self::find_by_id(pool, id).await
@@ -561,15 +697,18 @@ impl Stage {
     /// Pending revisions are counted too: their pointers are `RESTRICT` like
     /// the rest, and a stage holding one keeps unpublished edits that a
     /// delete must not drop. A translation is on a stage only beside its
-    /// original, which is counted.
+    /// original, which is counted. Live holds every site's content: what is counted there
+    /// is the site in scope's own.
     pub async fn reference_counts(pool: &PgPool, id: Uuid) -> Result<StageReferences> {
-        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind NOT IN (6, 7, 8)), \
-                    (SELECT COUNT(*) FROM url_alias WHERE stage_id = $1), \
-                    (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind = 7), \
-                    (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind = 6), \
-                    (SELECT COUNT(*) FROM stage_item_revision WHERE stage_id = $1)",
-        )
+        let of_site = crate::tenant_scope::sql_filter("tenant_id");
+        // The only text spliced is the scope's own site id.
+        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind NOT IN (6, 7, 8){of_site}), \
+                    (SELECT COUNT(*) FROM url_alias WHERE stage_id = $1{of_site}), \
+                    (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind = 7{of_site}), \
+                    (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind = 6{of_site}), \
+                    (SELECT COUNT(*) FROM stage_item_revision WHERE stage_id = $1)"
+        )))
         .bind(id)
         .fetch_one(pool)
         .await
@@ -584,31 +723,19 @@ impl Stage {
         })
     }
 
-    /// Delete a stage. The public, default, and live stages cannot be deleted.
+    /// Delete a stage of the site in scope. The public, default, and live stages cannot be
+    /// deleted, and another site's stage is none.
     ///
     /// Also checks for content referencing this stage (items, aliases, menu links,
     /// tiles) and refuses deletion with a descriptive error if any exist.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        // Stages are the network's workflow, shared by every site: written on
-        // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
         if id == LIVE_STAGE_ID {
             anyhow::bail!("cannot delete the live stage");
         }
-
-        // Check for protected stages (public visibility or is_default)
-        let is_protected: bool = sqlx::query_scalar(
-            "SELECT (visibility = 'public' OR is_default) FROM stage_config WHERE tag_id = $1",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to check stage protection")?
-        .unwrap_or(false);
-
-        if is_protected {
+        let Some(stage) = Self::find_by_id(pool, id).await? else {
+            return Ok(false);
+        };
+        if stage.visibility == StageVisibility::Public || stage.is_default {
             anyhow::bail!("cannot delete the public or default stage");
         }
 
@@ -625,13 +752,15 @@ impl Stage {
         }
 
         // Delete from category_tag (cascades to stage_config via ON DELETE CASCADE)
-        let result =
-            sqlx::query("DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'")
-                .bind(id)
-                .execute(pool)
-                .await
-                .context("failed to delete stage")?;
-        bump(CacheKind::Categories);
+        let result = sqlx::query(
+            "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages' AND tenant_id = $2",
+        )
+        .bind(id)
+        .bind(write_tenant())
+        .execute(pool)
+        .await
+        .context("failed to delete stage")?;
+        bump_site();
         if result.rows_affected() > 0 {
             crate::gather::term_taps::deleted(id).await;
         }

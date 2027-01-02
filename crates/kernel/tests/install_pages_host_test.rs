@@ -373,8 +373,8 @@ fn install_pages_are_listed_on_the_install_only() {
 }
 
 /// "Who can do this?" on a Site's host knows no install page, not even as a
-/// path below a page of the Site (Access rules below Users, Stages below
-/// Content); on the network host it knows each.
+/// path below a page of the Site (Access rules below Users); on the network host
+/// it knows each.
 #[test]
 fn who_can_knows_no_install_page_on_a_site() {
     run_test(async {
@@ -387,7 +387,6 @@ fn who_can_knows_no_install_page_on_a_site() {
         // Each address, its page's title, and the Site's page it lies below.
         for (path, title, parent) in [
             ("/admin/people/rules", "Access rules", "Users"),
-            ("/admin/content/stages", "Stages", "Content"),
             ("/admin/reports/log", "Recent log messages", "Dashboard"),
         ] {
             let ask = format!("/admin/people/who-can?path={path}");

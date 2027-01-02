@@ -29,8 +29,8 @@
 //! no translation row: a gather that lists translations asks this rule.
 
 use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, OriginalFacts, StageFacts, ViewerFacts,
-    has_permission, stage_is_internal,
+    AccessDecision, AccessFacts, AccessStep, OriginalFacts, ViewerFacts, has_permission,
+    stage_is_internal,
 };
 
 /// Translate content one may view.
@@ -57,8 +57,7 @@ pub fn translation_write(viewer: &ViewerFacts, original: &OriginalFacts) -> Acce
 /// for kind translation, after the administrator bypass.
 pub fn step_translation(facts: &AccessFacts) -> AccessDecision {
     let deny = AccessDecision::deny(AccessStep::TranslationDeny);
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !facts.viewer.authenticated)
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !facts.viewer.authenticated)
     {
         return deny;
     }

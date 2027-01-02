@@ -324,6 +324,7 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
   cases s with
   | Missing => rfl
+  | OfAnotherSite => rfl
   | Found name visibility => cases visibility <;> rfl
 
 @[simp] private theorem GroupRoleFacts_roundtrip (f : GroupRoleFacts)

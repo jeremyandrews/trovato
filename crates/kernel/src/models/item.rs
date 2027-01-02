@@ -829,7 +829,7 @@ impl Item {
             r#"
             INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name, category_id)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                    COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
+                    COALESCE($11, default_stage_of($15), $14),
                     $12, $13, $15,
                     CASE WHEN $17::uuid IS NULL AND $19::text IS NULL AND $20::text IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))

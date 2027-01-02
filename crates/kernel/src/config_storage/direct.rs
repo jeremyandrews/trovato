@@ -1020,7 +1020,7 @@ impl DirectConfigStorage {
         sqlx::query_as::<_, Tag>(sqlx::AssertSqlSafe(format!(
             "SELECT id, category_id, label, description, slug, weight, created, changed \
              FROM category_tag_rows WHERE TRUE{} ORDER BY category_id, weight, label, id",
-            crate::tenant_scope::sql_filter_tag_of_category("")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .fetch_all(&self.pool)
         .await
@@ -2235,13 +2235,24 @@ impl DirectConfigStorage {
     /// whose `category_tag` insert then collided on the primary key: exporting a
     /// site's configuration and importing it into an empty database failed on
     /// every stage the site had added.
+    ///
+    /// A site's own import writes a stage of that site, as its screen would.
     async fn save_stage(&self, stage: &crate::models::Stage) -> Result<()> {
-        let existing_tag_category: Option<String> =
-            sqlx::query_scalar("SELECT category_id FROM category_tag_rows WHERE id = $1")
+        if crate::tenant_scope::write_tenant() != crate::models::tenant::DEFAULT_TENANT_ID {
+            return self.save_site_stage(stage).await;
+        }
+        let existing_tag: Option<(String, Uuid)> =
+            sqlx::query_as("SELECT category_id, tenant_id FROM category_tag_rows WHERE id = $1")
                 .bind(stage.id)
                 .fetch_optional(&self.pool)
                 .await
                 .context("failed to check for an existing stage tag")?;
+        if let Some((_, holder)) = &existing_tag
+            && *holder != crate::models::tenant::DEFAULT_TENANT_ID
+        {
+            anyhow::bail!("stage {} cannot be saved: it is another site's", stage.id);
+        }
+        let existing_tag_category = existing_tag.map(|(category, _)| category);
 
         match existing_tag_category.as_deref() {
             // Neither row exists: an ordinary create, which validates the
@@ -2330,13 +2341,65 @@ impl DirectConfigStorage {
         Ok(())
     }
 
+    /// [`Self::save_stage`] for a site other than the main one.
+    async fn save_site_stage(&self, stage: &crate::models::Stage) -> Result<()> {
+        let existing = crate::models::Stage::find_by_id(&self.pool, stage.id).await?;
+        if let Some(existing) = existing {
+            if existing.is_default && !stage.is_default {
+                // New content has to land somewhere: with no stage marked, on Live.
+                let live = crate::models::UpdateStage {
+                    is_default: Some(true),
+                    ..Default::default()
+                };
+                crate::models::Stage::update(&self.pool, crate::models::stage::LIVE_STAGE_ID, live)
+                    .await?;
+            }
+            let input = crate::models::UpdateStage {
+                label: Some(stage.label.clone()),
+                machine_name: Some(stage.machine_name.clone()),
+                description: Some(stage.description.clone()),
+                visibility: Some(stage.visibility.to_string()),
+                is_default: Some(stage.is_default),
+                weight: Some(stage.weight),
+            };
+            crate::models::Stage::update(&self.pool, stage.id, input).await?;
+        } else {
+            let input = crate::models::CreateStage {
+                label: stage.label.clone(),
+                machine_name: stage.machine_name.clone(),
+                description: stage.description.clone(),
+                visibility: Some(stage.visibility.to_string()),
+                is_default: Some(stage.is_default),
+                weight: Some(stage.weight),
+            };
+            crate::models::Stage::create_with_id(&self.pool, stage.id, input).await?;
+        }
+        // The file's timestamps, as for the main site's.
+        sqlx::query(
+            "UPDATE category_tag SET created = $1, changed = $2 \
+             WHERE id = $3 AND category_id = 'stages' AND tenant_id = $4",
+        )
+        .bind(stage.created)
+        .bind(stage.changed)
+        .bind(stage.id)
+        .bind(crate::tenant_scope::write_tenant())
+        .execute(&self.pool)
+        .await
+        .context("failed to set the stage's timestamps")?;
+        Ok(())
+    }
+
     async fn delete_stage(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid stage UUID")?;
-        let r = sqlx::query("DELETE FROM stage_config WHERE tag_id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete stage config")?;
+        let r = sqlx::query(
+            "DELETE FROM stage_config c USING category_tag t \
+             WHERE c.tag_id = $1 AND t.id = c.tag_id AND t.tenant_id = $2",
+        )
+        .bind(uuid)
+        .bind(crate::tenant_scope::write_tenant())
+        .execute(&self.pool)
+        .await
+        .context("failed to delete stage config")?;
         Ok(r.rows_affected() > 0)
     }
 

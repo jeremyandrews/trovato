@@ -49,7 +49,7 @@ pub use password_policy::{PasswordPolicy, PasswordPolicyInput, PolicyChange};
 pub use password_reset::PasswordResetToken;
 pub use role::Role;
 pub use site_config::{RegistrationMode, SiteConfig};
-pub use stage::{CreateStage, Stage, StageReferences};
+pub use stage::{CreateStage, Stage, StageReferences, UpdateStage};
 pub use subscription::Subscription;
 pub use tenant::{DEFAULT_TENANT_ID, Tenant, TenantContext, TenantDomain};
 pub use url_alias::{AliasedPage, CreateUrlAlias, UpdateUrlAlias, UrlAlias};

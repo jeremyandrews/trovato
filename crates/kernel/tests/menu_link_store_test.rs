@@ -313,7 +313,10 @@ fn a_move_to_a_stage_keeps_one_link_for_an_address() {
     run_test(async {
         let site = site("bg15u-stage").await;
         let app = host_app();
-        let stage = common::create_test_stage(app, "bg15u").await;
+        let stage = site
+            .own
+            .within(common::create_test_stage(app, "bg15u"))
+            .await;
         let (page, _) = site.page("/staged-page").await;
         let path = format!("/item/{page}");
         let live = site.link(&path, None, LIVE_STAGE_ID).await.unwrap().id;

@@ -5,7 +5,9 @@
 
 {% block content %}
 <div class="admin-card">
-    {% if is_live %}
+    {% if shared_live %}
+    <p class="description">{{ t(s="This is the Live stage, which every site shares. A site can have its new content land here; nothing else of it is changed on a site.") }}</p>
+    {% elif is_live %}
     <p class="description">{{ t(s="This is the Live stage. Its visibility cannot be changed: published content is resolved through the one public stage, so making this one internal would take the site's published content off the site.") }}</p>
     {% endif %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}

@@ -571,7 +571,7 @@ pub async fn tag_categories(
     // Another site's tag is no tag here (hosted tenancy part 2).
     let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, category_id FROM category_tag_rows WHERE id = ANY($1){}",
-        crate::tenant_scope::sql_filter_tag("")
+        crate::tenant_scope::sql_filter("tenant_id")
     )))
     .bind(ids)
     .fetch_all(&mut *conn)

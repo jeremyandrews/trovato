@@ -203,6 +203,10 @@ enum Commands {
     /// Review, publish and discard stage content (B429): see what publishing a
     /// stage will change, then publish exactly that.
     Stage {
+        /// Work on the stages of this site (its machine name), not the main
+        /// site's.
+        #[arg(long, global = true)]
+        site: Option<String>,
         #[command(subcommand)]
         action: StageAction,
     },
@@ -1408,7 +1412,7 @@ async fn main() -> Result<()> {
         Some(Commands::References { action }) => run_references_command(action).await,
         Some(Commands::Aggregates { action }) => run_aggregates_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
-        Some(Commands::Stage { action }) => run_stage_command(action).await,
+        Some(Commands::Stage { site, action }) => run_stage_command(site, action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
         Some(Commands::Import {
             file,
@@ -3537,9 +3541,7 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         if replace {
                             String::new()
                         } else if kind.0 == TemplateKind::Category && id == "stages" {
-                            " It holds the workflow stages, which are the main site's: no \
-                             command changes it."
-                                .to_string()
+                            " It holds the workflow stages, and stays as it is.".to_string()
                         } else {
                             format!(" With --replace it is given the template's {parts}.")
                         }
@@ -4633,15 +4635,27 @@ async fn item_site(state: &AppState, id: Uuid) -> Result<Option<tenant_scope::Sc
 /// Run a `trovato stage` command through `StageService`. A `--as` account
 /// needs `publish stages`, as the stage pages ask; without `--as` the command
 /// acts with the database access whoever runs it already has, as the other
-/// commands that administer the install do.
-async fn run_stage_command(action: StageAction) -> Result<()> {
-    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
+/// commands that administer the install do. With `--site` it works on that site's
+/// stages, as its own address does, and `--as` names an account there.
+async fn run_stage_command(site: Option<String>, action: StageAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let resolved = services::operator::resolve(&state).await?;
-    let operator = resolved.context(&state).await?;
+    match site {
+        Some(site) => {
+            let scope = tenant_scope::of_site(state.db(), &site).await?;
+            tenant_scope::scope(scope, stage_command(&state, action)).await
+        }
+        None => stage_command(&state, action).await,
+    }
+}
+
+/// [`run_stage_command`] on the site in scope.
+async fn stage_command(state: &AppState, action: StageAction) -> Result<()> {
+    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
+    let resolved = services::operator::resolve(state).await?;
+    let operator = resolved.context(state).await?;
     if resolved.is_person() && !operator.can("publish stages") {
         anyhow::bail!(
             "the account named by --as does not hold \"publish stages\", which every stage \

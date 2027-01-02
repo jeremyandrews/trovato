@@ -252,6 +252,19 @@ pub(crate) async fn release_everywhere(conn: &mut PgConnection, ids: &[Uuid]) ->
     release_where(conn, ids, "").await
 }
 
+/// [`release`] for a delete that names its site itself.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn release_of_site(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    site: Uuid,
+) -> Result<Freed> {
+    release_where(conn, ids, &format!(" AND tenant_id = '{site}'")).await
+}
+
 /// [`release`] with `filter` (a site filter's SQL, or nothing) on the lock.
 async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> Result<Freed> {
     if ids.is_empty() {

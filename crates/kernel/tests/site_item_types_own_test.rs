@@ -1551,19 +1551,22 @@ fn a_publish_reads_the_items_own_sites_fields() {
         .await
         .unwrap();
         let item = make_item(&site, &name, "Minutes", json!({})).await.unwrap();
-        let stage = app()
-            .stage()
-            .create_stage(trovato_kernel::models::CreateStage {
-                label: "Review".to_string(),
-                machine_name: type_name("review"),
-                description: None,
-                visibility: None,
-                is_default: None,
-                weight: None,
-            })
-            .await
-            .expect("a stage")
-            .id;
+        let stage = tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .stage()
+                .create_stage(trovato_kernel::models::CreateStage {
+                    label: "Review".to_string(),
+                    machine_name: type_name("review"),
+                    description: None,
+                    visibility: None,
+                    is_default: None,
+                    weight: None,
+                }),
+        )
+        .await
+        .expect("a stage")
+        .id;
         let (file, _) = upload(&site, site.owner, "minutes.txt").await;
         tenant_scope::scope(
             scope_of(site.tenant),
@@ -1610,7 +1613,9 @@ fn a_publish_reads_the_items_own_sites_fields() {
             .unwrap();
         assert!(media().await.is_none());
 
-        app().stage().publish(stage).await.expect("the publish");
+        tenant_scope::scope(scope_of(site.tenant), app().stage().publish(stage))
+            .await
+            .expect("the publish");
         let (_, kind) = media().await.expect("the published file has no media item");
         assert_ne!(kind, network_only, "a type the site does not have");
         sqlx::query("DELETE FROM item_type WHERE type = $1")
@@ -1671,19 +1676,22 @@ fn an_undone_deletion_reads_the_items_own_sites_fields() {
         };
         assert!(owned(original).await && owned(translated).await);
 
-        let stage = app()
-            .stage()
-            .create_stage(trovato_kernel::models::CreateStage {
-                label: "Cleaning".to_string(),
-                machine_name: type_name("cleaning"),
-                description: None,
-                visibility: None,
-                is_default: None,
-                weight: None,
-            })
-            .await
-            .expect("a stage")
-            .id;
+        let stage = tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .stage()
+                .create_stage(trovato_kernel::models::CreateStage {
+                    label: "Cleaning".to_string(),
+                    machine_name: type_name("cleaning"),
+                    description: None,
+                    visibility: None,
+                    is_default: None,
+                    weight: None,
+                }),
+        )
+        .await
+        .expect("a stage")
+        .id;
         sqlx::query(
             "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
              VALUES ($1, 'item', $2, $3)",
@@ -1695,14 +1703,17 @@ fn an_undone_deletion_reads_the_items_own_sites_fields() {
         .await
         .unwrap();
         let clean = resolution_from(&[], false);
-        let review = app().stage().review(stage, &admin(), &clean).await.unwrap();
-        let published = app()
-            .stage()
-            .publish_reviewed(stage, &admin(), &clean, &review.fingerprint)
-            .await
-            .expect("the deletion is published")
-            .publish_id
-            .expect("the publish is recorded");
+        let published = tenant_scope::scope(scope_of(site.tenant), async {
+            let review = app().stage().review(stage, &admin(), &clean).await.unwrap();
+            app()
+                .stage()
+                .publish_reviewed(stage, &admin(), &clean, &review.fingerprint)
+                .await
+        })
+        .await
+        .expect("the deletion is published")
+        .publish_id
+        .expect("the publish is recorded");
         // Neither file has its media item any more, as when somebody deleted them.
         sqlx::query("UPDATE file_managed SET media_id = NULL WHERE id = ANY($1)")
             .bind(vec![original, translated])
@@ -1711,16 +1722,19 @@ fn an_undone_deletion_reads_the_items_own_sites_fields() {
             .unwrap();
         assert!(!owned(original).await && !owned(translated).await);
 
-        let (_, review) = app()
-            .stage()
-            .undo_review(published, &admin(), &clean)
-            .await
-            .unwrap();
-        app()
-            .stage()
-            .undo(published, &admin(), &clean, &review.fingerprint)
-            .await
-            .expect("the undo");
+        tenant_scope::scope(scope_of(site.tenant), async {
+            let (_, review) = app()
+                .stage()
+                .undo_review(published, &admin(), &clean)
+                .await
+                .unwrap();
+            app()
+                .stage()
+                .undo(published, &admin(), &clean, &review.fingerprint)
+                .await
+                .expect("the undo");
+        })
+        .await;
         assert_eq!(
             (owned(original).await, owned(translated).await),
             (true, true),

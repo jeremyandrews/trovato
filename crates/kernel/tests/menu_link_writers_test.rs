@@ -47,7 +47,7 @@ fn an_import_takes_a_links_translations_to_its_stage() {
     run_test(async {
         let site = own_site("bg15u-imp-stage").await;
         let app = host_app();
-        let stage = common::create_test_stage(app, "bg15u").await;
+        let stage = site.within(common::create_test_stage(app, "bg15u")).await;
         let mut link = link(&site, "/translated").await;
         sqlx::query("SELECT translation_into_item($1, 'it', 'Titolo', '{}', 0, 0, false, 0)")
             .bind(link.id)

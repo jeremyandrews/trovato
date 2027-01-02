@@ -28,9 +28,7 @@
 //! The same rule is in SQL ([`super::sql::SiteRule::link_sql`]) and in the Lean
 //! model (`verification/Trovato/Access.lean`).
 
-use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, StageFacts, has_permission, stage_is_internal,
-};
+use super::decide::{AccessDecision, AccessFacts, AccessStep, has_permission, stage_is_internal};
 
 /// The operations that change a menu link, which the people who may change the
 /// site's menus have, and nobody else.
@@ -41,9 +39,7 @@ pub const LINK_WRITES: [&str; 4] = ["create", "edit", "update", "delete"];
 /// menu link, after the administrator bypass.
 pub fn step_link(facts: &AccessFacts) -> AccessDecision {
     let viewer = &facts.viewer;
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::LinkDeny);
     }
     let view = facts.operation == "view";

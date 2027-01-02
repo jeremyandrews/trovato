@@ -130,7 +130,7 @@ impl RoleTemplate {
     }
 
     /// The permissions a copy on `tenant` holds: those a role of the site may
-    /// be given, but the ones that spend or show the site's own AI
+    /// be given, but the ones a site alone decides about
     /// ([`SITE_CHOSEN_PERMISSIONS`]), which only the site's owner gives there.
     fn copied_permissions(&self, tenant: Uuid) -> Vec<&str> {
         self.permissions
@@ -1110,7 +1110,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     let wanted: Vec<String> = permissions.iter().map(|p| (*p).to_string()).collect();
     let (add, remove) = permission_diff(&current, &wanted);
     let add: Vec<&str> = add.iter().map(String::as_str).collect();
-    // The site's own AI permissions are the site owner's choice, never the
+    // The permissions a site alone decides about are its owner's choice, never the
     // template's: a copy keeps those it was given.
     let remove: Vec<&str> = remove
         .iter()

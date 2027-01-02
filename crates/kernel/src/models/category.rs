@@ -55,7 +55,7 @@ pub enum CategoryRefused {
     /// The site has a category of this machine name.
     Exists(String),
     /// The category of the workflow stages, on a site's own host: the stages are
-    /// the main site's.
+    /// made and changed on their own screen, by a holder of `administer site stages`.
     Stages,
     /// Its tag type cannot change while it has tags: a tag keeps the type it was
     /// made with, and its form and its checks would follow another.
@@ -103,8 +103,8 @@ impl std::fmt::Display for CategoryRefused {
             Self::Exists(id) => write!(f, "A category with ID '{id}' already exists."),
             Self::Stages => write!(
                 f,
-                "This category holds the workflow stages, which are the main site's: \
-                 it cannot be changed or deleted here."
+                "This category holds the workflow stages: they are changed on the Stages page, \
+                 and the category itself stays as it is."
             ),
             Self::HasTags { id, has, wanted } => write!(
                 f,
@@ -431,6 +431,10 @@ const TAGS: &str = "category_tag_rows";
 /// for one no plugin's owner has.
 pub type LabelWithOwner = (Uuid, String, Option<String>, Option<String>);
 
+/// The condition on `category_tag` that keeps the tag writes here off the stages of every
+/// other site, in a request and out of one.
+const OF_THE_MAIN_SITE: &str = " AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'::uuid";
+
 /// The columns of a [`Tag`], unqualified.
 const TAG_COLUMNS: &str = "id, category_id, label, description, slug, weight, created, changed";
 
@@ -440,17 +444,16 @@ const TAG_COLUMNS_T: &str =
 
 impl Tag {
     /// Which tags the current request's site sees, as an `AND` condition on
-    /// the tag columns under `prefix` (`""` or `"t."`): its own tags, and the
-    /// workflow stages (tags of the `stages` category), which every site
-    /// shares (hosted tenancy part 2). Empty outside a `host` request.
+    /// the tag columns under `prefix` (`""` or `"t."`): its own. Empty outside a
+    /// `host` request.
     fn sql_filter(prefix: &str) -> String {
-        crate::tenant_scope::sql_filter_tag(prefix)
+        crate::tenant_scope::sql_filter(&format!("{prefix}tenant_id"))
     }
 
     /// [`Self::sql_filter`] for a read of the tags of one category: outside a
     /// `host` request too it is one site's, the main site's.
     fn sql_filter_of_category(prefix: &str) -> String {
-        crate::tenant_scope::sql_filter_tag_of_category(prefix)
+        crate::tenant_scope::sql_filter_tenant_strict(&format!("{prefix}tenant_id"))
     }
 
     /// Find a tag by ID: a tag item, or a workflow stage.
@@ -882,7 +885,7 @@ impl Tag {
         input: CreateTag,
         choose_slug: bool,
     ) -> Result<Self> {
-        // The workflow stages stay rows of `category_tag`, the network's.
+        // The workflow stages stay rows of `category_tag`.
         if input.category_id == "stages" {
             return Self::create_stage_row(pool, id, input).await;
         }
@@ -919,12 +922,10 @@ impl Tag {
     }
 
     /// A tag of the workflow stages, which stay rows of `category_tag` (BG11
-    /// part 13 moved every other tag): written on the network only, as
-    /// before, with no parent.
+    /// part 13 moved every other tag), with no parent. Of the main site's only: a
+    /// site's stages are made on their own screen ([`CategoryRefused::Stages`]).
     async fn create_stage_row(pool: &PgPool, id: Uuid, input: CreateTag) -> Result<Self> {
-        if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
+        CategoryRefused::if_stages_of_a_site("stages")?;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             "INSERT INTO category_tag (id, category_id, label, description, slug, weight, \
@@ -945,16 +946,17 @@ impl Tag {
             .ok_or_else(|| anyhow::anyhow!("failed to fetch created tag"))
     }
 
-    /// An edit of the workflow stage `id`'s row: on the network only, as
-    /// before. `false` when no stage of this request's site has the id.
+    /// An edit of the workflow stage `id`'s row, the main site's only as
+    /// [`Self::create_stage_row`] is. `false` when it is no stage of the main site.
     async fn update_stage_row(pool: &PgPool, id: Uuid, input: &UpdateTag) -> Result<bool> {
         let updated = sqlx::query(AssertSqlSafe(format!(
             "UPDATE category_tag SET label = COALESCE($2, label), \
              description = COALESCE($3, description), \
              slug = CASE WHEN $4::text IS NULL THEN slug ELSE NULLIF($4, '') END, \
              weight = COALESCE($5, weight), changed = $6 \
-             WHERE id = $1 AND category_id = 'stages'{}",
-            crate::tenant_scope::sql_filter("tenant_id")
+             WHERE id = $1 AND category_id = 'stages'{}{}",
+            crate::tenant_scope::sql_filter("tenant_id"),
+            OF_THE_MAIN_SITE
         )))
         .bind(id)
         .bind(&input.label)
@@ -1004,10 +1006,11 @@ impl Tag {
         let Some(gone) =
             crate::content::tag_kind::delete_tag_items(pool, TagDelete::Tag(id)).await?
         else {
-            // A workflow stage is a row of `category_tag`, the network's.
+            // A workflow stage is a row of `category_tag`.
             let deleted = sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'{}",
-                crate::tenant_scope::sql_filter("tenant_id")
+                "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'{}{}",
+                crate::tenant_scope::sql_filter("tenant_id"),
+                OF_THE_MAIN_SITE
             )))
             .bind(id)
             .execute(pool)

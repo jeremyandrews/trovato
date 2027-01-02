@@ -39,8 +39,8 @@
 //! view needs its owner's answer.
 
 use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, PluginVerdict, StageFacts, ViewerFacts,
-    has_permission, stage_is_internal,
+    AccessDecision, AccessFacts, AccessStep, PluginVerdict, ViewerFacts, has_permission,
+    stage_is_internal,
 };
 
 /// Administers every category and its tags.
@@ -67,9 +67,7 @@ pub fn term_permission(operation: &str) -> Option<&'static str> {
 /// the administrator bypass.
 pub fn step_tag(facts: &AccessFacts) -> AccessDecision {
     let viewer: &ViewerFacts = &facts.viewer;
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::TagDeny);
     }
     let held = |p: &str| has_permission(viewer, p);
@@ -124,6 +122,7 @@ pub fn step_tag(facts: &AccessFacts) -> AccessDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::decide::StageFacts;
     use crate::access::decide::{GroupAccessFacts, ItemFacts, decide_item_access};
     use uuid::Uuid;
 

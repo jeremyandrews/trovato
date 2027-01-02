@@ -1456,7 +1456,6 @@ impl super::StageService {
         user: &crate::tap::UserContext,
         resolution: &super::ConflictResolution,
     ) -> Result<Option<(Uuid, StageReview)>> {
-        super::service::refuse_site_host("undo")?;
         let record = self.undo_record(publish_id).await?;
         undoable(&record.undo)?;
         let Some(stage) = record.undo_stage_id else {
@@ -1569,15 +1568,20 @@ impl super::StageService {
         Ok(outcome)
     }
 
-    /// Delete every publish record that finished more than `days` days ago.
+    /// Delete every publish record that finished more than `days` days ago: of the site in
+    /// scope, or of every site when none is.
     /// Returns how many went. A record so removed can no longer be undone.
     pub async fn prune_publishes(&self, days: u32) -> Result<u64> {
         let before = chrono::Utc::now().timestamp() - i64::from(days) * 86_400;
-        let deleted = sqlx::query("DELETE FROM stage_publish WHERE finished < $1")
-            .bind(before)
-            .execute(&self.pool)
-            .await
-            .context("failed to prune publish records")?;
+        let deleted = sqlx::query(
+            "DELETE FROM stage_publish \
+                 WHERE finished < $1 AND ($2::uuid IS NULL OR tenant_id = $2)",
+        )
+        .bind(before)
+        .bind(crate::tenant_scope::tenant())
+        .execute(&self.pool)
+        .await
+        .context("failed to prune publish records")?;
         Ok(deleted.rows_affected())
     }
 
@@ -1599,7 +1603,6 @@ impl super::StageService {
     /// The generated stage of publish `publish_id`'s undo, made now when it
     /// has none: one transaction puts every entry's inverse on it, or none.
     async fn undo_stage(&self, publish_id: Uuid, user: &crate::tap::UserContext) -> Result<Uuid> {
-        super::service::refuse_site_host("undo")?;
         let record = self.undo_record(publish_id).await?;
         undoable(&record.undo)?;
         if let Some(stage) = record.undo_stage_id

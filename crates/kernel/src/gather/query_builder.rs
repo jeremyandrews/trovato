@@ -1502,7 +1502,7 @@ impl GatherQueryBuilder {
     }
 
     /// What a site sees of a per site table a relationship reaches: its own
-    /// rows, and of the tags the workflow stages too, which every site shares.
+    /// rows, and of the tags Live too, the one stage every site shares.
     /// Without a tenant only a relationship from or to `category` is limited
     /// ([`Self::category_of_the_row`]). `None` for a table that is not per
     /// site. Applied to joins and to `exists` subqueries alike.
@@ -1515,9 +1515,10 @@ impl GatherQueryBuilder {
         }
         let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
         Some(match rel.target_table.as_str() {
-            "category_tag" => Cond::any()
-                .add(tenant_col.eq(tid))
-                .add(Expr::col((Alias::new(&rel.name), Alias::new("category_id"))).eq("stages")),
+            "category_tag" => Cond::any().add(tenant_col.eq(tid)).add(
+                Expr::col((Alias::new(&rel.name), Alias::new("id")))
+                    .eq(crate::models::stage::LIVE_STAGE_ID),
+            ),
             _ => Cond::all().add(tenant_col.eq(tid)),
         })
     }

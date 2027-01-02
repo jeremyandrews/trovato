@@ -359,7 +359,7 @@ fn a_link_is_saved_as_an_item_of_its_editor() {
 fn the_menus_permission_alone_changes_a_link() {
     run_test(async {
         let a = seed_site("bg15vwho").await;
-        let stage = common::create_test_stage(app(), "bg15vwho").await;
+        let stage = a.stage("bg15vwho").await;
         let live = a.link("main", "On Live", "/on-live", None).await;
         let staged = a.link("main", "On a stage", "/on-stage", None).await;
         a.to_stage(staged, stage).await;
@@ -1599,7 +1599,7 @@ fn the_page_of_a_menu_says_where_each_link_leads() {
         let shown = a.page("About the museum", "/about", 1).await;
         let draft = a.page("Merger plans", "/merger", 0).await;
         let staged = a.page("Next season", "/next", 1).await;
-        let stage = common::create_test_stage(app(), "bg15vtree").await;
+        let stage = a.stage("bg15vtree").await;
         a.to_stage(staged, stage).await;
         let about = a.link("main", "About", "/about", None).await;
         let merger = a.link("main", "Soon", "/merger", Some(about)).await;
@@ -2013,8 +2013,8 @@ fn a_pages_form_keeps_its_link_under_a_link_of_another_menu() {
 fn a_staged_links_form_offers_the_parents_of_its_stage_and_of_live() {
     run_test(async {
         let a = seed_site("bg15vsparent").await;
-        let stage = common::create_test_stage(app(), "bg15vsparent").await;
-        let other = common::create_test_stage(app(), "bg15vsother").await;
+        let stage = a.stage("bg15vsparent").await;
+        let other = a.stage("bg15vsother").await;
         let live = a.link("main", "On Live", "/on-live", None).await;
         let above = a.link("main", "Above on stage", "/above", None).await;
         let id = a
@@ -2826,7 +2826,7 @@ fn a_link_is_deleted_by_who_may_change_the_menus_and_its_links_move_up() {
     const FORM: &str = "menu_link_delete_form";
     run_test(async {
         let a = seed_site("bg15vdelete").await;
-        let stage = common::create_test_stage(app(), "bg15vdelete").await;
+        let stage = a.stage("bg15vdelete").await;
         let (keeper, at_keepers) = a.member("keeper", &["administer site menus"]).await;
         let (editor, at_editors) = a
             .member("editor", &["delete any content", "delete any menu_link"])
@@ -2834,7 +2834,8 @@ fn a_link_is_deleted_by_who_may_change_the_menus_and_its_links_move_up() {
         let admin = a.network_admin().await;
         let at_admins = Browser::sign_in(NETWORK_HOST, &admin).await;
         let in_a_stage = Browser::sign_in(NETWORK_HOST, &admin).await;
-        work_in(&in_a_stage, stage).await;
+        let of_main = common::create_test_stage(app(), "bg15vdelete").await;
+        work_in(&in_a_stage, of_main).await;
         let admin = common::user_id_of(app(), &admin).await;
         let at_owners = a.owner().await;
         let network = DEFAULT_TENANT_ID;
@@ -2866,6 +2867,8 @@ fn a_link_is_deleted_by_who_may_change_the_menus_and_its_links_move_up() {
                 serde_json::from_value(made["id"].clone()).unwrap()
             };
             let top = make("Top", None).await;
+            // Each site has its own stages.
+            let stage = if tenant == network { of_main } else { stage };
             // The stage of the link, and that of the one under it.
             for (on, below_on) in [
                 (LIVE_STAGE_ID, LIVE_STAGE_ID),

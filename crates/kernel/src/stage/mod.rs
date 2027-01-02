@@ -553,7 +553,8 @@ impl StageService {
     }
 
     /// Which of `stage_ids` have pending changes, as [`Self::has_changes`]
-    /// says, in one query whatever the number of stages. Live never has.
+    /// says, in one query whatever the number of stages. Live never has, and nor does
+    /// another site's stage.
     pub async fn stages_with_changes(
         &self,
         stage_ids: &[Uuid],
@@ -567,14 +568,15 @@ impl StageService {
             return Ok(std::collections::HashSet::new());
         }
         let with: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT s.id FROM unnest($1::uuid[]) AS s(id) \
-             WHERE EXISTS (SELECT 1 FROM item WHERE stage_id = s.id) \
+            "SELECT s.id FROM category_tag s WHERE s.id = ANY($1) AND s.tenant_id = $2 \
+             AND (EXISTS (SELECT 1 FROM item WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id) \
-             OR EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = s.id)",
+             OR EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = s.id))",
         )
         .bind(&ids)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(&self.pool)
         .await
         .context("failed to find the stages with changes")?;
@@ -592,6 +594,7 @@ impl StageService {
         if stage_id == LIVE_STAGE_ID {
             return Ok(Vec::new());
         }
+        self.working_stage(stage_id).await?;
         let mut tx = self
             .pool
             .begin()
@@ -616,11 +619,6 @@ impl StageService {
         stage_id: Uuid,
         resolution: ConflictResolution,
     ) -> Result<PublishResult> {
-        // A publish moves every site's content on the stage at once, so in
-        // `host` mode it runs from the network host only, never from one
-        // site's host (hosted tenancy part 2: fail closed until publishing
-        // is scoped per site).
-        service::refuse_site_host("publishing")?;
         if stage_id == LIVE_STAGE_ID {
             return Ok(PublishResult::failure(
                 stage_id,
@@ -635,11 +633,63 @@ impl StageService {
     }
 }
 
+/// The permission that manages a hosted site's own stages, on its own host. Every site's
+/// `owner` role is seeded with it.
+pub const ADMINISTER_SITE_STAGES: &str = "administer site stages";
+
+/// The permission that opens the stage screens here: the network's on the network host and
+/// a single site, the site's own on a site's own host.
+pub fn permission_here() -> &'static str {
+    if crate::services::people::site().is_some() {
+        ADMINISTER_SITE_STAGES
+    } else {
+        "administer site"
+    }
+}
+
 impl StageService {
     /// What every committed publish must do after its commit: drop what the
     /// caches hold of the stage and of Live.
-    async fn after_publish_commit(&self, source: Uuid) {
+    ///
+    /// On a site that is what is the site's, and what an ordinary save there tells of:
+    /// the items, and the pages that list any, which may be another site's. Its publish
+    /// never empties every site's caches; the menus, which no cache holds by site, only
+    /// when `steps` changed what one may show.
+    async fn after_publish_commit(&self, source: Uuid, steps: &[plan::PublishStep]) {
         self.cache.invalidate_stage(source).await;
+        if let Some(site) = crate::tenant_scope::site_host_tenant() {
+            use plan::PublishStep as Step;
+            crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, site);
+            crate::edge_cache::purge_of_site(site);
+            let mut items = Vec::new();
+            let mut menus = false;
+            for step in steps {
+                match step {
+                    Step::MoveItem { id } => items.push(*id),
+                    Step::PublishRevision { item, .. } => items.push(*item),
+                    Step::DeleteItem { id } => {
+                        items.push(*id);
+                        menus = true;
+                    }
+                    Step::DiscardDeletion { .. } => {}
+                    _ => menus = true,
+                }
+            }
+            if !items.is_empty() {
+                crate::edge_cache::purge(
+                    items
+                        .iter()
+                        .map(|id| crate::edge_cache::tags::item_tag(*id))
+                        .chain([crate::edge_cache::tags::ITEMS.to_string()]),
+                );
+            }
+            // A menu shows a link by the page it leads to: its title, and whether it is
+            // on Live.
+            if menus || self.menu_links_lead_to(site, &items).await {
+                crate::menu::invalidate_config_menus();
+            }
+            return;
+        }
         // The publish moved aliases and menu links onto Live.
         crate::menu::invalidate_config_menus();
         // ... and items: every server's item cache holds them on the old stage.
@@ -647,6 +697,26 @@ impl StageService {
         // Items, aliases and menus all moved onto Live at once: tell the CDN
         // everything changed rather than naming each one.
         crate::edge_cache::purge_everything();
+    }
+
+    /// Whether a menu link of `site` leads to one of `items`: also when the database does
+    /// not say.
+    async fn menu_links_lead_to(&self, site: Uuid, items: &[Uuid]) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM item l WHERE l.tenant_id = $2 AND l.kind = 7 \
+             AND menu_link_page($2, l.fields) = ANY($1))",
+        )
+        .bind(items)
+        .bind(site)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to read which menu links lead to the published items");
+            true
+        })
     }
 
     /// The audit row of a successful publish: what it wrote, how many

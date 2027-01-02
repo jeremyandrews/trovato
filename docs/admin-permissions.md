@@ -547,7 +547,7 @@ open these screens.
 | `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all the routes of menus, links and entries of plugins under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
-| `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
+| `/admin/structure/stages` and all its routes | GET, POST | `administer site`; on a site's own host `administer site stages`, over that site's own stages only |
 | `/admin/structure/tiles` and all its routes | GET, POST | `administer site`; on a site's own host `administer site tiles`, over that site's own tiles only |
 | `/admin/structure/aliases` and all its routes | GET, POST | `administer site` |
 | `/admin/gather` and all its routes, `/admin/gather/{id}/restore`, which puts a gather the site changed back as shipped, among them | GET, POST | `administer site`; on a site's own host `administer site gathers`, over the gathers that site has |

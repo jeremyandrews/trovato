@@ -12,8 +12,8 @@ sees, lists, gathers, comments on, tags or edits another site's items,
 revisions, comments, categories or tags, and everything written there is
 stored for that site. Every gather is filtered to the request's site unless
 its definition says `"network_wide": true`, and such a gather answers only on
-`NETWORK_HOST`, never on a site's host. Every site's audit trail together, publishing a stage
-and changing the workflow stages are on `NETWORK_HOST` only. Plugins that
+`NETWORK_HOST`, never on a site's host. Every site's audit trail together is on
+`NETWORK_HOST` only. Plugins that
 read or write content through their own SQL (the in-tree series navigation
 and book listings, say) name no site, so on a site's host their queries over
 content tables are refused and those features show nothing there until
@@ -280,7 +280,7 @@ What to do with a site on the report:
 
 Shared between sites (accounts and sessions are each site's own): the grants the
 network's `anonymous user` and `authenticated user` roles hold that no site role
-may, the network's text formats and workflow stages (every site reads them), the
+may, the network's text formats (every site reads them), the
 network's group types, search settings, languages and
 translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
@@ -321,7 +321,7 @@ on `mysite` (add `--owner-mail <address>`); it has no password until
 
 The site's plugins come first because a config directory does not enable
 them: its `plugin_status` files are skipped under `--site`, each with a
-warning. So are its roles, languages, stages, lenses, search field
+warning. So are its roles, languages, lenses, search field
 configurations and vote kinds, which are the network's, and any variable
 that is not one of a site's own settings, and any row the network holds
 exactly as the file says (a built in text format, say), which the site
@@ -340,7 +340,8 @@ skipped too, each with a warning naming the plugin. Every other setting
 with a warning. A file whose id the network holds stops
 the import with nothing written. A category, a gather and a tile's machine name are
 the site's own whatever other sites have, but for the category `stages`, which is
-skipped with a warning when the file changes it. A gather with a feed path another
+skipped with a warning when the file changes it. A stage comes in as the site's own: the
+one that has the file's name there, or a new one ("A site's stages"). A gather with a feed path another
 gather of the site has stops the import, naming both. A route is not compared: two
 gathers of a site with one route are both stored, and one of them answers there.
 A tag file whose slug another tag of the site's category has stops the import too,
@@ -602,10 +603,10 @@ and on a single site every address answers the not found page and no list
 names them. `trovato site create` does the same from the command line.
 
 A Site's admin shows only the Site's own pages: its content, files, media,
-comments, categories, redirects, content types, gathers, menus, tiles, text
+comments, categories, stages, redirects, content types, gathers, menus, tiles, text
 formats, theme, URL aliases and patterns, search settings, users and roles,
 plugins, mail, audit log and tool invocations. The install's pages (plugins, AI, settings, performance,
-languages, stages, webhooks, account recovery, password policy, access
+languages, webhooks, account recovery, password policy, access
 rules, and the log, status, cron, timer and mail reports) live
 on the main site: on a Site's own host no list names them and their
 addresses answer the not found page, even to an administrator signed in
@@ -677,7 +678,7 @@ A role held on one site grants nothing on another, and a site's own role is
 invisible to every other site. No site role ever holds a network only
 permission: the main site's item types, gathers and text formats (a site
 owner administers the site's own, below), plugins,
-access rules, stages, themes and templates, the network's account list, or
+access rules, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a site
 role and ignored if a row grants it anyway. The network's administrators
 (accounts holding the `administrator` role or any role assigned network wide
@@ -703,7 +704,8 @@ only `administer oauth clients`) is not copied. The `anonymous`,
 `authenticated` and administrator roles are never copied, and a name the site
 has already (`owner`, `author`, `moderator`, `system`) keeps the site's own
 role. The permissions that spend or show the site's own AI (`use ai`,
-`configure ai`, `view ai usage`) are never copied: only the site's owner
+`configure ai`, `view ai usage`) or open its stages (`use stages`,
+`publish stages`, `administer site stages`) are never copied: only the site's owner
 gives them, and `--replace` below leaves those a copy was given. Nobody is
 given a copy: the site's owner gives it on the account form, as they give
 every role of theirs (and whom they let manage the site's people may give it
@@ -969,7 +971,7 @@ one on every site that has it, and each is the site's alone.
 - **A new site has three**, copied from the main site's as they are then: `tags`,
   `topics` and `stages`, with no tags.
 - **The owner changes their own**: name, description, weight and hierarchy, and may
-  delete any but `stages`, which holds the workflow stages of the main site. A
+  delete any but `stages`, which holds the site's workflow stages (below). A
   deletion takes the site's tags in it and no other site's.
 - **What the main site changes reaches no other site.** To give a site another
   category of the main site, or the main site's names again:
@@ -1041,6 +1043,29 @@ marked "Copy to new sites".
 - `trovato config export --site` writes the gathers the site has of its own, and
   `trovato config import --site` gives it what the files say, a changed shipped gather
   too.
+
+### A site's stages
+
+Every site has its own stages beside Live, which all of them share. A site's owner makes
+them at `/admin/structure/stages` on the site's own address, works in one with the switch
+at the top of the admin pages, and reviews, publishes and undoes at
+`/admin/content/stages` ([the editor's guide](../publishing-a-stage.md)). None of it
+reaches another site, and another site's stage is not found there.
+
+- **A new site has Live alone.** Its new content goes there until the owner makes a
+  stage and marks it the default.
+- **Who may.** The `owner` role holds `administer site stages` (make, name, order,
+  choose the default, delete), `use stages` (read and edit in one) and `publish stages`
+  (review, publish, discard, undo). No other role of the site does until the owner gives
+  it, and a role of the network gives none of them on a site.
+- **Names are the site's.** Two sites may each have a stage `curated`. `live` is taken.
+- **From the command line**, `trovato stage --site jibnotes list`, and every other
+  `trovato stage` command, works on that site's stages.
+- **The editorial workflow** (`workflow.editorial`) is one setting of the main site. On a
+  site its transitions apply only between Live and the stages that site got from the
+  network when it was upgraded. A stage the site made itself follows none of them, also
+  under a name the workflow uses: who may publish there is who holds `publish stages`.
+- **Deleting a site** deletes its stages and what is in them.
 
 ## A site's own text formats and group types
 

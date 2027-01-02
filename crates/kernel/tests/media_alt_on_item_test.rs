@@ -23,7 +23,7 @@ use common::{TestApp, defer_cleanup, run_test};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
-use trovato_kernel::models::stage::{CreateStage, LIVE_STAGE_ID, Stage};
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, CreateItemType, ItemType};
 use trovato_kernel::tap::UserContext;
 use trovato_test_utils::ScratchDb;
@@ -476,20 +476,18 @@ async fn the_upgrade_gives_every_permanent_file_a_media_item_and_its_uses() {
     )
     .await;
     let staged = old_file(pool, "staged.png", "image/png", 1, Some("")).await;
-    let stage = Stage::create(
-        pool,
-        CreateStage {
-            label: "bg15gb".to_string(),
-            machine_name: "bg15gb".to_string(),
-            description: None,
-            visibility: None,
-            is_default: None,
-            weight: None,
-        },
+    // As the release of that schema writes one: this release's own table is not there yet.
+    let stage = Uuid::now_v7();
+    sqlx::query(
+        "WITH tag AS (INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
+             VALUES ($1, 'stages', 'bg15gb', 0, 1, 1) RETURNING id) \
+         INSERT INTO stage_config (tag_id, machine_name, visibility, is_default) \
+             VALUES ($1, 'bg15gb', 'internal', false)",
     )
+    .bind(stage)
+    .execute(pool)
     .await
-    .expect("create a stage")
-    .id;
+    .expect("create a stage");
     sqlx::query(
         "WITH rev AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
              VALUES (gen_random_uuid(), $1, $2, 'Seeded', 1, $3, 2, 'staged') RETURNING id) \

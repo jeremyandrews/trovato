@@ -141,11 +141,11 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 143 tables: 95 site, 21 both, 27 operator (site_gather_query, S7, which made gather_query the operator's; comment_search_fields and comment_search_pending, BG11 part 11; category, site since S8; comment_link_name, BG11 part 10; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
+**Counts.** 144 tables: 96 site, 21 both, 27 operator (site_stage, S9; site_gather_query, S7, which made gather_query the operator's; comment_search_fields and comment_search_pending, BG11 part 11; category, site since S8; comment_link_name, BG11 part 10; search_index_incomplete, B663; `category_tag_hierarchy` a view since BG11 part 13; site_lens_config and site_search_field_config, S11, which made lens_config and search_field_config the operator's; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 48 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-S4 closed V6, S5 closed V7, S7 closed V9 and V10, S8 closed V11, S26 closed V3 and V29, and S11
-closed V14 and V15, so 20 are open.
+S4 closed V6, S5 closed V7, S7 closed V9 and V10, S8 closed V11, S9 closed V12, S26 closed V3
+and V29, and S11 closed V14 and V15, so 19 are open.
 
 ### Tables
 
@@ -172,14 +172,14 @@ closed V14 and V15, so 20 are open.
 | `catalogue_split` | operator | none | - | - | which kinds of definition the first start after the upgrade divided between the catalogue, the templates and the sites (S5) |
 | `catalogue_definition` | operator | none | - | - | what the kernel and each plugin ship: owner, kind, id and shipped SHA-256 (S4) |
 | `category` | site | `tenant_id` | `tenant_id` | - | keyed `(tenant_id, id)` since S8 |
-| `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
+| `category_tag` | both | `tenant_id`; Live is every site's | `tenant_id` | - | the rows of the stages |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `comment_link_name` | both | `tenant_id` | `tenant_id` | - | the names a comment type has used for links, `NULL` for a type every site reads, the main site for a template; a trigger on both type tables writes and reads it, so a move writes the names before the types (BG11 part 10) |
 | `comment_search_fields` | site | `tenant_id` | rebuilt | - | the fields of a comment type whose comments' search entries cron makes again, because the type says something else of them; an entry is made where its comment is written, so a move leaves it out (BG11 part 11) |
 | `comment_search_pending` | site | via `host_id` | rebuilt | - | replies whose search entries cron makes again, because too many stand under a comment that was hidden or shown; an entry is made where its comment is written, so a move leaves it out (BG11 part 11) |
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
-| `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
+| `config_stage_association` | site | `stage_id` | via stage | - | no `tenant_id`; a trigger holds the stage to the site |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
 | `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
 | `gather_export_job` | both | `tenant_id` (nullable) | not exported | - | background gather exports; expire 24 hours after they finish, parts under `data-export/gather/` |
@@ -263,13 +263,14 @@ closed V14 and V15, so 20 are open.
 | `site_config` | both | `tenant_id`; falls back to network | `tenant_id` | V19 | network rows hold infrastructure |
 | `site_lens_config` | site | `tenant_id` | `tenant_id` | - | a site's own lenses (S11) |
 | `site_search_field_config` | site | `tenant_id` | `tenant_id` | - | a site's own search weights, a type's whole set (S11) |
+| `site_stage` | site | `tenant_id` | `tenant_id` | - | the name a site gave its stage, and its default mark (S9) |
 | `site_static_file` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | - | a site's own files under `/static/` (BG85h); a deleted row queues its object for removal |
-| `stage_config` | site | stage tag | via stage | V12 | no `tenant_id` |
-| `stage_deletion` | site | `stage_id` | via stage | V12 | no `tenant_id` |
-| `stage_item_revision` | site | item, stage | via item | V12 | no `tenant_id` |
-| `stage_publish` | site | `stage_id` | via stage | V12 | no `tenant_id` |
-| `stage_published_revision` | site | item, stage | via item | V12 | no `tenant_id` |
-| `stage_retired_copy_translation` | site | item | via item | V12 | no `tenant_id` |
+| `stage_config` | site | stage tag | via stage | - | no `tenant_id`; the stage's tag names its site |
+| `stage_deletion` | site | `stage_id` | via stage | - | no `tenant_id`; a trigger holds the stage to the site |
+| `stage_item_revision` | site | item, stage | via item | - | no `tenant_id`; a trigger holds the stage to the site |
+| `stage_publish` | site | `tenant_id` | `tenant_id` | - | a trigger holds its stages to the site |
+| `stage_published_revision` | site | item, stage | via item | - | no `tenant_id` |
+| `stage_retired_copy_translation` | site | item | via item | - | no `tenant_id`; a trigger holds the stage to the site |
 | `system_log` | operator | none | - | - | operator log; kept on the source |
 | `template_origin` | site | `tenant_id` | `tenant_id` | - | which network template each of a site's copies came from, with its hash (S4) |
 | `tenant` | site | `id` | `id` | - | the site itself |
@@ -369,7 +370,7 @@ value for every site; registration (`RegistrationMode::load`, `user_registration
 | Gather definitions | `gather/registry.rs` `Registry` | both | the catalogue once and each site's own by `(site, id)`, all in memory; a change replaces that site's alone | - |
 | Gather distinct values, outbound aliases | `gather/gather_service.rs` | site | keyed `(site, key)` | - |
 | Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | site | one router per site that has gathers of its own, one for every other site | - |
-| Categories and tags | `gather/category_service.rs` | site | keyed `(site, category)`; a change clears that site's entries alone, one of the `stages` tags every site's | - |
+| Categories and tags | `gather/category_service.rs` | site | keyed `(site, category)`; a change clears that site's entries alone | - |
 | Permission cache | `permissions.rs` `user_cache` | site | keyed `(site, user)`; on a site, the network's implicit roles' network only grants too | V5 |
 | Users | `services/user.rs` cache | both | by account id; each account is one tenant's since BG56 | - |
 | Items | `content/item_service.rs` cache | site | by item id, checked against the site | - |
@@ -517,14 +518,10 @@ within each group by what breaks a move.
   categories; `category.id` was the install wide primary key, so a site's
   tags hung off a network row, and a name the network had no other site could
   use.
-- **V12. Stages.** `tenant_scope::sql_filter_tag` (called from
-  `models/category.rs`, `content/owned_vocabulary.rs`,
-  `content/field_values.rs`) and `models/stage.rs` (`find_by_id`,
-  `find_by_machine_name`, `list_all`) read the `stages` category for every
-  site; `stage_config`, `stage_deletion`, `stage_publish`,
-  `stage_item_revision`, `stage_published_revision`,
-  `stage_retired_copy_translation` and `config_stage_association` have no
-  `tenant_id`. Part S9.
+- **V12. Stages.** Closed by S9 ("What S9 built"). `models/stage.rs` and
+  every read of the `stages` category gave every site the network's stages,
+  and the tables of what is in a stage named no site, so one stage held what
+  every site had staged and only the main site could publish it.
 - **V13. Group types.** `group/service.rs` reads `tenant_id IS NULL OR
   tenant_id = $2`; `group_type_no_shadow` refuses the name. Part S10 (with
   BG52c and BG65).
@@ -621,7 +618,7 @@ within each group by what breaks a move.
 - **V32. No way to move a site.** `trovato site` (`SiteAction` in
   `main.rs`) has `create`, `member`, `role`, `domain`, `disable`, `enable`
   and `plugin`; no read only window, export, import or delete.
-  `trovato config export --site` leaves out roles, stages, vote kinds,
+  `trovato config export --site` leaves out roles, vote kinds,
   accounts, comments, groups and logs, and remaps nothing; it is a site's configuration, not the whole site. Parts S28 to S30.
 
 ## Catalogue definitions, templates and a site's own
@@ -1198,7 +1195,7 @@ written work it continues, replaces or must merge beside.
 | S6 | Text formats, the same way, with the main site's edit writing its own copy (V8) | migration replacing `site_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
 | S7 | Gathers keyed per site: `gather_query` holds the catalogue and `site_gather_query` every site's own, keyed `(tenant_id, query_id)`; a site's gather may take a catalogue gather's id; operator written gathers serve only on the main site and are templates for new sites; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10). Tiles became each site's own when BG15 moved them to placements | migration, `gather/store.rs`, `gather/registry.rs`, `gather/gather_service.rs`, `routes/live.rs`, `services/catalogue_split.rs`, `services/site_templates.rs`, `config_storage/*` | S4 | landed | builds on BG55 and BG66a's router rebuild |
 | S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it could use, which its tags name already; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/tag_kind.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs`, `config_storage/*`, `host/sql_scope.rs`, `services/site_templates.rs` | S4 | landed | - |
-| S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their site; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
+| S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage is one site's; `sql_filter_tag` removed (V12). See "What S9 built" | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | landed | BG11 stage parts (merge beside) |
 | S10 | Group types are site data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the site owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a site's own types) |
 | S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | landed | the static index per site (S12) |
 | S12 | Each site's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
@@ -1322,15 +1319,38 @@ V11 is closed: every site has its own categories. A site's owner renames, reorde
 - **The upgrade** (`incompatible_categories_per_site`) runs in one transaction, with planned downtime. Each site gets a copy of every category of the main site that has no owner, and of an owned one it holds a tag in or whose owner is an item of the site. A site that has the name keeps its own. A tag in a category that only another site has, which a `config import` without `--site` could make, gives its site a copy of that category too, with its owner: the owner answers for nothing there, so nobody sees the copy but who administers every category or every one of that kind of owner, and whom the owner's plugin lets in, where one without an owner would be everybody's to read. Stopping there would leave an operator between two releases, after other migrations are done. No two sites had one name before, so there is one category to copy. A copy it makes has no row in `template_origin`: what the site had was the main site's row itself, not a copy of a template.
 - **Deleting.** A category's deletion takes that site's tags in it, each as a deletion of one tag, by the service; the foreign key does the same for a statement that skips it. A site's deletion takes its categories. A site with an item was refused before by `item.tenant_id`; with the new cascade that key and the one from the tags to their category would be checked in an order nothing promises, so the trigger `tenant_with_items_stays` refuses it first.
 - **New sites and adoption.** `create_site` copies `tags`, `topics` and `stages` (`TemplateKind::Category`), never a tag, and `trovato site adopt-template <site> category <id> [--replace]` any other. A copy has no owner, and an owned category is no template: its owner is an item of the main site. A category's tag type changes only while it has no tag, by `--replace` and by an import (`tag_kind::refuse_type_under_tags`): a tag keeps the type it was made with, and its form, its save and an import judge it by that. A config file names the tag type when it is not `tag`.
-- **Stages.** The rows of the workflow stages stay the main site's, which every site reads (S9 changes that). Each site has the category row `stages`, so that the screens and the API that list a site's categories show what they did; renaming or deleting it on a site is refused (`CategoryRefused::Stages`).
+- **Stages.** Each site has the category row `stages`, so that the screens and the API that list a site's categories show what they did; renaming or deleting it on a site is refused (`CategoryRefused::Stages`).
 - **Races.** Two creations of one name on one site: the key decides, and the second is told the name exists. A tag write locks its category first, and before that waits for the statements deleting sites (the shared side of the advisory lock (96, 1)) in the same statement, since such a statement takes the site's categories: no page or write asks a statement more. A tag made while its category is deleted is refused, or goes with it.
 - **Plugins.** The table `category` is closed to every plugin. Were it opened to one (`db_policy::EXCEPTIONS`), it is one site's off a site's host too: `host::sql_scope::scope_categories` limits what a raw statement reads and writes of it to the main site's, and the structured calls do the same. A name that a visible `WITH` query defines is no table, for this and every other rewriting of raw SQL (`host::with_names`). The vocabulary host functions and the owned categories go through the model, by site.
 - **Gathers.** A join to `category`, or from it, stays on the site of the row it starts from, so a list of every site's rows on the main site finds each row's own category once.
 - **Configuration.** With `--site` a category is the site's own. Without it an export holds the main site's rows of every kind, and the network's: `config_storage::yaml::of_the_main_site` leaves out what another site holds, by the same `holders` that decide for `--site`. It held every site's rows before, without what they refer to, so a fresh install refused the set. It names each other site with the command that exports it. An import without it leaves a tag stored on another site as it is, as it leaves that site's category, with a warning for each site that names no command, since the whole set is not for `--site` (`leave_other_sites_tags`), and refuses a tag under another site's parent before it writes (`refuse_parents_of_other_sites`). A tag whose slug is taken stops an import before it writes anything, where the database refused the row half way.
-- **Caches.** The category service keeps each site's rows apart, and a change clears that site's entries alone, on every server; a change of a stage clears every site's.
+- **Caches.** The category service keeps each site's rows apart, and a change clears that site's entries alone, on every server.
 - **A guard.** `category` is an entry of `KINDS` in `definitions_read_by_site_test`.
 
 **Measured.** On a database with 100 sites beside the main one, 10 categories of the main site and 100,000 tags, the migration took 0.18 s and the whole `trovato migrate` 6 s. It made 1,000 copies, and no row of `item` changed. With 297 of the tags on 94 sites in a category that only another site has, it made 179 copies more and took as long (0.17 s, 0.09 s of it for those copies). The tag list of a category and the lookup of a tag's address read the tags through `idx_item_tag_prefix` and `idx_item_tag_slug` alone (1 ms and less); the stages beside them are one small table with an index for each, which the planner reads whole while it holds a few rows.
+
+## What S9 built
+
+Live is one stage for everyone (`LIVE_STAGE_ID`), changed by the main site alone. Every other stage is one site's, and a site's owner does on their own address all an operator does on the main site: make, name, order, make default, switch, preview, review, publish, discard, undo and delete, on the same screens, API addresses and tools. V12 is closed.
+
+- **Which site a stage is.** `category_tag.tenant_id` of its row in the category `stages`. `stage_config.machine_name` stays unique over the install and `stage_config.is_default` stays the main site's default, because the release before reads both. A stage of another site has a generated `machine_name` there, which nothing shows, and a row in `site_stage` with the name its people gave it (`local_name`, unique on the site, never `live`) and the site's own default mark (at most one a site; none means Live). `models::Stage` is the one reader: `list_all` answers which stages the site in scope has, and `default_of_site`, over the database function `default_stage_of(site)`, where its new content lands. An insert of an item calls the same function.
+- **Another site's stage does not exist.** `Stage::find_by_id` finds Live and the site's own. Every review, publish, discard and undo starts from it, so an id of another site is the same "no stage" as one that never was. Publish records name their site (`stage_publish.tenant_id`) and are read by it, also once their stage is gone.
+- **The database refuses the rest.** Triggers on `item`, `item_revision`, `url_alias`, `stage_item_revision`, `stage_deletion`, `config_stage_association`, `item_reference`, `item_unique`, `file_managed`, `stage_retired_copy_translation` and `stage_publish` refuse a row whose stage is another site's (constraint `stage_of_its_own_site`); a write on Live runs none of them. (`stage_publish` takes the id of a stage that is gone.) One case is read for the writer instead: a new item of a site in the main site's default stage goes to the site's own default, because the release before gives every site's new content that stage.
+- **Access.** An item in a stage of another site is decided as in a stage that does not exist: `StageFacts::OfAnotherSite` in Rust, the same constructor in Lean (`stage_of_another_site_is_missing`), and the stage's site compared with the row's in the file rules' SQL.
+- **Permissions.** `use stages` and `publish stages` are no longer network only, and `administer site stages` is new. A new site's `owner` has the three, a migration gives them to every existing owner, and no other role gets one. They are among the permissions a site alone decides about (`SITE_CHOSEN_PERMISSIONS`), so no role of the network gives one on a site.
+- **Live on a site.** A site may make it the default of its new content again, and change nothing else of it. The category `stages` itself is changed by no site: its tags are the stages, which have their own screen and permission.
+- **No site waits for another.** Publishes take turns on one site only: the lock's key names the site, and the main site's is the one the release before takes. A discard locks nothing for an entry the stage does not hold. What a publish deletes or changes on Live, every site's stage, names the site beside the id, and a deletion waiting for an id that another site has since is dropped unapplied.
+- **After a publish.** On the main site every cache is emptied, as before. On a site, that site's item cache generation goes up and the edge drops that site's pages (`purge_of_site`) and what an ordinary save there drops: the pages of the published items, and every page that lists items, since a network wide listing of the main site may hold them. The menu cache knows no site, so it is emptied only when an address, a menu link, a deletion or configuration was published, or an item that a menu link of the site leads to: a menu holds the title of that page and whether it is on Live. A discard does the same, without the edge, which holds nothing of a stage. A stage made, changed or deleted empties the site's own categories.
+- **Config.** `config export --site` writes the site's own stages with the names it gave them. `config import --site` brings a stage in as the site's own: the stage that has the file's name on the site, or a new one. Of Live's file a site takes only whether it is the default. A row whose file names a stage the site does not have stops the import before anything is written. Without `--site`, a stage of another site is left out with a warning, and a file of another site's stored row (an export from before has every site's) keeps it in that site's own stage: one that names a network stage goes to the copy the site has of it, and when there is none the import stops before anything is written.
+- **A deleted site** takes its stages and what is in them (`tenant_stages_deleted`). What it has on Live still keeps it, as since S8.
+- **The migrations.** The first makes the tables and the copies: each site gets a copy of each network stage it had anything in (an item, a version, an address, a menu link, a deletion, configuration, or a publish to undo), with its name, label, visibility and order, of the network's default when that is not Live, as its own default, and of each stage a transition of `workflow.editorial` names, so that no site loses a move it had. The second moves what each site had to its copy, 5,000 items a transaction with all that each holds, and goes on where it stopped when it is interrupted. The third makes one publish record of several sites into one for each, with that site's entries alone, so each site undoes its own part. The fourth puts the refusal above in force.
+- **What earlier releases left.** A row that goes from a network stage to its site's copy changed its stage's name and nothing else, so the checks that came after such rows were stored do not ask: the claim on an address (`url_alias_claim`) and the rule on a menu link's parent (`menu_link_stage_rule`) return for it (`stage_became_its_copy`), and a version goes by its item's site, since old ones say the main site's. Two pages at one address and a link under one of another stage stay as they were. Every other write is checked as before.
+- **Waiting.** The first and the last file need every table of content. They ask for all at once for less time than the database takes to look for a deadlock, and after that only when every transaction that was in the way has ended, so that no save is stalled again and again. A vacuum is waited for alone and for longer, which makes the database end its own. The log says what the upgrade waits for.
+- **Saves of the release before while they run.** It knows the network's stages alone and may save at any moment between the first migration and the fourth. Until the fourth the triggers refuse nothing it saves. What an item holds (translations, addresses, references, unique values, pending changes, versions) names the network's stage as long as the item or its pending change is there, and moves with it in one transaction that holds the item's row, which every save of the item holds too. Whatever else a site writes into a network stage is stored in the site's copy, made then if there is none. Where both the network's stage and the copy have a row of one thing, the newer stays. The moving transaction gives way: it passes over an item somebody holds, and gives up and comes again when it has waited half a second. An undo of a network publish that holds a site's content is refused meanwhile, with nothing written.
+- **Pruning.** `trovato stage prune-publishes` deletes old publish records of every site, and with `--site` of that one. The network's stages stay the main site's with what the main site has in them.
+- **Commands.** `trovato stage --site <machine name> ...` works on a site's stages.
+
+`workflow.editorial` stays one setting of the main site until S15. Its transitions name stages by machine name. On a site they apply only between Live and the stages the upgrade copied from the network's (`site_stage.copied_from`), where they applied before. A stage a site made itself follows none of them, whatever its name: otherwise a rule of the main site could put on Live what the site's owner has let nobody publish.
 
 ## What S11 built
 
@@ -2145,7 +2165,7 @@ with roles and assignments optionally scoped to a site:
   `owner` (`site_roles::refuse_owner_grants`).
 - **Network only permissions.** No site role ever reaches the network's
   shared definitions (item types, gathers and text formats, plugins, access
-  rules, stages), the network's accounts, an unfiltered text format, or
+  rules), the network's accounts, an unfiltered text format, or
   theme and template editing, whatever it is named:
   `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
   a short allowlist) is refused when granted to a site role and dropped from
@@ -2505,7 +2525,7 @@ gives jobs a tenant.
 - **Vocabularies and stages.** A vocabulary (`category`) of the default
   tenant was shared by every site until S8; since then each site has its own
   and reads no other ("What S8 built"). Tags
-  are always per site, except the workflow stages (tags of the `stages`
+  are always per site, except, until S9, the workflow stages (tags of the `stages`
   vocabulary), which every site shares.
 - **Caches keyed by id alone** were the one place a filter in SQL was not
   enough: the item cache now keeps each item's site beside it and checks it
@@ -2521,7 +2541,8 @@ gives jobs a tenant.
   `GET /api/v1/query/{id}/execute` now answers `404` for a gather it does
   not know, or one not served on this host, as `GET /api/v1/query/{id}`
   already did (it answered `500` before).
-- **Network wide writes refused on a site host:** publishing a stage, and
+- **Network wide writes refused on a site host** (until S9, which gave each
+  site its own stages): publishing a stage, and
   creating, renaming or deleting a stage or a tag of the `stages`
   vocabulary, run from the main site only, since they move or change
   every site's content at once. A new tag is checked against a vocabulary
@@ -3342,7 +3363,7 @@ writes the scope's tenant. Without `--site` nothing changed.
 | `category`, `tag` | per site | `Category::create`/`update`, `direct.rs` `save_tag` |
 | `search_field_config` | per site (`site_search_field_config`, S11) | `search::weights::configure` |
 | `gather_query` | per site (`tenant_id`; `NULL` is shared) | `direct.rs` `save_gather_query` |
-| `stage` | network only | `direct.rs` `save_stage` |
+| `stage` | one site's; Live is every site's, and a site takes only its default mark | `direct.rs` `save_stage`, `save_site_stage` |
 | `url_alias` | per site | `direct.rs` `save_url_alias` |
 | `file` | per site, bytes under the site's prefix | `FileService::store_within_ceiling` |
 | `item` | per site | `direct.rs` `save_item` |
@@ -3359,7 +3380,7 @@ The class is decided once, in `config_storage::site`. Under `--site`:
   values are never resolved for a site (the secret variables are network
   only).
 - **Inherited.** A file whose id the network holds, stored exactly as the
-  file says (a built in text format, a `stages` tag, a gather a plugin
+  file says (a built in text format, a gather a plugin
   seeded), is what every site inherits already: skipped with a warning and
   counted as `skipped`. So a whole single site export loads into a hosted site,
   writing only what is the site's own.

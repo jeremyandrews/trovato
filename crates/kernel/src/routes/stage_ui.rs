@@ -152,9 +152,7 @@ pub async fn admin_indicator(
     // The link only when the review would open: never a refused or failed
     // review offered as an empty one.
     let review = match &current {
-        // The review is an install page (BG102): never offered on a site's
-        // host, as the preview banner's is not.
-        Some(stage) if viewer.can(PUBLISH_STAGES) && !crate::tenant_scope::on_site_host() => {
+        Some(stage) if viewer.can(PUBLISH_STAGES) => {
             match state.stage().stage_counts(stage.id, viewer).await {
                 Ok(counts) => counts.map(|counts| ReviewLink {
                     href: review_href(stage.id),
@@ -285,10 +283,7 @@ pub async fn preview_banner(
     Some(PreviewBanner {
         label: stage.label,
         form,
-        // The review runs from the network host only: on a site's own host
-        // it would be refused, so it is not offered.
-        review_href: (viewer.can(PUBLISH_STAGES) && !crate::tenant_scope::on_site_host())
-            .then(|| review_href(stage.id)),
+        review_href: viewer.can(PUBLISH_STAGES).then(|| review_href(stage.id)),
     })
 }
 

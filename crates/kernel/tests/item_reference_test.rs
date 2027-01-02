@@ -878,7 +878,7 @@ fn the_rebuild_yields_exactly_the_incremental_rows() {
         let app = shared_app().await;
         let (tenant, machine) = site(app, "rebuild").await;
         let (target, source) = types(app, "rebuild").await;
-        let s = stage(app, "bg15br").await;
+        let s = on_site(tenant, stage(app, "bg15br")).await;
         let (ids, before) = on_site(tenant, async {
             let (a, b) = targets(app, &target).await;
             let one = create(app, &source, two_references(a, b)).await;

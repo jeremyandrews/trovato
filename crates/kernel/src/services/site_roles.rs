@@ -123,6 +123,9 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site tiles",
     "administer site menus",
     "view site audit trail",
+    "administer site stages",
+    "use stages",
+    "publish stages",
     "use filtered_html",
     "use page builder",
 ];
@@ -1810,7 +1813,6 @@ mod tests {
             "use some_new_format",
             "administer users",
             "administer themes",
-            "use stages",
         ] {
             assert!(
                 refuse_network_only(Uuid::nil(), &[p]).is_err(),
@@ -1826,6 +1828,9 @@ mod tests {
                     "use ai",
                     "configure ai",
                     "view ai usage",
+                    "use stages",
+                    "publish stages",
+                    "administer site stages",
                 ]
             )
             .is_ok()
@@ -1837,6 +1842,11 @@ mod tests {
     /// existing site's owner holds something other than a new site's owner.
     #[test]
     fn the_migration_seeds_existing_sites_with_the_same_roles() {
+        const STAGES: [&str; 3] = [
+            crate::stage::ADMINISTER_SITE_STAGES,
+            "use stages",
+            "publish stages",
+        ];
         const PART_NINE: [&str; 3] = [
             "administer site item types",
             "administer site gathers",
@@ -1890,6 +1900,9 @@ mod tests {
                     // Granted to existing sites' owners by BG57s26's migration,
                     // which `tests/site_audit_test.rs` runs.
                     .filter(|p| **p != crate::models::role::VIEW_SITE_AUDIT_TRAIL)
+                    // Granted to existing sites' owners by BG57s9's migration,
+                    // which `tests/site_stages_upgrade_test.rs` runs.
+                    .filter(|p| !STAGES.contains(p))
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -1917,6 +1930,9 @@ mod tests {
             crate::services::tile_edit::ADMINISTER_SITE_TILES,
             crate::services::site_menu::ADMINISTER_SITE_MENUS,
             crate::models::role::VIEW_SITE_AUDIT_TRAIL,
+            STAGES[0],
+            STAGES[1],
+            STAGES[2],
         ] {
             for (role, permissions) in SEEDED_ROLES {
                 assert_eq!(permissions.contains(&own), *role == OWNER, "{role} {own}");

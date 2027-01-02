@@ -28,7 +28,7 @@ use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
 use crate::models::menu_link_store::{LinkWrite, OWN_KEYS, without_own_keys};
-use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
+use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility, StagesOfItems};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
 use crate::plugin::field_guards;
@@ -1083,7 +1083,7 @@ fn managed_files_sql(translated: bool) -> String {
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
-         WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
+         WHERE sc.tag_id = f.media_stage_id AND ct.tenant_id = f.tenant_id) AS stage_exists, \
      EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id \
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
@@ -7751,7 +7751,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
-        let stages = self.stage_view().await?;
+        let stages = self.stages_off_live(items).await?;
         let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
         let groups = self
@@ -7774,6 +7774,20 @@ impl ItemService {
             );
         }
         Ok(all)
+    }
+
+    /// The stages of those of `items` that are not on Live, in one statement, and none
+    /// when every one is.
+    async fn stages_off_live(&self, items: &[Item]) -> Result<StagesOfItems> {
+        let off_live: Vec<(Uuid, Uuid)> = items
+            .iter()
+            .filter(|item| item.stage_id != LIVE_STAGE_ID)
+            .map(|item| (item.id, item.stage_id))
+            .collect();
+        if off_live.is_empty() {
+            return Ok(StagesOfItems::new());
+        }
+        Stage::of_items(&self.inner.pool, &off_live).await
     }
 
     /// The item that translation `id` is of, `None` when either is gone.
@@ -7835,7 +7849,7 @@ impl ItemService {
         operation: &'a str,
         user: &'a UserContext,
         groups: Option<&'a GroupPrefetch>,
-        stages: Option<&'a StageView>,
+        stages: Option<&'a StagesOfItems>,
         through: Option<&'a ViewedThrough>,
     ) -> crate::shallow::Shallow<'a, Result<crate::access::AccessFacts>> {
         crate::shallow::shallow(
@@ -7850,7 +7864,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
-        stages: Option<&StageView>,
+        stages: Option<&StagesOfItems>,
         through: Option<&ViewedThrough>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
@@ -7913,11 +7927,19 @@ impl ItemService {
         // make an item public: it is Missing, which denies.
         if item.stage_id != LIVE_STAGE_ID {
             let found = match stages {
-                Some(view) => Ok(view.stage(item.stage_id).cloned()),
-                None => Stage::find_by_id(&self.inner.pool, item.stage_id).await,
+                Some(read) => Ok(read.get(&(item.id, item.stage_id)).cloned()),
+                None => Stage::of_item(&self.inner.pool, item.stage_id, item.id).await,
             };
             facts.stage = match found {
-                Ok(Some(stage)) => StageFacts::of(&stage),
+                Ok(Some((stage, true))) => StageFacts::of(&stage),
+                Ok(Some((_, false))) => {
+                    warn!(
+                        stage_id = %item.stage_id,
+                        item_id = %item.id,
+                        "the item is in a stage of another site, denying access"
+                    );
+                    StageFacts::OfAnotherSite
+                }
                 Ok(None) => {
                     warn!(
                         stage_id = %item.stage_id,
@@ -10148,8 +10170,8 @@ impl ItemService {
             .filter(|item| item.stage_id != LIVE_STAGE_ID)
             .count();
         let stages = if off_live > 1 && !user.is_admin() {
-            match self.stage_view().await {
-                Ok(view) => Some(view),
+            match self.stages_off_live(items).await {
+                Ok(stages) => Some(stages),
                 Err(e) => {
                     // Each check then reads its own stage, as a single one does.
                     warn!(error = %e, "stages could not be read for a batch");
@@ -10179,7 +10201,7 @@ impl ItemService {
                     operation,
                     user,
                     Some(&groups),
-                    stages.as_deref(),
+                    stages.as_ref(),
                     Some(&through),
                 )
                 .await
@@ -10958,7 +10980,11 @@ impl ItemService {
     pub async fn stage_view(&self) -> Result<Arc<StageView>> {
         let stages = Stage::list_all(&self.inner.pool).await?;
         let value = SiteConfig::get(&self.inner.pool, WORKFLOW_KEY).await?;
-        let workflow = Workflow::resolve(value.as_ref(), &stages);
+        let workflow = if crate::tenant_scope::site_host_tenant().is_some() {
+            Workflow::resolve_on_site(value.as_ref(), &stages)
+        } else {
+            Workflow::resolve(value.as_ref(), &stages)
+        };
         Ok(Arc::new(StageView { stages, workflow }))
     }
 
@@ -11995,6 +12021,7 @@ mod tests {
             machine_name: name.to_string(),
             visibility: StageVisibility::Internal,
             is_default: false,
+            copied: false,
             weight,
             created: 0,
             changed: 0,

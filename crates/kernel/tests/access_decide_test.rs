@@ -2,10 +2,11 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 129 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 140 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
 //! fifteen by the tag rule, fourteen by the menu link rule, nine by the tile
-//! rule, ten by the translation rule, twelve by the profile rule),
+//! rule, ten by the translation rule, twelve by the profile rule, eleven by the
+//! stages of each site),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -45,7 +46,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 129, "the fixture holds 129 cases");
+    assert_eq!(cases.len(), 140, "the fixture holds 140 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -180,6 +181,7 @@ fn every_variant_round_trips_through_json() {
     let mut all = Vec::new();
     for (stage, groups) in [
         (StageFacts::Missing, GroupAccessFacts::Unreadable),
+        (StageFacts::OfAnotherSite, GroupAccessFacts::none()),
         (
             StageFacts::Found {
                 machine_name: "draft".to_string(),
@@ -325,7 +327,7 @@ fn a_tag_item_is_decided_by_the_tag_rule_alone() {
             facts.item.tag_owned = owned;
             let got = decide_item_access(&facts);
             let held = |p: &str| facts.viewer.permissions.iter().any(|h| h == p);
-            let stage_closed = facts.stage == StageFacts::Missing
+            let stage_closed = facts.stage.is_missing()
                 || (matches!(
                     facts.stage,
                     StageFacts::Found {
@@ -408,7 +410,7 @@ fn a_media_item_is_decided_by_the_media_rule_alone() {
         facts.item.used_by_viewable = false;
         let got = decide_item_access(&facts);
         // The stage step holds for media as for content.
-        let stage_closed = facts.stage == StageFacts::Missing
+        let stage_closed = facts.stage.is_missing()
             || (matches!(
                 facts.stage,
                 StageFacts::Found {
@@ -464,7 +466,7 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
             facts.item.kind = 1;
             facts.item.host_viewable = host_viewable;
             facts.item.published = published;
-            let stage_closed = facts.stage == StageFacts::Missing
+            let stage_closed = facts.stage.is_missing()
                 || (matches!(
                     facts.stage,
                     StageFacts::Found {
@@ -526,7 +528,7 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
             facts.item.published = published;
             facts.item.target_viewable = target_viewable;
             facts.item.menu_permission = permission.map(str::to_string);
-            let stage_closed = facts.stage == StageFacts::Missing
+            let stage_closed = facts.stage.is_missing()
                 || (matches!(
                     facts.stage,
                     StageFacts::Found {
@@ -607,7 +609,7 @@ fn a_tile_item_is_decided_by_the_tile_rule_alone() {
                 facts.viewer.permissions.push(p.to_string());
             }
             let got = decide_item_access(&facts);
-            let stage_open = !matches!(facts.stage, StageFacts::Missing)
+            let stage_open = !facts.stage.is_missing()
                 && !(matches!(
                     facts.stage,
                     StageFacts::Found {
@@ -677,7 +679,7 @@ fn a_translation_is_decided_by_the_translation_rule_alone() {
                         .permissions
                         .push("translate content".to_string());
                 }
-                let stage_closed = facts.stage == StageFacts::Missing
+                let stage_closed = facts.stage.is_missing()
                     || (matches!(
                         facts.stage,
                         StageFacts::Found {
@@ -754,7 +756,7 @@ fn a_profile_is_decided_by_the_profile_rule_alone() {
                 if administers {
                     held.push("administer users".to_string());
                 }
-                let stage_closed = facts.stage == StageFacts::Missing
+                let stage_closed = facts.stage.is_missing()
                     || (matches!(
                         facts.stage,
                         StageFacts::Found {

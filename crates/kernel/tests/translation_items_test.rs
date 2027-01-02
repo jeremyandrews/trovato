@@ -396,7 +396,10 @@ fn a_translation_stays_beside_its_original() {
         let elsewhere = own_site("bg167-elsewhere").await;
         let app = host_app();
         let db = &app.db;
-        let stage = common::create_test_stage(app, "bg167").await;
+        let stage = site
+            .own
+            .within(common::create_test_stage(app, "bg167"))
+            .await;
         let pool = db.clone();
         defer_cleanup(move || async move {
             for sql in [

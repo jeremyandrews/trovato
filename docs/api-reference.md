@@ -780,8 +780,9 @@ answers what would go. **Response (200):** `{"stage_id", "entity_key",
 stage holds no such entry; 400 for a staged menu link that a menu link not on
 the stage hangs under, since removing it would change that link.
 
-Review, publish and discard answer 400 on a site's own host: stages are
-worked on from the main site.
+On a site's own host these work on that site's stages, with the permissions
+its roles hold there. A stage of another site answers 404, as one that does not
+exist.
 
 ---
 

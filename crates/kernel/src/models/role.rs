@@ -162,6 +162,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // (BG57s26, `/admin/reports/audit` and `/admin/reports/tools`), granted as
     // the tiles' permission is.
     "view site audit trail",
+    // A site's own stages on the site's own host (BG57s9, `crate::stage`): make,
+    // name, order and delete them, and choose where new content lands. Granted as
+    // the tiles' permission is, with `use stages` and `publish stages`.
+    "administer site stages",
     // The menus of the network's own site and of a single site (BG100). A
     // migration grants it to every role there holding `administer site`,
     // which opened them before.
@@ -283,7 +287,7 @@ pub fn refuse_retired(permission: &str) -> std::result::Result<(), RetiredPermis
 
 /// Permissions no site role ever holds (hosted tenancy part 8): what reaches
 /// the network's shared definitions (item types, gathers, text formats,
-/// plugins, access rules, stages, themes and templates, languages), every
+/// plugins, access rules, themes and templates, languages), every
 /// account on the network, or the running install. Refused when granted to a
 /// site's own role, and dropped from what any assignment on a site grants, so
 /// a site role named anything holds none of them.
@@ -319,8 +323,6 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "administer webhooks",
     "administer captcha",
     "administer seo",
-    "use stages",
-    "publish stages",
     "apply proposals",
     "clear caches",
     "run cron",
@@ -345,15 +347,27 @@ pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use ai image generation",
     "use block editor",
     "use page builder",
+    // Reading the stages of its own site (BG57s9).
+    "use stages",
 ];
 
-/// The permissions that spend or show a site's own AI. Its own roles may hold
-/// them, and only its own roles give them there: each site pays for its own
-/// AI, so a grant of the network's (its implicit roles', or a network role an
-/// account holds) never reaches a hosted site, and a new site's roles are not
-/// given them from the network's. Until the owner grants them, the site's
-/// administrators alone hold them.
-pub const SITE_CHOSEN_PERMISSIONS: &[&str] = &["use ai", "configure ai", "view ai usage"];
+/// The permissions a site alone decides about. Its own roles may hold them, and only
+/// its own roles give them there, so a grant of the network's (its implicit roles',
+/// or a network role an account holds) never reaches a hosted site, and a new site's
+/// roles are not given them from the network's.
+///
+/// - Those that spend or show its AI: each site pays for its own. Until the owner
+///   grants them, the site's administrators alone hold them.
+/// - Those that open its stages (BG57s9), with text nobody outside may read yet. Its
+///   `owner` role is made with them.
+pub const SITE_CHOSEN_PERMISSIONS: &[&str] = &[
+    "use ai",
+    "configure ai",
+    "view ai usage",
+    "use stages",
+    "publish stages",
+    "administer site stages",
+];
 
 /// Whether an account's own network role gives `permission` on a hosted site
 /// too: everything it grants but [`SITE_CHOSEN_PERMISSIONS`].
@@ -459,7 +473,7 @@ pub fn is_network_only(permission: &str) -> bool {
 /// Whether `permission` is `use <format>` for a text format `site` owns, the
 /// one `use ...` permission outside the network's list a site role may hold.
 pub fn is_site_format_permission(site: Uuid, permission: &str) -> bool {
-    // A format named like a network permission (`ai`, `stages`) never makes
+    // A format named like another permission (`ai`, `stages`) never makes
     // that permission the site's to hold.
     !NETWORK_ONLY_PERMISSIONS.contains(&permission)
         && !KERNEL_PERMISSIONS.contains(&permission)

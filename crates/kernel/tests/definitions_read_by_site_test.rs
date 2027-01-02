@@ -269,6 +269,67 @@ const KINDS: &[Kind] = &[
                 1,
                 "the cleanup of a test's own site, by its tenant id",
             ),
+            (
+                "crates/kernel/src/models/stage.rs",
+                2,
+                "a site's own category of its stages, made with the first and read by its tenant id",
+            ),
+            (
+                "crates/kernel/migrations/20270103044128_site_stages.sql",
+                4,
+                "the category of the stages of a site that has none yet, by its tenant id: for the \
+                 copies, and for one made while the upgrade runs",
+            ),
+        ],
+    },
+    Kind {
+        tables: &["stage_config", "site_stage"],
+        instead: "Live is every site's, and every other stage is one site's. In Rust use `Stage`: \
+                  `list_all`, `find_by_id` and `default_of_site` answer for the request's site; \
+                  in SQL ask `default_stage_of(site)` where its new content lands.",
+        since: "20270103063551",
+        allowed: &[
+            (
+                "crates/kernel/src/models/stage.rs",
+                10,
+                "the model: the one read of a site's stages, and its writes by a stage's id",
+            ),
+            (
+                "crates/kernel/src/access/files.rs",
+                2,
+                "the stage of an item, of the item's own site or Live, and its name beside it",
+            ),
+            (
+                "crates/kernel/src/content/item_service.rs",
+                1,
+                "the stage a file waits on, of the file's own site",
+            ),
+            (
+                "crates/kernel/src/config_storage/direct.rs",
+                2,
+                "the main site's stages in its import and its reset, by their ids",
+            ),
+            (
+                "crates/kernel/src/config_storage/site.rs",
+                1,
+                "which sites hold the stage of an id, asked for every site at once",
+            ),
+            (
+                "crates/kernel/src/config_storage/yaml.rs",
+                2,
+                "the stages of the one site imported into, by its tenant id, and the copies the site of \
+                 a stored row has",
+            ),
+            (
+                "crates/kernel/src/stage/review.rs",
+                2,
+                "the name of the stage under review, which the service found for the site",
+            ),
+            (
+                "crates/kernel/src/stage/undo.rs",
+                1,
+                "the stage the kernel generated for one undo, by its id",
+            ),
         ],
     },
 ];

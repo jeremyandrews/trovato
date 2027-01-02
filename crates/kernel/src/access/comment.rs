@@ -36,8 +36,8 @@
 //! rule, the last one row by row over a batch.
 
 use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, PluginVerdict, StageFacts, ViewerFacts,
-    has_permission, stage_is_internal,
+    AccessDecision, AccessFacts, AccessStep, PluginVerdict, ViewerFacts, has_permission,
+    stage_is_internal,
 };
 
 /// See, edit and delete every comment of an item one may view.
@@ -66,9 +66,7 @@ pub fn may_post_comment(viewer: &ViewerFacts) -> bool {
 /// comment, after the administrator bypass.
 pub fn step_comment(facts: &AccessFacts) -> AccessDecision {
     let viewer = &facts.viewer;
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::CommentDeny);
     }
     let held = |p: &str| has_permission(viewer, p);

@@ -236,7 +236,8 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT entity_type, entity_id, deleted_at, base_revision_id, base_version \
+        "SELECT entity_type, entity_id, deleted_at, base_revision_id, base_version, \
+                stage_entity_site(entity_type, entity_id) AS site \
          FROM stage_deletion \
          WHERE stage_id = $1 ORDER BY entity_type, entity_id{}",
         for_update(lock)
@@ -248,6 +249,9 @@ pub(crate) async fn load_snapshot(
     // A record of a kind the publish applies must name a row by UUID; one
     // that does not fails the publish and stays recorded, rather than being
     // discarded unapplied.
+    // One that names a row of another site, which has taken the id of a row that is
+    // gone, deletes nothing and shows nothing of it: the publish drops the record.
+    let own = crate::tenant_scope::write_tenant();
     let mut item_deletions: Vec<ItemDeletion> = Vec::new();
     snapshot.deletions = rows
         .iter()
@@ -257,6 +261,12 @@ pub(crate) async fn load_snapshot(
             let deleted_at: i64 = r.get("deleted_at");
             let base: Option<Uuid> = r.get("base_revision_id");
             let version: Option<String> = r.get("base_version");
+            if r.get::<Option<Uuid>, _>("site").is_some_and(|s| s != own) {
+                return Ok(Deletion::Other {
+                    entity_type,
+                    entity_id,
+                });
+            }
             let id = || {
                 Uuid::parse_str(&entity_id).with_context(|| {
                     format!("the stage's {entity_type} deletion record {entity_id:?} is not a UUID")
@@ -625,10 +635,12 @@ async fn load_other_stages(
     let aliases: Vec<String> = snapshot.aliases.iter().map(|a| a.alias.clone()).collect();
     let rows = sqlx::query(
         "SELECT DISTINCT stage_id, alias, language FROM url_alias \
-         WHERE alias = ANY($1) AND stage_id <> ALL($2) ORDER BY 1, 2, 3",
+         WHERE alias = ANY($1) AND stage_id <> ALL($2) \
+           AND tenant_id = (SELECT tenant_id FROM category_tag WHERE id = $3) ORDER BY 1, 2, 3",
     )
     .bind(&aliases)
     .bind(&excluded)
+    .bind(snapshot.stage_id)
     .fetch_all(&mut **tx)
     .await
     .context("failed to load other stages' aliases")?;
@@ -645,6 +657,8 @@ async fn load_other_stages(
          FROM config_stage_association a \
          JOIN config_stage_association b \
               ON a.entity_type = b.entity_type AND a.entity_id = b.entity_id \
+         JOIN category_tag own ON own.id = a.stage_id \
+         JOIN category_tag other ON other.id = b.stage_id AND other.tenant_id = own.tenant_id \
          WHERE a.stage_id = $1 AND b.stage_id <> ALL($2)/*REVISION*/ ORDER BY 1, 2, 3",
         Revision::ById("b.target_revision_id"),
     )))
@@ -863,6 +877,8 @@ async fn execute_batch(
         return Ok(());
     };
     let ids = ids(batch);
+    // Live is every site's stage, so what is changed there by id names the site too.
+    let site = crate::tenant_scope::write_tenant();
     match first {
         PublishStep::PublishConfig { .. } | PublishStep::PublishCategory { .. } => {
             bail!("config and categories are not stageable; the plan named {first:?}")
@@ -894,31 +910,36 @@ async fn execute_batch(
             counts.items_published += ids.len() as i64;
         }
         PublishStep::DeleteItem { .. } => {
-            // The same items the delete takes, on whichever site.
-            let freed = crate::aggregate::release_everywhere(tx, &ids).await?;
-            let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
-                .bind(&ids)
-                .execute(&mut **tx)
-                .await
-                .context("failed to delete staged items")?;
-            crate::content::comment_kind::release_hosts(tx, &ids).await?;
+            // The same items the delete takes.
+            let freed = crate::aggregate::release_of_site(tx, &ids, site).await?;
+            let deleted: Vec<Uuid> = sqlx::query_scalar(
+                "DELETE FROM item WHERE id = ANY($1) AND tenant_id = $2 RETURNING id",
+            )
+            .bind(&ids)
+            .bind(site)
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to delete staged items")?;
+            crate::content::comment_kind::release_hosts(tx, &deleted).await?;
             freed.recount(tx).await?;
-            debug!(rows = %deleted.rows_affected(), "deleted items");
+            debug!(rows = %deleted.len(), "deleted items");
             clear_records(tx, source, "item", &ids).await?;
             counts.items_deleted += ids.len() as i64;
         }
         PublishStep::DeleteAlias { .. } => {
-            let deleted = sqlx::query("DELETE FROM url_alias WHERE id = ANY($1)")
-                .bind(&ids)
-                .execute(&mut **tx)
-                .await
-                .context("failed to delete url aliases")?;
+            let deleted =
+                sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND tenant_id = $2")
+                    .bind(&ids)
+                    .bind(site)
+                    .execute(&mut **tx)
+                    .await
+                    .context("failed to delete url aliases")?;
             debug!(rows = %deleted.rows_affected(), "deleted url_alias");
             clear_records(tx, source, "url_alias", &ids).await?;
         }
         PublishStep::DeleteMenuLink { .. } => {
             for id in &ids {
-                MenuLink::delete_any_site_in(tx, *id).await?;
+                MenuLink::delete_of_site_in(tx, *id, site).await?;
             }
             clear_records(tx, source, "menu_link", &ids).await?;
         }
@@ -1018,13 +1039,14 @@ async fn publish_revisions(
          fields = r.fields, changed = $1 \
          FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \
-         WHERE i.id = s.item_id AND i.stage_id = $4 \
+         WHERE i.id = s.item_id AND i.stage_id = $4 AND i.tenant_id = $5 \
          RETURNING i.id, i.type, i.fields, i.tenant_id",
     )
     .bind(now)
     .bind(&items)
     .bind(&revisions)
     .bind(target)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_all(&mut **tx)
     .await
     .context("failed to make pending revisions current")?;

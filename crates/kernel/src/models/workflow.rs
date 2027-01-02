@@ -23,7 +23,7 @@ use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::models::stage::Stage;
+use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
 /// The site configuration key the kernel reads the workflow from.
@@ -77,6 +77,25 @@ impl Workflow {
     /// permission, is dropped and logged: it is never usable. A value that does
     /// not parse at all is an empty workflow, and is logged.
     pub fn resolve(value: Option<&serde_json::Value>, stages: &[Stage]) -> Self {
+        Self::resolve_among(value, stages.iter(), true)
+    }
+
+    /// [`Self::resolve`] on a site, where the setting is the main site's: between Live and
+    /// the stages the upgrade copied from those every site had, as it applied before. A stage
+    /// the site made follows none of it, whatever its name, so that no rule written elsewhere
+    /// moves what is on it. A name the site has no such stage for is no mistake, and not
+    /// logged.
+    pub fn resolve_on_site(value: Option<&serde_json::Value>, stages: &[Stage]) -> Self {
+        let network = stages.iter().filter(|s| s.id == LIVE_STAGE_ID || s.copied);
+        Self::resolve_among(value, network, false)
+    }
+
+    fn resolve_among<'a>(
+        value: Option<&serde_json::Value>,
+        stages: impl Iterator<Item = &'a Stage>,
+        unknown_is_logged: bool,
+    ) -> Self {
+        let stages: Vec<&Stage> = stages.collect();
         let Some(value) = value else {
             return Self::default();
         };
@@ -91,7 +110,9 @@ impl Workflow {
         let mut transitions = Vec::new();
         for t in raw.transitions {
             let (Some(from), Some(to)) = (id_of(&t.from), id_of(&t.to)) else {
-                warn!(from = %t.from, to = %t.to, "ignoring a workflow transition that names no stage");
+                if unknown_is_logged {
+                    warn!(from = %t.from, to = %t.to, "ignoring a workflow transition that names no stage");
+                }
                 continue;
             };
             if t.permission.trim().is_empty() || from == to {
@@ -181,6 +202,7 @@ mod tests {
             machine_name: name.to_string(),
             visibility: StageVisibility::Internal,
             is_default: false,
+            copied: false,
             weight: 0,
             created: 0,
             changed: 0,
@@ -215,6 +237,33 @@ mod tests {
             "a -> c is not implied"
         );
         assert!(!workflow.allows(b, a, &user(&["p"])), "nor is the reverse");
+    }
+
+    #[test]
+    fn on_a_site_only_live_and_copied_stages_follow_the_main_sites_workflow() {
+        let mut stages = [stage("live"), stage("copied"), stage("made")];
+        stages[0].id = LIVE_STAGE_ID;
+        stages[1].copied = true;
+        let all = json!({"transitions": [
+            {"from": "copied", "to": "live", "permission": "p"},
+            {"from": "live", "to": "copied", "permission": "p"},
+            {"from": "made", "to": "live", "permission": "p"},
+            {"from": "live", "to": "made", "permission": "p"},
+            {"from": "copied", "to": "made", "permission": "p"},
+            {"from": "made", "to": "copied", "permission": "p"},
+        ]});
+        let pairs: Vec<(Uuid, Uuid)> = Workflow::resolve_on_site(Some(&all), &stages)
+            .transitions()
+            .iter()
+            .map(|t| (t.from, t.to))
+            .collect();
+        let (live, copied) = (stages[0].id, stages[1].id);
+        assert_eq!(pairs, [(copied, live), (live, copied)]);
+        assert_eq!(
+            Workflow::resolve(Some(&all), &stages).transitions().len(),
+            6,
+            "the main site's own stages follow all of it"
+        );
     }
 
     #[test]
