@@ -1163,6 +1163,7 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     rows.push(field_index_requirement(&state).await);
     rows.extend(site_problem_requirements(&state));
     rows.push(second_factor_requirement(&state).await);
+    rows.push(privacy_notice_requirement(&state, &viewer).await);
     rows.push(match state.runtime().cookie_secure {
         crate::session::CookieSecure::Never => Requirement::new(
             "Session cookies",
@@ -1230,6 +1231,82 @@ async fn second_factor_requirement(state: &AppState) -> Requirement {
             }
         }
     }
+}
+
+/// What [`privacy_notice_requirement`] reads, in one statement: the main
+/// site's notice (`$1` its id, `$2` the key), the two settings that say who
+/// may register (`$3`, `$4`), and how many other active sites have no notice.
+const PRIVACY_NOTICES_SQL: &str = "SELECT \
+    (SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2), \
+    (SELECT value FROM site_config WHERE tenant_id = $1 AND key = $3), \
+    (SELECT value FROM site_config WHERE tenant_id = $1 AND key = $4), \
+    (SELECT COUNT(*) FROM tenant t WHERE t.status AND t.id <> $1 \
+        AND NOT EXISTS (SELECT 1 FROM site_config c \
+            WHERE c.tenant_id = t.id AND c.key = $2 AND c.value <> '\"\"'::jsonb))";
+
+/// The "Privacy notice" row (B479p3a): whether the main site collects
+/// personal data, by open registration or a contact form, with no notice, and
+/// on a hosted install how many active sites have none.
+async fn privacy_notice_requirement(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+) -> Requirement {
+    use serde_json::Value;
+
+    use crate::models::site_config::{
+        LEGACY_REGISTRATION_KEY, PRIVACY_NOTICE_KEY, RegistrationMode, USER_REGISTRATION_KEY,
+    };
+    type Row = (Option<Value>, Option<Value>, Option<Value>, i64);
+    const TITLE: &str = "Privacy notice";
+    let text = super::admin_nav::AdminText::for_page(state, viewer, "/admin/reports/status").await;
+    let read = sqlx::query_as::<_, Row>(PRIVACY_NOTICES_SQL)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .bind(PRIVACY_NOTICE_KEY)
+        .bind(USER_REGISTRATION_KEY)
+        .bind(LEGACY_REGISTRATION_KEY)
+        .fetch_one(state.db())
+        .await;
+    let (notice, mode, legacy, sites) = match read {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the privacy notices for the status report");
+            return Requirement::new(TITLE, text.plain("Could not be read", &[]), "warning");
+        }
+    };
+    let has_notice = notice
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|n| !n.is_empty());
+    let collects = RegistrationMode::resolve(mode.as_ref(), legacy.as_ref()).is_open()
+        || state.is_plugin_enabled(crate::plugin::names::CONTACT);
+    let hosted = matches!(
+        state.runtime().tenant_resolution,
+        crate::middleware::TenantResolution::Host
+    );
+    let (one, many) = match (!has_notice && collects, hosted && sites > 0) {
+        (false, false) if has_notice => {
+            return Requirement::new(TITLE, text.plain("Set", &[]), "ok");
+        }
+        (false, false) => return Requirement::new(TITLE, text.plain("Not needed", &[]), "ok"),
+        (true, false) => {
+            return Requirement::new(TITLE, text.plain("The main site has none", &[]), "warning")
+                .because("People can register or write to the main site, which links no privacy notice. Write a page that says what the site keeps about people, then set Privacy notice under Site settings.");
+        }
+        (false, true) => (
+            "{count} active site has none",
+            "{count} active sites have none",
+        ),
+        (true, true) => (
+            "The main site has none, and {count} active site has none",
+            "The main site has none, and {count} active sites have none",
+        ),
+    };
+    let found = crate::i18n::UiMessage::new(one)
+        .plural(many, sites)
+        .arg("count", sites.to_string());
+    Requirement::new(TITLE, text.message(&found), "warning").because(
+        "Each site links its own privacy notice and never another site's. The owner of a site sets it on the site's own settings page; the main site's is under Site settings.",
+    )
 }
 
 /// The "Site address" and "Outgoing email" rows, from the startup settings
