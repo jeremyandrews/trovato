@@ -877,44 +877,64 @@ fn a_config_import_stores_the_rest_and_starts_one_check() {
     });
 }
 
+/// The tests that start with the one declared type, one after the other.
+static DECLARED_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wait for the declared type; the next test has it once this one's rows are gone.
+async fn declared_turn() {
+    let turn = DECLARED_TURN.lock().await;
+    defer_cleanup(move || async move { drop(turn) });
+}
+
+/// The taps of the plugin that declares the type `DECLARED`.
+fn declaring() -> trovato_kernel::tap::TapDispatcher {
+    use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+    use trovato_kernel::tap::{TapDispatcher, TapRegistry};
+    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
+    runtime
+        .load_plugin(&common::project_root().join("plugins/test_item_writer"))
+        .expect("load the fixture: run ./scripts/ci-build-plugins.sh");
+    let runtime = Arc::new(runtime);
+    let taps = Arc::new(TapRegistry::from_plugins(&runtime));
+    TapDispatcher::new(runtime, taps)
+}
+
+/// Register what the plugin declares, as the start of a server does.
+async fn boot(app: &TestApp, dispatcher: &trovato_kernel::tap::TapDispatcher) {
+    let registry = trovato_kernel::content::ContentTypeRegistry::new(
+        app.db.clone(),
+        Duration::from_secs(60),
+        Default::default(),
+    );
+    registry.sync_from_plugins(dispatcher).await.expect("boot");
+}
+
+/// The type as the plugin's last version left it: declared, without `unique`.
+async fn as_before(app: &TestApp) {
+    sqlx::query(
+        "UPDATE item_type SET label = 'As before', settings = regexp_replace(\
+         replace(settings::text, 'Declared unique', 'As before'), \
+         '\"constraints\": \\{\"unique\": true\\}', '\"constraints\": {}', 'g')::jsonb \
+         WHERE type = $1",
+    )
+    .bind(DECLARED)
+    .execute(&app.db)
+    .await
+    .unwrap();
+}
+
 /// A plugin that declares `unique` on a field already in use: the rest of its
 /// declaration is stored at boot and the check starts, once however often it boots.
 #[test]
 fn a_plugins_declaration_on_a_used_field_starts_one_check() {
-    use trovato_kernel::content::ContentTypeRegistry;
-    use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
-    use trovato_kernel::tap::{TapDispatcher, TapRegistry};
     run_test(async {
         let app = shared_app().await;
+        declared_turn().await;
         app.cleanup_content_type_on_exit(DECLARED);
         forget_items_of(app, DECLARED);
-        let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
-        runtime
-            .load_plugin(&common::project_root().join("plugins/test_item_writer"))
-            .expect("load the fixture: run ./scripts/ci-build-plugins.sh");
-        let runtime = Arc::new(runtime);
-        let taps = Arc::new(TapRegistry::from_plugins(&runtime));
-        let dispatcher = TapDispatcher::new(runtime, taps);
-        let boot = || async {
-            let registry = ContentTypeRegistry::new(
-                app.db.clone(),
-                Duration::from_secs(60),
-                Default::default(),
-            );
-            registry.sync_from_plugins(&dispatcher).await.expect("boot");
-        };
-        boot().await;
-        // As the plugin's last version left it: declared, without `unique`.
-        sqlx::query(
-            "UPDATE item_type SET label = 'As before', settings = regexp_replace(\
-             replace(settings::text, 'Declared unique', 'As before'), \
-             '\"constraints\": \\{\"unique\": true\\}', '\"constraints\": {}', 'g')::jsonb \
-             WHERE type = $1",
-        )
-        .bind(DECLARED)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        let dispatcher = declaring();
+        boot(app, &dispatcher).await;
+        as_before(app).await;
         assert!(
             !is_unique(app, DECLARED).await,
             "the fixture is as it was before"
@@ -922,7 +942,7 @@ fn a_plugins_declaration_on_a_used_field_starts_one_check() {
         let ids = seed(app, DECLARED, 2, "'code ' || n").await;
         let held = hold(app, ids[1]).await;
 
-        boot().await;
+        boot(app, &dispatcher).await;
         let row = ItemType::find_by_type(&app.db, DECLARED)
             .await
             .unwrap()
@@ -936,7 +956,7 @@ fn a_plugins_declaration_on_a_used_field_starts_one_check() {
                 .await
                 .unwrap();
         assert_eq!(started.len(), 1, "the check started");
-        boot().await;
+        boot(app, &dispatcher).await;
         let after: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM item_unique_check WHERE item_type = $1")
                 .bind(DECLARED)
@@ -946,7 +966,7 @@ fn a_plugins_declaration_on_a_used_field_starts_one_check() {
         assert_eq!(after, started, "the next boot starts no other");
         held.rollback().await.unwrap();
         assert!(settle(app, DECLARED).await);
-        boot().await;
+        boot(app, &dispatcher).await;
         assert!(is_unique(app, DECLARED).await, "and stays unique");
         assert_eq!(check(app, DECLARED).await, None);
     });
@@ -1591,5 +1611,194 @@ fn an_import_that_skips_what_is_unchanged_stops_a_check() {
         until(app, &t, MAIN, &[]).await;
         assert!(!is_unique(app, &t).await, "the file does not ask for it");
         assert_eq!(skip().await, 1, "nothing is different any more");
+    });
+}
+
+// =============================================================================
+// A site's own type that goes, or that says what the shared one says
+// =============================================================================
+
+/// Wait until `done`, or until a statement waits for the transaction of `pid`.
+async fn blocked_by(app: &TestApp, pid: i32, done: impl Fn() -> bool) -> bool {
+    while !done() {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                            WHERE $1 = ANY (pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if waits {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+async fn pid_of(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// What a save takes once it has its item.
+const SAVE_LOCK: &str = "SELECT pg_advisory_xact_lock_shared(hashtext('item_unique:' || $1))";
+
+/// A site's own type is put back as shipped, or deleted, while an item of it is being
+/// saved: the one waits for the other, and neither is ended as a deadlock. The type has a
+/// check, and its items are found by other words afterwards.
+#[test]
+fn a_type_put_back_waits_for_a_save_and_holds_none_up() {
+    run_test(async {
+        let app: &'static TestApp = shared_app().await;
+        for restores in [true, false] {
+            let t = shipped_type(app, "back").await;
+            let id = create(app, &t, "same").await.unwrap().id;
+            create(app, &t, "same").await.unwrap();
+            let types = app.state.content_types();
+            types
+                .add_field(&t, "field_more", "More", "text")
+                .await
+                .unwrap();
+            ask(app, &t).await;
+            until(app, &t, MAIN, &["duplicates"]).await;
+
+            let mut save = hold(app, id).await;
+            let saves = pid_of(&mut save).await;
+            let name = t.clone();
+            let goes = tokio::spawn(async move {
+                if restores {
+                    let lost = ItemType::restore(&app.db, &name).await;
+                    lost.map(|lost| lost.is_some())
+                } else {
+                    ItemType::delete(&app.db, &name).await
+                }
+            });
+            assert!(blocked_by(app, saves, || goes.is_finished()).await);
+            let saved = sqlx::query(SAVE_LOCK).bind(&t).execute(&mut *save).await;
+            saved.expect("the save is not held up");
+            save.commit().await.unwrap();
+            assert!(goes.await.unwrap().expect("the type goes"), "{restores}");
+            assert_eq!(states(app, &t, MAIN).await, [""; 0], "{restores}");
+        }
+    });
+}
+
+/// Deleting a site's type while items of it are saved for long says to try again, as
+/// putting it back does.
+#[test]
+fn a_type_deleted_during_a_long_import_says_to_try_again() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = shipped_type(app, "going").await;
+        for _ in 0..2 {
+            create(app, &t, "same").await.unwrap();
+        }
+        ask(app, &t).await;
+        until(app, &t, MAIN, &["duplicates"]).await;
+        let mut long = app.db.begin().await.unwrap();
+        sqlx::query(SAVE_LOCK)
+            .bind(&t)
+            .execute(&mut *long)
+            .await
+            .unwrap();
+        let refused = ItemType::delete(&app.db, &t).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("try again"), "{refused:#}");
+        assert_eq!(states(app, &t, MAIN).await, ["duplicates"]);
+        long.rollback().await.unwrap();
+        assert!(ItemType::delete(&app.db, &t).await.unwrap());
+    });
+}
+
+/// A site that asks for what the shared type is being checked for has a check of its own:
+/// what other sites hold twice keeps its field from nothing.
+#[test]
+fn a_site_that_asks_while_the_shared_type_is_checked_has_its_own_check() {
+    run_test(async {
+        let app = shared_app().await;
+        let (asks, asks_in_form) = (site(app, "asks").await, site(app, "form").await);
+        let t = shipped_type(app, "asks").await;
+        let id = create(app, &t, "twice").await.unwrap().id;
+        create(app, &t, "twice").await.unwrap();
+        for tenant in [asks, asks_in_form] {
+            on_site(tenant, create(app, &t, "once")).await.unwrap();
+        }
+        let held = hold(app, id).await;
+        declare(app, &t).await;
+
+        on_site(asks, ask(app, &t)).await;
+        let edited = trovato_kernel::content::FieldEdit {
+            label: "Code",
+            required: false,
+            cardinality: 1,
+            category: None,
+            allowed_values: None,
+            settings: &[("constraints", json!({ "unique": true }))],
+            unique: Some(true),
+        };
+        let types = app.state.content_types();
+        on_site(asks_in_form, types.edit_field(&t, "field_code", edited))
+            .await
+            .unwrap();
+        held.rollback().await.unwrap();
+        for tenant in [asks, asks_in_form] {
+            until(app, &t, Some(tenant), &[]).await;
+            assert!(on_site(tenant, is_unique(app, &t)).await, "{tenant}");
+            assert_taken(on_site(tenant, create(app, &t, "once")).await, "unique");
+        }
+        until(app, &t, None, &["duplicates"]).await;
+    });
+}
+
+/// The start of a server that makes a declared field unique, and a new item of a site
+/// with its own copy of the type, wait for each other in one order.
+#[test]
+fn a_plugins_declaration_waits_for_a_new_item_and_holds_none_up() {
+    run_test(async {
+        let app: &'static TestApp = shared_app().await;
+        declared_turn().await;
+        app.cleanup_content_type_on_exit(DECLARED);
+        forget_items_of(app, DECLARED);
+        let dispatcher = declaring();
+        boot(app, &dispatcher).await;
+        let tenant = site(app, "boot").await;
+        on_site(tenant, import(app, DECLARED, "Its own", None))
+            .await
+            .unwrap();
+        as_before(app).await;
+
+        // What a new item of that site holds, and then takes.
+        let mut save = app.db.begin().await.unwrap();
+        let saves = pid_of(&mut save).await;
+        sqlx::query(
+            "SELECT 1 FROM site_item_type WHERE tenant_id = $1 AND type = $2 FOR KEY SHARE",
+        )
+        .bind(tenant)
+        .bind(DECLARED)
+        .execute(&mut *save)
+        .await
+        .unwrap();
+        let boots = tokio::spawn(async move { boot(app, &dispatcher).await });
+        assert!(blocked_by(app, saves, || boots.is_finished()).await);
+        // The start would be tried again after a deadlock, so what counts is that the save
+        // gets its lock at once.
+        sqlx::query("SET LOCAL lock_timeout = '500ms'")
+            .execute(&mut *save)
+            .await
+            .unwrap();
+        let saved = sqlx::query(SAVE_LOCK)
+            .bind(DECLARED)
+            .execute(&mut *save)
+            .await;
+        saved.expect("the save is not held up");
+        save.commit().await.unwrap();
+        boots.await.unwrap();
+        assert!(
+            is_unique(app, DECLARED).await,
+            "declared, and no value held"
+        );
     });
 }

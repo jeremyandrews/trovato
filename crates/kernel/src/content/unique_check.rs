@@ -20,6 +20,8 @@
 //! save waits for one batch at most, and never for the walk. The lock
 //! `item_unique:<type>` is held alone when a check starts and when it ends, after the
 //! type's row and the check; a write of an item holds it shared, after the item's row.
+//! The order of all the locks of a type and its items is in
+//! `docs/design/Design-Content-Model.md`, under "Unique fields".
 //!
 //! No value is stored in the check's tables, nor logged: the list of duplicates
 //! ([`duplicates`]) reads the values from the items, as its viewer may see them.

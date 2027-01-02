@@ -540,7 +540,9 @@ pub async fn adopt(
     let tenant = site_roles::find_site(pool, site).await?.id;
     match kind {
         TemplateKind::Role => adopt_role(pool, tenant, id, replace).await,
-        TemplateKind::ItemType => adopt_item_type(pool, tenant, id, replace).await,
+        TemplateKind::ItemType => adopt_item_type(pool, tenant, id, replace)
+            .await
+            .map_err(crate::content::unique_check::told_busy),
         TemplateKind::Category => adopt_category(pool, tenant, id, replace).await,
     }
 }
@@ -810,9 +812,7 @@ async fn adopt_item_type(
             return Ok(Adopted::Unchanged);
         }
         // Before the write, as a save takes an item and then the lock of a unique field.
-        if !own.indexed_as(&template) {
-            crate::content::type_import::lock_items(&mut tx, tenant, name).await?;
-        }
+        ItemType::hold_reindexed(&mut tx, tenant, &own, &template.kind, &template.settings).await?;
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
         // With the change, so that no search finds an item by the words of a
         // field the template limits to see.

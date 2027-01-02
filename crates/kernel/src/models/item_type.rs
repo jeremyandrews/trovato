@@ -653,16 +653,9 @@ impl ItemType {
             )
             .await?;
             crate::content::declared::carry_records(&opened.row.settings, &mut settings);
-            // The search vectors will be built again: the items are locked before
-            // the write, which may take the lock of a unique field, as a save does.
-            if !Self::indexed_alike(&opened.row.settings, &settings) {
-                crate::content::type_import::lock_items(
-                    &mut tx,
-                    crate::tenant_scope::write_tenant(),
-                    &input.type_name,
-                )
-                .await?;
-            }
+            let site = crate::tenant_scope::write_tenant();
+            let kind = &opened.row.kind;
+            Self::hold_reindexed(&mut tx, site, &opened.row, kind, &settings).await?;
         }
         input.settings = Some(settings);
         // What the kind of an own type may be is what it was opened as; a new
@@ -1354,8 +1347,9 @@ impl ItemType {
         }
         Self::wait_for_site_deletions(&mut tx).await?;
         let tenant = crate::tenant_scope::write_tenant();
-        Self::hold_for_site(&mut tx, tenant, type_name).await?;
-        let before = Self::find_own(&mut *tx, tenant, type_name).await?;
+        let shared = Self::hold_for_site(&mut tx, tenant, type_name).await?;
+        let before = Self::lock_own(&mut tx, tenant, type_name).await?;
+        Self::hold_for_shipped(&mut tx, tenant, before.as_ref(), shared.as_ref()).await?;
         let settings: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
             "DELETE FROM site_item_type s USING item_type c \
              WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
@@ -1371,10 +1365,6 @@ impl ItemType {
         let Some((own, shipped)) = settings else {
             return Ok(None);
         };
-        if type_name == crate::content::kind::PROFILE_TYPE {
-            let site = Some(tenant);
-            crate::content::profile_kind::refuse_links_left(&mut tx, site, &own, &shipped).await?;
-        }
         let lost = crate::content::type_import::removed_fields(&own, &shipped);
         for field in &lost {
             crate::models::Role::revoke_field_permissions(&mut *tx, type_name, Some(field), site)
@@ -1403,6 +1393,11 @@ impl ItemType {
     /// code ships one: every site reads that row, and the next start would
     /// write a plugin's again. Or when the type has items, or a statement fails.
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let deleted = Self::delete_once(pool, type_name).await;
+        deleted.map_err(unique_check::told_busy)
+    }
+
+    async fn delete_once(pool: &PgPool, type_name: &str) -> Result<bool> {
         let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
         // A site being made grants its roles each network type it finds, which
@@ -1423,6 +1418,8 @@ impl ItemType {
         let of_comments = stored
             .as_ref()
             .is_some_and(|t| t.kind == crate::content::kind::COMMENT_KIND);
+        let own = Self::lock_own(&mut tx, tenant, type_name).await?;
+        Self::hold_for_shipped(&mut tx, tenant, own.as_ref(), shared.as_ref()).await?;
         let own = sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
             .bind(tenant)
             .bind(type_name)
@@ -1430,12 +1427,6 @@ impl ItemType {
             .await
             .context("failed to delete item type")?;
         let mut deleted = own.rows_affected();
-        if deleted > 0
-            && let Some(stored) = &stored
-            && let Some(shipped) = Self::find_for(&mut *tx, tenant, type_name).await?
-        {
-            Self::refuse_links_left(&mut tx, Some(tenant), stored, &shipped.settings).await?;
-        }
         if site.is_none() && deleted == 0 {
             deleted = sqlx::query("DELETE FROM item_type WHERE type = $1 AND template")
                 .bind(type_name)
@@ -1463,6 +1454,49 @@ impl ItemType {
         }
 
         Ok(deleted > 0)
+    }
+
+    /// What the deletion of `own`, `tenant`'s own type, asks and holds before it, when the
+    /// row of `item_type` (`shared`) then covers the type: no link people entered shows in
+    /// another field, and the items whose search vectors [`Self::words_follow`] builds
+    /// again are locked.
+    async fn hold_for_shipped(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        own: Option<&Self>,
+        shared: Option<&SharedItemType>,
+    ) -> Result<()> {
+        let covers = |shared: &&SharedItemType| {
+            !shared.template || tenant == crate::models::tenant::DEFAULT_TENANT_ID
+        };
+        let (Some(own), Some(shared)) = (own, shared.filter(covers)) else {
+            return Ok(());
+        };
+        let (kind, next) = (&shared.item_type.kind, &shared.item_type.settings);
+        Self::refuse_links_left(conn, Some(tenant), own, next).await?;
+        Self::hold_reindexed(conn, tenant, own, kind, next).await
+    }
+
+    /// Lock the items of `stored` on `site` when a write that gives the type `settings`, for
+    /// items of `kind`, builds their search vectors again: before the write, which may take
+    /// `item_unique:<type>` alone, while a save holds its item and waits for that.
+    ///
+    /// Never the items of a comment type: no write of one rewrites a comment, and whoever
+    /// writes the type holds `comment_type:<site>:<type>` alone
+    /// ([`Self::wait_for_comments`]), which a comment's write waits for with its row held.
+    pub(crate) async fn hold_reindexed(
+        conn: &mut sqlx::PgConnection,
+        site: Uuid,
+        stored: &Self,
+        kind: &str,
+        settings: &serde_json::Value,
+    ) -> Result<()> {
+        if stored.kind == crate::content::kind::COMMENT_KIND
+            || stored.kind == kind && Self::indexed_alike(&stored.settings, settings)
+        {
+            return Ok(());
+        }
+        crate::content::type_import::lock_items(conn, site, &stored.type_name).await
     }
 
     /// Build the search vectors of `tenant`'s items of `type_name` again where the type

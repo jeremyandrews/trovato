@@ -3715,10 +3715,9 @@ async fn edit_field_submit(
             // Saved, all but the rule, which waits for the check: its progress is there.
             if unique_changed
                 && unique.is_some_and(|unique| unique.on)
-                && matches!(
-                    UniqueCheck::find(state.db(), &type_name, &field_name).await,
-                    Ok(Some(_))
-                )
+                && UniqueCheck::find(state.db(), &type_name, &field_name)
+                    .await
+                    .is_ok_and(|check| check.is_some_and(|check| check.is_ours()))
             {
                 flash::set(
                     &session,

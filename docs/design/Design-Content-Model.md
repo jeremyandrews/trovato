@@ -683,8 +683,10 @@ does neither.
   walks every site that reads it, and compares each site's items with each other.
   A site that makes its first change to the type meanwhile gets a check of its own,
   and each transaction of the shared one asks, with the check locked, whether the
-  site it stopped at still reads the shared row. Where the main site has a type of
-  its own, its page shows the shared row's check beside its own.
+  site it stopped at still reads the shared row. A site that asks for `unique`
+  itself keeps its copy, and so its check, even when the copy says nothing else.
+  Where the main site has a type of its own, its page shows the shared row's check
+  beside its own.
 
 Every kind of item whose type has fields may have one: content, comments, tags,
 forms, profiles, media, tiles and menu links are walked alike. A translation makes
@@ -692,11 +694,30 @@ no claims, so its values are not compared. A profile's field must be one that
 everybody who may see the profile sees (`profile_kind::makes_closed_unique`); that
 holds from the start of a check, and is asked once more at its end.
 
-*Locks*, each taken before the next: the deletions of sites (advisory `(96, 1)`),
-the type's rows, the rows of its checks, `item_unique:<type>` exclusively. An item
-write takes its item and then `item_unique:<type>` shared. So a write of a type that
-also writes items, as the one that builds their search vectors again, locks those
-items before it writes the type.
+*Locks.* This is the one list of the order in which a type, its checks and its
+items are locked. Who takes two of them takes the upper one first.
+
+1. The sites being made and deleted, advisory `(96, 2)` and then `(96, 1)`.
+2. `comment_type:<site>:<type>`, advisory. A write of a site's type takes it alone
+   (`ItemType::wait_for_comments`); the database takes it shared for a comment that
+   is written (`comment_type_held`).
+3. The type's rows: the one of `item_type`, then those of `site_item_type` by site.
+   A new item holds the row of its type `FOR KEY SHARE`.
+4. The type's items, by id, where the write of the type changes or counts them: it
+   builds their search vectors again, drops a field that may hold values, or
+   gives a profile's field another kind. Never the items of a comment type.
+5. The rows of the type's checks.
+6. `item_unique:<type>`, advisory. The write that starts, ends or stops a check, or
+   changes what is unique, takes it alone (`item_unique_alone`).
+
+A save of an item that is there holds its row (4) and then asks for 2, when it is a
+comment, and for 6, both shared. So 4 comes before 6, and a write of a comment type,
+which holds 2 alone, must lock no comment: 2 holds every comment back that it
+would lock. A save asks for no row of a check and, unless it gives the item another
+type, for no row of a type.
+
+The batches of a check go the other way, from its row (5) to the items (4), and
+wait for neither longer than 100 milliseconds: they give way.
 
 ### Item references
 

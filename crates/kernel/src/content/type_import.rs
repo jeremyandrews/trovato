@@ -222,7 +222,9 @@ pub fn held_at_write_message(item_type: &str, field: &str, count: i64) -> String
 /// Refuse to replace `stored` with `incoming` (its new settings) when that
 /// drops a field holding values, with [`held_at_write_message`] for the
 /// first such field. The type's items are locked first, in `conn`'s
-/// transaction, so no value arrives between the count and the write.
+/// transaction, so no value arrives between the count and the write. Comments are
+/// not: `conn` holds their type's lock alone
+/// ([`ItemType::wait_for_comments`]), which every write of one waits for with its row held.
 ///
 /// # Errors
 ///
@@ -237,7 +239,9 @@ pub async fn refuse_dropping_held(
     if removed.is_empty() {
         return Ok(());
     }
-    lock_items(&mut *conn, site, &stored.type_name).await?;
+    if stored.kind != crate::content::kind::COMMENT_KIND {
+        lock_items(&mut *conn, site, &stored.type_name).await?;
+    }
     let counts = count_holding(&mut *conn, site, &stored.type_name, &removed).await?;
     for field in &removed {
         let count = counts.get(field).copied().unwrap_or(0);

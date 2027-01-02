@@ -696,16 +696,18 @@ impl ContentTypeRegistry {
                     .await?;
         }
 
-        let mut written = vec![(
-            None,
-            Self::merge_declaration(&mut tx, def, &shared, None).await?,
-        )];
+        // Before the first write, which may take `item_unique:<type>` alone: a new item of a
+        // site holds the site's row and waits for that.
         // Under the kernel's name a site's row may be one it wrote itself.
         let copies = if shared.plugin == crate::plugin::names::CORE {
             Vec::new()
         } else {
             ItemType::lock_copies(&mut tx, &def.machine_name, &shared.plugin).await?
         };
+        let mut written = vec![(
+            None,
+            Self::merge_declaration(&mut tx, def, &shared, None).await?,
+        )];
         for copy in copies {
             let site = Some(copy.tenant_id);
             let row = Self::merge_declaration(&mut tx, def, &copy.item_type, site).await?;

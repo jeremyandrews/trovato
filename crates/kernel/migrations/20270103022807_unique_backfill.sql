@@ -123,8 +123,9 @@ $$;
 --   that gives the whole definition (`replace`) no longer asks for `unique`, or one names
 --   the field as not to be unique (`trovato.unique_check_stop`).
 --
--- Either sets `trovato.unique_check_changed`, so that the writer knows it must commit,
--- though the definition may be as it was.
+-- Either, and asking for what a check that runs is for, sets
+-- `trovato.unique_check_changed`, so that the writer knows it must commit, though the
+-- definition may be as it was.
 --
 -- Locks, in this order: the type's row (the writer's), its checks, and
 -- `hashtext('item_unique:' || type)` alone. A write of an item takes that last one shared
@@ -271,7 +272,9 @@ BEGIN
         -- The check takes the field from here, and the definition is stored without it.
         IF chk.rule = new_rules -> f
             AND (chk.state = 'checking' OR (mode = 'keep' AND chk.state = 'duplicates')) THEN
-            NULL;
+            -- It may be the one a site's copy made in this transaction came with. The site
+            -- asks for it itself, so the copy stays, whatever becomes of the shared one.
+            changed := TRUE;
         ELSE
             DELETE FROM item_unique_check WHERE id = chk.id;
             INSERT INTO item_unique_check (id, tenant_id, item_type, field, rule, asked)
