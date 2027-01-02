@@ -11635,6 +11635,14 @@ fn site_owner_rows(b: &SiteB) -> Vec<Row> {
         if row.path.starts_with("/admin/") && !own && matches!(row.expect, Expect::NoLeak) {
             row.expect = Expect::Refused;
         }
+        // An owner works in their own site's stages and Live: a stage the site does
+        // not have is refused.
+        if row.path == "/admin/stage/select" {
+            row.body = Some(RowBody::Form(route_path(
+                b,
+                "_token={token}&stage_id={none}",
+            )));
+        }
     }
     // Last, as they change or end the session the rows before them use.
     rows.extend(

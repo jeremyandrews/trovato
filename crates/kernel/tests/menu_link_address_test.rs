@@ -325,9 +325,12 @@ async fn is_there(id: Uuid) -> bool {
         .expect("look for an item")
 }
 
-/// A stage of the test's own, emptied and removed when it ends.
-async fn stage(label: &str) -> Uuid {
-    let id = common::create_test_stage(host_app(), label).await;
+/// A stage of the site's own, emptied and removed when the test ends.
+async fn stage(site: &Site, label: &str) -> Uuid {
+    let id = site
+        .own
+        .within(common::create_test_stage(host_app(), label))
+        .await;
     let pool = host_app().db.clone();
     defer_cleanup(move || async move {
         for sql in [
@@ -347,9 +350,9 @@ async fn stage(label: &str) -> Uuid {
     id
 }
 
-/// Publish a stage that deletes the Live row `id` of `entity`.
-async fn publish_deletion(label: &str, entity: &str, id: Uuid) -> Uuid {
-    let stage = stage(label).await;
+/// Publish a stage of the site that deletes its Live row `id` of `entity`.
+async fn publish_deletion(site: &Site, label: &str, entity: &str, id: Uuid) -> Uuid {
+    let stage = stage(site, label).await;
     sqlx::query(
         "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
          VALUES ($1, $2, $3, $4)",
@@ -361,10 +364,9 @@ async fn publish_deletion(label: &str, entity: &str, id: Uuid) -> Uuid {
     .execute(&host_app().db)
     .await
     .expect("record a deletion");
-    let result = host_app()
-        .state
-        .stage()
-        .publish(stage)
+    let result = site
+        .own
+        .within(host_app().state.stage().publish(stage))
         .await
         .expect("publish the stage");
     assert!(result.success, "{result:?}");
@@ -460,7 +462,7 @@ fn an_address_of_another_site_or_a_stage_moves_no_link() {
     run_test(async {
         let site_a = site("bg15u-own-a").await;
         let site_b = site("bg15u-own-b").await;
-        let stage = stage("bg15uo").await;
+        let stage = stage(&site_a, "bg15uo").await;
         let link = site_a.link("/shared-words", LIVE_STAGE_ID).await;
         site_b.page("/shared-words").await;
         site_a.leads(link, None, "/shared-words").await;
@@ -495,14 +497,14 @@ fn a_shared_address_leads_to_one_page_and_only_its_delete_takes_the_link() {
 
         let published = site.page_by(site.owner, LIVE_STAGE_ID).await;
         site.alias(published, "/shared", "he", LIVE_STAGE_ID).await;
-        publish_deletion("bg15upd", "item", published).await;
+        publish_deletion(&site, "bg15upd", "item", published).await;
         assert!(!is_there(published).await, "the publish deleted the page");
         assert!(is_there(link).await, "the link leads to another page");
         site.leads(link, Some(english), "/shared").await;
 
         site.drop_alias(row).await;
         site.leads(link, Some(italian), "/shared").await;
-        publish_deletion("bg15upi", "item", italian).await;
+        publish_deletion(&site, "bg15upi", "item", italian).await;
         assert!(!is_there(link).await, "the link went with its page");
     });
 }
@@ -593,7 +595,7 @@ fn a_language_stored_as_the_default_leads_a_shared_address_elsewhere() {
 fn a_discard_leaves_a_link_whose_address_leads_to_a_live_page() {
     run_test(async {
         let site = site("bg15u-discard").await;
-        let stage = stage("bg15udi").await;
+        let stage = stage(&site, "bg15udi").await;
         let live = site.page("/kept").await;
         let staged = site.page_by(site.owner, stage).await;
         site.alias(staged, "/kept", "it", stage).await;
@@ -602,10 +604,9 @@ fn a_discard_leaves_a_link_whose_address_leads_to_a_live_page() {
         let gone = site.link("/gone", stage).await;
         let own = site.link(&format!("/item/{staged}"), stage).await;
         let user = UserContext::authenticated(site.owner, vec![]);
-        host_app()
-            .state
-            .stage()
-            .discard(stage, &user, &format!("item:{staged}"))
+        let entry = format!("item:{staged}");
+        site.own
+            .within(host_app().state.stage().discard(stage, &user, &entry))
             .await
             .expect("discard the staged page");
         assert!(!is_there(staged).await);
@@ -642,7 +643,7 @@ fn a_link_an_undo_brings_back_leads_where_its_address_does_now() {
         let site = site("bg15u-undo").await;
         let a = site.page("/about").await;
         let link = site.link("/about", LIVE_STAGE_ID).await;
-        let stage = publish_deletion("bg15uun", "menu_link", link).await;
+        let stage = publish_deletion(&site, "bg15uun", "menu_link", link).await;
         assert!(!is_there(link).await);
         let b = site.page("/b").await;
         site.hand("/about", a, b).await;
@@ -653,10 +654,9 @@ fn a_link_an_undo_brings_back_leads_where_its_address_does_now() {
             .await
             .unwrap();
         let user = UserContext::authenticated(site.owner, vec!["administer site".to_string()]);
-        let (undo, _) = host_app()
-            .state
-            .stage()
-            .prepare_undo(publish, &user)
+        let (undo, _) = site
+            .own
+            .within(host_app().state.stage().prepare_undo(publish, &user))
             .await
             .expect("prepare the undo");
         let pool = host_app().db.clone();
@@ -886,7 +886,7 @@ async fn save(site: Arc<Site>, page: Uuid, change: Value) {
 fn a_page_moved_to_a_stage_waits_for_the_menu_before_it_holds_the_page() {
     run_test(async {
         let site = site("bg15u-lock-move").await;
-        let stage = stage("bg15ulm").await;
+        let stage = stage(&site, "bg15ulm").await;
         let page = site.page("/moved").await;
         let link = site.link(&format!("/item/{page}"), LIVE_STAGE_ID).await;
         let write = save(Arc::clone(&site), page, json!({ "stage_id": stage }));
@@ -963,15 +963,15 @@ fn an_erasure_waits_for_the_menus_before_it_holds_a_page() {
 fn a_discard_waits_for_the_menu_before_it_holds_the_page() {
     run_test(async {
         let site = site("bg15u-lock-discard").await;
-        let stage = stage("bg15uld").await;
+        let stage = stage(&site, "bg15uld").await;
         let page = site.page_by(site.owner, stage).await;
         let link = site.link(&format!("/item/{page}"), stage).await;
         let user = UserContext::authenticated(site.owner, vec![]);
+        let of = Arc::clone(&site);
         let write = async move {
-            host_app()
-                .state
-                .stage()
-                .discard(stage, &user, &format!("item:{page}"))
+            let entry = format!("item:{page}");
+            of.own
+                .within(host_app().state.stage().discard(stage, &user, &entry))
                 .await
                 .expect("discard the staged page");
         };
@@ -1155,7 +1155,7 @@ fn an_undo_waits_for_the_menus_of_its_links_before_it_puts_an_item_back() {
         let site = site("bg15u-lock-undo").await;
         let page = site.page("/undone").await;
         let link = site.link("/undone", LIVE_STAGE_ID).await;
-        let stage = publish_deletion("bg15ulu", "item", page).await;
+        let stage = publish_deletion(&site, "bg15ulu", "item", page).await;
         assert!(!is_there(link).await);
         let publish: Uuid = sqlx::query_scalar("SELECT id FROM stage_publish WHERE stage_id = $1")
             .bind(stage)
@@ -1185,11 +1185,10 @@ fn an_undo_waits_for_the_menus_of_its_links_before_it_puts_an_item_back() {
             }
         });
         let user = UserContext::authenticated(site.owner, vec!["administer site".to_string()]);
+        let of = Arc::clone(&site);
         let prepare = async move {
-            host_app()
-                .state
-                .stage()
-                .prepare_undo(publish, &user)
+            of.own
+                .within(host_app().state.stage().prepare_undo(publish, &user))
                 .await
                 .expect("prepare the undo");
         };
@@ -1459,15 +1458,15 @@ fn the_versions_an_address_makes_are_in_the_order_they_were_made() {
 fn a_publish_waits_for_the_menus_of_the_addresses_it_moves() {
     run_test(async {
         let site = site("bg15u-lock-publish").await;
-        let stage = stage("bg15ulp").await;
+        let stage = stage(&site, "bg15ulp").await;
         let page = site.page_by(site.owner, stage).await;
         site.alias(page, "/arrives", "en", stage).await;
         let link = site.link("/arrives", LIVE_STAGE_ID).await;
+        let of = Arc::clone(&site);
         let write = async move {
-            let result = host_app()
-                .state
-                .stage()
-                .publish(stage)
+            let result = of
+                .own
+                .within(host_app().state.stage().publish(stage))
                 .await
                 .expect("publish the stage");
             assert!(result.success, "{result:?}");

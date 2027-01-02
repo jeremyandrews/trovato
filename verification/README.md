@@ -52,7 +52,8 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    visitor is denied every operation on an item on an Internal stage: by the
    stage step on content, by the media rule's, the comment rule's or the menu
    link rule's own stage step on an item of theirs, by the Kind step on any
-   other kind.
+   other kind. An item in a stage of another site (BG57s9) is decided as one
+   in a stage that does not exist (`stage_of_another_site_is_missing`).
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
    never decided by the published fast path, and is allowed exactly when one
    of six steps decides it with its condition holding: the bypass (the

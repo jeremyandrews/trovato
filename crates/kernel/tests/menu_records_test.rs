@@ -619,7 +619,11 @@ fn a_menu_in_use_is_not_deleted() {
         a.tool("menu_create", json!({ "name": "hours", "label": "Hours" }))
             .await
             .expect("make a menu");
-        let stage = common::create_test_stage(app(), "bg100del").await;
+        let stage = tenant_scope::scope(
+            scope_of(a.tenant),
+            common::create_test_stage(app(), "bg100del"),
+        )
+        .await;
         let address = format!("{MENUS}/hours/delete");
         // Opened while the menu was empty and sent after it was not.
         let opened = hidden(&owner.page(&address).await, MENU_DELETE_FORM);

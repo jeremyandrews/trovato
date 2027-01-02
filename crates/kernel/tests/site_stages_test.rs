@@ -236,6 +236,20 @@ fn title_case(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `body` with `id` as the word ID.
+fn shown(body: &str, id: Uuid) -> String {
+    body.replace(&id.to_string(), "ID")
+}
+
+/// What an answer says of `id`, without the request's own id.
+fn said(answer: &Value, id: Uuid) -> String {
+    let mut answer = answer.clone();
+    if let Some(answer) = answer.as_object_mut() {
+        answer.remove("request_id");
+    }
+    shown(&answer.to_string(), id)
+}
+
 /// What a page says, without the tokens in its head and bar.
 fn main_part(html: &str) -> &str {
     html.find("<main").map_or(html, |at| &html[at..])
@@ -942,7 +956,6 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
         let publish = b.publish(b_second).await;
         let nobody = Uuid::now_v7();
 
-        let shown = |body: &str, id: Uuid| body.replace(&id.to_string(), "ID");
         for stage in [of_b, of_main] {
             // Every screen.
             for path in [
@@ -1045,13 +1058,6 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                     theirs.1, missing.1
                 );
                 assert!(!theirs.0.is_success(), "{method} {path}: {}", theirs.1);
-                let said = |answer: &Value, id: Uuid| {
-                    let mut answer = answer.clone();
-                    if let Some(answer) = answer.as_object_mut() {
-                        answer.remove("request_id");
-                    }
-                    shown(&answer.to_string(), id)
-                };
                 assert_eq!(
                     said(&theirs.1, stage),
                     said(&missing.1, nobody),
@@ -1081,10 +1087,7 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                 .await;
             assert_eq!(theirs.0, missing.0, "{method} {tail}");
             assert!(!theirs.0.is_success(), "{method} {tail}: {}", theirs.1);
-            assert_eq!(
-                shown(&theirs.1.to_string(), publish),
-                shown(&missing.1.to_string(), nobody)
-            );
+            assert_eq!(said(&theirs.1, publish), said(&missing.1, nobody));
         }
         // By its own stage's address too, and by name: a name is the site's own.
         let wrong = a

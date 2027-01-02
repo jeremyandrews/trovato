@@ -711,10 +711,10 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
     });
 }
 
-/// On a site's own host, review, discard and its preview are refused, as a
-/// publish is: a stage holds every site's content.
+/// On a site's own host the main site's stage is no stage to review, discard from
+/// or preview a discard of, as an id that names nothing is: each site has its own.
 #[test]
-fn review_and_discard_are_refused_on_a_sites_host() {
+fn the_main_sites_stage_is_no_stage_on_a_sites_host() {
     run_test(async {
         let app = shared_app().await;
         let seed = staged_revision(&app.db, "b429site").await;
@@ -743,7 +743,7 @@ fn review_and_discard_are_refused_on_a_sites_host() {
             assert!(
                 matches!(
                     err.downcast_ref::<StageRequestError>(),
-                    Some(StageRequestError::Refused(_))
+                    Some(StageRequestError::NotFound(_))
                 ),
                 "{what}: {err:#}"
             );

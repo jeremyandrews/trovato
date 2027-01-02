@@ -294,7 +294,7 @@ fn other_holders(file: &str, reading: Reading) -> String {
 /// compile the statement (PostgreSQL's JIT) on every request.
 pub(crate) fn held_by_others(file: &str, reading: Reading) -> String {
     format!(
-        "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id {})",
+        "WITH held AS MATERIALIZED (SELECT h.id, h.author_id, h.stage_id, h.tenant_id {})",
         other_holders(file, reading)
     )
 }
@@ -419,7 +419,7 @@ fn undecided_sql(
     format!(
         "SELECT o.* FROM ({of_owner}) o WHERE {owner_shown} \
          UNION ALL \
-         SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
+         SELECT s.* FROM (SELECT h.id, h.stage_id, h.tenant_id {holders} AND NOT f.open) h \
          JOIN LATERAL ({of_holder}) s ON {holder_shown}",
         of_owner = through("f.media_id"),
         of_holder = through("h.id"),

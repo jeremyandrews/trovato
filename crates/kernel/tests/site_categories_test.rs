@@ -859,12 +859,19 @@ fn an_owner_changes_their_own_topics_and_never_the_stages() {
             label_on(&a, "stages").await,
             label_on(&network, "stages").await
         );
-        // And every site still sees them.
-        assert_eq!(
-            tags_on(&a, "stages").await,
-            tags_on(&network, "stages").await
-        );
-        assert!(!tags_on(&a, "stages").await.is_empty());
+        // Each site's hold its own stages and no other site's.
+        let of_main = tags_on(&network, "stages").await;
+        assert!(!of_main.is_empty());
+        assert!(tags_on(&a, "stages").await.is_empty(), "it made none");
+        let own = a.on(common::create_test_stage(app(), "s9cat")).await;
+        let label: String =
+            sqlx::query_scalar("SELECT label::text FROM category_tag WHERE id = $1")
+                .bind(own)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+        assert_eq!(tags_on(&a, "stages").await, [label.clone()]);
+        assert!(!tags_on(&network, "stages").await.contains(&label));
     });
 }
 
@@ -1182,7 +1189,7 @@ fn a_site_adopts_another_category_of_the_main_site() {
             !said.contains("--replace"),
             "it suggests what is refused: {said}"
         );
-        assert!(said.contains("main site's"), "it says why: {said}");
+        assert!(said.contains("the workflow stages"), "it says why: {said}");
         let said = adopt_by_command(&site, &id).await;
         assert!(said.contains("With --replace"), "{said}");
         let into_main = site_templates::adopt(&app().db, "default", "category", &id, false).await;
@@ -3140,8 +3147,35 @@ async fn what_the_sites_read_before_and_after() {
     trovato_kernel::db::run_migrations(&pool)
         .await
         .expect("the upgrade");
+    // A site's own copy of the stage it had something in (BG57s9), and the stage it
+    // is a copy of: all else reads as it did.
+    let copies: Vec<(Uuid, Uuid, Uuid)> =
+        sqlx::query_as("SELECT tenant_id, tag_id, copied_from FROM site_stage")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let [(of, copy, copied)] = copies[..] else {
+        panic!("one site had something in a stage: {copies:?}")
+    };
+    assert_eq!((of, copied), (one, stage));
     for (sql, was) in UNTOUCHED.iter().zip(&untouched) {
-        assert_eq!(&rows(&pool, sql).await, was, "{sql}");
+        let now: Vec<Value> = rows(&pool, sql)
+            .await
+            .into_iter()
+            .filter(|row| {
+                let id = json!(copy.to_string());
+                row["id"] != id && row["tag_id"] != id
+            })
+            .map(|mut row| {
+                // What site one had in the stage is in its copy.
+                if row["stage_id"] == json!(copy.to_string()) {
+                    assert_eq!(row["tenant_id"], json!(one.to_string()));
+                    row["stage_id"] = json!(stage.to_string());
+                }
+                row
+            })
+            .collect();
+        assert_eq!(&now, was, "{sql}");
     }
     trovato_kernel::models::SiteConfig::mark_installed(&pool)
         .await
@@ -3170,7 +3204,7 @@ async fn what_the_sites_read_before_and_after() {
             assert_eq!(&now, categories, "the categories of {tenant}");
             for category in categories {
                 let id = category["id"].as_str().unwrap();
-                let listed: Vec<(Uuid, String, Option<String>)> = state
+                let mut listed: Vec<(Uuid, String, Option<String>)> = state
                     .categories()
                     .list_tags(id)
                     .await
@@ -3178,7 +3212,22 @@ async fn what_the_sites_read_before_and_after() {
                     .into_iter()
                     .map(|t| (t.id, t.label, t.slug))
                     .collect();
-                let was = their_tags.get(id).cloned().unwrap_or_default();
+                let mut was = their_tags.get(id).cloned().unwrap_or_default();
+                if id == "stages" {
+                    // A site sees Live and the stages it had something in.
+                    listed = state
+                        .stage()
+                        .list_stages()
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|s| (if s.id == copy { stage } else { s.id }, s.label, None))
+                        .collect();
+                    was.retain(|(tag, _, _)| *tag == LIVE_STAGE_ID || [main, one].contains(tenant));
+                    for tag in &mut was {
+                        tag.2 = None;
+                    }
+                }
                 assert_eq!(listed, was, "the tags of {id} on {tenant}");
                 for (tag, _, slug) in was {
                     let Some(slug) = slug else { continue };

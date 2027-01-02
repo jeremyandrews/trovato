@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::content::translation;
 use trovato_kernel::models::Item;
-use trovato_kernel::models::stage::{CreateStage, LIVE_STAGE_ID, Stage};
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::stage::undo::UndoEntry;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use trovato_test_utils::{ScratchDb, ScratchRun};
@@ -166,21 +166,20 @@ struct Seed {
 }
 
 async fn seed(pool: &PgPool) -> Seed {
-    let stage = Stage::create(
-        pool,
-        CreateStage {
-            label: "Spring".to_string(),
-            machine_name: "spring".to_string(),
-            description: None,
-            visibility: None,
-            is_default: None,
-            weight: None,
-        },
+    // As the release of that schema writes one: this release's own table is not there yet.
+    let stage = Uuid::now_v7();
+    sqlx::query(
+        "WITH tag AS (INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
+             VALUES ($1, 'stages', 'Spring', 0, 1, 1) RETURNING id) \
+         INSERT INTO stage_config (tag_id, machine_name, visibility, is_default) \
+             VALUES ($1, 'spring', 'internal', false)",
     )
+    .bind(stage)
+    .execute(pool)
     .await
     .unwrap();
     let seeded = Seed {
-        stage: stage.id,
+        stage,
         site: Uuid::now_v7(),
     };
     for (id, label) in [("it", "Italian"), ("fr", "French")] {
