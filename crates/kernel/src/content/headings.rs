@@ -273,6 +273,98 @@ pub fn settle(page: String, headings: &[Heading]) -> String {
     out
 }
 
+/// The attributes whose value names ids, space separated.
+const ID_REFERENCES: &[&str] = &[
+    "aria-controls",
+    "aria-labelledby",
+    "aria-describedby",
+    "aria-owns",
+    "aria-activedescendant",
+    "aria-details",
+    "aria-errormessage",
+    "aria-flowto",
+    "for",
+    "headers",
+    "list",
+];
+
+/// `html` with every `id` it gives prefixed `prefix` (once: an id that
+/// already starts with it is kept), and every attribute of it that names one
+/// of those ids (`aria-controls` and the other ARIA references, `for`,
+/// `headers`, `list`, and an `href` to `#` one) rewritten to match. A name
+/// of an id `html` does not give is left alone: it means an element outside.
+///
+/// For markup the kernel drew, placed more than once on one page (a page
+/// builder listing, see `content::page_builder`): each placement's prefix
+/// keeps its ids its own.
+pub(crate) fn prefix_ids(html: &str, prefix: &str) -> String {
+    let (_, given) = scan(html);
+    if given.is_empty() {
+        return html.to_string();
+    }
+    let given: HashSet<String> = given.into_iter().collect();
+    let with_prefix = |id: &str| {
+        if id.starts_with(prefix) {
+            id.to_string()
+        } else {
+            format!("{prefix}{id}")
+        }
+    };
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for tag in tags(html) {
+        if tag.closing {
+            continue;
+        }
+        let start = tag.attributes.start;
+        for a in ATTRIBUTE.captures_iter(&html[tag.attributes.clone()]) {
+            let (Some(name), Some(value)) = (
+                a.get(1),
+                [a.get(2), a.get(3), a.get(4)].into_iter().flatten().next(),
+            ) else {
+                continue;
+            };
+            let name = name.as_str().to_ascii_lowercase();
+            let raw = value.as_str();
+            let range = start + value.start()..start + value.end();
+            let new = if name == "id" {
+                (!raw.is_empty()).then(|| with_prefix(raw))
+            } else if name == "href" {
+                raw.strip_prefix('#')
+                    .filter(|id| given.contains(&crate::content::page_meta::text_of(id)))
+                    .map(|id| format!("#{}", with_prefix(id)))
+            } else if ID_REFERENCES.contains(&name.as_str()) {
+                let mut changed = false;
+                let tokens: Vec<String> = raw
+                    .split_ascii_whitespace()
+                    .map(|id| {
+                        if given.contains(&crate::content::page_meta::text_of(id)) {
+                            changed = true;
+                            with_prefix(id)
+                        } else {
+                            id.to_string()
+                        }
+                    })
+                    .collect();
+                changed.then(|| tokens.join(" "))
+            } else {
+                None
+            };
+            if let Some(new) = new {
+                edits.push((range, new));
+            }
+        }
+    }
+    let mut out = String::with_capacity(html.len() + edits.len() * prefix.len());
+    let mut copied = 0;
+    for (range, value) in edits {
+        out.push_str(&html[copied..range.start]);
+        out.push_str(&value);
+        copied = range.end;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
 /// The body of a page whose headings are listed only when something asks:
 /// a gather page or a page a plugin draws, whose headings a section menu
 /// tile may list. Asking for [`PageSections::headings`] anchors the body
@@ -405,6 +497,21 @@ mod tests {
         assert_eq!(headings[0].id, "mine");
         assert!(!headings[0].given && headings[1].given);
         assert_eq!(headings[3].id, "a&b", "as the browser reads it");
+    }
+
+    #[test]
+    fn prefixed_ids_keep_the_names_that_point_at_them() {
+        let html = r##"<div id="rows" data-x="rows"><button aria-controls="rows panel outside" title="rows">b</button><a href="#rows">r</a><a href="#outside">o</a><a href="/p#rows">p</a><label for="f">l</label><input id="f"><p id="pb-kept">k</p></div>"##;
+        assert_eq!(
+            prefix_ids(html, "pb-"),
+            r##"<div id="pb-rows" data-x="rows"><button aria-controls="pb-rows panel outside" title="rows">b</button><a href="#pb-rows">r</a><a href="#outside">o</a><a href="/p#rows">p</a><label for="pb-f">l</label><input id="pb-f"><p id="pb-kept">k</p></div>"##
+        );
+        assert_eq!(
+            prefix_ids(html, "pb-2-"),
+            r##"<div id="pb-2-rows" data-x="rows"><button aria-controls="pb-2-rows panel outside" title="rows">b</button><a href="#pb-2-rows">r</a><a href="#outside">o</a><a href="/p#rows">p</a><label for="pb-2-f">l</label><input id="pb-2-f"><p id="pb-2-pb-kept">k</p></div>"##
+        );
+        let none = "<p class=\"x\">no ids</p>";
+        assert_eq!(prefix_ids(none, "pb-"), none);
     }
 
     #[test]

@@ -97,6 +97,28 @@ is drawn with an empty one. See
 [plugin-development.md](plugin-development.md#ids-and-anchors) for how a
 component declares these.
 
+## Items and listings on a page
+
+A **Card Grid** card may name an item, drawn through the lens the grid picks,
+and the grid may list a gather's rows, drawn through the gather's spread. Both
+are drawn by the kernel exactly as on their own pages, for the viewer reading
+the page: an item or a gather the viewer may not see is left out. So a map
+listing draws its map with a pin for each place and a "Show on map" button
+on each card, a gallery opens its pictures large over the page, and a lens
+whose pictures open in a lightbox does so in a card. The page links the
+stylesheets and modules each listing and lens needs, in the canvas as well.
+
+This markup is the kernel's own and reaches the page as drawn, in a zone of
+another component too. Everything an editor types and everything a
+component's template writes is cleaned as it always was, so no script, event
+handler, `style`, button or `data-` attribute of theirs reaches the page; a
+listing's buttons and `data-` attributes are kept only because the kernel
+drew them.
+The ids inside a listing carry the `pb-` prefix; the same listing placed
+twice on one page gets `pb-2-` the second time, so no id is given twice. A
+listing shows at most the rows its component allows and no pager, and its
+headings start at level 2.
+
 ## Colours from the theme
 
 The components' sheet, `static/css/page-builder.css`, names each of its

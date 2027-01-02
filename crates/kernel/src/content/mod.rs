@@ -78,8 +78,8 @@ pub use block_render::render_blocks;
 pub use block_types::{BlockTypeDefinition, BlockTypeRegistry};
 pub use field_values::{FieldValueError, InvalidFieldValues};
 pub use filter::{
-    FilterPipeline, MarkdownFilter, Policy, SPREAD_SLOT_MARK, TextFilter, TrustedHtmlFilter,
-    set_site_origin, strip_html,
+    FilterPipeline, MarkdownFilter, PAGE_BUILDER_SLOT_MARK, Policy, SPREAD_SLOT_MARK, TextFilter,
+    TrustedHtmlFilter, set_site_origin, strip_html,
 };
 pub use form::{
     FieldMode, FormBuilder, LOG_WEIGHT, MediaUploadInput, MediaWidget, STATUS_WEIGHT,
