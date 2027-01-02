@@ -1771,3 +1771,65 @@ fn an_archive_says_that_fields_were_left_out_undecided() {
         assert!(!export.to_string().contains("mood"), "{export}");
     });
 }
+
+/// A template adopted in place of a site's comment type waits for no comment that is held
+/// to be written: that write waits for the adoption, which locks no comment.
+#[test]
+fn an_adopted_comment_type_waits_for_no_comment_that_waits_for_it() {
+    run_test(async {
+        let site = seed_site("p10adopt").await;
+        forget_all(Some(site.tenant), &[]);
+        let (hosts, comments) = templates().await;
+        forget_all(None, &[&comments, &hosts]);
+        site_templates::adopt(&app().db, &site.machine, "item_type", &hosts, false)
+            .await
+            .expect("adopt the content type");
+        let types = app().state.content_types();
+        types.reload_from_db().await.unwrap();
+        site.on(types.add_field(&comments, "place", "Place", "text"))
+            .await
+            .unwrap();
+        site.comment(&hosts, json!({ "mood": "calm" }))
+            .await
+            .expect("a comment");
+
+        let mut edit = app().db.begin().await.unwrap();
+        let held: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND type = $2 FOR UPDATE")
+                .bind(site.tenant)
+                .bind(&comments)
+                .fetch_all(&mut *edit)
+                .await
+                .unwrap();
+        assert_eq!(held.len(), 1);
+        let edits: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *edit)
+            .await
+            .unwrap();
+        let (machine, name) = (site.machine.clone(), comments.clone());
+        let adopts = tokio::spawn(async move {
+            site_templates::adopt(&app().db, &machine, "item_type", &name, true).await
+        });
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                    WHERE $1 = ANY (pg_blocking_pids(pid)))";
+        while !adopts.is_finished() {
+            let waits = sqlx::query_scalar::<_, bool>(waits).bind(edits);
+            if waits.fetch_one(&app().db).await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let edited = sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(held[0])
+            .bind(json!({ "mood": "glad" }))
+            .execute(&mut *edit)
+            .await;
+        edited.expect("the comment is written");
+        edit.commit().await.unwrap();
+        adopts.await.unwrap().expect("the template is adopted");
+        assert_eq!(
+            site.fields_of(&comments).await.unwrap(),
+            ["body", "parent", "tombstone", "mood"]
+        );
+    });
+}

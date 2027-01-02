@@ -177,6 +177,22 @@ pub async fn apply_row_effects(
     apply_row_effects_listed(conn, old, new, stage, None).await
 }
 
+/// [`apply_row_effects`] for the publish of a stage revision into its item. The item held
+/// the revision's values already, so while a field is being checked
+/// ([`super::unique_check`]) one that another item holds too is not refused: the check
+/// finds it.
+///
+/// # Errors
+///
+/// As [`apply_row_effects`].
+pub async fn publish_row_effects(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: ItemRow<'_>,
+) -> Result<()> {
+    row_effects(conn, old, Some(new), WriteStage::Row, None, true).await
+}
+
 /// [`apply_row_effects`] for a writer that knows the row's [`Listing`]
 /// before and after the write (`listing`, `(before, after)`): when they are
 /// equal and the type and fields are as they were, no statement runs.
@@ -190,6 +206,18 @@ pub async fn apply_row_effects_listed(
     new: Option<ItemRow<'_>>,
     stage: WriteStage,
     listing: Option<(Listing, Listing)>,
+) -> Result<()> {
+    row_effects(conn, old, new, stage, listing, false).await
+}
+
+/// [`apply_row_effects_listed`], `published` for [`publish_row_effects`].
+async fn row_effects(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: Option<ItemRow<'_>>,
+    stage: WriteStage,
+    listing: Option<(Listing, Listing)>,
+    published: bool,
 ) -> Result<()> {
     let Some(new) = new else {
         // The holder went: what it alone held is released. An item delete
@@ -265,12 +293,13 @@ pub async fn apply_row_effects_listed(
     .execute(&mut *conn)
     .await
     .context("failed to take the type's locks")?;
-    let (definitions, kind) = crate::content::file_refs::load_item_field_definitions_and_kind(
-        conn,
-        new.id,
-        new.item_type,
-    )
-    .await?;
+    let (definitions, kind, checked) =
+        crate::content::file_refs::load_item_field_definitions_and_kind(
+            conn,
+            new.id,
+            new.item_type,
+        )
+        .await?;
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
     // Against the type as it is now: the save may have been checked before a field went
     // and another of its name was made.
@@ -284,7 +313,12 @@ pub async fn apply_row_effects_listed(
     }
     let fields = unique::unique_fields(&definitions);
     if !fields.is_empty() || retyped {
-        claim_effects(conn, old, new, stage, &fields, retyped).await?;
+        let lenient = if published { checked } else { BTreeSet::new() };
+        let fields = Claimed {
+            fields: &fields,
+            lenient: &lenient,
+        };
+        claim_effects(conn, old, new, stage, fields, retyped).await?;
     }
     reference_effects(conn, old, new, stage, &definitions, retyped, reopened).await?;
     tag_effects(conn, old, new, stage, &definitions, retyped, relisted).await
@@ -326,6 +360,14 @@ async fn tag_effects(
     tag_index::sync(conn, &[(new.id, wanted)]).await
 }
 
+/// The unique fields a write claims for.
+#[derive(Clone, Copy)]
+struct Claimed<'a> {
+    fields: &'a [UniqueField<'a>],
+    /// Those whose value may be another item's too ([`publish_row_effects`]).
+    lenient: &'a BTreeSet<String>,
+}
+
 /// The unique claims of one write ([`apply_row_effects`]): claim what the
 /// new values add, release what no holder of the item holds any more.
 async fn claim_effects(
@@ -333,9 +375,10 @@ async fn claim_effects(
     old: Option<ItemRow<'_>>,
     new: ItemRow<'_>,
     stage: WriteStage,
-    fields: &[UniqueField<'_>],
+    claimed: Claimed<'_>,
     retyped: bool,
 ) -> Result<()> {
+    let fields = claimed.fields;
     let new_keys = unique::keys_of(fields, new.fields);
     let old_keys = match old {
         Some(o) if !retyped => unique::keys_of(fields, o.fields),
@@ -343,7 +386,7 @@ async fn claim_effects(
     };
     let added: Vec<(String, String)> = new_keys.difference(&old_keys).cloned().collect();
     if !added.is_empty() {
-        claim(conn, new, stage, fields, added).await?;
+        claim(conn, new, stage, claimed, added).await?;
     }
     if retyped && stage == WriteStage::Row && !fields.is_empty() {
         // The item's open stage revisions hold their values in the new type
@@ -356,7 +399,7 @@ async fn claim_effects(
                 .cloned()
                 .collect();
             if !pending.is_empty() {
-                claim(conn, new, WriteStage::Pending(stage_id), fields, pending).await?;
+                claim(conn, new, WriteStage::Pending(stage_id), claimed, pending).await?;
             }
         }
     }
@@ -455,7 +498,7 @@ async fn claim(
     conn: &mut PgConnection,
     row: ItemRow<'_>,
     stage: WriteStage,
-    fields: &[UniqueField<'_>],
+    claimed_for: Claimed<'_>,
     added: Vec<(String, String)>,
 ) -> Result<()> {
     let mut wanted = added;
@@ -506,13 +549,17 @@ async fn claim(
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the holders of unique values")?;
-        let sorted = sort_skipped(row.id, skipped, &held);
+        let mut sorted = sort_skipped(row.id, skipped, &held);
+        sorted
+            .taken
+            .retain(|field| !claimed_for.lenient.contains(field));
         if !sorted.taken.is_empty() {
             let refused = sorted
                 .taken
                 .iter()
                 .map(|field| {
-                    let label = fields
+                    let label = claimed_for
+                        .fields
                         .iter()
                         .find(|f| f.name == field)
                         .map_or(field.as_str(), |f| f.label);

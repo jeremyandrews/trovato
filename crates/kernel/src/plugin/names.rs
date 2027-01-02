@@ -42,6 +42,8 @@ pub const KERNEL_GATHER_EXPORT: &str = "__kernel_gather_export";
 pub const KERNEL_COMMENT_DELETE: &str = "__kernel_comment_delete";
 /// The queue owner of the search vectors an upgrade builds again.
 pub const KERNEL_SEARCH_VECTORS: &str = "__kernel_search_vectors";
+/// The queue owner of the checks that make a field with values unique.
+pub const KERNEL_UNIQUE_CHECK: &str = "__kernel_unique_check";
 /// The visitor chat, where AI use is counted by plugin.
 pub const KERNEL_CHAT: &str = "kernel_chat";
 /// The administrators' assistant, where AI use is counted by plugin.
@@ -269,6 +271,7 @@ mod tests {
             KERNEL_GATHER_EXPORT,
             KERNEL_COMMENT_DELETE,
             KERNEL_SEARCH_VECTORS,
+            KERNEL_UNIQUE_CHECK,
             crate::models::user::SYSTEM_ACCOUNT_NAME,
             crate::models::role::well_known::SYSTEM_MACHINE_NAME,
         ] {

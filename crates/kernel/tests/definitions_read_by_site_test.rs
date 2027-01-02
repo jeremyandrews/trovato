@@ -47,9 +47,20 @@ const KINDS: &[Kind] = &[
         allowed: &[
             (
                 "crates/kernel/src/models/item_type.rs",
-                29,
+                31,
                 "the model: the rule itself, its writes and its reads of one table by design, \
                  the comment types of every site for a listing over all of them among them",
+            ),
+            (
+                "crates/kernel/migrations/20270103022807_unique_backfill.sql",
+                8,
+                "which of the two tables a unique field and its check are of, and the sites that \
+                 read the shared row",
+            ),
+            (
+                "crates/kernel/src/content/unique_check.rs",
+                2,
+                "the definition a check is of: of the one site whose own type it is, or the shared row",
             ),
             (
                 "crates/kernel/src/content/profile_kind.rs",

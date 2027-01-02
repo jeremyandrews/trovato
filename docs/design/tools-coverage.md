@@ -231,6 +231,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/edit` | `admin_content_type::edit_field_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/edit/check-again` | `admin_unique_check::check_again` | `unique_check_again` |
+| content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/edit/check-cancel` | `admin_unique_check::check_cancel` | `unique_check_cancel` |
 | content types and fields | POST | `/admin/structure/types/{type}/restore` | `admin_content_type::restore_type_submit` | `content_type_restore` |
 | content types and fields | POST | `/admin/structure/types/{type}/search` | `admin_content_type::save_search_switches` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/search/add` | `admin_content_type::add_search_config` | pending |

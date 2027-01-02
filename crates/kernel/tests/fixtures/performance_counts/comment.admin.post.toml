@@ -72,6 +72,6 @@ sql = "select ? from users where id = $? for key share"
 count = 1
 sql = "update item set current_revision_id = $? where id = $?"
 
-["comment.admin.post".statements."with:item:5196e77d"]
+["comment.admin.post".statements."with:item:855ef5f3"]
 count = 1
-sql = "with it as materialized (select kind, tenant_id from item where id = $?) select (select jsonb_build_object(?, settings -> ?, settings -> ?) from item_type_of((select tenant_id from it), $?)), (select kind from it)"
+sql = "with it as materialized (select kind, tenant_id from item where id = $?) select jsonb_build_object(?, t.settings -> ?, t.settings -> ?), (select jsonb_object_agg(c.field, c.asked) from item_unique_check c where c.item_type = $? and c.state = ? and not c.clearing and c.tenant_id is not distinct from case when t.own then it.tenant_id end), it.kind from (select (select kind from it) as kind, (select tenant_id from it) as tenant_id) it left join lateral item_type_of(it.tenant_id, $?) t on true"

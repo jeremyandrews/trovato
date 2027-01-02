@@ -276,6 +276,8 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `search_weights_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types whose search weights that site set |
 | `content_type_list` | read | `access content` |
 | `content_type_restore` | destructive | `administer site`; on a site's own host `administer site item types`, over the types that site changed |
+| `unique_check_again` | write | `administer site`; on a site's own host `administer site item types`, over the types that site has |
+| `unique_check_cancel` | write | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `field_access_set` | write | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles, never `owner` or `system` (a non administrator may give only the access they hold; a role may not change a field it may not see) |
 | `image_style_create` | write | `administer image styles` (the `trovato_image_styles` plugin on) |
 | `image_style_update` | write | `administer image styles` |

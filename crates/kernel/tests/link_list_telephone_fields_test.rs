@@ -708,6 +708,7 @@ fn a_refused_field_edit_changes_nothing() {
                     category: None,
                     allowed_values: Some(&[("bronze".to_string(), "Bronze".to_string())]),
                     settings: &[],
+                    unique: None,
                 },
             )
             .await;
@@ -726,6 +727,7 @@ fn a_refused_field_edit_changes_nothing() {
                     category: None,
                     allowed_values: None,
                     settings: &[],
+                    unique: None,
                 },
             )
             .await;

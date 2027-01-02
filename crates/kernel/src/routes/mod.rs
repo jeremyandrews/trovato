@@ -52,6 +52,7 @@ pub mod admin_timers;
 mod admin_trail;
 pub mod admin_translation;
 mod admin_type_rules;
+mod admin_unique_check;
 pub mod admin_user;
 pub mod admin_webhook;
 pub mod admin_who_can;

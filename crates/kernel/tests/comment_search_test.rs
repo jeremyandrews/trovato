@@ -1065,6 +1065,60 @@ fn a_comment_published_while_its_type_changes_keeps_no_word_of_it() {
     });
 }
 
+/// A comment that somebody holds to write it does not stop, nor is ended by, an import
+/// that changes its type: the import locks no comment, as it holds their type alone.
+#[test]
+fn an_import_of_a_comment_type_waits_for_no_comment_that_waits_for_it() {
+    run_test(async {
+        let app: &'static TestApp = shared_app().await;
+        let w = own_words();
+        let comments = comment_type(app, &[]).await;
+        let item_type = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &item_type, "plain").await;
+        let types = app.state.content_types();
+        types
+            .add_field(&comments, "note", "Note", "text")
+            .await
+            .unwrap();
+        let id = comment(app, host, None, &w("body")).await;
+        give(app, id, &comments, json!({})).await;
+        for drops in [false, true] {
+            let stored = trovato_kernel::models::ItemType::find_by_type(&app.db, &comments);
+            let mut file = stored.await.unwrap().expect("the comment type");
+            let fields = file.settings["fields"].as_array_mut().unwrap();
+            if drops {
+                fields.retain(|field| field["field_name"] != "note");
+            } else {
+                let note = fields.iter_mut().find(|f| f["field_name"] == "note");
+                note.unwrap()["label"] = json!("Another label");
+            }
+
+            let mut edit = app.db.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *edit)
+                .await
+                .unwrap();
+            let edits = pid_of(&mut edit).await;
+            let imports = tokio::spawn(async move {
+                let file = trovato_kernel::config_storage::ConfigEntity::ItemType(file);
+                app.config_storage().save(&file).await
+            });
+            blocked_by(app, edits, || imports.is_finished()).await;
+            let edited = sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(id)
+                .bind(json!({ "body": { "value": w("edited"), "format": "plain_text" } }))
+                .execute(&mut *edit)
+                .await;
+            edited.expect("the comment is written");
+            edit.commit().await.unwrap();
+            imports.await.unwrap().expect("the type is imported");
+        }
+        types.reload_from_db().await.unwrap();
+        assert_eq!(found(app, &w("edited")).await, [host]);
+    });
+}
+
 /// The same of a comment that is new, when the site changes a shipped type for the first
 /// time: there is no row of the site's own yet that the comment could hold.
 #[test]

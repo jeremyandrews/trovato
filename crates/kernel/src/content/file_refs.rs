@@ -196,48 +196,71 @@ pub(crate) async fn load_field_definitions_on(
 
 /// The field definitions of `item_type` as item `id`'s own site sees them,
 /// whichever host the caller serves: a network host write to a site's item
-/// judges it by the site's own type of the name. One statement.
+/// judges it by the site's own type of the name. A field being checked reads as unique
+/// ([`super::unique_check`]). One statement.
 pub(crate) async fn load_item_field_definitions(
     conn: &mut PgConnection,
     id: Uuid,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
-         FROM item_type_of((SELECT tenant_id FROM item WHERE id = $2), $1)",
-    )
-    .bind(item_type)
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await
-    .context("failed to read the item type's fields")?
-    .flatten();
-    Ok(parse_definitions(raw))
+    let asked = super::unique_check::asked_sql("t.own", "it.tenant_id");
+    let row: Option<(Option<serde_json::Value>, Option<serde_json::Value>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT jsonb_build_object('fields', t.settings -> 'fields', \
+                                       'tile', t.settings -> 'tile'), {asked} \
+             FROM (SELECT (SELECT tenant_id FROM item WHERE id = $2) AS tenant_id) it, \
+                  LATERAL item_type_of(it.tenant_id, $1) t"
+        )))
+        .bind(item_type)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the item type's fields")?;
+    let (raw, asked) = row.unwrap_or_default();
+    let mut definitions = parse_definitions(raw);
+    super::unique_check::asked_of(&mut definitions, asked);
+    Ok(definitions)
 }
 
 /// [`load_item_field_definitions`], with the item row's kind (`item.kind`)
 /// read in the same statement, from one read of the row: content when there
 /// is no such row. A write of a tag row runs its parent effects by it (BG11
-/// part 12) with no statement more for any other kind.
+/// part 12) with no statement more for any other kind. So are the checks that run for the
+/// type: the names of the fields being checked come with the definitions, which read them
+/// as unique.
 pub(crate) async fn load_item_field_definitions_and_kind(
     conn: &mut PgConnection,
     id: Uuid,
     item_type: &str,
-) -> Result<(Vec<FieldDefinition>, i16)> {
-    let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
+) -> Result<(
+    Vec<FieldDefinition>,
+    i16,
+    std::collections::BTreeSet<String>,
+)> {
+    type Row = (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<i16>,
+    );
+    let asked = super::unique_check::asked_sql("t.own", "it.tenant_id");
+    let (raw, asked, kind): Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH it AS MATERIALIZED (SELECT kind, tenant_id FROM item WHERE id = $2) \
-         SELECT (SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
-                 FROM item_type_of((SELECT tenant_id FROM it), $1)), \
-                (SELECT kind FROM it)",
-    )
+         SELECT jsonb_build_object('fields', t.settings -> 'fields', 'tile', t.settings -> 'tile'), \
+                {asked}, it.kind \
+         FROM (SELECT (SELECT kind FROM it) AS kind, (SELECT tenant_id FROM it) AS tenant_id) it \
+         LEFT JOIN LATERAL item_type_of(it.tenant_id, $1) t ON TRUE"
+    )))
     .bind(item_type)
     .bind(id)
     .fetch_one(&mut *conn)
     .await
     .context("failed to read the item type's fields")?;
+    let mut definitions = parse_definitions(raw);
+    let checked = super::unique_check::asked_of(&mut definitions, asked);
     Ok((
-        parse_definitions(raw),
+        definitions,
         kind.unwrap_or(crate::content::kind::CONTENT_CODE),
+        checked,
     ))
 }
 

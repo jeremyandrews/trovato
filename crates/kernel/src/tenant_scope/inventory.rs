@@ -662,6 +662,20 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "item_unique_check",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "item_unique_duplicate",
+        kind: TableKind::Site,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "language",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1366,6 +1380,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_tag_index",
     "item_tag_parent",
     "item_unique",
+    "item_unique_check",
+    "item_unique_duplicate",
     "locale_string",
     "mail_outbox",
     "message_outbox",
@@ -1858,9 +1874,10 @@ mod tests {
         // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`; so are
         // `comment_search_fields` and `comment_search_pending` (BG11 part 11). S8 made
-        // `category` a site table: every site has its own.
-        assert_eq!(count(TableKind::Site), 93);
-        assert_eq!(count(TableKind::Both), 22);
+        // `category` a site table: every site has its own. `item_unique_check` is a both
+        // table and `item_unique_duplicate` a site one (BG11 part 4b).
+        assert_eq!(count(TableKind::Site), 94);
+        assert_eq!(count(TableKind::Both), 23);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);
     }

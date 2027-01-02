@@ -20,6 +20,8 @@ use crate::content::media::is_system_field;
 use crate::content::profile_kind::Visibility;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
+use crate::content::unique;
+use crate::content::unique_check::UniqueCheck;
 use crate::content::{AddFieldError, CreateContentTypeError, media_field, profile_kind, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::{SearchSwitches, weights};
@@ -2216,6 +2218,66 @@ struct FieldEditValues {
     held: Option<HeldValues>,
     /// Who sees a field of a profile, as chosen; read for no other type.
     visibility: Option<String>,
+    /// Whether two items may hold one value, `None` for a kind that cannot be unique.
+    unique: Option<UniqueChoice>,
+}
+
+/// The name of the box that makes a field unique, and of the one that compares its text
+/// without case.
+const UNIQUE: &str = "unique";
+const UNIQUE_IGNORE_CASE: &str = "unique_ignore_case";
+
+/// Whether no two items may hold one value of a field, as the form asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UniqueChoice {
+    on: bool,
+    /// `None` for a kind other than Text, whose values the kernel compares its own way.
+    ignore_case: Option<bool>,
+}
+
+impl UniqueChoice {
+    /// What `field` has, or is being checked for: `None` for a kind that cannot be unique.
+    fn of(
+        field: &trovato_sdk::types::FieldDefinition,
+        check: Option<&UniqueCheck>,
+    ) -> Option<Self> {
+        if !unique::takes_unique(&field.field_type) {
+            return None;
+        }
+        let stored = field.settings.pointer("/constraints/unique");
+        let asked = check
+            .filter(|check| check.is_ours())
+            .map(|check| &check.asked);
+        let asked = asked.or(stored).unwrap_or(&serde_json::Value::Null);
+        let text = matches!(field.field_type, trovato_sdk::types::FieldType::Text { .. });
+        Some(Self {
+            on: asked.is_object() || asked.as_bool() == Some(true),
+            ignore_case: text
+                .then(|| asked.get("case_insensitive") == Some(&serde_json::Value::Bool(true))),
+        })
+    }
+
+    /// The choice as posted; `held` when the form did not offer it.
+    fn posted(posted: &PostedForm, held: Self) -> Self {
+        if !posted.contains("unique_offered") {
+            return held;
+        }
+        let on = posted.contains(UNIQUE);
+        Self {
+            on,
+            ignore_case: held
+                .ignore_case
+                .map(|_| on && posted.contains(UNIQUE_IGNORE_CASE)),
+        }
+    }
+
+    /// `constraints.unique` for it, `None` to have none.
+    fn setting(self) -> Option<serde_json::Value> {
+        self.on.then(|| match self.ignore_case {
+            Some(true) => serde_json::json!({ "case_insensitive": true }),
+            _ => serde_json::Value::Bool(true),
+        })
+    }
 }
 
 /// The translations that hold a value of the field which the choice asked for
@@ -3042,6 +3104,38 @@ fn field_edit_form(
             );
         }
     }
+    if let Some(unique) = &values.unique {
+        form = form
+            .element(
+                "unique_offered",
+                FormElement::hidden().default_value("1").weight(7),
+            )
+            .element(
+                UNIQUE,
+                FormElement::checkbox()
+                    .title("No two items may have the same value")
+                    .description(
+                        "Saving an item with a value another item of this type already has is \
+                         refused. When items have values already, the site checks them first, and \
+                         lists the values that more than one item has.",
+                    )
+                    .default_value(unique.on)
+                    .weight(7),
+            );
+        if let Some(ignore_case) = unique.ignore_case {
+            form = form.element(
+                UNIQUE_IGNORE_CASE,
+                FormElement::checkbox()
+                    .title("Ignore upper and lower case")
+                    .description(
+                        "With the box above: a value that differs from another only in upper and \
+                         lower case counts as the same value.",
+                    )
+                    .default_value(ignore_case)
+                    .weight(7),
+            );
+        }
+    }
     if let Some(set) = constraint_fieldset(field, &values.constraints) {
         form = form.element("constraints", set.weight(8));
     }
@@ -3070,6 +3164,13 @@ async fn render_field_edit(
         return render_not_found();
     };
 
+    let check = match UniqueCheck::find(state.db(), type_name, field_name).await {
+        Ok(check) => check,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the check of a field");
+            return render_server_error("Failed to load the field.");
+        }
+    };
     let filterable = Filterable::of(state, type_name, field).await;
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let values = values.unwrap_or_else(|| FieldEditValues {
@@ -3089,6 +3190,7 @@ async fn render_field_edit(
         translatable: !is_comment_type(state, type_name),
         held: None,
         visibility: Some(Visibility::of(&field.settings).as_str().to_string()),
+        unique: UniqueChoice::of(field, check.as_ref()),
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -3118,10 +3220,29 @@ async fn render_field_edit(
         Err(response) => return response,
     };
 
+    let others = match UniqueCheck::of_others(state.db(), type_name, field_name).await {
+        Ok(others) => others,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the check of a field");
+            return render_server_error("Failed to load the field.");
+        }
+    };
+    let mut panels = Vec::new();
+    for (check, of_others) in [(&check, false), (&others, true)] {
+        let Some(check) = check else { continue };
+        match super::admin_unique_check::panel(state, session, user, &viewer, check, of_others)
+            .await
+        {
+            Ok(panel) => panels.push(panel),
+            Err(response) => return response,
+        }
+    }
+
     let mut context = tera::Context::new();
     context.insert("type_name", type_name);
     context.insert("field", field);
     context.insert("form", &form_html);
+    context.insert("unique_checks", &panels);
     context.insert("path", &path);
     render_admin_template(state, &viewer, "admin/field-edit.html", context).await
 }
@@ -3288,8 +3409,29 @@ async fn edit_field_submit(
     // The constraints the field's type can hold, as typed; the kernel's own
     // check of a definition decides what can be stored.
     let constraint_values = ConstraintValues::posted(&posted, field);
+    let check = match UniqueCheck::find(state.db(), &type_name, &field_name).await {
+        Ok(check) => check,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the check of a field");
+            return render_server_error("Failed to update field.");
+        }
+    };
+    let held_unique = UniqueChoice::of(field, check.as_ref());
+    let unique = held_unique.map(|held| UniqueChoice::posted(&posted, held));
+    let unique_changed = unique != held_unique;
     let constraints = match constraint_values.constraints(field) {
-        Ok(constraints) => Some(constraints),
+        Ok(mut constraints) => {
+            // Left alone, the field's own stays as it is, and so does a check.
+            if let (true, Some(unique), Some(stored)) =
+                (unique_changed, unique, constraints.as_object_mut())
+            {
+                match unique.setting() {
+                    Some(setting) => stored.insert(UNIQUE.to_string(), setting),
+                    None => stored.remove(UNIQUE),
+                };
+            }
+            Some(constraints)
+        }
         Err(refused) => {
             errors.extend(refused);
             None
@@ -3357,6 +3499,10 @@ async fn edit_field_submit(
         if let Some(constraints) = &constraints {
             next["constraints"] = constraints.clone();
         }
+        // A field being checked is held to what a unique one is.
+        if let Some(setting) = unique.and_then(UniqueChoice::setting) {
+            next["constraints"][UNIQUE] = setting;
+        }
         if let Some(chosen) = &visibility {
             next[profile_kind::VISIBILITY] = chosen.as_str().into();
         }
@@ -3418,6 +3564,7 @@ async fn edit_field_submit(
         visibility: visibility
             .clone()
             .or_else(|| Some(Visibility::of(&field.settings).as_str().to_string())),
+        unique,
     };
     let form_state = match checked {
         Ok(form_state) => form_state,
@@ -3511,6 +3658,7 @@ async fn edit_field_submit(
         category: category.as_deref(),
         allowed_values: allowed_values.as_deref(),
         settings: &settings_changes,
+        unique: unique.filter(|_| unique_changed).map(|unique| unique.on),
     };
     match state
         .content_types()
@@ -3563,6 +3711,24 @@ async fn edit_field_submit(
                         tracing::warn!(error = %e, "failed to count the items a new constraint refuses");
                     }
                 }
+            }
+            // Saved, all but the rule, which waits for the check: its progress is there.
+            if unique_changed
+                && unique.is_some_and(|unique| unique.on)
+                && UniqueCheck::find(state.db(), &type_name, &field_name)
+                    .await
+                    .is_ok_and(|check| check.is_some_and(|check| check.is_ours()))
+            {
+                flash::set(
+                    &session,
+                    flash::Level::Status,
+                    "The field is saved. Its values are being checked before two items are kept from having the same one.",
+                )
+                .await;
+                return Redirect::to(&format!(
+                    "/admin/structure/types/{type_name}/fields/{field_name}/edit"
+                ))
+                .into_response();
             }
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
@@ -3629,12 +3795,13 @@ async fn count_breaking(
 
 /// Whether `after`, a field's new `settings.constraints`, sets or changes a
 /// constraint `before` did not have: only that can refuse a stored value, so
-/// a save that only removes some reads no item.
+/// a save that only removes some reads no item. `unique` refuses none: its own
+/// check looks at what is stored ([`UniqueCheck`]).
 fn constraints_added(before: &serde_json::Value, after: &serde_json::Value) -> bool {
     after.as_object().is_some_and(|after| {
         after
             .iter()
-            .any(|(key, value)| before.get(key) != Some(value))
+            .any(|(key, value)| key != UNIQUE && before.get(key) != Some(value))
     })
 }
 
@@ -3813,6 +3980,9 @@ async fn delete_field_submit(
                 e.downcast_ref::<CreateContentTypeError>()
             {
                 return render_error(&refused.to_string());
+            }
+            if let Some(busy) = e.downcast_ref::<crate::content::unique_check::Busy>() {
+                return render_error(&busy.to_string());
             }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")
@@ -4844,6 +5014,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/structure/types/{type}/fields/{field}/edit",
             get(edit_field_form).post(edit_field_submit.erased()),
+        )
+        .route(
+            "/admin/structure/types/{type}/fields/{field}/edit/check-again",
+            post(super::admin_unique_check::check_again),
+        )
+        .route(
+            "/admin/structure/types/{type}/fields/{field}/edit/check-cancel",
+            post(super::admin_unique_check::check_cancel),
         )
         .route(
             "/admin/structure/types/{type}/fields/{field}/delete",

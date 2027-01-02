@@ -11259,6 +11259,14 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/types/{type}/restore"),
     (
         "POST",
+        "/admin/structure/types/{type}/fields/body/edit/check-again",
+    ),
+    (
+        "POST",
+        "/admin/structure/types/{type}/fields/body/edit/check-cancel",
+    ),
+    (
+        "POST",
         "/admin/structure/types/{type}/fields/bg4j_missing/delete",
     ),
     (

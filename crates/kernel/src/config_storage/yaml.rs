@@ -2084,7 +2084,18 @@ async fn same_as_stored(
         && same_bytes(stored, &pe.entity)
         && same_parents(pool, pe).await?
         && same_fields(pool, pe).await?
-        && same_tag_type(pool, pe).await?)
+        && same_tag_type(pool, pe).await?
+        && !stops_a_check(pool, stored).await?)
+}
+
+/// Whether writing `stored` again as it is would stop a check that is to make a field of
+/// the type unique: the stored type does not say that it runs, and neither does the file.
+async fn stops_a_check(pool: &PgPool, stored: &ConfigEntity) -> Result<bool> {
+    let ConfigEntity::ItemType(stored) = stored else {
+        return Ok(false);
+    };
+    let checks = crate::content::unique_check::UniqueCheck::of_type(pool, &stored.type_name);
+    Ok(!checks.await?.is_empty())
 }
 
 /// An entity as its export file holds it (a tag without its parents, which

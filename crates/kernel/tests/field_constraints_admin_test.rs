@@ -2045,3 +2045,99 @@ fn html_unescape(text: &str) -> String {
 async fn stored_settings(app: &TestApp, item_type: &str) -> (String, Option<String>, Value) {
     stored(&app.db, item_type).await
 }
+
+/// A site's owner makes a field unique while the type every site reads is being checked
+/// for the same: the page says that the site's values are checked, and they are.
+#[test]
+fn an_owner_who_makes_a_shared_types_field_unique_gets_the_sites_own_check() {
+    run_test(async {
+        let app = common::own_site::host_app();
+        let site = common::own_site::own_site("fca-unique").await;
+        let name = probe_type(app).await;
+        let held = item_holding(&app.db, &name, json!({ "topic": "main" })).await;
+        // Stored as the page stores them, so its save changes nothing but what it asks.
+        let fields: Vec<trovato_sdk::types::FieldDefinition> =
+            serde_json::from_value(probe_fields()).unwrap();
+        sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+            .bind(&name)
+            .bind(json!({ "fields": fields }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let mut tx = app.db.begin().await.unwrap();
+        for sql in [
+            "SELECT set_config('trovato.unique_check', 'keep', true) WHERE $1 <> ''",
+            "UPDATE item_type SET template = FALSE WHERE type = $1",
+            "INSERT INTO item (id, tenant_id, type, title, author_id, status, created, changed, \
+                               fields, language) \
+             SELECT gen_random_uuid(), t.id, $1, 'one', '00000000-0000-0000-0000-000000000000', \
+                    1, 1, 1, '{\"topic\": \"one\"}', 'en' FROM tenant t WHERE t.id = $2",
+            "UPDATE item_type SET settings = item_unique_set(settings, 'topic', 'true') \
+             WHERE type = $1",
+        ] {
+            let query = sqlx::query(sql).bind(&name);
+            let query = if sql.contains("$2") {
+                query.bind(site.tenant)
+            } else {
+                query
+            };
+            query
+                .execute(&mut *tx)
+                .await
+                .expect("check the shared type");
+        }
+        // No check walks past it, so both are there until the test has looked.
+        let mut holds = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 OR type = $2 FOR UPDATE")
+            .bind(held)
+            .bind(&name)
+            .execute(&mut *holds)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        app.state.content_types().reload_from_db().await.unwrap();
+
+        let cookies = owner_on(app, site.tenant, &site.host).await;
+        let (bucket, path) = (
+            "fca-unique-owner",
+            format!("/admin/structure/types/{name}/fields/topic/edit"),
+        );
+        let (status, to, html) = submit(
+            app,
+            Some(&site.host),
+            &cookies,
+            bucket,
+            &path,
+            "field_edit_form",
+            &[
+                ("label", "Topic"),
+                ("cardinality", "1"),
+                ("unique_offered", "1"),
+                ("unique", "1"),
+            ],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status} {html}");
+        assert_eq!(
+            to.as_deref(),
+            Some(path.as_str()),
+            "the page with the check"
+        );
+        let own: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM item_unique_check WHERE item_type = $1 AND tenant_id = $2",
+        )
+        .bind(&name)
+        .bind(site.tenant)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(own, 1, "the site's own check");
+        let (_, html) = get_page(app, Some(&site.host), &cookies, bucket, &path).await;
+        assert!(html.contains("Its values are being checked"), "{html}");
+        assert!(
+            html.contains("Cancel the check"),
+            "the site's to cancel: {html}"
+        );
+        holds.rollback().await.unwrap();
+    });
+}
