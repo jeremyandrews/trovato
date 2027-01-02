@@ -978,15 +978,20 @@ pub(crate) fn page_builder_errors(
     stored: Option<&Value>,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
+    let mut pages = Vec::new();
     for def in content_type
         .fields
         .iter()
         .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::PageBuilder))
     {
-        let Some(value) = fields.get(&def.field_name).filter(|v| !v.is_null()) else {
+        let was = stored.and_then(|s| s.get(&def.field_name));
+        // A field the form left out keeps its stored value.
+        let Some(value) = fields.get(&def.field_name).or(was).filter(|v| !v.is_null()) else {
             continue;
         };
-        if stored.and_then(|s| s.get(&def.field_name)) == Some(value) {
+        let changed = was != Some(value);
+        pages.push((def.field_name.as_str(), value, changed));
+        if !changed {
             continue;
         }
         for error in registry.validate_page(value) {
@@ -995,6 +1000,14 @@ pub(crate) fn page_builder_errors(
                 format!("{}: {error}", def.label),
             ));
         }
+    }
+    if let Some((name, error)) = registry.live_limit_across(pages) {
+        let label = content_type
+            .fields
+            .iter()
+            .find(|f| f.field_name == name)
+            .map_or(name, |f| f.label.as_str());
+        errors.push(ValidationError::field(name, format!("{label}: {error}")));
     }
     errors
 }

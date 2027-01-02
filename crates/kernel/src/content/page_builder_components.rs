@@ -441,6 +441,37 @@ impl ComponentRegistry {
         errors
     }
 
+    /// The refusal of a save whose page builder fields together hold more live
+    /// blocks than the one page that shows them draws, and the field it is for.
+    /// `pages` are the item's page builder values, each with its field's name
+    /// and whether this save changes it. `None` when it changes none that holds
+    /// a live block, or when one field is past the limit by itself, which
+    /// [`Self::validate_page`] says.
+    pub fn live_limit_across<'a>(
+        &self,
+        pages: impl IntoIterator<Item = (&'a str, &'a serde_json::Value, bool)>,
+    ) -> Option<(&'a str, FieldError)> {
+        use crate::content::page_builder::{MAX_LIVE_BLOCKS, PuckPage, count_live_blocks};
+        if !self.has_live() {
+            return None;
+        }
+        let mut total = 0;
+        let mut last_changed = None;
+        for (field, page, changed) in pages {
+            let count = serde_json::from_value::<PuckPage>(page.clone())
+                .map_or(0, |page| count_live_blocks(&page, self));
+            if count > MAX_LIVE_BLOCKS {
+                return None;
+            }
+            total += count;
+            if changed && count > 0 {
+                last_changed = Some(field);
+            }
+        }
+        let message = crate::content::page_builder::live_limit_error(total)?;
+        Some((last_changed?, page_error(&message)))
+    }
+
     /// Check a page's `root` against the declared root fields.
     ///
     /// Both shapes the editor's Puck may write are read: values directly

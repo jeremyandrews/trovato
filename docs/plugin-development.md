@@ -4053,7 +4053,7 @@ The plugin then draws it. This is the whole plugin but for its table
 ```rust
 use serde_json::json;
 use trovato_sdk::escape_html;
-use trovato_sdk::host::{db, execute_raw};
+use trovato_sdk::host::db;
 use trovato_sdk::prelude::*;
 
 fn seats_left(event: &str) -> i64 {
@@ -4097,14 +4097,19 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 #[plugin_tap]
 pub fn tap_page(request: ApiRequest) -> ApiResponse {
     let event = request.form_value("event").unwrap_or_default();
-    // Take the seat only while one is left: two visitors may send at once.
-    let taken = execute_raw(
-        "UPDATE seats_event SET seats = seats - 1 WHERE code = $1 AND seats > 0",
-        &[json!(event)],
-    );
-    let said = match taken {
-        Ok(1) => StatusMessage::status("The seat is yours."),
-        _ => StatusMessage::error("No seats are left."),
+    let left = seats_left(event);
+    // Two visitors may send at once: take the seat only if the number is still
+    // the one just read.
+    let taken = left > 0
+        && db::update(
+            "seats_event",
+            &json!({"seats": left - 1}),
+            &json!({"code": event, "seats": left}),
+        ) == Ok(1);
+    let said = if taken {
+        StatusMessage::status("The seat is yours.")
+    } else {
+        StatusMessage::error("That seat is gone. Try again.")
     };
     ApiResponse::redirect(request.form_value("back").unwrap_or("/")).with_message(said)
 }
@@ -4118,7 +4123,6 @@ implements = ["tap_component", "tap_menu", "tap_page"]
 [capabilities]
 host_interfaces = ["logging", "db"]
 db_tables = ["seats_event"]
-raw_sql = true
 ```
 
 **The call.** The kernel calls each plugin once per page, with all the live
@@ -4130,7 +4134,7 @@ limits and with the host interfaces of a `tap_page` call.
 |---|---|
 | `path` | the page's address as asked for, language prefix included, query string not |
 | `language` | the language the page is drawn in |
-| `item_id` | the item the page shows, which the viewer may see; absent in the editor for an unsaved item, and on an account's page |
+| `item_id` | the item the page shows, which the viewer may see; on an account's page, the item its profile is; absent in the editor and for an unsaved item |
 | `user_id`, `authenticated` | the viewer, as `tap_page` receives them |
 | `blocks` | for each block its `key`, its `component`, its `fields` by name and its `variant_classes` |
 
@@ -4170,7 +4174,10 @@ itself. The page is served with everything else on it. A visitor sees nothing
 there, a person with `use page builder` sees the note a broken component gets,
 and the log says which plugin and component.
 
-**Limits.** A page holds at most 20 live blocks; a save past that is refused.
+**Limits.** A page holds at most 20 live blocks, all its page builder fields
+together; a save past that is refused. Each form drawn takes one of the 32
+tokens a visitor's session keeps, so a page of many forms opened again in
+another tab can leave the first tab's forms refused, to be sent from a fresh page.
 
 **In the editor.** The canvas shows what your code answers, called as the
 editor, once for each batch of changed blocks. A form is drawn with its

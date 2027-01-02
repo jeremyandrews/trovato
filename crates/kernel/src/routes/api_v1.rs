@@ -940,7 +940,7 @@ async fn preview_page_builder_component(
         &viewer,
         &state.default_language(),
         None,
-        super::live_blocks::LiveMode::Preview,
+        super::live_blocks::LiveMode::Canvas,
         &mut sources,
     )
     .await;

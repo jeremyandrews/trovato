@@ -1883,6 +1883,6 @@ mod tests {
         assert_eq!(count(TableKind::Site), 93);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 26);
-        assert_eq!(count(TableKind::Fixture), 10);
+        assert_eq!(count(TableKind::Fixture), 13);
     }
 }

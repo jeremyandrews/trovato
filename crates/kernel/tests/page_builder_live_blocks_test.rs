@@ -125,18 +125,28 @@ fn page(content: Vec<Value>) -> Value {
 }
 
 async fn create_on(app: &TestApp, author: Uuid, page: Value) -> anyhow::Result<Uuid> {
+    create_with(app, TYPE, author, json!({ "field_layout": page })).await
+}
+
+/// A published item of `item_type`, removed when the test ends.
+async fn create_with(
+    app: &TestApp,
+    item_type: &str,
+    author: Uuid,
+    fields: Value,
+) -> anyhow::Result<Uuid> {
     let id = app
         .state
         .items()
         .create(
             CreateItem {
-                item_type: TYPE.to_string(),
+                item_type: item_type.to_string(),
                 title: unique("Live"),
                 author_id: author,
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(json!({ "field_layout": page })),
+                fields: Some(fields),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("B651 live blocks test".to_string()),
@@ -153,6 +163,21 @@ async fn create_on(app: &TestApp, author: Uuid, page: Value) -> anyhow::Result<U
             .await;
     });
     Ok(id)
+}
+
+/// A change of an item's fields alone.
+fn fields_update(fields: Value) -> UpdateItem {
+    UpdateItem {
+        title: None,
+        log: Some("B651 live blocks test".to_string()),
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: Some(fields),
+        stage_id: None,
+        author_id: None,
+        created: None,
+    }
 }
 
 async fn create(content: Vec<Value>) -> Uuid {
@@ -555,15 +580,9 @@ fn a_failed_submission_shows_only_what_the_page_shows_now() {
             .update(
                 id,
                 UpdateItem {
-                    title: None,
-                    log: Some("unpublish".to_string()),
                     status: Some(0),
-                    promote: None,
-                    sticky: None,
                     fields: None,
-                    stage_id: None,
-                    author_id: None,
-                    created: None,
+                    ..fields_update(Value::Null)
                 },
                 &admin(),
             )
@@ -721,6 +740,73 @@ fn a_page_holds_at_most_twenty_live_blocks() {
     });
 }
 
+/// The page that shows an item draws all its page builder fields, so they
+/// count together, whichever of them a save changes.
+#[test]
+fn the_limit_is_for_all_the_fields_of_a_page() {
+    run_test(async {
+        let app = app();
+        let item_type = format!("b651_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        app.cleanup_content_type_on_exit(&item_type);
+        let fields = ["field_top", "field_end"].map(|name| {
+            trovato_sdk::types::FieldDefinition::new(
+                name,
+                trovato_sdk::types::FieldType::PageBuilder,
+            )
+        });
+        app.state
+            .content_types()
+            .replace(
+                &item_type,
+                "Two layouts",
+                None,
+                json!({ "fields": serde_json::to_value(fields).unwrap() }),
+            )
+            .await
+            .expect("a type with two layouts");
+        let blocks = |n: usize| page((0..n).map(|_| probe("echo", "x")).collect());
+        let save = |top: usize, end: usize| {
+            create_with(
+                app,
+                &item_type,
+                Uuid::nil(),
+                json!({ "field_top": blocks(top), "field_end": blocks(end) }),
+            )
+        };
+        let refusals = |error: anyhow::Error| {
+            let invalid = error
+                .downcast_ref::<PageBuilderInvalid>()
+                .unwrap_or_else(|| panic!("not a field level refusal: {error:#}"));
+            invalid
+                .0
+                .iter()
+                .map(|(field, e)| format!("{field}: {}", e.message))
+                .collect::<Vec<_>>()
+        };
+        let id = save(12, 8).await.expect("twenty save");
+        assert_eq!(
+            refusals(save(12, 12).await.expect_err("twenty four do not")),
+            ["field_end: a page may hold at most 20 live blocks (this one holds 24)"]
+        );
+
+        let stored = app.state.items().load(id).await.unwrap().unwrap().fields;
+        let mut changed = stored.clone();
+        changed["field_top"] = blocks(13);
+        let refused = app
+            .state
+            .items()
+            .update(id, fields_update(changed), &admin())
+            .await
+            .expect_err("nor does a save of one field that makes twenty one");
+        assert_eq!(
+            refusals(refused),
+            ["field_top: a page may hold at most 20 live blocks (this one holds 21)"]
+        );
+        let html = view(&format!("/item/{id}"), "").await;
+        assert_eq!(html.matches("20 blocks, path").count(), 20, "{html}");
+    });
+}
+
 // =============================================================================
 // The editor
 // =============================================================================
@@ -845,6 +931,8 @@ fn host_app() -> &'static TestApp {
             config.runtime.tenant_resolution = TenantResolution::Host;
             config.runtime.network_host = Some(NETWORK_HOST.to_string());
             config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+            config.runtime.edge_cache.max_age = 60;
+            config.runtime.edge_cache.s_maxage = 600;
         })
     })
 }
@@ -904,6 +992,58 @@ async fn seed_site(app: &TestApp, owner: Uuid) -> (String, Uuid, String) {
     (machine, created.tenant.id, host)
 }
 
+/// A site of this test's own that runs the fixture.
+struct RunningSite {
+    machine: String,
+    host: String,
+    owner: Uuid,
+    scope: Scope,
+}
+
+/// Put the fixture in the network's catalogue and run it on a new site, until
+/// the test ends. Holds the fixture's network wide rows until then.
+async fn running_site(app: &TestApp) -> RunningSite {
+    // The rows below are the fixture's network wide ones.
+    common::plugin_turns::plugin_status_turn(PLUGIN)
+        .hold()
+        .await;
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM plugin_tenant WHERE plugin = $1",
+            "DELETE FROM plugin_site_policy WHERE plugin = $1",
+            "DELETE FROM plugin_status WHERE name = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(PLUGIN).execute(&db).await;
+        }
+        let _ = site_plugins::reload(&db).await;
+    });
+    trovato_kernel::plugin::status::install_plugin(&app.db, PLUGIN, "1.0.0")
+        .await
+        .expect("put the fixture in the catalogue");
+    site_plugins::set_policy(&app.db, PLUGIN, SitePolicy::OperatorAssigned)
+        .await
+        .expect("set its policy");
+
+    let owner = common::username("b651-owner");
+    app.create_test_user(&owner, "test-password-123", &format!("{owner}@example.com"))
+        .await;
+    let owner = common::user_id_of(app, &owner).await;
+    let (machine, tenant, host) = seed_site(app, owner).await;
+    site_plugins::set_for_site(&app.db, &machine, PLUGIN, true)
+        .await
+        .expect("run it on the site");
+    RunningSite {
+        machine,
+        host,
+        owner,
+        scope: Scope {
+            tenant,
+            network_host: false,
+        },
+    }
+}
+
 /// A site that runs the plugin gets its blocks; on one that no longer does,
 /// the same kind of page shows the rest, no note to anyone, and the plugin is
 /// never called.
@@ -911,47 +1051,13 @@ async fn seed_site(app: &TestApp, owner: Uuid) -> (String, Uuid, String) {
 fn a_site_that_does_not_run_the_plugin_never_calls_it() {
     run_test(async {
         let app = host_app();
-        // The rows below are the fixture's network wide ones.
-        common::plugin_turns::plugin_status_turn(PLUGIN)
-            .hold()
-            .await;
-        let db = app.db.clone();
-        defer_cleanup(move || async move {
-            for sql in [
-                "DELETE FROM plugin_tenant WHERE plugin = $1",
-                "DELETE FROM plugin_site_policy WHERE plugin = $1",
-                "DELETE FROM plugin_status WHERE name = $1",
-            ] {
-                let _ = sqlx::query(sql).bind(PLUGIN).execute(&db).await;
-            }
-            let _ = site_plugins::reload(&db).await;
-        });
-        trovato_kernel::plugin::status::install_plugin(&app.db, PLUGIN, "1.0.0")
-            .await
-            .expect("put the fixture in the catalogue");
-        site_plugins::set_policy(&app.db, PLUGIN, SitePolicy::OperatorAssigned)
-            .await
-            .expect("set its policy");
-
-        let owner = common::username("b651-owner");
-        app.create_test_user(&owner, "test-password-123", &format!("{owner}@example.com"))
-            .await;
-        let owner = common::user_id_of(app, &owner).await;
-        let (machine, tenant, host) = seed_site(app, owner).await;
-        site_plugins::set_for_site(&app.db, &machine, PLUGIN, true)
-            .await
-            .expect("run it on the site");
-
+        let site = running_site(app).await;
         let marker = own_marker(app);
-        let scope = Scope {
-            tenant,
-            network_host: false,
-        };
         let id = tenant_scope::scope(
-            scope,
+            site.scope,
             Box::pin(create_on(
                 app,
-                owner,
+                site.owner,
                 page(vec![text("On the site."), probe("record", &marker)]),
             )),
         )
@@ -961,26 +1067,101 @@ fn a_site_that_does_not_run_the_plugin_never_calls_it() {
             let response = app
                 .request(
                     Request::get(format!("/item/{id}"))
-                        .header(header::HOST, &host)
+                        .header(header::HOST, &site.host)
                         .body(Body::empty())
                         .unwrap(),
                 )
                 .await;
             let status = response.status();
+            let cached = header_of(&response, "cache-control");
             let html = body_of(response).await;
             assert_eq!(status, StatusCode::OK, "{html}");
             assert!(html.contains("On the site."), "{html}");
-            html
+            (html, cached)
         };
-        assert!(view().await.contains(&format!("probe {marker}")));
+        let (html, cached) = view().await;
+        assert!(html.contains(&format!("probe {marker}")), "{html}");
+        assert_eq!(cached, "private, no-store");
         assert_eq!(calls(app, &marker).await, 1);
 
-        site_plugins::set_for_site(&app.db, &machine, PLUGIN, false)
+        site_plugins::set_for_site(&app.db, &site.machine, PLUGIN, false)
             .await
             .expect("stop running it on the site");
-        let html = view().await;
+        let (html, cached) = view().await;
         assert!(!html.contains("probe"), "{html}");
+        assert_ne!(
+            cached, "private, no-store",
+            "with nothing live drawn, no cache is told to leave the page"
+        );
         assert!(!html.contains("pb-render-error"), "{html}");
         assert_eq!(calls(app, &marker).await, 1, "the plugin was not called");
+    });
+}
+
+/// A form sent from the site's front page comes back on the front page.
+#[test]
+fn a_failed_submission_from_the_front_page_comes_back_there() {
+    run_test(async {
+        let app = host_app();
+        let site = running_site(app).await;
+        let name = seed_counter(app, 3).await;
+        tenant_scope::scope(
+            site.scope,
+            Box::pin(async {
+                let id = create_on(
+                    app,
+                    site.owner,
+                    page(vec![text("Welcome in."), counter(&name), signup(&name)]),
+                )
+                .await
+                .expect("the page saves");
+                trovato_kernel::models::SiteConfig::set_here(
+                    &app.db,
+                    "site_front_page",
+                    json!(format!("/item/{id}")),
+                )
+                .await
+                .expect("make it the front page");
+            }),
+        )
+        .await;
+
+        let response = app
+            .request(
+                Request::get("/")
+                    .header(header::HOST, &site.host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let cookies = common::extract_cookies(&response);
+        let html = body_of(response).await;
+        assert!(html.contains("Welcome in."), "{html}");
+        let send = |body: String| async {
+            app.request_with_cookies(
+                Request::post(ACTION)
+                    .header(header::HOST, &site.host)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(&cookies))
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await
+        };
+        let hidden = hidden_fields(signup_forms(&html)[0]);
+        let response = send(format!("{hidden}&email=wrong")).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body_of(response).await;
+        assert!(html.contains("Welcome in."), "{html}");
+        let forms = signup_forms(&html);
+        assert!(forms[0].contains("Enter a full email address."), "{html}");
+        assert!(forms[0].contains(r#"value="wrong""#), "{html}");
+
+        let good = format!("{}&email=ann%40example.test", hidden_fields(forms[0]));
+        let response = send(good).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header_of(&response, "location"), "/");
+        assert_eq!(signups(app, &name).await.len(), 1);
     });
 }

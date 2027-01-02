@@ -164,6 +164,8 @@ pub(crate) fn clean_block_form(form: &mut Form) -> Vec<String> {
             clean(&mut element.children, taken);
         }
     }
+    // As `FormService::build` does, which a preview does not go through.
+    super::service::strip_human_checks(&mut form.elements);
     let mut taken = Vec::new();
     clean_attributes(&mut form.attributes, FORM_TAG_ATTRIBUTES, &mut taken);
     clean(&mut form.elements, &mut taken);
@@ -555,9 +557,12 @@ mod tests {
     #[test]
     fn a_live_blocks_form_loses_what_would_run_or_send_it_elsewhere() {
         let mut form: Form = serde_json::from_value(serde_json::json!({
-            "form_id": "p_f", "form_build_id": "b", "action": "/p/f", "method": "post",
+            "form_id": "p_f", "form_build_id": "b", "token": "", "action": "/p/f", "method": "post",
             "attributes": {"onsubmit": "x()", "target": "_blank", "class": "booking"},
-            "elements": {"box": {
+            "elements": {"robot": {
+                "type": "human_check", "weight": 0,
+                "widget_attributes": [["onmouseover", "x()"]]
+            }, "box": {
                 "type": "container", "weight": 0,
                 "children": {"word": {
                     "type": "textfield", "weight": 0, "title": "Word",
@@ -570,6 +575,10 @@ mod tests {
         }))
         .unwrap();
         let taken = clean_block_form(&mut form);
+        assert!(
+            !form.elements.contains_key("robot"),
+            "only the kernel adds one"
+        );
         assert_eq!(form.attributes.unwrap()["class"], "booking");
         let word = &form.elements["box"].children["word"];
         assert_eq!(word.title.as_deref(), Some("Word"));

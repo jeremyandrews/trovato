@@ -18,7 +18,7 @@
 //! A submission that fails its checks is answered by [`show_failed`]: the page
 //! the block is on, drawn again for the same visitor, with the errors and what
 //! they typed in that block, under 422. In the editor and the previews
-//! ([`LiveMode::Preview`]) a form is drawn switched off: no token is minted and
+//! ([`LiveMode::Preview`], [`LiveMode::Canvas`]) a form is drawn switched off: no token is minted and
 //! no form state saved.
 //!
 //! A page holding a live block is kept by no cache
@@ -52,9 +52,12 @@ pub enum LiveMode<'a> {
     /// A page a visitor looks at: a form can be sent, and a failed submission
     /// comes back to this page.
     Page(&'a LivePage<'a>),
-    /// The editor's canvas, a revision, an unsaved item: a form is drawn with
+    /// A revision or an unsaved item, as its page would be: a form is drawn with
     /// its controls switched off.
     Preview,
+    /// The editor's canvas, whose sources are components each shown alone: as
+    /// [`Self::Preview`], but the page's limit counts within each.
+    Canvas,
 }
 
 /// What a page shows: which of the pages that draw page builder fields it is.
@@ -169,7 +172,14 @@ pub async fn draw(
     if waiting.is_empty() {
         return;
     }
-    crate::middleware::edge_cache::record_live_page();
+    // What a plugin that does not run here would have drawn is nothing, until a
+    // change of its plugins, which empties the caches itself.
+    if waiting
+        .iter()
+        .any(|block| state.is_plugin_enabled(&block.call.plugin))
+    {
+        crate::middleware::edge_cache::record_live_page();
+    }
     for (block, outcome) in
         crate::shallow::shallow(ask_plugins(state, viewer, language, item, mode, waiting)).await
     {
@@ -194,8 +204,8 @@ async fn ask_plugins(
     let mut settled = Vec::with_capacity(waiting.len());
     // Each plugin's blocks, in page order, each with its number on the page.
     let mut plugins: Vec<(String, Vec<(usize, Waiting)>)> = Vec::new();
-    // A page's blocks count together. A preview's sources are each shown alone:
-    // the canvas sends every version of a block its editor typed, at once.
+    // A page's blocks count together. The canvas sends every version of a block
+    // its editor typed at once, each a source of its own.
     let mut asked: HashMap<usize, usize> = HashMap::new();
     for (n, block) in waiting.into_iter().enumerate() {
         if !state.is_plugin_enabled(&block.call.plugin) {
@@ -203,8 +213,8 @@ async fn ask_plugins(
             continue;
         }
         let on_page = match mode {
-            LiveMode::Page(_) => asked.entry(0),
-            LiveMode::Preview => asked.entry(block.source),
+            LiveMode::Page(_) | LiveMode::Preview => asked.entry(0),
+            LiveMode::Canvas => asked.entry(block.source),
         }
         .or_default();
         *on_page += 1;
@@ -226,7 +236,7 @@ async fn ask_plugins(
 
     let (path, stage) = match mode {
         LiveMode::Page(page) => (page.path.to_string(), page.stage),
-        LiveMode::Preview => (
+        LiveMode::Preview | LiveMode::Canvas => (
             item.map_or_else(|| "/".to_string(), |id| format!("/item/{id}")),
             None,
         ),
@@ -339,7 +349,9 @@ async fn settle(
     };
     let form = block_form(state, plugin, form)?;
     let drawn = match mode {
-        LiveMode::Preview => switched_off(&state.theme().render_form_with_errors(&form, &[])?)?,
+        LiveMode::Preview | LiveMode::Canvas => {
+            switched_off(&state.theme().render_form_with_errors(&form, &[])?)?
+        }
         LiveMode::Page(page) => {
             let failed = page
                 .failed
