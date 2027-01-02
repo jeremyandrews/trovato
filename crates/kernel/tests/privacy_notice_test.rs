@@ -88,6 +88,7 @@ fn app() -> &'static TestApp {
                 SiteConfig::set(&app.db, "user_registration", json!("open"))
                     .await
                     .expect("open registration");
+                app.ensure_plugin_enabled("trovato_comments").await;
                 app
             })
         })
@@ -448,6 +449,7 @@ fn a_site_with_no_notice_looks_as_it_did() {
         let mut context = tera::Context::new();
         context.insert("site_name", "A site");
         context.insert("content", "<p>Words</p>");
+        context.insert("maintenance_message", "Back soon");
         for template in ["page.html", "maintenance.html"] {
             assert_eq!(
                 theme.tera().render(template, &context).unwrap(),
@@ -506,6 +508,11 @@ fn every_page_of_a_site_links_its_notice_in_every_theme() {
         let b = seed_site(app(), "themeless").await;
         let item = a.page("Something to read").await;
         a.set(NOTICE, ELSEWHERE).await;
+        // A theme made for one site is offered to it by name.
+        let extra = trovato_kernel::theme::choice::THEMES_EXTRA_KEY;
+        SiteConfig::set_for_tenant(&app().db, extra, json!(["trovato_rs"]), a.tenant)
+            .await
+            .expect("offer the theme");
         let visitor = a.visitor();
         let owner = a.signed_in("owner").await;
         for theme in ["stock", "locanda", "trovato_rs"] {
@@ -576,8 +583,7 @@ fn the_forms_that_collect_personal_data_say_where_the_notice_is() {
 
         // A refused registration is shown with the line again.
         let fields = form_fields(&html, "user_register");
-        let refused = a
-            .visitor()
+        let refused = vouched
             .post("/user/register", format!("{fields}&username=x"))
             .await;
         assert_eq!(
