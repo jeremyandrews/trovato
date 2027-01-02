@@ -34,7 +34,9 @@ It needs no downtime. The release before can go on serving and saving: what it s
 site into a network stage is kept in the site's copy. Until it is replaced it shows the
 content of sites under the copies' generated names (below), and a save waits while its batch
 is moved. Do not publish or undo a stage meanwhile: a publish from the main site finds nothing
-any more of the sites that have moved, and an undo that holds a site's content is refused. Once
+any more of the sites that have moved, and an undo that holds a site's content is refused. A
+staged change of a page on Live whose address is set back to the one on Live in that time keeps
+its staged address: set it again afterwards. Once
 the migration is done, a save of the release before from a form that was opened earlier and
 names a network stage is refused.
 
