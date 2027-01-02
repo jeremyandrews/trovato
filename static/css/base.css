@@ -555,30 +555,6 @@ a {
     margin-inline-start: 0.5rem;
 }
 
-/* The site's privacy notice: its link in every page's footer (base.html),
-   and the line above the button of a form that collects personal data. */
-.privacy-notice {
-    box-sizing: border-box;
-    margin: 1rem auto 0;
-    padding-inline: 1.25rem;
-    padding-block-end: 1rem;
-    font-size: 0.875rem;
-    text-align: center;
-}
-
-.form-privacy {
-    margin-block: 1rem;
-    font-size: 0.875rem;
-}
-
-.privacy-notice a,
-.form-privacy a {
-    display: inline-block;
-    min-block-size: 1.5rem;
-    line-height: 1.5rem;
-    text-decoration: underline;
-}
-
 /* Pager — list-based variant used by gather templates */
 .pager__items {
     display: flex;
@@ -753,9 +729,19 @@ a {
     cursor: pointer;
 }
 
+/* services/privacy_notice.rs */
+.privacy-notice {
+    text-align: center;
+}
+
+.privacy-notice a,
+.form-privacy a,
 .login-form__forgot {
     display: inline-block;
     min-block-size: 1.5rem;
+}
+
+.login-form__forgot {
     color: var(--primary);
     font-weight: 500;
     font-size: 0.8125rem;
@@ -1390,9 +1376,8 @@ pre .tok-comment { color: var(--code-comment); }
     }
 }
 
-/* The main column and the sidebar of templates/page.html, which every theme
-   that keeps that template renders. Layout, not look: a theme without these
-   rules gets its sidebar under the content at full width on every screen. */
+/* The main column and the sidebar of templates/page.html. Layout, not look:
+   without it a theme's sidebar falls under the content on every screen. */
 .page-layout {
     display: flex;
     flex-wrap: wrap;
@@ -1487,8 +1472,7 @@ pre .tok-comment { color: var(--code-comment); }
     height: auto;
 }
 
-/* The search page's box: the field and its button on one row, as before the
-   form renderer drew them in a form item and an actions row (B83c). */
+/* The search page's box: the field and its button on one row. */
 .search-form.form {
     display: flex;
     flex-wrap: wrap;
