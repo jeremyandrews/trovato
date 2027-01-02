@@ -313,6 +313,11 @@ pub(super) fn check_retention(days: Option<i32>, zero_clears: bool) -> Result<()
 /// An item-level access denial answers as "not found" so existence is not
 /// revealed; a write gate or field check refusal is the error it is.
 pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
+    if let Some(crate::content::media_usage::MediaInUse(uses)) =
+        e.downcast_ref::<crate::content::media_usage::MediaInUse>()
+    {
+        return ToolError::conflict(e.to_string(), serde_json::to_value(uses).ok());
+    }
     if e.is::<WriteDenied>()
         || e.is::<crate::content::PageBuilderInvalid>()
         || e.is::<owned_vocabulary::TermsNotOwned>()
@@ -898,7 +903,7 @@ fn item_delete() -> Tool {
             let deleted = ctx
                 .state
                 .items()
-                .delete(id, &ctx.user)
+                .delete_unless_used(id, &ctx.user)
                 .await
                 .map_err(|e| item_error(e, id))?;
             if deleted {

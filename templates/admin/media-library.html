@@ -10,6 +10,7 @@
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::media_library::filter_form); every value is escaped by the form templates #}
 </div>
+{% if library.add_url is defined %}<p><a class="button button--primary" href="{{ library.add_url }}">{{ t(s="Add media") }}</a></p>{% endif %}
 <div class="media-library">
 {{ media::library(library=library) }}
 </div>

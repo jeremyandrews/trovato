@@ -7,7 +7,7 @@ Every `/admin` route the kernel registers, each in exactly one group: the group 
 Columns: the path as registered; its methods; its group; the handler and where it is; the template it renders (or what it returns); the gate it checks before anything else. Every gate below is the route's own and is unchanged by B199: the sidebar, landing pages, dashboard and search only show a link, they never admit anyone.
 
 - Dashboard: 20 routes
-- Content: 25 routes
+- Content: 31 routes
 - Structure: 44 routes
 - Appearance: 3 routes
 - People: 18 routes
@@ -77,6 +77,12 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/content/stages/{stage}/publishes/{id}/compare/{item}` | GET | Content | `result_compare_page` (crates/kernel/src/routes/admin_stage_publish.rs) | admin/stage-publish-compare.html | install only: a single site or the network host, else 404; require_permission("publish stages"); item view and revision access |
 | `/admin/content/stages/{stage}/publishes/{id}/undo` | GET,POST | Content | `GET: undo_page \| POST: undo_submit` (crates/kernel/src/routes/admin_stage_publish.rs) | GET: admin/stage-undo.html (admin/stage-undo-done.html once undone) \| POST: redirect to the undo's result page (to the confirm page when Live changed) | install only: a single site or the network host, else 404; require_permission("publish stages"); CSRF on POST |
 | `/admin/content/media` | GET | Content | `admin_library` (crates/kernel/src/routes/media_library.rs) | admin/media-library.html | require_permission("access media overview") |
+| `/admin/content/media/add` | GET | Content | `add_chooser` (crates/kernel/src/routes/media_admin.rs) | admin/media-add-select.html | require_login; lists the media types `ItemService::may_create_type` allows; 403 when that is nothing |
+| `/admin/content/media/add/{type}` | GET,POST | Content | `GET: add_media_form \| POST: add_media_submit` (crates/kernel/src/routes/admin_content.rs) | GET: admin/content-form.html \| POST: redirect to the library (re-renders admin/content-form.html on error) | 404 for a type that is not of media; the media rule's create |
+| `/admin/content/media/{id}/edit` | GET,POST | Content | `GET: edit_media_form \| POST: edit_content_submit` (crates/kernel/src/routes/admin_content.rs) | GET: admin/content-form.html with the media item's uses \| POST: redirect (re-renders admin/content-form.html on error) | require_any_permission("access administration pages", "edit any content"); the media rule's edit |
+| `/admin/content/media/{id}/delete` | GET,POST | Content | `GET: delete_page \| POST: delete_media` (crates/kernel/src/routes/media_admin.rs) | admin/media-delete.html (409 when a used media item is refused) \| POST: redirect | require_login; the media rule's delete; CSRF on POST; the `media_delete` tool |
+| `/admin/content/media/bulk` | POST | Content | `bulk_confirm` (crates/kernel/src/routes/media_admin.rs) | admin/media-bulk-delete.html | require_login; a media delete permission; CSRF |
+| `/admin/content/media/bulk/delete` | POST | Content | `bulk_delete` (crates/kernel/src/routes/media_admin.rs) | redirect to the library's table | require_login; a media delete permission; CSRF; the `media_delete` tool for each row |
 | `/admin/media` | GET | Content | `old_library` (crates/kernel/src/routes/media_library.rs) | 301 to `/admin/content/media` | none: the media library checks its own gate |
 | `/admin/config/pathauto` | GET,POST | Structure | `GET: pathauto_config_page \| POST: save_pathauto_config` (GET: crates/kernel/src/routes/admin_pathauto.rs:70 \| POST: crates/kernel/src/routes/admin_pathauto.rs:133) | GET: admin/pathauto.html \| POST: redirect | require_permission("administer site") |
 | `/admin/config/pathauto/regenerate` | POST | Structure | `regenerate_aliases` (crates/kernel/src/routes/admin_pathauto.rs:221) | redirect | require_permission("administer site") |

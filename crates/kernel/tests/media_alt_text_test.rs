@@ -192,7 +192,7 @@ fn the_files_page_shows_its_media_items_alt_text() {
         let filename = format!("beach-{}.png", Uuid::now_v7().simple());
         let file_id = upload_image(app, owner, &filename).await;
         let media = use_image(app, owner, file_id).await;
-        let edit = format!(r#"href="/item/{media}/edit""#);
+        let edit = format!(r#"href="/admin/content/media/{media}/edit""#);
 
         let (cookies, page) = details_page(app, &cookies, file_id).await;
         assert!(page.contains("<dd>No alt text</dd>"), "{page}");

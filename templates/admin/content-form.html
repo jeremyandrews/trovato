@@ -1,5 +1,6 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/tabs.html" as tabs %}
+{% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{% if editing %}{{ t(s="Edit {type}", type=content_type.label) }}{% else %}{{ t(s="Create {type}", type=content_type.label) }}{% endif %}{% endblock page_title %}
 {% block page_intro %}{% if editing %}<p class="page-intro">{{ t(s="Change this item's fields and publishing options, then save.") }}</p>{% else %}<p class="page-intro">{{ t(s="Fill in the fields and save to create the item.") }}</p>{% endif %}{% endblock page_intro %}
@@ -21,4 +22,35 @@
        `tap_form_alter`. #}
     {{ form_html | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 </div>
+
+{% if used_in is defined %}
+{#- A media item's uses (routes::media_admin::used_in_view): the items the
+    reader may view, a page at a time; the count and how many were left out
+    for holders of administer media alone. -#}
+<section class="admin-card" id="used-in" aria-labelledby="used-in-title">
+    <h2 id="used-in-title">{{ t(s="Used in") }}</h2>
+    {% if used_in.count is defined %}<p>{{ t(s="Uses: {count}", count=used_in.count) }}</p>{% endif %}
+    {% if used_in.rows %}
+    <ul class="landing-list">
+        {% for row in used_in.rows %}
+        <li class="landing-list__item">{% if row.link is defined %}<a href="{{ row.link }}">{{ row.title }}</a>{% else %}{{ row.title }}{% endif %}
+            {% if row.staged %}{{ list::status(label=t(s="In a stage"), kind="attention") }}{% elif row.published %}{{ list::status(label=t(s="Published"), kind="done") }}{% else %}{{ list::status(label=t(s="Unpublished"), kind="attention") }}{% endif %}</li>
+        {% endfor %}
+    </ul>
+    {% elif not used_in.first_url and not used_in.next_url %}
+    <p>{{ t(s="Nothing you may view uses this media item.") }}</p>
+    {% else %}
+    <p>{{ t(s="Nothing you may view on this page of uses.") }}</p>
+    {% endif %}
+    {% if used_in.hidden is defined and used_in.hidden > 0 %}<p>{{ t(s="Not listed: {count} uses in items you may not view.", count=used_in.hidden) }}</p>{% endif %}
+    {% if used_in.first_url or used_in.next_url %}
+    <nav class="pagination" aria-label="{{ t(s="Pages of uses") }}">
+        <ul class="pagination__list">
+            {% if used_in.first_url %}<li><a class="pagination__link" href="{{ used_in.first_url }}">{{ t(s="First page") }}</a></li>{% endif %}
+            {% if used_in.next_url %}<li><a class="pagination__link" href="{{ used_in.next_url }}" rel="next">{{ t(s="Next page") }}</a></li>{% endif %}
+        </ul>
+    </nav>
+    {% endif %}
+</section>
+{% endif %}
 {% endblock content %}

@@ -23,7 +23,7 @@
         <dd>{{ file.filename }}</dd>
 
         <dt>{{ t(s="Media item") }}</dt>
-        <dd>{% if not media %}{{ t(s="None: no content uses this file yet") }}{% elif media.editable %}<a href="/item/{{ media.id }}/edit">{{ t(s="Edit {title}", title=media.title) }}</a>{% else %}{{ media.title }}{% endif %}</dd>
+        <dd>{% if not media %}{{ t(s="None: no content uses this file yet") }}{% elif media.editable %}<a href="/admin/content/media/{{ media.id }}/edit">{{ t(s="Edit {title}", title=media.title) }}</a>{% else %}{{ media.title }}{% endif %}</dd>
 {% if media and file.filemime is starting_with("image/") %}
         <dt>{{ t(s="Alternative text") }}</dt>
         <dd>{% if media.alt is undefined %}{{ t(s="No alt text") }}{% elif media.alt == "" %}{{ t(s="Decorative") }}{% else %}{{ media.alt }}{% endif %}</dd>

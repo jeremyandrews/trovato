@@ -2915,6 +2915,12 @@ async fn delete_item_confirmed(
             Redirect::to("/").into_response()
         }
         Err(crate::tools::ToolError::NotFound { .. }) => super::helpers::render_not_found(),
+        // A media item in use: its own delete in the media library says by what.
+        Err(crate::tools::ToolError::Conflict { .. }) => super::helpers::error_page(
+            axum::http::StatusCode::CONFLICT,
+            "The media item is in use by a published item or an open stage revision. \
+             Delete it from the media library, which lists its uses.",
+        ),
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, "failed to delete an item");
             super::helpers::render_server_error("Failed to delete the item.")

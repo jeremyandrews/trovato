@@ -412,7 +412,7 @@ fn the_accessibility_report_lists_images_without_a_text_alternative() {
             "{html}"
         );
         assert!(html.contains(&format!(
-            r#"<a href="/item/{media_id}/edit">Add a text alternative to {tag}.png</a>"#
+            r#"<a href="/admin/content/media/{media_id}/edit">Add a text alternative to {tag}.png</a>"#
         )));
         assert!(html.contains("How this administration is checked"));
         let (_, landing) = get(app, &cookies, "/admin/reports/overview").await;

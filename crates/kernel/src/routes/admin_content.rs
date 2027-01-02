@@ -40,6 +40,44 @@ const MODERATED_FILTER_FORM_ID: &str = "moderated-filter";
 /// The form on the page that confirms deleting one item.
 const DELETE_FORM_ID: &str = "content_delete_form";
 
+/// Where the admin pages of an item of a type are: a media item's under the
+/// media library (BG15 part 9), every other item's under the content list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Content,
+    Media,
+}
+
+impl Place {
+    /// The place of the items of `type_name`.
+    fn of(state: &AppState, type_name: &str) -> Self {
+        if state.content_types().kind_of(type_name) == crate::content::kind::MEDIA_KIND {
+            Place::Media
+        } else {
+            Place::Content
+        }
+    }
+
+    fn list(self) -> &'static str {
+        match self {
+            Place::Content => "/admin/content",
+            Place::Media => super::media_admin::LIBRARY,
+        }
+    }
+
+    fn add(self, type_name: &str) -> String {
+        format!("{}/add/{type_name}", self.list())
+    }
+
+    fn edit(self, id: uuid::Uuid) -> String {
+        format!("{}/{id}/edit", self.list())
+    }
+
+    fn delete(self, id: uuid::Uuid) -> String {
+        format!("{}/{id}/delete", self.list())
+    }
+}
+
 /// The bulk form, offering `actions` and, when there are any, the stages a
 /// move can target. Both option lists are `(value, label)`; the action labels
 /// are English sources the form templates translate, the stage labels data.
@@ -863,6 +901,7 @@ async fn render_content_form(
         posted,
         errors,
         None,
+        None,
     )
     .await
 }
@@ -898,12 +937,13 @@ async fn render_content_preview(
         Some(posted),
         &[],
         Some(preview),
+        None,
     )
     .await
 }
 
 /// [`render_content_form`], under `preview` when the page answers a
-/// preview.
+/// preview, and with `used_in` below the form of a media item's page.
 #[allow(clippy::too_many_arguments)]
 async fn render_content_form_page(
     state: &AppState,
@@ -914,17 +954,20 @@ async fn render_content_form_page(
     posted: Option<&PostedForm>,
     errors: &[crate::form::ValidationError],
     preview: Option<super::item_form::Preview>,
+    used_in: Option<super::media_admin::UsedInView>,
 ) -> Response {
     let type_name = &content_type.machine_name;
+    let place = Place::of(state, type_name);
     let path = match item {
-        Some(item) => format!("/admin/content/{}/edit", item.id),
-        None => format!("/admin/content/add/{type_name}"),
+        Some(item) => place.edit(item.id),
+        None => place.add(type_name),
     };
     let text = super::admin_nav::AdminText::for_page(state, user_ctx, &path).await;
     let mut extra = vec![(
         "cancel".to_string(),
         crate::form::FormElement::markup(format!(
-            r#"<a href="/admin/content" class="button button--secondary">{}</a>"#,
+            r#"<a href="{}" class="button button--secondary">{}</a>"#,
+            place.list(),
             text.html("Cancel", &[])
         ))
         .weight(crate::content::SUBMIT_WEIGHT + 1),
@@ -936,7 +979,7 @@ async fn render_content_form_page(
                 state,
                 user_ctx,
                 item,
-                &format!("/admin/content/{}/delete", item.id),
+                &place.delete(item.id),
                 &text.scope(|| crate::i18n::text("Delete", &[])),
             )
             .await,
@@ -980,6 +1023,24 @@ async fn render_content_form_page(
     context.insert("form_html", &form_html);
     if let Some(preview) = &preview {
         context.insert("preview_html", &preview.html);
+    }
+    // A media item's page lists its uses whatever answers it: a failed save,
+    // a search for media and a preview show the first page of them.
+    let used_in = match (used_in, item) {
+        (Some(used_in), _) => Some(used_in),
+        (None, Some(item)) if item.kind == crate::content::kind::MEDIA_CODE => {
+            match super::media_admin::used_in_view(state, user_ctx, item, None).await {
+                Ok(used_in) => Some(used_in),
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), item_id = %item.id, "failed to read a media item's uses");
+                    return render_server_error("The media item's uses could not be read.");
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(used_in) = &used_in {
+        context.insert("used_in", used_in);
     }
     // A media item is changed under its own page of the admin.
     let place = match item {
@@ -1208,11 +1269,15 @@ async fn add_content_submit(
             let msg = crate::i18n::UiMessage::new("{type} {title} has been created.")
                 .arg("type", content_type.label.clone())
                 .arg("title", item.title.clone())
-                .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
+                .link(Place::of(&state, &type_name).edit(item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
             super::item_form::flash_hidden_media(&state, &session, &user_ctx, &item).await;
 
+            // A new media item lands in the library that lists it.
+            if Place::of(&state, &type_name) == Place::Media {
+                return Redirect::to(Place::Media.list()).into_response();
+            }
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item.id).await)
                 .into_response()
@@ -1323,7 +1388,18 @@ async fn edit_gate(
     ),
     Response,
 > {
-    let user = require_any_permission(state, session, &[ADMIN_PAGES, EDIT_ANY_CONTENT]).await?;
+    // A media editor works from the library (`access media overview`), and
+    // reaches a media item's form without the content admin's permissions.
+    let user = require_any_permission(
+        state,
+        session,
+        &[
+            ADMIN_PAGES,
+            EDIT_ANY_CONTENT,
+            crate::access::media::ACCESS_MEDIA_OVERVIEW,
+        ],
+    )
+    .await?;
     let user_ctx = admin_user_context(state, &user).await;
     let stage = if writing {
         // A stage that cannot be read fails the save rather than sending it to Live.
@@ -1353,6 +1429,12 @@ async fn edit_gate(
             return Err(render_server_error("The item could not be read."));
         }
     };
+    // Any other item is the content admin's alone: not there for the rest.
+    if item.kind != crate::content::kind::MEDIA_CODE
+        && !(user_ctx.is_admin() || user_ctx.can(ADMIN_PAGES) || user_ctx.can(EDIT_ANY_CONTENT))
+    {
+        return Err(render_not_found());
+    }
     // A check that fails is a server error, not a refusal.
     let decide = |op: &'static str| {
         let (item, user_ctx) = (&item, &user_ctx);
@@ -1529,6 +1611,7 @@ async fn edit_content_submit(
     let Ok(stage_id) = requested_stage(posted) else {
         return render_error("The form could not be read.");
     };
+    let place = Place::of(&state, &item.item_type);
     let publishing = match super::item_form::requested_publishing(&state, posted).await {
         Ok(publishing) => publishing,
         Err(errors) => {
@@ -1638,11 +1721,15 @@ async fn edit_content_submit(
             let msg = crate::i18n::UiMessage::new("{type} {title} has been updated.")
                 .arg("type", content_type.label.clone())
                 .arg("title", updated.title.clone())
-                .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
+                .link(place.edit(item_id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
             super::item_form::flash_hidden_media(&state, &session, &user_ctx, &updated).await;
 
+            // A media item has no page: its own form again, with its uses.
+            if place == Place::Media {
+                return Redirect::to(&place.edit(item_id)).into_response();
+            }
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item_id).await)
                 .into_response()
@@ -1715,6 +1802,10 @@ async fn delete_content_form(
         Ok(gated) => gated,
         Err(refusal) => return refusal,
     };
+    // A media item is deleted on its own page, which asks who uses it.
+    if item.kind == crate::content::kind::MEDIA_CODE {
+        return Redirect::to(&Place::Media.delete(item_id)).into_response();
+    }
     let path = format!("/admin/content/{item_id}/delete");
     let text = super::admin_nav::AdminText::for_page(&state, &viewer, &path).await;
     let form = delete_form_for(item_id, &text.html("Cancel", &[]));
@@ -1739,10 +1830,14 @@ async fn delete_content(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, user_ctx, _item) = match delete_gate(&state, &session, item_id).await {
+    let (user, user_ctx, item) = match delete_gate(&state, &session, item_id).await {
         Ok(gated) => gated,
         Err(refusal) => return refusal,
     };
+    // Never past the check of who uses it: its own page asks.
+    if item.kind == crate::content::kind::MEDIA_CODE {
+        return Redirect::to(&Place::Media.delete(item_id)).into_response();
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
@@ -2182,6 +2277,104 @@ async fn bulk_content_action(
     Redirect::to(&format!("/admin/content?batch={batch}")).into_response()
 }
 
+/// The add form of a media type, under the library.
+///
+/// GET /admin/content/media/add/{type}
+async fn add_media_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+) -> Response {
+    if Place::of(&state, &type_name) != Place::Media {
+        return render_not_found();
+    }
+    add_content_form(State(state), session, Path(type_name)).await
+}
+
+/// Save the add form of a media type, under the library: a type that is not
+/// of media has no such form.
+///
+/// POST /admin/content/media/add/{type}
+async fn add_media_submit(
+    State(state): State<AppState>,
+    session: Session,
+    lang: Extension<crate::middleware::language::ResolvedLanguage>,
+    Path(type_name): Path<String>,
+    form: ItemPost,
+) -> Response {
+    if Place::of(&state, &type_name) != Place::Media {
+        return render_not_found();
+    }
+    add_content_submit(State(state), session, lang, Path(type_name), form).await
+}
+
+/// A media item's edit form, with the page of its uses below it that the
+/// address asks for (`uses_after`).
+///
+/// GET /admin/content/media/{id}/edit
+async fn edit_media_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let (user_ctx, item, _) = match edit_gate(&state, &session, item_id, false).await {
+        Ok(gate) => gate,
+        Err(refusal) => return refusal,
+    };
+    if item.kind != crate::content::kind::MEDIA_CODE {
+        return render_not_found();
+    }
+    let Some(content_type) = state.content_types().get(&item.item_type) else {
+        return render_server_error("Content type not found.");
+    };
+    let after = params
+        .get("uses_after")
+        .and_then(|token| crate::content::media_usage::UseCursor::parse(token));
+    let used_in = match super::media_admin::used_in_view(&state, &user_ctx, &item, after.as_ref())
+        .await
+    {
+        Ok(used_in) => used_in,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), item_id = %item_id, "failed to read a media item's uses");
+            return render_server_error("The media item's uses could not be read.");
+        }
+    };
+    render_content_form_page(
+        &state,
+        &session,
+        &user_ctx,
+        &content_type,
+        Some(&item),
+        None,
+        &[],
+        None,
+        Some(used_in),
+    )
+    .await
+}
+
+/// Save a media item's edit form: an item that is not of media has no such
+/// form here, whatever the generic edit form would do with it.
+///
+/// POST /admin/content/media/{id}/edit
+async fn edit_media_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+    post: ItemPost,
+) -> Response {
+    match state.items().load_shown(item_id).await {
+        Ok(Some(item)) if item.kind == crate::content::kind::MEDIA_CODE => {}
+        Ok(_) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), item_id = %item_id, "failed to load a media item");
+            return render_server_error("The media item could not be read.");
+        }
+    }
+    edit_content_submit(State(state), session, Path(item_id), post).await
+}
+
 /// Build admin content routes.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -2205,6 +2398,15 @@ pub fn router() -> Router<AppState> {
             get(clone_content_form).post(clone_content_submit.erased()),
         )
         .route("/admin/content/bulk", post(bulk_content_action))
+        // A media item's forms (BG15 part 9): the same form, under the library.
+        .route(
+            "/admin/content/media/add/{type}",
+            get(add_media_form).post(add_media_submit.erased()),
+        )
+        .route(
+            "/admin/content/media/{id}/edit",
+            get(edit_media_form).post(edit_media_submit.erased()),
+        )
 }
 
 #[cfg(test)]

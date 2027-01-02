@@ -71,26 +71,31 @@
     {% endfor %}
 </ul>
 {% elif library.rows %}
+{% if library.bulk_form is defined %}<div class="media-library__bulk">{{ library.bulk_form | safe }}</div>{# SAFE: rendered by the theme engine from a kernel-built Form (routes::media_admin::bulk_form); the row boxes below join it #}{% endif %}
 <div class="table-scroll" role="region" aria-labelledby="media-caption" tabindex="0">
     <table class="table table--stack">
         <caption id="media-caption">{{ t(s="Media") }}</caption>
         <thead>
             <tr>
+                {% if library.bulk_form is defined %}<th scope="col"><span class="visually-hidden">{{ t(s="Select") }}</span></th>{% endif %}
                 <th scope="col">{{ t(s="Name") }}</th>
                 <th scope="col">{{ t(s="Type") }}</th>
                 <th scope="col">{{ t(s="Author") }}</th>
                 <th scope="col">{{ t(s="Status") }}</th>
                 <th scope="col">{{ t(s="Updated") }}</th>
+                {% if library.show_uses %}<th scope="col">{{ t(s="Uses") }}</th>{% endif %}
             </tr>
         </thead>
         <tbody>
             {% for row in library.rows %}
             <tr>
+                {% if library.bulk_form is defined %}<td><input type="checkbox" name="ids" value="{{ row.id }}" form="{{ library.bulk_form_id }}" aria-label="{{ t(s="Select {title}", title=row.title) }}"></td>{% endif %}
                 <th scope="row">{{ self::name(row=row) }}{% if row.translations is defined %} <a href="{{ row.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=row.title) }}</a>{% endif %}</th>
                 <td>{{ row.type_label }}</td>
                 <td>{% if row.author is defined %}{{ row.author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                 <td>{{ list::status(label=t(s=row.state.label), kind=row.state.kind) }}</td>
                 <td>{% if library.in_admin %}{{ admin_time(ts=row.changed) }}{% else %}{{ row.changed | format_date(time=true) }}{% endif %}</td>
+                {% if library.show_uses %}<td>{{ row.uses }}</td>{% endif %}
             </tr>
             {% endfor %}
         </tbody>

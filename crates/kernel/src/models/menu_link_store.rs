@@ -1014,7 +1014,7 @@ async fn keep_under(conn: &mut PgConnection, tenant: Uuid, ids: &[Uuid]) -> Resu
 /// as [`crate::content::references`] writes them one at a time: the items they
 /// name, and the media item whose file an address is.
 pub(crate) async fn write_references(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
-    sqlx::query(
+    let moved: Vec<(Uuid, i64, i64)> = sqlx::query_as(
         "WITH links AS MATERIALIZED ( \
              SELECT i.id, i.tenant_id, i.stage_id, i.fields->'link'->>'uri' AS uri, \
                     i.stage_id = $2 AND i.status = 1 AS published, \
@@ -1041,19 +1041,28 @@ pub(crate) async fn write_references(conn: &mut PgConnection, ids: &[Uuid]) -> R
              DELETE FROM item_reference r USING links l \
              WHERE r.source_id = l.id AND r.stage_id = l.stage_id AND r.field IN ('link', 'parent') \
                AND NOT EXISTS (SELECT 1 FROM wanted w WHERE w.source_id = r.source_id \
-                               AND w.field = r.field AND w.target_id = r.target_id)) \
-         INSERT INTO item_reference (target_id, source_id, field, stage_id, \
-                                     source_live_published, tenant_id) \
-         SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
-         ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
-             SET source_live_published = EXCLUDED.source_live_published",
+                               AND w.field = r.field AND w.target_id = r.target_id) \
+             RETURNING r.target_id, r.public_use), \
+         put AS ( \
+             INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                                         source_live_published, tenant_id) \
+             SELECT target_id, source_id, field, stage_id, published, tenant_id FROM wanted \
+             ON CONFLICT (target_id, source_id, field, stage_id) DO UPDATE \
+                 SET source_live_published = EXCLUDED.source_live_published \
+             RETURNING target_id, xmax = 0 AS inserted) \
+         SELECT target_id, CASE WHEN public_use THEN -1 ELSE 0 END::bigint, -1::bigint \
+         FROM gone \
+         UNION ALL \
+         SELECT target_id, 0::bigint, 1::bigint FROM put WHERE inserted",
     )
     .bind(ids)
     .bind(LIVE_STAGE_ID)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to write the links' references")?;
-    Ok(())
+    // The uses of media items a link names by a file's address, as
+    // `references::write` counts them.
+    crate::aggregate::media_uses::apply_counts(conn, &moved).await
 }
 
 /// After a set of links is stored in the menus `names` of `tenant`, which the
@@ -1190,12 +1199,16 @@ pub(crate) async fn delete(
         menu_tree::move_children(&mut *conn, id, &stored.link.menu_name),
     )
     .await?;
+    // Its uses of media leave their counts before its rows go by the cascade,
+    // as any item's delete takes them (`aggregate::release`).
+    let freed = crate::aggregate::release_everywhere(&mut *conn, &[id]).await?;
     let gone = sqlx::query("DELETE FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2")
         .bind(id)
         .bind(tenant)
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .context("failed to delete a menu link")?;
+    freed.recount(&mut *conn).await?;
     Ok((gone.rows_affected() > 0).then_some(tenant))
 }
 

@@ -104,6 +104,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/content/media/bulk",
+        "media bulk delete confirmation: shows the ticked rows and who uses them; the delete is the next post, through media_delete",
+    ),
+    (
+        "POST",
         "/user/register",
         "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
     ),

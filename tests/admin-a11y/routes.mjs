@@ -119,6 +119,7 @@ const SOURCES = {
   '/admin/users/{user_id}/sessions': '/admin/people/{id}/edit',
   '/admin/people/{id}/cancel': '/admin/people/{id}/delete',
   '/admin/content/{id}/translate': '/admin/content/{id}/edit',
+  '/admin/content/media/{id}/delete': '/admin/content/media/{id}/edit',
   '/admin/structure/types/{type}/search': '/admin/structure/types/{type}/edit',
   '/admin/structure/types/{type}/access': '/admin/structure/types/{type}/fields',
   '/admin/structure/categories/{id}/tags/add': '/admin/structure/categories/{id}/tags',

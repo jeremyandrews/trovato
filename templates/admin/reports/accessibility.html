@@ -25,7 +25,7 @@
         <tbody>
             {% for file in missing %}
             <tr>
-                <th scope="row">{% if file.may_fix %}<a href="/item/{{ file.media_id }}/edit">{{ t(s="Add a text alternative to {name}", name=file.filename) }}</a>{% else %}{{ file.filename }}{% endif %}</th>
+                <th scope="row">{% if file.may_fix %}<a href="/admin/content/media/{{ file.media_id }}/edit">{{ t(s="Add a text alternative to {name}", name=file.filename) }}</a>{% else %}{{ file.filename }}{% endif %}</th>
                 <td>{{ admin_time(ts=file.created) }}</td>
             </tr>
             {% endfor %}
