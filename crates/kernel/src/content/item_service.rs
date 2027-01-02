@@ -28,7 +28,7 @@ use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, HeldFirst, MovedSinceRead};
 use crate::models::menu_link_store::{LinkWrite, OWN_KEYS, without_own_keys};
-use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
+use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility, StagesOfItems};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
 use crate::plugin::field_guards;
@@ -7738,7 +7738,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
-        let stages = self.stage_view().await?;
+        let stages = self.stages_off_live(items).await?;
         let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
         let groups = self
@@ -7761,6 +7761,20 @@ impl ItemService {
             );
         }
         Ok(all)
+    }
+
+    /// The stages of those of `items` that are not on Live, in one statement, and none
+    /// when every one is.
+    async fn stages_off_live(&self, items: &[Item]) -> Result<StagesOfItems> {
+        let off_live: Vec<(Uuid, Uuid)> = items
+            .iter()
+            .filter(|item| item.stage_id != LIVE_STAGE_ID)
+            .map(|item| (item.id, item.stage_id))
+            .collect();
+        if off_live.is_empty() {
+            return Ok(StagesOfItems::new());
+        }
+        Stage::of_items(&self.inner.pool, &off_live).await
     }
 
     /// The item that translation `id` is of, `None` when either is gone.
@@ -7822,7 +7836,7 @@ impl ItemService {
         operation: &'a str,
         user: &'a UserContext,
         groups: Option<&'a GroupPrefetch>,
-        stages: Option<&'a StageView>,
+        stages: Option<&'a StagesOfItems>,
         through: Option<&'a ViewedThrough>,
     ) -> crate::shallow::Shallow<'a, Result<crate::access::AccessFacts>> {
         crate::shallow::shallow(
@@ -7837,7 +7851,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
-        stages: Option<&StageView>,
+        stages: Option<&StagesOfItems>,
         through: Option<&ViewedThrough>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
@@ -7899,10 +7913,8 @@ impl ItemService {
         // and needs no read. A stage that cannot be found or read must not
         // make an item public: it is Missing, which denies.
         if item.stage_id != LIVE_STAGE_ID {
-            // A list read for many items holds the stages of the site in scope, which
-            // outside a request is not the site of every item.
-            let found = match stages.and_then(|view| view.stage(item.stage_id)) {
-                Some(stage) => Ok(Some((stage.clone(), true))),
+            let found = match stages {
+                Some(read) => Ok(read.get(&(item.id, item.stage_id)).cloned()),
                 None => Stage::of_item(&self.inner.pool, item.stage_id, item.id).await,
             };
             facts.stage = match found {
@@ -10145,8 +10157,8 @@ impl ItemService {
             .filter(|item| item.stage_id != LIVE_STAGE_ID)
             .count();
         let stages = if off_live > 1 && !user.is_admin() {
-            match self.stage_view().await {
-                Ok(view) => Some(view),
+            match self.stages_off_live(items).await {
+                Ok(stages) => Some(stages),
                 Err(e) => {
                     // Each check then reads its own stage, as a single one does.
                     warn!(error = %e, "stages could not be read for a batch");
@@ -10176,7 +10188,7 @@ impl ItemService {
                     operation,
                     user,
                     Some(&groups),
-                    stages.as_deref(),
+                    stages.as_ref(),
                     Some(&through),
                 )
                 .await

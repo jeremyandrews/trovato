@@ -325,6 +325,9 @@ fn check_name(site: Uuid, machine_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The stages of items, by the item's id and its stage's: see [`Stage::of_items`].
+pub type StagesOfItems = std::collections::HashMap<(Uuid, Uuid), (Stage, bool)>;
+
 impl Stage {
     /// Create a new stage of the site in scope.
     ///
@@ -448,31 +451,51 @@ impl Stage {
     /// one in scope, since work outside a request reads every site's items; an item that is
     /// not stored is the site's in scope.
     pub async fn of_item(pool: &PgPool, stage: Uuid, item: Uuid) -> Result<Option<(Self, bool)>> {
+        Ok(Self::of_items(pool, &[(item, stage)])
+            .await?
+            .remove(&(item, stage)))
+    }
+
+    /// [`Self::of_item`] for each of `items` (an item's id and its stage's) in one
+    /// statement, without those whose stage does not exist.
+    pub async fn of_items(pool: &PgPool, items: &[(Uuid, Uuid)]) -> Result<StagesOfItems> {
         #[derive(sqlx::FromRow)]
         struct Row {
+            item: Uuid,
             #[sqlx(flatten)]
             stage: StageRow,
             own: bool,
         }
-        let row = sqlx::query_as::<_, Row>(
-            "WITH here AS \
-                 (SELECT COALESCE((SELECT tenant_id FROM item WHERE id = $3), $1) AS site) \
-             SELECT ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
+        let (ids, stages): (Vec<Uuid>, Vec<Uuid>) = items.iter().copied().unzip();
+        let rows = sqlx::query_as::<_, Row>(
+            "WITH here AS MATERIALIZED \
+                 (SELECT a.item, a.stage, COALESCE(i.tenant_id, $1) AS site \
+                  FROM UNNEST($2::uuid[], $3::uuid[]) AS a(item, stage) \
+                  LEFT JOIN item i ON i.id = a.item) \
+             SELECT here.item, \
+             ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, \
              COALESCE(s.local_name, sc.machine_name)::text AS machine_name, sc.visibility, \
              ct.id = default_stage_of(here.site) AS is_default, \
              stage_is_open_to(ct.id, here.site) AS own \
-             FROM here CROSS JOIN category_tag ct JOIN stage_config sc ON sc.tag_id = ct.id \
+             FROM here JOIN category_tag ct ON ct.id = here.stage \
+             JOIN stage_config sc ON sc.tag_id = ct.id \
              LEFT JOIN site_stage s ON s.tag_id = ct.id \
-             WHERE ct.category_id = 'stages' AND ct.id = $2",
+             WHERE ct.category_id = 'stages'",
         )
         .bind(write_tenant())
-        .bind(stage)
-        .bind(item)
-        .fetch_optional(pool)
+        .bind(ids)
+        .bind(stages)
+        .fetch_all(pool)
         .await
-        .context("failed to fetch an item's stage")?;
+        .context("failed to fetch items' stages")?;
 
-        Ok(row.map(|row| (Stage::from(row.stage), row.own)))
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let stage = Stage::from(row.stage);
+                ((row.item, stage.id), (stage, row.own))
+            })
+            .collect())
     }
 
     /// The stage of the site in scope, or Live, with this machine name: the name the site
