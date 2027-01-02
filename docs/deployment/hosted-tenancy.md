@@ -329,7 +329,8 @@ inherits already.
 
 A site's own settings are its name (`site_name`), slogan (`site_slogan`),
 email address (`site_mail`, where replies to its mail go), front page
-(`site_front_page`), `llms.txt` text (`llms_txt`), theme choice and theme
+(`site_front_page`), `llms.txt` text (`llms_txt`), privacy notice
+(`privacy_notice`) and its label (`privacy_notice_version`), theme choice and theme
 settings, and the
 `plugin.<plugin>.<key>` variables of every plugin the site runs: so its
 pages carry its own name and slogan, its `/` serves its own front page, and
@@ -755,7 +756,7 @@ site's own host ("Site settings" in the admin menu), or an AI agent proposes
 the change over MCP with the tools `site_settings_get` and
 `site_settings_save`. Both take `administer site settings`, which every site's
 `owner` role holds; give it to another role of the site with `trovato site
-role add <site> <role> --permission "administer site settings"`. There are five:
+role add <site> <role> --permission "administer site settings"`. They are:
 
 - **Name and slogan.** Shown on every page. Until the site has its own it
   shows the network's, and follows it when the network changes it.
@@ -766,6 +767,18 @@ role add <site> <role> --permission "administer site settings"`. There are five:
   site or on the main site is refused.
 - **`llms.txt` text.** What the site serves at `/llms.txt`; with none it
   answers 404, whatever the network's says.
+- **Privacy notice.** Where the page that says what the site does with people's
+  data is: a path on the site, which must exist, or an address beginning with
+  `https://`. Every page then links it in the footer, and so do the registration
+  and comment forms. With none there is no link, and the network's notice is
+  never shown in its place: each site answers for its own visitors.
+- **Label of the notice's text.** A short name for the text as it is now, such
+  as "January 2027". Change it each time the notice changes, and the time of the
+  change is kept. Visitors do not see it.
+
+The main site's own notice, which covers the accounts there, is set the same way
+on the main site's settings page. The status report (`/admin/reports/status`)
+says when the main site needs one and how many active sites have none.
 
 A change shows at once and reaches no other site. Registration, SMTP, the
 session cookie, maintenance mode, the update check, audit handling, items per

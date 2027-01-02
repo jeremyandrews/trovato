@@ -305,7 +305,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |
 | `user_second_factor_reset` | destructive | as `user_unlock`, but never the caller's own account, and only from the account's page in a browser: a token, an MCP client and the assistant are refused, and it is never a proposal |
 | `site_settings_get` | read | `administer site settings`, on a site's own host only |
-| `site_settings_save` | write | `administer site settings`, on a site's own host only (that site's name, slogan, email address for replies, front page and `llms.txt` text; no input names a site) |
+| `site_settings_save` | write | `administer site settings`, on a site's own host only (that site's name, slogan, email address for replies, front page, `llms.txt` text and privacy notice; no input names a site) |
 | `tile_list` | read | `administer site`; on a site's own host `administer site tiles`, that site's own tiles only |
 | `tile_get` | read | as `tile_list` (a tile of another site is no such tile) |
 | `tile_create` | write | as `tile_list` (on a site, only a text format the caller may use, and a gather, menu and content types the site has) |

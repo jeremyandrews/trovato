@@ -2954,6 +2954,11 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   `tests/admin-a11y/fixtures/*/themes`. In a debug build the slowest compile
   is 49 microseconds and the slowest accent adjustment 3.0 ms (about 0.4 ms in
   release, BG27da's figure); the largest fixture sheet is 5,615 bytes raw.
+- **The privacy notice** (B479p3a). Beside the reader control and like it
+  outside the `footer` block, `base.html` links the site's privacy notice when
+  the site has one, styled by `.privacy-notice` in `base.css`. The address is
+  in the page context as `privacy_notice_href`. A theme that replaces
+  `base.html` has to draw the link itself.
 - **A theme that replaces `base.html`** gets neither its palette nor the
   reader control unless its template does what the kernel's does: read
   `site_stylesheets()`, link `site.site` after its own sheet, and with

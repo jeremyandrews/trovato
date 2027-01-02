@@ -1,9 +1,9 @@
 //! A hosted site's own settings, changed by its owner (BG146).
 //!
 //! The site's name, slogan, email address (where replies to its mail go),
-//! front page, `llms.txt` text and privacy notice, with the notice's label. [`read`] says what a site
-//! has and what it inherits from the network, and [`save`] checks and stores
-//! a change for one site, by its id. The screen on a site's own host
+//! front page, `llms.txt` text and privacy notice, with the notice's label.
+//! [`read`] says what a site has and what it inherits from the network, and
+//! [`save`] checks and stores a change for one site, by its id. The screen on a site's own host
 //! (`routes::admin_site_settings`) and the tools `site_settings_get` and
 //! `site_settings_save` (`tools::site_settings_ops`) both come here.
 //!

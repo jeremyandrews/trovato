@@ -3467,8 +3467,9 @@ here).
 
 **What a site's config holds.** A site holds its own row of:
 
-- `site_name`, `site_slogan`, `site_front_page`, `llms_txt` (BG92) and
-  `site_mail` (BG146) (`models::site_config::SITE_CONFIG_KEYS`);
+- `site_name`, `site_slogan`, `site_front_page`, `llms_txt` (BG92),
+  `site_mail` (BG146), `privacy_notice` and `privacy_notice_version`
+  (B479p3a) (`models::site_config::SITE_CONFIG_KEYS`);
 - the theme choice and theme settings (what a site role may write,
   `SiteConfig::site_role_may_write`, unchanged);
 - every `plugin.<plugin>.<key>` variable of a plugin the site runs: enabled
@@ -3594,7 +3595,7 @@ no site role may hold.
   `owner` role and given to the owner role of the sites that existed by a
   migration (`site_owner_settings`). `SITE_ROLE_KEYS` is not wider: it says
   what the theme screens' writers may set, and this permission alone decides
-  who writes these five keys.
+  who writes these keys.
 - **One service**, `services::site_settings`. `save` takes the site's id,
   checks every value, and in one transaction writes only the rows that change
   and one `site.settings_changed` event holding the names of the changed keys,

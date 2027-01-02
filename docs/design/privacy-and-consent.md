@@ -1,6 +1,7 @@
 # Privacy and consent: what a Trovato site and a hosted network must do
 
-**Status:** Design and plan (B477). No code yet; section 9 is the ordered plan.
+**Status:** Design and plan (B477). Section 9 is the ordered plan and says what is
+built: P1 (BG44) and P3a (B479p3a).
 **Read against:** `origin/main` at `ddfc48d3`, with every in flight piece it
 names checked on 2026-12-06.
 **Related:** [slots.md](slots.md) (`privacy.consent`),
@@ -34,7 +35,7 @@ built in one that offers reject as plainly as accept. Accounts rest on
 contract, not consent, so registration gets a link to the notice, not an "I
 agree" checkbox. On a hosted network each site is its own controller with its
 own notice and its own choices; the network operator owes processor terms and a
-notice for the network account, not a consent layer.
+notice on the main site for the accounts there, not a consent layer.
 
 The rest of this page is the evidence (sections 2 to 5), the model for many
 sites on one install (sections 6 and 7), and the plan (sections 8 and 9).
@@ -608,9 +609,9 @@ prompt that closes each gap.
 | R7 | Withdrawal as easy as giving, at any time, from every page, and the visitor is told before consenting that they can withdraw | GDPR Art. 7(3); 05/2020 para 114; taskforce para 32; Garante s. 7.1 | Same | n/a | P7 ("Privacy choices" link) |
 | R8 | A recorded choice is not asked again for six months unless the processing changes | Garante s. 6.2; 05/2020 para 110, 111 | Same | n/a | P7 (six month choice, re-asked on a configuration version change) |
 | R9 | Consent can be demonstrated, with no more data than needed | GDPR Art. 7(1); 05/2020 paras 106 to 108; Garante s. 7.1 | Same | n/a | P6 (versioned configuration), P7 (choice and version in the browser), P8 (member's choice server side) |
-| R10 | A privacy notice with the Art. 13 contents, concise and easily accessible, linked from every page | GDPR Art. 12(1), 13, 14; WP260 paras 11, 35, 36; Garante s. 7.1, 8.1, 8.2; US: CalOPPA 22575; Quebec s. 8.2; BR art. 9; CH art. 19; JP arts. 21, 32; KR art. 30; CN art. 17; IN s. 5; AU APP 1, 5; ZA s. 18 | Every site that processes personal data: every Trovato site with accounts, a contact form or server logs | **Not met:** no setting, no link, nothing on registration or contact forms | P3 |
-| R11 | The notice is given at the time data is collected | GDPR Art. 13(1); WP260 para 36 | Registration, contact, comment and external login forms | Not met | P3a (kernel forms), P3b (contact form) |
-| R12 | Cookie information includes each cookie's duration and whether third parties can read it | Planet49 ruling 3 | Every site | Not met (no notice) | P3 points the notice at section 2.1; P7 shows it in the choices panel |
+| R10 | A privacy notice with the Art. 13 contents, concise and easily accessible, linked from every page | GDPR Art. 12(1), 13, 14; WP260 paras 11, 35, 36; Garante s. 7.1, 8.1, 8.2; US: CalOPPA 22575; Quebec s. 8.2; BR art. 9; CH art. 19; JP arts. 21, 32; KR art. 30; CN art. 17; IN s. 5; AU APP 1, 5; ZA s. 18 | Every site that processes personal data: every Trovato site with accounts, a contact form or server logs | **Met by the kernel (B479p3a):** each site sets its own notice and every page links it; the contact form's line and the guidance on contents are open | P3a (done), P3b |
+| R11 | The notice is given at the time data is collected | GDPR Art. 13(1); WP260 para 36 | Registration, contact, comment and external login forms | Met on registration, which external login fills in, and the comment forms; not on the contact form | P3a (done), P3b (contact form) |
+| R12 | Cookie information includes each cookie's duration and whether third parties can read it | Planet49 ruling 3 | Every site | A site can link a notice; what it must say is not documented yet | P3b points the notice at section 2.1; P7 shows it in the choices panel |
 | R13 | The account rests on contract; consent, where used, is never bundled with it | GDPR Art. 6(1)(b), 7(4), Recital 43; 05/2020 paras 26, 31, 121 to 123; 2/2019 paras 19, 20, 25; Meta C-252/21 para 98 | Registration | Met: no consent box exists | Drop B385a's required checkbox (section 8) |
 | R14 | Members can see and change their own choices on each site, and the choice follows the account | GDPR Art. 7(1), 7(3); the per tenant ruling (section 6) | Signed in members on a site with a banner | n/a | P8 |
 | R15 | Export and erasure include consent records, per site | GDPR Art. 15, 17, 20 | Members | Export and deletion exist; no consent data yet | P8 extends B382b's object and the erasure registry |
@@ -716,13 +717,13 @@ consent on every site. That is exactly the case the ruling rules out.
 
 | Setting | Scope | Store |
 |---|---|---|
-| Privacy notice location (a path on the site or an absolute URL) and its version label | Per site | `site_config`, keyed `(tenant_id, key)`, added to `SITE_ROLE_KEYS` so a site owner can set it (`crates/kernel/src/models/site_config.rs`) |
+| Privacy notice location (a path on the site or an absolute URL) and its version label | Per site | `site_config`, keyed `(tenant_id, key)`, as `privacy_notice` and `privacy_notice_version`, never inherited. The owner sets them on the site's settings page with `administer site settings` (`crates/kernel/src/services/site_settings.rs`). `privacy_notice_changed` holds the time the label last changed, which the kernel writes |
 | Gated scripts (name, `https` source, category) | Per site | A table with `tenant_id`. Config export is network wide today (`trovato config export` has no site argument), so per site export is not built here |
 | Which consent categories are offered | Derived per site: a category appears only when the site has a gated script in it, or embeds for "external media" | Computed, not stored |
 | Banner texts | Per site, translatable, with kernel defaults | `site_config` |
 | Banner configuration version | Per site: every change is recorded; only a change to scripts, providers or categories asks visitors again (Garante s. 6.2) | The configuration history table (P6) |
 | Search statistics on or off | Network, as today: the search settings are the network's (`SearchSettings::load` reads the default tenant; [hosted-tenancy.md](hosted-tenancy.md), part 6) | Unchanged; the visitor's objection (P5) works on any site |
-| The network's own notice location and version | Network only | `site_config` for the default tenant, network administrators only |
+| The main site's notice and its label | The main site only, as any site's | The same two keys of the default tenant, set on the network's Site settings. No other site shows them |
 | Consent provider | Network only, and only the built in banner for now | Section 8.1 explains why the slot waits |
 | Cookie flags (`COOKIE_SECURE`, `COOKIE_SAME_SITE`), `CLIENT_IP_STORAGE`, retention windows | Network only | Environment, unchanged |
 
@@ -784,15 +785,16 @@ Yes, under three conditions, each of which follows from the sources above:
    operator lists them in a network cookie table that every site's notice
    links, and that the choices panel shows on sites that have one (P3, P7).
 
-It does not hold for the network account's **notice**: the operator is the
-controller of the account, so a person signing up, on the main site or on
-any site, must see the operator's notice as well as the site's (Art. 13(1)).
-That is a notice, not a consent layer (P3).
+An account needs a **notice**, not a consent layer, and only one: an account
+belongs to one site, whose owner is its controller, so a person signing up on a
+site sees that site's notice (Art. 13(1)). The operator is the controller of the
+accounts on the main site, which the main site's own notice covers. Nothing of
+the network's is shown on another site (P3a).
 
 ## 7. What the network operator owes instead of a consent layer
 
 None of this is code; it is what the operator's terms and documents must say.
-The plan's P3 adds the one setting it needs (the network notice).
+The one setting it needs is the main site's own privacy notice (P3a).
 
 1. **Processor terms with every site owner** (GDPR Art. 28(3), 28(9)): the
    subject and duration, the nature and purpose, the types of data and of
@@ -808,11 +810,12 @@ The plan's P3 adds the one setting it needs (the network notice).
    certified US recipient, or standard contractual clauses), and transfers
    only on the site owner's documented instructions (Art. 28(3)(a)). The same
    facts go into each notice (Art. 13(1)(f)).
-3. **Its own notice for the network account** (Art. 13): the operator is the
-   controller of accounts, sessions, passkeys and the security log. It is
-   linked from the main site and from every site's registration, sign in
-   and account pages (P3), since the operator collects the account data there
-   (Art. 13(1); WP260 paras 11, 36).
+3. **Its own notice for the accounts on the main site** (Art. 13): the operator
+   is the controller of those accounts, their sessions and passkeys, and of the
+   security log. It is the main site's privacy notice, linked from every page of
+   the main site and its registration form (P3a). Another site's accounts belong
+   to that site, whose own notice covers them, and names the operator as its
+   processor (Art. 13(1)(e); WP260 paras 11, 36).
 4. **A network cookie table**: the session cookie, and any cookie the CDN or
    proxy in front of the sites sets, with purpose, lifetime and provider. For
    example Cloudflare's bot management cookie `__cf_bm`, which its own
@@ -888,8 +891,8 @@ B322 becomes four prompts, P6a to P7b, below.
 
 | Keep | Drop | Add |
 |---|---|---|
-| A site setting for the notice location and its version, empty by default, with nothing shown when empty | The required "I agree to the privacy policy" checkbox (R13, 5.1) | The setting is **per site**, plus a network notice for the network account (P3) |
-| | The `user_consent_event` table and its `given`/`withdrawn` history for the account | A link to the site's notice and to the network's notice beside the registration, contact and comment forms (Art. 13(1)) |
+| A site setting for the notice location and its version, empty by default, with nothing shown when empty | The required "I agree to the privacy policy" checkbox (R13, 5.1) | The setting is **per site**, the main site's among them (P3a, done) |
+| | The `user_consent_event` table and its `given`/`withdrawn` history for the account | A link to the site's own notice on the registration and comment forms (P3a, done) and the contact form (P3b) (Art. 13(1)) |
 | | The re-consent interstitial when the version changes | A one time, dismissible "our privacy notice changed" message per account and site when the version changes (WP260 paras 29 to 31) (P4) |
 | | "Withdraw consent" on the account page, and limiting the account after withdrawal | The member's cookie choices per site, saved against the account, shown on the account page, exported and erased (P8) |
 | The export shows the consent record | Writing `users.consent_given`, `consent_date`, `consent_version` | The export's `consent` object (B382b) is fed from the per site choices (P8); the three network wide columns are never written and are dropped in a later release (expand then contract) |
@@ -911,8 +914,8 @@ means P6a and P6b together, and likewise for P7 and P8.
 |---|---|---|---|
 | P1 | Fonts served by the site, Google gone from the CSP (done in BG44) | nothing | R4, R23 |
 | P2 | The session cookie only where a form needs it, and only for the browser session | nothing | R3 |
-| P3a | A privacy notice per site and one for the network, linked from every page, registration and comments | nothing (BG4i for site roles to edit it themselves) | R10, R11, R12, network item 3 |
-| P3b | The contact form's notice line, and the site builder page on what a notice must contain | P3a | R11 (contact), R24, R26, R27 guidance |
+| P3a | A privacy notice per site, the main site's among them, linked from every page, registration and comments (done in B479p3a) | nothing | R10, R11 (kernel forms), network item 3 |
+| P3b | The contact form's notice line, and the site builder page on what a notice must contain | P3a | R11 (contact), R12, R24, R26, R27 guidance |
 | P4 | "Our privacy notice changed", once per account and site | P3a | WP260 paras 29 to 31 |
 | P5 | "Don't count my searches" on the search page, honoured by the beacon and by sentiment classification | nothing | R17 |
 | P6a | Gated scripts per site: storage, versioned history, permission, admin page | B317a | R9 (server half) |
@@ -942,7 +945,7 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i site roles).
 | CSP without jsDelivr (B364) | Queued | Removes the editor's last third party request |
 | Image metadata stripping (B380a, B380b) | Running and queued | Data minimisation for uploads (Art. 25); nothing to add |
 | Tenancy: per site `site_config`, menus, tiles, plugin variables, caches (BG4c to BG4h, merged) | Merged | P3, P6, P7 store per site settings there |
-| Tenancy part 7, site roles (BG4i) | Not started | Lets site owners edit P3 and P6 settings; until then network administrators do |
+| Tenancy part 7, site roles (BG4i) | Not started | Lets site owners edit P6 settings; until then network administrators do. P3a did not wait: the site's settings page writes its two keys |
 | Edge caching (`middleware/edge_cache.rs`, B303, merged) | Merged | P6 and P7 keep public HTML identical so it stays cached |
 | Search statistics settings and sentiment (`search/settings.rs`, `routes/api_search.rs`) | Merged | P5's objection switch |
 | Mail preferences and unsubscribe (`user_mail_preference`) | Merged | Unchanged; any future marketing mail is opt in (ePD Art. 13) |
@@ -964,14 +967,15 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i site roles).
 - Acceptance: `Set-Cookie` for `id` has no `Max-Age` or `Expires`; a session idle past 24 hours is still refused by the server (with `Expiry::OnSessionEnd` the store keeps a session two weeks and has no idle limit, so this needs a last seen check of its own); an anonymous plugin route request whose token the response does not use leaves the session empty, so no cookie is sent; an anonymous GET of a plugin route whose response holds no token (for example `/groups`) sends no `Set-Cookie`, and `/contact` still does and still submits; the edge cache tests that count cookies are updated with the reason; `performance_test` counts updated if they move.
 - Also: the login form's "Remember me" box does nothing today. If it is ever built, the box itself labelled "uses cookies" is the consent for the long lived cookie (WP194 s. 3.2); this prompt does not build it.
 
-**P3a. A privacy notice per site, and one for the network.**
-- Goal: every page of every site links that site's notice, and every form that collects personal data links the notices of whoever controls it.
-- Extends: `site_config` per tenant, read with `get_own_for_tenant` so a site never inherits the default tenant's notice, written the way `theme/choice.rs` writes per site keys; `SITE_ROLE_KEYS`; the footer block of `templates/page.html`, with the link also in the page context for themes that override it; the registration form in `routes/auth.rs` (which external login prefills, so it is covered too); the comment form; the status report in `routes/admin_reports.rs`.
-- Settings: `privacy_notice` (a path on the site or an `https` URL) and `privacy_notice_version` per site; `network_privacy_notice` and its version for the default tenant, network administrators only. Empty means no link, exactly as today.
-- Shows: a "Privacy" footer link on every page when set; on registration, one line linking the site's notice and, in host mode, the network's; on the comment form, the site's; a status report warning for a site with registration or a contact form and no notice. The contact form gets its own line in P3b.
-- Must not rebuild: menus (a site may still add its own footer links), the settings storage, the forms pipeline.
-- Waits on: nothing. BG4i later lets site roles write the two keys.
-- Acceptance: with nothing set, pages and forms are byte identical to before; with a site notice set, the footer link and the registration line appear on that site and not on another; in host mode the registration line also links the network notice; a site with no notice of its own shows no link even when the default tenant has one; tenant isolation test rows for both keys; `performance_test` counts updated if the page reads more.
+**P3a. A privacy notice per site.** Done in B479p3a.
+- What: every page of a site that has set a privacy notice links it, and so do its registration and comment forms. A site that has set none looks as it did, and never shows another site's.
+- Settings: `privacy_notice` (a path on the site or an `https` address) and `privacy_notice_version`, a label of at most 64 characters for the present text, both empty by default. When the label changes from one text to another, the kernel keeps the time in `privacy_notice_changed`, in the same statement, for P4. The first label records no time; clearing the label clears it.
+- Who sets it: a site's owner on the site's own settings page or with the tool `site_settings_save`; on the network's host and on a single site, whoever may edit Site settings there.
+- One notice, not two: an account belongs to one site, so there is no separate network notice. The main site's covers the accounts on the network's host.
+- Shows: "Privacy notice" in the footer, drawn by `templates/base.html` outside the `footer` block so that no theme's page template can leave it out, with the address in the page context as `privacy_notice_href`; "How this site uses your data: privacy notice" above the button of the registration form, which external login fills in, and of both comment forms. No checkbox (R13).
+- Reminds: one row in the network's status report, for a main site that takes registrations or messages with no notice and for the active sites that have none; and the field's description on a site's settings page.
+- Not shown on: the maintenance page, which is drawn without a site's settings, and the administration pages.
+- Code: `crates/kernel/src/services/privacy_notice.rs`; tests in `crates/kernel/tests/privacy_notice_test.rs`.
 
 **P3b. The contact form's notice line, and the site builder page.**
 - Goal: the contact form shows the first layer of the notice where the visitor types (WP260 para 36), and site builders have one page that says what their notice must contain.
@@ -983,9 +987,9 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i site roles).
 - Acceptance: with a notice set, the contact page shows the line and the link, and without one it is unchanged; another site's contact page shows its own notice; the plugin SDK change is additive and the plugin contract tests pass.
 
 **P4. "Our privacy notice changed", once.**
-- Goal: when a site's or the network's notice version changes, each signed in account sees a short message with a link the next time it opens a page there, once (WP260 paras 29 to 31).
+- Goal: when a site's notice label changes (`privacy_notice_version`, its time in `privacy_notice_changed`), each signed in account sees a short message with a link the next time it opens a page there, once (WP260 paras 29 to 31).
 - Extends: P3's settings, the flash message rendering in `routes/flash.rs`.
-- Stores: `(user_id, tenant_id, notice, version, seen_at)`, registered in `services/user_erasure.rs` and included in the export.
+- Stores: `(user_id, tenant_id, version, seen_at)`, registered in `services/user_erasure.rs` and included in the export.
 - Must not rebuild: flash messages, the export builder, the registry.
 - Must not: block any page, ask for agreement, or show anything on a first visit.
 - Limits: this is the minimum. For a fundamental change (new recipients, new transfers) WP260 para 30 asks for notice well before the change takes effect by an effective channel; the site builder page (P3b) says to also mail members then, which the operator does with the existing mail tools.

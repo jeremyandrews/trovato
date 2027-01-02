@@ -12699,7 +12699,7 @@ fn a_sites_pages_show_its_own_name() {
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_site(app, "bg4j-na", admin).await;
         let (host_b, tenant_b) = seed_site(app, "bg4j-nb", admin).await;
-        let (host_c, _tenant_c) = seed_site(app, "bg4j-nc", admin).await;
+        let (host_c, tenant_c) = seed_site(app, "bg4j-nc", admin).await;
         let mark = &Uuid::now_v7().simple().to_string()[20..];
         let (name_a, name_b) = (format!("Alpha log {mark}"), format!("Beta notes {mark}"));
         let slogan_a = format!("Alpha slogan {mark}");
@@ -12713,6 +12713,34 @@ fn a_sites_pages_show_its_own_name() {
         SiteConfig::set_for_tenant(&app.db, "site_name", json!(name_b), tenant_b)
             .await
             .expect("B's name");
+        // Each site's privacy notice, its label and when that changed.
+        let (notice_a, notice_b) = (
+            format!("https://example.com/a-privacy-{mark}"),
+            format!("https://example.com/b-privacy-{mark}"),
+        );
+        for (tenant, notice) in [(tenant_a, &notice_a), (tenant_b, &notice_b)] {
+            for (key, value) in [
+                ("privacy_notice", notice.as_str()),
+                ("privacy_notice_version", "January 2027"),
+                ("privacy_notice_version", "May 2027"),
+            ] {
+                SiteConfig::set_for_tenant(&app.db, key, json!(value), tenant)
+                    .await
+                    .expect("the site's notice");
+            }
+        }
+        for key in [
+            "privacy_notice",
+            "privacy_notice_version",
+            "privacy_notice_changed",
+        ] {
+            for tenant in [tenant_a, tenant_b] {
+                let own = SiteConfig::get_own_for_tenant(&app.db, key, tenant).await;
+                assert!(own.expect("read it").is_some(), "{key} of {tenant}");
+            }
+            let none = SiteConfig::get_own_for_tenant(&app.db, key, tenant_c).await;
+            assert_eq!(none.expect("read it"), None, "{key} reached another site");
+        }
         let network_name = SiteConfig::site_name(&app.db).await.expect("network name");
 
         let front = |host: String| async move {
@@ -12743,6 +12771,17 @@ fn a_sites_pages_show_its_own_name() {
             c.contains(&network_name) && !c.contains(&name_a) && !c.contains(&name_b),
             "a site with no name of its own shows the network's"
         );
+        // The mark tells the two apart: `/` is escaped in an attribute.
+        let (slug_a, slug_b) = (format!("a-privacy-{mark}"), format!("b-privacy-{mark}"));
+        assert!(
+            a.contains(&slug_a) && !a.contains(&slug_b),
+            "A links its own"
+        );
+        assert!(
+            b.contains(&slug_b) && !b.contains(&slug_a),
+            "B links its own"
+        );
+        assert!(!c.contains("privacy-notice"), "C has none to link");
     });
 }
 
