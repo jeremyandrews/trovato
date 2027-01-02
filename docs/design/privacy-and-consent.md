@@ -18,9 +18,10 @@ names checked on 2026-12-06.
 A stock Trovato site is close to needing no consent banner at all. It sets one
 cookie, the session cookie. For a signed in member and on a page with a form
 it is strictly necessary and exempt from consent everywhere this page looked.
-Two details fall outside that exemption today and are fixed by P2: plugin
-routes set it for anonymous visitors even when the page has no form, and it
-lasts 24 hours rather than ending with the browser session. The one thing a
+A plugin's page sets it only when the page holds a form, and it ends when the
+browser closes (P2, done). Only a member who ticks "Remember me" keeps it
+longer, for 24 hours after their last visit, and ticking the box, whose text
+says so, is their consent. The one thing a
 stock public page does that it should not is fetch its fonts from Google, which sends every visitor's address
 to a third party; a German court found no lawful basis for exactly that,
 since the fonts can be served locally (one regional judgment, section 4,
@@ -48,14 +49,14 @@ headless browser (section 2.4 says how).
 
 | Name | Purpose | Lifetime | Attributes | Set for whom, and when |
 |---|---|---|---|---|
-| `id` | The session: signed in user, CSRF tokens, flash messages, stage, passkey and recovery ceremonies, external login state, a language override, the device id for the devices list, and a signed in member's AI chat turns (the `SESSION_*` keys in `routes/auth.rs`, `services/session_registry.rs`, `routes/api_chat.rs` and others; `crates/kernel/src/session.rs:1-25`) | 24 hours after the last request (`Max-Age=86400`, renewed on use; `DEFAULT_SESSION_EXPIRY_HOURS`) | `HttpOnly`; `Secure` unless `COOKIE_SECURE=never`; `SameSite=Strict` unless `COOKIE_SAME_SITE` relaxes it; no `Domain`, so host only | **Signed in and admin:** always. **Anonymous:** only on a page that mints a CSRF token: the login, registration, password reset and recovery pages, a 403 page (it embeds the login form), any page that draws the login tile, the unsubscribe page, every request to a plugin route (for example `/contact`, `/groups`) and the start of a passkey or external login. Never on an ordinary item, listing, search or 404 page. |
+| `id` | The session: signed in user, CSRF tokens, flash messages, stage, passkey and recovery ceremonies, external login state, a language override, the device id for the devices list, and a signed in member's AI chat turns (the `SESSION_*` keys in `routes/auth.rs`, `services/session_registry.rs`, `routes/api_chat.rs` and others; `crates/kernel/src/session.rs:1-25`) | Until the browser closes: no `Max-Age` and no `Expires`. With "Remember me" ticked at sign in, 24 hours (`Max-Age=86400`, renewed on use). Either way the server ends the session after 24 hours without use (`DEFAULT_SESSION_EXPIRY_HOURS`) | `HttpOnly`; `Secure` unless `COOKIE_SECURE=never`; `SameSite=Strict` unless `COOKIE_SAME_SITE` relaxes it; no `Domain`, so host only | **Signed in and admin:** always. **Anonymous:** only on a page that mints a CSRF token: the login, registration, password reset and recovery pages, a 403 page (it embeds the login form), any page that draws the login tile, the unsubscribe page, a plugin's page that holds a form (for example `/contact`) and the start of a passkey or external login. Never on an ordinary item, listing, search or 404 page. |
 
 There is no other cookie. Plugins cannot set one (the kernel sets only
 `Content-Type` on a plugin's response, `crates/kernel/src/routes/plugin_api.rs`),
 and no in tree plugin or template writes `document.cookie`. The login form's
-"Remember me" box is stored in the session and never read
-(`REMEMBER_ME_SESSION_EXPIRY_DAYS` is dead code), so no long lived login cookie
-exists.
+"Remember me" box is stored in the session and decides only how long the
+browser keeps this one cookie (`end_cookie_with_browser` in
+`crates/kernel/src/session.rs`); there is no login cookie beside it.
 
 The session itself lives in Redis. Besides the keys above, a signed in session
 is indexed with its IP address and user agent for the "your devices" list
@@ -601,7 +602,7 @@ prompt that closes each gap.
 |---|---|---|---|---|---|
 | R1 | Nothing non essential is stored on or read from the device before consent | EU: ePD Art. 5(3), 2/2023; IT: art. 122; UK: PECR reg. 6; BR: ANPD guide; Quebec: s. 8.1; TR: KVKK guide; opt out only in CH (TCA art. 45c), JP (TBA art. 27-12), CA (OPC), US | Any cookie, storage key, pixel or third party script not strictly necessary | Met: only the session cookie | Keep it met as features arrive (P6, P7, the amended B305b and B317) |
 | R2 | Strictly necessary storage needs no consent and no banner, but is described in the notice | Exemption: ePD Art. 5(3) second sentence; WP194 s. 5; UK Sched. A1 para 4. Notice: GDPR Art. 13 (the session cookie carries personal data); Garante s. 7.1 ("on the home page or else in the general information notice") | The session cookie, CSRF, login, security, load balancing, the consent choice itself, language | Met for consent; the notice text is the site's | P3 links the notice; section 2.1 is the table a notice can copy |
-| R3 | The session cookie is set only when strictly necessary, for no longer than needed | WP194 s. 3.1 (input cookies "expire when the session ends at the latest") and s. 5 ("for the duration of a session or persistent cookies limited to a few hours in some cases") | Anonymous visitors | **Partly.** Set on every plugin route GET, form or not; anonymous lifetime 24 hours while a CSRF token lives 1 hour | P2 |
+| R3 | The session cookie is set only when strictly necessary, for no longer than needed | WP194 s. 3.1 (input cookies "expire when the session ends at the latest") and s. 5 ("for the duration of a session or persistent cookies limited to a few hours in some cases") | Anonymous visitors | Met: set for a visitor only with a form, and it ends when the browser closes. A member who ticks "Remember me" keeps it 24 hours after their last visit, by consent (WP194 s. 3.2) | P2 (done) |
 | R4 | No request that sends visitors' data to a third party without a basis | GDPR Art. 6, Art. 5(1)(c), Art. 25; 2/2023 paras 33, 34; Fashion ID; [LG München I, 3 O 17493/20, 20 January 2022](https://www.gesetze-bayern.de/Content/Document/Y-300-Z-BECKRS-B-2022-N-612) (Google Fonts loaded from Google without consent: no legitimate interest, since the fonts can be served locally; damages awarded) | Fonts, CDNs, embeds on public pages | **Not met:** Google Fonts on every stock page | P1 |
 | R5 | Third party embeds load only after the visitor asks (click to load), naming the provider | Fashion ID rulings 2 and 4; 2/2023 paras 33, 34, 51; 05/2020 para 44 | YouTube, Vimeo and every embed; maps; social posts | Not met in code, but every embed is blocked by the CSP today, so nothing loads | Amended B305b |
 | R6 | Where consent is used: prior, informed, granular, no pre ticked boxes, no scrolling, no wall, reject on the first layer as easy as accept, X means no | GDPR Art. 4(11), 7, Recitals 32, 42, 43; Planet49; 05/2020 paras 39 to 44, 79, 86; taskforce paras 7 to 18; Garante s. 6.1, 7.1; CNIL rec. para 31, 32; ICO | Only on a site that adds a gated script or category | No banner exists; none is needed yet | P6, P7 |
@@ -910,7 +911,7 @@ means P6a and P6b together, and likewise for P7 and P8.
 | # | Prompt | Waits on | Closes |
 |---|---|---|---|
 | P1 | Fonts served by the site, Google gone from the CSP (done in BG44) | nothing | R4, R23 |
-| P2 | The session cookie only where a form needs it, and only for the browser session | nothing | R3 |
+| P2 | The session cookie only where a form needs it, and only for the browser session (done in B549 and B479p2) | nothing | R3 |
 | P3a | A privacy notice per site and one for the network, linked from every page, registration and comments | nothing (BG4i for site roles to edit it themselves) | R10, R11, R12, network item 3 |
 | P3b | The contact form's notice line, and the site builder page on what a notice must contain | P3a | R11 (contact), R24, R26, R27 guidance |
 | P4 | "Our privacy notice changed", once per account and site | P3a | WP260 paras 29 to 31 |
@@ -956,13 +957,11 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i site roles).
 - Waits on: nothing. Rebases over B134 and B364, which also edit the CSP.
 - Acceptance: `theme.css` and every stock template contain no `fonts.googleapis.com` or `fonts.gstatic.com`; the CSP header contains neither; the Inter and JetBrains Mono files (OFL, with their licence) are served from `/static/fonts/`; a browser test of an anonymous item page records zero requests to other hosts; the existing theme and CSP tests pass.
 
-**P2. The session cookie only where a form needs it, for the browser session.**
-- Goal: an anonymous visitor gets the `id` cookie only on a page that holds a form, and every `id` cookie ends when the browser closes (WP194 s. 3.1, s. 5).
-- Extends: `crates/kernel/src/session.rs` (`with_expiry`), the CSRF minting in `routes/plugin_api.rs`, `form/csrf.rs`.
-- Must not rebuild: CSRF tokens, the session store, the edge cache's cookie rule.
-- Waits on: nothing.
-- Acceptance: `Set-Cookie` for `id` has no `Max-Age` or `Expires`; a session idle past 24 hours is still refused by the server (with `Expiry::OnSessionEnd` the store keeps a session two weeks and has no idle limit, so this needs a last seen check of its own); an anonymous plugin route request whose token the response does not use leaves the session empty, so no cookie is sent; an anonymous GET of a plugin route whose response holds no token (for example `/groups`) sends no `Set-Cookie`, and `/contact` still does and still submits; the edge cache tests that count cookies are updated with the reason; `performance_test` counts updated if they move.
-- Also: the login form's "Remember me" box does nothing today. If it is ever built, the box itself labelled "uses cookies" is the consent for the long lived cookie (WP194 s. 3.2); this prompt does not build it.
+**P2. The session cookie only where a form needs it, for the browser session.** Done in two parts.
+- B549: a plugin's page mints a CSRF token only when its answer uses one, so an anonymous visitor gets the `id` cookie only on a page that holds a form.
+- B479p2: the cookie goes out with no `Max-Age` and no `Expires`, so it ends when the browser closes (WP194 s. 3.1, s. 5). The store keeps `Expiry::OnInactivity` of 24 hours, because `Expiry::OnSessionEnd` would keep a session two weeks with no idle limit; a step outside the session layer takes the lifetime off the cookie instead (`end_cookie_with_browser` in `crates/kernel/src/session.rs`). The cookie that signing out sends to remove it keeps its own `Max-Age=0`.
+- "Remember me" now works: a member who ticks it keeps the cookie for 24 hours after their last visit, renewed on use. The box is not ticked by default, and its description says that it uses a cookie, which makes ticking it the consent (WP194 s. 3.2).
+- Tests: `session_cookie_lifetime_test`, `plugin_api_lazy_csrf_test`.
 
 **P3a. A privacy notice per site, and one for the network.**
 - Goal: every page of every site links that site's notice, and every form that collects personal data links the notices of whoever controls it.
