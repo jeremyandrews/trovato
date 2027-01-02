@@ -39,6 +39,9 @@ pub use schema::{
 };
 pub use validate::{FieldError, is_gather_id, is_safe_url};
 
+/// The tap a plugin draws its live components in (B651).
+pub const LIVE_TAP: &str = "tap_component";
+
 /// Deepest nesting of zones a page may have.
 pub const MAX_ZONE_DEPTH: usize = 10;
 
@@ -104,7 +107,7 @@ pub struct PluginComponentSource {
     /// The plugin's name.
     pub name: String,
     /// The plugin's directory: components are in `components/`, stylesheets
-    /// under `static/`.
+    /// and scripts under `static/`.
     pub dir: PathBuf,
 }
 
@@ -162,7 +165,7 @@ impl ComponentRegistry {
     /// ships under `components/`.
     ///
     /// Plugins are read in name order and their files in file name order, so
-    /// the editor's list is stable. Any invalid file, a stylesheet that is not
+    /// the editor's list is stable. Any invalid file, a stylesheet or script that is not
     /// there, or a type name declared twice is an error naming the file (and,
     /// for a duplicate, both declarations): the server does not start with a
     /// component it would render differently from what its author wrote.
@@ -179,7 +182,7 @@ impl ComponentRegistry {
                     &text,
                     ComponentSource::Plugin(plugin.name.clone()),
                     &format!("/static/plugins/{}/", plugin.name),
-                    &|sheet| static_dir.join(sheet).is_file(),
+                    &|asset| static_dir.join(asset).is_file(),
                 )
                 .with_context(|| {
                     format!(
@@ -269,9 +272,16 @@ impl ComponentRegistry {
     /// components in the editor's order, and `root_fields`, the declared
     /// page root fields. The route serves exactly this, and the editor's
     /// fixture and the component round trip test pin it.
+    ///
+    /// A live component of a plugin this site does not run is left out.
     pub fn api_response(&self) -> serde_json::Value {
+        let here: Vec<&ComponentDefinition> = self
+            .components
+            .iter()
+            .filter(|def| !Self::is_absent_here(def))
+            .collect();
         serde_json::json!({
-            "data": self.all(),
+            "data": here,
             "root_fields": self.root_fields(),
         })
     }
@@ -328,7 +338,7 @@ impl ComponentRegistry {
     /// Refuse to start with a component whose template no directory on the
     /// template search path supplies.
     pub fn check_templates(&self, has_template: impl Fn(&str) -> bool) -> Result<()> {
-        for def in &self.components {
+        for def in self.components.iter().filter(|def| !def.live) {
             if !has_template(&def.template) {
                 bail!(
                     "page builder component '{}' from {} needs the template '{}', and no \
@@ -341,6 +351,60 @@ impl ComponentRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Refuse to start with a live component whose plugin does not implement
+    /// the tap that draws it: `implements` says whether its manifest lists the
+    /// tap, `exports` whether its compiled module holds it.
+    pub fn check_live(
+        &self,
+        implements: impl Fn(&str) -> bool,
+        exports: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        for def in &self.components {
+            let ComponentSource::Plugin(plugin) = &def.source else {
+                continue;
+            };
+            if !def.live {
+                continue;
+            }
+            let missing = if !implements(plugin) {
+                "list it in [taps] implements"
+            } else if !exports(plugin) {
+                "its manifest lists the tap, and its compiled module exports none"
+            } else {
+                continue;
+            };
+            let file = self
+                .index
+                .get(&def.type_name)
+                .map(|(_, file)| file.as_str())
+                .unwrap_or_default();
+            bail!(
+                "page builder component '{}' ({file}) has live = true, and {} does not \
+                     implement {LIVE_TAP}, which draws it: {missing}",
+                def.type_name,
+                def.source,
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether any component is live, so a site without one looks no further.
+    pub fn has_live(&self) -> bool {
+        self.components.iter().any(|def| def.live)
+    }
+
+    /// Whether `def` is a live component of a plugin the current site does
+    /// not run: there it is what a component of a disabled plugin is, a type
+    /// nobody knows.
+    pub fn is_absent_here(def: &ComponentDefinition) -> bool {
+        match &def.source {
+            ComponentSource::Plugin(plugin) if def.live => {
+                !crate::plugin::site_plugins::active_here(plugin)
+            }
+            _ => false,
+        }
     }
 
     /// Validate a Puck page JSON against the registry.
@@ -382,8 +446,53 @@ impl ComponentRegistry {
             for message in crate::content::page_builder::reference_limit_errors(&parsed, self) {
                 errors.push(page_error(&message));
             }
+            let live = crate::content::page_builder::count_live_blocks(&parsed, self);
+            if let Some(message) = crate::content::page_builder::live_limit_error(live) {
+                errors.push(page_error(&message));
+            }
         }
         errors
+    }
+
+    /// The refusal of a save whose page builder fields together hold more live
+    /// blocks than the one page that shows them draws, and the field it is for.
+    /// `pages` are the item's page builder values, each with its field's name
+    /// and whether this save changes it. `None` when it changes none that holds
+    /// a live block, or when one field is past the limit by itself, which
+    /// [`Self::validate_page`] says.
+    pub fn live_limit_across<'a>(
+        &self,
+        pages: impl IntoIterator<Item = (&'a str, &'a serde_json::Value, bool)>,
+    ) -> Option<(&'a str, FieldError)> {
+        use crate::content::page_builder::{MAX_LIVE_BLOCKS, PuckPage, count_live_blocks};
+        use serde::Deserialize as _;
+        if !self.has_live() {
+            return None;
+        }
+        let count =
+            |page| PuckPage::deserialize(page).map_or(0, |page| count_live_blocks(&page, self));
+        let mut total = 0;
+        let mut last_changed = None;
+        let mut unchanged = Vec::new();
+        for (field, page, changed) in pages {
+            if !changed {
+                unchanged.push(page);
+                continue;
+            }
+            let held = count(page);
+            if held > MAX_LIVE_BLOCKS {
+                return None;
+            }
+            total += held;
+            if held > 0 {
+                last_changed = Some(field);
+            }
+        }
+        // The other fields count only beside a changed one that holds some.
+        last_changed?;
+        total += unchanged.into_iter().map(count).sum::<usize>();
+        let message = crate::content::page_builder::live_limit_error(total)?;
+        Some((last_changed?, page_error(&message)))
     }
 
     /// Check a page's `root` against the declared root fields.
@@ -478,7 +587,7 @@ impl ComponentRegistry {
             return;
         }
 
-        match self.get(type_name) {
+        match self.get(type_name).filter(|def| !Self::is_absent_here(def)) {
             None => push("", format!("unknown component type '{type_name}'"), errors),
             Some(def) => {
                 // A component that may be the page heading may hold level 1,
@@ -982,6 +1091,102 @@ required = true
             "{msg}"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The registry built from one component file of a plugin `site`, whose
+    /// directory holds `static/live.js`.
+    fn one_live_file(tag: &str, rest: &str) -> Result<ComponentRegistry> {
+        let text = format!("type = \"Seats\"\nlabel = \"Seats\"\ncategory = \"c\"\n{rest}");
+        let dir = plugin_dir(
+            tag,
+            &[
+                ("components/seats.component.toml", text.as_str()),
+                ("static/live.js", "export {};"),
+            ],
+        );
+        let registry = ComponentRegistry::load(&[PluginComponentSource {
+            name: "site".into(),
+            dir: dir.clone(),
+        }]);
+        std::fs::remove_dir_all(dir).ok();
+        registry
+    }
+
+    /// **B651.** A live component is drawn by its plugin's code, so it needs
+    /// no template; a `template` or `zones` beside `live = true` is refused at
+    /// boot, naming the file.
+    #[test]
+    fn a_live_component_has_no_template_and_no_zones() {
+        let registry = one_live_file("live-ok", "live = true\nscripts = [\"live.js\"]\n").unwrap();
+        let def = registry.get("Seats").unwrap();
+        assert!(def.live);
+        assert_eq!(def.scripts, vec!["/static/plugins/site/live.js"]);
+        registry
+            .check_templates(|name| name != "pb/seats.html" && !name.is_empty())
+            .expect("a live component needs no template");
+
+        for (tag, rest, key) in [
+            (
+                "live-template",
+                "live = true\ntemplate = \"pb/x.html\"\n",
+                "template",
+            ),
+            ("live-zones", "live = true\nzones = [\"main\"]\n", "zones"),
+            ("live-no-zones", "live = true\nzones = []\n", "zones"),
+        ] {
+            let err = one_live_file(tag, rest).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("seats.component.toml"), "{msg}");
+            assert!(msg.contains("live = true") && msg.contains(key), "{msg}");
+        }
+    }
+
+    /// **B651.** A live component of a plugin that does not implement
+    /// `tap_component` stops the boot, naming the plugin and the file.
+    #[test]
+    fn a_live_component_needs_the_tap() {
+        let registry = one_live_file("live-tap", "live = true\n").unwrap();
+        registry
+            .check_live(|plugin| plugin == "site", |plugin| plugin == "site")
+            .expect("the plugin implements the tap");
+        let unlisted = registry.check_live(|_| false, |_| true).unwrap_err();
+        let msg = format!("{unlisted:#}");
+        assert!(msg.contains("plugin 'site'"), "{msg}");
+        assert!(msg.contains("tap_component"), "{msg}");
+        assert!(msg.contains("seats.component.toml"), "{msg}");
+        let not_exported = registry.check_live(|_| true, |_| false).unwrap_err();
+        let msg = format!("{not_exported:#}");
+        assert!(msg.contains("exports none"), "{msg}");
+        assert!(msg.contains("seats.component.toml"), "{msg}");
+        ComponentRegistry::new()
+            .check_live(|_| false, |_| false)
+            .expect("no standard component is live");
+    }
+
+    /// **B651.** A script that is not there, or is not a `.js` file under the
+    /// plugin's `static/`, stops the boot naming the file, live or not.
+    #[test]
+    fn a_component_script_is_checked_at_boot() {
+        for (tag, rest, needle) in [
+            ("script-gone", "scripts = [\"gone.js\"]\n", "gone.js"),
+            ("script-climb", "scripts = [\"../live.js\"]\n", "../live.js"),
+            (
+                "script-css",
+                "live = true\nscripts = [\"live.css\"]\n",
+                "live.css",
+            ),
+        ] {
+            let msg = format!("{:#}", one_live_file(tag, rest).unwrap_err());
+            assert!(msg.contains("seats.component.toml"), "{msg}");
+            assert!(msg.contains(needle), "{msg}");
+        }
+        let registry = one_live_file("script-plain", "scripts = [\"live.js\"]\n").unwrap();
+        let def = registry.get("Seats").unwrap();
+        assert!(
+            !def.live,
+            "a component with a template may have scripts too"
+        );
+        assert_eq!(def.scripts, vec!["/static/plugins/site/live.js"]);
     }
 
     const FOOTER_ROOT: &str = r#"

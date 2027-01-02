@@ -1,0 +1,9 @@
+/* LiveCounter and LiveSignup (test_page_builder_components). Colours come from
+   the theme's own variables, so the blocks follow its light and dark looks. */
+.live-counter, .live-signup { max-width: 64rem; margin: 2.5rem auto; padding: 0 1.5rem; }
+.live-counter { text-align: center; }
+.live-counter--boxed .live-counter { border: 1px solid currentColor; border-radius: 0.75rem; padding: 1.5rem; max-width: 24rem; }
+.live-counter__value { margin: 0; font-size: 3rem; font-weight: 700; line-height: 1.1; }
+.live-counter__label { margin: 0.25rem 0 0; }
+.live-signup__heading { margin: 0; font-size: 1.75rem; }
+.pb-live--live-signup form { max-width: 61rem; margin: 0 auto 2.5rem; padding: 0 1.5rem; }

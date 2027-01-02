@@ -167,6 +167,13 @@ pub fn is_front_page_request() -> bool {
     FRONT_PAGE.try_with(|_| ()).is_ok()
 }
 
+/// Run `page`, which draws the page configured as the front page, as the front
+/// page: what a live block's failed form does when it was sent from `/`
+/// ([`super::live_blocks`]).
+pub(super) async fn as_front_page<T>(page: impl std::future::Future<Output = T>) -> T {
+    FRONT_PAGE.scope((), page).await
+}
+
 /// The front page paths, cached per site, and the application they are
 /// dispatched through.
 ///

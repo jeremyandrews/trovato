@@ -283,3 +283,44 @@ describe("a component the kernel could not draw", () => {
     );
   });
 });
+
+describe("a live component, drawn by its plugin's code", () => {
+  const live: ComponentDefinition = {
+    type_name: "SeatsLeft",
+    label: "Seats left",
+    category: "marketing",
+    description: "",
+    zone_names: [],
+    has_zones: false,
+    classes: [],
+    template: "",
+    stylesheets: [],
+    scripts: ["/static/plugins/site/seats.js"],
+    live: true,
+    in_editor: true,
+    source: { kind: "plugin", name: "site" },
+    fields: [{ name: "event", type: "text", multiline: false, required: true, hidden: false, default: "gala" }],
+  };
+  const draw = (def: ComponentDefinition, html: string) => {
+    const batcher = new PreviewBatcher({ url: "/preview", fetchImpl: (async () => new Response("{}")) as typeof fetch });
+    vi.spyOn(batcher, "cached").mockReturnValue({ html, stylesheets: [], errors: [] });
+    return renderToStaticMarkup(
+      createElement(ServerPreview, { def, componentProps: {}, batcher, zones: [] }),
+    );
+  };
+
+  it("is offered with its fields and defaults like any other, and drawn by the kernel", () => {
+    const config = buildConfig([...standard, live], ctx);
+    expect(config.categories?.marketing).toEqual({ components: ["SeatsLeft"] });
+    expect(Object.keys(config.components.SeatsLeft.fields ?? {})).toEqual(["event"]);
+    expect(config.components.SeatsLeft.defaultProps).toEqual({ event: "gala" });
+    expect(draw(live, "<p>3 left</p>")).toContain("<p>3 left</p>");
+  });
+
+  it("says so when it draws nothing for now, as no other component does", () => {
+    const note = "This block shows nothing right now.";
+    expect(draw(live, "")).toContain(note);
+    expect(draw(live, "<p>3 left</p>")).not.toContain(note);
+    expect(draw({ ...live, live: undefined }, "")).not.toContain(note);
+  });
+});

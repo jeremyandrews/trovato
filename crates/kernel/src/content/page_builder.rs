@@ -92,11 +92,15 @@ fn rendering_item() -> Option<uuid::Uuid> {
 /// viewer who may compose layouts.
 pub const RENDER_ERROR_TEMPLATE: &str = "pb/render-error.html";
 
+/// The most live blocks one page holds (B651): each is drawn by plugin code
+/// on every view.
+pub const MAX_LIVE_BLOCKS: usize = 20;
+
 /// Maximum zone depth to prevent infinite recursion from malformed JSON.
 const MAX_RECURSION_DEPTH: usize = MAX_ZONE_DEPTH;
 
 /// A full Puck page as stored in the database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PuckPage {
     /// Page-level metadata.
     pub root: Option<PuckRoot>,
@@ -156,8 +160,9 @@ pub struct RenderedPage {
     pub html: String,
     /// Stylesheet URLs the page must link for this HTML.
     pub stylesheets: Vec<String>,
-    /// ES module URLs the page must attach for this HTML: the behaviours
-    /// the rows of its gather references need, and their spreads' modules.
+    /// ES module URLs the page must attach for this HTML: those the
+    /// components that rendered declared, the behaviours the rows of its
+    /// gather references need, and their spreads' modules.
     pub scripts: Vec<String>,
     /// The page's root values as templates receive them, `page_root`: see
     /// [`page_root_values`].
@@ -307,6 +312,151 @@ pub struct ResolvedReferences {
     /// unresolved: a viewer who may compose layouts sees a note in place of
     /// each component holding one.
     over_limit: std::collections::HashSet<ReferenceKey>,
+    /// What each live block drew, by its path on the page
+    /// ([`LiveBlockCall::path`]).
+    live: HashMap<String, LiveOutcome>,
+}
+
+/// What came of asking a plugin to draw one live block (B651).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveOutcome {
+    /// Its finished HTML: the body cleaned, the form the kernel's own.
+    Drawn(String),
+    /// The plugin failed, or answered nothing the kernel can show.
+    Failed,
+    /// The plugin does not run here, and was not asked.
+    Absent,
+    /// Past [`MAX_LIVE_BLOCKS`], and not asked.
+    OverLimit,
+}
+
+/// One live block of a page, as its plugin is asked to draw it.
+#[derive(Debug, Clone)]
+pub struct LiveBlockCall {
+    /// Where the block is on the page: `content[1].zones.main[0]`.
+    pub path: String,
+    /// The id the editor gave the block, when it has one.
+    pub id: Option<String>,
+    /// The component's type name.
+    pub component: String,
+    /// The plugin that declares and draws it.
+    pub plugin: String,
+    /// Its fields, normalized as a template's are.
+    pub fields: serde_json::Map<String, serde_json::Value>,
+    /// The classes its chosen select options add.
+    pub variant_classes: String,
+}
+
+/// The live blocks `page` holds, in the order they are drawn, each with its
+/// fields as a template would get them, `references` resolved. A block the
+/// renderer would not draw, for an image without alt text say, is left out, so
+/// its plugin is not called for it.
+pub fn collect_live_blocks(
+    page: &PuckPage,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+) -> Vec<LiveBlockCall> {
+    let mut out = Vec::new();
+    walk_live_blocks(page, registry, &mut |path, component, def| {
+        let crate::content::page_builder_components::ComponentSource::Plugin(plugin) = &def.source
+        else {
+            return;
+        };
+        if validate_accessibility(&component.component_type, &component.props, Some(def)).is_err() {
+            return;
+        }
+        let fields = normalize_props(
+            &def.fields,
+            &component.props,
+            references,
+            component_lens(&def.fields, &component.props),
+            None,
+        );
+        out.push(LiveBlockCall {
+            path,
+            id: component
+                .props
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            component: component.component_type.clone(),
+            plugin: plugin.clone(),
+            fields: match fields {
+                serde_json::Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            },
+            variant_classes: variant_classes(def, &component.props),
+        });
+    });
+    out
+}
+
+/// How many live blocks `page` holds.
+pub fn count_live_blocks(page: &PuckPage, registry: &ComponentRegistry) -> usize {
+    let mut count = 0;
+    walk_live_blocks(page, registry, &mut |_, _, _| count += 1);
+    count
+}
+
+/// What a save says of `count` live blocks, when that is too many.
+pub fn live_limit_error(count: usize) -> Option<String> {
+    (count > MAX_LIVE_BLOCKS).then(|| {
+        format!("a page may hold at most {MAX_LIVE_BLOCKS} live blocks (this one holds {count})")
+    })
+}
+
+/// Call `found` with the path, the component and the definition of each live
+/// block of `page`, in the order they are drawn. Reads nothing when no
+/// component of `registry` is live.
+fn walk_live_blocks<'a>(
+    page: &'a PuckPage,
+    registry: &'a ComponentRegistry,
+    found: &mut dyn FnMut(String, &'a PuckComponent, &'a ComponentDefinition),
+) {
+    fn walk<'a>(
+        path: String,
+        component: &'a PuckComponent,
+        registry: &'a ComponentRegistry,
+        depth: usize,
+        found: &mut dyn FnMut(String, &'a PuckComponent, &'a ComponentDefinition),
+    ) {
+        if depth > MAX_RECURSION_DEPTH {
+            return;
+        }
+        // An unknown component is skipped with everything in its zones.
+        let Some(def) = registry.get(&component.component_type) else {
+            return;
+        };
+        if def.live {
+            found(path, component, def);
+            return;
+        }
+        let mut zones: Vec<&String> = component.zones.keys().collect();
+        zones.sort();
+        for zone in zones {
+            for (n, child) in component.zones[zone].iter().enumerate() {
+                let path = child_path(&path, zone, n);
+                walk(path, child, registry, depth + 1, found);
+            }
+        }
+    }
+    if !registry.has_live() {
+        return;
+    }
+    for (n, component) in page.content.iter().enumerate() {
+        walk(content_path(n), component, registry, 0, found);
+    }
+}
+
+/// Where the `n`th top level component is.
+fn content_path(n: usize) -> String {
+    format!("content[{n}]")
+}
+
+/// Where the `n`th component in `zone` of the one at `parent` is.
+fn child_path(parent: &str, zone: &str, n: usize) -> String {
+    format!("{parent}.zones.{zone}[{n}]")
 }
 
 impl ResolvedReferences {
@@ -320,6 +470,11 @@ impl ResolvedReferences {
         self.over_limit.insert(key.clone());
     }
 
+    /// Record what came of the live block at `path`.
+    pub fn insert_live(&mut self, path: String, outcome: LiveOutcome) {
+        self.live.insert(path, outcome);
+    }
+
     fn get(&self, key: &ReferenceKey) -> Option<&serde_json::Value> {
         self.resolved.get(key)
     }
@@ -327,7 +482,7 @@ impl ResolvedReferences {
 
 /// Every reference the page's components hold, each once, in page order, so
 /// a caller with the request's services can resolve them (see
-/// `routes::helpers::render_page_builder_field`).
+/// `routes::helpers::draw_page_builder_field`).
 pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<ReferenceKey> {
     fn walk(
         component: &PuckComponent,
@@ -339,6 +494,10 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
             return;
         }
         if let Some(def) = registry.get(&component.component_type) {
+            // What is not drawn here refers to nothing.
+            if ComponentRegistry::is_absent_here(def) {
+                return;
+            }
             let lens = component_lens(&def.fields, &component.props);
             collect_in(&def.fields, &component.props, lens, out);
         }
@@ -815,17 +974,24 @@ fn render_page(
         heading_claimed: std::cell::Cell::new(false),
         drawn: std::cell::Cell::new(0),
         slots: Drawn::new(),
+        live_marker: (!references.live.is_empty())
+            .then(|| format!("pblive{}", uuid::Uuid::new_v4().simple())),
+        live_drawn: std::cell::RefCell::new(Vec::new()),
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
-    let mut stylesheets = vec![STANDARD_STYLESHEET.to_string()];
+    let mut assets = Assets {
+        stylesheets: vec![STANDARD_STYLESHEET.to_string()],
+        scripts: Vec::new(),
+    };
     let mut parts = Vec::with_capacity(page.content.len());
-    for component in &page.content {
-        let html = renderer.render_component(component, 0, &mut stylesheets)?;
+    for (n, component) in page.content.iter().enumerate() {
+        let path = renderer.path(|| content_path(n));
+        let html = renderer.render_component(component, path, 0, &mut assets)?;
         parts.push(html);
     }
-    // Every component is drawn and cleaned, at every depth: the kernel.s
-    // drawn markup goes where its markers stand.
-    let rendered = renderer.slots.place(&parts.join("\n"));
+    // Every component is drawn and cleaned, at every depth: the kernel's
+    // drawn markup goes where its markers stand, then each live block.
+    let rendered = renderer.place_live_blocks(renderer.slots.place(&parts.join("\n")));
 
     // Post-render heading hierarchy validation (warnings, not errors)
     let hierarchy_warnings = validate_heading_hierarchy(&rendered);
@@ -834,14 +1000,14 @@ fn render_page(
     }
 
     if rendered.trim().is_empty() {
-        stylesheets.clear();
+        assets = Assets::default();
     }
 
     let has_page_heading = html_has_h1(&rendered);
     Ok(RenderedPage {
         html: rendered,
-        stylesheets,
-        scripts: Vec::new(),
+        stylesheets: assets.stylesheets,
+        scripts: assets.scripts,
         root,
         has_page_heading,
     })
@@ -1153,6 +1319,30 @@ impl Drawn {
     }
 }
 
+/// The stylesheets and ES modules the components drawn so far declared, each
+/// once, in first use order.
+#[derive(Default)]
+struct Assets {
+    stylesheets: Vec<String>,
+    scripts: Vec<String>,
+}
+
+impl Assets {
+    /// Add what `def` declares.
+    fn add(&mut self, def: &ComponentDefinition) {
+        for (declared, linked) in [
+            (&def.stylesheets, &mut self.stylesheets),
+            (&def.scripts, &mut self.scripts),
+        ] {
+            for asset in declared {
+                if !linked.contains(asset) {
+                    linked.push(asset.clone());
+                }
+            }
+        }
+    }
+}
+
 /// One page's rendering inputs.
 struct Renderer<'a> {
     tera: &'a tera::Tera,
@@ -1168,17 +1358,35 @@ struct Renderer<'a> {
     heading_claimed: std::cell::Cell<bool>,
     /// How many components have been drawn: each one's `component_uid`.
     drawn: std::cell::Cell<usize>,
-    /// The kernel.s drawn markup the components hold, by marker.
+    /// The kernel's drawn markup the components hold, by marker.
     slots: Drawn,
+    /// Stands in for each live block until the page is put together, followed
+    /// by its place in `live_drawn`: a block is finished HTML, the kernel's own
+    /// form in it, which cleaning the component it sits in would take out.
+    /// Random, so nothing an editor or a plugin writes can name one. `None` on
+    /// a page with no live block.
+    live_marker: Option<String>,
+    /// The finished HTML of the live blocks drawn.
+    live_drawn: std::cell::RefCell<Vec<String>>,
 }
 
 impl Renderer<'_> {
+    /// Where a component is, which only a page with a live block asks.
+    fn path(&self, place: impl FnOnce() -> String) -> String {
+        if self.live_marker.is_some() {
+            place()
+        } else {
+            String::new()
+        }
+    }
+
     /// Render a single Puck component to HTML, recursively rendering zone children.
     fn render_component(
         &self,
         component: &PuckComponent,
+        path: String,
         depth: usize,
-        stylesheets: &mut Vec<String>,
+        assets: &mut Assets,
     ) -> Result<String> {
         if depth > MAX_RECURSION_DEPTH {
             anyhow::bail!(
@@ -1198,6 +1406,9 @@ impl Renderer<'_> {
             );
             return Ok(String::new());
         };
+        if def.live {
+            return Ok(self.render_live(def, component, &path, assets));
+        }
         if self.tera.get_template(&def.template).is_err() {
             tracing::warn!(
                 component_type = %component.component_type,
@@ -1304,9 +1515,9 @@ impl Renderer<'_> {
         }
         context.insert("variant_classes", &variant_classes(def, &component.props));
 
-        // The sheets linked before the children's: a parent that cannot be
-        // drawn takes its children's sheets off with it.
-        let sheets_before = stylesheets.len();
+        // What was linked before the children's: a parent that cannot be drawn
+        // takes its children's sheets and scripts off with it.
+        let before = (assets.stylesheets.len(), assets.scripts.len());
 
         // Recursively render zone children BEFORE rendering parent. A child
         // that cannot be drawn is its own placeholder; only the depth limit
@@ -1332,7 +1543,11 @@ impl Renderer<'_> {
                 }
                 let zone_html: Vec<String> = children
                     .iter()
-                    .map(|child| self.render_component(child, depth + 1, stylesheets))
+                    .enumerate()
+                    .map(|(n, child)| {
+                        let path = self.path(|| child_path(&path, zone_key, n));
+                        self.render_component(child, path, depth + 1, assets)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 rendered_zones.insert(zone_key.clone(), zone_html);
             }
@@ -1354,16 +1569,13 @@ impl Renderer<'_> {
                 if holds_heading {
                     self.heading_claimed.set(false);
                 }
-                stylesheets.truncate(sheets_before);
+                assets.stylesheets.truncate(before.0);
+                assets.scripts.truncate(before.1);
                 return Ok(self.placeholder(def));
             }
         };
 
-        for sheet in &def.stylesheets {
-            if !stylesheets.contains(sheet) {
-                stylesheets.push(sheet.clone());
-            }
-        }
+        assets.add(def);
 
         // Sanitize per-component; the limit notes are the kernel's own.
         let html =
@@ -1373,6 +1585,78 @@ impl Renderer<'_> {
         } else {
             notes + &html
         })
+    }
+
+    /// A live block, from what its plugin answered: a marker
+    /// [`Self::place_live_blocks`] replaces with the block. Nothing when the
+    /// plugin does not run here, as for a type nobody knows, or when it drew
+    /// nothing.
+    fn render_live(
+        &self,
+        def: &ComponentDefinition,
+        component: &PuckComponent,
+        path: &str,
+        assets: &mut Assets,
+    ) -> String {
+        let Some(marker) = &self.live_marker else {
+            return self.placeholder(def);
+        };
+        let html = match self.references.live.get(path) {
+            Some(LiveOutcome::Drawn(html)) => html,
+            Some(LiveOutcome::Absent) => return String::new(),
+            Some(LiveOutcome::OverLimit) if self.may_edit => {
+                return format!(
+                    r#"<div class="pb-render-error" role="note">{}</div>"#,
+                    crate::i18n::html(
+                        "The {label} component is not shown: a page may hold at most {limit} live blocks.",
+                        &[
+                            ("label", &def.label),
+                            ("limit", &MAX_LIVE_BLOCKS.to_string()),
+                        ],
+                    )
+                );
+            }
+            Some(LiveOutcome::OverLimit) => return String::new(),
+            // Logged where the plugin was asked.
+            Some(LiveOutcome::Failed) | None => return self.placeholder(def),
+        };
+        if html.trim().is_empty() {
+            return String::new();
+        }
+        assets.add(def);
+        let kind = crate::content::page_builder_components::to_kebab_case(&def.type_name);
+        let variants = variant_classes(def, &component.props);
+        let class = if variants.is_empty() {
+            format!("pb-live pb-live--{kind}")
+        } else {
+            format!("pb-live pb-live--{kind} {variants}")
+        };
+        let mut drawn = self.live_drawn.borrow_mut();
+        let n = drawn.len();
+        drawn.push(format!(r#"<div class="{class}">{html}</div>"#));
+        format!("<div>{marker}x{n}x</div>")
+    }
+
+    /// `html` with each live block in the place its marker holds.
+    /// One pass, which never reads what a block drew.
+    fn place_live_blocks(&self, html: String) -> String {
+        let blocks = self.live_drawn.borrow();
+        let Some(marker) = self.live_marker.as_ref().filter(|_| !blocks.is_empty()) else {
+            return html;
+        };
+        let size: usize = blocks.iter().map(String::len).sum();
+        let mut out = String::with_capacity(html.len() + size);
+        let opening = format!("<div>{marker}x");
+        let mut parts = html.split(&opening);
+        out.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            let (n, rest) = part.split_once("x</div>").unwrap_or((part, ""));
+            if let Some(block) = n.parse::<usize>().ok().and_then(|n| blocks.get(n)) {
+                out.push_str(block);
+            }
+            out.push_str(rest);
+        }
+        out
     }
 
     /// What a component that could not be drawn renders to: nothing for a

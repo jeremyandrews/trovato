@@ -685,13 +685,20 @@ fn what_an_editor_types_never_reaches_the_page_as_markup() {
         site.place("Alpha", 45.46, 9.19).await;
         let gather = site.map_gather("poison", &site.marker).await;
         let page = poisoned_page(&gather);
-        let rendered = trovato_kernel::routes::helpers::render_page_builder_field(
+        let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
+        let prepared = trovato_kernel::routes::helpers::prepare_page_builder_field(
             &app().state,
-            &UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]),
+            &viewer,
             &page,
             trovato_kernel::routes::helpers::PageItem::default(),
         )
         .await
+        .expect("the page reads");
+        let rendered = trovato_kernel::routes::helpers::draw_page_builder_field(
+            &app().state,
+            &viewer,
+            &prepared,
+        )
         .expect("the page renders");
         let html = rendered.html;
         // What an editor typed may show as text; none of it is markup.

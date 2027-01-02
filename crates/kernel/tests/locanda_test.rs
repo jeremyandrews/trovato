@@ -272,8 +272,9 @@ async fn every_standard_region_shows_on_the_front_page() {
 #[test]
 fn the_demo_price_list_and_gallery_are_the_front_pages_and_hide_when_empty() {
     let demo = root().join("assets/demo/venue");
+    // In one set with the tiles: a tile shows a gather of its own site.
     for name in ["venue_prices", "venue_gallery"] {
-        let file = demo.join(format!("network/gather_query.{name}.yml"));
+        let file = demo.join(format!("site/gather_query.{name}.yml"));
         let text = std::fs::read_to_string(&file).unwrap();
         let query: trovato_kernel::gather::types::GatherQuery = serde_yml::from_str(&text).unwrap();
         assert!(
@@ -283,7 +284,11 @@ fn the_demo_price_list_and_gallery_are_the_front_pages_and_hide_when_empty() {
     }
     let mut tiles = 0;
     for entry in std::fs::read_dir(demo.join("site")).unwrap() {
-        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with("tile.") {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap();
         let tile: trovato_kernel::models::tile::Tile = serde_yml::from_str(&text).unwrap();
         tiles += 1;
         assert!(

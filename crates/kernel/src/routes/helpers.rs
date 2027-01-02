@@ -2183,8 +2183,22 @@ pub struct PageItem<'a> {
     pub fields: Option<&'a serde_json::Value>,
 }
 
-/// Render a page builder field's value for `viewer`, with its reference
-/// fields resolved as that viewer sees them.
+/// A page builder field's value, read, with its references resolved
+/// ([`prepare_page_builder_field`]): everything
+/// [`draw_page_builder_field`] needs but what its live blocks draw.
+#[derive(Debug)]
+pub struct PreparedPage<'a> {
+    /// The stored value.
+    value: &'a serde_json::Value,
+    /// The value, parsed.
+    pub page: crate::content::page_builder::PuckPage,
+    /// What its references resolved to, and, once
+    /// [`super::live_blocks::draw`] ran, what its live blocks drew.
+    pub references: PageReferences,
+}
+
+/// Read a page builder field's value for `viewer` and resolve its reference
+/// fields as that viewer sees them.
 ///
 /// An item reference resolves to `{ id, title, type, url, rendered }` if the
 /// item exists and `viewer` may view it, `rendered` the item drawn through
@@ -2196,27 +2210,43 @@ pub struct PageItem<'a> {
 /// drawn through the gather's spread) if the gather exists and `viewer` may
 /// run it, its arguments read from the reference and from `item`. Anything
 /// else is left out, and the template renders without it. The item page, the
-/// front page and the revision preview all render through here.
-///
-/// A component that cannot be drawn hides only itself; a viewer who may
-/// compose layouts sees a placeholder naming it.
-pub async fn render_page_builder_field(
+/// front page and the revision preview all go through here, then
+/// [`super::live_blocks::draw`], then [`draw_page_builder_field`].
+pub async fn prepare_page_builder_field<'a>(
     state: &AppState,
     viewer: &UserContext,
-    value: &serde_json::Value,
+    value: &'a serde_json::Value,
     item: PageItem<'_>,
-) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
+) -> anyhow::Result<PreparedPage<'a>> {
     use crate::content::page_builder::PuckPage;
     use anyhow::Context as _;
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
     let references = resolve_page_references(state, viewer, &page, item).await;
+    Ok(PreparedPage {
+        value,
+        page,
+        references,
+    })
+}
+
+/// Draw a page builder field [`prepare_page_builder_field`] read. Reads
+/// nothing.
+///
+/// A component that cannot be drawn hides only itself; a viewer who may
+/// compose layouts sees a placeholder naming it.
+pub fn draw_page_builder_field(
+    state: &AppState,
+    viewer: &UserContext,
+    prepared: &PreparedPage<'_>,
+) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
+    let references = &prepared.references;
     // Every reference resolved was this page's, in its order: its spreads
-    // are all of them, so the page is not parsed or walked again.
+    // are all of them, so the page is not walked for them again.
     let keys: Vec<&crate::content::page_builder::ReferenceKey> =
         references.spreads.iter().map(|(key, _, _)| key).collect();
-    render_with_spreads(state, viewer, value, &references, false, keys)
+    render_with_spreads(state, viewer, prepared.value, references, false, keys)
 }
 
 /// What a page's references resolved to for one viewer, and what each
@@ -2238,7 +2268,7 @@ pub struct PageReferences {
 /// [`crate::content::page_builder::MAX_ITEM_REFERENCES`] item references,
 /// in one batch whatever their number, and at most
 /// [`crate::content::page_builder::MAX_GATHER_REFERENCES`] gather
-/// references, each its own query. See [`render_page_builder_field`].
+/// references, each its own query. See [`prepare_page_builder_field`].
 pub async fn resolve_page_references(
     state: &AppState,
     viewer: &UserContext,
@@ -2595,7 +2625,11 @@ fn render_with_spreads(
     }
     // Only when something was drawn, as the components' own stylesheets.
     if !rendered.html.trim().is_empty() {
-        rendered.scripts = spread_scripts;
+        for script in spread_scripts {
+            if !rendered.scripts.contains(&script) {
+                rendered.scripts.push(script);
+            }
+        }
     }
     Ok(rendered)
 }

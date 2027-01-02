@@ -292,7 +292,7 @@ names compared with ASCII case folding. A qualified `private="..."` or
 The input is what the layer reads: the request's method (GET or HEAD or not),
 session cookie and `Authorization`; the response's status (200 or not), HTML or
 not, `Set-Cookie`, language fixed by the URL or not; whether the response is a
-plugin's; its `Cache-Control` lines (a kernel handler's or a plugin's) and a
+plugin's; whether its page holds a live page builder block (B651); its `Cache-Control` lines (a kernel handler's or a plugin's) and a
 kernel handler's `CacheControlIfSetsCookie`; its `Vary` lines; and the two
 settings. How the session cookie is found among the `Cookie` lines, and how a
 plugin's header map becomes `Cache-Control` lines (`apply_plugin_headers`), are
@@ -304,7 +304,7 @@ checked by the differential test, not modeled.
 
 1. **Privacy** (`privacy`). When the request carries a session cookie or
    `Authorization`, its method is not GET or HEAD, or the response sets a
-   cookie, the response leaves with exactly `private, no-store`: it carries
+   cookie or holds a live block, the response leaves with exactly `private, no-store`: it carries
    `private` and `no-store` and no `public`, `s-maxage`,
    `stale-while-revalidate` or `stale-if-error`, whatever a plugin sent. A
    kernel handler's own header is theorem 6's, not this one's.
@@ -319,7 +319,7 @@ checked by the differential test, not modeled.
    written, and they hold no contradicting pair (`public` with `private`,
    `public` or `s-maxage` with `no-store`).
 4. **Preservation** (`preservation`). An anonymous, cookie free GET or HEAD
-   whose plugin header parses, is on the allowlist and is already coherent (no
+   of a page with no live block whose plugin header parses, is on the allowlist and is already coherent (no
    contradicting pair, no duration given two values) keeps exactly the
    plugin's directives, so caching for anonymous traffic is not lost. Outside
    those two conditions the ruling itself changes the header (`public, private`

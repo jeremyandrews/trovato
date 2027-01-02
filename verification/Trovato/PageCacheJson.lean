@@ -85,7 +85,8 @@ def responseFromJson (j : Json) : Except String Response := do
     body := body.pushn c (← nat "pad")
     body_utf8 := ← bool "body_utf8"
     tags := tags.toList
-    map := ← bool "map" }
+    map := ← bool "map"
+    live := ← bool "live" }
 
 /-- Decode one step. -/
 def eventFromJson (j : Json) : Except String Event := do
