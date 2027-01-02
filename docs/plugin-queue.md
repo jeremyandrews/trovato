@@ -61,8 +61,7 @@ Implement two taps:
   }
   ```
 
-**Concurrency (D-47).** `concurrency` is now honored — for the first time; in v1
-it was only a codegen docstring and was never parsed. The kernel drains up to
+**Concurrency (D-47).** The kernel honors `concurrency`: it drains up to
 that many jobs **in parallel** per plugin, **clamped to a kernel cap of 4**. A
 plugin that declares nothing (or exports no `tap_queue_info`) drains at
 concurrency 1.
