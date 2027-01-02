@@ -2208,7 +2208,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // default otherwise (B108). Outside the error-page layer, so an error
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(trovato_kernel::middleware::scope_theme))
+        // The session cookie ends with the browser unless its member asked to
+        // be remembered: one step on each side of the session layer, with
+        // nothing between them and it (`session`, "Two lifetimes").
+        .layer(axum::middleware::from_fn(session::hand_session_outward))
         .layer(session_layer)
+        .layer(axum::middleware::from_fn(session::end_cookie_with_browser))
         // Which site this request is for: a no-op in `Default` mode (the only
         // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
         // sees). In `Host` mode an unrecognised hostname gets its bare 404

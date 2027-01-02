@@ -318,8 +318,13 @@ CSPRNG, rendered as 22 URL safe base64 characters; the kernel never constructs
 one. The cookie carries only the id and is **not** hashed at rest, because the
 store keys records by the bare id string (the audit trail does hash it).
 Cookie flags (`session.rs:34-40`): `Secure` and `HttpOnly` hardcoded true,
-`SameSite` configurable and defaulting to `Strict`, expiry `OnInactivity(24h)`,
-no explicit `Path` or `Domain`.
+`SameSite` configurable and defaulting to `Strict`, no explicit `Path` or
+`Domain`. The store's expiry is `OnInactivity(24h)`. The cookie has no `Max-Age`
+or `Expires`, so it ends when the browser closes, unless the member ticked
+"Remember me": then it has `Max-Age=86400`, renewed on use. `tower-sessions`
+puts the store's expiry on every cookie, and `end_cookie_with_browser`
+(`session.rs`), directly outside the session layer, takes it off again. It
+leaves the removal cookie of a sign out (`id=; Max-Age=0`) alone.
 
 *Invariant:* every authentication state change rotates the session id. A session
 is made in one place, `sign_in` in `routes/sign_in.rs`: its private
@@ -333,8 +338,9 @@ the passkey login all come through it. A password change, going passwordless and
 username change rotate the id of the session they are in.
 
 *Worth attention:* there is **no absolute session lifetime**, only the 24 hour
-idle timeout. "Remember me" is written to the session and read nowhere;
-`REMEMBER_ME_SESSION_EXPIRY_DAYS` is dead code.
+idle timeout. "Remember me" changes neither: it decides only whether the browser
+keeps the cookie after it is closed, and a copied cookie is worth the same with
+it or without.
 
 **Passwords.** Argon2id, v0x13, m=64 MiB, t=3, p=4, 32 byte output, per hash
 `OsRng` salt (`models/user.rs:449-467`). An empty stored hash never verifies,

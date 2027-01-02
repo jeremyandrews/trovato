@@ -956,7 +956,15 @@ impl TestApp {
             .layer(axum::middleware::from_fn(
                 trovato_kernel::middleware::scope_theme,
             ))
+            // The session cookie's lifetime, a step on each side of the
+            // session layer, as in `main.rs`.
+            .layer(axum::middleware::from_fn(
+                trovato_kernel::session::hand_session_outward,
+            ))
             .layer(session_layer)
+            .layer(axum::middleware::from_fn(
+                trovato_kernel::session::end_cookie_with_browser,
+            ))
             // Tenant resolution, outside the session layer as in `main.rs`.
             // A no-op for every test in `Default` mode; the host-mode tests
             // build their own app with `TenantResolution::Host`.

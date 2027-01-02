@@ -207,7 +207,10 @@ session. Its flags are:
 | `HttpOnly` | Always on. |
 | `Secure` | On by default. `COOKIE_SECURE=never` turns it off for a plain HTTP LAN or development site, and is refused when `SITE_URL` is `https://`. |
 | `SameSite` | `Strict` by default. `COOKIE_SAME_SITE` may relax it to `lax` or `none`. |
-| Expiry | 24 hours of inactivity. |
+| `Max-Age` | None: the cookie ends when the browser closes. With "Remember me" ticked at sign in, 24 hours, renewed on use. |
+
+The server ends a session after 24 hours of inactivity, whatever the browser
+keeps.
 
 An operator who relaxes `Secure` or `SameSite` gives up the protection that
 setting provides.

@@ -1,0 +1,1 @@
+**Behavior change:** the session cookie ends when the browser closes, so members who do not tick "Remember me" sign in again after closing it; the box, which did nothing before, now keeps them signed in for 24 hours after their last visit, as everybody was until now.
