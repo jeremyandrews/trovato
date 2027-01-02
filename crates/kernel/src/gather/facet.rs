@@ -343,8 +343,9 @@ impl GatherService {
         })
     }
 
-    /// The comments, of `item_type` when it is given, an option may come from, as SQL over the `item` row: those the comment
-    /// rule ([`crate::access::comment::step_comment`]) shows `viewer`, on a stage the caller
+    /// The comments, of `item_type` when it is given, an option may come from, as SQL over
+    /// the `item` row: those the comment rule
+    /// ([`crate::access::comment::step_comment`]) shows `viewer`, on a stage the caller
     /// has chosen. Each is on an item they may view, whichever stage and group it is in,
     /// with every comment above it there, and is published, their own, or one they
     /// moderate.
