@@ -157,7 +157,7 @@ async fn protected_gather(app: &TestApp, prefix: &str) -> Fixture {
     let pool = app.db.clone();
     let id = query.query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;

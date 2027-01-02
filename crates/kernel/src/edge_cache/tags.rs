@@ -45,6 +45,12 @@ pub fn search_tag(site: Uuid) -> String {
     format!("search:{site}")
 }
 
+/// The tag of every response of the site `site`, on a server of several: what a
+/// write that belongs to one site purges ([`super::purge_of_site`]).
+pub fn of_site_tag(site: Uuid) -> String {
+    format!("site:{site}")
+}
+
 /// The tag for the file stored at `uri`, carried by its own public answer and by
 /// each of its derivatives': the path of its address, percent encoded, so it
 /// holds no space or comma to be read as two tags.

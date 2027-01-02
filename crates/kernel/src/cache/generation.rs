@@ -236,7 +236,7 @@ impl CacheKind {
             "item" | "item_revision" | "item_translation" => CacheKind::Items,
             "item_type" | "site_item_type" => CacheKind::ContentTypes,
             "category" | "category_tag" | "category_tag_hierarchy" => CacheKind::Categories,
-            "gather_query" => CacheKind::Gather,
+            "gather_query" | "site_gather_query" => CacheKind::Gather,
             "redirect" => CacheKind::Redirects,
             "locale_string" => CacheKind::Locale,
             "menu" | "url_alias" => CacheKind::Menus,

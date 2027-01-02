@@ -90,11 +90,12 @@ async fn import_refuses_an_unknown_ranked_provider() {
         text.contains("trovato_no_such_provider") && text.contains("enable"),
         "the message names the plugin to enable: {text}"
     );
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gather_query WHERE query_id = $1")
-        .bind("ranked_unknown")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM site_gather_query WHERE query_id = $1")
+            .bind("ranked_unknown")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(stored, 0, "nothing is written");
 }
 

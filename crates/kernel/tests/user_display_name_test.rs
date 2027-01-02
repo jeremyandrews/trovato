@@ -281,7 +281,7 @@ async fn register(app: &TestApp, query: &GatherQuery) {
 }
 
 async fn unregister(app: &TestApp, query: &GatherQuery) {
-    sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+    sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
         .bind(&query.query_id)
         .execute(&app.db)
         .await

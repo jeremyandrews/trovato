@@ -865,7 +865,7 @@ fn a_blocked_account_evicts_the_listings_of_profiles_alone() {
             app.state.gather().register_query(query).await.unwrap();
             let (db, owned) = (app.db.clone(), id.clone());
             common::defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
                     .bind(owned)
                     .execute(&db)
                     .await;

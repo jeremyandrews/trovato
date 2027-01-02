@@ -326,6 +326,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/create` | `gather_admin::create_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/clone` | `gather_admin::clone_query` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/{id}/restore` | `gather_admin::restore_submit` | `gather_restore` |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |

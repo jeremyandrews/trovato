@@ -70,7 +70,7 @@ impl Fixture {
                 groups.delete_type(&t).await.ok();
             }
             for sql in [
-                "DELETE FROM gather_query WHERE query_id LIKE $1",
+                "DELETE FROM site_gather_query WHERE query_id LIKE $1",
                 "DELETE FROM group_relationship WHERE group_id IN \
                  (SELECT id FROM item WHERE type LIKE $1)",
                 "DELETE FROM group_relationship WHERE item_id IN \
@@ -686,7 +686,9 @@ async fn save(fix: &Fixture, cookies: &str, query: &GatherQuery, display: &Value
 /// holds it: `None` when the row does not say.
 async fn stored_choice(app: &TestApp, id: &str) -> Option<Value> {
     sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT display->'feed'->'full_content' FROM gather_query WHERE query_id = $1",
+        "SELECT display->'feed'->'full_content' FROM ( \
+             SELECT query_id, display FROM site_gather_query \
+             UNION ALL SELECT query_id, display FROM gather_query) q WHERE query_id = $1",
     )
     .bind(id)
     .fetch_one(&app.db)
@@ -796,7 +798,17 @@ fn the_upgrade_moves_every_feeds_validators() {
             .await;
         let (path, feed) = fix.feed("upgrade", None);
         let mut query = fix.gather("upgrade", &[&post_type], true, feed);
-        fix.register(&query).await;
+        // In the catalogue, which that release's migration writes.
+        fix.app
+            .state
+            .gather()
+            .ship_query(query.clone())
+            .await
+            .unwrap();
+        let (pool, shipped) = (fix.app.db.clone(), query.query_id.clone());
+        common::defer_cleanup(move || async move {
+            let _ = trovato_kernel::gather::store::unship(&pool, &shipped).await;
+        });
         // The row as a release before this one saved it: no `full_content`.
         sqlx::query(
             "UPDATE gather_query SET changed = $2, \

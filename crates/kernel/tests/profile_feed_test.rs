@@ -105,5 +105,54 @@ fn a_feed_of_profiles_has_the_fields_its_reader_is_shown() {
                 }
             }
         }
+        // What a reader kept of the document serves no more once who is shown a field of
+        // it changes, or a field goes, by the tag and by the date alone; until then the
+        // tag does.
+        let path = format!("/rss/{listed}.xml");
+        let ask = async |with: Option<(header::HeaderName, String)>| {
+            let mut request = Request::get(&path).header(header::HOST, &site.site.host);
+            if let Some((name, value)) = with {
+                request = request.header(name, value);
+            }
+            let feed = build_feed_router(std::slice::from_ref(&query))
+                .with_state(site.app.state.clone())
+                .layer(sessions.clone());
+            let answer = feed.oneshot(request.body(Body::empty()).unwrap());
+            let answer = site.within(answer).await.unwrap();
+            let (status, headers) = (answer.status(), answer.headers().clone());
+            let body = to_bytes(answer.into_body(), 1024 * 1024).await.unwrap();
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        };
+        let tag = |headers: &axum::http::HeaderMap| {
+            let tag = headers[header::ETAG].to_str().unwrap().to_string();
+            (header::IF_NONE_MATCH, tag)
+        };
+        let (_, kept, _) = ask(None).await;
+        assert_eq!(ask(Some(tag(&kept))).await.0, StatusCode::NOT_MODIFIED);
+        let types = site.app.state.content_types();
+        for (what, shown) in [
+            ("the town closed", vec![]),
+            ("the phone opened", vec![PHONE]),
+            ("the phone gone", vec![]),
+        ] {
+            let (_, kept, _) = ask(None).await;
+            match what {
+                "the town closed" => site.show_to("field_town", json!("private")).await,
+                "the phone opened" => site.show_to("field_phone", json!("public")).await,
+                _ => {
+                    site.within(types.delete_field("profile", "field_phone"))
+                        .await
+                }
+            }
+            .unwrap();
+            let (status, _, feed) = ask(Some(tag(&kept))).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {feed}");
+            assert_eq!(said(&feed), shown, "{what}");
+            // By the time the reader asked at last, later than any date it was given.
+            let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
+            let (status, _, feed) = ask(Some((header::IF_MODIFIED_SINCE, now.to_string()))).await;
+            assert_eq!(status, StatusCode::OK, "{what}");
+            assert_eq!(said(&feed), shown, "{what}");
+        }
     });
 }
