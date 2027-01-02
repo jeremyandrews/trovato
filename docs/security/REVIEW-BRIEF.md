@@ -618,9 +618,8 @@ permission check, at the layers that read `UserAccess.is_admin`
 user's roles. It is set on a role by an administrator only (the role form, config
 import, the CLI), and a change that would leave no active holder is refused
 (`models::role::AdminGuard`). On a site's host a network role with it grants
-nothing. BL-33 (fixed at `7ef8c15`) separated this from the permission string
-`administer site`, which had been a forgeable authority and is now an ordinary
-permission.
+nothing. It is separate from the permission string `administer site`, which is an
+ordinary permission (BL-33, fixed at `7ef8c15`).
 
 **Admin routes still gated on `is_admin`.** This is the list a reviewer should
 have, because `docs/admin-permissions.md` claims at line 160 that exactly two
@@ -808,8 +807,8 @@ cleaned-HTML property rather than escaping), `test_render_markup_rejects_unsafe_
 search snippet is safe, where the escaping step is a SQL comment in
 `search/mod.rs` asserted nowhere, so a query rewrite dropping it would be a
 stored XSS with no failing test; the `.txt` no autoescape boundary.
-`services/tile.rs`'s `custom_html_body` (B151) no longer hardcodes
-`has_full_html = true`: it now calls `FilterPipeline::for_format`, the same
+`services/tile.rs`'s `custom_html_body` (B151) calls
+`FilterPipeline::for_format`, the same
 sanitized path every other render uses, so a tile body is cleaned regardless
 of who wrote it.
 
