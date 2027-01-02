@@ -25,6 +25,6 @@ stage: a publish of a site's content from the main site by the release before fi
 of the site there any more.
 
 **Going back to the release before** needs no step. It lists the stages of every site
-together on the main site, a site's own under a generated name such as `s_0193c5d2`, and
-can publish them. New content of a site goes to that site's own default. Do not rename or
+together on the main site, a site's own under a generated name (`s_` and 32 letters and
+digits), and can publish them. New content of a site goes to that site's own default. Do not rename or
 delete those stages there.
