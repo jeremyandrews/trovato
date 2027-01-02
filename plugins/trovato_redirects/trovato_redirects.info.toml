@@ -1,5 +1,5 @@
 name = "trovato_redirects"
-description = "URL redirect management with automatic alias-change tracking"
+description = "URL redirects: the admin screens, permissions and role for the redirects the kernel stores, and serving them while enabled"
 version = "0.108.0"
 api_version = "0.108"
 dependencies = []
