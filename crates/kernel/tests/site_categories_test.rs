@@ -870,7 +870,10 @@ fn an_owner_changes_their_own_topics_and_never_the_stages() {
                 .fetch_one(&app().db)
                 .await
                 .unwrap();
-        assert_eq!(tags_on(&a, "stages").await, [label.clone()]);
+        assert_eq!(
+            tags_on(&a, "stages").await.as_slice(),
+            std::slice::from_ref(&label)
+        );
         assert!(!tags_on(&network, "stages").await.contains(&label));
     });
 }
