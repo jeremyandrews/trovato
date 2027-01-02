@@ -1,0 +1,1 @@
+A plugin's number is stored and compared as the number it sent: a prepared statement was cached by its text with the parameter types of its first run, so 5.5 sent after 5 was read as an integer's bytes with no error; now every plugin statement whose parameters are not all text names their types in its text, so calls that send different types never share a cached statement.
