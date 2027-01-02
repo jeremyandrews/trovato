@@ -2111,6 +2111,51 @@ pub struct ApiRequest {
     /// left out of the payload when empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
+    /// The code of the language this request is served in (`"it"`), as the
+    /// kernel chose it from the address, the visitor's session and the
+    /// browser's languages: the page's `<html lang>`. Never read it back out
+    /// of [`Self::path`], which carries no language prefix. For the prefix a
+    /// link takes and the site's other languages, call
+    /// [`host::request_language`](crate::host::request_language).
+    ///
+    /// Added in 0.108.0 (B525); `#[serde(default)]`, so a payload from a
+    /// kernel that does not send it deserializes with it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+/// The language of the request in progress and the site's languages, from
+/// [`host::request_language`](crate::host::request_language).
+///
+/// Added in 0.108.0 (B525). `#[non_exhaustive]`: a later release may add a
+/// field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RequestLanguage {
+    /// The code of the language the page is rendered in (`"it"`), the same as
+    /// its `<html lang>`. Outside a request (a timer, a queue worker, cron)
+    /// the site's default.
+    pub language: String,
+    /// What a local link in that language starts with: `"/it"`, or `""` for a
+    /// language served without a prefix and outside a request.
+    pub prefix: String,
+    /// The site's default language.
+    pub default: String,
+    /// The site's languages, in the order the site lists them.
+    pub languages: Vec<String>,
+}
+
+impl Default for RequestLanguage {
+    /// A site in English alone: what the kernel takes a site to be that names
+    /// no default language.
+    fn default() -> Self {
+        Self {
+            language: "en".to_string(),
+            prefix: String::new(),
+            default: "en".to_string(),
+            languages: vec!["en".to_string()],
+        }
+    }
 }
 
 impl ApiRequest {
@@ -2154,6 +2199,7 @@ impl ApiRequest {
             files: Vec::new(),
             form_values: None,
             headers: HashMap::new(),
+            language: None,
         }
     }
 

@@ -136,6 +136,12 @@
 //! - **`set(key_ptr, key_len, value_ptr, value_len) → void`**
 //!   - Silent no-op on memory or read failure
 //!
+//! - **`language(out_ptr, out_max_len) → i32`** (B525)
+//!   - `-1`: memory missing
+//!   - `-3`: output write error
+//!   - `-10`: no services available
+//!   - `≥ 0`: bytes written (JSON)
+//!
 //! ## Cache API (`trovato:cache-api/*`)
 //!
 //! - **`get(bin_ptr, bin_len, key_ptr, key_len, out_ptr, out_max_len) → i32`**

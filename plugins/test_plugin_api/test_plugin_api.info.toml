@@ -6,7 +6,7 @@ default_enabled = false
 dependencies = []
 
 [taps]
-implements = ["tap_menu", "tap_perm", "tap_page", "tap_tools", "tap_tool", "tap_admin_nav"]
+implements = ["tap_menu", "tap_perm", "tap_page", "tap_tools", "tap_tool", "tap_admin_nav", "tap_item_view", "tap_timer"]
 weight = 0
 
 # `mail` so the send_mail callback can reach the site contact address (0.101).
@@ -15,9 +15,10 @@ weight = 0
 # user's id arrives in the ApiRequest payload. `text-format` for the
 # filter_text callback (B71). `item-api` for upload_attachment, which attaches
 # the stored file to an item through `host::save_item` (B182). `crypto-api`
-# for the sign_jwt callback (B273).
+# for the sign_jwt callback (B273). `request-context` for the language of the
+# request (B525).
 [capabilities]
-host_interfaces = ["logging", "db", "mail", "text-format", "item-api", "crypto-api"]
+host_interfaces = ["logging", "db", "mail", "text-format", "item-api", "crypto-api", "request-context"]
 db_tables = ["tpa_notes"]
 raw_sql = true
 

@@ -208,6 +208,13 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/request-context")]
+unsafe extern "C" {
+    #[link_name = "language"]
+    fn __request_language(out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/text-format")]
 unsafe extern "C" {
     #[link_name = "filter-text"]
@@ -1376,6 +1383,33 @@ pub fn current_user_id() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn current_user_id() -> String {
     String::new()
+}
+
+/// The language the page being served is rendered in, the prefix a local link
+/// in it takes, and the site's languages. Needs `request-context` in
+/// `[capabilities] host_interfaces`.
+///
+/// Works in any tap. Outside a request (a timer, a queue worker, cron) there
+/// is no page, so the language is the site's default and the prefix is empty.
+/// When the kernel cannot answer, this is [`RequestLanguage::default`].
+///
+/// [`RequestLanguage::default`]: crate::types::RequestLanguage::default
+///
+/// Added in 0.108.0 (B525).
+#[cfg(target_arch = "wasm32")]
+pub fn request_language() -> crate::types::RequestLanguage {
+    let mut buf = vec![0u8; 16 * 1024];
+    let result = unsafe { __request_language(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    usize::try_from(result)
+        .ok()
+        .and_then(|len| serde_json::from_slice(buf.get(..len)?).ok())
+        .unwrap_or_default()
+}
+
+/// The request's language (stub for native testing): a site in English alone.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_language() -> crate::types::RequestLanguage {
+    crate::types::RequestLanguage::default()
 }
 
 /// Public facts about the site's users, by id: name, status, timezone,
