@@ -945,7 +945,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
         const ADDRESS: &str = "from url_alias";
         /// The statement that reads the titles of the menu's linked items in one
         /// language, when the menus are not in the cache.
-        const MENU_WORDS: &str = "select i.id, t.title, i.title from item t";
+        const MENU_WORDS: &str = "select i.id, t.title as translated, i.title, i.kind";
         common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;

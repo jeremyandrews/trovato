@@ -37,9 +37,10 @@
 //!
 //! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
 //! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
-//! item trigger as each post is written. Comments are written with the
-//! triggers that fold a comment into its post off: their text is not in the
-//! posts' search vectors.
+//! item trigger as each post is written. A comment has its search
+//! entry from the same trigger, so a search finds a post by what its comments
+//! say. The triggers that queue the post of a written comment for the static
+//! index are off.
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not
@@ -641,9 +642,9 @@ pub async fn generate(
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
     // newest posts have the most, and is a second older than the one before,
     // so a post's first comment is the last of its numbers. Written as the
-    // move of the comment table writes them: with the triggers that fold a
-    // comment's words into its post off, for these statements alone, and the
-    // counts after.
+    // move of the comment table writes them: with the triggers that queue a
+    // comment's post for the static index off, for these statements alone, and
+    // the counts after.
     if comments > 0 {
         let started = Instant::now();
         let comment_sql = format!(

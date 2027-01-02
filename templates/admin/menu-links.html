@@ -62,8 +62,10 @@
                 <td class="operations">
                     {% if row.editable %}
                     {{ list::row_action(href="/admin/structure/menus/" ~ menu.name ~ "/" ~ row.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ row.id, row_id="row-" ~ row.id) }}
+                    {% if translates %}{{ list::row_action(href="/admin/content/" ~ row.id ~ "/translate", text=t(s="Translate", ctx="row action"), id="act-translate-" ~ row.id, row_id="row-" ~ row.id) }}{% endif %}
                     {{ list::delete_link(href="/admin/structure/menus/" ~ menu.name ~ "/" ~ row.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ row.id, row_id="row-" ~ row.id) }}
                     {% else %}
+                    {% if translates %}{{ list::row_action(href="/admin/content/" ~ row.id ~ "/translate", text=t(s="Translate", ctx="row action"), id="act-translate-" ~ row.id, row_id="row-" ~ row.id) }}{% endif %}
                     <span class="operations__note">{{ t(s="Not editable here") }}</span>
                     {% endif %}
                 </td>

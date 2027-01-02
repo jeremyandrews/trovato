@@ -215,10 +215,10 @@ pub(crate) async fn of(
     .context("failed to find the item's translations")
 }
 
-/// What an undo keeps of the translations of item `original`, which is about
+/// What an undo keeps of the translations of the items `originals`, which are about
 /// to be deleted: each one's whole row, every version of it and the record of
 /// which of them a stage published. One statement.
-pub(crate) async fn keep(conn: &mut PgConnection, original: Uuid) -> Result<Vec<Value>> {
+pub(crate) async fn keep(conn: &mut PgConnection, originals: &[Uuid]) -> Result<Vec<Value>> {
     sqlx::query_scalar(
         "SELECT jsonb_build_object( \
              'row', to_jsonb(t), \
@@ -226,9 +226,9 @@ pub(crate) async fn keep(conn: &mut PgConnection, original: Uuid) -> Result<Vec<
                                     FROM item_revision r WHERE r.item_id = t.id), '[]'), \
              'published', COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.revision_id) \
                                     FROM stage_published_revision p WHERE p.item_id = t.id), '[]')) \
-         FROM item t WHERE t.kind = 8 AND t.host_id = $1 ORDER BY t.language",
+         FROM item t WHERE t.kind = 8 AND t.host_id = ANY($1) ORDER BY t.host_id, t.language",
     )
-    .bind(original)
+    .bind(originals)
     .fetch_all(conn)
     .await
     .context("failed to keep the deleted item's translations")

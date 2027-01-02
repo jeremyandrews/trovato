@@ -1306,6 +1306,8 @@ pub struct CronService {
     /// Carried here rather than read from the constant so a deployment can tune
     /// it and a test can drive it to a value it can observe.
     drain_budget: Duration,
+    /// How many comments a transaction of [`Self::drain_comment_entries`] goes through.
+    comment_entry_batch: i32,
     /// How far past a worker's CPU budget the drain waits on an in-flight job
     /// before abandoning it (`JOB_ABANDON_SLACK`).
     abandon_slack: Duration,
@@ -1366,6 +1368,7 @@ impl CronService {
             email: None,
             message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
+            comment_entry_batch: crate::search::entries::BATCH,
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
@@ -1404,6 +1407,7 @@ impl CronService {
             email: None,
             message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
+            comment_entry_batch: crate::search::entries::BATCH,
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
@@ -1427,6 +1431,12 @@ impl CronService {
     /// give the cron lock back sooner at the cost of more passes.
     pub fn set_drain_budget(&mut self, budget: Duration) {
         self.drain_budget = budget;
+    }
+
+    /// Override how many comments a transaction of [`Self::drain_comment_entries`] goes
+    /// through. A test makes it small, to see a run that ends part way.
+    pub fn set_comment_entry_batch(&mut self, comments: i32) {
+        self.comment_entry_batch = comments;
     }
 
     /// Override how long the drain waits past a worker's CPU budget before it
@@ -2369,6 +2379,22 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "search vector queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "comment_entries",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_comment_entries(),
+            )
+            .await
+            {
+                Some(Ok(count)) => {
+                    if count > 0 {
+                        tasks_run.push(format!("comment_entries: {count}"));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "search entries of comments could not be made"),
+                None => {}
+            }
         }
         // Exports nobody downloaded in time lose their parts. Not a queue
         // drain, so it runs whoever owns the drains.
@@ -3206,6 +3232,38 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Make the search entries of comments again that wait, a small batch in each
+    /// transaction (BG11 part 11). They are of two kinds: the replies to a comment that was
+    /// hidden or shown, where there are more than a write makes itself
+    /// (`comment_search_pending`), which no search finds until then; and the comments of a
+    /// type that says something else of a field (`comment_search_fields`), which a search
+    /// reads as the type says now until then. No batch begins once the drain budget is
+    /// spent: the next run goes on. How many comments it went through.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure, which leaves the rest for the next run.
+    pub async fn drain_comment_entries(&self) -> Result<i64> {
+        self.drain_comment_entries_until(&tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    /// [`Self::drain_comment_entries`], which begins no batch after `shutdown` either.
+    ///
+    /// # Errors
+    ///
+    /// As that.
+    pub async fn drain_comment_entries_until(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<i64> {
+        let until = crate::search::entries::Until {
+            deadline: std::time::Instant::now() + self.drain_budget,
+            shutdown,
+        };
+        crate::search::entries::catch_up(&self.pool, self.comment_entry_batch, &until).await
+    }
+
     /// Build the search vectors an upgrade left to do later: the native consumer
     /// arm for [`crate::services::catalogue_split::VECTORS_PLUGIN`], claimed as
     /// the comment deletes are, each job one type of the site it was queued for.
@@ -3643,6 +3701,10 @@ impl CronService {
             // And the search vectors an upgrade left to do (BG57 part S5).
             if let Err(e) = self.drain_search_vectors().await {
                 warn!(error = %e, "queue-runner search vector drain failed");
+            }
+            // And the search entries of comments that wait (BG11 part 11).
+            if let Err(e) = self.drain_comment_entries_until(&shutdown).await {
+                warn!(error = %e, "queue-runner comment entry drain failed");
             }
         }
     }

@@ -952,7 +952,7 @@ fn modified_rows(snapshot: &PublishSnapshot) -> BTreeSet<(&'static str, Uuid)> {
         })
         .filter(|(entity, id, base)| {
             live.get(&(*entity, *id))
-                .is_some_and(|r| r.version != **base)
+                .is_some_and(|r| super::undo::version_changed(&r.version, base))
         })
         .map(|(entity, id, _)| (entity, id))
         .collect()
