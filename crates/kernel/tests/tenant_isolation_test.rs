@@ -6625,11 +6625,13 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
         )
         .await
         .expect("save A's own type");
+        // Of these sites: one that another test makes now is given a copy.
         let stored: Vec<(String, Option<Uuid>)> = sqlx::query_as(
             "SELECT machine_name, tenant_id FROM group_type WHERE machine_name = ANY($1) \
-             ORDER BY machine_name",
+             AND (tenant_id IS NULL OR tenant_id = ANY($2)) ORDER BY machine_name",
         )
         .bind(vec![own.clone(), network.clone()])
+        .bind(vec![tenant_a, tenant_b])
         .fetch_all(&app.db)
         .await
         .expect("stored types");
@@ -6720,12 +6722,15 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
                 .await
                 .expect("B deletes its own"),
         );
-        let still: Vec<Option<Uuid>> =
-            sqlx::query_scalar("SELECT tenant_id FROM group_type WHERE machine_name = $1")
-                .bind(&network)
-                .fetch_all(&app.db)
-                .await
-                .expect("the types of the name");
+        let still: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT tenant_id FROM group_type WHERE machine_name = $1 \
+             AND (tenant_id IS NULL OR tenant_id = ANY($2))",
+        )
+        .bind(&network)
+        .bind(vec![tenant_a, tenant_b])
+        .fetch_all(&app.db)
+        .await
+        .expect("the types of the name");
         assert_eq!(still, [None], "B's delete took the main site's type");
 
         // Deleting the name from outside any site, where the main site has no

@@ -200,9 +200,10 @@ fn own_type(app: &'static TestApp, name: &str) {
             .await
             .ok();
         let _ = common::remove_type(&db, &name).await;
+        // A site that another test makes meanwhile has copies, which go with it.
         let left: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM item WHERE type = $1) \
-             + (SELECT COUNT(*) FROM group_type WHERE machine_name = $1) \
+             + (SELECT COUNT(*) FROM group_type WHERE machine_name = $1 AND tenant_id IS NULL) \
              + (SELECT COUNT(*) FROM item_type WHERE type = $1)",
         )
         .bind(&name)

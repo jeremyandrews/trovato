@@ -1014,7 +1014,7 @@ fn a_single_sites_group_type_screens_are_unchanged() {
         assert!(status.is_redirection(), "add: {status}");
         assert_eq!(location.as_deref(), Some(format!("{LIST}/{name}").as_str()));
         assert_eq!(
-            type_rows(app, &name).await,
+            rows_of(app, &name, Uuid::nil()).await,
             vec![(None, "Single clubs".to_string())]
         );
         assert!(
