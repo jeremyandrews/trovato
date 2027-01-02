@@ -228,6 +228,7 @@ pub fn tap_form_validate(input: Value) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // a test fails by panicking
 mod tests {
     use super::*;
 

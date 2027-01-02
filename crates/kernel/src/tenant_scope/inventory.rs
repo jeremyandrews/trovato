@@ -763,6 +763,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "pb_live_call",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "pb_live_counter",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "pb_live_signup",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "pending_file_erasure",
         kind: TableKind::Operator,
         export: ExportKey::None,

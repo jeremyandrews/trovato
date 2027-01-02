@@ -755,6 +755,14 @@ limit; nothing in the protocol changes to accommodate one call that large.
 
 See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 
+#### Page Builder
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_component` | `LiveBlockRequest` | `LiveBlockAnswer` | Draw this plugin's live blocks on one page, all of them in one call, each time it is viewed |
+
+See [Live blocks](#live-blocks).
+
 #### Item Lifecycle
 
 | Tap | Input | Output | Description |
@@ -3723,7 +3731,9 @@ A plugin can add components to the page builder (the `trovato_page_builder`
 editor and the `PageBuilder` field type) without touching the kernel. A
 component is three files in the plugin directory: a declaration, a Tera
 template, and optionally a stylesheet. No WebAssembly is involved; the kernel
-reads the files at boot.
+reads the files at boot. A component whose content must be up to date on every
+view, or that holds a form, is a [live block](#live-blocks): a declaration, and
+code in place of the template.
 
 ```
 plugins/my_site/
@@ -3785,6 +3795,8 @@ description = "A heading over two to six cards."
 template = "pb/promo-cards.html"     # optional; default pb/<kebab-case type>.html
 stylesheets = ["promo-cards.css"]    # optional; paths under the plugin's static/
 classes = ["promo-cards--two", "promo-cards--three"]  # every class a select may add
+# scripts = ["promo-cards.js"]  # optional: ES modules under the plugin's static/
+# live = true                  # optional: drawn by tap_component, not a template (see Live blocks)
 # zones = ["main"]             # optional: named areas other components drop into
 # in_editor = false            # optional: validate and render it, but do not offer it
 # page_heading = true          # optional: may be the page's one level 1 heading (the standard Hero is)
@@ -4003,6 +4015,185 @@ Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a
 dark background will take the theme's dark colour unless your rule is at least
 as specific (`.promo-cards .promo-cards__title`).
+
+### Live blocks
+
+A live block is a component your plugin's code draws each time a page is
+viewed: seats left, tonight's price, a booking form. An editor places it, moves
+it and fills in its fields like any other component. Its file says
+`live = true` and names no template:
+
+```toml
+# components/seats-left.component.toml
+type = "SeatsLeft"
+label = "Seats left"
+category = "events"
+description = "How many seats an event has left, and a form to take one."
+live = true
+stylesheets = ["seats.css"]      # optional, as on any component
+scripts = ["seats.js"]           # optional: ES modules under static/
+
+[[fields]]
+name = "event"
+type = "text"
+label = "Event code"
+required = true
+max_length = 40
+```
+
+`type`, `label`, `category`, `stylesheets`, `classes`, `in_editor` and every
+field type work as they do on a component with a template. `template`, `zones`
+and `page_heading` do not go with `live = true`, and a plugin with a live
+component must implement `tap_component`. Breaking either rule stops the server
+at boot with an error naming the file.
+
+The plugin then draws it. This is the whole plugin but for its table
+(`seats_event`, with `code` and `seats`):
+
+```rust
+use serde_json::json;
+use trovato_sdk::escape_html;
+use trovato_sdk::host::{db, execute_raw};
+use trovato_sdk::prelude::*;
+
+fn seats_left(event: &str) -> i64 {
+    db::select(&json!({
+        "table": "seats_event", "columns": ["seats"], "where": {"code": event}, "limit": 1
+    }))
+    .ok()
+    .and_then(|rows| rows.first().and_then(|row| row["seats"].as_i64()))
+    .unwrap_or(0)
+}
+
+#[plugin_tap]
+pub fn tap_component(request: LiveBlockRequest) -> LiveBlockAnswer {
+    let mut answer = LiveBlockAnswer::new();
+    for block in &request.blocks {
+        if block.component != "SeatsLeft" {
+            continue;
+        }
+        let event = block.text("event");
+        let body = format!("<p>{}: {} seats left</p>", escape_html(event), seats_left(event));
+        let form = json!({
+            "form_id": "seats_take",
+            "action": "/seats/take",
+            "elements": {
+                "name": {"type": "textfield", "title": "Your name", "required": true, "weight": 0},
+                "event": {"type": "hidden", "default_value": event},
+                "back": {"type": "hidden", "default_value": request.path},
+                "take": {"type": "submit", "value": "Take a seat", "weight": 10}
+            }
+        });
+        answer.draw(&block.key, LiveBlockOutput::html(body).with_form(form));
+    }
+    answer
+}
+
+#[plugin_tap]
+pub fn tap_menu() -> Vec<MenuRoute> {
+    vec![MenuRoute::route("POST", "/seats/take", "take").title("Take a seat")]
+}
+
+#[plugin_tap]
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
+    let event = request.form_value("event").unwrap_or_default();
+    // Take the seat only while one is left: two visitors may send at once.
+    let taken = execute_raw(
+        "UPDATE seats_event SET seats = seats - 1 WHERE code = $1 AND seats > 0",
+        &[json!(event)],
+    );
+    let said = match taken {
+        Ok(1) => StatusMessage::status("The seat is yours."),
+        _ => StatusMessage::error("No seats are left."),
+    };
+    ApiResponse::redirect(request.form_value("back").unwrap_or("/")).with_message(said)
+}
+```
+
+```toml
+# seats.info.toml, the parts that matter here
+[taps]
+implements = ["tap_component", "tap_menu", "tap_page"]
+
+[capabilities]
+host_interfaces = ["logging", "db"]
+db_tables = ["seats_event"]
+raw_sql = true
+```
+
+**The call.** The kernel calls each plugin once per page, with all the live
+blocks of that plugin on it, so read shared data once and answer every block. A
+page with no live block calls nothing. The call runs as the viewer, under the
+limits and with the host interfaces of a `tap_page` call.
+
+| `LiveBlockRequest` | |
+|---|---|
+| `path` | the page's address as asked for, language prefix included, query string not |
+| `language` | the language the page is drawn in |
+| `item_id` | the item the page shows, which the viewer may see; absent in the editor for an unsaved item, and on an account's page |
+| `user_id`, `authenticated` | the viewer, as `tap_page` receives them |
+| `blocks` | for each block its `key`, its `component`, its `fields` by name and its `variant_classes` |
+
+`fields` holds what a template would get: declared fields only, each checked
+and of its type, a field left alone absent, and `<name>_html` beside a
+`rich_text` field. Text in it is what an editor typed, so pass it through
+`escape_html`. The form values a visitor sends are that visitor's to change,
+hidden ones too, so check in `tap_page` whatever matters.
+
+**The body** is cleaned as `tap_item_view` output is: a script, an event
+handler, a `style` attribute or a hand written `<form>` does not reach the
+page, and there is no switch for raw HTML. An `<h1>` becomes an `<h2>`, because
+the page has its heading already. The kernel puts the block in an element with
+the component's classes. An `id` you write is kept, so build it from
+`block.key` when a page may hold the block twice. An empty body with no form
+takes no place on the page.
+
+**The form** has the shape `ApiResponse::form` takes, and the same rules: its
+`form_id` starts with your plugin's name and an underscore, and the kernel adds
+the token, checks required fields and calls the form taps ([Forms](#forms)).
+Two things differ. `action` is required and names one of your own `tap_page`
+`POST` routes; a form without one, or naming any other address, is refused and
+logged, and its block is hidden. And an AJAX callback, a scripted widget, an
+`on` attribute or markup the cleaner refuses does not work in one. Your route gets
+a good submission in `form_values`. One that fails comes back in its block, on
+the page it was sent from, under status 422, with the errors and what the
+visitor typed, and the rest of the page as it is now.
+
+**Never stale.** A page holding a live block is stored neither by the page
+cache nor by a CDN: it is sent as `private, no-store` to everyone. Put a live
+block on the pages that need one, not in every page's layout.
+
+**When it fails.** A plugin that traps, runs out of time or answers something
+unreadable loses all of its blocks on that page, since they share the call; a
+block with no entry in the answer, an unreadable entry or a refused form loses only
+itself. The page is served with everything else on it. A visitor sees nothing
+there, a person with `use page builder` sees the note a broken component gets,
+and the log says which plugin and component.
+
+**Limits.** A page holds at most 20 live blocks; a save past that is refused.
+
+**In the editor.** The canvas shows what your code answers, called as the
+editor, once for each batch of changed blocks. A form is drawn with its
+controls switched off, and nothing is stored for it. A component's `scripts` do
+not run on the canvas.
+
+**On a hosted network** a block is drawn only on a site that runs its plugin.
+Elsewhere the component is not offered, a page holding it shows nothing in its
+place, and your code is not called.
+
+`plugins/test_page_builder_components` declares a counter (`LiveCounter`) and a
+signup form (`LiveSignup`) this way, and
+`crates/kernel/tests/page_builder_live_blocks_test.rs` tests them.
+`plugins/trovato_display_example` has a smaller one that lists recent people.
+
+### Scripts
+
+`scripts` lists ES modules under the plugin's `static/` directory, on a live
+component or one with a template. They are checked at boot as `stylesheets` are,
+and a page links each once, and only if a component that declares it is on the
+page. The site's content security policy does not change, so a module is a file
+and never inline code. Find your elements by class rather than by `id`: the
+component may be on the page twice. The editor's canvas does not run them.
 
 ### In the editor
 

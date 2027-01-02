@@ -550,6 +550,36 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// What a live block's form may not hold is taken out of it, at every
+    /// depth, and the rest of the form stays.
+    #[test]
+    fn a_live_blocks_form_loses_what_would_run_or_send_it_elsewhere() {
+        let mut form: Form = serde_json::from_value(serde_json::json!({
+            "form_id": "p_f", "form_build_id": "b", "action": "/p/f", "method": "post",
+            "attributes": {"onsubmit": "x()", "target": "_blank", "class": "booking"},
+            "elements": {"box": {
+                "type": "container", "weight": 0,
+                "children": {"word": {
+                    "type": "textfield", "weight": 0, "title": "Word",
+                    "attributes": {
+                        "onclick": "x()", "formaction": "https://example.invalid/",
+                        "style": "position:fixed", "placeholder": "One word"
+                    }
+                }}
+            }}
+        }))
+        .unwrap();
+        let taken = clean_block_form(&mut form);
+        assert_eq!(form.attributes.unwrap()["class"], "booking");
+        let word = &form.elements["box"].children["word"];
+        assert_eq!(word.title.as_deref(), Some("Word"));
+        assert_eq!(
+            word.attributes,
+            Some(serde_json::json!({"placeholder": "One word"}))
+        );
+        assert_eq!(taken.len(), 5, "{taken:?}");
+    }
+
     #[test]
     fn the_action_method_and_submission_attributes_stay_the_kernels() {
         let kernel = login().attribute("enctype", "multipart/form-data");

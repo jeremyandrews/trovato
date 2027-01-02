@@ -2789,6 +2789,38 @@ pub(super) fn error_response(status: StatusCode, message: &str) -> Response {
 mod tests {
     use super::*;
 
+    /// The closest route is the one axum would choose, so a live block's form
+    /// cannot name another plugin's route through a shape of its own plugin's.
+    #[test]
+    fn the_closest_route_shape_is_the_one_chosen() {
+        assert_eq!(closeness("/a/b", "/a/b"), Some(vec![0, 0, 0]));
+        assert_eq!(closeness("/a/{}", "/a/b"), Some(vec![0, 0, 1]));
+        assert_eq!(closeness("/a/{*}", "/a/b/c"), Some(vec![0, 0, 2]));
+        assert_eq!(closeness("/a/{{b}}", "/a/{b}"), Some(vec![0, 0, 0]));
+        for (shape, path) in [
+            ("/a/b", "/a/b/"),
+            ("/a/b", "/a"),
+            ("/a/{}", "/a/"),
+            ("/a/{}", "/a/b/c"),
+            ("/a/{*}", "/a/"),
+            ("/a/b", "/a/c"),
+        ] {
+            assert_eq!(closeness(shape, path), None, "{shape} {path}");
+        }
+        assert!(closeness("/a/b", "/a/b") < closeness("/a/{}", "/a/b"));
+        assert!(closeness("/a/{}", "/a/b") < closeness("/a/{*}", "/a/b"));
+    }
+
+    #[test]
+    fn a_dot_segment_is_one_however_it_is_written() {
+        for dots in [".", "..", "%2e", "%2E.", ".%2e"] {
+            assert!(is_dot_segment(dots), "{dots}");
+        }
+        for plain in ["", "...", "a.", "%2f"] {
+            assert!(!is_dot_segment(plain), "{plain}");
+        }
+    }
+
     /// A themed page's title is translated for a plugin built for the API
     /// that translates titles, unless it marked the title as data; a plugin
     /// built before, which had no way to mark one, gets every title shown as

@@ -72,6 +72,7 @@ pub fn tap_component(request: LiveBlockRequest) -> LiveBlockAnswer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // a test fails by panicking
 mod tests {
     use super::*;
 

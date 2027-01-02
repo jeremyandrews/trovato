@@ -790,7 +790,7 @@ fn pages_with_live_blocks() {
         for (count, visit) in &visits {
             assert_eq!(visit.status, 200, "{}", visit.key);
             assert_eq!(
-                visit.body.matches("<h2>Perf live block").count(),
+                visit.body.matches(">Perf live block ").count(),
                 *count,
                 "{} draws every block",
                 visit.key
