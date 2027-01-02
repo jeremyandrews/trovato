@@ -621,9 +621,9 @@ same as its page: an anonymous aggregator gets what an anonymous visitor would
 see, and a gather that requires a permission answers 403 (see the table above).
 Nothing is cached on the server between viewers.
 
-**Polling.** Each response carries an `ETag` and a `Last-Modified`. The `ETag`
+**Polling.** Each response carries an `ETag`, and a feed of content a `Last-Modified`. The `ETag`
 hashes the entries' ids, `changed` timestamps, links and author names, the
-terms each entry carries, the resolved channel link, and the feed's config, so
+terms each entry carries, the names of the fields the reader is shown of each, the resolved channel link, and the feed's config, so
 it moves on any of those. `Last-Modified` is the latest of: the newest entry's
 `changed` (or `created`); the gather's own `changed`, so editing the feed's
 title, description or other config moves it too, not only the `ETag`; and,
@@ -631,7 +631,11 @@ when the channel link resolves through a `url_alias` row rather than a fixed
 path (tier 3 above), that row's own `changed`, so repointing the link moves it
 as well. A request whose `If-None-Match` (or, without one, `If-Modified-Since`)
 still matches gets `304 Not Modified` before terms are loaded or anything is
-rendered. The query itself still runs, as the viewer, because that is what
+rendered. A feed of profiles, comments or any other kind than content sends no
+`Last-Modified`, as nothing records when a field was closed to somebody: without an
+`If-None-Match` it is always answered in full. A feed of content asked by
+`If-Modified-Since` alone still answers `304` after a field was closed to its reader,
+until an entry or the gather changes; the `ETag` tells of it at once. The query itself still runs, as the viewer, because that is what
 decides what the viewer may see. An anonymous response is
 `Cache-Control: public, max-age=300`; a response to a signed-in session is
 `private, no-cache`, since it ran with that viewer's access.
