@@ -268,7 +268,8 @@ there. Both are written to the site log with the address masked
 ## Retention and personal data
 
 `mail_outbox` holds each recipient's address, the subject and the body, which
-may quote a comment or a member's name. Cron clears the bodies of finished
+may quote a comment or a member's name, and for a contact message the address
+of the visitor who wrote it. Cron clears the bodies and those addresses of finished
 messages after `MAIL_BODY_RETENTION_DAYS` (default 7) and deletes finished
 messages after `MAIL_LOG_RETENTION_DAYS` (default 90). Reset links,
 verification links and recovery codes are never stored: the worker mints them

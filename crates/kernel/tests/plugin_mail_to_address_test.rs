@@ -452,3 +452,44 @@ fn no_log_line_contains_the_address() {
         }
     });
 }
+
+/// Only `send-to-site-contacts` takes a reply address: an address mail that
+/// carries one is refused and queues nothing, and the same request without it
+/// is sent.
+#[test]
+fn an_address_mail_with_a_reply_address_is_refused() {
+    common::run_test(async {
+        let app = &granted().app;
+        BUCKET_LOCK.hold().await;
+        cleanup_outbox(app);
+        reset_plugin_bucket(app).await;
+        let address = guest();
+        let request = serde_json::json!({
+            "address": address, "subject": subject("ReplyTo"), "body": "body"
+        });
+        let mut with_reply = request.clone();
+        with_reply["reply_to"] = serde_json::json!("visitor@example.test");
+
+        for (request, code, queued) in [
+            (with_reply, Some(host_errors::ERR_MAIL_INVALID_REQUEST), 0),
+            (request, None, 1),
+        ] {
+            let query = format!(
+                "function=send-to-address&request={}",
+                urlencoding::encode(&request.to_string())
+            );
+            let (status, json) =
+                common::call_tool_as_member(app, "test_members_mail_raw", &query).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["sent"], code.is_none(), "{json}");
+            assert_eq!(json["code"], serde_json::json!(code), "{json}");
+            let rows: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM mail_outbox WHERE recipient = $1")
+                    .bind(&address)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, queued, "{request}");
+        }
+    });
+}

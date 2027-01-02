@@ -24,23 +24,22 @@
 //!
 //! # What it deliberately does not do
 //!
-//! - **It stores nothing.** A contact message is delivered, not kept. Keeping it
-//!   would mean a moderation queue, a retention policy and a data-export
-//!   obligation, and a contact form should not have opinions about any of those.
-//!   The plugin therefore owns no table and declares no `db` capability.
+//! - **It stores nothing of its own.** Keeping messages would mean a moderation
+//!   queue, a retention policy and a data-export obligation, and a contact form
+//!   should not have opinions about any of those. The plugin therefore owns no
+//!   table and declares no `db` capability. The site's mail queue holds what it
+//!   sends, until retention clears it.
 //! - **It names no recipient and sets no other header.** The `mail` interface
 //!   takes a subject, a body, attachments and one reply address, which the
 //!   kernel checks is a single mailbox and never sends to. The visitor's
-//!   address is in the body too, so the owner can still read it. When the
-//!   kernel refuses it as a reply address (an address the form's looser check
-//!   let through), the message is sent without one rather than lost.
+//!   address is in the body too. The form accepts only an address the kernel
+//!   takes as a reply address, so no message arrives that cannot be answered.
 //! - **It does not tell the visitor whether the site can send mail.** A refusal
 //!   from the host says why in the log; the visitor is told the message could not
 //!   be sent and to try again, because "SMTP is not configured on this site" is
 //!   the site owner's problem and not a stranger's business.
 
 use trovato_sdk::host;
-use trovato_sdk::host_errors;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MailAttachment, MenuRoute};
@@ -243,22 +242,14 @@ fn submit(request: &ApiRequest) -> ApiResponse {
         Vec::new()
     };
 
-    let (subject, body) = (submission.mail_subject(), submission.mail_body());
-    let sent = match host::mail_send_to_site_contacts_with_reply_to(
-        &subject,
-        &body,
+    // One call, never a second without the address: the owner could not reply
+    // to that message, and it would count twice against the mail limit.
+    match host::mail_send_to_site_contacts_with_reply_to(
+        &submission.mail_subject(),
+        &submission.mail_body(),
         &attachments,
         submission.email.trim(),
     ) {
-        // The form's check is looser than the kernel's test of one plain
-        // mailbox: an address it let through but the kernel refuses as a
-        // reply address still gets the message sent, without the header.
-        Err(host_errors::ERR_MAIL_INVALID_REQUEST) => {
-            host::mail_send_to_site_contacts(&subject, &body, &attachments)
-        }
-        other => other,
-    };
-    match sent {
         Ok(()) => ApiResponse::themed("Message sent", sent_html(&submission)),
         Err(code) => {
             // The reason goes to the log, where the site owner can see it. The
@@ -329,24 +320,34 @@ fn single_line(raw: &str) -> String {
         .join(" ")
 }
 
-/// Whether a string is shaped like an email address.
+/// Whether a string is an email address the owner can reply to: one plain
+/// mailbox, by the rule the kernel holds a reply address to.
 ///
-/// Deliberately loose: one `@`, something either side, a dot in the domain, no
-/// whitespace. A stricter test rejects addresses that work, and the real check is
-/// whether the owner can reply.
+/// No looser than the kernel, so a visitor whose address the kernel would
+/// refuse hears it beside the field, where they can correct it. ASCII only: a
+/// browser's email field already sends an international domain in its ASCII
+/// form.
 fn looks_like_email(value: &str) -> bool {
-    if value.chars().any(char::is_whitespace) || value.len() > 254 {
-        return false;
-    }
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
-    !local.is_empty()
-        && !domain.is_empty()
+    // The punctuation a mailbox name may hold unquoted, beside the dot that
+    // separates its parts (RFC 5322's `atext`).
+    let in_name = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    value.len() <= 254
+        && local.len() <= 64
+        && local
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(in_name))
         && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains("..")
+        && domain.split('.').all(label)
 }
 
 #[cfg(test)]
@@ -576,6 +577,7 @@ mod tests {
             "ada@example.test",
             "ada.lovelace+contact@sub.example.co.uk",
             "a@b.co",
+            "o'brien_ada/x=1@xn--exmple-cua.test",
         ] {
             assert!(looks_like_email(good), "must accept {good}");
         }
@@ -588,9 +590,24 @@ mod tests {
             "ada@example.",
             "ada@exa..mple.test",
             "ada lovelace@example.test",
+            // What the kernel refuses as a reply address.
+            "ada@example_domain.test",
+            "ada@-example.test",
+            "ada@exam/ple.test",
+            "ada@exämple.test",
+            "adä@example.test",
+            "ada@home@example.test",
+            "ada..lovelace@example.test",
+            ".ada@example.test",
+            "\"ada\"@example.test",
+            "ada,bob@example.test",
+            "<ada@example.test>",
         ] {
             assert!(!looks_like_email(bad), "must refuse {bad}");
         }
+        let long_name = format!("{}@example.test", "a".repeat(65));
+        let long_label = format!("ada@{}.test", "a".repeat(64));
+        assert!(!looks_like_email(&long_name) && !looks_like_email(&long_label));
     }
 
     #[test]

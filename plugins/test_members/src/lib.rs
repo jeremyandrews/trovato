@@ -14,6 +14,40 @@ const FIND_BY_NAME: &str = "test_members_find_by_name";
 const FIND_BY_NAME_PREFIX: &str = "test_members_find_by_name_prefix";
 const MAIL_USER: &str = "test_members_mail_user";
 const MAIL_ADDRESS: &str = "test_members_mail_address";
+const MAIL_RAW: &str = "test_members_mail_raw";
+
+/// The two functions below the SDK, which builds no request with the
+/// `reply_to` these refuse: a plugin built with something else can.
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/mail")]
+unsafe extern "C" {
+    #[link_name = "send-to-user"]
+    fn raw_send_to_user(req_ptr: i32, req_len: i32) -> i32;
+
+    #[link_name = "send-to-address"]
+    fn raw_send_to_address(req_ptr: i32, req_len: i32) -> i32;
+}
+
+/// Pass `request` as it is to `send-to-address`, or to `send-to-user`.
+#[cfg(target_arch = "wasm32")]
+fn mail_raw(to_address: bool, request: &str) -> i32 {
+    let (ptr, len) = (request.as_ptr() as i32, request.len() as i32);
+    // SAFETY: the pointer and length are those of a live string, which the
+    // host only reads, before the call returns.
+    unsafe {
+        if to_address {
+            raw_send_to_address(ptr, len)
+        } else {
+            raw_send_to_user(ptr, len)
+        }
+    }
+}
+
+/// Natively there is no host: accepted, like the SDK's stubs.
+#[cfg(not(target_arch = "wasm32"))]
+fn mail_raw(_to_address: bool, _request: &str) -> i32 {
+    0
+}
 
 fn object(properties: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"type": "object", "properties": properties})
@@ -83,6 +117,20 @@ pub fn tap_tools() -> Vec<ToolDeclaration> {
         .output_schema(object(
             serde_json::json!({"sent": {"type": "boolean"}, "code": any}),
         )),
+        // Pass one request, as JSON text, to `function` unchanged.
+        ToolDeclaration::write(
+            MAIL_RAW,
+            "Mail with a request of one's own",
+            "Pass a mail request to the kernel as it is.",
+            "access content",
+        )
+        .input_schema(object(serde_json::json!({
+            "function": {"type": "string", "enum": ["send-to-user", "send-to-address"]},
+            "request": {"type": "string"}
+        })))
+        .output_schema(object(
+            serde_json::json!({"sent": {"type": "boolean"}, "code": any}),
+        )),
     ]
 }
 
@@ -140,6 +188,18 @@ pub fn tap_tool(request: ToolRequest) -> ToolResponse {
                 ) {
                     Ok(()) => serde_json::json!({ "sent": true }),
                     Err(code) => serde_json::json!({ "sent": false, "code": code }),
+                },
+            )
+        }
+        MAIL_RAW => {
+            let function = field("function");
+            if request.mode == ToolMode::Describe {
+                return ToolResponse::described(format!("Would call {function}."));
+            }
+            ToolResponse::output(
+                match mail_raw(function == "send-to-address", &field("request")) {
+                    code if code < 0 => serde_json::json!({ "sent": false, "code": code }),
+                    _ => serde_json::json!({ "sent": true }),
                 },
             )
         }

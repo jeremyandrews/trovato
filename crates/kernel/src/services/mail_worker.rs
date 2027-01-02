@@ -816,13 +816,15 @@ impl MailWorker {
             message_id: crate::services::email::message_id(&self.from_email, row.id),
             from_name: sender.from_name,
             from_address: self.from_email.clone(),
-            // The message's own reply address (a contact form's visitor) over
-            // the site's; either is left out when it is the recipient.
-            reply_to: row
-                .reply_to
-                .clone()
-                .or(sender.reply_to)
-                .filter(|r| !r.eq_ignore_ascii_case(&row.recipient)),
+            // The message's own reply address (a contact form's visitor) is
+            // kept even when it is the recipient: without the header a reply
+            // would go to the From address. The site's own is a default, left
+            // out when it is the recipient.
+            reply_to: row.reply_to.clone().or_else(|| {
+                sender
+                    .reply_to
+                    .filter(|r| !r.eq_ignore_ascii_case(&row.recipient))
+            }),
             to: row.recipient.clone(),
             subject: row.subject.clone(),
             text,

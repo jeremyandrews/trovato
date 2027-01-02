@@ -373,6 +373,27 @@ fn a_reply_address_becomes_the_reply_to() {
     });
 }
 
+/// A reply address the plugin passes is kept when it is the recipient's own:
+/// the message is sent from a transport address nobody reads, so without the
+/// header a reply would go there.
+#[test]
+fn a_reply_address_that_is_the_recipient_is_kept() {
+    common::run_test(async {
+        let (status, json, messages) =
+            send_with_reply_to("ReplyToRecipient", Some(SITE_CONTACT)).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sent"], true, "{json}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(
+            reply_to(&messages[0]).as_deref(),
+            Some(SITE_CONTACT),
+            "{}",
+            messages[0].data
+        );
+    });
+}
+
 /// A reply address that is not one plain mailbox, or carries a control
 /// character, refuses the call: nothing is queued.
 #[test]

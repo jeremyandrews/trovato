@@ -14,7 +14,7 @@ sites' contact mail. To see which sites have an address of their own:
 ```sql
 SELECT t.machine_name, c.value FROM site_config c
 JOIN tenant t ON t.id = c.tenant_id
-WHERE c.key = 'site_mail' AND c.tenant_id <> '00000000-0000-0000-0000-000000000000';
+WHERE c.key = 'site_mail' AND c.tenant_id <> '0193a5a0-0001-7000-8000-000000000001';
 ```
 
 A contact message now also carries the visitor's address as its Reply-To.

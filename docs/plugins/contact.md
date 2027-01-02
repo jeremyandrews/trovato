@@ -28,13 +28,18 @@ Each message is sent with the subject `[contact]` and the visitor's subject (or
 "message from" and their name), and a body that starts with their name and
 address. If the visitor ticks **Attach a copy of my message as a file**, the
 message is also attached as `message.txt`. The visitor's address is the
-message's Reply-To, so pressing Reply writes to them. An address the site's mail
-cannot use as a Reply-To (one with a non ASCII domain, say) is still accepted
-by the form: that message has no Reply-To, and the address is in the body.
+message's Reply-To, so pressing Reply writes to them. The form refuses an
+address that cannot be one (two addresses, or letters outside ASCII, say) and
+asks the visitor to correct it.
 
-Messages are delivered, never stored. The plugin may send 100 messages an hour
-by default; the operator changes that with `TROVATO_RATE_LIMIT_MAIL` or the
-`rate_limit.mail` site setting.
+The plugin keeps no copy of its own and there is no list of messages to read.
+The site's mail queue holds each message until it is sent and then its text, its
+attachment and the visitor's address for 7 more days, which the operator changes
+with `MAIL_BODY_RETENTION_DAYS`
+([Retention and personal data](../deployment/mail.md#retention-and-personal-data)).
+
+The plugin may send 100 messages an hour by default; the operator changes that
+with `TROVATO_RATE_LIMIT_MAIL` or the `rate_limit.mail` site setting.
 
 ## Permissions
 

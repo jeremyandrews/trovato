@@ -1034,6 +1034,80 @@ fn a_reply_to_a_contact_message_goes_to_the_visitor() {
     });
 }
 
+/// A submission from `email`, as [`submission`] writes one.
+fn submission_from(form: &Loaded, email: &str, subject: &str) -> String {
+    submission(&form.token, &form.build_id, subject, false)
+        .replace("ada%40example.test", &urlencoding::encode(email))
+}
+
+/// The form takes only an address the kernel takes as a reply address: any
+/// other is refused beside its field, so no message arrives that the owner
+/// cannot answer. Nothing is queued, and nothing of the plugin's mail bucket
+/// is spent.
+#[test]
+fn an_address_the_owner_could_not_reply_to_is_refused_on_the_form() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = fixture();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+
+        let subject = unique("NoReplyPossible");
+        for bad in [
+            "ada@example_domain.test",
+            "ada@exämple.test",
+            "ada,bob@example.test",
+        ] {
+            let form = get_form(&fixture.app).await;
+            let body = submission_from(&form, bad, &subject);
+            let (status, html) = post_form(&fixture.app, &form.cookies, body).await;
+
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {html}");
+            assert!(
+                html.contains("That email address does not look right."),
+                "{bad}: {html}"
+            );
+        }
+        assert!(messages_for(&fixture.sink, &subject).is_empty());
+        let spent = fixture
+            .app
+            .state
+            .rate_limiter()
+            .get_count("mail", &format!("plugin:{PLUGIN}"))
+            .await
+            .unwrap();
+        assert_eq!(spent, 0, "a refused address must spend none of the bucket");
+    });
+}
+
+/// An unusual address the form takes reaches the owner as the `Reply-To`:
+/// what the form accepts, the kernel accepts.
+#[test]
+fn an_unusual_address_the_form_takes_is_the_reply_to() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = fixture();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+
+        let subject = unique("UnusualReplyTo");
+        let address = "o'brien_ada/x=1@xn--exmple-cua.test";
+        let form = get_form(&fixture.app).await;
+        let body = submission_from(&form, address, &subject);
+        let (status, html) = post_form(&fixture.app, &form.cookies, body).await;
+
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let messages = messages_for(&fixture.sink, &subject);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(
+            reply_to(&messages[0]).as_deref(),
+            Some(address),
+            "{}",
+            messages[0].data
+        );
+    });
+}
+
 /// The settings registration reads, which are the network's: every test that
 /// changes them takes this turn, as `registration_mode_test` does.
 static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");

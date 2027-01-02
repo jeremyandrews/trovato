@@ -17,7 +17,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common::smtp_sink::{Envelope, SmtpSink};
 use sqlx::PgPool;
@@ -49,30 +49,29 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// `test_queue_worker`. [`SERIAL`] is the in-process half.
 static TURN: common::SiteLock = common::SiteLock::new("plugin:test_queue_worker");
 
-static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime")
-});
+/// The turn of every test that writes the network's `site_mail`, shared with
+/// `contact_form_test` and `plugin_mail_test`. Taken after [`TURN`].
+static SITE_MAIL: common::SiteLock = common::SiteLock::new("site_mail");
 
+/// Run `body` in [`TURN`], with what it registers with
+/// `common::defer_cleanup` run before the turn ends, whether it passes or not.
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    // Started outside `block_on`: starting it is itself a `block_on`.
+    // Started outside `run_test`: starting it is itself a `block_on`.
     sink();
-    // No `TestApp` here installs it, and a reqwest client needs it: alone,
-    // the target panicked "No provider set".
-    trovato_kernel::tls::install_crypto_provider();
-    RT.block_on(TURN.hold_while(body));
+    common::run_test(async {
+        TURN.hold().await;
+        body.await;
+    });
 }
 
 static FIXTURE_DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
 
-/// One sink for the binary, accepting on the binary's runtime.
+/// One sink for the binary, accepting on the shared runtime.
 static SINK: OnceLock<SmtpSink> = OnceLock::new();
 
 fn sink() -> &'static SmtpSink {
-    SINK.get_or_init(|| RT.block_on(SmtpSink::start()))
+    SINK.get_or_init(|| common::shared_runtime_handle().block_on(SmtpSink::start()))
 }
 
 fn plugins_dir() -> PathBuf {
@@ -183,11 +182,33 @@ fn messages_for(subject: &str) -> Vec<Envelope> {
         .collect()
 }
 
-/// Point `site_mail` at the test contact, returning what it was.
-async fn set_contact(pool: &PgPool) -> String {
-    let previous = SiteConfig::site_mail(pool).await.unwrap_or_default();
+/// Start with the fixture's queue and mail bucket empty, and leave them so
+/// when the test ends.
+async fn empty_queue_and_bucket(pool: &PgPool, limiter: &Arc<RateLimiter>) {
+    limiter.reset("mail", &bucket_identifier()).await.unwrap();
+    clean_queue(pool).await;
+    let (pool, limiter) = (pool.clone(), Arc::clone(limiter));
+    common::defer_cleanup(move || async move {
+        limiter.reset("mail", &bucket_identifier()).await.unwrap();
+        clean_queue(&pool).await;
+    });
+}
+
+/// Point the network's `site_mail` at the test contact, in a turn of its own,
+/// until the test ends; then it is what it was, or absent if it was absent.
+async fn set_contact(pool: &PgPool) {
+    SITE_MAIL.hold().await;
+    let previous = SiteConfig::get(pool, "site_mail").await.unwrap();
+    let db = pool.clone();
+    common::defer_cleanup(move || async move {
+        match previous {
+            Some(value) => SiteConfig::set(&db, "site_mail", value).await.unwrap(),
+            None => {
+                SiteConfig::delete(&db, "site_mail").await.unwrap();
+            }
+        }
+    });
     SiteConfig::set_site_mail(pool, SITE_CONTACT).await.unwrap();
-    previous
 }
 
 /// A queue worker's `send-to-site-contacts` is delivered, and counted against
@@ -197,9 +218,8 @@ fn a_queue_worker_sends_mail_and_spends_the_bucket() {
     serial(async {
         let pool = fresh_pool().await;
         let (cron, limiter, email) = cron(pool.clone());
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
-        let previous = set_contact(&pool).await;
+        empty_queue_and_bucket(&pool, &limiter).await;
+        set_contact(&pool).await;
         let before = messages_for("queue worker mail").len();
 
         // The fixture traps unless the host answers 0, so a surviving row is
@@ -226,9 +246,6 @@ fn a_queue_worker_sends_mail_and_spends_the_bucket() {
             .get_count("mail", &bucket_identifier())
             .await
             .unwrap();
-        SiteConfig::set_site_mail(&pool, &previous).await.ok();
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
 
         assert_eq!(
             left, 0,
@@ -255,9 +272,8 @@ fn tap_cron_sends_mail_and_spends_the_bucket() {
     serial(async {
         let pool = fresh_pool().await;
         let (cron, limiter, email) = cron(pool.clone());
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
-        let previous = set_contact(&pool).await;
+        empty_queue_and_bucket(&pool, &limiter).await;
+        set_contact(&pool).await;
         let before = messages_for("cron tap mail").len();
 
         // `run` takes the shared cron lock; another binary's cycle may hold it
@@ -277,9 +293,6 @@ fn tap_cron_sends_mail_and_spends_the_bucket() {
             .get_count("mail", &bucket_identifier())
             .await
             .unwrap();
-        SiteConfig::set_site_mail(&pool, &previous).await.ok();
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
 
         assert!(ran, "the cron cycle never acquired its lock");
         assert_eq!(
@@ -299,19 +312,28 @@ fn tap_cron_sends_mail_and_spends_the_bucket() {
 
 /// A queue job that belongs to a hosted site runs on that site, so the
 /// worker's `send-to-site-contacts` reaches the site's own address and not the
-/// network's.
+/// network's. The network's address is left as it is: what the site's job
+/// queued is read from the site's own outbox rows.
 #[test]
 fn a_site_jobs_mail_reaches_the_sites_own_address() {
     serial(async {
         let pool = fresh_pool().await;
         let (cron, limiter, email) = cron(pool.clone());
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
-        let previous = set_contact(&pool).await;
+        empty_queue_and_bucket(&pool, &limiter).await;
 
         // A site of this test's own, with an address of its own.
         let site = uuid::Uuid::now_v7();
         let site_mail = format!("owner-{}@site-job.example.test", site.simple());
+        let db = pool.clone();
+        common::defer_cleanup(move || async move {
+            // The site's outbox rows go with it (`ON DELETE CASCADE`).
+            for sql in [
+                "DELETE FROM site_config WHERE tenant_id = $1",
+                "DELETE FROM tenant WHERE id = $1",
+            ] {
+                sqlx::query(sql).bind(site).execute(&db).await.unwrap();
+            }
+        });
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
             .bind(site)
             .bind(format!("dv4-{}", site.simple()))
@@ -321,13 +343,6 @@ fn a_site_jobs_mail_reaches_the_sites_own_address() {
         SiteConfig::set_for_tenant(&pool, "site_mail", serde_json::json!(site_mail), site)
             .await
             .unwrap();
-        let to = |address: &str| {
-            messages_for("queue worker mail")
-                .into_iter()
-                .filter(|m| m.recipients == vec![address.to_string()])
-                .count()
-        };
-        let (site_before, network_before) = (to(&site_mail), to(SITE_CONTACT));
 
         sqlx::query(
             r#"
@@ -344,44 +359,36 @@ fn a_site_jobs_mail_reaches_the_sites_own_address() {
         .await
         .unwrap();
         cron.drain_plugin_queues().await.unwrap();
+
+        assert_eq!(
+            remaining(&pool).await,
+            0,
+            "the worker was refused; a surviving row is its assertion having trapped"
+        );
+        let queued_to: Vec<String> =
+            sqlx::query_scalar("SELECT recipient FROM mail_outbox WHERE tenant_id = $1")
+                .bind(site)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            queued_to,
+            vec![site_mail.clone()],
+            "the site's job must mail the site's own address and no other"
+        );
+
         MailWorker::new(
             &email,
             Lane::Any,
-            DrainScope::Recipients(vec![site_mail.clone(), SITE_CONTACT.to_string()]),
+            DrainScope::Recipients(vec![site_mail.clone()]),
         )
         .drain()
         .await
         .expect("drain the outbox");
-
-        let left = remaining(&pool).await;
-        let (site_after, network_after) = (to(&site_mail), to(SITE_CONTACT));
-        SiteConfig::set_site_mail(&pool, &previous).await.ok();
-        limiter.reset("mail", &bucket_identifier()).await.unwrap();
-        clean_queue(&pool).await;
-        // The site's outbox rows go with it (`ON DELETE CASCADE`).
-        sqlx::query("DELETE FROM site_config WHERE tenant_id = $1")
-            .bind(site)
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM tenant WHERE id = $1")
-            .bind(site)
-            .execute(&pool)
-            .await
-            .ok();
-
-        assert_eq!(
-            left, 0,
-            "the worker was refused; a surviving row is its assertion having trapped"
-        );
-        assert_eq!(
-            site_after,
-            site_before + 1,
-            "the site's job must mail the site's own address"
-        );
-        assert_eq!(
-            network_after, network_before,
-            "the site's job must not mail the network's address"
-        );
+        let delivered = messages_for("queue worker mail")
+            .into_iter()
+            .filter(|m| m.recipients == vec![site_mail.clone()])
+            .count();
+        assert_eq!(delivered, 1, "the site's address must receive it");
     });
 }
