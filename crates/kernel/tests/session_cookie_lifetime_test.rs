@@ -42,7 +42,8 @@ fn plain_http_app() -> &'static TestApp {
             handle.block_on(CONTACT_STATUS.hold_while(
                 common::plugin_turns::in_plugin_status_turns_put_back(
                     &[CONTACT],
-                    build_plain_http_app(),
+                    // On the heap: it is too large for this thread's 2 MiB stack.
+                    Box::pin(build_plain_http_app()),
                 ),
             ))
         })
