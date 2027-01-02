@@ -1200,7 +1200,6 @@ fn the_upgrade_gives_way_to_a_save_under_way() {
         });
         // The others have moved, so the upgrade is at the one that is held.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE stage_id = $1")
                 .bind(curated)
@@ -1211,10 +1210,6 @@ fn the_upgrade_gives_way_to_a_save_under_way() {
             if left == 1 {
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the upgrade waits for one item with every other"
-            );
             assert!(
                 std::time::Instant::now() < deadline,
                 "the upgrade waits for one item with every other"

@@ -276,8 +276,9 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/migrations/20270103032937_site_stages.sql",
-                2,
-                "the category of the stages of a site that has none yet, by its tenant id",
+                4,
+                "the category of the stages of a site that has none yet, by its tenant id: for the \
+                 copies, and for one made while the upgrade runs",
             ),
         ],
     },
@@ -286,7 +287,7 @@ const KINDS: &[Kind] = &[
         instead: "Live is every site's, and every other stage is one site's. In Rust use `Stage`: \
                   `list_all`, `find_by_id` and `default_of_site` answer for the request's site; \
                   in SQL ask `default_stage_of(site)` where its new content lands.",
-        since: "20270103035112",
+        since: "20270103035213",
         allowed: &[
             (
                 "crates/kernel/src/models/stage.rs",
@@ -315,8 +316,9 @@ const KINDS: &[Kind] = &[
             ),
             (
                 "crates/kernel/src/config_storage/yaml.rs",
-                1,
-                "the stages of the one site imported into, by its tenant id",
+                2,
+                "the stages of the one site imported into, by its tenant id, and the copies the site of \
+                 a stored row has",
             ),
             (
                 "crates/kernel/src/stage/review.rs",
