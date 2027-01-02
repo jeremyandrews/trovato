@@ -1323,6 +1323,13 @@ fn a_removed_site_gets_no_redirect_of_its_gathers() {
             .execute(&mut *removal)
             .await
             .unwrap();
+        // What a reading of a test beside this one wrote before, gone at once: a
+        // redirect that is still to be seen is not written again.
+        sqlx::query("DELETE FROM redirect WHERE tenant_id = $1")
+            .bind(site)
+            .execute(&app().db)
+            .await
+            .unwrap();
         let remover: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *removal)
             .await
@@ -1345,11 +1352,6 @@ fn a_removed_site_gets_no_redirect_of_its_gathers() {
             assert!(std::time::Instant::now() < deadline, "the reading hangs");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        sqlx::query("DELETE FROM redirect WHERE tenant_id = $1")
-            .bind(site)
-            .execute(&mut *removal)
-            .await
-            .unwrap();
         removal.commit().await.unwrap();
         reading.await.unwrap().unwrap();
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM redirect WHERE tenant_id = $1")
