@@ -8,6 +8,8 @@
 name: trovato-hosted
 
 x-kernel: &kernel
+  # An image that runs as user 10001 (docs/deployment/container-user.md) needs the
+  # uploads volume handed over once: README.md, Upgrade. A new volume does not.
   # nightly-a050b15 (kernel a050b1509906d0c24dfd52ec91cb34b09806c72f), index digest.
   image: ghcr.io/jeremyandrews/trovato@sha256:dd657f727f0211b0e116d75928a309327813dd4eaa0be827ce84cb04da45e0c6
   restart: unless-stopped

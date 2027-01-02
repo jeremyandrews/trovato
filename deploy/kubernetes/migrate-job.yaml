@@ -33,6 +33,12 @@ spec:
         app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never
+      # The servers' user and group (deployment.yaml).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: migrate
           image: ghcr.io/jeremyandrews/trovato:0.107.0

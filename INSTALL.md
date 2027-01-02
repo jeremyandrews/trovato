@@ -12,7 +12,13 @@ docker compose exec dev bash
 # Full Rust toolchain available inside the container
 ```
 
-See [Docker Development Guide](docs/docker-development.md) for details.
+To try the newest release without building anything, run `docker compose --profile full up` and
+open http://localhost:3001. `TROVATO_TAG=nightly` in `.env` runs the newest build of `main` instead.
+In both, PostgreSQL and Redis are published on this machine only, until `POSTGRES_BIND` or
+`REDIS_BIND` in `.env` [opens one](docs/docker-development.md#opening-a-database-port).
+
+See [Docker Development Guide](docs/docker-development.md) for details. The published image runs as
+user 10001, not as root: [what it may write, and how to hand it a volume](docs/deployment/container-user.md).
 
 ## Prerequisites
 
@@ -83,7 +89,7 @@ administrator is not asked for a second factor, and every admin page says so.
 | `RUST_LOG` | `info,sqlx=warn` | Log filter, in `RUST_LOG` format; `info,tower_http=debug,sqlx=warn` also logs every request at DEBUG |
 | `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`. List the directory of the plugins that ship with Trovato first: a plugin whose name starts with `trovato_` or `test_` loads from the first directory only, and a name held by two directories loads from neither, unless `PLUGIN_OVERRIDES` lists it. |
 | `PLUGIN_OVERRIDES` | *(empty: none)* | Plugin names, comma separated, that a directory other than the first of `PLUGINS_DIR` may provide. A listed `trovato_` or `test_` name loads from there, and of two directories holding a listed name the later one wins. It never allows a name the kernel uses for itself. See [plugin names](docs/plugin-development.md#plugin-names). |
-| `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
+| `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. Where the directory belongs to another user, it prints the `chown` to run. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
 | `UPLOAD_MAX_FILE_SIZE` | `10MiB` | The largest upload this process accepts, in bytes or with a `KiB`, `MiB` or `GiB` suffix (`25MiB`). Administrators can set lower limits, site wide, per file type group and per role, on `/admin/config/media`, never higher ones. A value above `1GiB`, or one that is not a size, refuses to start. **An upload is held in memory** (the request body, then the file, which can be copied once more to strip image metadata), so the number of uploads that can run at once times this value must fit in the memory you give the process; raise it only as far as that allows. |
 | `FILE_STORAGE` | `local` | Where uploads are kept: `local` (the `UPLOADS_DIR` directory) or `s3` (an S3 compatible bucket, below). Any other value refuses to start. |

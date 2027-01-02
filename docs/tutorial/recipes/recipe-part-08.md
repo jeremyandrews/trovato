@@ -43,6 +43,9 @@ If you set `SMTP_*` variables in Part 6, add them to `../ritrovo.env`, one `NAME
 ```bash
 docker rm -f ritrovo-kernel
 
+docker run --rm -v ritrovo-index:/index -v ritrovo-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
+
 docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   --env-file ../ritrovo.env \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
@@ -213,6 +216,9 @@ docker exec -i ritrovo-restore-postgres \
 
 docker run --rm -i -v ritrovo-restore-uploads:/dst alpine \
   tar -C /dst -xzf - < ../ritrovo-uploads.tgz
+
+docker run --rm -v ritrovo-restore-index:/index -v ritrovo-restore-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
 ```
 
 **Verify:** `pg_isready` says `accepting connections` twice, two seconds apart, before the restore.
