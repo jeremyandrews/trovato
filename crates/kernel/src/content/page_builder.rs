@@ -2677,4 +2677,230 @@ limit = 3
             path.display()
         );
     }
+
+    // =========================================================================
+    // BG194: the kernel's drawn markup is kept out of the page builder's
+    // cleaning, and nothing else is.
+    // =========================================================================
+
+    const DRAWN: &str = r#"
+type = "Drawn"
+label = "Drawn"
+category = "content"
+template = "pb/drawn.html"
+zones = ["inner"]
+
+[[fields]]
+name = "listing"
+type = "reference"
+target = "gather"
+limit = 3
+
+[[fields]]
+name = "story"
+type = "reference"
+target = "item"
+
+[[fields]]
+name = "note"
+type = "text"
+"#;
+
+    /// What the kernel drew for the gather: a behaviour, its data, a button
+    /// and ids that name each other.
+    const LISTING_HTML: &str = r##"<div class="spread" id="rows-ref-3"><div class="map-list" data-map-list=""><div class="map" data-behaviour="map" role="region" aria-label="Map" hidden=""></div><ol data-rows-list=""><li data-map-card="" data-lat="45.1" data-lon="9.2"><button type="button" class="map-list__show" data-map-show="" hidden="" aria-controls="rows-ref-3">Show on map</button><a href="#rows-ref-3">Top</a></li></ol></div></div>"##;
+
+    /// What the kernel drew for the item: a lens whose picture opens in the
+    /// photo viewer.
+    const CARD_HTML: &str = r#"<article class="lens lens--card"><a href="/files/p.png" data-behaviour="lightbox" data-label-close="Close"><img src="/files/p.png" alt="P"></a></article>"#;
+
+    const STORY: &str = "0190a000-0000-7000-8000-0000000000aa";
+
+    /// A registry with the `Drawn` component, the standard engine with its
+    /// template `template`, and its two references resolved.
+    fn drawn_fixture(template: &str) -> (ComponentRegistry, tera::Tera, ResolvedReferences) {
+        let dir = std::env::temp_dir().join(format!("trovato-pb-drawn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::write(dir.join("components/drawn.component.toml"), DRAWN).unwrap();
+        let registry = ComponentRegistry::load(&[
+            crate::content::page_builder_components::PluginComponentSource {
+                name: "site".into(),
+                dir: dir.clone(),
+            },
+        ])
+        .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        let mut tera = engine().tera().clone();
+        tera.add_raw_template("pb/drawn.html", template).unwrap();
+        let page = drawn_page(json!({}));
+        let mut resolved = ResolvedReferences::default();
+        for key in collect_references(&page, &registry) {
+            let value = match key.target {
+                ReferenceTarget::Gather => {
+                    json!({ "label": "Places", "rows": [], "html": LISTING_HTML })
+                }
+                ReferenceTarget::Item => {
+                    json!({ "title": "P", "url": "/p", "rendered": CARD_HTML })
+                }
+            };
+            resolved.insert(&key, value);
+        }
+        (registry, tera, resolved)
+    }
+
+    /// A page of one `Drawn` component naming both references, `zones` its
+    /// zones.
+    fn drawn_page(zones: serde_json::Value) -> PuckPage {
+        serde_json::from_value(json!({ "content": [
+            { "type": "Drawn", "props": { "listing": "places", "story": STORY,
+                                          "note": "a note" },
+              "zones": zones }
+        ] }))
+        .unwrap()
+    }
+
+    fn draw(
+        page: &PuckPage,
+        fixture: &(ComponentRegistry, tera::Tera, ResolvedReferences),
+    ) -> String {
+        render_puck_page(page, &fixture.1, &fixture.0, &fixture.2, false)
+            .unwrap()
+            .html
+    }
+
+    /// [`LISTING_HTML`] with its ids given `prefix`, as a page builder page
+    /// names them.
+    fn listing_with_prefix(prefix: &str) -> String {
+        LISTING_HTML
+            .replace("id=\"rows-ref-3\"", &format!("id=\"{prefix}rows-ref-3\""))
+            .replace(
+                "aria-controls=\"rows-ref-3\"",
+                &format!("aria-controls=\"{prefix}rows-ref-3\""),
+            )
+            .replace(
+                "href=\"#rows-ref-3\"",
+                &format!("href=\"#{prefix}rows-ref-3\""),
+            )
+    }
+
+    #[test]
+    fn a_drawn_listing_and_card_reach_the_page_as_drawn() {
+        let fixture = drawn_fixture(
+            r#"<div class="pb-drawn"><div class="pb-drawn__listing">{{ listing.html | safe }}</div>
+<div class="pb-drawn__card">
+  {{ story.rendered | safe }}
+</div></div>"#,
+        );
+        let html = draw(&drawn_page(json!({})), &fixture);
+        assert!(html.contains(&listing_with_prefix("pb-")), "{html}");
+        assert!(html.contains(CARD_HTML), "{html}");
+        assert!(!html.contains('\u{E001}'), "{html}");
+    }
+
+    #[test]
+    fn a_drawn_listing_in_a_zone_reaches_the_page_as_drawn() {
+        let fixture = drawn_fixture(
+            r#"<section class="pb-drawn">{% if zones %}{% for key, children in zones %}<div class="pb-drawn__zone">{% for child in children %}{{ child | safe }}{% endfor %}</div>{% endfor %}{% endif %}<div>{{ listing.html | safe }}</div></section>"#,
+        );
+        let inner = json!({ "type": "Drawn", "props": { "listing": "places", "story": STORY } });
+        let deeper = json!({ "type": "Drawn", "props": { "listing": "places" },
+                             "zones": { "inner": [inner.clone()] } });
+        let html = draw(&drawn_page(json!({ "inner": [inner, deeper] })), &fixture);
+        // The outer component's, its two children's and the grandchild's.
+        assert_eq!(html.matches("data-behaviour=\"map\"").count(), 4, "{html}");
+        assert!(html.contains(&listing_with_prefix("pb-")), "{html}");
+        // One listing drawn four times: every id given once, and each
+        // control still names its own list.
+        let ids: Vec<&str> = html
+            .match_indices(" id=\"")
+            .map(|(at, _)| {
+                let from = at + 5;
+                &html[from..from + html[from..].find('"').unwrap()]
+            })
+            .collect();
+        let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+        assert_eq!(ids.len(), 4, "{html}");
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+        for id in &ids {
+            assert!(
+                html.contains(&format!("aria-controls=\"{id}\"")),
+                "{id}: {html}"
+            );
+            assert!(html.contains(&format!("href=\"#{id}\"")), "{id}: {html}");
+        }
+    }
+
+    /// A plugin's template that writes markup of its own, or puts the
+    /// marker anywhere but as content of its own, gets nothing for it.
+    #[test]
+    fn a_template_cannot_use_the_marker_or_write_what_the_cleaning_removes() {
+        let fixture = drawn_fixture(
+            r#"<div class="pb-drawn" title="{{ listing.html }}">t</div>
+<p lang="{{ listing.html }}">l</p>
+<a href="/{{ listing.html }}">h</a>
+<!-- {{ listing.html | safe }} -->
+<iframe src="https://www.youtube-nocookie.com/embed/x" title="v">{{ listing.html | safe }}</iframe>
+<p>before {{ listing.html | safe }} after</p>
+<p>{{ listing.html | truncate(length=5) }}</p>
+<{{ listing.html }}>
+<script>{{ listing.html | safe }}</script>
+<textarea>x {{ story.rendered | safe }}</textarea>
+<a href="/o" onclick="go()">o</a><div data-behaviour="map" data-lat="1"><button type="button">b</button></div>
+<p>{{ note }}</p>"#,
+        );
+        let mut page = drawn_page(json!({}));
+        page.content[0].props["note"] =
+            json!("\u{E001}00000000000000000000000000000000-0\u{E001} \u{E001}forged\u{E001}");
+        let html = draw(&page, &fixture);
+        assert!(!html.contains("data-behaviour"), "{html}");
+        assert!(!html.contains("data-map-show"), "{html}");
+        assert!(!html.contains("data-lat"), "{html}");
+        assert!(!html.contains("<button"), "{html}");
+        assert!(!html.contains("onclick"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("lens--card"), "{html}");
+        assert!(!html.contains('\u{E001}'), "{html}");
+        assert!(
+            html.contains("forged"),
+            "a forged marker's text stays text: {html}"
+        );
+    }
+
+    /// What an editor types is cleaned as before, whether or not a listing
+    /// is drawn beside it.
+    #[test]
+    fn what_an_editor_types_is_cleaned_beside_a_drawn_listing() {
+        let fixture = drawn_fixture(
+            r#"<div class="pb-drawn"><p>{{ note | safe }}</p><div>{{ listing.html | safe }}</div></div>"#,
+        );
+        let mut page = drawn_page(json!({}));
+        page.content[0].props["note"] = json!(
+            "<script>x()</script><a onclick=\"go()\">a</a><div data-behaviour=\"map\">m</div><button>b</button>"
+        );
+        let html = draw(&page, &fixture);
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("onclick"), "{html}");
+        assert_eq!(
+            html.matches("data-behaviour").count(),
+            1,
+            "the listing's own: {html}"
+        );
+        assert_eq!(
+            html.matches("<button").count(),
+            1,
+            "the listing's own: {html}"
+        );
+    }
+
+    /// A reference the viewer may not see leaves neither its drawing nor a
+    /// marker.
+    #[test]
+    fn an_unresolved_reference_leaves_nothing() {
+        let mut fixture = drawn_fixture(
+            r#"<div class="pb-drawn">{% if listing %}{{ listing.html | safe }}{% endif %}{% if story_unavailable %}<p>gone</p>{% endif %}</div>"#,
+        );
+        fixture.2 = ResolvedReferences::default();
+        let html = draw(&drawn_page(json!({})), &fixture);
+        assert_eq!(html, r#"<div class="pb-drawn"><p>gone</p></div>"#);
+    }
 }
