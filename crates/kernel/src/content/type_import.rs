@@ -224,7 +224,7 @@ pub fn held_at_write_message(item_type: &str, field: &str, count: i64) -> String
 /// first such field. The type's items are locked first, in `conn`'s
 /// transaction, so no value arrives between the count and the write. Comments are
 /// not: `conn` holds their type's lock alone
-/// ([`ItemType::wait_for_comments`]), which every write of one waits for with its row held.
+/// (`ItemType::wait_for_comments`), which every write of one waits for with its row held.
 ///
 /// # Errors
 ///

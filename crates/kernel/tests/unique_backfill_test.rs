@@ -179,9 +179,28 @@ async fn import(
 
 /// Ask for `field_code` of `item_type` to be unique.
 async fn ask(app: &TestApp, item_type: &str) {
-    import(app, item_type, item_type, Some(json!(true)))
+    when_free(async || import(app, item_type, item_type, Some(json!(true))).await)
         .await
         .expect("unique is taken on a field with values");
+}
+
+/// What somebody is told who has to try again.
+const BUSY: &str = "Nothing was changed: items of this type are being saved";
+
+/// Do `change`, again while it is answered that the type is busy: every test's jobs run
+/// every type's checks, and on a loaded machine one may hold a lock for that long.
+async fn when_free<T, E: std::fmt::Display>(
+    change: impl AsyncFn() -> Result<T, E>,
+) -> Result<T, E> {
+    for _ in 0..20 {
+        match change().await {
+            Err(e) if format!("{e:#}").contains(BUSY) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            done => return done,
+        }
+    }
+    change().await
 }
 
 /// Whether the stored definition the request's site reads says `field_code` is unique.
@@ -432,7 +451,7 @@ fn duplicates_are_listed_and_a_second_check_succeeds_once_they_are_fixed() {
         set(app, ids[0], json!({ "field_code": "first" }))
             .await
             .unwrap();
-        post(app, &cookies, &path, "unique_check_again").await;
+        post_when_free(app, &cookies, &path, "unique_check_again", "").await;
         assert!(settle(app, &t).await, "nothing is held twice any more");
         assert_taken(create(app, &t, "same").await, "the value is taken now");
     });
@@ -451,7 +470,7 @@ fn cancel_removes_the_check_and_its_claims() {
         assert_eq!(claims(app, &t).await.len(), 1_000);
         let cookies = signed_in(app, "bg11b-cancel").await;
         let path = format!("/admin/structure/types/{t}/fields/field_code/edit");
-        post(app, &cookies, &path, "unique_check_cancel").await;
+        post_when_free(app, &cookies, &path, "unique_check_cancel", "").await;
         held.rollback().await.unwrap();
         assert!(!settle(app, &t).await, "the field is not unique");
         assert_eq!(check(app, &t).await, None);
@@ -586,6 +605,7 @@ fn a_save_held_while_the_check_starts_is_walked_or_claimed() {
         let ids = seed(app, &t, 2, "'code ' || n").await;
 
         let mut gate = app.db.begin().await.unwrap();
+        let gates = pid_of(&mut gate).await;
         sqlx::query(
             "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id) \
              SELECT tenant_id, type, 'field_note', 'v:gate', id FROM item WHERE id = $1",
@@ -605,25 +625,22 @@ fn a_save_held_while_the_check_starts_is_walked_or_claimed() {
             }
         });
         // The save has the type's lock and waits for the gate; the start waits for it.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut early)
-                .await
-                .is_err()
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut start)
-                .await
-                .is_err(),
-            "the check starts only when the save is done"
-        );
+        let saves = tokio::select! {
+            _ = &mut early => panic!("the save waits for the gate"),
+            pid = waits_for(app, gates) => pid,
+        };
+        tokio::select! {
+            () = &mut start => panic!("the check starts only when the save is done"),
+            _ = waits_for(app, saves) => {}
+        }
         // A save that has not reached the type's lock: it waits for its item.
-        let row = hold(app, ids[1]).await;
+        let mut row = hold(app, ids[1]).await;
+        let rows = pid_of(&mut row).await;
         let mut late = Box::pin(set(app, ids[1], json!({ "field_code": "late" })));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut late)
-                .await
-                .is_err()
-        );
+        tokio::select! {
+            _ = &mut late => panic!("the save waits for its item"),
+            _ = waits_for(app, rows) => {}
+        }
         gate.rollback().await.unwrap();
         let (early, ()) = tokio::join!(early, start);
         let early = early.expect("the early save").id;
@@ -1062,13 +1079,33 @@ async fn post(app: &TestApp, cookies: &str, path: &str, form_id: &str) {
     assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
 }
 
-/// [`post`], for the check of the type other sites read.
-async fn post_others(app: &TestApp, cookies: &str, path: &str, form_id: &str) {
+/// [`post_when_free`], for the check of the type other sites read.
+async fn post_others(app: &TestApp, cookies: &str, path: &str, form_id: &str) -> String {
     let (_, html) = page(app, cookies, path).await;
     let field = "name=\"other_sites\" value=\"1\"";
     assert!(html.contains(field), "{html}");
-    let (status, html) = post_with(app, cookies, path, form_id, "&other_sites=1").await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    post_when_free(app, cookies, path, form_id, "&other_sites=1").await
+}
+
+/// [`post`] with `more`, again while the page then says that the type is busy, as
+/// [`when_free`] does; the page as it is afterwards.
+async fn post_when_free(
+    app: &TestApp,
+    cookies: &str,
+    path: &str,
+    form_id: &str,
+    more: &str,
+) -> String {
+    for _ in 0..20 {
+        let (status, html) = post_with(app, cookies, path, form_id, more).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        let (_, html) = page(app, cookies, path).await;
+        if !html.contains(BUSY) {
+            return html;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{form_id}: busy for too long");
 }
 
 /// The checkbox on a field in use: the label saved with it is stored, and the field's
@@ -1326,8 +1363,7 @@ fn the_network_runs_the_check_of_a_type_the_main_site_has_changed() {
             html.contains("Some items of other sites have the same value"),
             "{html}"
         );
-        post_others(app, &cookies, &path, "unique_check_again_others").await;
-        let (_, html) = page(app, &cookies, &path).await;
+        let html = post_others(app, &cookies, &path, "unique_check_again_others").await;
         assert!(html.contains("The field is being checked again."), "{html}");
         until(app, &t, None, &["duplicates"]).await;
         post_others(app, &cookies, &path, "unique_check_cancel_others").await;
@@ -1572,7 +1608,7 @@ fn a_check_waits_for_no_long_import() {
         set(app, ids[0], json!({ "field_code": "other" }))
             .await
             .unwrap();
-        post(app, &cookies, &path, "unique_check_again").await;
+        post_when_free(app, &cookies, &path, "unique_check_again", "").await;
         assert!(settle(app, t).await);
     });
 }
@@ -1620,21 +1656,32 @@ fn an_import_that_skips_what_is_unchanged_stops_a_check() {
 
 /// Wait until `done`, or until a statement waits for the transaction of `pid`.
 async fn blocked_by(app: &TestApp, pid: i32, done: impl Fn() -> bool) -> bool {
-    while !done() {
-        let waits: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                            WHERE $1 = ANY (pg_blocking_pids(pid)))",
+    let done = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = waits_for(app, pid) => true,
+        () = done => false,
+    }
+}
+
+/// The process of a statement that waits for the transaction of `pid`, once one does.
+async fn waits_for(app: &TestApp, pid: i32) -> i32 {
+    loop {
+        let waits: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid)) LIMIT 1",
         )
         .bind(pid)
-        .fetch_one(&app.db)
+        .fetch_optional(&app.db)
         .await
         .unwrap();
-        if waits {
-            return true;
+        if let Some(waits) = waits {
+            return waits;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    false
 }
 
 async fn pid_of(conn: &mut sqlx::PgConnection) -> i32 {
@@ -1730,19 +1777,23 @@ fn a_site_that_asks_while_the_shared_type_is_checked_has_its_own_check() {
         declare(app, &t).await;
 
         on_site(asks, ask(app, &t)).await;
-        let edited = trovato_kernel::content::FieldEdit {
+        let settings = [("constraints", json!({ "unique": true }))];
+        let edited = || trovato_kernel::content::FieldEdit {
             label: "Code",
             required: false,
             cardinality: 1,
             category: None,
             allowed_values: None,
-            settings: &[("constraints", json!({ "unique": true }))],
+            settings: &settings,
             unique: Some(true),
         };
         let types = app.state.content_types();
-        on_site(asks_in_form, types.edit_field(&t, "field_code", edited))
-            .await
-            .unwrap();
+        on_site(
+            asks_in_form,
+            when_free(async || types.edit_field(&t, "field_code", edited()).await),
+        )
+        .await
+        .unwrap();
         held.rollback().await.unwrap();
         for tenant in [asks, asks_in_form] {
             until(app, &t, Some(tenant), &[]).await;
