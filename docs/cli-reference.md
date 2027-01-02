@@ -67,7 +67,7 @@ account; the content importer keeps each record's own author.
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
 | `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag; `comments`: comment items per item; `media_public_uses`: public uses per media item) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
-| `trovato references rebuild [--site <name>]` | Give every file an item uses a media item, then rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
+| `trovato references rebuild [--site <name>]` | Give every permanent file an item uses a media item, then rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
@@ -873,8 +873,10 @@ Rewrites the item reference index (`item_reference`: one row per item that
 references another, per field and per stage) from the items themselves:
 each item's own fields, and each open stage revision of it, for every kind
 of item (content, translations, tiles, tags, comments, media). First it
-gives every file those values use that no media item owns a media item
-(`media::adopt_files`, as a save does), so a file an older release could not
+gives every permanent file those values use that no media item owns a media
+item (`media::repair_files`, as a save does; a temporary upload waits for a
+save of the item that names it, and a media item whose source file another
+owns is left as it is), so a file an older release could not
 read the name of (`IMG_2459 (1).jpg`, [media](media.md#a-files-name-and-its-addresses))
 is owned and referenced afterwards. Every item write keeps the index exact in
 its own transaction, so this is for after the upgrade that adds the index (it

@@ -177,4 +177,5 @@ and it lives in one place, `crate::file::address`:
 Who may fetch the file does not change: a visitor may when an item they may see
 uses its media item. A site upgraded from an earlier release whose texts hold
 such names runs `trovato references rebuild` once (see
-[UPGRADING](../UPGRADING.md)).
+[UPGRADING](../UPGRADING.md)). The rebuild gives permanent files a media item;
+a temporary upload an item names gets one when someone saves that item.
