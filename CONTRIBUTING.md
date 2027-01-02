@@ -219,8 +219,8 @@ Create the file with the helper, never by hand:
 sqlx records a kernel migration under the 14 digit number before the first `_`
 of its file name and applies pending ones in that order. Two files with one
 number fail every startup with a primary key error, which shows up as dozens of
-unrelated looking test failures. Versions used to be picked as the last one plus
-one, so two branches open at once picked the same one. The helper's version is
+unrelated looking test failures. The last version plus one is not safe either: two
+branches open at once would pick the same one. The helper's version is
 the later of the UTC time to the second (`date -u +%Y%m%d%H%M%S`) and the newest
 existing version (`main` holds some dated 2026-12-31), plus a random 1 to 3600
 seconds. It sorts after everything already there, and two branches end up with

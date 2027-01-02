@@ -224,8 +224,8 @@ plugin enabled (nothing to purge), and a process that exits with tags pending
 `verification/tla/EdgeCacheDrain.tla` models this (writes, the pending set and
 its cap, overlapping drains, plugin failures) and TLC checks that a written tag
 is never dropped (`NeverDropped`) and is eventually purged
-(`EventuallyPurged`); the design before B405, which dropped a failed dispatch,
-fails `NeverDropped`. See [cache invalidation](../design/cache-invalidation.md)
+(`EventuallyPurged`); a design that drops a failed dispatch
+(`EdgeCacheDrain_before.cfg`) fails `NeverDropped`. See [cache invalidation](../design/cache-invalidation.md)
 for the in-process caches' side and how the specs are run.
 
 ## The two shipped plugins

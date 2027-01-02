@@ -89,7 +89,7 @@ nowhere else. A published image needs the text or the decorative mark.
 
 A **Media** field on an item type holds media items: the photos of a post, the
 programme of an event. Add one under **Structure**, the type, **Fields**, on
-any type. File is no longer offered for a new field; the File fields a site has
+any type. File is not offered for a new field; the File fields a site has
 keep working.
 
 The field's own page has two settings:
