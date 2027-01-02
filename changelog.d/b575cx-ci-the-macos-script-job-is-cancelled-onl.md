@@ -1,0 +1,1 @@
+The CI job that runs the script tests under macOS bash 3.2 is now cancelled only when it hangs. Its limit was 4 minutes, and a healthy job on a slow runner could take longer, so one was cancelled on `main` with every check so far passing. The limit is 15 minutes. The warning after 200 s that names the slowest groups of cases is unchanged.
