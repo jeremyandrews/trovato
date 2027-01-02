@@ -1791,261 +1791,322 @@ enum Way {
     StoppedBetweenBatches,
 }
 
-/// One database with a row of every kind an earlier release, or a statement by hand, could
-/// leave that a rule of today would refuse: the upgrade gets through, changes nothing of
-/// them but the stage's name, and the rules hold for the next write.
+/// A database with a row of every kind an earlier release, or a statement by hand, could
+/// leave that a rule of today would refuse.
+struct Filled {
+    sites: [Was; 3],
+    old: Vec<Old>,
+    curated: Uuid,
+    before: Vec<String>,
+}
+
+async fn filled(pool: &PgPool) -> Filled {
+    sqlx::query(
+        "INSERT INTO language (id, label, weight, is_default, direction) \
+         VALUES ('it', 'Italian', 1, FALSE, 'ltr') ON CONFLICT DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let curated = stage(pool, "curated", "internal", 0).await;
+    let incoming = stage(pool, "incoming", "internal", 1).await;
+    let lost = stage(pool, "lost", "internal", 2).await;
+    let (main, a, b) = (
+        site(pool, "main").await,
+        site(pool, "a").await,
+        site(pool, "b").await,
+    );
+    let mut old = vec![];
+    for (was, other, name) in [(&main, &a, "main"), (&a, &b, "a"), (&b, &a, "b")] {
+        old.push(old_rows(pool, was, other, [curated, incoming, lost], name).await);
+    }
+    // The stages themselves: one renamed from `live`, whose name another took, with
+    // the name its copy would have; one public in Live's place; one whose settings are
+    // gone; one a site made as a tag; one whose slug a tag of a site has.
+    for (id, sql) in [
+        (
+            LIVE,
+            "UPDATE stage_config SET machine_name = 'the_site', visibility = 'internal' WHERE tag_id = $1",
+        ),
+        (
+            curated,
+            "UPDATE stage_config SET machine_name = 'live', visibility = 'public' WHERE tag_id = $1",
+        ),
+        (
+            incoming,
+            "UPDATE stage_config SET machine_name = 'live_stage' WHERE tag_id = $1",
+        ),
+        (lost, "DELETE FROM stage_config WHERE tag_id = $1"),
+        (
+            curated,
+            "UPDATE category_tag SET slug = 'same' WHERE id = $1",
+        ),
+        (
+            incoming,
+            "UPDATE category_tag SET slug = 'other' WHERE id = $1",
+        ),
+    ] {
+        sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+    }
+    for (tenant, slug) in [(a.tenant, "same"), (b.tenant, "other")] {
+        sqlx::query(
+            "INSERT INTO category (tenant_id, id, label) VALUES ($1, 'stages', 'Stages') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO category_tag (id, category_id, label, created, changed, slug, tenant_id) \
+             VALUES ($1, 'stages', 'A tag', 1, 1, $2, $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(slug)
+        .bind(tenant)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "WITH made AS (INSERT INTO category_tag (id, category_id, label, created, changed, slug, \
+             tenant_id) VALUES ($1, 'stages', 'Of a', 1, 1, 'same', $2) RETURNING id) \
+         INSERT INTO stage_config (tag_id, machine_name) SELECT id, 'of_a' FROM made",
+    )
+    .bind(Uuid::now_v7())
+    .bind(b.tenant)
+    .execute(pool)
+    .await
+    .unwrap();
+    // Publish records whose parts are no lists, and one that is.
+    for odd in [
+        json!(null),
+        json!({}),
+        json!("x"),
+        json!([null, 1, "x", {}]),
+    ] {
+        sqlx::query(
+            "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, \
+                 fingerprint, resolution, plan, counts, items, groups, undo) \
+             VALUES (gen_random_uuid(), $1, 'Curated', 1, 1, 'f', $2, $2, $2, $2, $2, $2)",
+        )
+        .bind(curated)
+        .bind(&odd)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    Filled {
+        before: every_row(pool, false).await,
+        sites: [main, a, b],
+        old,
+        curated,
+    }
+}
+
+/// The upgrade gets through, changes nothing of the rows of [`filled`] but the stage's name,
+/// and the rules hold for the next write.
 #[test]
 fn what_earlier_releases_left_gets_through() {
     run_test(async {
-        for way in [
-            Way::AtOnce,
-            Way::StoppedBetweenFiles,
-            Way::StoppedBetweenBatches,
-        ] {
-            let db = scratch_db_migrated_before("s9_old_rows", BEFORE).await;
-            let pool = db.pool();
-            sqlx::query(
-                "INSERT INTO language (id, label, weight, is_default, direction) \
-                 VALUES ('it', 'Italian', 1, FALSE, 'ltr') ON CONFLICT DO NOTHING",
-            )
-            .execute(pool)
-            .await
-            .unwrap();
-            let curated = stage(pool, "curated", "internal", 0).await;
-            let incoming = stage(pool, "incoming", "internal", 1).await;
-            let lost = stage(pool, "lost", "internal", 2).await;
-            let (main, a, b) = (
-                site(pool, "main").await,
-                site(pool, "a").await,
-                site(pool, "b").await,
-            );
-            let mut old = vec![];
-            for (was, other, name) in [(&main, &a, "main"), (&a, &b, "a"), (&b, &a, "b")] {
-                old.push(old_rows(pool, was, other, [curated, incoming, lost], name).await);
+        // Filled once, and copied for each way.
+        let first = scratch_db_migrated_before("s9_old_rows", BEFORE).await;
+        let rows = filled(first.pool()).await;
+        first.pool().close().await;
+        let run = trovato_test_utils::ScratchRun::begin_scratch_run().await;
+        let rows = std::sync::Arc::new(rows);
+        let goes = |way: Way| {
+            let (label, rows) = (run.scratch_label("s9_old_rows"), rows.clone());
+            let first = first.name().to_string();
+            async move {
+                let db = trovato_test_utils::ScratchDb::create_from_template(&label, &first).await;
+                gets_through(db.pool(), &rows, way).await;
             }
-            // The stages themselves: one renamed from `live`, whose name another took, with
-            // the name its copy would have; one public in Live's place; one whose settings are
-            // gone; one a site made as a tag; one whose slug a tag of a site has.
-            for (id, sql) in [
-                (
-                    LIVE,
-                    "UPDATE stage_config SET machine_name = 'the_site', visibility = 'internal' WHERE tag_id = $1",
-                ),
-                (
-                    curated,
-                    "UPDATE stage_config SET machine_name = 'live', visibility = 'public' WHERE tag_id = $1",
-                ),
-                (
-                    incoming,
-                    "UPDATE stage_config SET machine_name = 'live_stage' WHERE tag_id = $1",
-                ),
-                (lost, "DELETE FROM stage_config WHERE tag_id = $1"),
-                (
-                    curated,
-                    "UPDATE category_tag SET slug = 'same' WHERE id = $1",
-                ),
-                (
-                    incoming,
-                    "UPDATE category_tag SET slug = 'other' WHERE id = $1",
-                ),
-            ] {
-                sqlx::query(sql).bind(id).execute(pool).await.unwrap();
-            }
-            for (tenant, slug) in [(a.tenant, "same"), (b.tenant, "other")] {
+        };
+        side_by_side([
+            tokio::spawn(goes(Way::AtOnce)),
+            tokio::spawn(goes(Way::StoppedBetweenFiles)),
+            tokio::spawn(goes(Way::StoppedBetweenBatches)),
+        ])
+        .await;
+    });
+}
+
+/// Waits for all of `tasks`, then for none of them to have failed.
+///
+/// Tasks, not futures of one: a scratch database is dropped with its thread held, and the
+/// server drops none while a neighbour's statement is half sent.
+async fn side_by_side<const N: usize>(tasks: [tokio::task::JoinHandle<()>; N]) {
+    let mut ended = vec![];
+    for task in tasks {
+        ended.push(task.await);
+    }
+    for end in ended {
+        if let Err(e) = end {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+}
+
+async fn gets_through(pool: &PgPool, rows: &Filled, way: Way) {
+    let Filled {
+        sites: [main, a, b],
+        old,
+        curated,
+        before,
+    } = rows;
+    let curated = *curated;
+    match way {
+        Way::AtOnce => {}
+        Way::StoppedBetweenFiles => {
+            for file in ["site_stages", "site_stages_run", "site_stages_publishes"] {
+                upgrade_to(pool, file).await;
+                // A save of the release before from a form that names the old stage
+                // turns the address it found to that stage again. It claimed nothing
+                // before, and is not refused for it now.
                 sqlx::query(
-                    "INSERT INTO category (tenant_id, id, label) VALUES ($1, 'stages', 'Stages') \
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(tenant)
-                .execute(pool)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "INSERT INTO category_tag (id, category_id, label, created, changed, slug, tenant_id) \
-                     VALUES ($1, 'stages', 'A tag', 1, 1, $2, $3)",
-                )
-                .bind(Uuid::now_v7())
-                .bind(slug)
-                .bind(tenant)
-                .execute(pool)
-                .await
-                .unwrap();
-            }
-            sqlx::query(
-                "WITH made AS (INSERT INTO category_tag (id, category_id, label, created, changed, slug, \
-                     tenant_id) VALUES ($1, 'stages', 'Of a', 1, 1, 'same', $2) RETURNING id) \
-                 INSERT INTO stage_config (tag_id, machine_name) SELECT id, 'of_a' FROM made",
-            )
-            .bind(Uuid::now_v7())
-            .bind(b.tenant)
-            .execute(pool)
-            .await
-            .unwrap();
-            // Publish records whose parts are no lists, and one that is.
-            for odd in [
-                json!(null),
-                json!({}),
-                json!("x"),
-                json!([null, 1, "x", {}]),
-            ] {
-                sqlx::query(
-                    "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, \
-                         fingerprint, resolution, plan, counts, items, groups, undo) \
-                     VALUES (gen_random_uuid(), $1, 'Curated', 1, 1, 'f', $2, $2, $2, $2, $2, $2)",
+                    "UPDATE url_alias SET stage_id = $1 WHERE alias = '/welcome' \
+                     AND stage_id <> $2 AND tenant_id = $3",
                 )
                 .bind(curated)
-                .bind(&odd)
+                .bind(LIVE)
+                .bind(a.tenant)
                 .execute(pool)
                 .await
-                .unwrap();
-            }
-
-            let before = every_row(pool, false).await;
-            match way {
-                Way::AtOnce => {}
-                Way::StoppedBetweenFiles => {
-                    for file in ["site_stages", "site_stages_run", "site_stages_publishes"] {
-                        upgrade_to(pool, file).await;
-                        // A save of the release before from a form that names the old stage
-                        // turns the address it found to that stage again. It claimed nothing
-                        // before, and is not refused for it now.
-                        sqlx::query(
-                            "UPDATE url_alias SET stage_id = $1 WHERE alias = '/welcome' \
-                             AND stage_id <> $2 AND tenant_id = $3",
-                        )
-                        .bind(curated)
-                        .bind(LIVE)
-                        .bind(a.tenant)
-                        .execute(pool)
-                        .await
-                        .unwrap_or_else(|e| panic!("a save after {file}: {e}"));
-                    }
-                }
-                Way::StoppedBetweenBatches => {
-                    upgrade_to(pool, "site_stages").await;
-                    // Somebody holds one item of the site whose turn is last, and the process
-                    // that moves one item at a time dies waiting for it.
-                    let last = a.tenant.max(b.tenant);
-                    let mut hold = pool.begin().await.unwrap();
-                    let held: Uuid = sqlx::query_scalar(
-                        "SELECT id FROM item WHERE tenant_id = $1 AND stage_id = $2 AND kind = 0 \
-                         ORDER BY id DESC LIMIT 1 FOR UPDATE",
-                    )
-                    .bind(last)
-                    .bind(curated)
-                    .fetch_one(&mut *hold)
-                    .await
-                    .unwrap();
-                    let mut mover = pool.acquire().await.unwrap().detach();
-                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                        .fetch_one(&mut mover)
-                        .await
-                        .unwrap();
-                    let moving = tokio::spawn(async move {
-                        sqlx::query("CALL stages_to_their_sites(1)")
-                            .execute(&mut mover)
-                            .await
-                    });
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                    loop {
-                        let others: i64 = sqlx::query_scalar(
-                            "SELECT count(*) FROM item WHERE stage_id = $1 AND tenant_id = $2 \
-                             AND kind = 0 AND id <> $3",
-                        )
-                        .bind(curated)
-                        .bind(last)
-                        .bind(held)
-                        .fetch_one(pool)
-                        .await
-                        .unwrap();
-                        if others == 0 {
-                            break;
-                        }
-                        assert!(!moving.is_finished(), "it ended: {:?}", moving.await);
-                        assert!(std::time::Instant::now() < deadline, "it moves the others");
-                        tokio::task::yield_now().await;
-                    }
-                    // By the role that signed in, which the sessions are of.
-                    let mut killer = pool.acquire().await.unwrap().detach();
-                    for sql in [
-                        "SET ROLE NONE".to_string(),
-                        format!("SELECT pg_terminate_backend({pid})"),
-                    ] {
-                        sqlx::query(sqlx::AssertSqlSafe(sql))
-                            .execute(&mut killer)
-                            .await
-                            .unwrap();
-                    }
-                    assert!(moving.await.unwrap().is_err(), "the mover died");
-                    hold.rollback().await.unwrap();
-                    assert!(!left_behind(pool).await.is_empty(), "it was not through");
-                }
-            }
-            upgrade(pool).await;
-
-            let after = every_row(pool, true).await;
-            let lost_rows: Vec<&String> = before.iter().filter(|r| !after.contains(r)).collect();
-            let new_rows: Vec<&String> = after.iter().filter(|r| !before.contains(r)).collect();
-            assert!(
-                lost_rows.is_empty() && new_rows.is_empty(),
-                "{way:?}: gone {lost_rows:#?}, new {new_rows:#?}"
-            );
-            assert_eq!(left_behind(pool).await, Vec::<String>::new(), "{way:?}");
-
-            // The rules are in force for what is written from now on.
-            for (was, old) in [&main, &a, &b].into_iter().zip(&old) {
-                let again = sqlx::query(
-                    "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
-                     SELECT gen_random_uuid(), '/item/' || $1, '/welcome-not', 'en', stage_id, 7, \
-                            tenant_id FROM item WHERE id = $1",
-                )
-                .bind(old.unclaimed)
-                .execute(pool)
-                .await;
-                again.expect("an address nobody has is free");
-                let taken = sqlx::query(
-                    "UPDATE url_alias SET alias = '/welcome' WHERE alias = '/welcome-not' AND tenant_id = $1",
-                )
-                .bind(was.tenant)
-                .execute(pool)
-                .await;
-                assert!(
-                    taken.is_err(),
-                    "{way:?}: an address somebody has is refused"
-                );
-                let moved: Result<_, sqlx::Error> = async {
-                    let mut tx = pool.begin().await?;
-                    sqlx::query(
-                        "UPDATE item SET fields = (fields - 'parent') || jsonb_build_object('_under', $2::uuid) \
-                         WHERE id = (SELECT id FROM item WHERE kind = 7 AND title LIKE '%beside' \
-                                     AND tenant_id = $1)",
-                    )
-                    .bind(was.tenant)
-                    .bind(old.above)
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await
-                }
-                .await;
-                assert!(
-                    moved.is_err(),
-                    "{way:?}: a link is not hung under one of another stage"
-                );
-                sqlx::query("UPDATE item SET title = title || ' ' WHERE id = $1")
-                    .bind(old.hanging)
-                    .execute(pool)
-                    .await
-                    .expect("what hangs so can still be edited");
+                .unwrap_or_else(|e| panic!("a save after {file}: {e}"));
             }
         }
-    });
+        Way::StoppedBetweenBatches => {
+            upgrade_to(pool, "site_stages").await;
+            // Somebody holds one item of the site whose turn is last, and the process
+            // that moves one item at a time dies waiting for it.
+            let last = a.tenant.max(b.tenant);
+            let mut hold = pool.begin().await.unwrap();
+            let held: Uuid = sqlx::query_scalar(
+                "SELECT id FROM item WHERE tenant_id = $1 AND stage_id = $2 AND kind = 0 \
+                 ORDER BY id DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(last)
+            .bind(curated)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+            let mut mover = pool.acquire().await.unwrap().detach();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut mover)
+                .await
+                .unwrap();
+            let moving = tokio::spawn(async move {
+                sqlx::query("CALL stages_to_their_sites(1)")
+                    .execute(&mut mover)
+                    .await
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let others: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM item WHERE stage_id = $1 AND tenant_id = $2 \
+                     AND kind = 0 AND id <> $3",
+                )
+                .bind(curated)
+                .bind(last)
+                .bind(held)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if others == 0 {
+                    break;
+                }
+                assert!(!moving.is_finished(), "it ended: {:?}", moving.await);
+                assert!(std::time::Instant::now() < deadline, "it moves the others");
+                tokio::task::yield_now().await;
+            }
+            // By the role that signed in, which the sessions are of.
+            let mut killer = pool.acquire().await.unwrap().detach();
+            for sql in [
+                "SET ROLE NONE".to_string(),
+                format!("SELECT pg_terminate_backend({pid})"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut killer)
+                    .await
+                    .unwrap();
+            }
+            assert!(moving.await.unwrap().is_err(), "the mover died");
+            hold.rollback().await.unwrap();
+            assert!(!left_behind(pool).await.is_empty(), "it was not through");
+        }
+    }
+    upgrade(pool).await;
+
+    let after = every_row(pool, true).await;
+    let lost_rows: Vec<&String> = before.iter().filter(|r| !after.contains(r)).collect();
+    let new_rows: Vec<&String> = after.iter().filter(|r| !before.contains(r)).collect();
+    assert!(
+        lost_rows.is_empty() && new_rows.is_empty(),
+        "{way:?}: gone {lost_rows:#?}, new {new_rows:#?}"
+    );
+    assert_eq!(left_behind(pool).await, Vec::<String>::new(), "{way:?}");
+
+    // The rules are in force for what is written from now on.
+    for (was, old) in [main, a, b].into_iter().zip(old) {
+        let again = sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
+             SELECT gen_random_uuid(), '/item/' || $1, '/welcome-not', 'en', stage_id, 7, \
+                    tenant_id FROM item WHERE id = $1",
+        )
+        .bind(old.unclaimed)
+        .execute(pool)
+        .await;
+        again.expect("an address nobody has is free");
+        let taken = sqlx::query(
+            "UPDATE url_alias SET alias = '/welcome' WHERE alias = '/welcome-not' AND tenant_id = $1",
+        )
+        .bind(was.tenant)
+        .execute(pool)
+        .await;
+        assert!(
+            taken.is_err(),
+            "{way:?}: an address somebody has is refused"
+        );
+        let moved: Result<_, sqlx::Error> = async {
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "UPDATE item SET fields = (fields - 'parent') || jsonb_build_object('_under', $2::uuid) \
+                 WHERE id = (SELECT id FROM item WHERE kind = 7 AND title LIKE '%beside' \
+                             AND tenant_id = $1)",
+            )
+            .bind(was.tenant)
+            .bind(old.above)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        assert!(
+            moved.is_err(),
+            "{way:?}: a link is not hung under one of another stage"
+        );
+        sqlx::query("UPDATE item SET title = title || ' ' WHERE id = $1")
+            .bind(old.hanging)
+            .execute(pool)
+            .await
+            .expect("what hangs so can still be edited");
+    }
 }
 
 /// A `workflow.editorial` the kernel cannot read is no workflow, and stops no upgrade.
 #[test]
 fn a_workflow_the_kernel_cannot_read_stops_no_upgrade() {
     run_test(async {
+        // What the upgrade reads, asked after its first file, which makes the function.
+        let db = scratch_db_migrated_before("s9_flow_odd", BEFORE).await;
+        for name in ["incoming", "curated", "review"] {
+            stage(db.pool(), name, "internal", 0).await;
+        }
+        upgrade_to(db.pool(), "site_stages").await;
         let good = json!({ "from": "incoming", "to": "curated", "permission": "p" });
+        let spoilt = json!({ "transitions": [good, 7] });
+        let by_place = json!({ "transitions": [["review", "curated", "p"]] });
         for (value, expected) in [
             (json!({ "transitions": ["curated"] }), vec![]),
             (json!({ "transitions": [null] }), vec![]),
@@ -2056,7 +2117,7 @@ fn a_workflow_the_kernel_cannot_read_stops_no_upgrade() {
             (json!("curated"), vec![]),
             (json!(null), vec![]),
             // One that cannot be read spoils the others.
-            (json!({ "transitions": [good, 7] }), vec![]),
+            (spoilt.clone(), vec![]),
             (
                 json!({ "transitions": [good, { "from": "review", "to": ["live"], "permission": "p" }] }),
                 vec![],
@@ -2073,10 +2134,7 @@ fn a_workflow_the_kernel_cannot_read_stops_no_upgrade() {
                 vec!["curated", "incoming"],
             ),
             // As the kernel's reader takes it, by place.
-            (
-                json!({ "transitions": [["review", "curated", "p"]] }),
-                vec!["curated", "review"],
-            ),
+            (by_place.clone(), vec!["curated", "review"]),
         ] {
             let stages: Vec<trovato_kernel::models::Stage> =
                 ["live", "incoming", "curated", "review"]
@@ -2107,30 +2165,53 @@ fn a_workflow_the_kernel_cannot_read_stops_no_upgrade() {
             read.dedup();
             assert_eq!(read, expected, "the kernel reads {value}");
 
-            let db = scratch_db_migrated_before("s9_flow_odd", BEFORE).await;
+            editorial(db.pool(), &value).await;
+            let names: Vec<String> = sqlx::query_scalar(
+                "SELECT c.machine_name FROM editorial_stages() s (id) \
+                 JOIN stage_config c ON c.tag_id = s.id ORDER BY 1",
+            )
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(names, expected, "the upgrade reads {value}");
+        }
+
+        // And the whole upgrade copies what it read.
+        let copies = |value: Value, expected: &'static [&'static str]| async move {
+            let db = scratch_db_migrated_before("s9_flow_whole", BEFORE).await;
             let pool = db.pool();
             for name in ["incoming", "curated", "review"] {
                 stage(pool, name, "internal", 0).await;
             }
             let a = site(pool, "a").await;
-            sqlx::query(
-                "INSERT INTO site_config (key, value, tenant_id) VALUES ('workflow.editorial', $1, $2) \
-                 ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
-            )
-            .bind(&value)
-            .bind(MAIN)
-            .execute(pool)
-            .await
-            .unwrap();
+            editorial(pool, &value).await;
             upgrade(pool).await;
             let names: Vec<String> = stages_of(pool, a.tenant)
                 .await
                 .into_iter()
                 .map(|s| s.0)
                 .collect();
-            assert_eq!(names, expected, "the upgrade reads {value}");
-        }
+            assert_eq!(names, expected, "the upgrade copies what {value} names");
+        };
+        side_by_side([
+            tokio::spawn(copies(spoilt, &[])),
+            tokio::spawn(copies(by_place, &["curated", "review"])),
+        ])
+        .await;
     });
+}
+
+/// Sets the main site's `workflow.editorial`.
+async fn editorial(pool: &PgPool, value: &Value) {
+    sqlx::query(
+        "INSERT INTO site_config (key, value, tenant_id) VALUES ('workflow.editorial', $1, $2) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(value)
+    .bind(MAIN)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// A site the release before makes while the upgrade runs ends with what the others have:
@@ -2232,65 +2313,108 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Listen {
 
 /// Behind a long transaction, or a vacuum, the files that take every table wait without
 /// standing in the way of saves, and say what they wait for.
+///
+/// A save waits only behind a request for its table, so the requests are counted, not the
+/// time: one for all the tables, before the upgrade knows who is in the way, and for a
+/// vacuum one more, for the table it is on alone.
 #[test]
 fn the_upgrade_waits_for_a_long_transaction_and_stalls_no_save() {
     run_test(async {
         use tracing_subscriber::layer::SubscriberExt;
         tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Listen))
             .expect("the only subscriber in this binary");
-        for (mode, before) in [
-            ("ROW EXCLUSIVE", "site_stages"),
-            ("SHARE UPDATE EXCLUSIVE", "site_stages_done"),
-        ] {
-            let db = scratch_db_migrated_before("s9_wait", BEFORE).await;
-            let pool = db.pool().clone();
-            let a = site(&pool, "a").await;
-            let (page, _) = item(&pool, &a, LIVE, "page").await;
-            if before == "site_stages_done" {
-                upgrade_to(&pool, "site_stages_publishes").await;
+        side_by_side([
+            tokio::spawn(waits_without_asking("ROW EXCLUSIVE", "site_stages", 0)),
+            tokio::spawn(waits_without_asking(
+                "SHARE UPDATE EXCLUSIVE",
+                "site_stages_done",
+                1,
+            )),
+        ])
+        .await;
+    });
+}
+
+/// The file `waiting` of the upgrade behind a transaction that holds `item_revision` in
+/// `mode`: it asks for all the tables once, and for that one alone `alone` times at most.
+async fn waits_without_asking(mode: &'static str, waiting: &'static str, alone: usize) {
+    let db = scratch_db_migrated_before("s9_wait", BEFORE).await;
+    let pool = db.pool().clone();
+    let a = site(&pool, "a").await;
+    let (page, _) = item(&pool, &a, LIVE, "page").await;
+    // A vacuum the database starts by itself would be one more in the way.
+    sqlx::query("ALTER TABLE item_revision SET (autovacuum_enabled = false)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    if waiting == "site_stages_done" {
+        upgrade_to(&pool, "site_stages_publishes").await;
+    }
+    let mut long = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE item_revision IN {mode} MODE"
+    )))
+    .execute(&mut *long)
+    .await
+    .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *long)
+        .await
+        .unwrap();
+    let moving = tokio::spawn({
+        let pool = pool.clone();
+        async move { upgrade(&pool).await }
+    });
+    let said = || {
+        SAID.lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("item_revision") && s.contains(&format!("process {pid}")))
+    };
+    // Saves go on for as long as it takes to say so.
+    let saves = async {
+        while !said() {
+            assert!(!moving.is_finished(), "{mode}: it waits");
+            for sql in [
+                "UPDATE item SET changed = changed + 1 WHERE id = $1",
+                "UPDATE url_alias SET changed = changed WHERE item_id = $1",
+            ] {
+                sqlx::query(sql).bind(page).execute(&pool).await.unwrap();
             }
-            let mut long = pool.begin().await.unwrap();
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "LOCK TABLE item_revision IN {mode} MODE"
-            )))
-            .execute(&mut *long)
+            tokio::task::yield_now().await;
+        }
+    };
+    // Each request by the moment it began to wait, so one seen twice counts once. Only the
+    // upgrade asks for a table in this mode, and it asks for `item` before this one.
+    let mut asked = std::collections::BTreeSet::<(bool, String)>::new();
+    let watch = async {
+        loop {
+            let now: Vec<(bool, String)> = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks i WHERE i.pid = l.pid AND i.granted \
+                                  AND i.database = l.database AND i.mode = l.mode \
+                                  AND i.relation = 'item'::regclass), \
+                        l.pid || ' since ' || l.waitstart \
+                 FROM pg_locks l WHERE l.relation = 'item_revision'::regclass AND NOT l.granted \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND l.mode = 'ShareRowExclusiveLock' AND l.waitstart IS NOT NULL",
+            )
+            .fetch_all(&pool)
             .await
             .unwrap();
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *long)
-                .await
-                .unwrap();
-            let moving = tokio::spawn({
-                let pool = pool.clone();
-                async move { upgrade(&pool).await }
-            });
-            // Saves go on for as long as it takes to say so.
-            let said = || {
-                SAID.lock()
-                    .unwrap()
-                    .iter()
-                    .any(|s| s.contains("item_revision") && s.contains(&format!("process {pid}")))
-            };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let mut stalled = 0;
-            while !said() {
-                let at = std::time::Instant::now();
-                assert!(at < deadline, "{mode}: it says what it waits for");
-                assert!(!moving.is_finished(), "{mode}: it waits");
-                for sql in [
-                    "UPDATE item SET changed = changed + 1 WHERE id = $1",
-                    "UPDATE url_alias SET changed = changed WHERE item_id = $1",
-                ] {
-                    sqlx::query(sql).bind(page).execute(&pool).await.unwrap();
-                }
-                if at.elapsed() > std::time::Duration::from_millis(250) {
-                    stalled += 1;
-                }
-                tokio::task::yield_now().await;
-            }
-            assert!(stalled <= 1, "{mode}: {stalled} saves were kept waiting");
-            long.rollback().await.unwrap();
-            moving.await.expect("the upgrade goes on once it ends");
+            asked.extend(now);
+            let whole = asked.iter().filter(|(all, _)| *all).count();
+            assert!(
+                whole <= 1 && asked.len() - whole <= alone,
+                "{mode}: it asked again, and every save waited behind it: {asked:#?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    });
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! { () = saves => {}, () = watch => {} }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{mode}: saves go on, and it says what it waits for"));
+    long.rollback().await.unwrap();
+    moving.await.expect("the upgrade goes on once it ends");
 }
