@@ -296,3 +296,92 @@ fn tap_cron_sends_mail_and_spends_the_bucket() {
         );
     });
 }
+
+/// A queue job that belongs to a hosted site runs on that site, so the
+/// worker's `send-to-site-contacts` reaches the site's own address and not the
+/// network's.
+#[test]
+fn a_site_jobs_mail_reaches_the_sites_own_address() {
+    serial(async {
+        let pool = fresh_pool().await;
+        let (cron, limiter, email) = cron(pool.clone());
+        limiter.reset("mail", &bucket_identifier()).await.unwrap();
+        clean_queue(&pool).await;
+        let previous = set_contact(&pool).await;
+
+        // A site of this test's own, with an address of its own.
+        let site = uuid::Uuid::now_v7();
+        let site_mail = format!("owner-{}@site-job.example.test", site.simple());
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(format!("dv4-{}", site.simple()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        SiteConfig::set_for_tenant(&pool, "site_mail", serde_json::json!(site_mail), site)
+            .await
+            .unwrap();
+        let to = |address: &str| {
+            messages_for("queue worker mail")
+                .into_iter()
+                .filter(|m| m.recipients == vec![address.to_string()])
+                .count()
+        };
+        let (site_before, network_before) = (to(&site_mail), to(SITE_CONTACT));
+
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_queue
+                (plugin_name, queue_name, payload, created_at, priority, max_attempts,
+                 next_attempt_at, status, attempts, locked_until, tenant_id)
+            VALUES ($1, 'test_queue', $2, 0, 0, 1, 0, 'ready', 0, 0, $3)
+            "#,
+        )
+        .bind(FIXTURE)
+        .bind(serde_json::json!({ "outcome": "mail", "expect_code": 0 }))
+        .bind(site)
+        .execute(&pool)
+        .await
+        .unwrap();
+        cron.drain_plugin_queues().await.unwrap();
+        MailWorker::new(
+            &email,
+            Lane::Any,
+            DrainScope::Recipients(vec![site_mail.clone(), SITE_CONTACT.to_string()]),
+        )
+        .drain()
+        .await
+        .expect("drain the outbox");
+
+        let left = remaining(&pool).await;
+        let (site_after, network_after) = (to(&site_mail), to(SITE_CONTACT));
+        SiteConfig::set_site_mail(&pool, &previous).await.ok();
+        limiter.reset("mail", &bucket_identifier()).await.unwrap();
+        clean_queue(&pool).await;
+        // The site's outbox rows go with it (`ON DELETE CASCADE`).
+        sqlx::query("DELETE FROM site_config WHERE tenant_id = $1")
+            .bind(site)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(site)
+            .execute(&pool)
+            .await
+            .ok();
+
+        assert_eq!(
+            left, 0,
+            "the worker was refused; a surviving row is its assertion having trapped"
+        );
+        assert_eq!(
+            site_after,
+            site_before + 1,
+            "the site's job must mail the site's own address"
+        );
+        assert_eq!(
+            network_after, network_before,
+            "the site's job must not mail the network's address"
+        );
+    });
+}
