@@ -1292,6 +1292,75 @@ fn a_change_reaches_the_other_servers_and_one_sites_caches_alone() {
     });
 }
 
+/// Reading the gathers again while a site is being removed leaves no redirect of a
+/// gather's own address behind: the site is looked at once its removal is decided.
+#[test]
+fn a_removed_site_gets_no_redirect_of_its_gathers() {
+    common::ensure_plugin_tables(app(), "trovato_redirects");
+    run_test(async {
+        let (site, id) = (Uuid::now_v7(), format!("s7_gone_{}", suffix()));
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(format!("s7gone-{}", suffix()))
+            .execute(&app().db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO site_gather_query \
+                 (tenant_id, query_id, label, definition, display, plugin, created, changed) \
+             VALUES ($1, $2, 'Gone', $3, $4, 'admin', 1, 1)",
+        )
+        .bind(site)
+        .bind(&id)
+        .bind(json!({ "base_table": "item" }))
+        .bind(json!({ "canonical_url": "/gone" }))
+        .execute(&app().db)
+        .await
+        .unwrap();
+        let mut removal = app().db.begin().await.unwrap();
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(site)
+            .execute(&mut *removal)
+            .await
+            .unwrap();
+        let remover: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *removal)
+            .await
+            .unwrap();
+        // The site is still there for whoever reads now.
+        let reading = tokio::spawn(app().state.gather().reload_from_db());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(remover)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+            if waiting || reading.is_finished() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the reading hangs");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sqlx::query("DELETE FROM redirect WHERE tenant_id = $1")
+            .bind(site)
+            .execute(&mut *removal)
+            .await
+            .unwrap();
+        removal.commit().await.unwrap();
+        reading.await.unwrap().unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM redirect WHERE tenant_id = $1")
+            .bind(site)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "a site that is gone has a redirect");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------

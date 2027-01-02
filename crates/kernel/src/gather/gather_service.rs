@@ -1646,7 +1646,8 @@ impl GatherService {
     }
 
     /// The redirect for one query's `canonical_url`, as above. True if a row
-    /// was added, so the caller can tell the servers' redirect caches.
+    /// was added, so the caller can tell the servers' redirect caches. None is
+    /// added for a site that is gone: the lock waits for one being removed.
     async fn sync_canonical_redirect(&self, site: Uuid, query: &GatherQuery) -> bool {
         let Some(ref canonical) = query.display.canonical_url else {
             return false;
@@ -1654,10 +1655,10 @@ impl GatherService {
         let source = format!("/gather/{}", query.query_id);
         let result = sqlx::query(
             "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
-                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, $3 \
-                 WHERE NOT EXISTS ( \
+                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, t.id \
+                 FROM tenant t WHERE t.id = $3 AND NOT EXISTS ( \
                      SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' AND tenant_id = $3 \
-                 )",
+                 ) FOR KEY SHARE OF t",
         )
         .bind(&source)
         .bind(canonical)
