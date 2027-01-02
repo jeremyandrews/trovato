@@ -974,6 +974,7 @@ mod tests {
             subject: subject.to_string(),
             body: body.to_string(),
             attachments: Vec::new(),
+            reply_to: None,
         }
     }
 
@@ -988,7 +989,12 @@ mod tests {
     #[test]
     fn a_plain_message_validates_and_is_trimmed() {
         let req = request("  Contact form  ", "hello");
-        let (subject, body, attachments) = validate(&req).unwrap();
+        let Checked {
+            subject,
+            body,
+            attachments,
+            ..
+        } = validate(&req).unwrap();
         assert_eq!(subject, "Contact form");
         assert_eq!(body, "hello");
         assert!(attachments.is_empty());
@@ -1047,7 +1053,7 @@ mod tests {
         let mut req = request("Subject", "body");
         req.attachments = vec![attachment("notes.txt", "text/plain", b"hello bytes")];
 
-        let (_, _, attachments) = validate(&req).unwrap();
+        let Checked { attachments, .. } = validate(&req).unwrap();
 
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].filename, "notes.txt");
