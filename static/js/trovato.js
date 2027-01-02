@@ -190,6 +190,12 @@ Trovato.ajax = {
         });
     },
 
+    // Say that a command put new HTML on the page, so a script that sets up
+    // each of its widgets sets up the new ones too (file-upload.js).
+    contentAdded: function() {
+        document.dispatchEvent(new CustomEvent('trovato:content'));
+    },
+
     // Execute a single AJAX command
     executeCommand: function(cmd) {
         var el;
@@ -197,18 +203,21 @@ Trovato.ajax = {
             case 'replace':
                 el = document.querySelector(cmd.selector);
                 if (el) el.innerHTML = cmd.html;
+                Trovato.ajax.contentAdded();
                 Trovato.announce(cmd.announcement || 'Content updated');
                 break;
 
             case 'append':
                 el = document.querySelector(cmd.selector);
                 if (el) el.insertAdjacentHTML('beforeend', cmd.html);
+                Trovato.ajax.contentAdded();
                 Trovato.announce(cmd.announcement || 'Item added');
                 break;
 
             case 'prepend':
                 el = document.querySelector(cmd.selector);
                 if (el) el.insertAdjacentHTML('afterbegin', cmd.html);
+                Trovato.ajax.contentAdded();
                 Trovato.announce(cmd.announcement || 'Item added');
                 break;
 

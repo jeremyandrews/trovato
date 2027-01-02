@@ -33,9 +33,63 @@
         return bytes + ' bytes';
     }
 
+    // The uploads under way, the first one running. One at a time: each spends
+    // the page's single use CSRF token, and the next is in its answer.
+    var uploads = [];
+    // The submissions that wait for their form's uploads, one for each form.
+    var held = [];
+
+    function startUpload(form, run) {
+        uploads.push({ form: form, run: run });
+        if (uploads.length === 1) run();
+    }
+
+    // The running upload ended. A submission that waited goes on once its
+    // form's last upload is in, and not at all when one failed: it would save
+    // the item without the file.
+    function endUpload(failure) {
+        var form = uploads.shift().form;
+        var waiting = held.filter(function (h) { return h.form === form; })[0];
+        if (waiting && (failure || !isUploading(form))) {
+            held.splice(held.indexOf(waiting), 1);
+            if (failure) {
+                Trovato.showError(new Error(failure));
+            } else {
+                // In a task of its own: a submission asked for while another is
+                // being dispatched is dropped.
+                setTimeout(function () { form.requestSubmit(waiting.submitter); }, 0);
+            }
+        }
+        if (uploads.length) uploads[0].run();
+    }
+
+    function isUploading(form) {
+        return uploads.some(function (u) { return u.form === form; });
+    }
+
+    // Before the form's own listeners, which run when it is sent for good.
+    document.addEventListener('submit', function (e) {
+        var form = e.target;
+        if (!isUploading(form)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        held = held.filter(function (h) { return h.form !== form; });
+        held.push({ form: form, submitter: e.submitter || null });
+    }, true);
+
+    // The widgets already set up: "Add another" puts new ones on the page.
+    var ready = new WeakSet();
+    function initWidgets() {
+        document.querySelectorAll('.file-upload-widget').forEach(function (widget) {
+            if (ready.has(widget)) return;
+            ready.add(widget);
+            initWidget(widget);
+        });
+    }
+    document.addEventListener('trovato:content', initWidgets);
+
     function initFileUploadWidgets() {
-        var widgets = document.querySelectorAll('.file-upload-widget');
-        widgets.forEach(initWidget);
+        initWidgets();
         // The standalone dropzone template: its hint names the limit the server
         // reports for this person when the page did not supply one.
         document.querySelectorAll('[data-fill-upload-limit]').forEach(function (note) {
@@ -115,19 +169,23 @@
             var formData = new FormData();
             formData.append('file', file);
 
-            // The page's token, not the form's: spending the form's `_token`
-            // would leave the form unable to save.
-            Trovato.fetchJson('/file/upload', { method: 'POST', body: formData })
-                .then(function(response) {
-                    if (response && response.success && response.file) {
+            startUpload(hiddenInput.form, function() {
+                // The page's token, not the form's: spending the form's `_token`
+                // would leave the form unable to save.
+                Trovato.fetchJson('/file/upload', { method: 'POST', body: formData })
+                    .then(function(response) {
+                        if (!response || !response.success || !response.file) {
+                            throw new Error((response && response.message) || tr('Upload failed'));
+                        }
                         onUploadSuccess(response.file);
-                    } else {
-                        onUploadError((response && response.message) || tr('Upload failed'));
-                    }
-                })
-                .catch(function(err) {
-                    onUploadError(err.message);
-                });
+                        return null;
+                    })
+                    .catch(function(err) {
+                        onUploadError(err.message);
+                        return err.message;
+                    })
+                    .then(endUpload);
+            });
         }
 
         function onUploadSuccess(file) {

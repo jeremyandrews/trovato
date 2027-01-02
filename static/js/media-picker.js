@@ -352,9 +352,13 @@
     close: close,
   };
 
-  // Auto-bind "Browse media" buttons in file upload widgets
+  // Auto-bind "Browse media" buttons in file upload widgets, in those already
+  // on the page and in what is added to it later ("Add another").
+  var ready = new WeakSet();
   function initBrowseButtons() {
     document.querySelectorAll('.media-picker-browse').forEach(function(btn) {
+      if (ready.has(btn)) return;
+      ready.add(btn);
       btn.addEventListener('click', function() {
         var targetId = btn.dataset.target;
         var widget = btn.closest('.file-upload-widget');
@@ -389,6 +393,7 @@
     });
   }
 
+  document.addEventListener('trovato:content', initBrowseButtons);
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initBrowseButtons);
   } else {
