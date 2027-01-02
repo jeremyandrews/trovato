@@ -74,6 +74,9 @@ content is in Postgres and survives, as it did in Part 2:
 ```bash
 docker rm -f ritrovo-kernel
 
+docker run --rm -v ritrovo-index:/index -v ritrovo-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
+
 docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   --env-file ../ritrovo.env \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
@@ -91,6 +94,9 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
   ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
+
+As in Part 2, the first command gives the two volumes to the user a newer image
+runs as.
 
 What changed since Part 2:
 
@@ -409,6 +415,9 @@ docker exec -i ritrovo-restore-postgres \
 
 docker run --rm -i -v ritrovo-restore-uploads:/dst alpine \
   tar -C /dst -xzf - < ../ritrovo-uploads.tgz
+
+docker run --rm -v ritrovo-restore-index:/index -v ritrovo-restore-uploads:/uploads alpine \
+  chown -R 10001:10001 /index /uploads
 ```
 
 On the test machine the restore took 1.8 seconds.

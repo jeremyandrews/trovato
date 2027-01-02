@@ -18,7 +18,13 @@
 
   var modal = null;
   var callback = null;
-  var currentPage = 1;
+  // The `next` of the last page loaded: where "Load more" goes on from.
+  var currentAfter = null;
+  // Each load's number: only the newest one's answer is shown, so an answer
+  // for an earlier search never lands in the grid or moves `currentAfter`.
+  var loads = 0;
+  // Whether a "Load more" is on its way: a second click waits for it.
+  var loadingMore = false;
   var currentType = '';
   var currentSearch = '';
 
@@ -100,7 +106,7 @@
     // Type filter
     overlay.querySelector('.media-picker-type-filter').addEventListener('change', function() {
       currentType = this.value;
-      currentPage = 1;
+      currentAfter = null;
       loadMedia(true);
     });
 
@@ -111,14 +117,13 @@
       var val = this.value;
       searchTimeout = setTimeout(function() {
         currentSearch = val;
-        currentPage = 1;
+        currentAfter = null;
         loadMedia(true);
       }, 300);
     });
 
     // Load more
     overlay.querySelector('.media-picker-load-more').addEventListener('click', function() {
-      currentPage++;
       loadMedia(false);
     });
 
@@ -169,25 +174,33 @@
   }
 
   function loadMedia(replace) {
+    if (!replace && loadingMore) return;
     var grid = document.getElementById('media-picker-grid');
+    var mine = ++loads;
+    loadingMore = !replace;
     if (replace) {
       grid.innerHTML =
         '<p class="media-picker-grid-message">' + escapeHtml(tr('Loading...')) + '</p>';
     }
 
     var params = new URLSearchParams();
-    params.set('page', currentPage);
+    if (!replace && currentAfter) params.set('after', currentAfter);
     params.set('per_page', '24');
     if (currentType) params.set('type', currentType);
     if (currentSearch) params.set('q', currentSearch);
 
     Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
       .then(function(data) {
+        if (mine !== loads) return;
+        loadingMore = false;
         if (replace) grid.innerHTML = '';
+        var loadMore = modal.querySelector('.media-picker-load-more');
 
-        if (data.data.length === 0 && currentPage === 1) {
+        if (data.data.length === 0 && replace) {
           grid.innerHTML =
             '<p class="media-picker-grid-message">' + escapeHtml(tr('No media found.')) + '</p>';
+          currentAfter = null;
+          loadMore.hidden = true;
           return;
         }
 
@@ -226,10 +239,12 @@
         });
 
         // Show/hide "Load more" button
-        var loadMore = modal.querySelector('.media-picker-load-more');
-        loadMore.hidden = data.data.length < 24;
+        currentAfter = data.next || null;
+        loadMore.hidden = !currentAfter;
       })
       .catch(function() {
+        if (mine !== loads) return;
+        loadingMore = false;
         if (replace) {
           grid.innerHTML =
             '<p class="media-picker-grid-message--error">' + escapeHtml(tr('Failed to load media.')) + '</p>';
@@ -252,7 +267,7 @@
       document.getElementById('media-picker-grid').style.display = '';
       document.getElementById('media-picker-upload').hidden = true;
       modal.querySelector('.media-picker-toolbar').style.display = '';
-      currentPage = 1;
+      currentAfter = null;
       loadMedia(true);
     }
 
@@ -316,7 +331,7 @@
       callback = opts.onSelect || function() {};
       currentType = opts.type || '';
       currentSearch = '';
-      currentPage = 1;
+      currentAfter = null;
 
       // Reset UI state
       modal.querySelector('.media-picker-type-filter').value = currentType;
