@@ -70,14 +70,14 @@ const KINDS: &[Kind] = &[
                  for that site, the shared one for each site that has none of its own",
             ),
             (
+                "crates/kernel/migrations/20270103020917_incompatible_group_types_per_site.sql",
+                8,
+                "gives a site the main site's templates its group types are made of, which it lacks",
+            ),
+            (
                 "crates/kernel/src/services/catalogue_split.rs",
                 8,
                 "the first start, which divides the rows between the two tables",
-            ),
-            (
-                "crates/kernel/src/services/site_templates.rs",
-                3,
-                "whether a site wrote a type itself, and the grants of the sites given a copy",
             ),
             (
                 "crates/kernel/src/catalogue.rs",
@@ -158,6 +158,11 @@ const KINDS: &[Kind] = &[
                 "the model: the rule's callers and the writes of one site's own set",
             ),
             (
+                "crates/kernel/migrations/20270103020917_incompatible_group_types_per_site.sql",
+                2,
+                "the weights of an item type a site is given, from the main site's to its own",
+            ),
+            (
                 "crates/kernel/src/config_storage/site.rs",
                 4,
                 "which sites hold the weight of an id, asked for every site at once",
@@ -170,6 +175,11 @@ const KINDS: &[Kind] = &[
                   job's.",
         since: "20270102190531",
         allowed: &[
+            (
+                "crates/kernel/migrations/20270103020917_incompatible_group_types_per_site.sql",
+                2,
+                "the lenses of an item type a site is given, from the main site's to its own",
+            ),
             (
                 "crates/kernel/src/display/store.rs",
                 11,
@@ -277,7 +287,38 @@ const KINDS: &[Kind] = &[
                   `group_types_of(tenant)`; in Rust use the group service (`groups()`) or the \
                   rules (`GroupRules`).",
         since: "20270103020917",
-        allowed: &[],
+        allowed: &[
+            (
+                "crates/kernel/src/group/rules.rs",
+                4,
+                "the rules: every site's types with their sites, each judged by its own, and for a list of every site's rows the site's type beside the main site's",
+            ),
+            (
+                "crates/kernel/src/group/service.rs",
+                7,
+                "the model: each statement names the site that owns the row, or that the main site does",
+            ),
+            (
+                "crates/kernel/src/import/group.rs",
+                4,
+                "the types of the one site imported into or exported, by its tenant id",
+            ),
+            (
+                "crates/kernel/src/import/item.rs",
+                1,
+                "whether an item the import writes is a group on the site it is for",
+            ),
+            (
+                "crates/kernel/src/services/site_templates.rs",
+                3,
+                "the main site's types and the copy of one site, each by its tenant id",
+            ),
+            (
+                "crates/kernel/src/host/sql_scope_tests.rs",
+                4,
+                "the statements the host rewrites to the site's own types",
+            ),
+        ],
     },
 ];
 

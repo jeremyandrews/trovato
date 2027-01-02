@@ -973,6 +973,14 @@ fn group_files_carry_each_sites_own_types() {
             let (_, member_is) = person(site, "member").await;
             let (_, manager_is) = person(site, "manager").await;
             let group = group_on(site, &name, &holds, &member_is, &manager_is).await;
+            // An import gives what the install's anonymous account wrote to one of
+            // the site's.
+            sqlx::query("UPDATE item SET author_id = $2 WHERE id = $1")
+                .bind(group.id)
+                .bind(manager_is.id)
+                .execute(&app().db)
+                .await
+                .unwrap();
             sites.push((site, group, own));
         }
         for (site, group, own) in &sites {

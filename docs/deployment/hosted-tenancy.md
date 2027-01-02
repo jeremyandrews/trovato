@@ -100,13 +100,11 @@ network's. The migration that makes the statistics per site is
 `_incompatible_` (see `UPGRADING.md`): stop every server of the previous
 release before it runs.
 
-Part 7 makes groups per site. A site sees the network's group types (every
-type saved on `NETWORK_HOST`, from the CLI or before this part) and its own
-(saved on its own host), never another site's: another site's type is not
-listed, not readable and cannot be used to create a group, and two sites may
-each own a type of the same machine name with different settings. A site
-cannot save or delete a network type, nor take a network type's name, and
-the network cannot take a name a site owns. A group, the items in it and its
+Part 7 makes groups per site, and since part S10 every site has its own group
+types: [a site's own group types](#a-sites-own-group-types) says how. Another
+site's type, the main site's too, is not listed, not readable and cannot be used
+to create a group, and two sites may each own a type of the same machine name with
+different settings. A group, the items in it and its
 memberships all belong to the group's site: an item of another site cannot
 be put in a group (refused exactly as a missing item is), another site's
 group cannot be changed or read (refused exactly as a missing group is),
@@ -158,7 +156,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | The kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per site (its own `tenant_id`) |
 | Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
-| Group types (`group_type`) | network types (`tenant_id` NULL) seen by every site, and each site's own (part 7) |
+| Group types (`group_type`) | each site's own; the main site's (`tenant_id` NULL) are the templates a new site is given copies of |
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per site, the group's site (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per site on a site (`group:grants:site:{site}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any site (part 7) |
 
@@ -281,7 +279,7 @@ What to do with a site on the report:
 Shared between sites (accounts and sessions are each site's own): the grants the
 network's `anonymous user` and `authenticated user` roles hold that no site role
 may, the network's text formats and workflow stages (every site reads them), the
-network's group types, search settings, languages and
+network's search settings, languages and
 translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
 makes every site self contained so it can move to another install; until
@@ -1042,20 +1040,42 @@ marked "Copy to new sites".
   `trovato config import --site` gives it what the files say, a changed shipped gather
   too.
 
-## A site's own text formats and group types
+## A site's own group types
 
-Every site inherits the network's text formats and group types.
+Every site has its own group types, and its groups follow those alone.
+
+- The `owner` role holds `administer site group types`. Where the `trovato_groups`
+  plugin runs, the owner adds, changes and deletes the site's types at
+  `/admin/structure/group-types` on the site's host. A type is deleted only while no
+  group uses it. Its item type stays.
+- A new site starts with a copy of every group type of the main site. A change on
+  the main site, where it takes `administer group types`, reaches no other site.
+- Give a site that is there already a copy of one, with the item types the group type
+  names that the site lacks, or make its copy as the main site's is now:
+
+  ```sh
+  trovato site adopt-template jibnotes group_type club
+  trovato site adopt-template jibnotes group_type club --replace
+  ```
+
+  A site with items of a type of that name that is no group type is refused: they
+  would become groups.
+- A list with `"network_wide": true` on the main site shows a site's group, or what is
+  in one, only when the site's type has the same visibility, roles and content types as
+  the main site's of that name. What another rule governs is left out.
+
+## A site's own text formats
+
+Every site inherits the network's text formats.
 A site may also own some of its own, which only that site sees and uses:
 
 - The `owner` role holds `administer site text
-  formats` and `administer site group types`. With them the owner uses
-  `/admin/config/formats` and,
-  where the `trovato_groups` plugin runs, `/admin/structure/group-types` on
+  formats`. With it the owner uses
+  `/admin/config/formats` on
   the site's host to add and edit the site's own definitions. A network
-  format or group type shows as not found there and is never
+  format shows as not found there and is never
   edited from a site: it is changed on the main site with `administer site`
-  (formats: `administer text formats`, group types: `administer group
-  types`). A group type the site adds gets the site's own item type.
+  and `administer text formats`.
 - A site's format never takes a name the network already uses, and the network
   cannot later create one a site already owns (the install refuses it with a
   name clash; rename the site's first).
@@ -1064,7 +1084,8 @@ A site may also own some of its own, which only that site sees and uses:
   site role may hold `use <format>` for the site's own format, which the
   network operator grants with `trovato site role add <site> <role>
   --permission "use <format>"`.
-- Deleting a site deletes its own types, formats and gathers with it.
+- Deleting a site deletes its formats with it, as it does its types, group types and
+  gathers.
 - A single site install is unchanged.
 
 ## Plugins per site

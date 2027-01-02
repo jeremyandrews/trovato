@@ -196,7 +196,7 @@ closed V14 and V15, so 20 are open.
 | `group_membership_role` | site | group | via group | - | no `tenant_id`; refused to plugins |
 | `group_relationship` | site | `tenant_id` | `tenant_id` | - | part 7 |
 | `group_stats` | site | group | via group | - | derived counts |
-| `group_type` | both | `tenant_id`; NULL network | `tenant_id` | V13 | network types read live |
+| `group_type` | both | `tenant_id`; NULL main site | `tenant_id` | - | the main site's are the templates |
 | `image_set` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` (B478h) |
 | `image_style` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
@@ -525,9 +525,8 @@ within each group by what breaks a move.
   `stage_item_revision`, `stage_published_revision`,
   `stage_retired_copy_translation` and `config_stage_association` have no
   `tenant_id`. Part S9.
-- **V13. Group types.** `group/service.rs` reads `tenant_id IS NULL OR
-  tenant_id = $2`; `group_type_no_shadow` refuses the name. Part S10 (with
-  BG52c and BG65).
+- **V13. Group types.** Closed by S10: a site uses its own group types alone,
+  and the main site's are templates.
 - **V14. Search field configurations.** Closed by S11: a site's own weights
   are rows of `site_search_field_config`, and `config import --site` takes them.
 - **V15. Display lenses.** Closed by S11: a site's own lenses are rows of
@@ -1199,7 +1198,7 @@ written work it continues, replaces or must merge beside.
 | S7 | Gathers keyed per site: `gather_query` holds the catalogue and `site_gather_query` every site's own, keyed `(tenant_id, query_id)`; a site's gather may take a catalogue gather's id; operator written gathers serve only on the main site and are templates for new sites; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10). Tiles became each site's own when BG15 moved them to placements | migration, `gather/store.rs`, `gather/registry.rs`, `gather/gather_service.rs`, `routes/live.rs`, `services/catalogue_split.rs`, `services/site_templates.rs`, `config_storage/*` | S4 | landed | builds on BG55 and BG66a's router rebuild |
 | S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it could use, which its tags name already; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/tag_kind.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs`, `config_storage/*`, `host/sql_scope.rs`, `services/site_templates.rs` | S4 | landed | - |
 | S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their site; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
-| S10 | Group types are site data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the site owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a site's own types) |
+| S10 | Group types are site data: every existing site gets its own copy of each network group type, a site reads its own alone, the main site's are templates for new sites, the site owner administers them (V13) | migration, `group/rules.rs`, `group/service.rs`, `services/site_templates.rs`, `tenant_scope.rs` | S5 | landed | BG65 (owner administers group types), BG52c (group types from a site's own types) |
 | S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | landed | the static index per site (S12) |
 | S12 | Each site's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
 | S13 | Votes: `vote_kind` per site, `vote`, `vote_aggregate`, `vote_reaction_count` name their site, taken from the item or comment they target (V17) | migration, `votes/` | S4 | 1 h | - |
@@ -1286,9 +1285,9 @@ V7 is closed: every site has its own item types. A site changes any type it uses
 - **Caches.** The registry keeps the shared rows once and each site's own by `(site, name)`; a site's change clears that site's entries alone, on every server.
 - **A guard.** `definitions_read_by_site_test` reads the source and fails when code reads either table outside a reviewed list, naming the function to use.
 
-**For the next kind.** S6 and S10 do the same for text formats and group types (S7 did for gathers, with every own row in the table keyed by site): an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of text formats are in the catalogue files already.
+**For the next kind.** S6 does the same for text formats (S7 did for gathers, with every own row in the table keyed by site; no group type is shipped, so S10 kept its one table): an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of text formats are in the catalogue files already.
 
-**What stayed by name.** Search field weights and display lenses applied to a type's name on every site until S11, below. Group types are S10's.
+**What stayed by name.** Search field weights and display lenses applied to a type's name on every site until S11, and group types until S10, both below.
 
 **Measured.** On a database of 100 sites, 30 item types (20 shipped, 5 of them changed by an administrator, 5 the main site wrote, 5 of sites' own) and 100,597 items, on a shared developer machine under load, a debug build: `trovato migrate` took 6.9 s in all; the first start answered after 4.9 s and the second after 3.8 s. The first start wrote 995 copies (5 changed types for 100 sites, 5 templates for the other 99) and changed no item; what each site reads of its types, 2,505 rows, was the same before and after. The item's type is one lookup in `site_item_type_pkey` and one of the 25 rows of `item_type`, which PostgreSQL reads whole because the table fits a page or two and by `item_type_pkey` where sequential scans are off. A page asks no statement more than before.
 
@@ -1331,6 +1330,23 @@ V11 is closed: every site has its own categories. A site's owner renames, reorde
 - **A guard.** `category` is an entry of `KINDS` in `definitions_read_by_site_test`.
 
 **Measured.** On a database with 100 sites beside the main one, 10 categories of the main site and 100,000 tags, the migration took 0.18 s and the whole `trovato migrate` 6 s. It made 1,000 copies, and no row of `item` changed. With 297 of the tags on 94 sites in a category that only another site has, it made 179 copies more and took as long (0.17 s, 0.09 s of it for those copies). The tag list of a category and the lookup of a tag's address read the tags through `idx_item_tag_prefix` and `idx_item_tag_slug` alone (1 ms and less); the stages beside them are one small table with an index for each, which the planner reads whole while it holds a few rows.
+
+## What S10 built
+
+V13 is closed: every site has its own group types. A site's owner changes and deletes any of them, and neither another site nor the main site is touched; what the main site changes reaches no other site.
+
+- **One table, one rule.** `group_type` did not change. A row that names a site is that site's, and a row with a NULL `tenant_id` is the main site's and a template. A site reads its own rows alone and the main site, a single site and work outside a site the rows without one. In SQL the rule is `group_type_of(tenant, name)` for one name and `group_types_of(tenant)` for all, two plain functions the planner puts into the calling statement; in Rust it is `GroupRules::for_site`. No group type is shipped with the code, so there is no catalogue beside the main site's rows, no mark for a template and no copy on write, as item types have.
+- **The upgrade** (`incompatible_group_types_per_site`) runs in one transaction, with planned downtime. Each site gets a copy of every group type of the main site, used or not: an owner could make a group of any. No item, group, member or count is written. An item type a copied group type names, the one of its own name included, which the site does not have, comes with it, with its weights and lenses, unless the site could not have it (a name of a link that the site's comments take, say): then a warning names it, the group type stays as it is, and the site reads that type as little as before. A site that has a group type of a name of the main site's, which the trigger `group_type_no_shadow` kept out, stops the upgrade before anything changes. The trigger is gone. The copies have no row in `template_origin`.
+- **Names.** A site may have a type of any name that is no item type of its own. A new type on a site is refused when the site has an item type of the name, since the items would become groups.
+- **New sites and adoption.** `create_site` copies every group type of the main site, after the item types (`TemplateKind::GroupType`), and `trovato site adopt-template <site> group_type <name> [--replace]` gives one to a site that is there. It refuses a site that has items of an item type of that name and no group type of it, a `--replace` that drops a content type a group still holds items of, and a type that would nest groups. The row of `template_origin` goes with the type, by a trigger.
+- **Who administers.** `administer site group types`, which every `owner` role holds, opens the screens on the site's host as before; they now list the copies, and a type no group uses can be deleted there (`delete-group-type`).
+- **The access rule** did not change, and a site's groups follow the site's own row in the check, in every listing and in the grants kept in Redis.
+- **A list of every site's rows** on the main site (`"network_wide": true`) judges rows by the main site's rules. A group of another site, or what is in one, is listed only when that site's type and the main site's of the name are the same in all an access decision reads, which the statement compares row by row (`GroupPredicate::ruled_as_on_the_main_site`); every other one is left out. Before, every site followed the main site's type, so such a list shows after the upgrade what it showed until a site changes its copy. What decides no access (the join policy, limits, what a creator gets) is not compared.
+- **Plugins.** A plugin's own SQL over `group_type` on a site's host reads and writes the site's rows and no row of the main site's (`tenant_scope::reads_the_networks_rows`).
+- **Import and export.** Both take and write the types of the site they are for.
+- **A guard.** `group_type` is an entry of `KINDS` in `definitions_read_by_site_test`.
+
+**Measured.** On a database with 100 sites beside the main one, 5 group types of the main site, 5,000 groups and 100,000 memberships, the migration took 24 ms. It made 500 group types and, for the one item type the sites lacked, 100 item types and 100 grants; no row of `item` or `group_relationship` changed. Every page of a site that shows a group, its content, its members or a directory runs the same statements as before. A list of every site's rows on the main site, over 20,000 posts that are each in a group, counts them in 0.65 s where it took 0.46 s: each row's type and its group's are looked up by index.
 
 ## What S11 built
 
@@ -1795,8 +1811,9 @@ item writes, stay refused on a site host, as does a scoped table that has no
 from the catalog, once per table per process (`host::table_shape`):
 
 - A read adds `tenant_id = '<site>'` to the statement's conditions. Where
-  `NULL` means network wide (`group_type`, `plugin_queue`
-  and the other `SITE_TAGGED_TABLES` whose column is nullable), it adds
+  `NULL` means network wide (`plugin_queue`
+  and the other `SITE_TAGGED_TABLES` whose column is nullable, but for
+  `group_type`, whose row without a site is the main site's own), it adds
   `(tenant_id = '<site>' OR tenant_id IS NULL)`: the network's rows are
   every site's to read. Only the kernel's tables say so: a declared plugin
   table whose `tenant_id` may be `NULL` keeps its `NULL` rows from every
@@ -2126,8 +2143,8 @@ with roles and assignments optionally scoped to a site:
   (BG151), `administer site menus` for its own menus (BG79), `view site audit
   trail` for its own audit trail (S26), and `administer site group
   types` for the site's own group types (BG65); not `administer group
-  types`, which stays network only because a network group type reaches every
-  site). `author` (`create {type} content` for each network content type there
+  types`, which stays network only because the main site's group types are what
+  every new site starts with). `author` (`create {type} content` for each network content type there
   is at that moment, edit and delete and publish their own, comments) and `moderator`
   (moderate comments) are seeded beside it, and `owner` is assigned to the
   owner. A site adds its own roles, or permissions to one, through
@@ -2150,7 +2167,7 @@ with roles and assignments optionally scoped to a site:
   `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
   a short allowlist) is refused when granted to a site role and dropped from
   what any assignment on a site grants when it is read. `administer group
-  types` is one of them: a network group type reaches every site. Its site
+  types` is one of them: a new site gets a copy of each of the main site's. Its site
   counterpart, `administer site group types`, opens a site's own group types
   on the site's host; there a gate a plugin declared on `administer group
   types` (the `trovato_groups` type screens and their admin link) is decided
@@ -2889,7 +2906,8 @@ places, and the code was followed:
   and `group_stats` with its own SQL for the public directory, a group's
   content tab and its counts.
 
-**What changed.**
+**What changed.** S10 replaced what this says of the network's group types: a site
+reads its own alone.
 
 - Migration `20261231000100` (`_incompatible_`: the previous release's
   group type save names the old key as its `ON CONFLICT` arbiter) adds

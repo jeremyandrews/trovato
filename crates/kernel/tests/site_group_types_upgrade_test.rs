@@ -388,15 +388,6 @@ async fn the_upgrade_takes_every_old_row_and_gives_missing_item_types() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
-         VALUES ($1, 'system@lacks', $2, 'system', 'system')",
-    )
-    .bind(Uuid::now_v7())
-    .bind(lacks)
-    .execute(&pool)
-    .await
-    .expect("the site's system role");
-    sqlx::query(
         "INSERT INTO item_type (type, label, plugin, settings, kind, template) \
          VALUES ('remark', 'Remark', 'core', '{\"fields\": []}', 'comment', TRUE)",
     )

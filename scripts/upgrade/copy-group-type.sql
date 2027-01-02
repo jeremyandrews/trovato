@@ -3,9 +3,9 @@
 -- sites several new names and left the group types behind: a copy of the group type
 -- `translation` under the type's name, and its place beside `translation` wherever a
 -- group type of the network lists that. UPGRADING.md, "Types renamed to several
--- names", says when. Works on 0.107.0 and later, until each site has its own group
--- types: after that upgrade a site changes its own on its group type screens, and this
--- stops and says so.
+-- names", says when. Works on 0.107.0 and later, until the upgrade that gives each site
+-- its own group types: from then on `rename-translation-type.sql` does it for each site,
+-- and this stops and says so.
 --
 -- Put the item type's name in the second SET LOCAL line of a copy of this file, and
 -- run it as those notes say. The first line stays as it is, except for a name that was
@@ -31,7 +31,7 @@ DECLARE
     whose TEXT;
 BEGIN
     IF to_regproc('group_types_of') IS NOT NULL THEN
-        RAISE EXCEPTION 'each site has its own group types now: change them on the screen Group types of the site';
+        RAISE EXCEPTION 'each site has its own group types now, so none is copied: run rename-translation-type.sql for each site, with its new name';
     END IF;
     -- What a type `profile` had is for its own rename to move.
     IF old = 'profile' THEN

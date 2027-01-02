@@ -50,7 +50,7 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
-| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type`, `category` and `gather`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the kinds are `role`, `item_type`, `group_type`, `category` and `gather`. Run again it changes nothing; `--replace` makes the copy as the template is now and prints what it added and removed. |
 | `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
@@ -441,6 +441,7 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
 - `adopt-template` gives an existing site its own copy of a network template.
   The kinds are `role`, whose `<id>` is the network role's machine name,
   `item_type`, whose `<id>` is the machine name of a type the main site wrote,
+  `group_type`, whose `<id>` is the machine name of a group type of the main site,
   `category`, whose `<id>` is the machine name of a category of the main site, and
   `gather`, whose `<id>` is the id of a gather the main site marked "Copy to new
   sites". A gather whose route or feed path another gather of the site has is refused,
@@ -454,7 +455,12 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
   are of when the site has none of that name; a site that has one of the name keeps it,
   and with `--replace` it is made as the template is now, `added: ` and
   `removed: ` naming its fields, while the site's items keep what they hold. A type
-  the kernel or a plugin ships is refused: every site has it. For a role: a new
+  the kernel or a plugin ships is refused: every site has it.
+  A group type is copied with its settings, roles and the permissions of those, and
+  with each item type it names that the site has not. A site that has items of a type
+  of the name, and no group type of it, is refused: they would become groups.
+  `--replace` is refused while a group holds items of a type the template has dropped.
+  For a role: a new
   site gets a copy of every ordinary network role when it is created; this is
   for a site made before the role existed. The copy holds the permissions a
   site role may hold of the network role's, is given to nobody, and records the

@@ -977,10 +977,20 @@ fn a_list_left_behind_is_put_right(own: bool, named: bool, upgraded: bool) {
         attempt(db, &rename("profile", "people", of))
             .await
             .unwrap_or_else(|e| panic!("{what}: {e}"));
+        // After the upgrade each site has group types of its own; the ones looked at
+        // are those the groups here follow.
+        let of_site = if upgraded && own {
+            format!("WHERE tenant_id = '{one}'")
+        } else {
+            "WHERE tenant_id IS NULL OR machine_name = 'people'".to_string()
+        };
         let lists = texts(
             db,
-            "SELECT machine_name || ' ' || (config #>> '{content_types,0,item_type}') || ' ' \
-                    || jsonb_array_length(config -> 'content_types') FROM group_type ORDER BY 1",
+            &format!(
+                "SELECT DISTINCT machine_name || ' ' || (config #>> '{{content_types,0,item_type}}') \
+                 || ' ' || jsonb_array_length(config -> 'content_types') FROM group_type {of_site} \
+                 ORDER BY 1"
+            ),
         )
         .await;
         assert_eq!(lists, ["club people 1", "people page 1"], "{what}");
@@ -1047,6 +1057,12 @@ fn a_group(site: Uuid, kind: &str, holds: &str) -> String {
 const LISTED: &str = "SELECT v ->> 'item_type' FROM group_type, \
      jsonb_array_elements(config -> 'content_types') v WHERE machine_name = 'club' ORDER BY 1";
 
+/// What the group type `club` of `site` lists, in order, after each site has its own.
+async fn listed_on(db: &PgPool, site: Uuid) -> Vec<String> {
+    let of_site = format!("WHERE tenant_id = '{site}' AND");
+    texts(db, &LISTED.replace("WHERE", &of_site)).await
+}
+
 /// An older copy of the script gave the types of two sites two names, and left
 /// the old one in what a group type of the network holds. Each run puts its own
 /// name beside what is there; the old name, and the line of the query that finds
@@ -1069,14 +1085,24 @@ fn two_new_names_are_both_listed(upgraded: bool) {
             assert!(open.contains(name), "{name}: {open}");
         }
         run(db, &rename("profile", "people", "one")).await;
-        assert_eq!(texts(db, LISTED).await, ["people", "profile"]);
+        if upgraded {
+            assert_eq!(listed_on(db, one).await, ["people"]);
+            assert_eq!(listed_on(db, two).await, ["profile"]);
+        } else {
+            assert_eq!(texts(db, LISTED).await, ["people", "profile"]);
+        }
         let open = texts(db, &check_query("profile")).await.join("\n");
         assert!(
             open.contains("members") && !open.contains("people"),
             "{open}"
         );
         run(db, &rename("profile", "members", "two")).await;
-        assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+        if upgraded {
+            assert_eq!(listed_on(db, one).await, ["people"]);
+            assert_eq!(listed_on(db, two).await, ["members"]);
+        } else {
+            assert_eq!(texts(db, LISTED).await, ["members", "people"]);
+        }
         assert!(texts(db, &check_query("profile")).await.is_empty());
     });
 }
@@ -1155,8 +1181,9 @@ async fn refusal(db: &PgPool, sql: &str) -> (String, String) {
 /// Three sites whose types an older copy of the script gave three names, done as
 /// the notes say: the script that copies for every name but one, and the rename for
 /// the last. Each name has the group type and its place on both lists that had the
-/// old one, whichever groups hold something, if any do, and whichever name is last;
-/// before the upgrade and after it.
+/// old one, whichever groups hold something, if any do, and whichever name is last.
+/// After the upgrade each site has group types of its own: the rename does it for each
+/// site, and the script that copies says so.
 #[test]
 fn types_with_several_new_names_each_have_what_the_old_one_had() {
     const EACH: [&str; 3] = ["members", "people", "staff"];
@@ -1179,9 +1206,6 @@ fn types_with_several_new_names_each_have_what_the_old_one_had() {
                 ),
             )
             .await;
-            if upgraded {
-                migrate(db, None).await.expect("the upgrade");
-            }
             // What the older copy left: the types renamed, no group type with them.
             for list in ["club", "team"] {
                 run(db, &a_type(None, list)).await;
@@ -1197,6 +1221,24 @@ fn types_with_several_new_names_each_have_what_the_old_one_had() {
                 }
             }
 
+            if upgraded {
+                migrate(db, None).await.expect("the upgrade");
+                let told = attempt(db, &copy_for("people")).await.expect_err("no copy");
+                assert!(told.contains("rename-translation-type.sql"), "{told}");
+                for (name, (site, id)) in EACH.into_iter().zip(sites) {
+                    run(db, &rename("translation", name, site)).await;
+                    let own = format!(
+                        "SELECT machine_name FROM group_type WHERE tenant_id = '{id}' ORDER BY 1"
+                    );
+                    let mut expected = ["club", "team", name];
+                    expected.sort_unstable();
+                    assert_eq!(texts(db, &own).await, expected, "{what}");
+                    assert_eq!(listed_on(db, id).await, [name], "{what}");
+                }
+                let open = texts(db, &check_query("translation")).await;
+                assert!(open.is_empty(), "{what}: {open:?}");
+                continue;
+            }
             for (at, name) in EACH.into_iter().enumerate() {
                 if at != last {
                     run(db, &copy_for(name)).await;

@@ -6993,13 +6993,14 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
         ensure_item_type(app).await;
         let name = group_type_name(app, "rel");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_site(app, "bg4k-ra", admin).await;
-        let (_host_b, tenant_b) = seed_site(app, "bg4k-rb", admin).await;
+        // A and B are made after it, so each has a copy of its own.
         let groups = app.state.groups();
         groups
             .save_type(&group_type_named(&name, GroupVisibility::Public))
             .await
-            .expect("save the network type");
+            .expect("save the main site's type");
+        let (_host_a, tenant_a) = seed_site(app, "bg4k-ra", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4k-rb", admin).await;
         let group_a = group_on(app, tenant_a, &name, "bg4k rel A").await;
         let item_a = item_on(app, tenant_a, "bg4k rel A item", admin, json!({}))
             .await
@@ -11363,6 +11364,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/group-types/bg4j-missing"),
     ("GET", "/admin/structure/group-types/bg4j-missing/roles"),
     ("POST", "/admin/structure/group-types/bg4j-missing/roles"),
+    ("GET", "/admin/structure/group-types/bg4j-missing/delete"),
+    ("POST", "/admin/structure/group-types/bg4j-missing/delete"),
     ("POST", "/api/v1/tools/bg4j-missing"),
     ("PUT", "/api/v1/votes/up/item/{item}"),
     ("DELETE", "/api/v1/votes/up/item/{item}"),
@@ -14498,23 +14501,23 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
             role("member", RoleScope::Insider, false, &["view group"]),
             role("manager", RoleScope::Individual, true, &[]),
         ];
-        app.state
-            .groups()
-            .save_type(&group_type)
+        let on_a = scope_of(a.tenant);
+        tenant_scope::scope(on_a, app.state.groups().save_type(&group_type))
             .await
-            .expect("group type");
+            .expect("A's group type");
         let db = app.db.clone();
         let type_name = machine.clone();
-        defer_cleanup(move || async move {
-            let _ = app.state.groups().delete_type(&type_name).await;
-            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
-                .bind(&type_name)
-                .execute(&db)
-                .await;
-            let _ = trovato_kernel::models::ItemType::delete(&db, &type_name).await;
+        defer_cleanup(move || {
+            tenant_scope::scope(on_a, async move {
+                let _ = app.state.groups().delete_type(&type_name).await;
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&type_name)
+                    .execute(&db)
+                    .await;
+                let _ = trovato_kernel::models::ItemType::delete(&db, &type_name).await;
+            })
         });
 
-        let on_a = scope_of(a.tenant);
         let group = tenant_scope::scope(on_a, async {
             let group = app
                 .state
@@ -14543,9 +14546,7 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
 
         // An invitation links the "my groups" page.
         group_type.join_policy = JoinPolicy::Invite;
-        app.state
-            .groups()
-            .save_type(&group_type)
+        tenant_scope::scope(on_a, app.state.groups().save_type(&group_type))
             .await
             .expect("invite only");
         tenant_scope::scope(on_a, async {
@@ -14796,13 +14797,14 @@ fn the_invitation_sweep_runs_each_sites_events_in_that_sites_scope() {
         });
         let network = group_type_name(app, "sweep");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_site(app, "b599-ta", admin).await;
-        let (_host_b, tenant_b) = seed_site(app, "b599-tb", admin).await;
+        // A and B are made after it, so each has a copy of its own.
         let groups = app.state.groups();
         groups
             .save_type(&group_type_named(&network, GroupVisibility::Public))
             .await
             .expect("save the type");
+        let (_host_a, tenant_a) = seed_site(app, "b599-ta", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "b599-tb", admin).await;
         let group_a = group_on(app, tenant_a, &network, "b599 A group").await;
         let group_b = group_on(app, tenant_b, &network, "b599 B group").await;
 

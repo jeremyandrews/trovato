@@ -322,6 +322,15 @@ async fn add_type(
     .await
 }
 
+/// The rows of `name` ([`type_rows`]) of the main site and of the site `of`: a
+/// site another test makes meanwhile has a copy of the main site's too.
+async fn rows_of(app: &TestApp, name: &str, of: Uuid) -> Vec<(Option<Uuid>, String)> {
+    let mut rows = type_rows(app, name).await;
+    rows.retain(|(site, _)| site.is_none_or(|site| site == of));
+    rows.sort();
+    rows
+}
+
 /// The stored rows of group type `name`: `(tenant_id, label)` each.
 async fn type_rows(app: &TestApp, name: &str) -> Vec<(Option<Uuid>, String)> {
     sqlx::query_as(
@@ -798,7 +807,7 @@ fn a_group_type_of_the_main_site_cannot_be_edited_from_a_sites_host() {
             "POST to the main site's type"
         );
         assert_eq!(
-            type_rows(app, &net).await,
+            rows_of(app, &net, a.id).await,
             vec![(None, "Network clubs".to_string())]
         );
         let (status, location) = add_type(app, host, &a.owner, &net, "Ours").await;
@@ -806,10 +815,8 @@ fn a_group_type_of_the_main_site_cannot_be_edited_from_a_sites_host() {
             status.is_redirection(),
             "adding a type of the name: {status} {location:?}"
         );
-        let mut rows = type_rows(app, &net).await;
-        rows.sort();
         assert_eq!(
-            rows,
+            rows_of(app, &net, a.id).await,
             vec![
                 (None, "Network clubs".to_string()),
                 (Some(a.id), "Ours".to_string())

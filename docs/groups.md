@@ -296,7 +296,7 @@ that cannot be reached is a miss.
 
 | Table | Columns |
 |---|---|
-| `group_type` | `machine_name`, `label`, `config` (the settings above, as JSON), `created`, `changed`, `tenant_id` (NULL for a network type, else the site that owns it); the machine name is unique among the network's types and within each site's |
+| `group_type` | `machine_name`, `label`, `config` (the settings above, as JSON), `created`, `changed`, `tenant_id` (the site that owns it, NULL for the main site); the machine name is unique within each site's types |
 | `group_relationship` | `id`, `group_id` (the group item), `kind` (`member` or `content`), `target_type` (`user` or `item`), `target_id`, `owner_id`, `state` (`active`, `pending`, `invited`), `created`, `data` (JSON), `tenant_id` (the group's site); unique on group, kind, target type and target |
 | `group_membership_role` | `relationship_id`, `role`: the individual roles of one membership |
 | `group_stats` | `group_id` (key), `member_count` (active members), `content_count`, `last_activity`; every change moves the counts by what it added or removed, so a write costs the same in a group of any size |
@@ -379,13 +379,15 @@ The `trovato_groups` plugin serves the pages, none of which needs JavaScript:
 | `POST /group/<id>/action` | Every button: a plain form carrying the page's CSRF token |
 | `/admin/structure/group-types` | Group types: add one, edit its settings (visibility, join policy, member limit, invitation lifetime) |
 | `/admin/structure/group-types/<type>/roles` | What each role of a type may do |
+| `/admin/structure/group-types/<type>/delete` | Delete a type that no group uses, after a question |
 
 The administration needs the permission `administer group types` on the
 main site and a single site. On a site's own host it needs `administer site
 group types` instead, which the site's `owner` role holds: there the screens
-list, add and edit the site's own types and their roles only, a network type
-or another site's shows as not found, and a type of a name the network's
-item types already use is refused as a name clash. `administer group types`
+list, add, edit and delete the site's own types and their roles, the copies the
+site was given among them. Another site's type, the main site's too, shows as not
+found, and a new type of a name one of the site's item types has is refused as a
+name clash. `administer group types`
 is network only and opens nothing on a site's host. The
 directory and "My groups" are served from the item API and the group host
 calls, which apply the same access rule as every other listing, rather than
@@ -405,12 +407,12 @@ which reads as itself and may change no membership:
 | `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
 | `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance (joining an `open` group one is already in, as its creator is, changes nothing and answers `join`); for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
-| `group-directory` | `type-name`: the directory as the user sees it on the current site: the group types the site sees (the network's and, on a site's host, its own), by label, with `machine_name`, `label`, `join_policy`, `visibility` and `groups`. `groups` is filled for the type named, or for every type when the name is empty, and is empty for the others, so a name of no type gives the types alone. A type's groups are those the user may view among its first 100 published groups (the limit is on the candidates, before access), each with `group_id`, `title`, `member_count` and `content_count`. The groups are decided by the item check and their counts read once a type. A reply too large for the caller's buffer is `-103`, never cut short, so a caller whose whole directory overflows asks again a type at a time; a background principal gets `-112` |
-| `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` (on a site's own host `administer site group types`, and only the site's own types) |
+| `group-directory` | `type-name`: the directory as the user sees it on the current site: the site's own group types, by label, with `machine_name`, `label`, `join_policy`, `visibility` and `groups`. `groups` is filled for the type named, or for every type when the name is empty, and is empty for the others, so a name of no type gives the types alone. A type's groups are those the user may view among its first 100 published groups (the limit is on the candidates, before access), each with `group_id`, `title`, `member_count` and `content_count`. The groups are decided by the item check and their counts read once a type. A reply too large for the caller's buffer is `-103`, never cut short, so a caller whose whole directory overflows asks again a type at a time; a background principal gets `-112` |
+| `group-types`, `save-group-type`, `delete-group-type` | Read, save and delete the group types of the site, for a user holding `administer group types` (on a site's own host `administer site group types`). A type with groups is not deleted (`-113`) |
 
 Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
-(the join policy or the membership's state, or, saving a group type, a name
-taken: a network type's or, for a site's new type, a shipped item type's)
+(the join policy or the membership's state; saving a new group type on a site, a
+name one of its item types has; deleting a group type, a group that uses it)
 and `-114` the group is full.
 `tap_group_relationship` now carries an `action` as well as the `event`:
 `create`, `add`, `remove`, `join`, `leave`, `request`, `approve`, `reject`,
@@ -475,18 +477,19 @@ In `host` mode (hosted tenancy, `docs/design/hosted-tenancy.md`) groups work
 inside each site as they do on a single site, and nothing on one site can
 join, count, list or reason about another site's group or grouped item.
 
-- **Types, network or per site.** A type saved on the main site, from the
-  CLI or on a single site is the network's (`group_type.tenant_id` NULL) and
-  every site sees it. A type saved on a site's own host is that site's, seen
-  there only: another site cannot list, read or create a group of it, and
-  may own a type of the same machine name with its own settings, which its
-  own groups follow. A site cannot save or delete a network type or take a
-  network type's name, and the network cannot take a name a site owns (a
-  trigger holds this under concurrency). Every site sees a network type, so
-  a network type may not hold any site's groups as its content. A site's
-  own type gets the site's own item type, and a new site type whose name an
-  item type the site reads from the catalogue already uses is refused with the same name clash item
-  types give. Deleting a site deletes its own types.
+- **Types per site.** Every site has its own group types and uses no other.
+  Another site cannot list, read or create a group of one, and may own a type of
+  the same machine name with its own settings, which its own groups follow. A type
+  saved on the main site, from the CLI or on a single site is the main site's
+  (`group_type.tenant_id` NULL). It is a template as well: a new site starts with a
+  copy of each, and `trovato site adopt-template <site> group_type <name>` gives one
+  to a site that is there already, with the item types the group type names that the
+  site lacks. The copy is the site's from then on: its owner changes and deletes it,
+  and a change on the main site does not reach it. `--replace` makes it as the main
+  site's is now. A site's
+  own type gets the site's own item type, and a new one whose name an item type of
+  the site has is refused with the same name clash item
+  types give. Deleting a site deletes its types.
 - **Relationships on the group's site.** A group is an item, so it is its
   site's. Every write locks the group under the request's site filter
   (`GroupService::lock_group_on_site`, the one check every path uses), so
@@ -501,7 +504,7 @@ join, count, list or reason about another site's group or grouped item.
   user's "my groups" and the groups of an item read the request's site only.
 - **Caches per site.** A grant entry computed on a site is keyed by the site
   and computed from the viewer's memberships of that site's groups alone; a
-  site type's epoch names its site. A network type's epoch, and every key on
+  site type's epoch names its site. The epoch of the main site's types, and every key on
   a single site and the main site, are the keys they were, so a single
   site's cache behaves exactly as before. The user epoch stays per user: a
   membership change on any site retires that user's entries on every site.
