@@ -308,6 +308,8 @@ structure Input where
   cache_control_if_sets_cookie : Option (List Char)
   /-- The `Vary` lines the handler or plugin set, in order. -/
   vary : List (List Char)
+  /-- The page holds a live block (`LivePage`). -/
+  live : Bool
   deriving Repr
 
 /-- The headers the layer leaves. -/
@@ -332,6 +334,7 @@ structure DecisionInput where
   sets_cookie : Bool
   language_publicly_cacheable : Bool
   handler_set_cache_control : Bool
+  live : Bool
 
 /-- `request_may_be_shared`: the request half of the one shareability rule, a
 `GET` or `HEAD` carrying neither the session cookie nor `Authorization`. The
@@ -346,7 +349,7 @@ def DecisionInput.requestPart (d : DecisionInput) : Bool :=
 
 /-- `DecisionInput::response_part`. -/
 def DecisionInput.responsePart (d : DecisionInput) : Bool :=
-  d.status_is_200 && d.is_html && !d.sets_cookie && d.language_publicly_cacheable
+  d.status_is_200 && d.is_html && !d.sets_cookie && d.language_publicly_cacheable && !d.live
 
 /-- `DecisionInput::could_be_shared`: the one shareability rule, both halves.
 `decide` asks it (`decide_public_iff`), and so does the page cache's store. -/
@@ -358,7 +361,7 @@ def decide (d : DecisionInput) : Decision :=
   if d.handler_set_cache_control then .LeaveAlone
   else if d.s_maxage > 0 && d.couldBeShared then .Public
   else if d.has_session_cookie || d.has_authorization || !d.method_is_get_or_head ||
-      d.sets_cookie then .PrivateNoStore
+      d.sets_cookie || d.live then .PrivateNoStore
   else .Nothing
 
 /-- `DecisionInput::page_cacheable`: shareable, and no handler took the caching
@@ -377,7 +380,8 @@ theorem decide_public_iff (d : DecisionInput) :
 
 /-- Whether the request or response is one the kernel keeps private. -/
 def privateRequired (i : Input) : Bool :=
-  i.has_session_cookie || i.has_authorization || !i.method_is_get_or_head || i.sets_cookie
+  i.has_session_cookie || i.has_authorization || !i.method_is_get_or_head || i.sets_cookie ||
+    i.live
 
 /-- The `Cache-Control` lines after the `CacheControlIfSetsCookie` swap. -/
 def handlerLines (i : Input) : List (List Char) :=
@@ -405,7 +409,8 @@ def decisionInput (i : Input) : DecisionInput :=
     has_authorization := i.has_authorization
     sets_cookie := i.sets_cookie
     language_publicly_cacheable := i.language_publicly_cacheable
-    handler_set_cache_control := (prepare i).1 ≠ [] }
+    handler_set_cache_control := (prepare i).1 ≠ []
+    live := i.live }
 
 /-- `write_decision`. -/
 def write (d : Decision) (i : Input) (cc vary : List (List Char)) : Output :=

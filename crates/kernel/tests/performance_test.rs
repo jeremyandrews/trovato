@@ -690,6 +690,126 @@ fn page_with_item_references() {
     });
 }
 
+/// Pages of live page builder blocks (B651): a page with one block its plugin
+/// draws and a page with ten call that plugin once each, and cost the same
+/// statements. Neither is kept by the page cache, so the warm visit calls it too.
+///
+/// As [`page_with_item_references`], the test holds the site alone while its
+/// type and items exist and removes them before it lets go.
+#[test]
+fn pages_with_live_blocks() {
+    run_test(async {
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let page_type = "perf_live_page";
+
+        let alone = site.alone().await;
+        app.cleanup_content_type_on_exit(page_type);
+        let pool = app.db.clone();
+        common::perf::defer_cleanup_alone(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(page_type)
+                .execute(&pool)
+                .await;
+        });
+        let field = trovato_sdk::types::FieldDefinition::new(
+            "field_layout",
+            trovato_sdk::types::FieldType::PageBuilder,
+        );
+        app.state
+            .content_types()
+            .replace(
+                page_type,
+                "Live block probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value([field]).unwrap() }),
+            )
+            .await
+            .unwrap();
+        let mut pages = Vec::new();
+        for (page, count) in [("live_blocks_1", 1), ("live_blocks_10", 10)] {
+            let blocks: Vec<serde_json::Value> = (1..=count)
+                .map(|n| {
+                    serde_json::json!({ "type": "RecentPeople", "props": {
+                        "id": format!("RecentPeople-{n}"),
+                        "heading": format!("Perf live block {n}"),
+                    } })
+                })
+                .collect();
+            let item = app
+                .state
+                .items()
+                .create(
+                    trovato_kernel::models::CreateItem {
+                        item_type: page_type.to_string(),
+                        title: format!("Perf page with {count} live blocks"),
+                        author_id: uuid::Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(serde_json::json!({ "field_layout": {
+                            "root": { "title": "Perf live blocks" },
+                            "content": blocks,
+                        } })),
+                        stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin,
+                )
+                .await
+                .unwrap();
+            pages.push((page, count, item.id));
+        }
+        let mut visits = Vec::new();
+        for (page, count, id) in &pages {
+            for caches in BOTH {
+                let path = format!("/item/{id}");
+                let visit = alone.visit(page, Visitor::Anonymous, caches, &path).await;
+                visits.push((*count, visit));
+            }
+        }
+
+        for (_, _, id) in &pages {
+            app.state.items().delete(*id, &admin).await.unwrap();
+        }
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(page_type)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.content_types().invalidate(page_type);
+        common::perf::settle().await;
+        drop(alone);
+
+        for (count, visit) in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            assert_eq!(
+                visit.body.matches(">Perf live block ").count(),
+                *count,
+                "{} draws every block",
+                visit.key
+            );
+            assert_eq!(visit.counts.plugin_calls, 1, "{} calls once", visit.key);
+        }
+        for (one, ten) in [(&visits[0].1, &visits[2].1), (&visits[1].1, &visits[3].1)] {
+            assert_eq!(
+                one.counts.queries, ten.counts.queries,
+                "{} and {} must cost the same statements",
+                one.key, ten.key
+            );
+        }
+        for (_, visit) in &visits {
+            check(visit);
+        }
+    });
+}
+
 /// Pages of `Media` fields (BG15 part 10): an item page with two of them, and a
 /// listing of 5 and of 20 items with one each. Each reads all its media in one
 /// statement, so the listing of 20 costs what the listing of 5 does.

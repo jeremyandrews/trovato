@@ -534,9 +534,9 @@ These screens have no more specific permission declared anywhere in the kernel
 or in a shipped plugin, so they take `administer site`, which is the declared
 catch-all. No parallel name was invented for them.
 
-This is still a real change: `administer site` is a grantable permission that a
-role can hold and a `role.*.yml` file can name, so a role no longer needs the
-administrator property to open these screens.
+`administer site` is a grantable permission that a role can hold and a
+`role.*.yml` file can name, so a role does not need the administrator property to
+open these screens.
 
 | Route | Method | Permission |
 |---|---|---|
@@ -767,7 +767,7 @@ is built from one table, `routes::admin_nav::LINKS`, which names each screen
 and the permission its page asks for, so a delegated role sees only the links
 it may open.
 
-`/system/ajax` no longer asks for `administer site` (B71 Part 4). It serves the
+`/system/ajax` does not ask for `administer site` as such. It serves the
 AJAX callbacks of every form built by the form pipeline, so it checks the
 form's own access instead:
 - a valid `X-CSRF-Token`;

@@ -278,9 +278,10 @@ What to do with a site on the report:
 4. Check the report again an hour later: the hour column shows whether the
    change took.
 
-Still shared between sites today (accounts and sessions are each site's own
-since BG56): the grants the network's `anonymous user` and `authenticated
-user` roles hold that no site role may, the network's text formats (every site reads them), the network's group types, search settings, languages and
+Shared between sites (accounts and sessions are each site's own): the grants the
+network's `anonymous user` and `authenticated user` roles hold that no site role
+may, the network's text formats (every site reads them), the
+network's group types, search settings, languages and
 translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
 makes every site self contained so it can move to another install; until
@@ -1268,7 +1269,7 @@ shipped.
 `NETWORK_HOST`, the apex, only. A hosted site's `/` serves the
 site's own `site_front_page` (loaded with `trovato config import --site`),
 and with none, the site's own promoted items; it never tries the network's
-front page (it did before BG52a).
+front page.
 
 To feature a site, once its owner has agreed:
 

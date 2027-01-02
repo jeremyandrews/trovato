@@ -680,6 +680,53 @@ async fn view_item(
     Query(query): Query<ViewItemQuery>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> Result<Response, AppError> {
+    item_page(state, lang, requested, session, id, query, raw_query, None).await
+}
+
+/// The page of the item `id` again, for the visitor of `session`, with the live
+/// block form they sent from it that failed its checks: the page as they see it
+/// now, or the answer it gives one who may not.
+pub(super) async fn page_again(
+    state: &AppState,
+    session: &Session,
+    lang: ResolvedLanguage,
+    id: Uuid,
+    path: String,
+    raw_query: Option<String>,
+    failed: &super::live_blocks::FailedBlock<'_>,
+) -> Response {
+    let query = format!("/?{}", raw_query.as_deref().unwrap_or_default())
+        .parse::<axum::http::Uri>()
+        .ok()
+        .and_then(|uri| Query::<ViewItemQuery>::try_from_uri(&uri).ok())
+        .map(|Query(query)| query)
+        .unwrap_or_default();
+    item_page(
+        state.clone(),
+        lang,
+        Some(Extension(crate::middleware::RequestedPath(path))),
+        session.clone(),
+        id,
+        query,
+        raw_query,
+        Some(failed),
+    )
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+/// [`view_item`], and [`page_again`] with `failed`.
+#[allow(clippy::too_many_arguments)] // The request's parts, as the handler gets them.
+async fn item_page(
+    state: AppState,
+    lang: ResolvedLanguage,
+    requested: Option<Extension<crate::middleware::RequestedPath>>,
+    session: Session,
+    id: Uuid,
+    query: ViewItemQuery,
+    raw_query: Option<String>,
+    failed: Option<&super::live_blocks::FailedBlock<'_>>,
+) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
     // The stage the link names, else the session's, for a holder of `use
     // stages`: its pending revision of the item is what the page shows
@@ -828,6 +875,19 @@ async fn view_item(
     ))
     .await;
 
+    let own_path = format!("/item/{id}");
+    let live_page = super::live_blocks::LivePage {
+        session: &session,
+        shown: super::live_blocks::Shown::Item(id),
+        path: requested.as_ref().map_or(
+            &own_path,
+            |Extension(crate::middleware::RequestedPath(path))| path,
+        ),
+        query: raw_query.as_deref(),
+        stage,
+        failed,
+    };
+
     // Render fields through filter pipeline. Boxed, as the files above: each is
     // a large future, which held in this one takes its size from every page.
     // The item's fields through the display plan and the `full` lens.
@@ -850,6 +910,7 @@ async fn view_item(
             stage: Some(item.stage_id),
             created: Some(item.created),
             changed: Some(item.changed),
+            live: super::live_blocks::LiveMode::Page(&live_page),
         },
         &page,
     ))
@@ -3327,6 +3388,7 @@ pub(super) async fn version_page(
             stage: None,
             created: Some(item.created),
             changed: Some(revision.created),
+            live: super::live_blocks::LiveMode::Preview,
         },
     )
     .await;
@@ -3448,6 +3510,7 @@ async fn latest_version(
             stage: None,
             created: Some(item.created),
             changed: Some(revision.created),
+            live: super::live_blocks::LiveMode::Preview,
         },
     )
     .await;

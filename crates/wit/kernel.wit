@@ -997,6 +997,17 @@ world plugin {
     // kernel; theming changes what surrounds a plugin's HTML, not what it is.
     export tap-page: func(request-json: string) -> string;
 
+    // Draws the plugin's live page builder components (additive, B651): those
+    // whose component file says `live = true`. Called once for each page that
+    // holds any, with all of them, on every view: such a page is kept by no
+    // cache. Input is a LiveBlockRequest {path, language, item_id, user_id,
+    // authenticated, blocks[{key, component, fields, variant_classes}]};
+    // output is a LiveBlockAnswer {blocks: {key: {body, form}}}. The kernel
+    // sanitises every `body`; `form` has the shape of ApiResponse.form, its
+    // `action` one of this plugin's own tap-page routes, and the kernel builds,
+    // draws and checks it. A block the answer leaves out shows nothing.
+    export tap-component: func(request-json: string) -> string;
+
     // Theme (dispatch pending). Neither is dispatched, and neither is what a
     // plugin-served page uses to reach the theme — that is the `theme` field on
     // the `tap-page` response above, added at 0.101.
