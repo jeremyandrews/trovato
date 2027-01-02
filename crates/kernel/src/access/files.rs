@@ -50,7 +50,7 @@ use super::sql::{content_rule, fast_path_on, live_stage};
 use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE, listable_predicate_on};
 use crate::group::GroupPredicate;
 
-/// The row aliased `alias` is on Live, or on a stage that exists and, when
+/// The row aliased `alias` is on Live, or on a stage that exists on its own site and, when
 /// `open_to_all`, is not an Internal one: the item check's stage step, with
 /// the stage read in the statement. A visibility the kernel does not know is
 /// Internal, as [`crate::models::stage::StageVisibility`] reads it.
@@ -63,7 +63,7 @@ fn on_a_stage(alias: &str, open_to_all: bool) -> String {
     format!(
         "({alias}.stage_id = {live} OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
-         WHERE sc.tag_id = {alias}.stage_id{visible}))",
+         WHERE sc.tag_id = {alias}.stage_id AND ct.tenant_id = {alias}.tenant_id{visible}))",
         live = live_stage(),
     )
 }

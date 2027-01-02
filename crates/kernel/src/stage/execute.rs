@@ -625,10 +625,12 @@ async fn load_other_stages(
     let aliases: Vec<String> = snapshot.aliases.iter().map(|a| a.alias.clone()).collect();
     let rows = sqlx::query(
         "SELECT DISTINCT stage_id, alias, language FROM url_alias \
-         WHERE alias = ANY($1) AND stage_id <> ALL($2) ORDER BY 1, 2, 3",
+         WHERE alias = ANY($1) AND stage_id <> ALL($2) \
+           AND tenant_id = (SELECT tenant_id FROM category_tag WHERE id = $3) ORDER BY 1, 2, 3",
     )
     .bind(&aliases)
     .bind(&excluded)
+    .bind(snapshot.stage_id)
     .fetch_all(&mut **tx)
     .await
     .context("failed to load other stages' aliases")?;
@@ -645,6 +647,8 @@ async fn load_other_stages(
          FROM config_stage_association a \
          JOIN config_stage_association b \
               ON a.entity_type = b.entity_type AND a.entity_id = b.entity_id \
+         JOIN category_tag own ON own.id = a.stage_id \
+         JOIN category_tag other ON other.id = b.stage_id AND other.tenant_id = own.tenant_id \
          WHERE a.stage_id = $1 AND b.stage_id <> ALL($2)/*REVISION*/ ORDER BY 1, 2, 3",
         Revision::ById("b.target_revision_id"),
     )))

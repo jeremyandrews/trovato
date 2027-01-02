@@ -1083,7 +1083,7 @@ fn managed_files_sql(translated: bool) -> String {
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
-         WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
+         WHERE sc.tag_id = f.media_stage_id AND ct.tenant_id = f.tenant_id) AS stage_exists, \
      EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id \
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
@@ -7899,12 +7899,22 @@ impl ItemService {
         // and needs no read. A stage that cannot be found or read must not
         // make an item public: it is Missing, which denies.
         if item.stage_id != LIVE_STAGE_ID {
-            let found = match stages {
-                Some(view) => Ok(view.stage(item.stage_id).cloned()),
-                None => Stage::find_by_id(&self.inner.pool, item.stage_id).await,
+            // A list read for many items holds the stages of the site in scope, which
+            // outside a request is not the site of every item.
+            let found = match stages.and_then(|view| view.stage(item.stage_id)) {
+                Some(stage) => Ok(Some((stage.clone(), true))),
+                None => Stage::of_item(&self.inner.pool, item.stage_id, item.id).await,
             };
             facts.stage = match found {
-                Ok(Some(stage)) => StageFacts::of(&stage),
+                Ok(Some((stage, true))) => StageFacts::of(&stage),
+                Ok(Some((_, false))) => {
+                    warn!(
+                        stage_id = %item.stage_id,
+                        item_id = %item.id,
+                        "the item is in a stage of another site, denying access"
+                    );
+                    StageFacts::OfAnotherSite
+                }
                 Ok(None) => {
                     warn!(
                         stage_id = %item.stage_id,

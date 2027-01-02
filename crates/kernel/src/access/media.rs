@@ -28,8 +28,7 @@
 //! model (`verification/Trovato/Access.lean`).
 
 use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, StageFacts, ViewerFacts, has_permission,
-    stage_is_internal,
+    AccessDecision, AccessFacts, AccessStep, ViewerFacts, has_permission, stage_is_internal,
 };
 
 /// See and edit every media item, and everything the other media
@@ -76,9 +75,7 @@ pub fn step_media(facts: &AccessFacts) -> AccessDecision {
     // The stage step holds for media as for content: a stage that cannot be
     // found never opens an item, nor an Internal one to the anonymous
     // visitor. (Media items are Live only until the stage work.)
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::MediaDeny);
     }
     let held = |p: &str| has_permission(viewer, p);

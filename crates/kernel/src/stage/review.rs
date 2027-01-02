@@ -771,8 +771,9 @@ pub async fn load_details(
     let mut details = ReviewDetails::default();
 
     let row = sqlx::query(
-        "SELECT t.label, c.machine_name FROM category_tag t \
-         JOIN stage_config c ON c.tag_id = t.id WHERE t.id = $1",
+        "SELECT t.label, COALESCE(s.local_name, c.machine_name)::text AS machine_name \
+         FROM category_tag t JOIN stage_config c ON c.tag_id = t.id \
+         LEFT JOIN site_stage s ON s.tag_id = t.id WHERE t.id = $1",
     )
     .bind(stage_id)
     .fetch_optional(&mut **tx)

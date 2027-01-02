@@ -30,8 +30,7 @@
 //! `tile_visible_only_if`.
 
 use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, StageFacts, ViewerFacts, has_permission,
-    stage_is_internal,
+    AccessDecision, AccessFacts, AccessStep, ViewerFacts, has_permission, stage_is_internal,
 };
 
 /// The permission that opens a hosted site's own tile screens on its own
@@ -62,9 +61,7 @@ pub fn step_tile(facts: &AccessFacts) -> AccessDecision {
     let viewer = &facts.viewer;
     // The stage step holds for tiles as for content. (Tile items are Live
     // only until tiles in stages.)
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::TileDeny);
     }
     if !TILE_OPERATIONS.contains(&facts.operation.as_str()) {
@@ -89,6 +86,7 @@ pub fn step_tile(facts: &AccessFacts) -> AccessDecision {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::access::decide::StageFacts;
     use crate::access::decide::{GroupAccessFacts, ItemFacts, StageVisibilityFact};
     use uuid::Uuid;
 

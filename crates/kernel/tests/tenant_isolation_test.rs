@@ -26,7 +26,7 @@ use common::shared_type::{
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::stage::{CreateStage, LIVE_STAGE_ID, Stage};
 use trovato_kernel::models::{
     CreateCategory, CreateComment, CreateItem, CreateTag, Item, UpdateCategory, UpdateComment,
     UpdateTag,
@@ -1481,18 +1481,53 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
         })
         .await;
 
-        // Network wide writes a site host may not make at all. Each refusal
-        // must name the network host, so it cannot pass as an unrelated
-        // failure (the stage id is one nothing has, so nothing would be
-        // published even if the guard were missing).
-        let network_only: Vec<(&str, String)> = tenant_scope::scope(on_a, async {
-            let stage = app
-                .state
-                .stage()
-                .publish(Uuid::now_v7())
-                .await
-                .map(|_| "published".to_string())
-                .unwrap_or_else(|e| e.to_string());
+        // A stage of B is no stage on A, as an id that names nothing is, and a
+        // site's stages are not made as tags: each refusal says so, so it
+        // cannot pass as an unrelated failure.
+        let stage_of_b = tenant_scope::scope(
+            Scope {
+                tenant: tenant_b,
+                network_host: false,
+            },
+            Stage::create(
+                &app.db,
+                CreateStage {
+                    machine_name: format!("s_{}", &Uuid::now_v7().simple().to_string()[20..]),
+                    label: format!("{} stage", b.marker),
+                    description: None,
+                    visibility: None,
+                    weight: None,
+                    is_default: None,
+                },
+            ),
+        )
+        .await
+        .expect("a stage of B")
+        .id;
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM category_tag WHERE id = $1")
+                    .bind(stage_of_b)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        let refusals: Vec<(&str, String, &str)> = tenant_scope::scope(on_a, async {
+            let mut publishes = Vec::new();
+            for (what, stage) in [
+                ("publish B's stage", stage_of_b),
+                ("publish a stage nothing has", Uuid::now_v7()),
+            ] {
+                let outcome = app
+                    .state
+                    .stage()
+                    .publish(stage)
+                    .await
+                    .map(|_| "published".to_string())
+                    .unwrap_or_else(|e| e.to_string().replace(&stage.to_string(), "ID"));
+                publishes.push((what, outcome, "no stage 'ID'"));
+            }
             let tag = app
                 .state
                 .categories()
@@ -1507,7 +1542,8 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
                 .await
                 .map(|tag| format!("created {}", tag.id))
                 .unwrap_or_else(|e| e.to_string());
-            vec![("publish a stage", stage), ("add a stage tag", tag)]
+            publishes.push(("add a stage tag", tag, "Stages page"));
+            publishes
         })
         .await;
 
@@ -1516,8 +1552,8 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
             .filter(|(_, succeeded)| *succeeded)
             .map(|(what, _)| format!("{what}: succeeded from site A"))
             .collect();
-        for (what, outcome) in network_only {
-            if !outcome.contains("main site") {
+        for (what, outcome, says) in refusals {
+            if !outcome.contains(says) {
                 failures.push(format!("{what} on site A was not refused: {outcome}"));
             }
         }
@@ -1957,7 +1993,7 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
     });
 }
 
-/// What a site sees but does not own (the workflow stages, the network's
+/// What is not a site's own (the main site's stages, the network's
 /// vocabularies) it cannot change, re-parent or expand into another site's
 /// tree.
 #[test]
@@ -1977,7 +2013,7 @@ fn a_site_cannot_change_what_it_only_sees() {
         };
         let categories = app.state.categories();
 
-        // Two workflow stages, the network's, which every site sees.
+        // Two workflow stages, the main site's, which no other site sees.
         let mut stages = Vec::new();
         for n in 0..2 {
             let stage = categories
@@ -4544,7 +4580,8 @@ fn a_job_enqueued_on_a_site_stores_it_and_runs_on_it() {
 }
 
 /// A settings revision of site B is not listed while serving site A: not as
-/// another stage's touch of the entity A's stage holds.
+/// another stage's touch of the entity A's stage holds, which A's own other
+/// stage is.
 #[test]
 fn a_settings_revision_of_one_site_is_not_listed_on_another() {
     run_test(async {
@@ -4552,12 +4589,17 @@ fn a_settings_revision_of_one_site_is_not_listed_on_another() {
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_site(app, "bg4f-ra", admin).await;
         let (_host_b, tenant_b) = seed_site(app, "bg4f-rb", admin).await;
-        let stage_a = common::create_test_stage(app, "bg4f_ra").await;
-        let stage_b = common::create_test_stage(app, "bg4f_rb").await;
+        let stage_of =
+            |tenant| tenant_scope::scope(scope_of(tenant), common::create_test_stage(app, "bg4f"));
+        let (stage_a, second_a, stage_b) = (
+            stage_of(tenant_a).await,
+            stage_of(tenant_a).await,
+            stage_of(tenant_b).await,
+        );
         {
             let db = app.db.clone();
             defer_cleanup(move || async move {
-                for stage in [stage_a, stage_b] {
+                for stage in [stage_a, second_a, stage_b] {
                     let _ = sqlx::query("DELETE FROM config_stage_association WHERE stage_id = $1")
                         .bind(stage)
                         .execute(&db)
@@ -4573,7 +4615,11 @@ fn a_settings_revision_of_one_site_is_not_listed_on_another() {
         }
         let entity = format!("bg4f_type_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let now = chrono::Utc::now().timestamp();
-        for (tenant, stage) in [(tenant_a, stage_a), (tenant_b, stage_b)] {
+        for (tenant, stage) in [
+            (tenant_a, stage_a),
+            (tenant_a, second_a),
+            (tenant_b, stage_b),
+        ] {
             let revision = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO config_revision (id, entity_type, entity_id, data, created, tenant_id) \
@@ -4601,19 +4647,17 @@ fn a_settings_revision_of_one_site_is_not_listed_on_another() {
         let on_a = tenant_scope::scope(scope_of(tenant_a), app.stage().detect_conflicts(stage_a))
             .await
             .expect("conflicts on A");
-        let outside = app
-            .stage()
-            .detect_conflicts(stage_a)
-            .await
-            .expect("conflicts");
-
-        assert!(
-            on_a.iter().all(|c| c.entity_id != entity),
-            "B's settings revision was listed on A: {on_a:?}"
-        );
-        assert!(
-            outside.iter().any(|c| c.entity_id == entity),
-            "outside a site both revisions are listed (the positive control)"
+        let touched: Vec<_> = on_a
+            .iter()
+            .filter(|c| c.entity_id == entity)
+            .map(|c| &c.conflict_type)
+            .collect();
+        assert_eq!(
+            touched,
+            [&ConflictType::CrossStage {
+                other_stages: vec![second_a]
+            }],
+            "A's other stage is listed (the positive control), and B's is not"
         );
     });
 }
@@ -7182,6 +7226,7 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
 // ---------------------------------------------------------------------------
 
 use trovato_kernel::services::site_roles;
+use trovato_kernel::stage::ConflictType;
 
 /// An account with [`PASSWORD`] that is no administrator, removed when the
 /// test ends (its memberships and assignments go with it).
@@ -7542,7 +7587,6 @@ fn a_sites_own_role_is_its_own_and_never_a_network_role() {
             "administer themes",
             "administer users",
             "administer access rules",
-            "use stages",
         ] {
             if site_roles::add_role(&app.db, &machine_a, "editor", &[permission])
                 .await
@@ -7550,6 +7594,13 @@ fn a_sites_own_role_is_its_own_and_never_a_network_role() {
             {
                 failures.push(format!("a site role was granted {permission}"));
             }
+        }
+        // ... its own stages' are not among them since BG57s9 ...
+        if site_roles::add_role(&app.db, &machine_a, "stage_reader", &["use stages"])
+            .await
+            .is_err()
+        {
+            failures.push("a site role was refused use stages".into());
         }
         // ... and dropped when read, even when a row grants one.
         for permission in ["administer site", "use full_html", "administer users"] {

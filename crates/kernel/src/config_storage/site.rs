@@ -28,7 +28,6 @@ pub fn network_only(entity_type: &str) -> Option<&'static str> {
             "config roles are the network's; a site's own roles are made with `trovato site role`",
         ),
         entity_types::LANGUAGE => Some("languages are the network's"),
-        entity_types::STAGE => Some("stages are the network's"),
         entity_types::VOTE_KIND => Some("vote kinds are the network's"),
         _ => None,
     }
@@ -169,6 +168,11 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
         }
         entity_types::TAG => {
             "SELECT id::text, tenant_id FROM category_tag_rows WHERE id::text = ANY($1)"
+        }
+        // Live names the main site, which changes it; every site has it.
+        entity_types::STAGE => {
+            "SELECT t.id::text, t.tenant_id FROM category_tag t \
+             JOIN stage_config c ON c.tag_id = t.id WHERE t.id::text = ANY($1)"
         }
         entity_types::GATHER_QUERY => {
             "SELECT query_id, tenant_id FROM gather_query WHERE query_id = ANY($1)"

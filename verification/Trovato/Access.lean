@@ -181,6 +181,7 @@ inductive StageVisibilityFact where
 /-- `StageFacts`. -/
 inductive StageFacts where
   | Missing
+  | OfAnotherSite
   | Found (machine_name : String) (visibility : StageVisibilityFact)
   deriving Repr, Inhabited
 
@@ -535,15 +536,18 @@ def ROLE_GRANTS : List RoleGrant :=
 def step_bypass (facts : AccessFacts) : Option AccessDecision :=
   if facts.viewer.admin then some (allow .Bypass) else none
 
-/-- Whether the stage could not be found (`matches!(.., Missing)`). -/
+/-- `StageFacts::is_missing` (`crates/kernel/src/access/decide.rs`): the stage could
+not be found, or is another site's than the item's. -/
 def StageFacts.is_missing : StageFacts → Bool
   | .Missing => true
+  | .OfAnotherSite => true
   | .Found .. => false
 
 /-- `StageFacts::is_live` (`crates/kernel/src/access/decide.rs`): the Live stage,
 by its machine name, which no other stage has. -/
 def StageFacts.is_live : StageFacts → Bool
   | .Missing => false
+  | .OfAnotherSite => false
   | .Found name _ => name == "live"
 
 /-- The update and delete branches of `step_media`: `administer media`, the
@@ -804,6 +808,7 @@ def step_kind (facts : AccessFacts) : Option AccessDecision :=
 def step_stage (facts : AccessFacts) : Option AccessDecision :=
   match facts.stage with
   | .Missing => some (deny .StageMissing)
+  | .OfAnotherSite => some (deny .StageMissing)
   | .Found _ visibility =>
     if visibility == .Internal && !facts.viewer.authenticated
     then some (deny .InternalStageAnonymous) else none

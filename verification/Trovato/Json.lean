@@ -127,6 +127,7 @@ instance : FromJson StageFacts where
   fromJson? j := do
     let kind ← j.getObjValAs? String "kind"
     if kind == "missing" then return StageFacts.Missing
+    if kind == "of_another_site" then return StageFacts.OfAnotherSite
     if kind != "found" then throw s!"unknown stage kind `{kind}`"
     let machine_name ← j.getObjValAs? String "machine_name"
     let visibility ← j.getObjValAs? StageVisibilityFact "visibility"
@@ -238,6 +239,7 @@ instance : ToJson ItemFacts where
 instance : ToJson StageFacts where
   toJson
     | .Missing => Json.mkObj [("kind", "missing")]
+    | .OfAnotherSite => Json.mkObj [("kind", "of_another_site")]
     | .Found name visibility => Json.mkObj [
         ("kind", "found"), ("machine_name", toJson name), ("visibility", toJson visibility)]
 

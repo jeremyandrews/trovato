@@ -4,6 +4,7 @@ struct ItemFacts: id item_type author_id published kind used_by_viewable host_vi
 struct OriginalFacts: content viewable editable deletable
 enum StageVisibilityFact: public accessible internal
 tagged StageFacts.missing:
+tagged StageFacts.of_another_site:
 tagged StageFacts.found: machine_name visibility
 struct GroupRoleFacts: name scope site_roles admin permissions
 enum RoleScope: outsider insider individual

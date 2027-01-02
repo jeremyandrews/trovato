@@ -17,6 +17,12 @@
 //! stage does not belong to a workflow, a transition names two stages. See
 //! `docs/design/stage-workflow.md`.
 //!
+//! ## Whose stages
+//!
+//! The ones of the site whose address the request came to, with Live, which is every
+//! site's: on a site's own host for a holder of `administer site stages`
+//! ([`crate::stage::permission_here`]). Another site's stage is not found.
+//!
 //! ## The guard rails, and where they live
 //!
 //! Every rule is on the model ([`Stage::update`], [`Stage::delete`]) rather than in
@@ -36,6 +42,7 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility, UpdateStage};
 use crate::models::{CreateStage, StageReferences, User};
+use crate::stage::permission_here;
 use crate::state::AppState;
 
 use super::admin_form;
@@ -190,7 +197,7 @@ async fn stage_row(state: &AppState, stage: Stage) -> Result<StageRow, Response>
 ///
 /// GET /admin/structure/stages
 async fn list_stages(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
+    if let Err(redirect) = require_permission(&state, &session, permission_here()).await {
         return redirect;
     }
 
@@ -221,6 +228,35 @@ async fn list_stages(State(state): State<AppState>, session: Session) -> Respons
         context,
     )
     .await
+}
+
+/// Whether the stage being edited is Live on a site's own host: every site's, so the form
+/// offers the one thing of it that is the site's own, whether its new content lands there.
+fn is_shared_live(stage_id: Option<Uuid>) -> bool {
+    stage_id == Some(LIVE_STAGE_ID) && crate::services::people::site().is_some()
+}
+
+/// The form for Live on a site's own host ([`is_shared_live`]).
+fn shared_live_form(action: &str, values: &StageValues, cancel: String) -> crate::form::Form {
+    crate::form::Form::new(STAGE_FORM_ID)
+        .action(action)
+        .element(
+            "is_default",
+            FormElement::checkbox()
+                .title("Default stage for new content")
+                .description(
+                    "New content of this site lands on Live when this is checked. To have it land \
+                     in a stage of your own instead, make that stage the default.",
+                )
+                .default_value(values.is_default)
+                .weight(0),
+        )
+        .element(
+            "op",
+            FormElement::submit("Save changes")
+                .suffix(cancel)
+                .weight(10),
+        )
 }
 
 /// The add and edit form, filled with `values`.
@@ -328,7 +364,12 @@ async fn render_form(
         r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
         text.html("Cancel", &[])
     );
-    let form = stage_form(&action, stage_id.is_some(), values, cancel);
+    let shared_live = is_shared_live(stage_id);
+    let form = if shared_live {
+        shared_live_form(&action, values, cancel)
+    } else {
+        stage_form(&action, stage_id.is_some(), values, cancel)
+    };
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -337,6 +378,7 @@ async fn render_form(
     let mut context = tera::Context::new();
     context.insert("editing", &stage_id.is_some());
     context.insert("is_live", &(stage_id == Some(LIVE_STAGE_ID)));
+    context.insert("shared_live", &shared_live);
     context.insert("label", &values.label);
     context.insert("form", &form_html);
     context.insert("path", &action);
@@ -348,7 +390,7 @@ async fn render_form(
 ///
 /// GET /admin/structure/stages/add
 async fn add_stage_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -408,7 +450,7 @@ async fn add_stage_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -539,7 +581,7 @@ async fn edit_stage_form(
     session: Session,
     Path(stage_id): Path<Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -568,7 +610,7 @@ async fn edit_stage_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -577,7 +619,23 @@ async fn edit_stage_submit(
         return render_not_found();
     };
 
-    let values = StageValues::posted(&posted);
+    let mut values = StageValues::posted(&posted);
+    if is_shared_live(Some(stage_id)) {
+        // The form has the one field; what it does not ask for stays.
+        let now = StageValues::of(&existing);
+        for (field, value, now) in [
+            ("machine_name", &mut values.machine_name, now.machine_name),
+            ("label", &mut values.label, now.label),
+            ("description", &mut values.description, now.description),
+            ("visibility", &mut values.visibility, now.visibility),
+            ("weight", &mut values.weight, now.weight),
+        ] {
+            if posted.get(field).is_none() {
+                *value = now;
+            }
+        }
+    }
+    let values = values;
     let (mut errors, weight) = validate(&values, existing.weight);
     let machine_name = values.machine_name.trim().to_string();
 
@@ -671,7 +729,7 @@ async fn delete_stage_form(
     session: Session,
     Path(stage_id): Path<Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -717,7 +775,7 @@ async fn delete_stage(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_permission(&state, &session, permission_here()).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

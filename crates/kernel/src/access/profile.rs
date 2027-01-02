@@ -26,9 +26,7 @@
 //! Lean model (`verification/Trovato/Access.lean`), with the theorem
 //! `profile_visible_only_if`.
 
-use super::decide::{
-    AccessDecision, AccessFacts, AccessStep, StageFacts, has_permission, stage_is_internal,
-};
+use super::decide::{AccessDecision, AccessFacts, AccessStep, has_permission, stage_is_internal};
 
 /// The permission that opens other people's profiles.
 pub const ACCESS_USER_PROFILES: &str = crate::services::user::VIEW_PROFILES_PERMISSION;
@@ -44,9 +42,7 @@ pub const PROFILE_WRITES: [&str; 3] = ["update", "edit", "delete"];
 /// profile, after the administrator bypass.
 pub fn step_profile(facts: &AccessFacts) -> AccessDecision {
     let viewer = &facts.viewer;
-    if matches!(facts.stage, StageFacts::Missing)
-        || (stage_is_internal(&facts.stage) && !viewer.authenticated)
-    {
+    if facts.stage.is_missing() || (stage_is_internal(&facts.stage) && !viewer.authenticated) {
         return AccessDecision::deny(AccessStep::ProfileDeny);
     }
     let view = facts.operation == "view";
@@ -67,6 +63,7 @@ pub fn step_profile(facts: &AccessFacts) -> AccessDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::decide::StageFacts;
     use crate::access::decide::{GroupAccessFacts, ItemFacts, StageVisibilityFact, ViewerFacts};
     use uuid::Uuid;
 

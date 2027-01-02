@@ -1,0 +1,1 @@
+Each site of a hosted network has its own stages: a site's owner now makes, names, orders, previews, reviews, publishes, undoes and deletes them on the site's own address with `administer site stages`, `use stages` and `publish stages`, sees no other site's, and what each site had in the network's stages moves to its own copies on upgrade.

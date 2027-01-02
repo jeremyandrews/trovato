@@ -900,6 +900,7 @@ trovato stage discard <stage> <entity>
 trovato stage publishes <stage> [--id <record>]
 ```
 
+Each works on the main site's stages, or with `--site <machine name>` on that site's.
 `<stage>` is a machine name or UUID. Every subcommand calls `StageService`
 as the administrator, like every other command on this page
 (`docs/design/stage-workflow.md`, section 10).

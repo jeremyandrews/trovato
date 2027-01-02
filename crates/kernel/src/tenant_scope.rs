@@ -243,6 +243,10 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "item_tag_index",
     "item_tag_parent",
     "item_aggregate",
+    // A site's stages and their publish records (BG57s9): their names and their text
+    // are the editors' alone, and the stage screens read them.
+    "site_stage",
+    "stage_publish",
 ];
 
 /// Plugin owned tables that hold one site's content and name it in
@@ -462,29 +466,6 @@ pub fn sql_filter_tenant_strict(column: &str) -> String {
     format!(" AND {column} = '{tenant}'::uuid")
 }
 
-/// The tags the current request's site sees, as an `AND` condition on
-/// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
-/// the workflow stages (tags of the `stages` vocabulary), which every site
-/// shares. Empty outside a scope.
-pub fn sql_filter_tag(prefix: &str) -> String {
-    match tenant() {
-        Some(tenant) => {
-            format!(" AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}category_id = 'stages')")
-        }
-        None => String::new(),
-    }
-}
-
-/// [`sql_filter_tag`] for the tags of one category: outside a scope too they
-/// are one site's, the default tenant's, since a category's machine name alone
-/// means the main site's there.
-pub fn sql_filter_tag_of_category(prefix: &str) -> String {
-    match tenant() {
-        Some(_) => sql_filter_tag(prefix),
-        None => sql_filter_tenant_strict(&format!("{prefix}tenant_id")),
-    }
-}
-
 /// The base URL, with no trailing slash, that a site's absolute links name
 /// (hosted tenancy part 5): `site_url` (the network's `SITE_URL`) as it is
 /// when `address` is `None`, which is every request of a single site and of
@@ -557,8 +538,6 @@ mod tests {
         // A category's machine name means the main site's.
         let main = format!(" AND tenant_id = '{DEFAULT_TENANT_ID}'::uuid");
         assert_eq!(sql_filter_tenant_strict("tenant_id"), main);
-        assert_eq!(sql_filter_tag(""), "");
-        assert_eq!(sql_filter_tag_of_category(""), main);
     }
 
     #[tokio::test]
@@ -578,11 +557,6 @@ mod tests {
                 assert_eq!(
                     sql_filter_tenant_strict("tenant_id"),
                     format!(" AND tenant_id = '{site}'::uuid")
-                );
-                assert_eq!(sql_filter_tag_of_category("t."), sql_filter_tag("t."));
-                assert_eq!(
-                    sql_filter_tag("t."),
-                    format!(" AND (t.tenant_id = '{site}'::uuid OR t.category_id = 'stages')")
                 );
                 assert!(on_site_host());
                 assert_eq!(

@@ -55,17 +55,10 @@ async fn load(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid, lock: bool) ->
     Ok(Loaded { snapshot, details })
 }
 
-/// The refusal of `what` (review, publishing, discard) on a site's own host:
-/// a stage holds every site's content, so it is worked on from the network
-/// host only.
-pub(super) fn refuse_site_host(what: &str) -> Result<()> {
-    if crate::tenant_scope::on_site_host() {
-        return Err(StageRequestError::Refused(format!(
-            "stage {what} runs from the main site only"
-        ))
-        .into());
-    }
-    Ok(())
+/// The refusal for a stage the site in scope does not have: one that does not exist, and
+/// another site's, in the same words.
+fn no_stage(stage_id: Uuid) -> anyhow::Error {
+    StageRequestError::NotFound(format!("no stage '{stage_id}'")).into()
 }
 
 /// The refusal for a stage that is Live.
@@ -96,6 +89,16 @@ impl StageService {
             .ok_or_else(|| StageRequestError::NotFound(format!("no stage '{ident}'")).into())
     }
 
+    /// The stage `stage_id` of the site in scope, to work on: refused for Live, and a
+    /// [`StageRequestError::NotFound`] for one the site does not have. Every review,
+    /// publish and discard starts here.
+    pub(super) async fn working_stage(&self, stage_id: Uuid) -> Result<Stage> {
+        refuse_live(stage_id)?;
+        Stage::find_by_id(&self.pool, stage_id)
+            .await?
+            .ok_or_else(|| no_stage(stage_id))
+    }
+
     /// What publishing `stage_id` with `resolution` would change, for
     /// `viewer`. Read only: the snapshot is loaded without locks, as
     /// [`Self::detect_conflicts`] loads it, in a read-only repeatable read
@@ -115,11 +118,7 @@ impl StageService {
     /// repeatable read transaction: every review planned from it is of the
     /// same moment.
     pub(super) async fn load_for_review(&self, stage_id: Uuid) -> Result<Loaded> {
-        refuse_site_host("review")?;
-        refuse_live(stage_id)?;
-        if Stage::find_by_id(&self.pool, stage_id).await?.is_none() {
-            return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
-        }
+        self.working_stage(stage_id).await?;
         let mut tx = self.pool.begin().await.context("failed to start review")?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
@@ -174,16 +173,7 @@ impl StageService {
         expected: Option<&str>,
         undoes: Option<Uuid>,
     ) -> Result<PublishOutcome> {
-        refuse_site_host("publishing")?;
-        refuse_live(stage_id)?;
-        let stage = Stage::find_by_id(&self.pool, stage_id).await?;
-        let stage_label = match (stage, expected) {
-            (Some(stage), _) => stage.label,
-            (None, Some(_)) => {
-                return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
-            }
-            (None, None) => String::new(),
-        };
+        let stage_label = self.working_stage(stage_id).await?.label;
         let started = chrono::Utc::now().timestamp();
 
         let mut tx = self
@@ -342,8 +332,8 @@ impl StageService {
         let publish_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO stage_publish (id, stage_id, stage_label, user_id, started, finished, \
-             fingerprint, resolution, plan, counts, items, groups, undo, undoes) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             fingerprint, resolution, plan, counts, items, groups, undo, undoes, tenant_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(publish_id)
         .bind(stage_id)
@@ -359,6 +349,7 @@ impl StageService {
         .bind(serde_json::to_value(&groups).context("serialize the groups")?)
         .bind(serde_json::to_value(&undo).context("serialize what the publish replaced")?)
         .bind(undoes)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&mut *tx)
         .await
         .context("failed to record the publish")?;
@@ -390,7 +381,7 @@ impl StageService {
             dependents_published = %counts.dependents_published,
             "stage publish completed"
         );
-        self.after_publish_commit(stage_id).await;
+        self.after_publish_commit(stage_id, steps).await;
         self.audit_publish(&result, resolution, actor.map(|u| u.id), Some(publish_id))
             .await;
 
@@ -417,11 +408,12 @@ impl StageService {
     ) -> Result<Vec<StagePublishSummary>> {
         let rows = sqlx::query(
             "SELECT id, stage_id, stage_label, user_id, started, finished, counts, undoes, \
-             undone_by FROM stage_publish WHERE stage_id = $1 \
+             undone_by FROM stage_publish WHERE stage_id = $1 AND tenant_id = $3 \
              ORDER BY started DESC, id DESC LIMIT $2",
         )
         .bind(stage_id)
         .bind(limit)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(&self.pool)
         .await
         .context("failed to list publish records")?;
@@ -443,10 +435,11 @@ impl StageService {
             .collect()
     }
 
-    /// One publish record.
+    /// One publish record of the site in scope.
     pub async fn publish_record(&self, id: Uuid) -> Result<Option<StagePublishRecord>> {
-        let row = sqlx::query("SELECT * FROM stage_publish WHERE id = $1")
+        let row = sqlx::query("SELECT * FROM stage_publish WHERE id = $1 AND tenant_id = $2")
             .bind(id)
+            .bind(crate::tenant_scope::write_tenant())
             .fetch_optional(&self.pool)
             .await
             .context("failed to load the publish record")?;
@@ -460,8 +453,7 @@ impl StageService {
         stage_id: Uuid,
         entity_key: &str,
     ) -> Result<DiscardPreview> {
-        refuse_site_host("discard")?;
-        refuse_live(stage_id)?;
+        self.working_stage(stage_id).await?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self.pool.begin().await.context("failed to start")?;
         let preview = discard_set(&mut tx, stage_id, entity_key, &target, false).await?;
@@ -495,8 +487,7 @@ impl StageService {
         entity_key: &str,
         expected: Option<&DiscardPreview>,
     ) -> Result<DiscardOutcome> {
-        refuse_site_host("discard")?;
-        refuse_live(stage_id)?;
+        self.working_stage(stage_id).await?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self
             .pool

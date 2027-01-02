@@ -384,12 +384,11 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     // Read only for an existing item: a new one goes where the insert puts
     // it, which reads the default stage itself.
     let default_stage: Option<Uuid> = match &stored {
-        Some(_) if media.is_none() => {
-            sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
-                .fetch_optional(&mut *run.tx)
-                .await
-                .context("failed to read the default stage")?
-        }
+        Some(_) if media.is_none() => sqlx::query_scalar("SELECT default_stage_of($1)")
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to read the default stage")?,
         _ => None,
     };
     if let Some(stored) = &stored
@@ -486,14 +485,14 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         }
         // As `Item::create_with_file_refs`: the item without a current
         // revision, its revision, then the item pointing at it. No stage
-        // named: the default one, or Live if none is marked; Live for a media
+        // named: the site's default one, or Live if none is marked; Live for a media
         // item, which is Live only.
         sqlx::query(
             "INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
              changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id) \
              VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
              CASE WHEN $14 THEN $11 \
-                  ELSE COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11) END, \
+                  ELSE default_stage_of($13) END, \
              $12, $1, $13)",
         )
         .bind(r.id)

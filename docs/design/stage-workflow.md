@@ -90,8 +90,11 @@ move and rolls back the item, rather than overwriting the target's row.
 `Item::create` binds the stage with one expression inside the one `INSERT`:
 
 ```sql
-COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), <live>)
+COALESCE($11, default_stage_of(<site>), <live>)
 ```
+
+`default_stage_of` is the one answer to where a site's new content lands: the stage the
+site marked as its default, or Live (`docs/design/hosted-tenancy.md`, "What S9 built").
 
 No extra round trip, and every create path reaches it (routes, `save-item`,
 the admin form, config import). Config import keeps binding Live explicitly.
@@ -508,9 +511,9 @@ children to its own parent, so a staged menu link with a child that is not on
 the stage (on Live, or another stage) is refused rather than changing that
 child.
 
-**A site's host.** Review, publish and discard are refused on a site's own
-host in `host` mode, as every stage write is: a stage holds every site's
-content.
+**A site's host.** Each site has its own stages, and all of this works on them
+there as on the main site. A stage of another site is "no stage", as an id that
+names nothing is (`docs/design/hosted-tenancy.md`, "What S9 built").
 
 **Has changes.** A stage has changes when it holds anything a publish would
 carry: an item, config, a URL alias, a menu link or a deletion. The stage
@@ -788,8 +791,7 @@ there decides anything: the review page of section 12 does.
   it was posted from, its query included (a path on the site, else
   `/admin`). Themed plugin admin pages carry it too. A publisher in a stage
   also gets the review link with `StageService::stage_counts`: the entries
-  of the review's groups and the decisions its summary counts, and no link
-  where the review would be refused (a site's own host). One statement per
+  of the review's groups and the decisions its summary counts. One statement per
   admin page for the stage list; the counts only in a stage, where they cost
   a review of the stage on every admin page.
 - **Banner.** `inject_site_context_for` adds `stage_preview`

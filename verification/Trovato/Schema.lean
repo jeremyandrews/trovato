@@ -67,6 +67,7 @@ def schema : List String :=
     struct "OriginalFacts" (field_names% OriginalFacts),
     enum "StageVisibilityFact" ((ctor_names% StageVisibilityFact).map lower),
     tagged "StageFacts" (snake "Missing") (ctor_params% StageFacts.Missing),
+    tagged "StageFacts" (snake "OfAnotherSite") (ctor_params% StageFacts.OfAnotherSite),
     tagged "StageFacts" (snake "Found") (ctor_params% StageFacts.Found),
     struct "GroupRoleFacts" (field_names% GroupRoleFacts),
     enum "RoleScope" ((ctor_names% RoleScope).map lower),
@@ -81,7 +82,7 @@ def schema : List String :=
     struct "AccessDecision" (field_names% AccessDecision) ]
 
 /-- Every constructor of `GroupAccessFacts` and `StageFacts` is in `schema`. -/
-example : (ctor_names% StageFacts) = ["Missing", "Found"] := rfl
+example : (ctor_names% StageFacts) = ["Missing", "OfAnotherSite", "Found"] := rfl
 example : (ctor_names% GroupAccessFacts) = ["Unreadable", "Read"] := rfl
 
 end Trovato.Schema

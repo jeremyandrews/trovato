@@ -605,15 +605,25 @@ theorem step_stage_some {f d} (h : step_stage f = some d) :
     d = deny .StageMissing ∨ d = deny .InternalStageAnonymous := by
   unfold step_stage at h; split at h
   · simp_all
+  · simp_all
   · split at h <;> simp_all
 
 theorem step_stage_none {f} (h : step_stage f = none) :
-    f.stage ≠ .Missing ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false) := by
+    f.stage.is_missing = false ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false) := by
   unfold step_stage at h; split at h
+  · simp_all
   · simp_all
   · rename_i heq; split at h
     · simp_all
-    · rw [heq]; simp_all [stage_is_internal]; cases ‹StageVisibilityFact› <;> simp_all
+    · rw [heq]; simp_all [stage_is_internal, StageFacts.is_missing]; cases ‹StageVisibilityFact› <;> simp_all
+
+/-- A stage of another site than the item's is no stage of the item: whoever asks, for
+whatever operation and kind, the rule answers as it does for a stage that does not
+exist. -/
+theorem stage_of_another_site_is_missing (f : AccessFacts) :
+    decide_item_access { f with stage := .OfAnotherSite }
+      = decide_item_access { f with stage := .Missing } := by
+  rfl
 
 theorem step_groups_some {f d} (h : step_groups f = some d) :
     (d = deny .GroupUnreadable) ∨ (d = allow .GroupAllow ∧ group_decision f = .Allow)
@@ -1030,6 +1040,7 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
     unfold step_stage
     cases hst : f.stage with
     | Missing => simp [hst, stage_is_internal] at internal
+    | OfAnotherSite => simp [hst, stage_is_internal] at internal
     | Found _ v => cases v <;> simp_all [stage_is_internal]
   by_cases hk : f.item.kind = CONTENT_CODE
   · rw [decide_eq, hb, step_kind_none.mpr hk, hs]; simp [hk]
@@ -1238,12 +1249,13 @@ theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation =
          · exact absurd h (no_translation hm o ho)
          · simp_all)
 
-theorem step_stage_none_of {f : AccessFacts} (found : f.stage ≠ .Missing)
+theorem step_stage_none_of {f : AccessFacts} (found : f.stage.is_missing = false)
     (h : ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)) :
     step_stage f = none := by
   unfold step_stage
   cases hs : f.stage with
-  | Missing => exact absurd hs found
+  | Missing => simp [hs, StageFacts.is_missing] at found
+  | OfAnotherSite => simp [hs, StageFacts.is_missing] at found
   | Found _ v => cases v <;> simp_all [stage_is_internal]
 
 theorem step_published_none_of {f : AccessFacts}
@@ -1273,7 +1285,7 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
     (opens :
       -- Bypass: the administrator.
       (f.viewer.admin = true)
-      ∨ (f.stage ≠ .Missing ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
+      ∨ (f.stage.is_missing = false ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
         -- GroupAllow: a governing group grants the view.
         ∧ (group_decision f = .Allow
           ∨ (group_decision f = .Ungoverned ∧ .Deny ∉ f.plugins
@@ -1355,7 +1367,7 @@ theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
       ∨ step_kind f = some (decide_item_access f))
     ∧ (f.viewer.admin = false
       → f.item.kind = CONTENT_CODE
-      → f.stage ≠ .Missing
+      → f.stage.is_missing = false
       → ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
       → group_decision f = .Ungoverned
       → ¬(f.operation = "view" ∧ stage_is_internal f.stage = false ∧ f.item.published = true
@@ -2644,7 +2656,7 @@ theorem comment_visible_only_if (f : AccessFacts) (view : f.operation = "view")
 /-- The converse: on a stage the viewer may read, those facts are enough. No
 plugin and no group can hide a comment from who may view the item it is on. -/
 theorem comment_visible_when (f : AccessFacts) (view : f.operation = "view")
-    (comment : f.item.kind = COMMENT_CODE) (found : f.stage ≠ .Missing)
+    (comment : f.item.kind = COMMENT_CODE) (found : f.stage.is_missing = false)
     (readable : ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false))
     (opens : comment_view_open f) : (decide_item_access f).allowed = true := by
   cases ha : f.viewer.admin
@@ -2652,7 +2664,8 @@ theorem comment_visible_when (f : AccessFacts) (view : f.operation = "view")
     have hs : (f.stage.is_missing
         || (stage_is_internal f.stage && !f.viewer.authenticated)) = false := by
       cases hst : f.stage with
-      | Missing => exact absurd hst found
+      | Missing => simp [hst, StageFacts.is_missing] at found
+      | OfAnotherSite => simp [hst, StageFacts.is_missing] at found
       | Found _ _ => simp_all [StageFacts.is_missing]
     obtain ⟨hh, ho⟩ := opens
     unfold step_comment comment_view
@@ -2802,6 +2815,7 @@ theorem link_visible_when (f : AccessFacts) (view : f.operation = "view")
     have hm : f.stage.is_missing = false := by
       cases hs : f.stage with
       | Missing => simp [hs, StageFacts.is_live] at live
+      | OfAnotherSite => simp [hs, StageFacts.is_live] at live
       | Found _ _ => rfl
     have hi : (stage_is_internal f.stage && !f.viewer.authenticated) = false := by
       cases h1 : stage_is_internal f.stage <;> cases h2 : f.viewer.authenticated <;> simp_all
@@ -2904,17 +2918,14 @@ theorem translation_hidden_with_its_original (f : AccessFacts) (view : f.operati
 /-- Conversely, a published translation is shown to who may view the original, on
 a stage that is open to them. -/
 theorem translation_visible_when (f : AccessFacts) (view : f.operation = "view")
-    (translation : f.item.kind = TRANSLATION_CODE) (found : f.stage ≠ .Missing)
+    (translation : f.item.kind = TRANSLATION_CODE) (found : f.stage.is_missing = false)
     (stage_open : ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false))
     (o : OriginalFacts) (original : f.item.original = some o)
     (published : f.item.published = true) (viewable : o.viewable = true) :
     (decide_item_access f).allowed = true := by
   cases ha : f.viewer.admin
   · rw [translation_decided_by_its_rule f ha translation]
-    have hm : f.stage.is_missing = false := by
-      cases hs : f.stage with
-      | Missing => exact absurd hs found
-      | Found _ _ => rfl
+    have hm : f.stage.is_missing = false := found
     have hi : (stage_is_internal f.stage && !f.viewer.authenticated) = false := by
       cases h1 : stage_is_internal f.stage <;> cases h2 : f.viewer.authenticated <;> simp_all
     unfold step_translation

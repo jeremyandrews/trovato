@@ -209,6 +209,10 @@ pub enum Gate {
     /// host `administer site tiles`, for that site's own
     /// ([`crate::services::tile_edit::permission_here`]).
     ManagesTiles,
+    /// Whoever manages the stages here: `administer site`, or on a site's own
+    /// host `administer site stages`, for that site's own
+    /// ([`crate::stage::permission_here`]).
+    ManagesStages,
     /// Whoever edits the menus here: `administer menus`, or on a site's own
     /// host `administer site menus`, for that site's own
     /// ([`crate::services::site_menu::permission_here`]).
@@ -242,6 +246,7 @@ impl Gate {
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
             Self::ManagesTiles => viewer.can(crate::services::tile_edit::permission_here()),
+            Self::ManagesStages => viewer.can(crate::stage::permission_here()),
             Self::ManagesMenus => viewer.can(crate::services::site_menu::permission_here()),
             Self::ReadsAuditLog => holds_here(viewer, VIEW_AUDIT_LOG),
             Self::ReadsToolInvocations => viewer.can(super::admin_reports::tools_permission_here()),
@@ -260,6 +265,7 @@ impl Gate {
             Self::ManagesPeople => vec![crate::services::people::permission_here()],
             Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
             Self::ManagesTiles => vec![crate::services::tile_edit::permission_here()],
+            Self::ManagesStages => vec![crate::stage::permission_here()],
             Self::ManagesMenus => vec![crate::services::site_menu::permission_here()],
             Self::ReadsAuditLog => vec![permission_here(VIEW_AUDIT_LOG)],
             Self::ReadsToolInvocations => vec![super::admin_reports::tools_permission_here()],
@@ -331,17 +337,6 @@ impl Link {
     }
 }
 
-/// Addresses below a page's `also` that are the viewer's own controls, not
-/// the page: served on every host whatever the page they fall under. The
-/// stage switcher in the admin header uses these on any host a holder of
-/// `use stages` browses, though the Stages pages are the install's. Exact
-/// addresses only, so a page added below them later keeps its own [`At`].
-const ON_EVERY_HOST: &[&str] = &[
-    "/admin/stage/select",
-    "/admin/stage/switch",
-    "/admin/stage/current",
-];
-
 /// Addresses below a page that exists on every host which are the install's
 /// alone, so not found on a site's own host: the network's test email and
 /// maintenance mode, posted from its settings page.
@@ -396,9 +391,6 @@ where
 /// exists here by its [`At`], or it belongs to no kernel page. Reads the
 /// request's tenant scope only.
 pub fn path_exists_here(path: &str) -> bool {
-    if ON_EVERY_HOST.contains(&path) {
-        return true;
-    }
     if INSTALL_ONLY.iter().any(|only| under(path, only)) && !At::Install.on(Here::now()) {
         return false;
     }
@@ -492,7 +484,7 @@ const fn page(
 
 use Gate::{
     Administrator, AnyPermission, CreatesContent, ManagesMenus, ManagesPeople, ManagesSettings,
-    ManagesTiles, Permission, ReadsAuditLog, ReadsToolInvocations,
+    ManagesStages, ManagesTiles, Permission, ReadsAuditLog, ReadsToolInvocations,
 };
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
@@ -613,7 +605,6 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         synonyms: &["publish", "staging", "review", "go live", "conflicts"],
         ..page(
             Content,
@@ -1032,14 +1023,13 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         also: &["/admin/stage"],
         synonyms: &["workflow", "editorial", "drafts", "live", "publishing"],
         ..page(
             Configuration,
             "Stages",
             "/admin/structure/stages",
-            Permission("administer site"),
+            ManagesStages,
             "The editorial stages content moves through before it is live.",
         )
     },
@@ -3550,6 +3540,29 @@ mod tests {
         assert!(!offered_to(own), "a single site");
     }
 
+    /// The stages are on every host, for whoever holds `administer site` or, on a site's
+    /// own host, for the site's own permission.
+    #[tokio::test]
+    async fn the_stages_are_the_sites_own_on_a_site() {
+        let href = "/admin/structure/stages";
+        let site = "administer site";
+        let own = crate::stage::ADMINISTER_SITE_STAGES;
+        let offered_to = |permission: &'static str| {
+            let viewer = UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
+            offered_pages(&viewer, &[], &[], &[])
+                .iter()
+                .any(|p| p.href == href)
+        };
+        for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
+            assert!(on_host(network_host, || offered_to(opens)).await);
+            assert!(!on_host(network_host, || offered_to(closed)).await);
+            let who = on_host(network_host, || placement_here(href, &[], &[])).await;
+            assert_eq!(who.permissions, [opens]);
+        }
+        assert!(offered_to(site), "a single site");
+        assert!(!offered_to(own), "a single site");
+    }
+
     /// The menus are on every host, for whoever holds `administer menus` or,
     /// on a site's own host, for the site's own permission.
     #[tokio::test]
@@ -3618,8 +3631,6 @@ mod tests {
         "/admin/config/webhooks",
         "/admin/recovery",
         "/admin/people/rules",
-        "/admin/structure/stages",
-        "/admin/content/stages",
         "/admin/structure/records",
     ];
 
@@ -3646,11 +3657,8 @@ mod tests {
             "/admin/reports/log",
             "/admin/plugins/toggle",
             "/admin/plugins/trovato_search/settings",
-            "/admin/content/stages/3",
             "/admin/reports/mail/5/retry",
             "/admin/network/sites",
-            "/admin/stage",
-            "/admin/stage/select/more",
         ] {
             assert!(!on_site(path).await, "{path} on a Site");
             assert!(
@@ -3665,6 +3673,8 @@ mod tests {
             "/admin/mail",
             "/admin/config/plugins",
             "/admin/reports/overview",
+            "/admin/content/stages/3",
+            "/admin/structure/stages/3/edit",
             "/admin/stage/select",
             "/admin/stage/switch",
             "/admin/stage/current",

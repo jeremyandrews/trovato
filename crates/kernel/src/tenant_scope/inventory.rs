@@ -292,7 +292,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "category_tag",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists {
             per_site: true,
             ..Lists::NONE
@@ -336,7 +336,7 @@ pub const TABLES: &[TableEntry] = &[
         name: "config_stage_association",
         kind: TableKind::Site,
         export: ExportKey::ViaStage,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -1001,6 +1001,16 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "site_stage",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "site_static_file",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantIdAndPrefix,
@@ -1043,42 +1053,45 @@ pub const TABLES: &[TableEntry] = &[
         name: "stage_config",
         kind: TableKind::Site,
         export: ExportKey::ViaStage,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_deletion",
         kind: TableKind::Site,
         export: ExportKey::ViaStage,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_item_revision",
         kind: TableKind::Site,
         export: ExportKey::ViaItem,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_publish",
         kind: TableKind::Site,
-        export: ExportKey::ViaStage,
-        violation: Some("V12"),
-        lists: Lists::NONE,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "stage_published_revision",
         kind: TableKind::Site,
         export: ExportKey::ViaItem,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_retired_copy_translation",
         kind: TableKind::Site,
         export: ExportKey::ViaItem,
-        violation: Some("V12"),
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
@@ -1402,6 +1415,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "site_config",
     "site_static_file",
     "stage_config",
+    "site_stage",
     "stage_deletion",
     "stage_item_revision",
     "stage_publish",
@@ -1858,8 +1872,9 @@ mod tests {
         // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`; so are
         // `comment_search_fields` and `comment_search_pending` (BG11 part 11). S8 made
-        // `category` a site table: every site has its own.
-        assert_eq!(count(TableKind::Site), 93);
+        // `category` a site table: every site has its own. S9
+        // added `site_stage` (site).
+        assert_eq!(count(TableKind::Site), 94);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 26);
         assert_eq!(count(TableKind::Fixture), 10);

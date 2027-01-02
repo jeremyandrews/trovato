@@ -23,9 +23,6 @@ const MAX_CAPACITY: u64 = 1_000;
 /// `None` outside a `host` mode request) and the category id.
 type CacheKey = (Option<Uuid>, String);
 
-/// The category of the workflow stages, whose tags every site sees.
-const STAGES: &str = "stages";
-
 /// Tell every server that categories or tags of this request's site changed,
 /// after the write commits: that site's entries go and no other's. Outside a
 /// request a tag's id may name any site's, so every site's go.
@@ -429,14 +426,18 @@ impl CategoryService {
     }
 
     /// Whether a tag found by id may be re-parented by this request: in a
-    /// `host` mode request it must be one the request's site sees, and on a
-    /// site's host not a workflow stage, which every site sees but only the
-    /// network host changes. Outside a request the model's own checks rule.
+    /// `host` mode request it must be one of the request's site, and on a site's own
+    /// host not a workflow stage ([`CategoryRefused::Stages`]). Outside a request the
+    /// model's own checks rule.
+    ///
+    /// [`CategoryRefused::Stages`]: crate::models::CategoryRefused::Stages
     fn reparentable_here(tag: Option<&Tag>) -> bool {
         if crate::tenant_scope::tenant().is_none() {
             return true;
         }
-        tag.is_some_and(|t| !(t.category_id == "stages" && crate::tenant_scope::on_site_host()))
+        tag.is_some_and(|t| {
+            crate::models::CategoryRefused::if_stages_of_a_site(&t.category_id).is_ok()
+        })
     }
 
     /// Add a parent to a tag.
@@ -476,27 +477,17 @@ impl CategoryService {
     // -------------------------------------------------------------------------
 
     /// Invalidate the tag list of a category of this request's site, here and on
-    /// every other server (which clear that site's category caches). The workflow
-    /// stages are every site's, and go everywhere. Call it after the write
-    /// commits.
+    /// every other server (which clear that site's category caches). Call it after the
+    /// write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
         self.clear_here(category_id);
-        if category_id == STAGES {
-            bump(CacheKind::Categories);
-        } else {
-            bump_site();
-        }
+        bump_site();
     }
 
     /// [`Self::invalidate_cache`] but for telling the other servers: this
-    /// server's list of `category_id` on the request's site (the workflow stages
-    /// are every site's) and the edge cache.
+    /// server's list of `category_id` on the request's site and the edge cache.
     fn clear_here(&self, category_id: &str) {
-        if category_id == STAGES {
-            self.tag_cache.invalidate_all();
-        } else {
-            self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
-        }
+        self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
 

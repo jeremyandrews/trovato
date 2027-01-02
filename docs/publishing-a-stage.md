@@ -3,7 +3,9 @@
 A stage holds changes that are not on Live yet: new items, edits of Live
 items, URL aliases, menu links and deletions. Publishing a stage puts them on
 Live in one step. This page is for the editor who does that. You need the
-`publish stages` permission; administrators have it. Comparing an item also
+`publish stages` permission; administrators have it. On an install of many
+sites each site has its own stages: its owner has the permission there, and
+nothing on these screens names or changes another site's. Comparing an item also
 asks what its revision pages ask: that you may view the item (on an internal
 stage, a role grant such as `view any content`) and read its revisions
 (`view revisions`, or edit access to it). Without them the comparison is not
@@ -11,6 +13,20 @@ shown; the rest of the screens are.
 
 Nothing on these screens needs JavaScript, and every control can be reached
 with the keyboard.
+
+## Making a stage
+
+**Stages** under Configuration (`/admin/structure/stages`) lists Live and your
+stages, and adds, edits and deletes them. It asks for `administer site`, or on
+a hosted site's own address `administer site stages`, which the site's owner
+has. A stage needs a label, and a machine name that config files know it by.
+*Accessible* lets a visitor who knows an address read what is in the stage;
+*Internal* does not. Mark one stage as the default and all new content is made
+in it until it is published. A stage that still holds something is not deleted,
+and the page says what it holds.
+
+Live itself is every site's. On a hosted site its form offers one thing:
+whether the site's new content lands there.
 
 ## Working in a stage
 

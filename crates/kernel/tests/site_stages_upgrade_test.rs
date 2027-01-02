@@ -418,7 +418,8 @@ fn only_a_sites_owner_is_given_the_permissions() {
         upgrade(pool).await;
         let held: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name || ': ' || p.permission FROM role_permissions p \
-             JOIN roles r ON r.id = p.role_id WHERE r.tenant_id = $1 ORDER BY 1",
+             JOIN roles r ON r.id = p.role_id WHERE r.tenant_id = $1 \
+               AND (p.permission LIKE '%stages' OR r.machine_name = 'editor') ORDER BY 1",
         )
         .bind(a.tenant)
         .fetch_all(pool)

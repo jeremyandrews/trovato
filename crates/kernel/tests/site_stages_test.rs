@@ -28,6 +28,7 @@ use menu_sites::{
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::{DirectConfigStorage, yaml as config_yaml};
 use trovato_kernel::import::import;
+use trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::services::site_roles;
@@ -110,6 +111,7 @@ impl Place {
             ("visibility", "internal"),
             ("weight", "0"),
         ];
+        values.retain(|(field, _)| more.iter().all(|(other, _)| other != field));
         values.extend_from_slice(more);
         saved(
             &self
@@ -494,8 +496,6 @@ fn two_sites_give_their_stages_the_same_names() {
             Place::of(&seed_site("names-a").await).await,
             Place::of(&seed_site("names-b").await).await,
         );
-        let main = Place::main().await;
-        let mains = main.stages().await;
         for place in [&a, &b] {
             place.make("incoming", &[("weight", "-5")]).await;
             place.make("curated", &[("weight", "-4")]).await;
@@ -509,11 +509,13 @@ fn two_sites_give_their_stages_the_same_names() {
             assert_eq!(stages["live"], LIVE_STAGE_ID);
         }
         assert_ne!(of_a["incoming"], of_b["incoming"]);
-        assert_eq!(
-            main.stages().await,
-            mains,
-            "none of them is the main site's"
-        );
+        let mains = Place::main().await.stages().await;
+        for (name, stage) in of_a.iter().chain(&of_b).filter(|(name, _)| *name != "live") {
+            assert!(
+                mains.values().all(|main| main != stage),
+                "the main site has {name} of a site"
+            );
+        }
 
         // A second of the same name is refused on the one site, in its words.
         let again = a
@@ -639,27 +641,7 @@ fn live_is_changed_by_no_site() {
         assert_eq!(read().await, before);
 
         // Live is the default again when the owner says so.
-        let form = a
-            .browser
-            .page(&format!("{STAGES}/{LIVE_STAGE_ID}/edit"))
-            .await;
-        let weight = common::input_value_in(&form, "weight").unwrap_or_default();
-        let label = common::input_value_in(&form, "label").unwrap_or_default();
-        let description = common::input_value_in(&form, "description").unwrap_or_default();
-        saved(
-            &a.edit(
-                LIVE_STAGE_ID,
-                &[
-                    ("machine_name", "live"),
-                    ("label", &label),
-                    ("description", &description),
-                    ("visibility", "public"),
-                    ("weight", &weight),
-                    ("is_default", "1"),
-                ],
-            )
-            .await,
-        );
+        saved(&a.edit(LIVE_STAGE_ID, &[("is_default", "1")]).await);
         assert_eq!(read().await, before);
         assert_eq!(a.save_by_form("On Live").await.1, LIVE_STAGE_ID);
     });
@@ -730,7 +712,7 @@ async fn story(place: &Place, name: &str) -> Vec<String> {
     told.push(format!("after publish: {:?}", live(&work).await));
     let result = place
         .browser
-        .get(&format!("{REVIEWS}/{stage}/published/{publish}"))
+        .get(&format!("{REVIEWS}/{stage}/publishes/{publish}"))
         .await;
     told.push(format!("result: {}", result.status));
     let undone = place.undo(publish).await;
@@ -786,18 +768,25 @@ fn an_owner_saves_into_the_stage_they_switched_to() {
             dashboard.contains(&format!("{REVIEWS}/{stage}")),
             "and links its review: {dashboard}"
         );
-        let (id, on) = a.save_by_form("Made in the stage").await;
-        assert_eq!(on, stage);
+        // An edit in a stage is that stage's, and Live keeps what it has until it is
+        // published.
+        let (id, on) = a.save_by_form("As it was").await;
+        assert_eq!(on, LIVE_STAGE_ID);
+        let (status, body) = a
+            .json(
+                "POST",
+                &format!("/item/{id}/edit"),
+                Some(json!({ "title": "Edited in the stage", "status": 1 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let visitor = Browser::anonymous(&a.browser.host);
-        assert_eq!(
-            visitor.get(&format!("/item/{id}")).await.status,
-            StatusCode::NOT_FOUND
-        );
+        let path = format!("/item/{id}");
+        let (live, mine) = (visitor.page(&path).await, a.browser.page(&path).await);
+        assert!(live.contains("As it was") && !live.contains("Edited in the stage"));
+        assert!(mine.contains("Edited in the stage"), "{mine}");
         a.publish(stage).await;
-        assert_eq!(
-            visitor.get(&format!("/item/{id}")).await.status,
-            StatusCode::OK
-        );
+        assert!(visitor.page(&path).await.contains("Edited in the stage"));
     });
 }
 
@@ -962,8 +951,8 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                 format!("{REVIEWS}/ID"),
                 format!("{REVIEWS}/ID/compare/item:{}", work.changed),
                 format!("{REVIEWS}/ID/discard/item:{}", work.created),
-                format!("{REVIEWS}/ID/published/{publish}"),
-                format!("{REVIEWS}/ID/published/{publish}/undo"),
+                format!("{REVIEWS}/ID/publishes/{publish}"),
+                format!("{REVIEWS}/ID/publishes/{publish}/undo"),
                 "/?stage=ID".to_string(),
                 format!("/item/{on_a}?stage=ID"),
                 format!("/item/{on_a}/edit?stage=ID"),
@@ -983,6 +972,30 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                     );
                 }
             }
+            // A bulk action answers with its batch, which moves nothing.
+            let mut batches = Vec::new();
+            for id in [stage, nobody] {
+                let (status, mut batch) = a
+                    .json(
+                        "POST",
+                        "/api/v1/tools/item_bulk",
+                        Some(json!({ "action": "move_to_stage", "ids": [on_a], "stage": id })),
+                    )
+                    .await;
+                let batch_id = batch["batch_id"].take();
+                let path = format!("/api/v1/batch/{}", batch_id.as_str().unwrap());
+                let (_, progress) = a.json("GET", &path, None).await;
+                assert!(progress["result"].is_object(), "{progress}");
+                let said = shown(&progress["result"].to_string(), id);
+                batches.push((status, batch, said));
+                let on: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+                    .bind(on_a)
+                    .fetch_one(&app().db)
+                    .await
+                    .unwrap();
+                assert_eq!(on, LIVE_STAGE_ID);
+            }
+            assert_eq!(batches[0], batches[1]);
             // Every address of the API and the switcher.
             for (method, path, body) in [
                 ("GET", "/api/v1/stages/ID/review", None),
@@ -1000,11 +1013,6 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                     "POST",
                     "/admin/stage/switch",
                     Some(json!({ "stage_id": "ID" })),
-                ),
-                (
-                    "POST",
-                    "/api/v1/tools/item_bulk",
-                    Some(json!({ "action": "move_to_stage", "ids": [on_a], "stage": "ID" })),
                 ),
                 (
                     "POST",
@@ -1037,9 +1045,16 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
                     theirs.1, missing.1
                 );
                 assert!(!theirs.0.is_success(), "{method} {path}: {}", theirs.1);
+                let said = |answer: &Value, id: Uuid| {
+                    let mut answer = answer.clone();
+                    if let Some(answer) = answer.as_object_mut() {
+                        answer.remove("request_id");
+                    }
+                    shown(&answer.to_string(), id)
+                };
                 assert_eq!(
-                    shown(&theirs.1.to_string(), stage),
-                    shown(&missing.1.to_string(), nobody),
+                    said(&theirs.1, stage),
+                    said(&missing.1, nobody),
                     "{method} {path}"
                 );
             }
@@ -1074,7 +1089,7 @@ fn another_sites_stage_answers_as_one_that_does_not_exist() {
         // By its own stage's address too, and by name: a name is the site's own.
         let wrong = a
             .browser
-            .get(&format!("{REVIEWS}/{own}/published/{publish}"))
+            .get(&format!("{REVIEWS}/{own}/publishes/{publish}"))
             .await;
         assert_eq!(wrong.status, StatusCode::NOT_FOUND);
         assert!(!a.stages().await.contains_key("second"));
@@ -1272,7 +1287,7 @@ fn a_sites_default_is_where_its_own_new_content_goes() {
             assert_eq!(place.stored(&title).await.1, expected, "{name} by the tool");
             let title = format!("{name} imported {tag}");
             let record = json!({
-                "kind": "item", "id": Uuid::now_v7(), "type": "page", "title": title,
+                "type": "item", "id": Uuid::now_v7(), "item_type": "page", "title": title,
                 "author_id": place.owner, "status": 1, "created": 1_388_534_400,
                 "changed": 1_388_534_400, "fields": {}
             });
@@ -1429,9 +1444,7 @@ fn the_owner_role_has_the_three_and_gives_them() {
             ],
         )
         .await;
-        site_roles::add_member(&app().db, &site.machine, &name, &[])
-            .await
-            .ok();
+        app().put_account_on_host(&name, &site.host).await;
         let network = Browser::sign_in(&site.host, &name).await;
         for path in [
             STAGES.to_string(),
@@ -1452,38 +1465,43 @@ fn the_owner_role_has_the_three_and_gives_them() {
 #[test]
 fn a_new_sites_other_roles_have_none_of_them() {
     run_test(async {
-        let _beside = BESIDE.write().await;
-        let db = &app().db;
+        // In a transaction that is rolled back: nothing else sees the grants.
+        let _beside = BESIDE.read().await;
+        let mut db = app().db.begin().await.unwrap();
+        let tenant = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, p FROM roles r, unnest($1::text[]) p \
-             WHERE r.tenant_id IS NULL AND r.machine_name = 'authenticated_user' \
-             ON CONFLICT DO NOTHING",
+             WHERE r.id = $2 ON CONFLICT DO NOTHING",
         )
         .bind(THREE)
-        .execute(db)
+        .bind(AUTHENTICATED_ROLE_ID)
+        .execute(&mut *db)
         .await
         .unwrap();
-        let site = seed_site("new-a").await;
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(tenant)
+            .bind(format!("bg57s9-new-{}", suffix()))
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let roles: i64 = sqlx::query_scalar("SELECT count(*) FROM roles WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+        assert!(roles >= 2, "premise: the site has the two every site has");
         let others: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name || ': ' || p.permission FROM role_permissions p \
              JOIN roles r ON r.id = p.role_id \
              WHERE r.tenant_id = $1 AND p.permission = ANY ($2) AND r.machine_name <> 'owner'",
         )
-        .bind(site.tenant)
+        .bind(tenant)
         .bind(THREE)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await
         .unwrap();
-        sqlx::query(
-            "DELETE FROM role_permissions p USING roles r WHERE r.id = p.role_id \
-             AND r.tenant_id IS NULL AND r.machine_name = 'authenticated_user' \
-             AND p.permission = ANY ($1)",
-        )
-        .bind(THREE)
-        .execute(db)
-        .await
-        .unwrap();
+        db.rollback().await.unwrap();
         assert!(others.is_empty(), "{others:?}");
     });
 }

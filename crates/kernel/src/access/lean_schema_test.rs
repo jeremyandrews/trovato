@@ -179,6 +179,7 @@ fn rust_schema() -> Schema {
     );
     for (kind, fields) in tagged_variants!(StageFacts:
         Missing {} => StageFacts::Missing,
+        OfAnotherSite {} => StageFacts::OfAnotherSite,
         Found { .. } => StageFacts::live(),
     ) {
         put(format!("tagged StageFacts.{kind}"), fields);

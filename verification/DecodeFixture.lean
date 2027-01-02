@@ -56,6 +56,7 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "decision.step" d.step steps[i]!
   match f.stage with
   | .Missing => field "stage.kind" i 12
+  | .OfAnotherSite => throw "the fixture has no stage of another site"
   | .Found name vis =>
     if i == 12 then throw "expected missing stage"
     field "stage.machine_name" name "stage name"

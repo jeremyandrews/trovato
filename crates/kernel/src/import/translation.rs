@@ -149,7 +149,7 @@ async fn hold_original(run: &mut Run<'_>, id: Uuid, writers: &[Uuid]) -> Result<
     }
     let original: Option<Original> = sqlx::query_as(
         "SELECT language::text AS language, kind, type, fields, stage_id, \
-                (SELECT tag_id FROM stage_config WHERE is_default) AS default_stage \
+                default_stage_of(tenant_id) AS default_stage \
          FROM item WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE OF item",
     )
     .bind(id)

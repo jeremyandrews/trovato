@@ -229,6 +229,9 @@ pub enum StageVisibilityFact {
 pub enum StageFacts {
     /// The stage row could not be found or read.
     Missing,
+    /// The stage is not one of the item's own site. Every rule reads it as
+    /// [`Self::Missing`]: to this item it is no stage.
+    OfAnotherSite,
     /// The stage row.
     Found {
         /// Its machine name.
@@ -591,11 +594,14 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
     }
 }
 
-/// Step 2: a stage that cannot be found must not make an item public, and
+/// Step 2: a stage that cannot be found, or is another site's than the item's, must
+/// not make an item public, and
 /// an Internal stage is closed to the anonymous visitor.
 pub fn step_stage(facts: &AccessFacts) -> Option<AccessDecision> {
     match &facts.stage {
-        StageFacts::Missing => Some(AccessDecision::deny(AccessStep::StageMissing)),
+        StageFacts::Missing | StageFacts::OfAnotherSite => {
+            Some(AccessDecision::deny(AccessStep::StageMissing))
+        }
         StageFacts::Found { visibility, .. } => (*visibility == StageVisibilityFact::Internal
             && !facts.viewer.authenticated)
             .then_some(AccessDecision::deny(AccessStep::InternalStageAnonymous)),
@@ -1277,6 +1283,12 @@ impl StageFacts {
         self.machine_name() == Some("live")
     }
 
+    /// Whether the item has no such stage: it cannot be found or read, or it is another
+    /// site's.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing | Self::OfAnotherSite)
+    }
+
     /// The facts of a stage row.
     pub fn of(stage: &crate::models::stage::Stage) -> Self {
         Self::found(stage.machine_name.clone(), stage.visibility)
@@ -1298,7 +1310,7 @@ impl StageFacts {
     /// The machine name, when the stage was found.
     pub fn machine_name(&self) -> Option<&str> {
         match self {
-            Self::Missing => None,
+            Self::Missing | Self::OfAnotherSite => None,
             Self::Found { machine_name, .. } => Some(machine_name),
         }
     }
