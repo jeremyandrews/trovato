@@ -65,13 +65,15 @@ fn app_once(
 }
 
 /// An app with no plugin: an item gather is one count and one page query
-/// wherever SQL decides access alone.
+/// wherever SQL decides access alone. It starts in turn with [`scanning`], of another
+/// copy of this binary too: a plugin that is on for that start and not in this app's
+/// directory would hide every field here (`plugin::field_guards`).
 fn counted() -> &'static TestApp {
     static APP: OnceLock<TestApp> = OnceLock::new();
     app_once(&APP, async {
         let empty = tempfile::tempdir().expect("an empty plugins directory");
         let dir = empty.path().to_path_buf();
-        TestApp::with_config(move |config| {
+        common::boot_with_plugins_enabled(&[], move |config| {
             config.plugins_dirs = vec![dir];
             common::without_jit(config);
         })
