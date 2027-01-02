@@ -20,7 +20,7 @@ set -euo pipefail
 # move it: check the new commit's config, plugin list (its scripts/run.sh) and
 # docs/DEPLOY.md against what is done here, run this on a local network, and
 # update STATUS.md. TROVATO_SITE_REV overrides it (test-setup.sh).
-PINNED_REV="${TROVATO_SITE_REV:-ecca4c93c60613f0241b55c2cdd9ff8369df5a50}"
+PINNED_REV="${TROVATO_SITE_REV:-d3f8f77d02197e9af71256a54ea0faf08d4323bc}"
 
 SITE="${1:?usage: setup.sh <trovato-site checkout> <owner>}"
 OWNER="${2:?usage: setup.sh <trovato-site checkout> <owner>}"
