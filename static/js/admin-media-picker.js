@@ -28,7 +28,13 @@
     var dialog = null;
     var opener = null;
     var callback = null;
-    var page = 1;
+    // The `next` of the last page loaded: where "Load more" goes on from.
+    var after = null;
+    // Each load's number: only the newest one's answer is shown, so an
+    // answer for an earlier search never lands in the grid or moves `after`.
+    var loads = 0;
+    // Whether a "Load more" is on its way: a second click waits for it.
+    var loadingMore = false;
     var type = '';
     var query = '';
     var chosen = null;
@@ -57,7 +63,7 @@
         [['', 'All types'], ['image', 'Images'], ['document', 'Documents']].forEach(function (o) {
             select.appendChild(el('option', { value: o[0] }, tr(o[1])));
         });
-        select.addEventListener('change', function () { type = select.value; page = 1; load(true); });
+        select.addEventListener('change', function () { type = select.value; after = null; load(true); });
         typeItem.appendChild(select);
         tools.appendChild(typeItem);
 
@@ -67,7 +73,7 @@
         var wait;
         search.addEventListener('input', function () {
             clearTimeout(wait);
-            wait = setTimeout(function () { query = search.value; page = 1; load(true); }, 300);
+            wait = setTimeout(function () { query = search.value; after = null; load(true); }, 300);
         });
         searchItem.appendChild(search);
         tools.appendChild(searchItem);
@@ -86,7 +92,7 @@
 
         var foot = el('div', { class: 'admin-picker__foot' });
         var more = el('button', { type: 'button', class: 'button button--secondary admin-picker__more', hidden: '' }, tr('Load more'));
-        more.addEventListener('click', function () { page += 1; load(false); });
+        more.addEventListener('click', function () { load(false); });
         foot.appendChild(more);
         foot.appendChild(el('p', { class: 'admin-picker__chosen', id: 'admin-picker-chosen' }));
         var insert = el('button', { type: 'button', class: 'button button--primary admin-picker__insert', disabled: '' }, tr('Insert'));
@@ -129,18 +135,23 @@
     }
 
     function load(replace) {
+        if (!replace && loadingMore) return;
         var grid = dialog.querySelector('#admin-picker-grid');
+        var mine = ++loads;
+        loadingMore = !replace;
         if (replace) {
             grid.textContent = '';
             status(tr('Loading…'));
         }
         var params = new URLSearchParams();
-        params.set('page', page);
+        if (!replace && after) params.set('after', after);
         params.set('per_page', '24');
         if (type) params.set('type', type);
         if (query) params.set('q', query);
         Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
             .then(function (data) {
+                if (mine !== loads) return;
+                loadingMore = false;
                 var items = (data && data.data) || [];
                 items.forEach(function (item) {
                     var li = el('li', { class: 'admin-picker__cell' });
@@ -160,9 +171,12 @@
                 });
                 var shown = grid.children.length;
                 status(shown ? tr('{count} files shown.', { count: shown }) : tr('No media found.'));
-                dialog.querySelector('.admin-picker__more').hidden = items.length < 24;
+                after = (data && data.next) || null;
+                dialog.querySelector('.admin-picker__more').hidden = !after;
             })
             .catch(function () {
+                if (mine !== loads) return;
+                loadingMore = false;
                 status(tr('The media could not be loaded.'));
             });
     }
@@ -177,7 +191,7 @@
         function next() {
             var f = queue.shift();
             if (!f) {
-                page = 1;
+                after = null;
                 load(true);
                 status(failed ? failed : tr('Uploaded. Choose it from the list.'));
                 return;
@@ -203,7 +217,7 @@
             callback = opts.onSelect || function () {};
             type = opts.type || '';
             query = '';
-            page = 1;
+            after = null;
             chosen = null;
             dialog.querySelector('#admin-picker-type').value = type;
             dialog.querySelector('#admin-picker-q').value = '';
