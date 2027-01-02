@@ -13085,7 +13085,9 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
              UNION ALL SELECT kind || '.' || template_id || '.yml' FROM template_origin \
              WHERE tenant_id = $1 AND (kind = 'item_type' \
-                   OR (kind = 'category' AND template_id <> 'stages'))",
+                   OR (kind = 'category' AND template_id <> 'stages')) \
+             UNION ALL SELECT 'gather_query.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND kind = 'gather'",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -13549,6 +13551,7 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
                   + (SELECT count(*) FROM {links} l WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM site_gather_query WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM category WHERE tenant_id = $1 AND id <> 'stages')",
         ))
         .bind(tenant_a)
