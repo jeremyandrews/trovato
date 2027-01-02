@@ -275,7 +275,8 @@ fn is_lifetime(part: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+// Tests may unwrap: a failure is the report.
+#[allow(clippy::unwrap_used)]
 mod tests {
     /// What `drop_session_cookie_lifetime` leaves of these `Set-Cookie` lines.
     fn shortened(lines: &[&'static str]) -> Vec<String> {

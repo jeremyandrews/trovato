@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Every public page under `/it/` is Italian (B397): a plugin's page, the
-//! search page, and the error pages.
+//! search page, the error pages, and the sign in form's "Remember me" box.
 //!
 //! A site with English and Italian found `/it/contact` rendered with
 //! `lang="en"` and the title "Contact", and `/it/search` with an English
@@ -88,6 +88,12 @@ msgstr "Accesso negato"
 
 msgid "Invalid or missing CSRF token. Reload the page and try again."
 msgstr "Token di sicurezza mancante o non valido. Ricarica la pagina e riprova."
+
+msgid "Remember me"
+msgstr "Ricordami"
+
+msgid "Keeps you signed in on this device for 24 hours after your last visit, using a cookie, even if you close the browser."
+msgstr "Resti connesso su questo dispositivo per 24 ore dopo la tua ultima visita, con un cookie, anche se chiudi il browser."
 
 msgid "Too many requests"
 msgstr "Troppe richieste"
@@ -299,6 +305,28 @@ fn hidden(html: &str, name: &str) -> String {
         + needle.len();
     let end = start + html[start..].find('"').expect("value end");
     html[start..end].to_string()
+}
+
+/// The box asks for consent to a longer cookie, so a visitor has to be able to
+/// read what it does.
+#[test]
+fn the_sign_in_forms_remember_me_is_italian() {
+    common::run_test(async {
+        let app = app();
+        italian_catalog(app).await;
+        let (status, html, _) = fetch(app, get("/it/user/login", &fresh_ip()), "").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let form = visible_text(common::form_in(&html, "user_login").expect("the sign in form"));
+        for italian in [
+            "Ricordami",
+            "Resti connesso su questo dispositivo per 24 ore dopo la tua ultima visita, con un cookie, anche se chiudi il browser.",
+        ] {
+            assert!(form.contains(italian), "{italian:?} is not shown: {form}");
+        }
+        for english in ["Remember me", "Keeps you signed in"] {
+            assert!(!form.contains(english), "{english:?} is shown: {form}");
+        }
+    });
 }
 
 #[test]

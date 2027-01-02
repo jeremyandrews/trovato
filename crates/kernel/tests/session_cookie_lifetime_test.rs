@@ -17,6 +17,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
@@ -72,13 +74,29 @@ async fn build_plain_http_app() -> TestApp {
     .await
 }
 
-/// A browser with an account of its own, removed when the test ends, and an
-/// address of its own, so no rate limit is shared.
+/// A browser with an address of its own, so no rate limit is shared. Its
+/// account and every session it was given are removed when the test ends.
 struct Browser {
     app: &'static TestApp,
+    /// The account it signs in with; empty for a visitor without one.
     name: String,
     ip: String,
     cookies: String,
+    /// The key of every session it was given, in the order it got them.
+    sessions: Arc<Mutex<Vec<String>>>,
+}
+
+/// Delete `keys` from the app's Redis.
+async fn forget(app: &TestApp, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut redis = app.state.redis().bounded_connection().await.unwrap();
+    let _: i64 = redis::cmd("DEL")
+        .arg(keys)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
 }
 
 /// What a page answered: its status, its `Set-Cookie` values and its body.
@@ -121,17 +139,34 @@ impl Page {
 }
 
 impl Browser {
+    /// A visitor with no account.
+    fn anonymous(app: &'static TestApp) -> Self {
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let given = sessions.clone();
+        common::defer_cleanup(move || async move {
+            let keys = given.lock().unwrap().clone();
+            forget(app, &keys).await;
+        });
+        Self {
+            app,
+            name: String::new(),
+            ip: common::test_ip_for(&common::username("cookie-lifetime-ip")),
+            cookies: String::new(),
+            sessions,
+        }
+    }
+
+    /// A browser whose person has an account.
     async fn new(app: &'static TestApp) -> Self {
         let name = common::username("cookie-lifetime");
         app.create_test_user(&name, PASSWORD, &format!("{name}@example.test"))
             .await;
         common::remove_account_on_exit(app, &name);
-        let ip = common::test_ip_for(&name);
+        let devices = format!("user_sessions:{}", common::user_id_of(app, &name).await);
+        common::defer_cleanup(move || async move { forget(app, &[devices]).await });
         Self {
-            app,
             name,
-            ip,
-            cookies: String::new(),
+            ..Self::anonymous(app)
         }
     }
 
@@ -145,6 +180,9 @@ impl Browser {
         let kept = common::extract_cookies(&response);
         if !kept.is_empty() {
             self.cookies = kept;
+            if !self.session_key().is_empty() {
+                self.sessions.lock().unwrap().push(self.session_key());
+            }
         }
         Page::of(response).await
     }
@@ -250,7 +288,7 @@ fn the_cookie_of_a_plugins_form_ends_with_the_browser() {
     static GRANTS: common::SiteLock = common::SiteLock::new("contact_form_grants");
     run_test(async {
         GRANTS.hold_shared().await;
-        let mut browser = Browser::new(plain_http_app()).await;
+        let mut browser = Browser::anonymous(plain_http_app());
         let form = browser.get("/contact").await;
         assert_eq!(form.status, StatusCode::OK);
         assert_ends_with_the_browser(form.id_cookie(), false);
@@ -274,6 +312,34 @@ fn a_remembered_browser_keeps_its_cookie_for_a_day_renewed_on_use() {
         browser.cookies.clear();
         let (_, signed_in) = browser.sign_in("").await;
         assert_ends_with_the_browser(signed_in.id_cookie(), true);
+    });
+}
+
+/// Ticking the box is the member's consent to the longer cookie, so it starts
+/// unticked and says what it does. That the words are translated is
+/// `visitor_language_pages_test`'s `the_sign_in_forms_remember_me_is_italian`.
+#[test]
+fn the_remember_me_box_starts_unticked_and_says_what_it_does() {
+    run_test(async {
+        let page = Browser::anonymous(shared_app().await)
+            .get("/user/login")
+            .await;
+        let form = common::form_in(&page.html, "user_login").expect("the sign in form");
+        let at = form.find(r#"name="remember_me""#).expect("the box");
+        let start = form[..at].rfind('<').unwrap();
+        let input = &form[start..at + form[at..].find('>').unwrap()];
+        assert!(input.contains(r#"type="checkbox""#), "{input}");
+        assert!(!input.contains("checked"), "{input}");
+        assert!(
+            input.contains(r#"aria-describedby="description-remember_me""#),
+            "{input}"
+        );
+        assert!(
+            form.contains(
+                r#"<p id="description-remember_me" class="form-item__description">Keeps you signed in on this device for 24 hours after your last visit, using a cookie, even if you close the browser.</p>"#
+            ),
+            "{form}"
+        );
     });
 }
 
