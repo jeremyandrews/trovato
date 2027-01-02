@@ -122,6 +122,11 @@ struct MailRequest {
     body: String,
     #[serde(default)]
     attachments: Vec<MailAttachment>,
+    /// Where a reply goes: the message's `Reply-To`, one plain mailbox. The
+    /// kernel never sends to it. Absent, the message keeps the site's own
+    /// `Reply-To`, as before it existed.
+    #[serde(default)]
+    reply_to: Option<String>,
 }
 
 /// A member mail request as it crosses the boundary. No attachments: member
@@ -131,6 +136,10 @@ struct UserMailRequest {
     user_id: String,
     subject: String,
     body: String,
+    /// Accepted only by `send-to-site-contacts`: present here, the call is
+    /// refused rather than the address silently dropped.
+    #[serde(default)]
+    reply_to: Option<serde::de::IgnoredAny>,
 }
 
 /// One attachment as it crosses the boundary.
@@ -211,8 +220,13 @@ pub fn register_mail_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         }
                     };
 
-                    let (subject, body, attachments) = match validate(&request) {
-                        Ok(parts) => parts,
+                    let Checked {
+                        subject,
+                        body,
+                        attachments,
+                        reply_to,
+                    } = match validate(&request) {
+                        Ok(checked) => checked,
                         Err(code) => {
                             warn!(
                                 plugin = %plugin_name,
@@ -223,8 +237,10 @@ pub fn register_mail_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         }
                     };
 
-                    // The recipient the plugin does not get to choose.
-                    let recipient = match crate::models::SiteConfig::site_mail(&db).await {
+                    // The recipient the plugin does not get to choose: the address
+                    // of the site the call is made for, read from the request's or
+                    // the job's scope, never from the plugin.
+                    let recipient = match crate::models::SiteConfig::site_mail_here(&db).await {
                         Ok(address) if !address.trim().is_empty() => address,
                         Ok(_) => {
                             warn!(
@@ -250,7 +266,8 @@ pub fn register_mail_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         subject,
                         body,
                     )
-                    .attachments(attachments);
+                    .attachments(attachments)
+                    .reply_to(reply_to);
                     match email.queue_now(message).await {
                         Ok(_) => {
                             info!(
@@ -396,6 +413,10 @@ async fn send_to_user(
             return host_errors::ERR_PARAM_DESERIALIZE;
         }
     };
+    if request.reply_to.is_some() {
+        warn!(plugin = %plugin, "member mail refused: only send-to-site-contacts takes a reply address");
+        return host_errors::ERR_MAIL_INVALID_REQUEST;
+    }
     // A malformed id names nobody: the same answer as an unknown one.
     let Ok(user_id) = uuid::Uuid::parse_str(request.user_id.trim()) else {
         return host_errors::ERR_MAIL_RECIPIENT_UNAVAILABLE;
@@ -427,9 +448,10 @@ async fn send_to_user(
         subject: request.subject,
         body: request.body,
         attachments: Vec::new(),
+        reply_to: None,
     };
-    let (subject, body, _) = match validate(&message) {
-        Ok(parts) => parts,
+    let Checked { subject, body, .. } = match validate(&message) {
+        Ok(checked) => checked,
         Err(code) => {
             warn!(plugin = %plugin, code, "refusing a member mail the plugin built wrong");
             return code;
@@ -566,6 +588,9 @@ struct AddressMailRequest {
     address: String,
     subject: String,
     body: String,
+    /// Refused, as in [`UserMailRequest`].
+    #[serde(default)]
+    reply_to: Option<serde::de::IgnoredAny>,
 }
 
 /// The address as the kernel will use it, or `None` when it is not exactly one
@@ -652,6 +677,10 @@ async fn send_to_address(
             return host_errors::ERR_PARAM_DESERIALIZE;
         }
     };
+    if request.reply_to.is_some() {
+        warn!(plugin = %plugin, "address mail refused: only send-to-site-contacts takes a reply address");
+        return host_errors::ERR_MAIL_INVALID_REQUEST;
+    }
     let Some(address) = clean_address(&request.address) else {
         warn!(plugin = %plugin, "address mail refused: not exactly one plain mailbox");
         return host_errors::ERR_MAIL_ADDRESS_INVALID;
@@ -685,9 +714,10 @@ async fn send_to_address(
         subject: request.subject,
         body: request.body,
         attachments: Vec::new(),
+        reply_to: None,
     };
-    let (subject, body, _) = match validate(&message) {
-        Ok(parts) => parts,
+    let Checked { subject, body, .. } = match validate(&message) {
+        Ok(checked) => checked,
         Err(code) => {
             warn!(plugin = %plugin, address_hash = %tag, code, "refusing an address mail the plugin built wrong");
             return code;
@@ -763,13 +793,59 @@ mod address_tests {
             address_hash("a@example.com ")
         );
     }
+
+    fn request(reply_to: Option<&str>) -> MailRequest {
+        MailRequest {
+            subject: "Subject".to_string(),
+            body: "Body".to_string(),
+            attachments: Vec::new(),
+            reply_to: reply_to.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_reply_address_is_one_plain_mailbox_or_the_request_is_refused() {
+        let none = request(None);
+        assert_eq!(validate(&none).map(|c| c.reply_to), Ok(None));
+        let good = request(Some(" visitor@example.test "));
+        assert_eq!(
+            validate(&good).map(|c| c.reply_to),
+            Ok(Some("visitor@example.test"))
+        );
+        for bad in [
+            "",
+            "visitor",
+            "Visitor <visitor@example.test>",
+            "a@example.test, b@example.test",
+            "visitor@example.test\r\nBcc: x@example.test",
+        ] {
+            let bad_request = request(Some(bad));
+            assert_eq!(
+                validate(&bad_request).map(|c| c.reply_to),
+                Err(host_errors::ERR_MAIL_INVALID_REQUEST),
+                "accepted {bad:?}"
+            );
+        }
+    }
+}
+
+/// A `send-to-site-contacts` request, checked.
+#[derive(Debug)]
+struct Checked<'a> {
+    subject: &'a str,
+    body: &'a str,
+    attachments: Vec<Attachment>,
+    /// The reply address, exactly one plain mailbox, when the request gave one.
+    reply_to: Option<&'a str>,
 }
 
 /// Check a request and decode its attachments, or give back the code to return.
 ///
-/// Borrowed subject and body come back rather than copies, so a valid request
-/// costs nothing but the attachment decode.
-fn validate(request: &MailRequest) -> Result<(&str, &str, Vec<Attachment>), i32> {
+/// Borrowed subject, body and reply address come back rather than copies, so
+/// a valid request costs nothing but the attachment decode. A reply address
+/// must be exactly one plain mailbox with no control character
+/// ([`clean_address`], the rule `send-to-address` applies to its recipient).
+fn validate(request: &MailRequest) -> Result<Checked<'_>, i32> {
     let subject = request.subject.trim();
     if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES {
         return Err(host_errors::ERR_MAIL_INVALID_REQUEST);
@@ -829,7 +905,17 @@ fn validate(request: &MailRequest) -> Result<(&str, &str, Vec<Attachment>), i32>
         });
     }
 
-    Ok((subject, &request.body, attachments))
+    let reply_to = match request.reply_to.as_deref() {
+        None => None,
+        Some(raw) => Some(clean_address(raw).ok_or(host_errors::ERR_MAIL_INVALID_REQUEST)?),
+    };
+
+    Ok(Checked {
+        subject,
+        body: &request.body,
+        attachments,
+        reply_to,
+    })
 }
 
 /// Whether a filename can be offered to a recipient as-is.

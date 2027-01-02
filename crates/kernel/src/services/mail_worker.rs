@@ -52,7 +52,7 @@ pub const MAIL_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
                  locked_by = $8, held_reason = NULL \
              FROM picked WHERE m.id = picked.id \
              RETURNING m.id, m.tenant_id, m.kind, m.recipient, m.subject, m.text_body, \
-                       m.html_body, m.attachments, m.unsubscribe_url, m.secret, \
+                       m.html_body, m.attachments, m.unsubscribe_url, m.secret, m.reply_to, \
                        m.attempts, m.max_attempts, m.priority, \
                        (SELECT s.reason FROM mail_suppression s \
                         WHERE s.address = lower(m.recipient)) AS suppressed"
@@ -157,6 +157,8 @@ struct Claimed {
     attachments: Option<serde_json::Value>,
     unsubscribe_url: Option<String>,
     secret: Option<serde_json::Value>,
+    /// The message's own reply address, over the site's.
+    reply_to: Option<String>,
     attempts: i32,
     max_attempts: i32,
     priority: i16,
@@ -382,7 +384,7 @@ impl MailWorker {
             FROM due
             WHERE m.id = due.id
             RETURNING m.id, m.tenant_id, m.kind, m.recipient, m.subject, m.text_body,
-                      m.html_body, m.attachments, m.unsubscribe_url, m.secret,
+                      m.html_body, m.attachments, m.unsubscribe_url, m.secret, m.reply_to,
                       m.attempts, m.max_attempts, m.priority,
                       (SELECT s.reason FROM mail_suppression s
                        WHERE s.address = lower(m.recipient)) AS suppressed
@@ -814,8 +816,12 @@ impl MailWorker {
             message_id: crate::services::email::message_id(&self.from_email, row.id),
             from_name: sender.from_name,
             from_address: self.from_email.clone(),
-            reply_to: sender
+            // The message's own reply address (a contact form's visitor) over
+            // the site's; either is left out when it is the recipient.
+            reply_to: row
                 .reply_to
+                .clone()
+                .or(sender.reply_to)
                 .filter(|r| !r.eq_ignore_ascii_case(&row.recipient)),
             to: row.recipient.clone(),
             subject: row.subject.clone(),
@@ -1005,7 +1011,8 @@ pub fn spawn_workers(
 pub async fn purge(pool: &PgPool, config: &MailConfig, batch: i64) -> Result<(u64, u64)> {
     let cleared = sqlx::query(
         "UPDATE mail_outbox
-         SET text_body = NULL, html_body = NULL, attachments = NULL, body_purged_at = now()
+         SET text_body = NULL, html_body = NULL, attachments = NULL, reply_to = NULL,
+             body_purged_at = now()
          WHERE id IN (
              SELECT id FROM mail_outbox
              WHERE finished_at < now() - make_interval(days => $1::int)

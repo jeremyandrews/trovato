@@ -154,6 +154,9 @@ pub struct NewMail {
     pub secret: Option<MailSecret>,
     /// A second message with the same key, for the same site, is not queued.
     pub dedupe_key: Option<String>,
+    /// Where a reply goes, in place of the site's own address: the visitor
+    /// who wrote through a contact form. Never a recipient.
+    pub reply_to: Option<String>,
 }
 
 impl NewMail {
@@ -180,6 +183,7 @@ impl NewMail {
             unsubscribe_url: None,
             secret: None,
             dedupe_key: None,
+            reply_to: None,
         }
     }
 
@@ -256,17 +260,32 @@ impl NewMail {
         self
     }
 
+    /// Send replies to `address` rather than to the site's own address; `None`
+    /// keeps the site's.
+    #[must_use]
+    pub fn reply_to(mut self, address: Option<&str>) -> Self {
+        self.reply_to = address.map(|a| a.trim().to_string());
+        self
+    }
+
     /// Refuse what cannot become a safe message, before it is stored.
     ///
     /// # Errors
     ///
-    /// An unparseable recipient; an empty or over long subject; a control
+    /// An unparseable recipient or reply address; an empty or over long subject; a control
     /// character in the subject, category, dedupe key, unsubscribe URL or an
     /// attachment's name or type (header injection); an unparseable attachment
     /// type; a secret without its marker in the body.
     pub fn validate(&self) -> Result<()> {
         if self.recipient.parse::<lettre::Address>().is_err() {
             bail!("refusing to queue mail: the recipient is not an email address");
+        }
+        if self
+            .reply_to
+            .as_deref()
+            .is_some_and(|r| has_control(r) || r.parse::<lettre::Address>().is_err())
+        {
+            bail!("refusing to queue mail: the reply address is not one email address");
         }
         let subject = self.subject.trim();
         if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES {
@@ -496,8 +515,9 @@ impl EmailService {
             r#"
             INSERT INTO mail_outbox
                 (tenant_id, kind, priority, category, recipient, subject, text_body,
-                 html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts,
+                 reply_to)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (tenant_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
             RETURNING id
             "#,
@@ -515,6 +535,7 @@ impl EmailService {
         .bind(secret)
         .bind(&mail.dedupe_key)
         .bind(self.config.max_attempts)
+        .bind(&mail.reply_to)
         .fetch_optional(executor)
         .await
         .context("failed to queue mail")?;

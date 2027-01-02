@@ -566,7 +566,24 @@ impl SiteConfig {
         Self::set(pool, "site_slogan", serde_json::json!(slogan)).await
     }
 
-    /// Get the site email.
+    /// The email address of the site the current request or job is for: on a
+    /// site's own host, or in a job of a site, the site's own `site_mail`
+    /// when it has one, else the network's, which every site inherits
+    /// (`services::site_settings`); everywhere else the network's, as
+    /// [`Self::site_mail`] reads it. One statement either way. What mail to
+    /// the people who run the site is sent to: a contact message, a new
+    /// account notice.
+    pub async fn site_mail_here<'e>(pool: impl sqlx::PgExecutor<'e>) -> Result<String> {
+        let site = crate::tenant_scope::site_host_tenant()
+            .unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+        let value = Self::get_for_tenant(pool, "site_mail", site).await?;
+        Ok(value
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default())
+    }
+
+    /// The network's own site email; mail for the site of the current
+    /// request or job goes to [`Self::site_mail_here`].
     pub async fn site_mail(pool: &PgPool) -> Result<String> {
         let value = Self::get(pool, "site_mail").await?;
         Ok(value

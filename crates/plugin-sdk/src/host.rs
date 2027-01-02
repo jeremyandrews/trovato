@@ -962,6 +962,10 @@ struct MailRequestWire<'a> {
     subject: &'a str,
     body: &'a str,
     attachments: Vec<MailAttachmentWire<'a>>,
+    /// Left out when absent, so a request without one is byte for byte what
+    /// it was before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<&'a str>,
 }
 
 /// One attachment on the wire.
@@ -978,10 +982,12 @@ fn mail_request_json(
     subject: &str,
     body: &str,
     attachments: &[crate::types::MailAttachment],
+    reply_to: Option<&str>,
 ) -> Result<String, i32> {
     let wire = MailRequestWire {
         subject,
         body,
+        reply_to,
         attachments: attachments
             .iter()
             .map(|a| MailAttachmentWire {
@@ -1018,7 +1024,7 @@ pub fn mail_send_to_site_contacts(
     body: &str,
     attachments: &[crate::types::MailAttachment],
 ) -> Result<(), i32> {
-    let request_json = mail_request_json(subject, body, attachments)?;
+    let request_json = mail_request_json(subject, body, attachments, None)?;
     let result = unsafe {
         __mail_send_to_site_contacts(request_json.as_ptr() as i32, request_json.len() as i32)
     };
@@ -1035,7 +1041,49 @@ pub fn mail_send_to_site_contacts(
     body: &str,
     attachments: &[crate::types::MailAttachment],
 ) -> Result<(), i32> {
-    mail_request_json(subject, body, attachments).map(|_| ())
+    mail_request_json(subject, body, attachments, None).map(|_| ())
+}
+
+/// Send a message to the site's configured contact address, as
+/// [`mail_send_to_site_contacts`] does, with replies going to `reply_to`: the
+/// visitor who wrote, so the site owner's Reply reaches them.
+///
+/// `reply_to` becomes the message's `Reply-To` header and nothing else: the
+/// kernel never sends to it, and the recipient is still the site's own
+/// address. It must be exactly one plain mailbox (`name@example.com`, no
+/// display name, no list, no control character).
+///
+/// Requires `"mail"` in the plugin's `[capabilities] host_interfaces`. Added in
+/// 0.108.0; the existing function is unchanged.
+///
+/// # Errors
+///
+/// As [`mail_send_to_site_contacts`], and `ERR_MAIL_INVALID_REQUEST` when
+/// `reply_to` is not one plain mailbox.
+#[cfg(target_arch = "wasm32")]
+pub fn mail_send_to_site_contacts_with_reply_to(
+    subject: &str,
+    body: &str,
+    attachments: &[crate::types::MailAttachment],
+    reply_to: &str,
+) -> Result<(), i32> {
+    let request_json = mail_request_json(subject, body, attachments, Some(reply_to))?;
+    let result = unsafe {
+        __mail_send_to_site_contacts(request_json.as_ptr() as i32, request_json.len() as i32)
+    };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Send to the site contact address with a reply address (stub for native
+/// testing, always succeeds). Still builds the request.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mail_send_to_site_contacts_with_reply_to(
+    subject: &str,
+    body: &str,
+    attachments: &[crate::types::MailAttachment],
+    reply_to: &str,
+) -> Result<(), i32> {
+    mail_request_json(subject, body, attachments, Some(reply_to)).map(|_| ())
 }
 
 /// The member mail request as it crosses the boundary.
@@ -3144,7 +3192,7 @@ mod tests {
     fn a_mail_request_carries_its_attachments_base64_encoded() {
         let attachments = vec![crate::types::MailAttachment::text("notes.txt", "hi")];
 
-        let json = mail_request_json("Subject", "Body", &attachments).unwrap();
+        let json = mail_request_json("Subject", "Body", &attachments, None).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed["subject"], "Subject");
@@ -3156,10 +3204,28 @@ mod tests {
 
     #[test]
     fn a_mail_request_with_no_attachments_still_carries_the_field() {
-        let json = mail_request_json("Subject", "Body", &[]).unwrap();
+        let json = mail_request_json("Subject", "Body", &[], None).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed["attachments"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn a_mail_request_without_a_reply_address_carries_no_reply_to_field() {
+        let json = mail_request_json("Subject", "Body", &[], None).unwrap();
+
+        assert_eq!(
+            json, r#"{"subject":"Subject","body":"Body","attachments":[]}"#,
+            "a request with no reply address is what it was before the field existed"
+        );
+    }
+
+    #[test]
+    fn a_mail_request_carries_the_reply_address_it_was_given() {
+        let json = mail_request_json("Subject", "Body", &[], Some("visitor@example.test")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed["reply_to"], "visitor@example.test");
     }
 
     #[test]
