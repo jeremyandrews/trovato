@@ -1,0 +1,1677 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Every site has its own stages (BG57s9).
+//!
+//! Live is one stage for everyone. Every other stage is one site's, the main site
+//! included: a site's owner makes them, works in them, publishes and undoes as an
+//! operator does on the main site, and no other site sees any of it. Another
+//! site's stage answers as one that does not exist.
+//!
+//! Two sites and the main site on a scratch database of this process. Stages are
+//! made with the screens, and read with the tools.
+//!
+//! Requires Postgres and Redis.
+
+mod common;
+#[path = "common/menu_sites.rs"]
+mod menu_sites;
+
+use std::collections::BTreeMap;
+use std::io::BufReader;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::run_test;
+use menu_sites::{
+    BASE_DOMAIN, Browser, NETWORK_HOST, PASSWORD, Site, app, call, fewest, saved, scope_of,
+    seed_site, suffix,
+};
+use serde_json::{Value, json};
+use trovato_kernel::config_storage::{DirectConfigStorage, yaml as config_yaml};
+use trovato_kernel::import::import;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::services::site_roles;
+use trovato_kernel::tenant_scope;
+use trovato_kernel::tools::ToolError;
+use uuid::Uuid;
+
+const STAGES: &str = "/admin/structure/stages";
+const REVIEWS: &str = "/admin/content/stages";
+const STAGE_FORM: &str = "stage_form";
+const DELETE_FORM: &str = "stage_delete_form";
+const THREE: [&str; 3] = ["administer site stages", "use stages", "publish stages"];
+
+/// Held for reading by every test, and for writing by the two nothing may run beside:
+/// one counts statements, one moves the main site's default.
+static BESIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+// ---------------------------------------------------------------------------
+// A site and whoever runs it
+// ---------------------------------------------------------------------------
+
+/// A site, the main one included, and its owner at a browser.
+struct Place {
+    tenant: Uuid,
+    owner: Uuid,
+    browser: Browser,
+}
+
+impl Place {
+    async fn of(site: &Site) -> Self {
+        Self {
+            tenant: site.tenant,
+            owner: site.owner,
+            browser: site.owner().await,
+        }
+    }
+
+    async fn main() -> Self {
+        let name = format!("bg57s9-{}", suffix());
+        app()
+            .create_test_admin(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        Self {
+            tenant: DEFAULT_TENANT_ID,
+            owner: common::user_id_of(app(), &name).await,
+            browser: Browser::sign_in(NETWORK_HOST, &name).await,
+        }
+    }
+
+    async fn tool(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+        call(self.tenant, self.owner, name, input).await
+    }
+
+    /// The stages the site lists: id by machine name.
+    async fn stages(&self) -> BTreeMap<String, Uuid> {
+        let listed = self
+            .tool("stage_list", json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("list the stages: {e}"));
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["machine_name"].as_str().unwrap().to_string(),
+                    serde_json::from_value(s["id"].clone()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Make a stage on the screen: its id.
+    async fn make(&self, name: &str, more: &[(&str, &str)]) -> Uuid {
+        let label = title_case(name);
+        let mut values = vec![
+            ("machine_name", name),
+            ("label", label.as_str()),
+            ("description", ""),
+            ("visibility", "internal"),
+            ("weight", "0"),
+        ];
+        values.extend_from_slice(more);
+        saved(
+            &self
+                .browser
+                .submit(&format!("{STAGES}/add"), STAGE_FORM, &values)
+                .await,
+        );
+        self.stages().await[name]
+    }
+
+    /// Change a stage on the screen.
+    async fn edit(&self, stage: Uuid, values: &[(&str, &str)]) -> menu_sites::Answer {
+        self.browser
+            .submit(&format!("{STAGES}/{stage}/edit"), STAGE_FORM, values)
+            .await
+    }
+
+    /// A request with a JSON body, or none.
+    async fn json(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let token = {
+            let html = self.browser.page("/user/profile").await;
+            let at = html.find("csrf-token").expect("csrf-token meta tag");
+            let start = html[at..].find("content=\"").unwrap() + at + 9;
+            html[start..start + html[start..].find('"').unwrap()].to_string()
+        };
+        let response = app()
+            .request_with_cookies(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, &self.browser.host)
+                    .header("content-type", "application/json")
+                    .header("x-csrf-token", token)
+                    .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                    .unwrap(),
+                &self.browser.cookies,
+            )
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+        )
+    }
+
+    async fn switch(&self, stage: Uuid) -> StatusCode {
+        self.json(
+            "POST",
+            "/admin/stage/switch",
+            Some(json!({ "stage_id": stage.to_string() })),
+        )
+        .await
+        .0
+    }
+
+    /// Review and publish as an editor would: the publish's id.
+    async fn publish(&self, stage: Uuid) -> Uuid {
+        let (status, review) = self
+            .json("GET", &format!("/api/v1/stages/{stage}/review"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "review: {review}");
+        let (status, done) = self
+            .json(
+                "POST",
+                &format!("/api/v1/stages/{stage}/publish"),
+                Some(json!({ "fingerprint": review["fingerprint"], "overwrite": [] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "publish: {done}");
+        serde_json::from_value(done["publish_id"].clone()).expect("a publish record")
+    }
+
+    async fn undo(&self, publish: Uuid) -> Uuid {
+        let path = format!("/api/v1/stage-publishes/{publish}/undo");
+        let (status, review) = self
+            .json("POST", &path, Some(json!({ "review": true })))
+            .await;
+        assert_eq!(status, StatusCode::OK, "undo review: {review}");
+        let (status, done) = self
+            .json(
+                "POST",
+                &path,
+                Some(json!({ "fingerprint": review["fingerprint"] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "undo: {done}");
+        serde_json::from_value(done["publish_id"].clone()).expect("a publish record")
+    }
+
+    /// Save a page with the add form: its id and stage.
+    async fn save_by_form(&self, title: &str) -> (Uuid, Uuid) {
+        let (status, body) = self
+            .json(
+                "POST",
+                "/item/add/page",
+                Some(json!({ "title": title, "status": 1 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "save {title}: {body}");
+        self.stored(title).await
+    }
+
+    async fn stored(&self, title: &str) -> (Uuid, Uuid) {
+        sqlx::query_as("SELECT id, stage_id FROM item WHERE tenant_id = $1 AND title = $2")
+            .bind(self.tenant)
+            .bind(title)
+            .fetch_one(&app().db)
+            .await
+            .unwrap_or_else(|e| panic!("the page {title}: {e}"))
+    }
+}
+
+fn title_case(name: &str) -> String {
+    let mut letters = name.chars();
+    letters
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + letters.as_str())
+        .unwrap_or_default()
+}
+
+/// What a page says, without the tokens in its head and bar.
+fn main_part(html: &str) -> &str {
+    html.find("<main").map_or(html, |at| &html[at..])
+}
+
+fn a_body(text: &str) -> Value {
+    json!({ "body": { "value": format!("<p>{text}</p>"), "format": "filtered_html" } })
+}
+
+// ---------------------------------------------------------------------------
+// What a stage holds
+// ---------------------------------------------------------------------------
+
+/// One of each thing a stage holds, on `place`.
+struct Work {
+    changed: Uuid,
+    created: Uuid,
+    deleted: Uuid,
+    /// What the addresses end in.
+    tag: String,
+    word: String,
+}
+
+async fn item(place: &Place, stage: Uuid, title: &str, body: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, stage_id, \
+                           language, item_group_id, tenant_id) \
+         VALUES ($1, 'page', $2, $3, 1, 1000, 1000, $4, $5, 'en', $1, $6)",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(place.owner)
+    .bind(a_body(body))
+    .bind(stage)
+    .bind(place.tenant)
+    .execute(&app().db)
+    .await
+    .expect("store an item");
+    let revision = version(place, id, None, title, body).await;
+    sqlx::query("UPDATE item SET current_revision_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(revision)
+        .execute(&app().db)
+        .await
+        .expect("point the item at its version");
+    id
+}
+
+async fn version(place: &Place, item: Uuid, stage: Option<Uuid>, title: &str, body: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+                                    stage_id, tenant_id) \
+         VALUES ($1, $2, $3, $4, 1, $5, 1000, $6, $7)",
+    )
+    .bind(id)
+    .bind(item)
+    .bind(place.owner)
+    .bind(title)
+    .bind(a_body(body))
+    .bind(stage)
+    .bind(place.tenant)
+    .execute(&app().db)
+    .await
+    .expect("store a version");
+    id
+}
+
+async fn alias(place: &Place, stage: Uuid, source: &str, address: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
+         VALUES ($1, $2, $3, 'en', $4, 1000, $5)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(address)
+    .bind(stage)
+    .bind(place.tenant)
+    .execute(&app().db)
+    .await
+    .expect("store an address");
+    id
+}
+
+async fn link(place: &Place, stage: Uuid, path: &str, title: &str) -> Uuid {
+    let link = common::menu_links::Link {
+        stage_id: stage,
+        created: 1000,
+        changed: 1000,
+        ..common::menu_links::Link::new(place.tenant, "main", path, title)
+    };
+    let id = link.id;
+    common::menu_links::put(&app().db, &[link]).await;
+    id
+}
+
+async fn deletion(stage: Uuid, kind: &str, id: Uuid) {
+    sqlx::query(
+        "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+         VALUES ($1, $2, $3, 1000)",
+    )
+    .bind(stage)
+    .bind(kind)
+    .bind(id.to_string())
+    .execute(&app().db)
+    .await
+    .expect("record a deletion");
+}
+
+async fn fill(place: &Place, stage: Uuid, word: &str) -> Work {
+    let tag = suffix();
+    let changed = item(place, LIVE_STAGE_ID, "Changed before", "as it was").await;
+    let pending = version(place, changed, Some(stage), "Changed after", word).await;
+    sqlx::query(
+        "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, \
+                                          staged_by, staged_at) \
+         SELECT $1, id, $2, current_revision_id, $3, 1001 FROM item WHERE id = $4",
+    )
+    .bind(stage)
+    .bind(pending)
+    .bind(place.owner)
+    .bind(changed)
+    .execute(&app().db)
+    .await
+    .expect("stage the change");
+    let old = alias(
+        place,
+        LIVE_STAGE_ID,
+        &format!("/item/{changed}"),
+        &format!("/old-{tag}"),
+    )
+    .await;
+    deletion(stage, "url_alias", old).await;
+    alias(
+        place,
+        stage,
+        &format!("/item/{changed}"),
+        &format!("/new-{tag}"),
+    )
+    .await;
+
+    let created = item(place, stage, "Created", word).await;
+    alias(
+        place,
+        stage,
+        &format!("/item/{created}"),
+        &format!("/created-{tag}"),
+    )
+    .await;
+    link(
+        place,
+        stage,
+        &format!("/item/{created}"),
+        &format!("Link {word}"),
+    )
+    .await;
+
+    let deleted = item(place, LIVE_STAGE_ID, "Deleted", "going").await;
+    alias(
+        place,
+        LIVE_STAGE_ID,
+        &format!("/item/{deleted}"),
+        &format!("/deleted-{tag}"),
+    )
+    .await;
+    link(
+        place,
+        LIVE_STAGE_ID,
+        &format!("/item/{deleted}"),
+        "Going link",
+    )
+    .await;
+    deletion(stage, "item", deleted).await;
+    app().state.clear_local_caches().await;
+    Work {
+        changed,
+        created,
+        deleted,
+        tag,
+        word: word.to_string(),
+    }
+}
+
+/// What Live holds of `work`, in words that are the same on every site.
+async fn live(work: &Work) -> Vec<String> {
+    let ids = [
+        (work.changed, "changed"),
+        (work.created, "created"),
+        (work.deleted, "deleted"),
+    ];
+    let mut told: Vec<String> = Vec::new();
+    for (id, name) in ids {
+        let rows: Vec<(String, Value, i16)> = sqlx::query_as(
+            "SELECT r.title, r.fields, r.status FROM item i \
+             JOIN item_revision r ON r.id = i.current_revision_id \
+             WHERE i.id = $1 AND i.stage_id = $2",
+        )
+        .bind(id)
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        for (title, fields, status) in rows {
+            told.push(format!("item {name}: {title} {fields} {status}"));
+        }
+        let source = format!("/item/{id}");
+        let addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT alias FROM url_alias WHERE source = $1 AND stage_id = $2 ORDER BY alias",
+        )
+        .bind(&source)
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        told.extend(addresses.iter().map(|a| format!("alias {name}: {a}")));
+        let links: Vec<String> = sqlx::query_scalar(common::menu_links::sql(
+            "SELECT title FROM {links} l WHERE l.path = $1 AND l.stage_id = $2 ORDER BY title",
+        ))
+        .bind(&source)
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        told.extend(links.iter().map(|l| format!("link {name}: {l}")));
+    }
+    told.iter().map(|t| t.replace(&work.tag, "*")).collect()
+}
+
+/// Every row that names a stage or a site's content, of everyone but `tenant`.
+async fn rows_of_others(tenant: Uuid) -> String {
+    sqlx::query_scalar(
+        "SELECT md5(COALESCE(string_agg(x, '|' ORDER BY x), '')) FROM ( \
+            SELECT to_jsonb(i)::text AS x FROM item i WHERE tenant_id <> $1 \
+            UNION ALL SELECT to_jsonb(a)::text FROM url_alias a WHERE tenant_id <> $1 \
+            UNION ALL SELECT to_jsonb(r)::text FROM item_revision r WHERE tenant_id <> $1 \
+            UNION ALL SELECT to_jsonb(t)::text || to_jsonb(c)::text FROM category_tag t \
+                JOIN stage_config c ON c.tag_id = t.id WHERE t.tenant_id <> $1 \
+            UNION ALL SELECT to_jsonb(p)::text FROM stage_item_revision p \
+                JOIN item i ON i.id = p.item_id WHERE i.tenant_id <> $1) s",
+    )
+    .bind(tenant)
+    .fetch_one(&app().db)
+    .await
+    .expect("read the other sites' rows")
+}
+
+// ---------------------------------------------------------------------------
+// A site's stages are its own
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_sites_give_their_stages_the_same_names() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b) = (
+            Place::of(&seed_site("names-a").await).await,
+            Place::of(&seed_site("names-b").await).await,
+        );
+        let main = Place::main().await;
+        let mains = main.stages().await;
+        for place in [&a, &b] {
+            place.make("incoming", &[("weight", "-5")]).await;
+            place.make("curated", &[("weight", "-4")]).await;
+        }
+        let (of_a, of_b) = (a.stages().await, b.stages().await);
+        for stages in [&of_a, &of_b] {
+            assert_eq!(
+                stages.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["curated", "incoming", "live"]
+            );
+            assert_eq!(stages["live"], LIVE_STAGE_ID);
+        }
+        assert_ne!(of_a["incoming"], of_b["incoming"]);
+        assert_eq!(
+            main.stages().await,
+            mains,
+            "none of them is the main site's"
+        );
+
+        // A second of the same name is refused on the one site, in its words.
+        let again = a
+            .browser
+            .submit(
+                &format!("{STAGES}/add"),
+                STAGE_FORM,
+                &[
+                    ("machine_name", "incoming"),
+                    ("label", "Again"),
+                    ("visibility", "internal"),
+                    ("weight", "0"),
+                ],
+            )
+            .await;
+        assert_eq!(again.status, StatusCode::OK);
+        assert!(again.body.contains("already exists"), "{}", again.body);
+
+        // Renamed, reordered and deleted on the one, unchanged on the other.
+        let before = b.browser.page(STAGES).await;
+        saved(
+            &a.edit(
+                of_a["incoming"],
+                &[
+                    ("machine_name", "arrivals"),
+                    ("label", "Arrivals"),
+                    ("description", "What came in"),
+                    ("visibility", "accessible"),
+                    ("weight", "9"),
+                ],
+            )
+            .await,
+        );
+        saved(
+            &a.browser
+                .submit(
+                    &format!("{STAGES}/{}/delete", of_a["curated"]),
+                    DELETE_FORM,
+                    &[],
+                )
+                .await,
+        );
+        assert_eq!(
+            a.stages().await.keys().collect::<Vec<_>>(),
+            ["arrivals", "live"]
+        );
+        let page = a.browser.page(STAGES).await;
+        assert!(
+            page.contains("Arrivals") && page.contains("arrivals"),
+            "{page}"
+        );
+        assert_eq!(b.stages().await, of_b);
+        let after = b.browser.page(STAGES).await;
+        for (word, there) in [("Incoming", true), ("Curated", true), ("Arrivals", false)] {
+            assert_eq!(before.contains(word), there, "{word}");
+            assert_eq!(after.contains(word), there, "{word}");
+        }
+        // No page says a name the kernel generated.
+        for html in [&page, &after] {
+            assert!(!html.contains("s_0"), "{html}");
+            let generated: Vec<String> = sqlx::query_scalar(
+                "SELECT machine_name FROM stage_config c JOIN category_tag t ON t.id = c.tag_id \
+                 WHERE t.tenant_id <> $1",
+            )
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_all(&app().db)
+            .await
+            .unwrap();
+            assert!(!generated.is_empty());
+            assert!(generated.iter().all(|name| !html.contains(name.as_str())));
+        }
+    });
+}
+
+/// Live is everyone's: a site can take it as its default and change nothing of it.
+#[test]
+fn live_is_changed_by_no_site() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let a = Place::of(&seed_site("live-a").await).await;
+        let read = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT to_jsonb(t)::text || to_jsonb(c)::text FROM category_tag t \
+                 JOIN stage_config c ON c.tag_id = t.id WHERE t.id = $1",
+            )
+            .bind(LIVE_STAGE_ID)
+            .fetch_one(&app().db)
+            .await
+            .unwrap()
+        };
+        let before = read().await;
+        let draft = a.make("draft", &[("is_default", "1")]).await;
+        assert_eq!(a.save_by_form("In the draft").await.1, draft);
+        let refused = a
+            .edit(
+                LIVE_STAGE_ID,
+                &[
+                    ("machine_name", "live"),
+                    ("label", "Ours"),
+                    ("description", ""),
+                    ("visibility", "public"),
+                    ("weight", "0"),
+                ],
+            )
+            .await;
+        assert_ne!(refused.status, StatusCode::SEE_OTHER, "{}", refused.body);
+        assert_eq!(read().await, before);
+        let delete = a
+            .browser
+            .get(&format!("{STAGES}/{LIVE_STAGE_ID}/delete"))
+            .await;
+        if delete.status == StatusCode::OK && common::form_in(&delete.body, DELETE_FORM).is_some() {
+            let gone = a
+                .browser
+                .submit(
+                    &format!("{STAGES}/{LIVE_STAGE_ID}/delete"),
+                    DELETE_FORM,
+                    &[],
+                )
+                .await;
+            assert!(!gone.body.contains("has been deleted"), "{}", gone.body);
+        }
+        assert_eq!(read().await, before);
+
+        // Live is the default again when the owner says so.
+        let form = a
+            .browser
+            .page(&format!("{STAGES}/{LIVE_STAGE_ID}/edit"))
+            .await;
+        let weight = common::input_value_in(&form, "weight").unwrap_or_default();
+        let label = common::input_value_in(&form, "label").unwrap_or_default();
+        let description = common::input_value_in(&form, "description").unwrap_or_default();
+        saved(
+            &a.edit(
+                LIVE_STAGE_ID,
+                &[
+                    ("machine_name", "live"),
+                    ("label", &label),
+                    ("description", &description),
+                    ("visibility", "public"),
+                    ("weight", &weight),
+                    ("is_default", "1"),
+                ],
+            )
+            .await,
+        );
+        assert_eq!(read().await, before);
+        assert_eq!(a.save_by_form("On Live").await.1, LIVE_STAGE_ID);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The same work gives the same result
+// ---------------------------------------------------------------------------
+
+/// What happens to one of each kind a stage holds, step by step, in words that are the
+/// same on every site.
+async fn story(place: &Place, name: &str) -> Vec<String> {
+    let stage = place.make(name, &[]).await;
+    let work = fill(place, stage, "stagedword").await;
+    let mut told = vec![format!("before: {:?}", live(&work).await)];
+
+    // Preview: the owner reads each staged version, and is told where.
+    for (id, name) in [(work.changed, "changed"), (work.created, "created")] {
+        let answer = place
+            .browser
+            .get(&format!("/item/{id}?stage={stage}"))
+            .await;
+        told.push(format!(
+            "preview {name}: {} staged {} banner {}",
+            answer.status,
+            answer.body.contains(&work.word),
+            answer.body.contains(&title_case("previewing"))
+                || answer.body.contains("Switch to Live"),
+        ));
+    }
+    let list = place.browser.page(REVIEWS).await;
+    told.push(format!(
+        "list names it: {}",
+        list.contains(&format!("{REVIEWS}/{stage}"))
+    ));
+    let page = place.browser.page(&format!("{REVIEWS}/{stage}")).await;
+    for word in [
+        "Created",
+        "Changed after",
+        "Deleted",
+        "Link stagedword",
+        "Publish",
+        &format!("/new-{}", work.tag),
+    ] {
+        told.push(format!(
+            "review says {}: {}",
+            word.replace(&work.tag, "*"),
+            page.contains(word)
+        ));
+    }
+
+    // One entry discarded, and nothing of Live.
+    let extra = item(place, stage, "Discarded", "extraword").await;
+    let (status, done) = place
+        .json(
+            "POST",
+            &format!("/api/v1/stages/{stage}/discard"),
+            Some(json!({ "entity": format!("item:{extra}") })),
+        )
+        .await;
+    told.push(format!(
+        "discard: {status} {}",
+        done["items"].as_array().map_or(0, Vec::len)
+    ));
+    told.push(format!("after discard: {:?}", live(&work).await));
+
+    let publish = place.publish(stage).await;
+    told.push(format!("after publish: {:?}", live(&work).await));
+    let result = place
+        .browser
+        .get(&format!("{REVIEWS}/{stage}/published/{publish}"))
+        .await;
+    told.push(format!("result: {}", result.status));
+    let undone = place.undo(publish).await;
+    told.push(format!("after undo: {:?}", live(&work).await));
+    place.undo(undone).await;
+    told.push(format!("after undo of the undo: {:?}", live(&work).await));
+    told
+}
+
+#[test]
+fn the_same_steps_give_the_same_result_on_a_site_as_on_the_main_site() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let main = Place::main().await;
+        let a = Place::of(&seed_site("same-a").await).await;
+        let on_main = story(&main, &format!("same_{}", suffix())).await;
+        let on_site = story(&a, "incoming").await;
+        assert_eq!(on_site, on_main);
+        let all = on_main.join("\n");
+        for word in [
+            "preview created: 200 OK staged true",
+            "preview changed: 200 OK staged true",
+            "review says Created: true",
+            "discard: 200 OK",
+        ] {
+            assert!(all.contains(word), "premise: {word} in {all}");
+        }
+        assert_ne!(
+            on_main[0].split_once(": ").unwrap().1,
+            on_main
+                .iter()
+                .find_map(|l| l.strip_prefix("after publish: "))
+                .unwrap(),
+            "premise: the publish changes Live"
+        );
+    });
+}
+
+/// Saved with the item's own forms, in the stage the owner switched to.
+#[test]
+fn an_owner_saves_into_the_stage_they_switched_to() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let a = Place::of(&seed_site("switch-a").await).await;
+        let stage = a.make("incoming", &[]).await;
+        assert_eq!(a.switch(stage).await, StatusCode::OK);
+        let dashboard = a.browser.page("/admin").await;
+        assert!(
+            dashboard.contains("Incoming"),
+            "the toolbar names the stage"
+        );
+        assert!(
+            dashboard.contains(&format!("{REVIEWS}/{stage}")),
+            "and links its review: {dashboard}"
+        );
+        let (id, on) = a.save_by_form("Made in the stage").await;
+        assert_eq!(on, stage);
+        let visitor = Browser::anonymous(&a.browser.host);
+        assert_eq!(
+            visitor.get(&format!("/item/{id}")).await.status,
+            StatusCode::NOT_FOUND
+        );
+        a.publish(stage).await;
+        assert_eq!(
+            visitor.get(&format!("/item/{id}")).await.status,
+            StatusCode::OK
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Who sees it
+// ---------------------------------------------------------------------------
+
+#[test]
+fn staged_content_reaches_nobody_without_use_stages() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let site = seed_site("leak-a").await;
+        let other = Place::of(&seed_site("leak-b").await).await;
+        let a = Place::of(&site).await;
+        let stage = a.make("incoming", &[]).await;
+        let word = format!("leak{}", suffix());
+        let work = fill(&a, stage, &word).await;
+        let visitor = Browser::anonymous(&site.host);
+        let (_, member) = site.member("reader", &[]).await;
+        let (_, publisher) = site.member("lister", &["access content overview"]).await;
+
+        let paths = [
+            format!("/item/{}", work.changed),
+            format!("/item/{}?stage={stage}", work.changed),
+            format!("/item/{}", work.created),
+            format!("/item/{}?stage={stage}", work.created),
+            format!("/created-{}", work.tag),
+            format!("/created-{}?stage={stage}", work.tag),
+            format!("/new-{}", work.tag),
+            format!("/old-{}", work.tag),
+            format!("/search?q={word}"),
+            format!("/search?q={word}&stage={stage}"),
+            "/".to_string(),
+            format!("/?stage={stage}"),
+            "/feed".to_string(),
+            "/sitemap.xml".to_string(),
+        ];
+        // Twice: what the first pass and the owner's own read put in a cache is what the
+        // second is given.
+        for pass in ["cold", "after the owner previewed"] {
+            for path in &paths {
+                for (who, browser) in [
+                    ("a visitor", &visitor),
+                    ("a member", &member),
+                    ("a lister", &publisher),
+                ] {
+                    let answer = browser.get(path).await;
+                    // A search page repeats the word it was asked for.
+                    let said = answer
+                        .body
+                        .replace(&format!("?q={word}"), "")
+                        .replace(&format!("value=\"{word}\""), "");
+                    assert!(
+                        !said.contains(&format!("<p>{word}"))
+                            && !said.contains(&format!("Link {word}"))
+                            && !said.contains("Changed after"),
+                        "{pass}: {who} reads staged text at {path}: {}",
+                        answer.body
+                    );
+                }
+            }
+            for path in &paths {
+                a.browser.get(path).await;
+            }
+            assert!(
+                a.browser
+                    .page(&format!("/item/{}?stage={stage}", work.created))
+                    .await
+                    .contains(&word),
+                "premise: the owner does read it"
+            );
+        }
+        // Nor the owner of another site.
+        for path in &paths {
+            let answer = other.browser.get(path).await;
+            assert!(!answer.body.contains(&format!("<p>{word}")), "{path}");
+        }
+        let indexed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item WHERE id = $1 AND search_vector IS NOT NULL \
+             AND stage_id = $2",
+        )
+        .bind(work.created)
+        .bind(LIVE_STAGE_ID)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(indexed, 0);
+    });
+}
+
+#[test]
+fn publishing_on_one_site_touches_no_other() {
+    run_test(async {
+        // Nothing else may write while the other sites' rows are compared.
+        let _beside = BESIDE.write().await;
+        let (a, b) = (
+            Place::of(&seed_site("apart-a").await).await,
+            Place::of(&seed_site("apart-b").await).await,
+        );
+        let (on_a, on_b) = (a.make("incoming", &[]).await, b.make("incoming", &[]).await);
+        fill(&a, on_a, "worda").await;
+        let theirs = fill(&b, on_b, "wordb").await;
+        let b_review = b
+            .json("GET", &format!("/api/v1/stages/{on_b}/review"), None)
+            .await
+            .1;
+        let before = rows_of_others(a.tenant).await;
+        let records = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stage_publish WHERE stage_id = $1")
+                .bind(on_b)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        let publish = a.publish(on_a).await;
+        a.undo(publish).await;
+        assert_eq!(rows_of_others(a.tenant).await, before);
+        assert_eq!(records().await, 0);
+        let now = b
+            .json("GET", &format!("/api/v1/stages/{on_b}/review"), None)
+            .await
+            .1;
+        assert_eq!(now["fingerprint"], b_review["fingerprint"]);
+        b.publish(on_b).await;
+        assert!(
+            live(&theirs).await.iter().any(|l| l.contains("wordb")),
+            "and the other site publishes its own after"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Another site's stage is no stage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn another_sites_stage_answers_as_one_that_does_not_exist() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b) = (
+            Place::of(&seed_site("other-a").await).await,
+            Place::of(&seed_site("other-b").await).await,
+        );
+        let main = Place::main().await;
+        let of_b = b.make("incoming", &[]).await;
+        let work = fill(&b, of_b, "otherword").await;
+        let of_main = main.make(&format!("m_{}", suffix()), &[]).await;
+        let own = a.make("incoming", &[]).await;
+        let on_a = item(&a, LIVE_STAGE_ID, "Of site A", "plain").await;
+        // One of the other site's publishes, for the undo addresses.
+        let b_second = b.make("second", &[]).await;
+        fill(&b, b_second, "secondword").await;
+        let publish = b.publish(b_second).await;
+        let nobody = Uuid::now_v7();
+
+        let shown = |body: &str, id: Uuid| body.replace(&id.to_string(), "ID");
+        for stage in [of_b, of_main] {
+            // Every screen.
+            for path in [
+                format!("{STAGES}/ID/edit"),
+                format!("{STAGES}/ID/delete"),
+                format!("{REVIEWS}/ID"),
+                format!("{REVIEWS}/ID/compare/item:{}", work.changed),
+                format!("{REVIEWS}/ID/discard/item:{}", work.created),
+                format!("{REVIEWS}/ID/published/{publish}"),
+                format!("{REVIEWS}/ID/published/{publish}/undo"),
+                "/?stage=ID".to_string(),
+                format!("/item/{on_a}?stage=ID"),
+                format!("/item/{on_a}/edit?stage=ID"),
+            ] {
+                let theirs = a.browser.get(&path.replace("ID", &stage.to_string())).await;
+                let missing = a
+                    .browser
+                    .get(&path.replace("ID", &nobody.to_string()))
+                    .await;
+                assert_eq!(theirs.status, missing.status, "{path}");
+                assert!(!theirs.body.contains("otherword"), "{path}");
+                if missing.status != StatusCode::OK {
+                    assert_eq!(
+                        main_part(&shown(&theirs.body, stage)),
+                        main_part(&shown(&missing.body, nobody)),
+                        "{path}"
+                    );
+                }
+            }
+            // Every address of the API and the switcher.
+            for (method, path, body) in [
+                ("GET", "/api/v1/stages/ID/review", None),
+                (
+                    "POST",
+                    "/api/v1/stages/ID/publish",
+                    Some(json!({ "fingerprint": "x", "overwrite": [] })),
+                ),
+                (
+                    "POST",
+                    "/api/v1/stages/ID/discard",
+                    Some(json!({ "entity": format!("item:{}", work.created) })),
+                ),
+                (
+                    "POST",
+                    "/admin/stage/switch",
+                    Some(json!({ "stage_id": "ID" })),
+                ),
+                (
+                    "POST",
+                    "/api/v1/tools/item_bulk",
+                    Some(json!({ "action": "move_to_stage", "ids": [on_a], "stage": "ID" })),
+                ),
+                (
+                    "POST",
+                    "/api/v1/tools/item_create",
+                    Some(
+                        json!({ "content_type": "page", "title": "Into ID", "fields": {},
+                                 "stage_id": "ID" }),
+                    ),
+                ),
+                (
+                    "POST",
+                    "/api/v1/tools/stage_review",
+                    Some(json!({ "stage": "ID" })),
+                ),
+            ] {
+                let ask = |id: Uuid| {
+                    let id = id.to_string();
+                    let body = body
+                        .as_ref()
+                        .map(|b| serde_json::from_str(&b.to_string().replace("ID", &id)).unwrap());
+                    let path = path.replace("ID", &id);
+                    let a = &a;
+                    async move { a.json(method, &path, body).await }
+                };
+                let theirs = ask(stage).await;
+                let missing = ask(nobody).await;
+                assert_eq!(
+                    theirs.0, missing.0,
+                    "{method} {path}: {} {}",
+                    theirs.1, missing.1
+                );
+                assert!(!theirs.0.is_success(), "{method} {path}: {}", theirs.1);
+                assert_eq!(
+                    shown(&theirs.1.to_string(), stage),
+                    shown(&missing.1.to_string(), nobody),
+                    "{method} {path}"
+                );
+            }
+        }
+        // The other site's publish, as one that never was.
+        for (method, tail, body) in [
+            ("GET", "undo-review", None),
+            ("POST", "undo", Some(json!({ "review": true }))),
+            ("POST", "undo", Some(json!({ "fingerprint": "x" }))),
+        ] {
+            let theirs = a
+                .json(
+                    method,
+                    &format!("/api/v1/stage-publishes/{publish}/{tail}"),
+                    body.clone(),
+                )
+                .await;
+            let missing = a
+                .json(
+                    method,
+                    &format!("/api/v1/stage-publishes/{nobody}/{tail}"),
+                    body,
+                )
+                .await;
+            assert_eq!(theirs.0, missing.0, "{method} {tail}");
+            assert!(!theirs.0.is_success(), "{method} {tail}: {}", theirs.1);
+            assert_eq!(
+                shown(&theirs.1.to_string(), publish),
+                shown(&missing.1.to_string(), nobody)
+            );
+        }
+        // By its own stage's address too, and by name: a name is the site's own.
+        let wrong = a
+            .browser
+            .get(&format!("{REVIEWS}/{own}/published/{publish}"))
+            .await;
+        assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+        assert!(!a.stages().await.contains_key("second"));
+        assert!(
+            a.tool("stage_review", json!({ "stage": "second" }))
+                .await
+                .is_err()
+        );
+        // The main site lists and opens none of a site's.
+        assert!(!main.stages().await.values().any(|id| *id == of_b));
+        assert_eq!(
+            main.browser.get(&format!("{REVIEWS}/{of_b}")).await.status,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            live(&work).await.iter().all(|l| !l.contains("otherword")),
+            "and nothing of it was published"
+        );
+        assert_eq!(b.stages().await.len(), 3);
+    });
+}
+
+/// Past every check of the kernel, the database refuses it.
+#[test]
+fn the_database_refuses_a_row_that_names_another_sites_stage() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b) = (
+            Place::of(&seed_site("db-a").await).await,
+            Place::of(&seed_site("db-b").await).await,
+        );
+        let main = Place::main().await;
+        let stages = [
+            b.make("incoming", &[]).await,
+            main.make(&format!("db_{}", suffix()), &[]).await,
+        ];
+        let own = a.make("incoming", &[]).await;
+        let page = item(&a, LIVE_STAGE_ID, "Of site A", "plain").await;
+        let version_of_it = version(&a, page, Some(own), "Of site A", "pending").await;
+        let address = alias(
+            &a,
+            LIVE_STAGE_ID,
+            &format!("/item/{page}"),
+            &format!("/db-{}", suffix()),
+        )
+        .await;
+        let config: Uuid = {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO config_revision (id, entity_type, entity_id, data, created, tenant_id) \
+                 VALUES ($1, 'variable', 'bg57s9', '{}', 1, $2)",
+            )
+            .bind(id)
+            .bind(a.tenant)
+            .execute(&app().db)
+            .await
+            .expect("store a version of a setting");
+            id
+        };
+        for (table, sql, id) in [
+            (
+                "item",
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, stage_id, language, item_group_id, tenant_id) SELECT gen_random_uuid(), type, 'x', author_id, 1, 1, 1, '{}', $1, 'en', gen_random_uuid(), tenant_id FROM item WHERE id = $2",
+                page,
+            ),
+            (
+                "item moved",
+                "UPDATE item SET stage_id = $1 WHERE id = $2",
+                page,
+            ),
+            (
+                "url_alias",
+                "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) SELECT gen_random_uuid(), source, alias, language, $1, 1, tenant_id FROM url_alias WHERE id = $2",
+                address,
+            ),
+            (
+                "url_alias moved",
+                "UPDATE url_alias SET stage_id = $1 WHERE id = $2",
+                address,
+            ),
+            (
+                "item_revision",
+                "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, stage_id, tenant_id) SELECT gen_random_uuid(), id, author_id, 'x', 1, '{}', 1, $1, tenant_id FROM item WHERE id = $2",
+                page,
+            ),
+            (
+                "item_reference",
+                "INSERT INTO item_reference (stage_id, source_id, field, target_id, source_live_published, tenant_id) SELECT $1, id, 'field_x', id, false, tenant_id FROM item WHERE id = $2",
+                page,
+            ),
+            (
+                "item_unique",
+                "INSERT INTO item_unique (stage_id, item_id, tenant_id, item_type, field, value_key) SELECT $1, id, tenant_id, type, 'field_x', 'x' FROM item WHERE id = $2",
+                page,
+            ),
+            (
+                "stage_item_revision",
+                "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, staged_at) SELECT $1, item_id, id, 1 FROM item_revision WHERE id = $2",
+                version_of_it,
+            ),
+            (
+                "stage_deletion item",
+                "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', $2::text, 1)",
+                page,
+            ),
+            (
+                "stage_deletion url_alias",
+                "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'url_alias', $2::text, 1)",
+                address,
+            ),
+            (
+                "config_stage_association",
+                "INSERT INTO config_stage_association (stage_id, entity_type, entity_id, target_revision_id) VALUES ($1, 'variable', 'bg57s9', $2)",
+                config,
+            ),
+            (
+                "file_managed",
+                "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, media_stage_id, tenant_id) SELECT gen_random_uuid(), author_id, 'x', 'local://bg57s9/' || gen_random_uuid(), 'text/plain', 1, 1, 1, 1, $1, tenant_id FROM item WHERE id = $2",
+                page,
+            ),
+        ] {
+            // The statement is sound: on the site's own stage it goes through.
+            let mut tx = app().db.begin().await.unwrap();
+            sqlx::query(sql)
+                .bind(own)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("premise: {table} on its own stage: {e}"));
+            tx.rollback().await.unwrap();
+            for stage in stages {
+                let refused = sqlx::query(sql)
+                    .bind(stage)
+                    .bind(id)
+                    .execute(&app().db)
+                    .await
+                    .expect_err(table);
+                assert_eq!(
+                    refused.as_database_error().and_then(|e| e.constraint()),
+                    Some("stage_of_its_own_site"),
+                    "{table}: {refused}"
+                );
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The default
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_sites_default_is_where_its_own_new_content_goes() {
+    run_test(async {
+        // The main site's default moves here.
+        let _beside = BESIDE.write().await;
+        let (a, b) = (
+            Place::of(&seed_site("default-a").await).await,
+            Place::of(&seed_site("default-b").await).await,
+        );
+        let main = Place::main().await;
+        let of_a = a.make("incoming", &[("is_default", "1")]).await;
+        let of_main = main
+            .make(&format!("first_{}", suffix()), &[("is_default", "1")])
+            .await;
+        for (place, name, expected) in [
+            (&a, "A", of_a),
+            (&b, "B", LIVE_STAGE_ID),
+            (&main, "Main", of_main),
+        ] {
+            let tag = suffix();
+            assert_eq!(
+                place.save_by_form(&format!("{name} form {tag}")).await.1,
+                expected,
+                "{name} by the form"
+            );
+            let title = format!("{name} tool {tag}");
+            let (status, made) = place
+                .json(
+                    "POST",
+                    "/api/v1/tools/item_create",
+                    Some(json!({ "content_type": "page", "title": title, "fields": {} })),
+                )
+                .await;
+            assert!(status.is_success(), "{name} by the API: {made}");
+            assert_eq!(place.stored(&title).await.1, expected, "{name} by the API");
+            let title = format!("{name} called {tag}");
+            place
+                .tool(
+                    "item_create",
+                    json!({ "content_type": "page", "title": title, "fields": {} }),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name} by the tool: {e}"));
+            assert_eq!(place.stored(&title).await.1, expected, "{name} by the tool");
+            let title = format!("{name} imported {tag}");
+            let record = json!({
+                "kind": "item", "id": Uuid::now_v7(), "type": "page", "title": title,
+                "author_id": place.owner, "status": 1, "created": 1_388_534_400,
+                "changed": 1_388_534_400, "fields": {}
+            });
+            tenant_scope::scope(
+                scope_of(place.tenant),
+                import(
+                    &app().state,
+                    BufReader::new(std::io::Cursor::new(format!("{record}\n"))),
+                    false,
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name} by an import: {e:#}"));
+            assert_eq!(
+                place.stored(&title).await.1,
+                expected,
+                "{name} by an import"
+            );
+        }
+        // One default a site: the next takes the place of the first, there alone.
+        let second = a.make("curated", &[("is_default", "1")]).await;
+        assert_eq!(a.save_by_form("In the second").await.1, second);
+        assert_eq!(b.save_by_form("Still on Live").await.1, LIVE_STAGE_ID);
+        assert_eq!(main.save_by_form("Still the main one's").await.1, of_main);
+        // What a stage is the default of is not deleted.
+        let refused = a.browser.get(&format!("{STAGES}/{second}/delete")).await;
+        if refused.status == StatusCode::OK && common::form_in(&refused.body, DELETE_FORM).is_some()
+        {
+            a.browser
+                .submit(&format!("{STAGES}/{second}/delete"), DELETE_FORM, &[])
+                .await;
+        }
+        assert!(a.stages().await.contains_key("curated"));
+        // Back to Live for the tests after this one.
+        sqlx::query(
+            "WITH off AS (UPDATE stage_config SET is_default = false WHERE tag_id = $1 RETURNING 1) \
+             SELECT 1 FROM off",
+        )
+        .bind(of_main)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE stage_config SET is_default = true WHERE tag_id = $1")
+            .bind(LIVE_STAGE_ID)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        app().state.clear_local_caches().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Who may
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_owner_role_has_the_three_and_gives_them() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let site = seed_site("who-a").await;
+        let a = Place::of(&site).await;
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name || ': ' || p.permission FROM role_permissions p \
+             JOIN roles r ON r.id = p.role_id \
+             WHERE r.tenant_id = $1 AND p.permission = ANY ($2) ORDER BY 1",
+        )
+        .bind(site.tenant)
+        .bind(THREE)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(
+            held,
+            [
+                "owner: administer site stages",
+                "owner: publish stages",
+                "owner: use stages"
+            ],
+            "the owner role has all three and no other role has any"
+        );
+        let stage = a.make("incoming", &[]).await;
+
+        // The owner gives any of them, and each opens what it says and no more.
+        for permission in THREE {
+            site_roles::add_role(
+                &app().db,
+                &site.machine,
+                &format!("gives_{}", permission.replace(' ', "_")),
+                &["access content", permission],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a site role holds {permission}: {e:#}"));
+        }
+        let (_, manager) = site.member("manager", &["administer site stages"]).await;
+        let (_, user) = site.member("user", &["use stages"]).await;
+        let (_, publisher) = site.member("publisher", &["publish stages"]).await;
+        let (_, plain) = site.member("plain", &[]).await;
+        let status = |browser: &Browser, path: String| {
+            let browser = Browser {
+                host: browser.host.clone(),
+                cookies: browser.cookies.clone(),
+                on: browser.on,
+            };
+            async move { browser.get(&path).await.status }
+        };
+        for (who, browser, manages, publishes) in [
+            ("manager", &manager, true, false),
+            ("user", &user, false, false),
+            ("publisher", &publisher, false, true),
+            ("plain", &plain, false, false),
+        ] {
+            for path in [
+                STAGES.to_string(),
+                format!("{STAGES}/add"),
+                format!("{STAGES}/{stage}/edit"),
+            ] {
+                let expected = if manages {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(
+                    status(browser, path.clone()).await,
+                    expected,
+                    "{who} {path}"
+                );
+            }
+            let expected = if publishes {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(
+                status(browser, format!("{REVIEWS}/{stage}")).await,
+                expected,
+                "{who} reviews"
+            );
+        }
+
+        // A role of the network gives nothing here, whatever it holds.
+        let name = format!("net-{}", suffix());
+        app()
+            .create_test_user(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+            .await;
+        let id = common::user_id_of(app(), &name).await;
+        common::grant_via_role(
+            app(),
+            id,
+            &[
+                "use stages",
+                "publish stages",
+                "administer site",
+                "administer site stages",
+            ],
+        )
+        .await;
+        site_roles::add_member(&app().db, &site.machine, &name, &[])
+            .await
+            .ok();
+        let network = Browser::sign_in(&site.host, &name).await;
+        for path in [
+            STAGES.to_string(),
+            format!("{STAGES}/{stage}/edit"),
+            REVIEWS.to_string(),
+            format!("{REVIEWS}/{stage}"),
+        ] {
+            assert_eq!(
+                network.get(&path).await.status,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    });
+}
+
+/// A new site of a network whose signed in accounts hold them gives them to nobody.
+#[test]
+fn a_new_sites_other_roles_have_none_of_them() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let db = &app().db;
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, p FROM roles r, unnest($1::text[]) p \
+             WHERE r.tenant_id IS NULL AND r.machine_name = 'authenticated_user' \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(THREE)
+        .execute(db)
+        .await
+        .unwrap();
+        let site = seed_site("new-a").await;
+        let others: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name || ': ' || p.permission FROM role_permissions p \
+             JOIN roles r ON r.id = p.role_id \
+             WHERE r.tenant_id = $1 AND p.permission = ANY ($2) AND r.machine_name <> 'owner'",
+        )
+        .bind(site.tenant)
+        .bind(THREE)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM role_permissions p USING roles r WHERE r.id = p.role_id \
+             AND r.tenant_id IS NULL AND r.machine_name = 'authenticated_user' \
+             AND p.permission = ANY ($1)",
+        )
+        .bind(THREE)
+        .execute(db)
+        .await
+        .unwrap();
+        assert!(others.is_empty(), "{others:?}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Configuration files
+// ---------------------------------------------------------------------------
+
+async fn export(place: &Place) -> tempfile::TempDir {
+    let whole = tempfile::tempdir().unwrap();
+    let storage = DirectConfigStorage::new(app().db.clone());
+    tenant_scope::scope(
+        scope_of(place.tenant),
+        config_yaml::export_config(&storage, &app().db, whole.path(), false),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("export: {e:#}"));
+    let stages = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(whole.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("stage.") {
+            std::fs::copy(&path, stages.path().join(name)).unwrap();
+        }
+    }
+    stages
+}
+
+async fn load(place: &Place, dir: &std::path::Path) -> String {
+    let storage = DirectConfigStorage::new(app().db.clone());
+    let report = tenant_scope::scope(
+        scope_of(place.tenant),
+        config_yaml::import_config(&storage, &app().db, dir, false),
+    )
+    .await
+    .map(|r| format!("{r:?}"))
+    .unwrap_or_else(|e| panic!("import: {e:#}"));
+    app().state.clear_local_caches().await;
+    report
+}
+
+#[test]
+fn configuration_files_carry_each_sites_own_stages() {
+    run_test(async {
+        let _beside = BESIDE.read().await;
+        let (a, b, c) = (
+            Place::of(&seed_site("files-a").await).await,
+            Place::of(&seed_site("files-b").await).await,
+            Place::of(&seed_site("files-c").await).await,
+        );
+        let of_a = a
+            .make("incoming", &[("description", "Of A"), ("is_default", "1")])
+            .await;
+        b.make("incoming", &[("description", "Of B")]).await;
+        let main = Place::main().await;
+        let mains = main.stages().await;
+
+        let files = export(&a).await;
+        let read = |dir: &std::path::Path| -> String {
+            let mut texts: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+                .collect();
+            texts.sort();
+            texts.join("---\n")
+        };
+        let text = read(files.path());
+        assert!(text.contains("machine_name: incoming"), "{text}");
+        assert!(text.contains("Of A") && !text.contains("Of B"), "{text}");
+
+        // Into the site it came from: nothing changes, also the second time.
+        let before = a.stages().await;
+        load(&a, files.path()).await;
+        load(&a, files.path()).await;
+        assert_eq!(a.stages().await, before);
+        assert_eq!(read(export(&a).await.path()), text);
+
+        // Into another: a stage of its own, and into one that has the name, that one.
+        load(&c, files.path()).await;
+        load(&c, files.path()).await;
+        let of_c = c.stages().await;
+        assert_eq!(of_c.len(), 2, "{of_c:?}");
+        assert_ne!(of_c["incoming"], of_a);
+        assert_eq!(
+            c.save_by_form("By C").await.1,
+            of_c["incoming"],
+            "its default too"
+        );
+        let of_b = b.stages().await["incoming"];
+        load(&b, files.path()).await;
+        assert_eq!(b.stages().await["incoming"], of_b);
+        assert!(
+            b.browser
+                .page(&format!("{STAGES}/{of_b}/edit"))
+                .await
+                .contains("Of A")
+        );
+        assert_eq!(a.stages().await, before);
+        assert_eq!(main.stages().await, mains);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A site that goes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_deleted_site_takes_its_stages_and_what_is_in_them() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let gone = seed_site("gone-a").await;
+        let (a, b) = (
+            Place::of(&gone).await,
+            Place::of(&seed_site("gone-b").await).await,
+        );
+        let of_b = b.make("incoming", &[]).await;
+        fill(&b, of_b, "kept").await;
+        let of_a = a.make("incoming", &[("is_default", "1")]).await;
+        let staged = item(&a, of_a, "Only in the stage", "goes").await;
+        alias(
+            &a,
+            of_a,
+            &format!("/item/{staged}"),
+            &format!("/goes-{}", suffix()),
+        )
+        .await;
+        link(&a, of_a, &format!("/item/{staged}"), "Goes too").await;
+        let before = rows_of_others(a.tenant).await;
+
+        let mut tx = app().db.begin().await.unwrap();
+        for sql in [
+            "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "UPDATE item SET author_id = '00000000-0000-0000-0000-000000000000' WHERE tenant_id = $1",
+            "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+            "DELETE FROM user_tenant WHERE tenant_id = $1",
+            "DELETE FROM site_config WHERE tenant_id = $1",
+            "DELETE FROM roles WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(gone.tenant)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        tx.commit().await.unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM category_tag WHERE tenant_id = $1 OR id = $2) \
+                  + (SELECT count(*) FROM stage_config WHERE tag_id = $2) \
+                  + (SELECT count(*) FROM item WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM url_alias WHERE tenant_id = $1)",
+        )
+        .bind(gone.tenant)
+        .bind(of_a)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(rows_of_others(gone.tenant).await, before);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// What a page costs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_page_costs_the_same_however_many_stages_there_are() {
+    run_test(async {
+        let _beside = BESIDE.write().await;
+        let site = seed_site("cost-a").await;
+        let (a, b) = (
+            Place::of(&site).await,
+            Place::of(&seed_site("cost-b").await).await,
+        );
+        let page = item(&a, LIVE_STAGE_ID, "Counted", "plain").await;
+        let path = format!("/item/{page}");
+        let visitor = Browser::anonymous(&site.host);
+        let (_, member) = site.member("counted", &[]).await;
+        let (_, none) = fewest(&visitor, &path).await;
+        let (_, signed_in) = fewest(&member, &path).await;
+        for n in 0..10 {
+            a.make(&format!("stage_{n}"), &[]).await;
+            b.make(&format!("stage_{n}"), &[]).await;
+        }
+        assert_eq!(fewest(&visitor, &path).await.1, none);
+        assert_eq!(fewest(&member, &path).await.1, signed_in);
+    });
+}
