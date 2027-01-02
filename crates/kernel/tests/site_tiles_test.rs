@@ -55,7 +55,7 @@ fn app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let root = common::project_root();
-                TestApp::with_config(|config| {
+                let app = TestApp::with_config(|config| {
                     config.database_max_connections = 8;
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
@@ -66,7 +66,11 @@ fn app() -> &'static TestApp {
                     config.themes_dirs =
                         vec![root.join("crates/kernel/tests/fixtures/bg46b_themes")];
                 })
-                .await
+                .await;
+                // One test reads the audit log. Switched on there, it added a link
+                // to the menu of the pages another test was comparing.
+                app.ensure_plugin_enabled("trovato_audit_log").await;
+                app
             })
         })
         .join()
@@ -272,7 +276,7 @@ async fn count(tenant: Uuid) -> usize {
 }
 
 /// A gather saved on `tenant`'s host, removed when the test ends: a site's
-/// own, or, saved on the network's, one every site can run.
+/// own, or, for the main site, one of the catalogue's, which every site can run.
 async fn gather_on(tenant: Uuid, label: &str) -> String {
     let query_id = format!("bg151_{}", suffix());
     let query = serde_json::from_value(json!({
@@ -289,12 +293,21 @@ async fn gather_on(tenant: Uuid, label: &str) -> String {
     }))
     .expect("gather definition");
     let gather = app().state.gather();
-    tenant_scope::scope(scope_of(tenant), gather.register_query(query))
-        .await
-        .expect("register the gather");
+    let shipped = tenant == DEFAULT_TENANT_ID;
+    if shipped {
+        gather.ship_query(query).await.expect("ship the gather");
+    } else {
+        tenant_scope::scope(scope_of(tenant), gather.register_query(query))
+            .await
+            .expect("register the gather");
+    }
     let (gather, id) = (gather.clone(), query_id.clone());
     defer_cleanup(move || async move {
-        let _ = tenant_scope::scope(scope_of(tenant), gather.delete_query(&id)).await;
+        if shipped {
+            let _ = trovato_kernel::gather::store::unship(&app().db, &id).await;
+        } else {
+            let _ = tenant_scope::scope(scope_of(tenant), gather.delete_query(&id)).await;
+        }
     });
     query_id
 }

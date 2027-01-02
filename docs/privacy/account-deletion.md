@@ -10,6 +10,8 @@ Pseudonymized records remain personal data and are subject to retention limits. 
 
 How long the rest of the site's personal data is kept, and why a backup taken before the deletion still holds the account until it expires, is in [Data retention](../deployment/data-retention.md). Deleting an account appends its id, and nothing else, to an erasure ledger, so an operator who restores an old backup can erase the account again with `trovato user replay-erasures`.
 
+An export of a listing that somebody asked for before the deletion can still be downloaded, once and for 24 hours at most, with what the person who asked could see then. The input of a recorded tool call keeps the account's id, where it was named, and what other people typed, and the log of pages not found keeps an address with the account's name in it, each until its retention ends.
+
 ## Keeping your writing without your name
 
 The delete form has a box, unticked by default and never remembered, labelled "Keep my posts and comments on the site, without my name". Ticked, the items and comments you wrote stay under the anonymous author instead of being deleted. Files attached to a released item are kept with it. Your other files are deleted as above. Your revisions on a released item pass to the anonymous author too. The confirmation screen first splits the counts: what would be released, and what is still deleted because its content type forbids release, with the type named. Administrators see the same box and counts when deleting an account for someone.

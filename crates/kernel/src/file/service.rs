@@ -266,34 +266,179 @@ impl MediaViewer {
     }
 }
 
-/// The `WHERE` of the media statements after `/*TENANT*/`, and the next free
-/// placeholder. A [`MediaScope::VisibleTo`] binds `$1` and `$2` before the
-/// filters.
+/// A value [`media_filters`] binds, in its placeholder's order.
+enum MediaBind {
+    Id(Uuid),
+    Ids(Vec<Uuid>),
+    Small(i16),
+    Text(String),
+}
+
+/// Bind `binds` to `query`, one of sqlx's query builders, in order.
+macro_rules! bind_media {
+    ($query:expr, $binds:expr) => {{
+        let mut query = $query;
+        for bind in $binds {
+            query = match bind {
+                MediaBind::Id(id) => query.bind(id),
+                MediaBind::Ids(ids) => query.bind(ids),
+                MediaBind::Small(n) => query.bind(n),
+                MediaBind::Text(text) => query.bind(text),
+            };
+        }
+        query
+    }};
+}
+
+/// A `LIKE` pattern that matches `text` literally, between `before` and
+/// `after`.
+fn like_literal(before: &str, text: &str, after: &str) -> String {
+    format!(
+        "{before}{}{after}",
+        text.replace('%', "\\%").replace('_', "\\_")
+    )
+}
+
+/// The `WHERE` of the media statements after `/*TENANT*/`, the next free
+/// placeholder, and the values its placeholders bind, in order. A
+/// [`MediaScope::VisibleTo`] binds `$1` and `$2` before the filters.
 fn media_filters(
-    status: bool,
-    mime_prefix: bool,
-    search: bool,
+    status: Option<FileStatus>,
+    mime_prefix: Option<&str>,
+    search: Option<&str>,
     scope: &MediaScope,
-) -> (String, u8) {
+) -> (String, u8, Vec<MediaBind>) {
     let mut sql = String::new();
+    let mut binds = Vec::new();
     let mut param_idx: u8 = 1;
     if let MediaScope::VisibleTo(viewer) = scope {
         sql.push_str(viewer.clause());
+        binds.push(MediaBind::Id(viewer.viewer_id));
+        binds.push(MediaBind::Ids(viewer.stage_ids.clone()));
         param_idx = 3;
     }
-    if status {
+    if let Some(status) = status {
         sql.push_str(&format!(" AND status = ${param_idx}"));
+        binds.push(MediaBind::Small(status as i16));
         param_idx += 1;
     }
-    if mime_prefix {
+    if let Some(prefix) = mime_prefix {
         sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
+        binds.push(MediaBind::Text(like_literal("", prefix, "%")));
         param_idx += 1;
     }
-    if search {
+    if let Some(search) = search {
         sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
+        binds.push(MediaBind::Text(like_literal("%", search, "%")));
         param_idx += 1;
     }
-    (sql, param_idx)
+    (sql, param_idx, binds)
+}
+
+/// How the browse API orders files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BrowseSort {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// Oldest first.
+    Oldest,
+    /// By file name.
+    Name,
+    /// Largest first.
+    Size,
+}
+
+impl BrowseSort {
+    /// The sort an address names; newest for anything else.
+    pub fn of_word(word: &str) -> Self {
+        match word {
+            "oldest" => Self::Oldest,
+            "name" => Self::Name,
+            "size" => Self::Size,
+            _ => Self::Newest,
+        }
+    }
+
+    /// The column it sorts by.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Newest | Self::Oldest => "created",
+            Self::Name => "filename",
+            Self::Size => "filesize",
+        }
+    }
+
+    /// Whether the largest key comes first.
+    const fn descending(self) -> bool {
+        matches!(self, Self::Newest | Self::Size)
+    }
+}
+
+/// The value a file is sorted by in the browse API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrowseKey {
+    Number(i64),
+    Name(String),
+}
+
+/// A file's place in a [`BrowseSort`]: its key and its id. In an address it
+/// is the id, a dot, and the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseCursor {
+    id: Uuid,
+    key: BrowseKey,
+}
+
+impl BrowseCursor {
+    /// The place `token` names in `sort`; `None` for anything else.
+    pub fn parse(sort: BrowseSort, token: &str) -> Option<Self> {
+        let (id, key) = token.split_once('.')?;
+        let id = Uuid::parse_str(id).ok()?;
+        let key = match sort {
+            // Postgres refuses a NUL in text, and no file name holds one.
+            BrowseSort::Name => {
+                BrowseKey::Name(Some(key).filter(|k| !k.contains('\0'))?.to_string())
+            }
+            _ => BrowseKey::Number(key.parse().ok()?),
+        };
+        Some(Self { id, key })
+    }
+
+    /// The place of `file` in `sort`.
+    fn of(sort: BrowseSort, file: &FileInfo) -> Self {
+        let key = match sort {
+            BrowseSort::Newest | BrowseSort::Oldest => BrowseKey::Number(file.created),
+            BrowseSort::Name => BrowseKey::Name(file.filename.clone()),
+            BrowseSort::Size => BrowseKey::Number(file.filesize),
+        };
+        Self { id: file.id, key }
+    }
+
+    /// The cursor as an address carries it, before percent encoding.
+    pub fn token(&self) -> String {
+        match &self.key {
+            BrowseKey::Number(n) => format!("{}.{n}", self.id),
+            BrowseKey::Name(name) => format!("{}.{name}", self.id),
+        }
+    }
+}
+
+/// One file the browse API lists, with what the media item that owns it says.
+#[derive(Debug, Clone)]
+pub struct BrowsedFile {
+    /// The file.
+    pub file: FileInfo,
+    /// The media item that owns it, when one does.
+    pub media_id: Option<Uuid>,
+    /// That media item's type.
+    pub media_type: Option<String>,
+    /// What it says its picture shows: its words, `""` when it is marked
+    /// decorative, `None` when nobody has said
+    /// (as `content::media::alt_sql` reads it).
+    pub alt: Option<String>,
+    /// Whether it is marked decorative.
+    pub decorative: bool,
 }
 
 /// File status.
@@ -1347,12 +1492,7 @@ impl FileService {
         let mut sql = tenant_scoped(
             "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE 1=1/*TENANT*/",
         );
-        let (filters, mut param_idx) = media_filters(
-            status.is_some(),
-            mime_prefix.is_some(),
-            search.is_some(),
-            scope,
-        );
+        let (filters, mut param_idx, binds) = media_filters(status, mime_prefix, search, scope);
         sql.push_str(&filters);
 
         let order = match sort {
@@ -1365,23 +1505,9 @@ impl FileService {
         param_idx += 1;
         sql.push_str(&format!(" OFFSET ${param_idx}"));
 
-        let mut query = sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql));
-
-        if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
-        }
-        if let Some(s) = status {
-            query = query.bind(s as i16);
-        }
-        if let Some(prefix) = mime_prefix {
-            let like_pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        if let Some(q) = search {
-            let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        query = query.bind(limit).bind(offset);
+        let query = bind_media!(sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql)), binds)
+            .bind(limit)
+            .bind(offset);
 
         let rows = query
             .fetch_all(&self.pool)
@@ -1389,6 +1515,93 @@ impl FileService {
             .context("failed to list filtered media")?;
 
         Ok(rows.into_iter().map(FileInfo::from).collect())
+    }
+
+    /// A page of the files the browse API lists (BG15 part 8): the filters
+    /// and scope of [`Self::list_filtered_media`], read by cursor, never by
+    /// offset, each with the media item that owns it. `after` is the place
+    /// of the last file of the page before; `limit` the page's size. The
+    /// files, and the place of the last when more follow.
+    #[allow(clippy::too_many_arguments)] // The filters of `list_filtered_media`, and the page.
+    pub async fn browse_media(
+        &self,
+        status: Option<FileStatus>,
+        mime_prefix: Option<&str>,
+        search: Option<&str>,
+        scope: &MediaScope,
+        sort: BrowseSort,
+        after: Option<&BrowseCursor>,
+        limit: i64,
+    ) -> Result<(Vec<BrowsedFile>, Option<BrowseCursor>)> {
+        let (filters, mut param_idx, binds) = media_filters(status, mime_prefix, search, scope);
+        let key = sort.key();
+        let direction = if sort.descending() { "DESC" } else { "ASC" };
+        let mut past = String::new();
+        if after.is_some() {
+            past = format!(
+                " AND ({key}, id) {} (${param_idx}, ${})",
+                if sort.descending() { "<" } else { ">" },
+                param_idx + 1
+            );
+            param_idx += 2;
+        }
+        // The page is chosen from `file_managed` alone; the media items of its
+        // rows follow by primary key.
+        let sql = tenant_scoped(&format!(
+            "SELECT f.id, f.owner_id, f.filename, f.uri, f.filemime, f.filesize, f.status, \
+             f.created, f.changed, f.media_id, m.type, {alt}, \
+             COALESCE(m.fields ->> 'decorative' IN ('true', '1'), false) \
+             FROM (SELECT id, owner_id, filename, uri, filemime, filesize, status, created, \
+             changed, media_id, tenant_id FROM file_managed WHERE 1=1/*TENANT*/{filters}{past} \
+             ORDER BY {key} {direction}, id {direction} LIMIT ${param_idx}) f \
+             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id AND m.kind = 5 \
+             ORDER BY f.{key} {direction}, f.id {direction}",
+            alt = crate::content::media::alt_sql("m"),
+        ));
+        let mut query = bind_media!(sqlx::query(AssertSqlSafe(sql)), binds);
+        if let Some(cursor) = after {
+            query = match &cursor.key {
+                BrowseKey::Number(n) => query.bind(*n),
+                BrowseKey::Name(name) => query.bind(name.clone()),
+            }
+            .bind(cursor.id);
+        }
+        query = query.bind(limit + 1);
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to browse media")?;
+        let mut files = rows
+            .into_iter()
+            .map(|row| {
+                use sqlx::Row;
+                Ok(BrowsedFile {
+                    file: FileInfo::from(FileRow {
+                        id: row.try_get(0)?,
+                        owner_id: row.try_get(1)?,
+                        filename: row.try_get(2)?,
+                        uri: row.try_get(3)?,
+                        filemime: row.try_get(4)?,
+                        filesize: row.try_get(5)?,
+                        status: row.try_get(6)?,
+                        created: row.try_get(7)?,
+                        changed: row.try_get(8)?,
+                    }),
+                    media_id: row.try_get(9)?,
+                    media_type: row.try_get(10)?,
+                    alt: row.try_get(11)?,
+                    decorative: row.try_get(12)?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .context("failed to read a browsed file")?;
+        let more = files.len() > usize::try_from(limit).unwrap_or(0);
+        files.truncate(usize::try_from(limit).unwrap_or(0));
+        let next = files
+            .last()
+            .filter(|_| more)
+            .map(|last| BrowseCursor::of(sort, &last.file));
+        Ok((files, next))
     }
 
     /// Count files matching optional MIME prefix, search, and status filters.
@@ -1402,30 +1615,10 @@ impl FileService {
         scope: &MediaScope,
     ) -> Result<i64> {
         let mut sql = tenant_scoped("SELECT COUNT(*) FROM file_managed WHERE 1=1/*TENANT*/");
-        let (filters, _) = media_filters(
-            status.is_some(),
-            mime_prefix.is_some(),
-            search.is_some(),
-            scope,
-        );
+        let (filters, _, binds) = media_filters(status, mime_prefix, search, scope);
         sql.push_str(&filters);
 
-        let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
-
-        if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
-        }
-        if let Some(s) = status {
-            query = query.bind(s as i16);
-        }
-        if let Some(prefix) = mime_prefix {
-            let like_pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
-        if let Some(q) = search {
-            let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            query = query.bind(like_pattern);
-        }
+        let query = bind_media!(sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)), binds);
 
         let count = query
             .fetch_one(&self.pool)

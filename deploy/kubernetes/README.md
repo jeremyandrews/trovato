@@ -19,6 +19,8 @@ What you supply:
 - a Secret named `trovato` holding at least `DATABASE_URL`, `REDIS_URL`,
   `SITE_URL`, `TRUSTED_PROXIES` (your ingress), and optionally `HEALTH_TOKEN`;
 - a `ReadWriteMany` PersistentVolumeClaim named `trovato-shared`, mounted at `/shared` for uploads and the Pagefind index;
+  the servers run as user and group 10001, and a volume whose driver ignores `fsGroup`, or that
+  an image running as root wrote, has to be [handed over once](../../docs/deployment/container-user.md#handing-over-a-volume);
 - an Ingress or load balancer in front of the Service.
 
 Validate them (CI does this on every pull request):

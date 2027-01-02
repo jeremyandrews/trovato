@@ -147,6 +147,7 @@ fn the_kernel_registers_every_operation() {
         "image_style_create",
         "image_style_delete",
         "image_style_update",
+        "gather_restore",
         "gather_run",
         "item_bulk",
         "item_clone",

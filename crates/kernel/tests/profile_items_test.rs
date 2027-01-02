@@ -757,7 +757,8 @@ fn a_reader_of_profiles_is_shown_no_private_field() {
     });
 }
 
-/// A gather over the newest items of `kinds` that meet `filters`, gone when the test ends.
+/// A catalogue gather, which every site runs, over the newest items of `kinds` that
+/// meet `filters`, gone when the test ends.
 async fn register_gather(app: &TestApp, kinds: &[&str], filters: Value) -> String {
     let id = format!("bg11p14_{}", &Uuid::now_v7().simple().to_string()[16..]);
     let query: trovato_kernel::gather::types::GatherQuery = serde_json::from_value(json!({
@@ -768,13 +769,10 @@ async fn register_gather(app: &TestApp, kinds: &[&str], filters: Value) -> Strin
         "display": { "items_per_page": 100 },
     }))
     .expect("a gather");
-    app.state.gather().register_query(query).await.unwrap();
+    app.state.gather().ship_query(query).await.unwrap();
     let (db, owned) = (app.db.clone(), id.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(owned)
-            .execute(&db)
-            .await;
+        let _ = trovato_kernel::gather::store::unship(&db, &owned).await;
     });
     id
 }

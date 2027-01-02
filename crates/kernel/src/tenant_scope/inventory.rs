@@ -430,13 +430,10 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "gather_query",
-        kind: TableKind::Both,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V9"),
-        lists: Lists {
-            site_tagged: true,
-            ..Lists::NONE
-        },
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
+        lists: Lists::NONE,
     },
     TableEntry {
         name: "geocode_cache",
@@ -971,6 +968,16 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "site_gather_query",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "site_item_type",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1320,6 +1327,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "api_tokens",
     "audit_log",
     "comment_link_name",
+    "site_gather_query",
     "site_item_type",
     "site_lens_config",
     "site_search_field_config",
@@ -1344,7 +1352,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "erased_account",
     "external_identity",
     "file_managed",
-    "gather_query",
     "group_relationship",
     "group_membership_role",
     "group_stats",
@@ -1858,10 +1865,11 @@ mod tests {
         // `search_index_incomplete` (B663) a site table beside
         // `search_index_queue`; so are
         // `comment_search_fields` and `comment_search_pending` (BG11 part 11). S8 made
-        // `category` a site table: every site has its own.
-        assert_eq!(count(TableKind::Site), 93);
-        assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 26);
+        // `category` a site table: every site has its own. S7 added
+        // `site_gather_query` (site), after which `gather_query` is the operator's.
+        assert_eq!(count(TableKind::Site), 94);
+        assert_eq!(count(TableKind::Both), 21);
+        assert_eq!(count(TableKind::Operator), 27);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

@@ -107,15 +107,12 @@ pub struct OwnSite {
 }
 
 /// The tables holding a site's rows that do not go with its `tenant` row,
-/// emptied of the site's rows before it, children first.
+/// emptied of the site's rows around it, children first.
 pub const SITE_ROWS: &[&str] = &[
     "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     crate::tiles::REMOVE_OF_SITE,
-    // The redirect a gather's `canonical_url` adds on the site; deleting the
-    // gather leaves it. No table when the redirects plugin is not installed.
-    "DELETE FROM redirect WHERE tenant_id = $1",
     crate::menu_links::REMOVE_OF_SITE,
     "DELETE FROM url_alias WHERE tenant_id = $1",
     "DELETE FROM comment WHERE tenant_id = $1",
@@ -131,6 +128,11 @@ pub const SITE_ROWS: &[&str] = &[
     "DELETE FROM users WHERE tenant_id = $1",
     "DELETE FROM roles WHERE tenant_id = $1",
     "DELETE FROM tenant WHERE id = $1",
+    // The redirects the `canonical_url` of a gather adds on the site, whenever a test
+    // has the gathers read again; deleting the gather leaves them. After the site, as
+    // none is added once it is gone. No table when the redirects plugin is not
+    // installed.
+    "DELETE FROM redirect WHERE tenant_id = $1",
 ];
 
 /// A new site on [`host_app`], named after `label`, removed with every row

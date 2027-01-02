@@ -36,6 +36,12 @@ and deletes a uniquely named file there, and refuses to start, naming the
 directory, if it cannot. A broken mount fails the deploy, not the first
 upload.
 
+The published image runs as user 10001, so the shared directory has to be that
+user's. A new Docker volume on `/shared` or `/data` is. For any other, and for one
+that servers running as root have written, see
+[the user the container runs as](container-user.md), which also has the order for
+changing over [with servers running](container-user.md#with-servers-running).
+
 Commands need the same storage settings as the servers: `trovato user
 replay-erasures` deletes files. Each server records its store as it starts, and
 a process set to another kind of store, or another bucket or prefix, removes no

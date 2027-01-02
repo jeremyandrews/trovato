@@ -16,6 +16,10 @@ A build of `main` has changes that are not released yet. Their notes are in
 first by the time in the name, wherever this page says to read the release's
 `UPGRADING.md` entry.
 
+The published image runs as user 10001 since 0.108.0. Coming from an older image,
+[hand over its volumes](container-user.md#handing-over-a-volume) with the servers
+stopped, or follow the order [for servers that keep running](container-user.md#with-servers-running).
+
 ## On one server: nothing changes
 
 With the default settings (`MIGRATE_ON_START` unset, or `true`):

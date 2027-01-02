@@ -20,6 +20,8 @@ for tool in docker aws psql jq curl openssl; do
 done
 ID="drilltest$$"
 WORK="$(mktemp -d)"
+# The image's user, not the caller, opens /work/site.ndjson. mktemp made the directory 0700.
+chmod 711 "$WORK"
 cleanup() {
     docker ps -aq --filter "label=trovato.drilltest=$ID" | xargs docker rm -fv >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
@@ -102,6 +104,7 @@ cat >"$WORK/site.ndjson" <<JSON
 {"type":"item","id":"0193a5a0-0000-7000-8000-00000000a001","item_type":"page","title":"Public page","author_id":"$u",$d,"changed":"2026-01-02T10:00:00Z","fields":{"field_body":{"value":"<p><a href=\"/files/2026/01/public.txt\">file</a></p>","format":"filtered_html"}}}
 {"type":"item","id":"0193a5a0-0000-7000-8000-00000000a002","item_type":"page","title":"Private page","status":0,"author_id":"$u",$d,"changed":"2026-01-02T10:00:00Z","fields":{"field_body":{"value":"<p><a href=\"/files/2026/01/private.txt\">file</a></p>","format":"filtered_html"}}}
 JSON
+chmod a+r "$WORK/site.ndjson"
 trovato import --in-process /work/site.ndjson >"$WORK/log" 2>&1 || { cat "$WORK/log" >&2; exit 1; }
 # Work a copy must never do: a mail and a job waiting to go out.
 psql -q "$SITE_DB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'

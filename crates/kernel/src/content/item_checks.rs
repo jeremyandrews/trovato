@@ -67,6 +67,15 @@ pub fn check_write(
         Some(fields) => check_values(fields, definitions, previous, tag_categories, kinds),
         None => Vec::new(),
     };
+    if type_rules.kinds_kept
+        && let Some(fields) = fields
+    {
+        // One the check above refused has been told of.
+        let mut of_another =
+            crate::content::field_value::check_kinds(fields, definitions, previous);
+        of_another.retain(|new| errors.iter().all(|told| told.field != new.field));
+        errors.extend(of_another);
+    }
     let empty = Value::Object(Default::default());
     errors.extend(check_rules(
         type_rules,

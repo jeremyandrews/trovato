@@ -1906,7 +1906,7 @@ fn a_gather_with_an_unreadable_cell_width_still_draws() {
         )
         .await;
         sqlx::query(
-            "UPDATE gather_query SET display = jsonb_set(display, '{cell_width}', $2) \
+            "UPDATE site_gather_query SET display = jsonb_set(display, '{cell_width}', $2) \
              WHERE query_id = $1",
         )
         .bind(&query_id)

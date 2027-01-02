@@ -450,7 +450,7 @@ enum SiteAction {
     AdoptTemplate {
         /// The site's machine name.
         machine_name: String,
-        /// The template's kind: `role`, `item_type` or `category`.
+        /// The template's kind: `role`, `item_type`, `category` or `gather`.
         kind: String,
         /// The template's id: its machine name.
         id: String,
@@ -1787,7 +1787,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Load configuration from environment
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
-    trovato_kernel::config::warn_unwritable_dirs(&config);
+    trovato_kernel::config::check_written_dirs(&config)?;
 
     // Refuse to start on a file store this server cannot use (see
     // `file::startup_check`: a directory must pass in full; a remote store
@@ -3504,6 +3504,7 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     ],
                 ),
                 TemplateKind::Role => ("permissions", &[CacheKind::Permissions]),
+                TemplateKind::Gather => ("addresses", &[CacheKind::Gather]),
                 TemplateKind::Category => ("definition", &[CacheKind::Categories]),
             };
             let kind = (kind, kind.as_str());
@@ -3515,7 +3516,7 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         "{machine_name} now has its own copy of the network's {} {id:?}{}",
                         kind.1,
                         match kind.0 {
-                            TemplateKind::ItemType => ".",
+                            TemplateKind::ItemType | TemplateKind::Gather => ".",
                             TemplateKind::Role => ", given to nobody until its owner gives it.",
                             TemplateKind::Category => ", with no tags.",
                         }
@@ -3524,6 +3525,10 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                         println!("{parts}: {}", listed(&holds));
                     }
                     println!("{}", bump_from_cli(&config, caches).await);
+                    if kind.0 == TemplateKind::Gather {
+                        // An address of it may have been another page's.
+                        purge_edge_from_cli(&config).await?;
+                    }
                 }
                 Adopted::Unchanged => {
                     println!(
