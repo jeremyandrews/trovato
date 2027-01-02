@@ -39,6 +39,9 @@ pub use schema::{
 };
 pub use validate::{FieldError, is_gather_id, is_safe_url};
 
+/// The tap a plugin draws its live components in (B651).
+pub const LIVE_TAP: &str = "tap_component";
+
 /// Deepest nesting of zones a page may have.
 pub const MAX_ZONE_DEPTH: usize = 10;
 
@@ -104,7 +107,7 @@ pub struct PluginComponentSource {
     /// The plugin's name.
     pub name: String,
     /// The plugin's directory: components are in `components/`, stylesheets
-    /// under `static/`.
+    /// and scripts under `static/`.
     pub dir: PathBuf,
 }
 
@@ -162,7 +165,7 @@ impl ComponentRegistry {
     /// ships under `components/`.
     ///
     /// Plugins are read in name order and their files in file name order, so
-    /// the editor's list is stable. Any invalid file, a stylesheet that is not
+    /// the editor's list is stable. Any invalid file, a stylesheet or script that is not
     /// there, or a type name declared twice is an error naming the file (and,
     /// for a duplicate, both declarations): the server does not start with a
     /// component it would render differently from what its author wrote.
@@ -179,7 +182,7 @@ impl ComponentRegistry {
                     &text,
                     ComponentSource::Plugin(plugin.name.clone()),
                     &format!("/static/plugins/{}/", plugin.name),
-                    &|sheet| static_dir.join(sheet).is_file(),
+                    &|asset| static_dir.join(asset).is_file(),
                 )
                 .with_context(|| {
                     format!(
@@ -269,9 +272,16 @@ impl ComponentRegistry {
     /// components in the editor's order, and `root_fields`, the declared
     /// page root fields. The route serves exactly this, and the editor's
     /// fixture and the component round trip test pin it.
+    ///
+    /// A live component of a plugin this site does not run is left out.
     pub fn api_response(&self) -> serde_json::Value {
+        let here: Vec<&ComponentDefinition> = self
+            .components
+            .iter()
+            .filter(|def| !Self::is_absent_here(def))
+            .collect();
         serde_json::json!({
-            "data": self.all(),
+            "data": here,
             "root_fields": self.root_fields(),
         })
     }
@@ -328,7 +338,7 @@ impl ComponentRegistry {
     /// Refuse to start with a component whose template no directory on the
     /// template search path supplies.
     pub fn check_templates(&self, has_template: impl Fn(&str) -> bool) -> Result<()> {
-        for def in &self.components {
+        for def in self.components.iter().filter(|def| !def.live) {
             if !has_template(&def.template) {
                 bail!(
                     "page builder component '{}' from {} needs the template '{}', and no \
@@ -341,6 +351,47 @@ impl ComponentRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Refuse to start with a live component whose plugin does not implement
+    /// the tap that draws it (`implements` answers for a plugin's manifest).
+    pub fn check_live(&self, implements: impl Fn(&str) -> bool) -> Result<()> {
+        for def in &self.components {
+            let ComponentSource::Plugin(plugin) = &def.source else {
+                continue;
+            };
+            if def.live && !implements(plugin) {
+                let file = self
+                    .index
+                    .get(&def.type_name)
+                    .map(|(_, file)| file.as_str())
+                    .unwrap_or_default();
+                bail!(
+                    "page builder component '{}' ({file}) has live = true, and {} does not \
+                     implement {LIVE_TAP}, which draws it: list it in [taps] implements",
+                    def.type_name,
+                    def.source,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any component is live, so a site without one looks no further.
+    pub fn has_live(&self) -> bool {
+        self.components.iter().any(|def| def.live)
+    }
+
+    /// Whether `def` is a live component of a plugin the current site does
+    /// not run: there it is what a component of a disabled plugin is, a type
+    /// nobody knows.
+    pub fn is_absent_here(def: &ComponentDefinition) -> bool {
+        match &def.source {
+            ComponentSource::Plugin(plugin) if def.live => {
+                !crate::plugin::site_plugins::active_here(plugin)
+            }
+            _ => false,
+        }
     }
 
     /// Validate a Puck page JSON against the registry.
@@ -380,6 +431,10 @@ impl ComponentRegistry {
             serde_json::from_value::<crate::content::page_builder::PuckPage>(page.clone())
         {
             for message in crate::content::page_builder::reference_limit_errors(&parsed, self) {
+                errors.push(page_error(&message));
+            }
+            let live = crate::content::page_builder::count_live_blocks(&parsed, self);
+            if let Some(message) = crate::content::page_builder::live_limit_error(live) {
                 errors.push(page_error(&message));
             }
         }
@@ -478,7 +533,7 @@ impl ComponentRegistry {
             return;
         }
 
-        match self.get(type_name) {
+        match self.get(type_name).filter(|def| !Self::is_absent_here(def)) {
             None => push("", format!("unknown component type '{type_name}'"), errors),
             Some(def) => {
                 // A component that may be the page heading may hold level 1,

@@ -122,6 +122,55 @@ fn clean_element_markup(element: &mut FormElement, kernel: Option<&FormElement>)
     changed
 }
 
+/// Clean a form a plugin wrote for a live page builder block (B651), which
+/// sits on a page that is not the plugin's: its markup through
+/// [`clean_markup`], and off its elements and its tag every attribute that
+/// runs script, styles, renames or hides the element or sends the form
+/// elsewhere. Its AJAX callbacks go too: their answers name elements by ids
+/// the page gives each block anew. Returns what was taken out, for the log.
+pub(crate) fn clean_block_form(form: &mut Form) -> Vec<String> {
+    fn clean_attributes(
+        attributes: &mut Option<serde_json::Value>,
+        refused: &[&str],
+        taken: &mut Vec<String>,
+    ) {
+        let Some(given) = attributes else { return };
+        let Some(map) = given.as_object_mut() else {
+            *attributes = None;
+            return;
+        };
+        map.retain(|key, _| {
+            let name = key.to_ascii_lowercase();
+            let keep = plain_attribute_name(key)
+                && !name.starts_with("on")
+                && !name.starts_with("form")
+                && name != "style"
+                && !refused.contains(&name.as_str());
+            if !keep {
+                taken.push(format!("attribute {key:?}"));
+            }
+            keep
+        });
+    }
+    fn clean(elements: &mut BTreeMap<String, FormElement>, taken: &mut Vec<String>) {
+        for (name, element) in elements {
+            if clean_element_markup(element, None) {
+                taken.push(format!("markup of {name:?}"));
+            }
+            clean_attributes(&mut element.attributes, ELEMENT_ATTRIBUTES, taken);
+            if element.ajax.take().is_some() {
+                taken.push(format!("AJAX callback of {name:?}"));
+            }
+            clean(&mut element.children, taken);
+        }
+    }
+    let mut taken = Vec::new();
+    clean_attributes(&mut form.attributes, FORM_TAG_ATTRIBUTES, &mut taken);
+    clean(&mut form.elements, &mut taken);
+    form.associated_inputs.clear();
+    taken
+}
+
 /// Whether an element of this type renders its children.
 fn holds_children(element_type: &ElementType) -> bool {
     matches!(

@@ -732,6 +732,16 @@ impl AppState {
             )
             .context("failed to load page builder components")?,
         );
+        page_builder_components
+            .check_live(|plugin| {
+                discovered.get(plugin).is_some_and(|(info, _)| {
+                    info.taps
+                        .implements
+                        .iter()
+                        .any(|tap| tap == crate::content::page_builder_components::LIVE_TAP)
+                })
+            })
+            .context("failed to load page builder components")?;
         let plugin_static_dirs: std::collections::HashMap<String, PathBuf> = enabled_plugin_dirs
             .iter()
             .filter(|(_, dir)| dir.join("static").is_dir())

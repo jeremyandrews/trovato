@@ -912,6 +912,7 @@ async fn preview_page_builder_component(
     // for the request, so a reference several hold is resolved once.
     let mut cache = crate::routes::helpers::ReferenceCache::default();
     let mut references = Vec::with_capacity(components.len());
+    let mut pages = Vec::with_capacity(components.len());
     for component in &components {
         let mut resolved_from = component.clone();
         // In a batch the zones are the canvas's slots: their children are
@@ -919,17 +920,30 @@ async fn preview_page_builder_component(
         if batch && let Some(obj) = resolved_from.as_object_mut() {
             obj.remove("zones");
         }
-        let resolved = match parse_preview_page(resolved_from) {
-            Some(page) => {
-                crate::routes::helpers::resolve_page_references_cached(
-                    &state, &viewer, &page, &mut cache,
-                )
-                .await
-            }
-            None => crate::routes::helpers::PageReferences::default(),
-        };
-        references.push(resolved);
+        let page = parse_preview_page(resolved_from).unwrap_or_default();
+        references.push(
+            crate::routes::helpers::resolve_page_references_cached(
+                &state, &viewer, &page, &mut cache,
+            )
+            .await,
+        );
+        pages.push(page);
     }
+    // The batch's live blocks together, so it calls each plugin once.
+    let mut sources: Vec<_> = pages
+        .iter()
+        .zip(&mut references)
+        .map(|(page, references)| super::live_blocks::LiveSource { page, references })
+        .collect();
+    super::live_blocks::draw(
+        &state,
+        &viewer,
+        &state.default_language(),
+        None,
+        super::live_blocks::LiveMode::Preview,
+        &mut sources,
+    )
+    .await;
     // The addresses the public page links, version included, so the canvas
     // holds one link for a sheet both name.
     let addressed = |list: &[String]| -> Vec<String> {

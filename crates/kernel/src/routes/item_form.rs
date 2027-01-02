@@ -406,6 +406,7 @@ pub(crate) async fn render_preview(
             stage: None,
             created: None,
             changed: None,
+            live: super::live_blocks::LiveMode::Preview,
         },
     )
     .await

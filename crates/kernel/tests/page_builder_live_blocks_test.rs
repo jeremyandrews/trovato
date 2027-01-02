@@ -652,7 +652,7 @@ fn a_block_that_fails_hides_only_itself() {
             assert!(html.contains("Still here."), "{act}: {html}");
             assert!(html.contains("A card list"), "{act}: {html}");
             assert!(!html.contains("probe failed"), "{act}: {html}");
-            assert!(!html.contains("pb-placeholder"), "{act}: {html}");
+            assert!(!html.contains("pb-render-error"), "{act}: {html}");
             assert_eq!(
                 html.contains(r#"<p class="live-counter__value">5</p>"#),
                 with_counter,
@@ -661,7 +661,7 @@ fn a_block_that_fails_hides_only_itself() {
             // One page is enough for the editor's note, and the loop is slow.
             if act == "bad entry" {
                 let html = view(&format!("/item/{id}"), &editor).await;
-                assert_eq!(html.matches("pb-placeholder").count(), 1, "{act}: {html}");
+                assert_eq!(html.matches("pb-render-error").count(), 1, "{act}: {html}");
             }
         }
     });
@@ -956,7 +956,7 @@ fn a_site_that_does_not_run_the_plugin_never_calls_it() {
             .expect("stop running it on the site");
         let html = view().await;
         assert!(!html.contains("probe"), "{html}");
-        assert!(!html.contains("pb-placeholder"), "{html}");
+        assert!(!html.contains("pb-render-error"), "{html}");
         assert_eq!(calls(app, &marker).await, 1, "the plugin was not called");
     });
 }

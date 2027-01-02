@@ -1314,10 +1314,14 @@ async fn serve(
         crate::routes::helpers::session_stage(&session).await,
     )
     .await;
-    let language =
-        language.and_then(|Extension(lang)| crate::routes::gather::query_language(&state, &lang.0));
-    let tap_state =
-        RequestState::new(user, state.tap_services().clone()).with_read_context(stages, language);
+    let page_language = language.map_or_else(
+        || ResolvedLanguage(state.default_language()),
+        |Extension(lang)| lang,
+    );
+    let tap_state = RequestState::new(user, state.tap_services().clone()).with_read_context(
+        stages,
+        crate::routes::gather::query_language(&state, &page_language.0),
+    );
 
     // A submission of a form this plugin served: checked before the plugin
     // hears of it, and answered by the kernel when it fails.
@@ -1333,6 +1337,17 @@ async fn serve(
             }
             FormCheck::Refused(response) => return response,
             FormCheck::Invalid(form_state, errors) => {
+                // A live block's form comes back on the page the block is on.
+                if let Some(shown_on) = form_state.extra.get(FORM_LIVE) {
+                    return super::live_blocks::show_failed(
+                        &state,
+                        &session,
+                        page_language,
+                        shown_on,
+                        super::live_blocks::FailedBlock::new(&form_state.form_id, &posted, &errors),
+                    )
+                    .await;
+                }
                 let failed = FailedForm {
                     form_id: &form_state.form_id,
                     posted: &posted,
@@ -1599,6 +1614,10 @@ const FORM_REQUIRED: &str = "required";
 /// form, so a failed submission can ask the plugin for that page again.
 const FORM_PAGE: &str = "page";
 
+/// The saved form state key recording the live block the form is in
+/// ([`super::live_blocks`]), in place of [`FORM_PAGE`].
+pub(super) const FORM_LIVE: &str = "live";
+
 /// A submission that failed its checks, to show on the form again.
 #[derive(Clone, Copy)]
 struct FailedForm<'a> {
@@ -1805,7 +1824,7 @@ async fn render_plugin_form(
     value: serde_json::Value,
     failed: Option<FailedForm<'_>>,
 ) -> Result<String, Response> {
-    let mut form = match plugin_form(plugin, value, &request.path) {
+    let form = match plugin_form(plugin, value, &request.path) {
         Ok(form) => form,
         Err(reason) => {
             tracing::warn!(plugin = %plugin, callback = %request.callback, "{reason}");
@@ -1815,9 +1834,50 @@ async fn render_plugin_form(
             ));
         }
     };
-    let failed = failed.filter(|f| f.form_id == form.form_id);
-    if let Some(failed) = failed {
-        refill(&mut form.elements, failed.posted);
+    let failed = failed
+        .filter(|f| f.form_id == form.form_id)
+        .map(|f| (f.posted, f.errors));
+    let page = serde_json::json!({
+        "callback": request.callback,
+        "method": request.method,
+        "path": request.path,
+        "params": request.params,
+        "query": request.query,
+        "request_headers": declared_headers,
+    });
+    draw_plugin_form(
+        state,
+        session,
+        plugin,
+        tap_state,
+        form,
+        (FORM_PAGE, page),
+        failed,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(plugin = %plugin, error = %e, "failed to build a plugin form");
+        crate::routes::helpers::render_server_error("The form could not be displayed.")
+    })
+}
+
+/// Build `form`, which [`plugin_form`] made of `plugin`'s answer, with
+/// `FormService::build`, and draw it with the site's form templates. `shown_on`
+/// is the saved state's record of where it is shown, for a failed submission
+/// to come back to: [`FORM_PAGE`] for a page the plugin answered,
+/// [`FORM_LIVE`] for a live block. `failed` is what was posted and why it was
+/// refused, when this is that form shown again.
+pub(super) async fn draw_plugin_form(
+    state: &AppState,
+    session: &Session,
+    plugin: &str,
+    tap_state: &RequestState,
+    mut form: Form,
+    shown_on: (&str, serde_json::Value),
+    failed: Option<(&PostedForm, &[ValidationError])>,
+) -> anyhow::Result<String> {
+    if let Some((posted, _)) = failed {
+        refill(&mut form.elements, posted);
     }
 
     let rendered = form.rendered_inputs();
@@ -1840,31 +1900,78 @@ async fn render_plugin_form(
     form_state
         .extra
         .insert(FORM_REQUIRED.to_string(), serde_json::json!(required));
-    form_state.extra.insert(
-        FORM_PAGE.to_string(),
-        serde_json::json!({
-            "callback": request.callback,
-            "method": request.method,
-            "path": request.path,
-            "params": request.params,
-            "query": request.query,
-            "request_headers": declared_headers,
-        }),
-    );
+    let (kind, record) = shown_on;
+    form_state.extra.insert(kind.to_string(), record);
 
-    let failed_to_display = |e: anyhow::Error| {
-        tracing::error!(plugin = %plugin, error = %e, "failed to build a plugin form");
-        crate::routes::helpers::render_server_error("The form could not be displayed.")
-    };
     let form = state
         .forms()
         .build(form, session, tap_state, form_state)
-        .await
-        .map_err(failed_to_display)?;
+        .await?;
     state
         .theme()
-        .render_form_with_errors(&form, failed.map(|f| f.errors).unwrap_or_default())
-        .map_err(failed_to_display)
+        .render_form_with_errors(&form, failed.map(|(_, errors)| errors).unwrap_or_default())
+}
+
+/// Whether a `POST` to `action`, an address on this site, reaches one of
+/// `plugin`'s own `route` entries here: the closest route serves it, and of the
+/// plugins sharing that route `plugin` is the one that answers
+/// ([`SharedRoute::choose`]).
+pub(super) fn posts_to_own_route(state: &AppState, plugin: &str, action: &str) -> bool {
+    let path = action.split(['?', '#']).next().unwrap_or_default();
+    // A browser drops these, or walks up at a dot segment, and posts to
+    // another address than the one read here.
+    if action.chars().any(|c| c.is_whitespace() || c.is_control())
+        || path.split('/').any(is_dot_segment)
+    {
+        return false;
+    }
+    let menus: Vec<MenuDefinition> = state.menu_registry().all().cloned().collect();
+    let (served, _) = served_api_entries(&menus);
+    let site =
+        crate::tenant_scope::site_host_tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let skipped = state.plugin_route_skips().on(site);
+    served
+        .iter()
+        .filter(|entry| entry.method == "POST" && !not_routed(entry, &skipped))
+        .filter_map(|entry| Some((closeness(&entry.shape, path)?, entry)))
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .and_then(|(_, entry)| {
+            entry
+                .entries
+                .iter()
+                .find(|menu| state.is_plugin_enabled(&menu.plugin))
+        })
+        .is_some_and(|menu| menu.plugin == plugin)
+}
+
+/// Whether a browser reads `segment` as `.` or `..`.
+fn is_dot_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().replace("%2e", ".").as_str(),
+        "." | ".."
+    )
+}
+
+/// How closely a route shape ([`route_shape`]) matches `path`, segment by
+/// segment: 0 for a literal, 1 for a parameter, 2 for a catch all. Lower is
+/// closer, as axum chooses. `None` when it does not match.
+fn closeness(shape: &str, path: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut given = path.split('/');
+    for segment in shape.split('/') {
+        let value = given.next()?;
+        match segment {
+            "{*}" if !value.is_empty() => {
+                out.push(2);
+                return Some(out);
+            }
+            "{}" if !value.is_empty() => out.push(1),
+            "{}" | "{*}" => return None,
+            literal if literal.replace("{{", "{").replace("}}", "}") == value => out.push(0),
+            _ => return None,
+        }
+    }
+    given.next().is_none().then_some(out)
 }
 
 /// The kernel [`Form`] a plugin's `ApiResponse::form` describes, with the
@@ -1875,7 +1982,11 @@ async fn render_plugin_form(
 /// plugin's name and an underscore (so a plugin cannot serve, or have
 /// submitted as, a form of the kernel's or another plugin's), or when its
 /// action is not a path on this site (the token would go with it).
-fn plugin_form(plugin: &str, value: serde_json::Value, path: &str) -> Result<Form, &'static str> {
+pub(super) fn plugin_form(
+    plugin: &str,
+    value: serde_json::Value,
+    path: &str,
+) -> Result<Form, &'static str> {
     let serde_json::Value::Object(mut map) = value else {
         return Err("plugin form is not a JSON object");
     };
@@ -2655,7 +2766,7 @@ fn status_or_500(status: u16) -> StatusCode {
 /// `request_id`), plus `error` carrying the same string as `message`. Plugin
 /// clients written before the shapes were unified read `error`; the key stays
 /// beside `message` until 2.0 so they keep working.
-fn error_response(status: StatusCode, message: &str) -> Response {
+pub(super) fn error_response(status: StatusCode, message: &str) -> Response {
     let error = crate::error::AppError::with_status(status, message);
     let mut body = serde_json::to_value(error.body()).unwrap_or_default();
     if let Some(object) = body.as_object_mut() {

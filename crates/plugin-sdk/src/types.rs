@@ -2506,6 +2506,150 @@ impl ApiResponse {
     }
 }
 
+/// What `tap_component` is called with: every live page builder block of this
+/// plugin on one page (B651).
+///
+/// A component whose file says `live = true` has no template. Each time a page
+/// holding one is viewed the kernel calls its plugin, once however many blocks
+/// it has there, and shows what it answers:
+///
+/// ```ignore
+/// #[plugin_tap]
+/// pub fn tap_component(request: LiveBlockRequest) -> LiveBlockAnswer {
+///     let mut answer = LiveBlockAnswer::new();
+///     for block in &request.blocks {
+///         if block.component == "SeatsLeft" {
+///             let body = format!("<p>{} seats left</p>", seats_left(block.text("event")));
+///             answer.draw(&block.key, LiveBlockOutput::html(body));
+///         }
+///     }
+///     answer
+/// }
+/// ```
+///
+/// The call runs as the viewer, under the limits and with the host interfaces
+/// a `tap_page` call has.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a later release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LiveBlockRequest {
+    /// The address of the page as the visitor asked for it, its language
+    /// prefix included and its query string not: what a redirect back to the
+    /// page names. In the editor, the address of no page: `/`.
+    pub path: String,
+    /// The language the page is drawn in.
+    #[serde(default)]
+    pub language: String,
+    /// The item the page shows, which the viewer may see. `None` in the
+    /// editor and in the preview of an unsaved item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// The viewer, as [`ApiRequest::user_id`].
+    #[serde(default)]
+    pub user_id: String,
+    /// Whether the viewer is signed in, as [`ApiRequest::authenticated`].
+    #[serde(default)]
+    pub authenticated: bool,
+    /// The blocks to draw, in page order.
+    #[serde(default)]
+    pub blocks: Vec<LiveBlock>,
+}
+
+/// One block of a [`LiveBlockRequest`].
+///
+/// `#[non_exhaustive]`: additive fields may appear in a later release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LiveBlock {
+    /// Names the block on its page: what the answer is keyed by. The same
+    /// from view to view until the page is edited.
+    pub key: String,
+    /// The component's `type`, as its file declares it.
+    pub component: String,
+    /// The values its editor set, by field name, checked as a template's are:
+    /// a declared field only, and of its type. A field left alone is absent.
+    /// A `rich_text` field adds `<name>_html`, its sanitized markup.
+    #[serde(default)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+    /// The classes its chosen `select` options add, space separated. The
+    /// kernel puts them on the element around the block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant_classes: String,
+}
+
+impl LiveBlock {
+    /// The text of field `name`, empty when it has none. It is what an editor
+    /// typed: pass it through [`crate::escape_html`] before it goes in a body.
+    pub fn text(&self, name: &str) -> &str {
+        self.fields
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    }
+}
+
+/// What `tap_component` answers: what each block shows, by its key.
+///
+/// A block with no entry, or one the kernel cannot read, shows nothing to a
+/// visitor and a note to a person who may edit layouts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LiveBlockAnswer {
+    /// Each block's output, by [`LiveBlock::key`].
+    #[serde(default)]
+    pub blocks: HashMap<String, LiveBlockOutput>,
+}
+
+impl LiveBlockAnswer {
+    /// An answer that draws nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Show `output` in the block `key`.
+    pub fn draw(&mut self, key: impl Into<String>, output: LiveBlockOutput) {
+        self.blocks.insert(key.into(), output);
+    }
+}
+
+/// What one live block shows.
+///
+/// `#[non_exhaustive]`: construct with [`Self::html`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LiveBlockOutput {
+    /// The block's HTML. The kernel cleans it as it cleans what
+    /// `tap_item_view` answers: no scripts, no event handlers, no `<form>`.
+    /// Empty, with no form, the block takes no place on the page.
+    #[serde(default)]
+    pub body: String,
+    /// A form the kernel builds, draws after [`Self::body`] and checks, in the
+    /// shape [`ApiResponse::form`] takes. Its `action` is required and names
+    /// one of this plugin's own `POST` routes: that route is called with
+    /// [`ApiRequest::form_values`] once a submission has passed the kernel's
+    /// checks. One that fails is shown again in the block, on the page it was
+    /// sent from, under status 422.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<serde_json::Value>,
+}
+
+impl LiveBlockOutput {
+    /// A block showing `body`.
+    pub fn html(body: impl Into<String>) -> Self {
+        Self {
+            body: body.into(),
+            form: None,
+        }
+    }
+
+    /// Put a form after the body; see the `form` field.
+    pub fn with_form(mut self, form: serde_json::Value) -> Self {
+        self.form = Some(form);
+        self
+    }
+}
+
 /// Permission definition returned by `tap_perm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionDefinition {

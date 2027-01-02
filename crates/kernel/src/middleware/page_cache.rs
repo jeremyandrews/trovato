@@ -433,6 +433,7 @@ mod tests {
             sets_cookie: false,
             language_publicly_cacheable: true,
             handler_set_cache_control: false,
+            live: false,
         }
     }
 
