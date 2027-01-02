@@ -43,7 +43,7 @@ use trovato_kernel::middleware::edge_cache::{
     CacheControl, CacheControlIfSetsCookie, LayerSettings, cache_layer_headers,
     merge_plugin_cache_control, parse_directives, render_cache_control,
 };
-use trovato_kernel::middleware::page_cache::PageCacheHit;
+use trovato_kernel::middleware::page_cache::{PageCacheHit, mark_response};
 use trovato_kernel::middleware::{LanguageSource, PluginBody, ResolvedLanguageSource};
 use trovato_kernel::routes::plugin_api::apply_plugin_headers;
 use trovato_kernel::session::SESSION_COOKIE_NAME;
@@ -282,6 +282,8 @@ struct Case {
     cache_control: Vec<(usize, String)>,
     if_sets_cookie: Option<&'static str>,
     vary: Vec<String>,
+    /// The page holds a live page builder block (B651).
+    live: bool,
 }
 
 const CACHE_CONTROL_NAMES: [&str; 3] = ["Cache-Control", "cache-control", "CACHE-CONTROL"];
@@ -332,12 +334,13 @@ fn case() -> impl Strategy<Value = Case> {
         ),
         prop::option::weighted(0.2, prop::sample::select(&IF_SETS_COOKIE[..])),
         prop::collection::vec(line_strategy(&VARY_MEMBERS), 0..3),
+        prop::bool::weighted(0.1),
     );
     (request, response, headers).prop_map(
         |(
             (method, cookie_lines, authorization),
             (status, content_type, sets_cookie, language, max_age, s_maxage),
-            (plugin_body, cache_control, if_sets_cookie, vary),
+            (plugin_body, cache_control, if_sets_cookie, vary, live),
         )| Case {
             method,
             cookie_lines,
@@ -354,6 +357,7 @@ fn case() -> impl Strategy<Value = Case> {
             cache_control,
             if_sets_cookie,
             vary,
+            live,
         },
     )
 }
@@ -420,6 +424,7 @@ fn model_input(case: &Case) -> serde_json::Value {
         "cache_control": expected_lines(case),
         "cache_control_if_sets_cookie": case.if_sets_cookie,
         "vary": case.vary,
+        "live": case.live,
     })
 }
 
@@ -475,6 +480,7 @@ fn rust_output(case: &Case) -> serde_json::Value {
     if case.page_cache_hit {
         extensions.insert(PageCacheHit);
     }
+    mark_response(&mut response, false, false, case.live);
 
     cache_layer_headers(
         &method,
@@ -650,6 +656,7 @@ fn the_lean_model_and_the_rust_agree_on_the_b489_counterexamples() {
         cache_control: Vec::new(),
         if_sets_cookie: None,
         vary: Vec::new(),
+        live: false,
     };
     for (method, line, expected) in [
         ("POST", "public, s-maxage=600", "private, no-store"),

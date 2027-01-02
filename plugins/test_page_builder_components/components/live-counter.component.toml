@@ -1,0 +1,37 @@
+# A number read from the plugin's own table each time the page is viewed
+# (B651). Live: the plugin's `tap_component` draws it, so it has no template.
+type = "LiveCounter"
+label = "Live counter"
+category = "marketing"
+description = "A number from the site's own data, up to date on every visit."
+live = true
+stylesheets = ["live-blocks.css"]
+scripts = ["live-blocks.js"]
+classes = ["live-counter--plain", "live-counter--boxed"]
+
+[[fields]]
+name = "label"
+type = "text"
+label = "Label"
+required = true
+max_length = 80
+default = "People signed up"
+
+[[fields]]
+name = "counter"
+type = "text"
+label = "Counter name"
+help = "Which number to show. A signup form with the same counter name adds to it."
+required = true
+max_length = 60
+default = "signups"
+
+[[fields]]
+name = "look"
+type = "select"
+label = "Look"
+default = "boxed"
+options = [
+  { value = "plain", label = "Plain", class = "live-counter--plain" },
+  { value = "boxed", label = "Boxed", class = "live-counter--boxed" },
+]

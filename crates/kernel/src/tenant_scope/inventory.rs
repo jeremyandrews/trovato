@@ -760,6 +760,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "pb_live_call",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "pb_live_counter",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "pb_live_signup",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "pending_file_erasure",
         kind: TableKind::Operator,
         export: ExportKey::None,
@@ -1870,6 +1891,6 @@ mod tests {
         assert_eq!(count(TableKind::Site), 94);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 27);
-        assert_eq!(count(TableKind::Fixture), 10);
+        assert_eq!(count(TableKind::Fixture), 13);
     }
 }

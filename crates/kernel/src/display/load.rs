@@ -35,7 +35,8 @@ pub struct Rendered {
     /// The stylesheets its page builder fields' components declared, for
     /// the page head.
     pub stylesheets: Vec<String>,
-    /// The ES modules its page builder fields' gather references need.
+    /// The ES modules its page builder fields' components and gather
+    /// references need.
     pub scripts: Vec<String>,
     /// The first page builder field's root values (`page_root`), `None`
     /// when the item has none.
@@ -66,6 +67,9 @@ pub struct Request<'a> {
     pub created: Option<i64>,
     /// When the shown revision was saved, Unix seconds, for `changed`.
     pub changed: Option<i64>,
+    /// How its live page builder blocks are drawn: with forms that work, on
+    /// the page a visitor looks at, or switched off.
+    pub live: crate::routes::live_blocks::LiveMode<'a>,
 }
 
 /// The field names of `fields` drawn by `resolved`, in the order the plan
@@ -186,11 +190,19 @@ pub(crate) async fn render(
         .unwrap_or_default();
     }
 
-    // Page builder fields run their gathers, so they are drawn here, in the
-    // order the plan walks them; the first one's root values are the page's.
+    // Page builder fields run their gathers and call the plugins that draw
+    // their live blocks, so they are drawn here, in the order the plan walks
+    // them; the first one's root values are the page's.
     let mut stylesheets: Vec<String> = Vec::new();
     let mut scripts: Vec<String> = Vec::new();
     let mut page_root: Option<Value> = None;
+    // The item is named in the log line of a component that cannot be drawn
+    // (RENDERING_ITEM), and the span names it and the field.
+    let span = |name: &str| tracing::info_span!("page_builder_field", item_id = ?request.id, field = %name);
+    let unreadable = |name: &str, e: &anyhow::Error| {
+        tracing::warn!(field = %name, error = %e, "failed to render page builder field");
+    };
+    let mut prepared = Vec::new();
     for (name, look) in &walk {
         if look.as_deref() != Some("page_builder") || !visibility.allows(name) {
             continue;
@@ -198,18 +210,11 @@ pub(crate) async fn render(
         let Some(value) = request.fields.get(name) else {
             continue;
         };
-        // The item is named in the log line of a component that cannot be
-        // drawn (RENDERING_ITEM), and the span names it and the field.
-        let span = tracing::info_span!(
-            "page_builder_field",
-            item_id = ?request.id,
-            field = %name
-        );
         match crate::content::page_builder::RENDERING_ITEM
             .scope(
                 request.id,
                 tracing::Instrument::instrument(
-                    crate::routes::helpers::render_page_builder_field(
+                    crate::routes::helpers::prepare_page_builder_field(
                         state,
                         viewer,
                         value,
@@ -218,14 +223,43 @@ pub(crate) async fn render(
                             fields: Some(request.fields),
                         },
                     ),
-                    span,
+                    span(name),
                 ),
             )
             .await
         {
+            Ok(page) => prepared.push((name, page)),
+            Err(e) => unreadable(name, &e),
+        }
+    }
+    // Every field's live blocks together, so each plugin is called once.
+    if !prepared.is_empty() {
+        let mut sources: Vec<_> = prepared
+            .iter_mut()
+            .map(|(_, page)| crate::routes::live_blocks::LiveSource {
+                page: &page.page,
+                references: &mut page.references,
+            })
+            .collect();
+        crate::routes::live_blocks::draw(
+            state,
+            viewer,
+            request.language,
+            request.id,
+            request.live,
+            &mut sources,
+        )
+        .await;
+    }
+    for (name, page) in &prepared {
+        let rendered = crate::content::page_builder::RENDERING_ITEM.sync_scope(request.id, || {
+            span(name)
+                .in_scope(|| crate::routes::helpers::draw_page_builder_field(state, viewer, page))
+        });
+        match rendered {
             Ok(rendered) => {
                 support.page_heading |= rendered.has_page_heading;
-                support.page_builder.insert(name.clone(), rendered.html);
+                support.page_builder.insert(name.to_string(), rendered.html);
                 for sheet in rendered.stylesheets {
                     if !stylesheets.contains(&sheet) {
                         stylesheets.push(sheet);
@@ -240,9 +274,7 @@ pub(crate) async fn render(
                     page_root = Some(Value::Object(rendered.root));
                 }
             }
-            Err(e) => {
-                tracing::warn!(field = %name, error = %e, "failed to render page builder field");
-            }
+            Err(e) => unreadable(name, &e),
         }
     }
 

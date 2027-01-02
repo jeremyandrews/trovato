@@ -746,6 +746,8 @@ pub const KNOWN_TAPS: &[&str] = &[
     // for a browser (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99) as
     // `tap_page`; B419e removed its JSON twin: a JSON operation is a tool).
     "tap_page",
+    // Page builder: draws the plugin's live components on a page (B651).
+    "tap_component",
     "tap_perm",
     // Admin sidebar links and dashboard cards (BL-162).
     "tap_admin_nav",

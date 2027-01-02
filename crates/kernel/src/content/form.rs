@@ -1174,12 +1174,22 @@ impl FormBuilder {
                     .filter(|f| !matches!(f.field_type, FieldType::PageBuilder))
                     .map(|f| serde_json::json!({ "value": f.field_name, "label": f.label }))
                     .collect();
-                FormElement::widget("page_builder")
+                let widget = FormElement::widget("page_builder")
                     .attribute(
                         "data-item-fields",
                         serde_json::Value::Array(fields).to_string(),
                     )
-                    .default_value(text)
+                    .default_value(text);
+                // The canvas asks for its previews in this page's language.
+                let prefix = crate::i18n::request_language_prefix();
+                if prefix.is_empty() {
+                    widget
+                } else {
+                    widget.attribute(
+                        "data-preview-url",
+                        format!("{prefix}/api/v1/page-builder/preview"),
+                    )
+                }
             }
             FieldType::Compound {
                 allowed_types,

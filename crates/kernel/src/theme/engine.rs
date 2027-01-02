@@ -2836,7 +2836,7 @@ impl ThemeEngine {
     /// registry definition names, sanitizes each with Ammonia, and validates
     /// heading hierarchy. `references` holds what the page's reference fields
     /// resolved to for this viewer (empty if it has none; see
-    /// `routes::helpers::render_page_builder_field`).
+    /// `routes::helpers::draw_page_builder_field`).
     ///
     /// A component that cannot be drawn hides only itself; `may_edit` (the
     /// viewer may compose layouts) shows a placeholder naming it instead.

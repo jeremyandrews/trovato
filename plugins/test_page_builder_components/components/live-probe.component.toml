@@ -1,0 +1,21 @@
+# For tests only, so the editor does not offer it: a live block that
+# misbehaves the way its `act` field says (B651).
+type = "LiveProbe"
+label = "Live probe"
+category = "marketing"
+live = true
+in_editor = false
+
+[[fields]]
+name = "act"
+type = "text"
+label = "What to do"
+required = true
+max_length = 40
+default = "echo"
+
+[[fields]]
+name = "marker"
+type = "text"
+label = "Marker"
+max_length = 80
