@@ -1290,6 +1290,8 @@ fn admin_content_list() {
 #[test]
 fn admin_files_list() {
     run_test(async {
+        // The tests that hold it add files of other owners, each one more account to read.
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let db = &site.app.db;
         let clear = || async {
