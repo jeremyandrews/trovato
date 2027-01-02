@@ -728,16 +728,8 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
         for (index, rest) in [
             ("idx_item_no_profile_created", "ORDER BY created"),
             ("idx_item_no_profile_changed", "ORDER BY changed"),
-            (
-                "idx_item_no_profile_title",
-                "ORDER BY lower(title) COLLATE trovato_natural",
-            ),
             ("idx_item_listed_created", "ORDER BY created"),
             ("idx_item_listed_changed", "ORDER BY changed"),
-            (
-                "idx_item_listed_title",
-                "ORDER BY lower(title) COLLATE trovato_natural",
-            ),
             ("idx_item_listed_fields", "AND fields @> '{\"a\": 1}'"),
         ] {
             sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
@@ -758,8 +750,8 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
         // A search asks for the items' own words, of content or of any kind, and for the
         // comments' entries.
         for (index, kinds) in [
-            ("idx_item_words", "kind = 0"),
-            ("idx_item_words", "host_id IS NULL"),
+            ("idx_item_content_words", "kind = 0"),
+            ("idx_item_hostless_words", "host_id IS NULL"),
             ("idx_item_comment_words", "kind = 1"),
         ] {
             sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
@@ -769,10 +761,21 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
             assert!(plan.contains(index), "{kinds}:\n{plan}");
             sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
         }
-        leave_only(&mut conn, "idx_item_content_created").await;
-        let newest = "ORDER BY created DESC, id DESC";
-        let plan_of = plan(&mut conn, &format!("{content} {newest}")).await;
-        assert!(plan_of.contains("idx_item_content_created"), "{plan_of}");
+        // What only content is read by. By title nothing else is listed.
+        for (index, rest) in [
+            ("idx_item_content_created", "ORDER BY created DESC, id DESC"),
+            ("idx_item_content_changed", "ORDER BY changed DESC, id DESC"),
+            (
+                "idx_item_content_title",
+                "ORDER BY lower(title) COLLATE trovato_natural",
+            ),
+        ] {
+            sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+            leave_only(&mut conn, index).await;
+            let plan = plan(&mut conn, &format!("{content} {rest}")).await;
+            assert!(plan.contains(index), "{content} {rest}:\n{plan}");
+            sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+        }
     });
 }
 

@@ -676,14 +676,15 @@ impl Item {
     }
 
     /// [`Self::list_promoted`], each item with its stored comment count, in
-    /// the same statement.
+    /// the same statement. Read in the order of `idx_item_content_promoted`, whose
+    /// last key, the id, keeps items of one second in one order.
     pub async fn list_promoted_counted(
         pool: &PgPool,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Promoted>> {
         let items = sqlx::query_as::<_, Promoted>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, {count} AS comment_count FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, {count} AS comment_count FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC, id DESC LIMIT $2 OFFSET $3",
             count = crate::aggregate::comment_count_sql("item"),
             kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")

@@ -86,11 +86,8 @@ fn a_listing_reads_past_no_profile() {
                 .with_tenant(DEFAULT_TENANT_ID)
                 .build(1, PAGE)
         };
-        let by_title = |predicate: &str| {
-            format!(
-                "SELECT id FROM item WHERE {predicate} \
-                 ORDER BY lower(title) COLLATE trovato_natural LIMIT {PAGE}"
-            )
+        let by = |order: &str, predicate: &str| {
+            format!("SELECT id FROM item WHERE {predicate} ORDER BY {order} LIMIT {PAGE}")
         };
         let mixed = json!(["content", "media", "form"]);
         let mut wrong = Vec::new();
@@ -103,13 +100,25 @@ fn a_listing_reads_past_no_profile() {
                 PAGES,
             ),
             ("mixed by created", gather(mixed, "created", "desc"), PAGES),
-            ("title", by_title(kind::listable_predicate()), PAGE),
             (
-                "title, on its own",
-                by_title(kind::standalone_predicate()),
+                "title",
+                by(
+                    "lower(title) COLLATE trovato_natural",
+                    kind::listable_predicate(),
+                ),
                 PAGE,
             ),
-            ("title, content and media", by_title("kind IN (0, 5)"), PAGE),
+            // As `config export` lists the items.
+            (
+                "created, on its own",
+                by("created", kind::standalone_predicate()),
+                PAGE,
+            ),
+            (
+                "changed, content and media",
+                by("changed", "kind IN (0, 5)"),
+                PAGE,
+            ),
             (
                 "changed, on its own",
                 format!(

@@ -498,9 +498,10 @@ fn a_content_listing_reads_past_no_other_kind() {
                         none,
                         None::<Vec<Uuid>>
                     ),
-                    // The index's entries, the rows, each again by its key for the
-                    // rule, and the page.
-                    (WITH_THE_WORD * 3 + 10, WITH_THE_WORD * 6),
+                    // The index's entries and the rows, each row twice more by its
+                    // key (the words with the comments', and its own alone), and the
+                    // page. Nothing of the 40,000 others that hold the word.
+                    (WITH_THE_WORD * 4 + 10, WITH_THE_WORD * 10),
                     false,
                 )
                 .await;
