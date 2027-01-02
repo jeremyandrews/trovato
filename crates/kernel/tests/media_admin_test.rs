@@ -1128,6 +1128,10 @@ fn a_use_written_while_the_delete_runs_refuses_it() {
 
         // A save that is writing a published use, not yet committed.
         let mut writing = app.db.begin().await.unwrap();
+        let writer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writing)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
                                          source_live_published, tenant_id) \
@@ -1143,23 +1147,25 @@ fn a_use_written_while_the_delete_runs_refuses_it() {
         let state = app.state.clone();
         let deleting =
             tokio::spawn(async move { state.items().delete_unless_used(media, &admin()).await });
-        // The delete is waiting on the media item's row.
+        // The delete waits on the save: some backend is blocked by the save's
+        // own, whichever of the delete's statements it is. Should the delete
+        // end first, its outcome below says how.
         let mut waited = 0u32;
         loop {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                   AND query LIKE '%FOR UPDATE%' AND query LIKE '%FROM item WHERE id%')",
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
             )
+            .bind(writer)
             .fetch_one(&app.db)
             .await
             .unwrap();
-            if blocked {
+            if blocked || deleting.is_finished() {
                 break;
             }
             waited += 1;
-            assert!(waited < 100_000, "the delete never waited on the row");
-            tokio::task::yield_now().await;
+            assert!(waited < 60_000, "the delete never waited on the save");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         writing.commit().await.unwrap();
         let outcome = deleting.await.unwrap();
