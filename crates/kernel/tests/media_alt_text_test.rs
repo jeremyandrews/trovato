@@ -73,6 +73,16 @@ async fn use_image(app: &TestApp, owner: Uuid, file: Uuid) -> Uuid {
         .fetch_one(&app.db)
         .await
         .expect("the file has a media item");
+    // The save makes the `image` type on a database that has none yet, in the
+    // table alone: this app read its types before that, and its pages would show
+    // the media item as one of no known type.
+    if !app.state.content_types().exists("image") {
+        app.state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("load the media type the save made");
+    }
     let pool = app.db.clone();
     let files = app.state.files().clone();
     common::defer_cleanup(move || async move {
