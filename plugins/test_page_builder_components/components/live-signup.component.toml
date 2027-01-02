@@ -1,0 +1,32 @@
+# A small form drawn and checked by the kernel, whose good submissions the
+# plugin stores (B651).
+type = "LiveSignup"
+label = "Live signup form"
+category = "marketing"
+description = "A short form that stores who signed up and adds one to a counter."
+live = true
+stylesheets = ["live-blocks.css"]
+
+[[fields]]
+name = "heading"
+type = "text"
+label = "Heading"
+max_length = 80
+default = "Join us"
+
+[[fields]]
+name = "button"
+type = "text"
+label = "Button text"
+required = true
+max_length = 40
+default = "Sign up"
+
+[[fields]]
+name = "counter"
+type = "text"
+label = "Counter name"
+description = "The counter a signup adds one to."
+required = true
+max_length = 60
+default = "signups"

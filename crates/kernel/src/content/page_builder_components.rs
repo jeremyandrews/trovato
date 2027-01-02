@@ -984,6 +984,96 @@ required = true
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// The registry built from one component file of a plugin `site`, whose
+    /// directory holds `static/live.js`.
+    fn one_live_file(tag: &str, rest: &str) -> Result<ComponentRegistry> {
+        let text = format!("type = \"Seats\"\nlabel = \"Seats\"\ncategory = \"c\"\n{rest}");
+        let dir = plugin_dir(
+            tag,
+            &[
+                ("components/seats.component.toml", text.as_str()),
+                ("static/live.js", "export {};"),
+            ],
+        );
+        let registry = ComponentRegistry::load(&[PluginComponentSource {
+            name: "site".into(),
+            dir: dir.clone(),
+        }]);
+        std::fs::remove_dir_all(dir).ok();
+        registry
+    }
+
+    /// **B651.** A live component is drawn by its plugin's code, so it needs
+    /// no template; a `template` or `zones` beside `live = true` is refused at
+    /// boot, naming the file.
+    #[test]
+    fn a_live_component_has_no_template_and_no_zones() {
+        let registry = one_live_file("live-ok", "live = true\nscripts = [\"live.js\"]\n").unwrap();
+        let def = registry.get("Seats").unwrap();
+        assert!(def.live);
+        assert_eq!(def.scripts, vec!["/static/plugins/site/live.js"]);
+        registry
+            .check_templates(|name| name != "pb/seats.html" && !name.is_empty())
+            .expect("a live component needs no template");
+
+        for (tag, rest, key) in [
+            (
+                "live-template",
+                "live = true\ntemplate = \"pb/x.html\"\n",
+                "template",
+            ),
+            ("live-zones", "live = true\nzones = [\"main\"]\n", "zones"),
+        ] {
+            let err = one_live_file(tag, rest).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("seats.component.toml"), "{msg}");
+            assert!(msg.contains("live = true") && msg.contains(key), "{msg}");
+        }
+    }
+
+    /// **B651.** A live component of a plugin that does not implement
+    /// `tap_component` stops the boot, naming the plugin and the file.
+    #[test]
+    fn a_live_component_needs_the_tap() {
+        let registry = one_live_file("live-tap", "live = true\n").unwrap();
+        registry
+            .check_live(|plugin| plugin == "site")
+            .expect("the plugin implements the tap");
+        let msg = format!("{:#}", registry.check_live(|_| false).unwrap_err());
+        assert!(msg.contains("plugin 'site'"), "{msg}");
+        assert!(msg.contains("tap_component"), "{msg}");
+        assert!(msg.contains("seats.component.toml"), "{msg}");
+        ComponentRegistry::new()
+            .check_live(|_| false)
+            .expect("no standard component is live");
+    }
+
+    /// **B651.** A script that is not there, or is not a `.js` file under the
+    /// plugin's `static/`, stops the boot naming the file, live or not.
+    #[test]
+    fn a_component_script_is_checked_at_boot() {
+        for (tag, rest, needle) in [
+            ("script-gone", "scripts = [\"gone.js\"]\n", "gone.js"),
+            ("script-climb", "scripts = [\"../live.js\"]\n", "../live.js"),
+            (
+                "script-css",
+                "live = true\nscripts = [\"live.css\"]\n",
+                "live.css",
+            ),
+        ] {
+            let msg = format!("{:#}", one_live_file(tag, rest).unwrap_err());
+            assert!(msg.contains("seats.component.toml"), "{msg}");
+            assert!(msg.contains(needle), "{msg}");
+        }
+        let registry = one_live_file("script-plain", "scripts = [\"live.js\"]\n").unwrap();
+        let def = registry.get("Seats").unwrap();
+        assert!(
+            !def.live,
+            "a component with a template may have scripts too"
+        );
+        assert_eq!(def.scripts, vec!["/static/plugins/site/live.js"]);
+    }
+
     const FOOTER_ROOT: &str = r#"
 classes = ["page--no-footer-cta"]
 [[fields]]
