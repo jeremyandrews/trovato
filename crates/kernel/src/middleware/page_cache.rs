@@ -346,12 +346,12 @@ pub(crate) async fn storable(
     })
 }
 
-/// Mark a response as a plugin's raw document (`SandboxedDocument`) or as a
-/// page with a map (`MapPolicy`), as the layers inside the store do: for the
+/// Mark a response as a plugin's raw document (`SandboxedDocument`), as a
+/// page with a map (`MapPolicy`) or as one with a live block (`LivePage`), as the layers inside the store do: for the
 /// differential test, which builds responses without those layers. Only in a
 /// build with `test-hooks`, which no release build has.
 #[cfg(feature = "test-hooks")]
-pub fn mark_response(response: &mut Response, sandboxed: bool, map: bool) {
+pub fn mark_response(response: &mut Response, sandboxed: bool, map: bool, live: bool) {
     if sandboxed {
         response
             .extensions_mut()
@@ -359,6 +359,9 @@ pub fn mark_response(response: &mut Response, sandboxed: bool, map: bool) {
     }
     if map {
         allow_map_tiles(response);
+    }
+    if live {
+        crate::middleware::edge_cache::mark_live(response);
     }
 }
 

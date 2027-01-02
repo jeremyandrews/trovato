@@ -175,6 +175,8 @@ structure Response where
   tags : List String
   /-- `MapPolicy`: the page has a map. -/
   map : Bool
+  /-- `LivePage`: the page holds a live block. -/
+  live : Bool
   deriving Repr
 
 /-- What is fixed for a server: the edge cache settings and how a
@@ -199,7 +201,8 @@ def edgeInput (cfg : Config) (r : Request) (resp : Response) : Input :=
     plugin_body := resp.plugin_body
     cache_control := resp.cache_control
     cache_control_if_sets_cookie := resp.cache_control_if_sets_cookie
-    vary := resp.vary }
+    vary := resp.vary
+    live := resp.live }
 
 /-! ## Entries and the state -/
 
@@ -433,8 +436,8 @@ def clearEverywhere (between : List Event) : List Event :=
   [.invalidate [] true] ++ between ++ [.invalidate [] true]
 
 /-- The response a hit builds, as the edge cache layer reads it: the stored
-status and content type, no cookie, no `Cache-Control` or `Vary`, and a
-language the stored page already passed (`PageCacheHit`). -/
+status and content type, no cookie, no live block (`never_ineligible`: a page
+holding one is not stored), no `Cache-Control` or `Vary`, and a language the stored page already passed (`PageCacheHit`). -/
 def hitInput (cfg : Config) (r : Request) (e : Entry) : Input :=
   { max_age := cfg.max_age
     s_maxage := cfg.s_maxage
@@ -448,7 +451,8 @@ def hitInput (cfg : Config) (r : Request) (e : Entry) : Input :=
     plugin_body := false
     cache_control := []
     cache_control_if_sets_cookie := none
-    vary := [] }
+    vary := []
+    live := false }
 
 /-- The tags the edge cache's tag header names: those recorded, and `site`
 (`tags_header_value`). -/

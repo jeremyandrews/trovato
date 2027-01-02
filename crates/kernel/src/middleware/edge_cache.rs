@@ -174,9 +174,14 @@ where
         })
         .await;
     if live {
-        response.extensions_mut().insert(LivePage(()));
+        mark_live(&mut response);
     }
     response
+}
+
+/// Mark a response as one whose page holds a live block.
+pub(crate) fn mark_live(response: &mut Response) {
+    response.extensions_mut().insert(LivePage(()));
 }
 
 /// Record that the page being drawn holds a live block. Outside a drawn
@@ -649,7 +654,7 @@ pub(crate) struct LayerFacts {
 /// A plugin's lines become one tightened header, or none when nothing on the
 /// allowlist parses or when the request or response is private (a session
 /// cookie, `Authorization`, a method other than `GET` or `HEAD`, a response
-/// that sets a cookie), which leaves `private, no-store` to [`decide`]. A
+/// that sets a cookie, a page with a live block), which leaves `private, no-store` to [`decide`]. A
 /// plugin header a shared cache may store gains `Vary: Cookie`.
 pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> DecisionInput {
     if headers.contains_key(header::SET_COOKIE)
@@ -663,7 +668,8 @@ pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> De
         let private = facts.has_session_cookie
             || facts.has_authorization
             || !facts.method_is_get_or_head
-            || sets_cookie;
+            || sets_cookie
+            || facts.live;
         // Private: nothing of the plugin's is kept, so nothing is parsed.
         let merged = if private {
             CacheControl::default()
