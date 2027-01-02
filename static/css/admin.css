@@ -3302,6 +3302,11 @@
     white-space: nowrap;
 }
 
+/* Its fill goes under forced colours, which draw this edge in its place. */
+.admin-stage__switch .form-submit {
+    border: 1px solid transparent;
+}
+
 /* The AI profile pages (B407b): the effective prompt panel, the character
    count under a capped field, and a scope's override group. */
 .ai-prompt {

@@ -1292,6 +1292,8 @@ fn admin_files_list() {
     run_test(async {
         let site = shared_site();
         let db = &site.app.db;
+        // The rows' ids are fixed: another copy of this test would delete them.
+        common::hold_across_processes(db, "performance_test:perf-files").await;
         let clear = || async {
             sqlx::query("DELETE FROM file_managed WHERE uri LIKE 'local://perf-files/%'")
                 .execute(db)
