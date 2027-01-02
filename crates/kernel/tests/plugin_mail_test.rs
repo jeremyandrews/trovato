@@ -141,6 +141,15 @@ async fn post_mail(
     body: &str,
     attach: bool,
 ) -> (StatusCode, serde_json::Value) {
+    let fields = serde_json::json!({"subject": subject, "body": body, "attach": attach});
+    post_mail_fields(app, fields).await
+}
+
+/// Call the plugin's mail tool with `fields`, as [`post_mail`] does.
+async fn post_mail_fields(
+    app: &TestApp,
+    fields: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
     let (user, _) = common::user_holding(app, "mail_member", &["access content"]).await;
     // The plugin's `mail` bucket (`plugin:test_plugin_api`, 100 an hour) is one
     // for the whole network and counts every send of both copies of this
@@ -152,7 +161,6 @@ async fn post_mail(
         .await
         .expect("empty the plugin's mail bucket");
     let raw = common::tool_token(app, user).await;
-    let fields = serde_json::json!({"subject": subject, "body": body, "attach": attach});
     let (status, json) = common::call_tool(app, &raw, "test_plugin_api_send_mail", fields).await;
     // The plugin's call queues the message (BG18); send it, as a worker would.
     if app.state.email().is_some() {
@@ -312,6 +320,100 @@ fn with_no_smtp_configured_the_plugin_is_told_so() {
             trovato_sdk::host_errors::ERR_MAIL_NOT_CONFIGURED,
             "expected ERR_MAIL_NOT_CONFIGURED: {json}"
         );
+    });
+}
+
+/// The `Reply-To` header of a delivered message, if it has one.
+fn reply_to(message: &Envelope) -> Option<String> {
+    message
+        .data
+        .lines()
+        .find_map(|line| line.strip_prefix("Reply-To: "))
+        .map(|value| value.trim().to_string())
+}
+
+/// Send through the tool with `reply_to` in the request, in a `site_mail`
+/// turn: the answer and the messages that reached the sink.
+async fn send_with_reply_to(
+    subject: &str,
+    reply_to: Option<&str>,
+) -> (StatusCode, serde_json::Value, Vec<Envelope>) {
+    let fixture = with_smtp();
+    SITE_MAIL.hold().await;
+    SiteConfig::set_site_mail(&fixture.app.db, SITE_CONTACT)
+        .await
+        .expect("set the site contact address");
+    let mut fields = serde_json::json!({"subject": subject, "body": "Body", "attach": false});
+    if let Some(address) = reply_to {
+        fields["reply_to"] = serde_json::json!(address);
+    }
+    let (status, json) = post_mail_fields(&fixture.app, fields).await;
+    (status, json, messages_for(&fixture.sink, subject))
+}
+
+/// A reply address the plugin passes becomes the message's `Reply-To`, and
+/// the message still goes to the site's own address and nowhere else: the
+/// kernel never sends to the reply address.
+#[test]
+fn a_reply_address_becomes_the_reply_to() {
+    common::run_test(async {
+        let (status, json, messages) =
+            send_with_reply_to("WithReplyTo", Some("visitor@example.test")).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sent"], true, "{json}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].recipients, vec![SITE_CONTACT.to_string()]);
+        assert_eq!(
+            reply_to(&messages[0]).as_deref(),
+            Some("visitor@example.test"),
+            "{}",
+            messages[0].data
+        );
+    });
+}
+
+/// A reply address that is not one plain mailbox, or carries a control
+/// character, refuses the call: nothing is queued.
+#[test]
+fn a_bad_reply_address_is_refused() {
+    common::run_test(async {
+        for (n, bad) in [
+            "not an address",
+            "a@example.test, b@example.test",
+            "Visitor <visitor@example.test>",
+            "visitor@example.test\r\nBcc: someone@example.test",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let subject = format!("BadReplyTo{n}");
+            let (status, json, messages) = send_with_reply_to(&subject, Some(bad)).await;
+
+            assert_eq!(status, StatusCode::OK, "{bad:?}: {json}");
+            assert_eq!(json["sent"], false, "{bad:?}: {json}");
+            assert_eq!(
+                json["code"],
+                trovato_sdk::host_errors::ERR_MAIL_INVALID_REQUEST,
+                "{bad:?}: {json}"
+            );
+            assert!(messages.is_empty(), "{bad:?} was sent: {messages:?}");
+        }
+    });
+}
+
+/// With no reply address the message keeps today's `Reply-To`: the site's
+/// address, left out when it is the recipient, as here.
+#[test]
+fn without_a_reply_address_the_reply_to_is_unchanged() {
+    common::run_test(async {
+        let (status, json, messages) = send_with_reply_to("WithoutReplyTo", None).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sent"], true, "{json}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(reply_to(&messages[0]), None, "{}", messages[0].data);
     });
 }
 

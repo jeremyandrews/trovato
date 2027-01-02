@@ -962,6 +962,10 @@ pub const ERR_MAIL_NO_RECIPIENT: i32 = -51;
 /// carriage return or newline (which would be header injection), an attachment
 /// whose filename or declared content type is unusable, and attachment bytes
 /// that are not valid base64.
+///
+/// Also a `reply_to` that is not exactly one plain mailbox or carries a control
+/// character, and a `reply_to` sent to `send-to-user` or `send-to-address`,
+/// which take none (0.108.0).
 pub const ERR_MAIL_INVALID_REQUEST: i32 = -52;
 
 /// The attachments exceeded the per-message limits: too many of them, or too

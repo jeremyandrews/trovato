@@ -511,6 +511,17 @@ interface mail {
     /// sends it with retries. It does not mean delivered, and a later bounce
     /// is not reported back. An error means it was not accepted. (BG18; the
     /// signatures and error codes are unchanged.)
+    ///
+    /// The address is that of the site the call is made for: on a hosted
+    /// site, or in work that belongs to one, the site's own `site_mail`, or
+    /// the network's when the site has none of its own (0.108.0).
+    ///
+    /// Over the JSON boundary the request may also carry `reply_to`, one plain
+    /// mailbox that becomes the message's `Reply-To` and is never sent to; a
+    /// value that is not one plain mailbox, or holds a control character, is
+    /// refused. Absent, the message keeps the site's own `Reply-To`. Added in
+    /// 0.108.0 (SDK `mail_send_to_site_contacts_with_reply_to`); no existing
+    /// signature changed.
     send-to-site-contacts: func(subject: string, body: string,
                                 attachments: list<attachment>) -> result<_, string>;
 

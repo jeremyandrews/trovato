@@ -685,7 +685,8 @@ pub fn tap_tools() -> Vec<ToolDeclaration> {
             serde_json::json!({
                 "subject": {"type": "string"},
                 "body": {"type": "string"},
-                "attach": {"type": "boolean"}
+                "attach": {"type": "boolean"},
+                "reply_to": {"type": "string"}
             }),
             &[],
         ))
@@ -812,7 +813,15 @@ fn send_mail(request: &ToolRequest) -> ToolResponse {
     } else {
         Vec::new()
     };
-    match host::mail_send_to_site_contacts(&subject, &body, &attachments) {
+    // With `reply_to`, the reply address goes to the kernel as given, so a
+    // test can see what the kernel does with a bad one.
+    let sent = match fields["reply_to"].as_str() {
+        Some(reply_to) => {
+            host::mail_send_to_site_contacts_with_reply_to(&subject, &body, &attachments, reply_to)
+        }
+        None => host::mail_send_to_site_contacts(&subject, &body, &attachments),
+    };
+    match sent {
         Ok(()) => ToolResponse::output(serde_json::json!({"sent": true})),
         Err(code) => ToolResponse::output(serde_json::json!({"sent": false, "code": code})),
     }

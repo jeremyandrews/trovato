@@ -15,9 +15,12 @@
 //! - `POST /contact` receives a submission the kernel has already checked:
 //!   the token, the required fields, and this plugin's own rules in
 //!   [`tap_form_validate`]. It sends the message to the site's configured
-//!   contact address through the `mail` host interface and renders a themed
-//!   confirmation. A submission that fails a check never reaches it: the
-//!   kernel shows the form again with the errors and what the visitor typed.
+//!   contact address through the `mail` host interface, with the visitor's
+//!   address as the `Reply-To`, and renders a themed confirmation. On a
+//!   network of hosted sites the kernel sends it to the address of the site
+//!   the form was posted on. A submission that fails a check never reaches
+//!   it: the kernel shows the form again with the errors and what the visitor
+//!   typed.
 //!
 //! # What it deliberately does not do
 //!
@@ -25,16 +28,19 @@
 //!   would mean a moderation queue, a retention policy and a data-export
 //!   obligation, and a contact form should not have opinions about any of those.
 //!   The plugin therefore owns no table and declares no `db` capability.
-//! - **It cannot set `Reply-To`.** The `mail` interface takes a subject, a body
-//!   and attachments, and no headers — headers are how a relay would be smuggled
-//!   back in. The visitor's address goes in the body instead, where the owner can
-//!   read it and reply by hand.
+//! - **It names no recipient and sets no other header.** The `mail` interface
+//!   takes a subject, a body, attachments and one reply address, which the
+//!   kernel checks is a single mailbox and never sends to. The visitor's
+//!   address is in the body too, so the owner can still read it. When the
+//!   kernel refuses it as a reply address (an address the form's looser check
+//!   let through), the message is sent without one rather than lost.
 //! - **It does not tell the visitor whether the site can send mail.** A refusal
 //!   from the host says why in the log; the visitor is told the message could not
 //!   be sent and to try again, because "SMTP is not configured on this site" is
 //!   the site owner's problem and not a stranger's business.
 
 use trovato_sdk::host;
+use trovato_sdk::host_errors;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MailAttachment, MenuRoute};
@@ -202,8 +208,8 @@ impl Submission {
         }
     }
 
-    /// The mail body. Carries the visitor's address, because the interface has no
-    /// `Reply-To` to put it in.
+    /// The mail body. Carries the visitor's address as well as the `Reply-To`,
+    /// so the owner sees who wrote whatever their mail program shows.
     fn mail_body(&self) -> String {
         format!(
             "From: {name} <{email}>\n\n{message}\n",
@@ -237,11 +243,22 @@ fn submit(request: &ApiRequest) -> ApiResponse {
         Vec::new()
     };
 
-    match host::mail_send_to_site_contacts(
-        &submission.mail_subject(),
-        &submission.mail_body(),
+    let (subject, body) = (submission.mail_subject(), submission.mail_body());
+    let sent = match host::mail_send_to_site_contacts_with_reply_to(
+        &subject,
+        &body,
         &attachments,
+        submission.email.trim(),
     ) {
+        // The form's check is looser than the kernel's test of one plain
+        // mailbox: an address it let through but the kernel refuses as a
+        // reply address still gets the message sent, without the header.
+        Err(host_errors::ERR_MAIL_INVALID_REQUEST) => {
+            host::mail_send_to_site_contacts(&subject, &body, &attachments)
+        }
+        other => other,
+    };
+    match sent {
         Ok(()) => ApiResponse::themed("Message sent", sent_html(&submission)),
         Err(code) => {
             // The reason goes to the log, where the site owner can see it. The
@@ -538,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn the_body_carries_the_senders_address_since_there_is_no_reply_to() {
+    fn the_body_carries_the_senders_address() {
         let submission = Submission {
             name: "Ada".to_string(),
             email: "ada@example.test".to_string(),

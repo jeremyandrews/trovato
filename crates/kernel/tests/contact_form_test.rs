@@ -15,6 +15,11 @@
 //! - the message is delivered through the `mail` host interface to the site's
 //!   configured address, which the plugin never names.
 //!
+//! On a `host` mode network each site's message goes to the site's own
+//! address, or to the network's when the site has none of its own; a reply
+//! goes to the visitor; and the notice of a new account on a site goes to the
+//! site's address too (DV4).
+//!
 //! Everything below drives the **real** `plugins/trovato_contact` wasm through
 //! the real router over HTTP, into a real SMTP conversation with the loopback
 //! sink in `common::smtp_sink`.
@@ -28,6 +33,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
+use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::SiteConfig;
 use uuid::Uuid;
 
@@ -103,10 +109,15 @@ fn fixture() -> &'static Fixture {
 }
 
 async fn build_app(smtp_port: Option<u16>) -> TestApp {
-    PLUGIN_STATUS.hold_while(build_app_in_turn(smtp_port)).await
+    PLUGIN_STATUS
+        .hold_while(build_app_in_turn(smtp_port, false))
+        .await
 }
 
-async fn build_app_in_turn(smtp_port: Option<u16>) -> TestApp {
+/// Build the app, in `host` mode when `hosted`: requests on
+/// [`NETWORK_HOST`] are the network's own site, and each site made by
+/// [`new_site`] answers on its own host under [`BASE_DOMAIN`].
+async fn build_app_in_turn(smtp_port: Option<u16>, hosted: bool) -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -130,6 +141,14 @@ async fn build_app_in_turn(smtp_port: Option<u16>) -> TestApp {
         config.smtp_encryption = "none".to_string();
         config.smtp_from_email = SITE_FROM.to_string();
         config.site_url = "http://localhost:3000".to_string();
+        if hosted {
+            config.runtime.tenant_resolution = TenantResolution::Host;
+            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+            // A public address, so account mail (the new account notice) is sent.
+            config.site_url = format!("https://{NETWORK_HOST}");
+            config.runtime.site_url = format!("https://{NETWORK_HOST}");
+        }
     })
     .await
 }
@@ -162,14 +181,17 @@ struct Loaded {
 
 /// GET the form.
 async fn get_form(app: &TestApp) -> Loaded {
-    let response = app
-        .request(
-            Request::get("/contact")
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    get_form_on(app, None).await
+}
+
+/// GET the form on `host`, or with no `Host` header for `None`.
+async fn get_form_on(app: &TestApp, host: Option<&str>) -> Loaded {
+    let mut request =
+        Request::get("/contact").header("x-forwarded-for", common::test_ip_for(BUCKET));
+    if let Some(host) = host {
+        request = request.header(header::HOST, host);
+    }
+    let response = app.request(request.body(Body::empty()).unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -186,18 +208,29 @@ async fn get_form(app: &TestApp) -> Loaded {
 
 /// POST the form with the given body, under the given session.
 async fn post_form(app: &TestApp, cookies: &str, body: String) -> (StatusCode, String) {
+    post_form_on(app, None, cookies, body, &[SITE_CONTACT]).await
+}
+
+/// POST the form on `host` (no `Host` header for `None`), then send what is
+/// queued for any of `deliver_to`.
+async fn post_form_on(
+    app: &TestApp,
+    host: Option<&str>,
+    cookies: &str,
+    body: String,
+    deliver_to: &[&str],
+) -> (StatusCode, String) {
+    let mut request = Request::post("/contact")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-forwarded-for", common::test_ip_for(BUCKET));
+    if let Some(host) = host {
+        request = request.header(header::HOST, host);
+    }
     let response = app
-        .request_with_cookies(
-            Request::post("/contact")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::from(body))
-                .unwrap(),
-            cookies,
-        )
+        .request_with_cookies(request.body(Body::from(body)).unwrap(), cookies)
         .await;
     // The plugin's call queues the message (BG18); send it, as a worker would.
-    app.deliver_mail_to(&[SITE_CONTACT]).await;
+    app.deliver_mail_to(deliver_to).await;
     let status = response.status();
     (status, text_body(response).await)
 }
@@ -277,8 +310,7 @@ fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
             "{}",
             message.data
         );
-        // The visitor's address is in the body, since the interface has no
-        // Reply-To to put it in.
+        // The visitor's address is in the body as well as in the Reply-To.
         assert!(
             message.data.contains("ada@example.test"),
             "{}",
@@ -765,5 +797,322 @@ fn the_form_follows_the_access_site_wide_contact_form_permission() {
         assert_eq!(status_of(app, get(), &member).await, StatusCode::OK);
         let form = get_form(app).await;
         assert!(!form.token.is_empty());
+    });
+}
+
+// =============================================================================
+// Hosted sites (DV4): each site's contact mail reaches the site's own address
+// =============================================================================
+
+/// The network host of the [`hosted`] app.
+const NETWORK_HOST: &str = "network.contact-sites.invalid";
+
+/// The domain each site of the [`hosted`] app is made under.
+const BASE_DOMAIN: &str = "contact-sites.invalid";
+
+/// A `host` mode app with the contact plugin, delivering to its own sink.
+static HOSTED: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+
+/// Built once, off thread, as [`fixture`] is.
+fn hosted() -> &'static Fixture {
+    HOSTED.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let sink = SmtpSink::start().await;
+                let app = PLUGIN_STATUS
+                    .hold_while(build_app_in_turn(Some(sink.port), true))
+                    .await;
+                Fixture { sink, app }
+            })
+        })
+        .join()
+        .expect("hosted contact fixture app init thread panicked")
+    })
+}
+
+/// A new site on the [`hosted`] app, with `own_mail` as its own address when
+/// given, removed with every row left on it when the test ends. Returns the
+/// site's id and host.
+async fn new_site(app: &TestApp, label: &str, own_mail: Option<&str>) -> (Uuid, String) {
+    let machine = format!("{label}-{}", &Uuid::now_v7().simple().to_string()[16..]);
+    let created = trovato_kernel::services::tenant_service::create_site_with_new_owner(
+        &app.db,
+        label,
+        &machine,
+        "owner",
+        &format!("owner-{machine}@{BASE_DOMAIN}"),
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create a site of the test's own");
+    let site = created.tenant.id;
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in common::own_site::SITE_ROWS {
+            let _ = sqlx::query(*sql).bind(site).execute(&db).await;
+        }
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+    });
+    if let Some(mail) = own_mail {
+        SiteConfig::set_for_tenant(&app.db, "site_mail", serde_json::json!(mail), site)
+            .await
+            .expect("give the site its own address");
+    }
+    app.state
+        .tenant_domains()
+        .reload_from_db(&app.db)
+        .await
+        .expect("route the new site");
+    (
+        site,
+        created
+            .primary_domain
+            .expect("a new site has a primary domain"),
+    )
+}
+
+/// A subject naming this test run, so a message is found by it alone.
+fn unique(label: &str) -> String {
+    format!("{label}{}", &Uuid::now_v7().simple().to_string()[20..])
+}
+
+/// Send a message through `host`'s contact form with `subject`, delivering
+/// whatever is queued for any of `deliver_to`.
+async fn send_on(app: &TestApp, host: &str, subject: &str, deliver_to: &[&str]) {
+    let form = get_form_on(app, Some(host)).await;
+    let (status, html) = post_form_on(
+        app,
+        Some(host),
+        &form.cookies,
+        submission(&form.token, &form.build_id, subject, false),
+        deliver_to,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{host}: {html}");
+    assert!(
+        html.contains("Thank you, Ada Lovelace"),
+        "{host} did not confirm the message: {html}"
+    );
+}
+
+/// Who received the message carrying `subject`: every recipient of every
+/// message naming it.
+fn recipients_of(sink: &SmtpSink, subject: &str) -> Vec<String> {
+    messages_for(sink, subject)
+        .into_iter()
+        .flat_map(|m| m.recipients)
+        .collect()
+}
+
+/// Two sites with addresses of their own each receive their own contact
+/// message and not the other's, and the network's address receives neither.
+#[test]
+fn each_hosted_site_receives_only_its_own_contact_mail() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = hosted();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+        let first_mail = "owner@first-site.contact-test.local";
+        let second_mail = "owner@second-site.contact-test.local";
+        let (_, first) = new_site(&fixture.app, "contact-first", Some(first_mail)).await;
+        let (_, second) = new_site(&fixture.app, "contact-second", Some(second_mail)).await;
+        let everyone = [first_mail, second_mail, SITE_CONTACT];
+
+        let to_first = unique("ToFirstSite");
+        let to_second = unique("ToSecondSite");
+        send_on(&fixture.app, &first, &to_first, &everyone).await;
+        send_on(&fixture.app, &second, &to_second, &everyone).await;
+
+        assert_eq!(
+            recipients_of(&fixture.sink, &to_first),
+            vec![first_mail.to_string()],
+            "the first site's message must reach its own address and no other"
+        );
+        assert_eq!(
+            recipients_of(&fixture.sink, &to_second),
+            vec![second_mail.to_string()],
+            "the second site's message must reach its own address and no other"
+        );
+    });
+}
+
+/// The network's own site, reached on the network host, still mails the
+/// network's address.
+#[test]
+fn the_networks_own_site_still_mails_the_networks_address() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = hosted();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+        // A site with an address of its own exists beside it, and is not
+        // where the network's message goes.
+        let site_mail = "owner@beside.contact-test.local";
+        new_site(&fixture.app, "contact-beside", Some(site_mail)).await;
+
+        let subject = unique("ToTheNetwork");
+        send_on(
+            &fixture.app,
+            NETWORK_HOST,
+            &subject,
+            &[SITE_CONTACT, site_mail],
+        )
+        .await;
+
+        assert_eq!(
+            recipients_of(&fixture.sink, &subject),
+            vec![SITE_CONTACT.to_string()]
+        );
+    });
+}
+
+/// A site with no address of its own inherits the network's, as every site
+/// setting the network holds is inherited, so its contact mail goes there.
+#[test]
+fn a_site_with_no_address_of_its_own_mails_the_networks() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = hosted();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+        let (_, host) = new_site(&fixture.app, "contact-inherits", None).await;
+
+        let subject = unique("ToAnInheritingSite");
+        send_on(&fixture.app, &host, &subject, &[SITE_CONTACT]).await;
+
+        assert_eq!(
+            recipients_of(&fixture.sink, &subject),
+            vec![SITE_CONTACT.to_string()]
+        );
+    });
+}
+
+/// The `Reply-To` header of a delivered message, if it has one.
+fn reply_to(message: &Envelope) -> Option<String> {
+    message
+        .data
+        .lines()
+        .find_map(|line| line.strip_prefix("Reply-To: "))
+        .map(|value| value.trim().to_string())
+}
+
+/// Pressing Reply on a contact message writes to the visitor: the message
+/// carries the address the visitor typed as its `Reply-To`.
+#[test]
+fn a_reply_to_a_contact_message_goes_to_the_visitor() {
+    common::run_test(async {
+        GRANTS.hold_shared().await;
+        let fixture = fixture();
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(&fixture.app).await;
+
+        let subject = unique("ReplyToVisitor");
+        let form = get_form(&fixture.app).await;
+        let (status, html) = post_form(
+            &fixture.app,
+            &form.cookies,
+            submission(&form.token, &form.build_id, &subject, false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+
+        let messages = messages_for(&fixture.sink, &subject);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].recipients, vec![SITE_CONTACT.to_string()]);
+        assert_eq!(
+            reply_to(&messages[0]).as_deref(),
+            Some("ada@example.test"),
+            "{}",
+            messages[0].data
+        );
+    });
+}
+
+/// The settings registration reads, which are the network's: every test that
+/// changes them takes this turn, as `registration_mode_test` does.
+static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
+
+/// The notice of a new account made on a hosted site goes to that site's own
+/// address, not the network's: the people who run the site approve its
+/// members.
+#[test]
+fn a_new_account_notice_reaches_the_sites_own_address() {
+    common::run_test(async {
+        let fixture = hosted();
+        let app = &fixture.app;
+        REGISTRATION.hold().await;
+        SITE_MAIL_LOCK.hold().await;
+        set_site_contact(app).await;
+        let site_mail = "owner@registering.contact-test.local";
+        let (_, host) = new_site(app, "contact-register", Some(site_mail)).await;
+
+        // Open registration and turn the notice on, as they were after.
+        let keys = [
+            "user_registration",
+            "allow_user_registration",
+            "notify_admin_on_register",
+        ];
+        let mut before = Vec::new();
+        for key in keys {
+            before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
+        }
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for (key, value) in before {
+                match value {
+                    Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                    None => {
+                        SiteConfig::delete(&db, key).await.unwrap();
+                    }
+                }
+            }
+        });
+        trovato_kernel::models::RegistrationMode::Open
+            .save(&app.db)
+            .await
+            .unwrap();
+        SiteConfig::set(&app.db, "notify_admin_on_register", serde_json::json!(true))
+            .await
+            .unwrap();
+
+        let name = unique("newcomer");
+        let response = app
+            .request(
+                Request::post("/user/register/json")
+                    .header(header::HOST, &host)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", common::test_ip_for(BUCKET))
+                    .body(Body::from(
+                        serde_json::json!({
+                            "username": name,
+                            "mail": format!("{name}@visitor.contact-test.local"),
+                            "password": "a long and unguessable passphrase 7",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        let status = response.status();
+        let body = text_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        app.deliver_mail_to(&[site_mail, SITE_CONTACT]).await;
+
+        let notices: Vec<String> = messages_for(&fixture.sink, &name)
+            .into_iter()
+            .filter(|m| m.data.contains("New user registration"))
+            .flat_map(|m| m.recipients)
+            .collect();
+        assert_eq!(
+            notices,
+            vec![site_mail.to_string()],
+            "the notice of {name} must reach the site's own address only"
+        );
     });
 }

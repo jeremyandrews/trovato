@@ -24,9 +24,9 @@ sql = "insert into item_aggregate (name, key, scope, value) select * from unnest
 count = 1
 sql = "insert into item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) values ($?, (select tenant_id from item where id = $?), (select retention_days from item where id = $?), coalesce($?, item_alias_value($?, null)))"
 
-["comment.admin.post".statements."insert:mail_outbox:1ff65cab"]
+["comment.admin.post".statements."insert:mail_outbox:d94026d5"]
 count = 1
-sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, subject, text_body, html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts) values ($?) on conflict (tenant_id, dedupe_key) where dedupe_key is not null do nothing returning id"
+sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, subject, text_body, html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts, reply_to) values ($?) on conflict (tenant_id, dedupe_key) where dedupe_key is not null do nothing returning id"
 
 ["comment.admin.post".statements."select:-:4cbb0a0a"]
 count = 1
