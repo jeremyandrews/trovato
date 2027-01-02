@@ -581,6 +581,128 @@ fn the_api_takes_and_refuses_the_same_values() {
     });
 }
 
+/// A value whose shape is not that of its field's kind is refused however a comment is
+/// written: by the API, which makes and changes one, by the save of an item that a tool
+/// and a plugin use, and by an import. One that is stored already is no obstacle to an
+/// edit that leaves it.
+#[test]
+fn a_value_of_another_kind_is_refused_however_a_comment_is_written() {
+    run_test(async {
+        let app = shared_app().await;
+        let of = |name: &str, kind: &str, cardinality: i32| {
+            json!({ "field_name": name, "field_type": kind, "label": name, "required": false,
+                    "cardinality": cardinality, "settings": {} })
+        };
+        let comments = comment_type(
+            app,
+            &[
+                rating(false),
+                of("weight", "Float", 1),
+                of("sure", "Boolean", 1),
+                of("seen", "Date", 1),
+                of("mail", "Email", 1),
+                of("laps", "Integer", -1),
+                text("place", "Place"),
+            ],
+        )
+        .await;
+        let host = host_of(
+            app,
+            &host_type(app, Some(&comments)).await,
+            "bg11p10 shapes",
+        )
+        .await;
+        let (who, cookies) = account(app, "bg11p10-shape", COMMENTER).await;
+        let uri = format!("/api/v1/item/{host}/comments");
+        let good = json!({ "rating": 3, "weight": 2.5, "sure": true, "seen": "2026-12-31",
+                           "mail": "ann@example.test", "laps": [1, 2], "place": "Rome" });
+        let payload = json!({ "body": "x", "fields": good });
+        let made = send_json(app, &cookies, "POST", &uri, &payload).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.html);
+        let id: Uuid = made.json()["id"].as_str().unwrap().parse().unwrap();
+        let one = format!("/api/v1/comment/{id}");
+
+        for (name, values) in [
+            (
+                "rating",
+                vec![
+                    json!("many"),
+                    json!("3"),
+                    json!({ "a": 1 }),
+                    json!(3.7),
+                    json!([3]),
+                    json!(true),
+                    json!({ "value": "many" }),
+                ],
+            ),
+            ("weight", vec![json!("heavy"), json!({ "a": 1 })]),
+            ("sure", vec![json!("maybe"), json!(7)]),
+            ("seen", vec![json!("yesterday"), json!(20_261_231)]),
+            ("mail", vec![json!("ann"), json!(1)]),
+            ("laps", vec![json!(1), json!([1, "two"])]),
+            ("place", vec![json!(5), json!({ "a": "Rome" })]),
+        ] {
+            for value in values {
+                let payload = json!({ "body": "x", "fields": { name: value } });
+                for (method, to) in [("POST", &uri), ("PUT", &one)] {
+                    let answer = send_json(app, &cookies, method, to, &payload).await;
+                    let what = format!("{method} {payload}: {}", answer.html);
+                    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+                    let expected = (name.to_string(), "shape".to_string());
+                    assert!(codes(&answer.json()).contains(&expected), "{what}");
+                }
+            }
+        }
+
+        // The save of an item, which the tools and a plugin's own come through.
+        let items = app.state.items();
+        let save = async |fields: Value| {
+            let change = serde_json::from_value(json!({ "fields": fields })).unwrap();
+            items.update(id, change, &admin()).await
+        };
+        let mut all = stored(app, host).await.remove(0).2;
+        all["rating"] = json!("many");
+        let refused = save(all.clone()).await.expect_err("refused").to_string();
+        assert!(refused.contains("whole number"), "{refused}");
+        // An import.
+        let late = Uuid::now_v7();
+        let line = json!({ "type": "comment", "id": late, "item_id": host, "author_id": who,
+                           "body": "x", "created": 1_420_070_400, "changed": 1_420_070_400,
+                           "fields": { "rating": "many" } });
+        let text = format!("{line}\n");
+        let refused = trovato_kernel::import::import(&app.state, text.as_bytes(), false)
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains("whole number"), "{refused}");
+        let kept = stored(app, host).await;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        for (name, value) in good.as_object().unwrap() {
+            assert_eq!(kept[0].2[name], *value, "{kept:?}");
+        }
+
+        // What an older release stored stays, alone and in a list, when an edit
+        // leaves it.
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(id)
+            .bind(json!({ "rating": "many", "laps": ["two", 1] }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        items.invalidate(id);
+        let change = json!({ "body": "z", "fields": { "rating": "many", "laps": ["two", 4] } });
+        for payload in [json!({ "body": "y" }), change] {
+            let answer = send_json(app, &cookies, "PUT", &one, &payload).await;
+            assert_eq!(answer.status, StatusCode::OK, "{payload}: {}", answer.html);
+        }
+        let kept = stored(app, host).await.remove(0).2;
+        assert_eq!(
+            (&kept["rating"], &kept["laps"]),
+            (&json!("many"), &json!(["two", 4]))
+        );
+    });
+}
+
 // =============================================================================
 // One type for each content type
 // =============================================================================

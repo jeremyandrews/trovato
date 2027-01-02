@@ -314,12 +314,13 @@ pub(crate) async fn load_type_checks(
     if let Some(title) = title_constraints {
         settings.insert("title_constraints".to_string(), title);
     }
-    let type_rules = crate::content::rules::TypeRules::from_settings(
+    let mut type_rules = crate::content::rules::TypeRules::from_settings(
         item_type,
         &serde_json::Value::Object(settings),
         &definitions,
         title_label.as_deref(),
     );
+    type_rules.kinds_kept = kind == crate::content::kind::COMMENT_KIND;
     Ok((definitions, type_rules, media, Some(kind)))
 }
 

@@ -230,7 +230,13 @@ impl GatherService {
         }
 
         let without_plugins = visibility.item_rule_sql();
-        let mut rule = if visibility.plugins.is_some() {
+        let lists = ListedKinds::of(definition);
+        // Comments are decided by their own rule alone, which reads the item each is on.
+        // Their list is not kept: it would go on offering what a comment just hidden holds.
+        let of_comments = lists.comments && !visibility.admin_bypass;
+        let mut rule = if of_comments {
+            self.comment_facets(viewer, item_type).await?
+        } else if visibility.plugins.is_some() {
             let mut candidates = kinds_predicate(&definition.kinds);
             if let Some(item_type) = item_type {
                 candidates.push_str(&format!(" AND item.type = '{item_type}'"));
@@ -244,12 +250,13 @@ impl GatherService {
         } else {
             without_plugins.clone()
         };
-        let shareable =
-            rule == without_plugins && (visibility.group.is_none() || !viewer.authenticated);
+
+        let shareable = !of_comments
+            && rule == without_plugins
+            && (visibility.group.is_none() || !viewer.authenticated);
 
         // The rule above decides content rows; media rows are decided by the
         // media rule alone, as in the results.
-        let lists = ListedKinds::of(definition);
         if lists.media
             && let Some(media) = visibility
                 .site_rule
@@ -334,6 +341,85 @@ impl GatherService {
             links: (links, MayHold::base_of(definition)),
             profiles,
         })
+    }
+
+    /// The comments, of `item_type` when it is given, an option may come from, as SQL over the `item` row: those the comment
+    /// rule ([`crate::access::comment::step_comment`]) shows `viewer`, on a stage the caller
+    /// has chosen. Each is on an item they may view, whichever stage and group it is in,
+    /// with every comment above it there, and is published, their own, or one they
+    /// moderate.
+    ///
+    /// The items comments are on are judged as the options of a gather of them are, plugins
+    /// asked once about those they decide. An item of a kind whose rule is not SQL, a tag's
+    /// or a tile's, opens no comment here: options go missing and none is revealed.
+    ///
+    /// # Errors
+    ///
+    /// When the stages cannot be read.
+    async fn comment_facets(
+        &self,
+        viewer: &UserContext,
+        item_type: Option<&str>,
+    ) -> anyhow::Result<String> {
+        use crate::access::comment::ADMINISTER_COMMENTS;
+        use crate::content::kind::{COMMENT_CODE, standalone_predicate_on};
+
+        let Some(items) = self.item_service() else {
+            return Ok("FALSE".to_string());
+        };
+        let stages: Vec<Uuid> = items
+            .stage_view()
+            .await?
+            .stages()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        let author = id_list(&[viewer.id]);
+        let hosts = items.item_visibility(viewer, &stages, &author, None).await;
+        let facts = ViewerFacts::of(viewer);
+        let of_type = item_type.map_or(String::new(), |t| format!(" AND c.type = '{t}'"));
+        let mut commented = format!(
+            "item.id IN (SELECT c.host_id FROM item c WHERE c.kind = {COMMENT_CODE}{of_type})"
+        );
+        // Open to them before any plugin is asked, as above.
+        if has_permission(&facts, ACCESS_CONTENT) {
+            commented.push_str(&format!(
+                " AND NOT (item.status = 1 AND item.stage_id = '{LIVE_STAGE_ID}')"
+            ));
+        }
+        let mut host = hosts.item_rule_with_plugins(self.db(), &commented).await;
+        if let Some(media) = hosts
+            .site_rule
+            .as_ref()
+            .and_then(crate::access::sql::SiteRule::media_sql)
+        {
+            host = format!("({host} OR {media})");
+        }
+        if hosts.stage_ids.is_empty() {
+            return Ok("FALSE".to_string());
+        }
+
+        let mut shown = "item.status = 1".to_string();
+        if has_permission(&facts, ADMINISTER_COMMENTS) {
+            shown = "TRUE".to_string();
+        } else if facts.signed_in_person() {
+            shown.push_str(&format!(" OR item.author_id IN {author}"));
+        }
+        // Inside the first subquery `item` is the item commented on. A thread key names
+        // the comments above it: each is looked up by its own key.
+        Ok(format!(
+            "(item.kind = {COMMENT_CODE} AND ({shown}) \
+             AND item.host_id IN (SELECT item.id FROM item WHERE {standalone}{tenant} \
+             AND item.stage_id IN {stages} AND {host}) \
+             AND NOT EXISTS (SELECT 1 FROM generate_series(1, \
+             cardinality(string_to_array(item.thread, '.')) - 1) AS above(level) \
+             WHERE NOT EXISTS (SELECT 1 FROM item a WHERE a.kind = {COMMENT_CODE} \
+             AND a.host_id = item.host_id AND a.thread = \
+             array_to_string((string_to_array(item.thread, '.'))[1:above.level], '.'))))",
+            standalone = standalone_predicate_on("item"),
+            tenant = crate::tenant_scope::sql_filter("item.tenant_id"),
+            stages = id_list(&hosts.stage_ids),
+        ))
     }
 }
 

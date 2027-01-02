@@ -149,12 +149,14 @@ refused proof draws the page again, `422`, with the reason at the field.
 
 For external frontends, Bearer tokens avoid cookie/CORS complexity.
 
-**Create a token** (requires session auth):
+**Create a token** (requires session auth and a CSRF token; the page `/user/tokens`
+makes one too):
 
 ```
 POST /api/v1/tokens
 Content-Type: application/json
 Cookie: <session>
+X-CSRF-Token: <token>
 
 {"name": "My Frontend"}
 ```
@@ -383,7 +385,11 @@ does not add is a 400. A value that breaks a field's constraints is a 422 whose
 `details` name the field and the code (`required`, `min`, `max` and so on), as
 for an item, and a field the caller may not write is refused.
 
-**Response (201):** Comment object.
+A value of another kind than its field's is a 422 with the code `shape`: a whole
+number is a JSON number, `4`, not `"4"` or `3.7`. A value the comment holds already
+and an edit sends again is not judged.
+
+**Response (200):** Comment object.
 
 ### Get Comment
 
@@ -921,6 +927,7 @@ user's role (see "Rate Limits" in `INSTALL.md`).
 ```
 POST /api/v1/tokens
 Content-Type: application/json
+X-CSRF-Token: <token>
 
 {"name": "My Frontend", "expires_in_days": 90}
 ```

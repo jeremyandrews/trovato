@@ -323,6 +323,191 @@ fn a_gather_tells_nothing_of_a_limited_field() {
     });
 }
 
+/// A filter of a gather of comments offers each viewer the values of the comments they
+/// may see and no other: none of a comment that waits or is under one that is gone, of
+/// one on an item they may not open, or of a field they are not shown.
+#[test]
+fn a_filter_offers_the_values_of_the_comments_its_viewer_may_see() {
+    run_test(async {
+        let app = shared_app().await;
+        // A limited field with a word in it, beside one that everybody is shown.
+        let s = secret(app).await;
+        app.state
+            .content_types()
+            .add_field_in_category(&s.comments, "place", "Place", "text", None)
+            .await
+            .expect("a field");
+        let hidden_host = host_of(app, &s.host_name, "bg11p10 hidden").await;
+        let mut moderate = COMMENTER.to_vec();
+        moderate.push("administer comments");
+        let moderator = account(app, "bg11p10-mod", &moderate).await.1;
+        let chief = administrator(app).await;
+        let mut made = Vec::new();
+        for (host, place) in [
+            (s.host, "Ameland"),
+            (s.host, "Borkum"),
+            (s.host, "Corvo"),
+            (hidden_host, "Delos"),
+        ] {
+            let uri = format!("/api/v1/item/{host}/comments");
+            let payload = json!({ "body": "x", "fields": { "place": place } });
+            let answer = send_json(app, &s.outsider.1, "POST", &uri, &payload).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+            made.push(
+                answer.json()["id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            );
+        }
+        for (sql, id) in [
+            ("UPDATE item SET status = 0 WHERE id = $1", made[1]),
+            (
+                "UPDATE item SET thread = '0999.' || thread WHERE id = $1",
+                made[2],
+            ),
+            ("UPDATE item SET status = 0 WHERE id = $1", hidden_host),
+        ] {
+            sqlx::query(sql).bind(id).execute(&app.db).await.unwrap();
+            app.state.items().invalidate(id);
+        }
+
+        let of = |field: &str| {
+            json!({ "field": format!("fields.{field}"), "operator": "equals", "value": null,
+                    "exposed": true, "widget": { "type": "dynamic_options",
+                                                 "source_field": format!("fields.{field}") } })
+        };
+        let id = gather(
+            app,
+            json!({ "base_table": "item", "kinds": ["comment"], "item_type": s.comments,
+                    "fields": [{ "field_name": "id" }], "filters": [of("place"), of("mood")] }),
+        )
+        .await;
+        let places = ["Ameland", "Borkum", "Corvo", "Delos"];
+        for (who, cookies, sees, mood) in [
+            ("a visitor", "", &places[..1], false),
+            ("a reader", &s.reader.1, &places[..1], true),
+            ("who wrote them", &s.outsider.1, &places[..2], false),
+            ("a moderator", &moderator, &places[..2], false),
+            ("an administrator", &chief, &places[..], true),
+            ("a visitor again", "", &places[..1], false),
+        ] {
+            let html = page(app, cookies, &format!("/gather/{id}")).await;
+            let offered = |value: &str| html.contains(&format!("<option value=\"{value}\""));
+            let found: Vec<&str> = places.into_iter().filter(|p| offered(p)).collect();
+            assert_eq!(found, sees, "{who}: {html}");
+            assert_eq!(offered(&s.word), mood, "{who}: {html}");
+        }
+
+        // A comment taken down is not offered from a list made before.
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(made[0])
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(made[0]);
+        let html = page(app, "", &format!("/gather/{id}")).await;
+        assert!(!html.contains("<option value=\"Ameland\""), "{html}");
+    });
+}
+
+/// A copy of a feed is good no more when who is shown a field of it changes: a field of
+/// a comment or of an item is limited to roles, or a role loses it.
+#[test]
+fn a_kept_feed_is_not_good_once_a_field_is_hidden() {
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let types = app.state.content_types();
+        types
+            .add_field(&s.host_name, "place", "Place", "text")
+            .await
+            .expect("a field");
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(s.host)
+            .bind(json!({ "place": "Ameland" }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(s.host);
+        let sessions = trovato_kernel::session::create_session_layer(
+            &trovato_test_utils::env::redis_url(),
+            tower_sessions::cookie::SameSite::Strict,
+            trovato_kernel::session::CookieSecure::Always,
+        )
+        .await
+        .unwrap();
+        let limited = trovato_kernel::content::field_limits::FieldLimits {
+            view: true,
+            edit: false,
+        };
+        for (kind, of, cookies) in [
+            ("comment", &s.comments, s.reader.1.as_str()),
+            ("content", &s.host_name, ""),
+        ] {
+            let name = format!("bg11p10f_{}", suffix());
+            let path = format!("/rss/{name}.xml");
+            let mut definition = json!({ "base_table": "item", "item_type": of });
+            if kind == "comment" {
+                definition["kinds"] = json!([kind]);
+            }
+            let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
+                "query_id": name, "label": "Kept", "plugin": "core", "definition": definition,
+                "display": { "items_per_page": 50, "feed": { "path": path, "title": "Kept" } },
+            }))
+            .unwrap();
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .unwrap();
+            let owned = name.clone();
+            defer_cleanup(move || async move {
+                let _ = app.state.gather().delete_query(&owned).await;
+            });
+            let ask = async |tag: &str| {
+                let request = Request::get(&path)
+                    .header(header::COOKIE, cookies)
+                    .header(header::IF_NONE_MATCH, tag)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let feed = trovato_kernel::routes::feed::build_feed_router(&[query.clone()])
+                    .with_state(app.state.clone())
+                    .layer(sessions.clone());
+                let answer = feed.oneshot(request).await.unwrap();
+                let tag = answer.headers()[header::ETAG].to_str().unwrap().to_string();
+                (answer.status(), tag)
+            };
+            let (status, tag) = ask("\"none\"").await;
+            assert_eq!(status, StatusCode::OK, "{kind}");
+            assert_eq!(ask(&tag).await.0, StatusCode::NOT_MODIFIED, "{kind}");
+            if kind == "comment" {
+                sqlx::query(
+                    "DELETE FROM role_permissions WHERE permission = $2 AND role_id IN \
+                     (SELECT role_id FROM user_roles WHERE user_id = $1)",
+                )
+                .bind(s.reader.0)
+                .bind(trovato_kernel::content::field_limits::permission(
+                    "view", of, "mood",
+                ))
+                .execute(&app.db)
+                .await
+                .unwrap();
+                app.state.permissions().invalidate_user(s.reader.0);
+            } else {
+                types
+                    .set_field_limits(of, &[("place".to_string(), limited)])
+                    .await
+                    .expect("limit the field");
+            }
+            assert_eq!(ask(&tag).await.0, StatusCode::OK, "{kind}");
+        }
+    });
+}
+
 /// Whatever the comments hold in a field the viewer may not see, a gather gives
 /// them the same rows in the same order, with the same total and the same
 /// values to choose from: the two comments change values, and nothing they read

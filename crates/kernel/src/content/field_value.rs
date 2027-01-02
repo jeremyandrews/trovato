@@ -1011,6 +1011,87 @@ fn type_name(field_type: &FieldType) -> &'static str {
     }
 }
 
+/// The refusals of the values a comment write gives `fields`, those its type adds
+/// (`comment_fields::is_extra`), whose shape is not that of the field's kind: the
+/// shapes the form stores. An item write takes more (`check_one`, and a plugin's
+/// own save anything). A value the write leaves as `previous` holds it is not judged,
+/// one of a list on its own.
+pub fn check_kinds(
+    fields: &Value,
+    definitions: &[FieldDefinition],
+    previous: Option<&Value>,
+) -> Vec<crate::content::field_values::FieldValueError> {
+    definitions
+        .iter()
+        .filter(|field| crate::content::comment_fields::is_extra(field))
+        .filter_map(|field| {
+            let name = &field.field_name;
+            let value = fields.get(name).filter(|v| !v.is_null())?;
+            let stored = previous.and_then(|p| p.get(name));
+            if stored == Some(value) || is_of_kind(field, value, stored) {
+                return None;
+            }
+            Some(crate::content::field_values::FieldValueError::on_field(
+                name,
+                format!(
+                    "{}: a value of this shape is not a {}.",
+                    field.label,
+                    type_name(&field.field_type)
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Whether `value` is a list where `field` stores one and a single value where it does
+/// not, each of the field's kind or as `stored` holds it. A tag list, whose own check
+/// says what is wrong with it, always is.
+fn is_of_kind(field: &FieldDefinition, value: &Value, stored: Option<&Value>) -> bool {
+    if matches!(field.field_type, FieldType::CategoryReference(_)) {
+        return true;
+    }
+    if !crate::content::field_values::stores_a_list(field) {
+        return !value.is_array() && one_is_of_kind(&field.field_type, value);
+    }
+    let held = form_values(stored);
+    value.as_array().is_some_and(|values| {
+        values
+            .iter()
+            .all(|v| held.contains(&v) || one_is_of_kind(&field.field_type, v))
+    })
+}
+
+/// Whether the form could have stored `value`, one value of a field of `field_type`,
+/// bare or in the `{"value": …}` wrapper it keeps ([`reshape`]). The kinds with a check
+/// of their own ([`check_value_shape`], a plugin's) are left to it.
+fn one_is_of_kind(field_type: &FieldType, value: &Value) -> bool {
+    let inner = scalar_of(value);
+    let text = |fits: fn(&str) -> bool| {
+        inner
+            .as_str()
+            .is_some_and(|text| text.trim().is_empty() || fits(text.trim()))
+    };
+    match field_type {
+        FieldType::Integer => inner.is_i64(),
+        FieldType::Float => inner.is_number(),
+        FieldType::Boolean => inner.is_boolean(),
+        FieldType::Text { .. } => inner.is_string(),
+        FieldType::TextLong => {
+            inner.is_string() && value.get("format").is_none_or(Value::is_string)
+        }
+        FieldType::Email => text(|t| t.contains('@')),
+        FieldType::Date => {
+            text(|t| is_iso_date(t) || chrono::DateTime::parse_from_rfc3339(t).is_ok())
+        }
+        FieldType::RecordReference(_) => value
+            .get("target_id")
+            .unwrap_or(inner)
+            .as_str()
+            .is_some_and(|id| id.trim().is_empty() || id.trim().parse::<Uuid>().is_ok()),
+        _ => true,
+    }
+}
+
 /// Check every declared field a JSON write changes: a field whose value is
 /// what `stored` already holds is not checked, so an item a plugin wrote in
 /// some other shape stays saveable. Returns every message at once.

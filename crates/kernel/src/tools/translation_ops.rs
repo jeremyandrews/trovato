@@ -57,7 +57,8 @@ struct TranslationSaveInput {
     /// The language of the words, as a code: `it`. One of the site's, and not the
     /// item's own.
     language: String,
-    /// The translated title.
+    /// The translated title. A profile has none: leave it out.
+    #[serde(default)]
     title: String,
     /// The translated values, by field name. They replace what the language has:
     /// send every field that is to stay. A field that is the same in every
@@ -134,8 +135,16 @@ fn item_translation_save() -> Tool {
                 (None, None) => Request::Unnamed,
             };
             let fields = serde_json::Value::Object(input.fields);
+            let mut title = input.title.trim().to_string();
+            if title.is_empty() {
+                // The one title every profile is stored with.
+                let item = translated_by(&ctx, input.id).await?;
+                if item.kind == crate::content::kind::PROFILE_CODE {
+                    title = item.title;
+                }
+            }
             let save = TranslationSave {
-                title: input.title.trim(),
+                title: &title,
                 fields: &fields,
                 asked,
                 machine_draft: input.machine_draft,
@@ -169,10 +178,14 @@ fn item_translation_save() -> Tool {
             (None, Some(false)) => " as a draft".to_string(),
             (None, None) => String::new(),
         };
+        let named = match input.title.trim() {
+            "" => String::new(),
+            title => format!(": \"{title}\""),
+        };
         Ok(Description {
             summary: format!(
-                "Save the {language} translation of \"{}\"{becomes}: \"{}\".",
-                item.title, input.title
+                "Save the {language} translation of \"{}\"{becomes}{named}.",
+                item.title
             ),
             details: serde_json::json!({
                 "id": input.id, "language": input.language, "title": input.title,
