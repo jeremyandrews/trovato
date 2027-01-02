@@ -187,7 +187,7 @@ const KINDS: &[Kind] = &[
         instead: "A site is served its own gathers and the catalogue's, its own first. Use the \
                   registry (`gather().get_query`, `list_queries`), or `gather::store::served_to` \
                   in a command without one; change one through the gather service.",
-        since: "20270103011530",
+        since: "20270103020042",
         allowed: &[
             (
                 "crates/kernel/src/gather/store.rs",
