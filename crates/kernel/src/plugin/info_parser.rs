@@ -1530,15 +1530,15 @@ version = "0.1.0"
     #[test]
     fn parse_config_tables() {
         let toml = r#"
-name = "redirects"
-description = "Redirects"
+name = "shortlinks"
+description = "Shortlinks"
 version = "1.0.0"
 
 [config]
-tables = ["redirect", "redirect_group"]
+tables = ["shortlink", "shortlink_group"]
 "#;
         let info = PluginInfo::parse_str(toml, Path::new("test.toml")).unwrap();
-        assert_eq!(info.config.tables, vec!["redirect", "redirect_group"]);
+        assert_eq!(info.config.tables, vec!["shortlink", "shortlink_group"]);
 
         let minimal = PluginInfo::parse_str(
             "name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n",

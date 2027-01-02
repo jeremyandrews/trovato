@@ -287,6 +287,8 @@ pub(crate) struct AliasRecord {
 pub(crate) struct RedirectRecord {
     pub id: Uuid,
     pub source: String,
+    /// Empty, or left out, when `target_item_id` names the item instead.
+    #[serde(default)]
     pub destination: String,
     #[serde(default)]
     pub status_code: Option<i16>,
@@ -294,6 +296,18 @@ pub(crate) struct RedirectRecord {
     pub language: Option<String>,
     #[serde(deserialize_with = "timestamp")]
     pub created: i64,
+    /// 0 exact (left out), 1 prefix, 2 pattern (BG15w).
+    #[serde(default)]
+    pub match_kind: i16,
+    /// The order among prefix and pattern redirects; 0 when left out.
+    #[serde(default)]
+    pub weight: i32,
+    /// The item the redirect sends to, at its current alias.
+    #[serde(default)]
+    pub target_item_id: Option<Uuid>,
+    /// 0 made by a person or an import (left out), 1 by an alias change.
+    #[serde(default)]
+    pub origin: i16,
 }
 
 /// An account. The password, if any, only as a hash.
