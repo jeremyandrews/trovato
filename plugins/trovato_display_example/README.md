@@ -13,8 +13,13 @@ with no call into the plugin. The design is section 8 of
 | The `badge` lens layout: a `badge` region beside `body` | `lens_layouts/badge.toml` | `templates/lens/layouts/badge.html` | `static/css/badge.css` |
 | The `card` lens of the plugin's own `display_example_person` type | `lenses/display_example_person.card.toml` | the kernel's `lens/card.html` | |
 
-`src/lib.rs` only declares the `display_example_person` type (`tap_item_info`),
-because a plugin presets lenses only for item types it declares.
+`src/lib.rs` declares the `display_example_person` type (`tap_item_info`),
+because a plugin presets lenses only for item types it declares, and draws the
+one thing here that is code: `Recent people`, a live page builder block
+(`components/recent-people.component.toml`, `tap_component`). Drag it onto a page
+and it lists the people added last, up to date on every visit. Live blocks are
+explained in
+[docs/plugin-development.md](../../docs/plugin-development.md#live-blocks).
 
 ## Trying it
 

@@ -1,8 +1,9 @@
 //! The page builder component file format, `<name>.component.toml`.
 //!
 //! One file declares one component: its type name, label, category, fields,
-//! zones, the CSS classes its variants may add, its template and its
-//! stylesheets. The kernel's standard components and every plugin's use the
+//! zones, the CSS classes its variants may add, its template, its stylesheets
+//! and its scripts. A live component (`live = true`, B651) has no template: its
+//! plugin's `tap_component` draws it on every view. The kernel's standard components and every plugin's use the
 //! same format and the same parser, so there is one path and not two.
 //!
 //! A file is read into `RawComponent` with unknown keys refused, then checked
@@ -61,10 +62,19 @@ pub struct ComponentDefinition {
     pub has_zones: bool,
     /// Every CSS class a variant may add to the component.
     pub classes: Vec<String>,
-    /// The Tera template, resolved on the kernel's template search path.
+    /// The Tera template, resolved on the kernel's template search path;
+    /// empty for a live component, which has none.
     pub template: String,
+    /// Drawn by its plugin's `tap_component` on every view, from no template
+    /// (B651). Left out of the registry's answer when `false`, which is what
+    /// a client that knows nothing of it reads.
+    #[serde(skip_serializing_if = "is_false")]
+    pub live: bool,
     /// Stylesheet URLs the page includes whenever the component renders.
     pub stylesheets: Vec<String>,
+    /// ES module URLs the page attaches whenever the component renders.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
     /// Offered in the editor's component picker.
     pub in_editor: bool,
     /// The component may be the page's one level 1 heading (`headingLevel`
@@ -100,9 +110,13 @@ struct RawComponent {
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
+    live: bool,
+    #[serde(default)]
     stylesheets: Vec<String>,
     #[serde(default)]
-    zones: Vec<String>,
+    scripts: Vec<String>,
+    #[serde(default)]
+    zones: Option<Vec<String>>,
     #[serde(default)]
     classes: Vec<String>,
     #[serde(default = "yes")]
@@ -115,6 +129,11 @@ struct RawComponent {
 
 fn yes() -> bool {
     true
+}
+
+/// For `skip_serializing_if`, which hands a reference.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The field keys only the display layer or plugin settings read.
@@ -163,7 +182,7 @@ fn is_class_name(class: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// A template or stylesheet path: relative, `/` separated, no `..`.
+/// A template, stylesheet or script path: relative, `/` separated, no `..`.
 fn is_relative_asset_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
@@ -337,15 +356,15 @@ pub fn parse_root(text: &str, source: ComponentSource) -> Result<RootDeclaration
 
 /// Parse and check one component file.
 ///
-/// `stylesheet_base` turns a declared stylesheet path into the URL a page
-/// links (for a plugin, `/static/plugins/<name>/`); `stylesheet_exists` says
+/// `asset_base` turns a declared stylesheet or script path into the URL a page
+/// links (for a plugin, `/static/plugins/<name>/`); `asset_exists` says
 /// whether the file is there, so a typo is a load error and not a 404 on
 /// every page that uses the component.
 pub fn parse_component(
     text: &str,
     source: ComponentSource,
-    stylesheet_base: &str,
-    stylesheet_exists: &dyn Fn(&str) -> bool,
+    asset_base: &str,
+    asset_exists: &dyn Fn(&str) -> bool,
 ) -> Result<ComponentDefinition> {
     let raw: RawComponent =
         toml::from_str(text).map_err(|e| parse_error("not a valid component file", &e))?;
@@ -366,7 +385,8 @@ pub fn parse_component(
     if let Some(class) = raw.classes.iter().find(|c| !is_class_name(c)) {
         bail!("component '{type_name}': '{class}' is not a CSS class name");
     }
-    for zone in &raw.zones {
+    let zones = raw.zones.as_deref().unwrap_or_default();
+    for zone in zones {
         if zone.is_empty()
             || !zone
                 .chars()
@@ -378,7 +398,32 @@ pub fn parse_component(
         }
     }
 
+    if raw.live {
+        if raw.template.is_some() {
+            bail!(
+                "component '{type_name}' has live = true and a template: its plugin's \
+                 tap_component draws a live component, so remove the template"
+            );
+        }
+        if raw.zones.is_some() {
+            bail!(
+                "component '{type_name}' has live = true and zones: a live component holds \
+                 no other components, so remove the zones"
+            );
+        }
+        if raw.page_heading {
+            bail!(
+                "component '{type_name}' has live = true and page_heading = true: what a live \
+                 component draws holds no page heading, so remove page_heading"
+            );
+        }
+        if source == ComponentSource::Kernel {
+            bail!("component '{type_name}' has live = true, which only a plugin's component may");
+        }
+    }
+
     let template = match raw.template {
+        None if raw.live => String::new(),
         Some(t) => {
             if !is_relative_asset_path(&t) {
                 bail!("component '{type_name}': template '{t}' must be a relative path");
@@ -388,18 +433,25 @@ pub fn parse_component(
         None => format!("pb/{}.html", to_kebab_case(&type_name)),
     };
 
-    let mut stylesheets = Vec::with_capacity(raw.stylesheets.len());
-    for sheet in raw.stylesheets {
-        if !is_relative_asset_path(&sheet) || !sheet.ends_with(".css") {
-            bail!(
-                "component '{type_name}': stylesheet '{sheet}' must be a relative path to a .css file"
-            );
-        }
-        if !stylesheet_exists(&sheet) {
-            bail!("component '{type_name}': stylesheet '{sheet}' does not exist");
-        }
-        stylesheets.push(format!("{stylesheet_base}{sheet}"));
-    }
+    let assets = |what: &str, extension: &str, declared: Vec<String>| -> Result<Vec<String>> {
+        declared
+            .into_iter()
+            .map(|file| {
+                if !is_relative_asset_path(&file) || !file.ends_with(extension) {
+                    bail!(
+                        "component '{type_name}': {what} '{file}' must be a relative path to a \
+                         {extension} file"
+                    );
+                }
+                if !asset_exists(&file) {
+                    bail!("component '{type_name}': {what} '{file}' does not exist");
+                }
+                Ok(format!("{asset_base}{file}"))
+            })
+            .collect()
+    };
+    let stylesheets = assets("stylesheet", ".css", raw.stylesheets)?;
+    let scripts = assets("script", ".js", raw.scripts)?;
 
     let fields = check_fields(raw.fields, &raw.classes, 0, Surface::PageBuilder)
         .with_context(|| format!("component '{type_name}'"))?;
@@ -411,11 +463,13 @@ pub fn parse_component(
         category: raw.category,
         description: raw.description,
         fields,
-        has_zones: !raw.zones.is_empty(),
-        zone_names: raw.zones,
+        has_zones: !zones.is_empty(),
+        zone_names: zones.to_vec(),
         classes: raw.classes,
         template,
+        live: raw.live,
         stylesheets,
+        scripts,
         in_editor: raw.in_editor,
         page_heading: raw.page_heading,
         source,

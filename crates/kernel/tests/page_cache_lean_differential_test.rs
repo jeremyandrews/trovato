@@ -430,6 +430,8 @@ struct RespSpec {
     tags: u8,
     many_tags: bool,
     map: bool,
+    /// The page holds a live page builder block (B651).
+    live: bool,
 }
 
 fn resp_spec() -> impl Strategy<Value = RespSpec> {
@@ -454,6 +456,7 @@ fn resp_spec() -> impl Strategy<Value = RespSpec> {
             any::<u8>(),
             prop::bool::weighted(0.01),
             prop::bool::weighted(0.1),
+            prop::bool::weighted(0.05),
         ),
     )
         .prop_map(
@@ -469,7 +472,7 @@ fn resp_spec() -> impl Strategy<Value = RespSpec> {
                     if_sets_cookie,
                     vary,
                 ),
-                (sandboxed, size_known, size, wide_pad, utf8, tags, many_tags, map),
+                (sandboxed, size_known, size, wide_pad, utf8, tags, many_tags, map, live),
             )| RespSpec {
                 status,
                 content_type,
@@ -488,6 +491,7 @@ fn resp_spec() -> impl Strategy<Value = RespSpec> {
                 tags,
                 many_tags,
                 map,
+                live,
             },
         )
 }
@@ -578,7 +582,7 @@ impl RespSpec {
         if self.if_sets_cookie {
             ext.insert(CacheControlIfSetsCookie("private, no-store"));
         }
-        mark_response(&mut response, self.sandboxed, self.map);
+        mark_response(&mut response, self.sandboxed, self.map, self.live);
         response
     }
 
@@ -602,6 +606,7 @@ impl RespSpec {
             "body_utf8": self.utf8,
             "tags": self.tags(),
             "map": self.map,
+            "live": self.live,
         })
     }
 }
