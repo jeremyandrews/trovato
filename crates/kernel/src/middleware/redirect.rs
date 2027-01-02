@@ -29,7 +29,7 @@ use axum::{
 };
 
 use crate::middleware::language::ResolvedLanguage;
-use crate::services::redirect::validate_redirect_destination;
+use crate::services::redirect::{sends_to_itself, validate_redirect_destination};
 use crate::state::AppState;
 
 /// System paths `check_redirect` never redirects, whether asked for directly
@@ -152,6 +152,87 @@ fn status_of(code: i16) -> StatusCode {
     }
 }
 
+/// Where a stored redirect sends a request.
+enum Location<'a> {
+    /// The destination stored, or the target item's address now.
+    To(std::borrow::Cow<'a, str>),
+    /// The target item is not one this visitor may view: the site's 404,
+    /// which says nothing of its address (BG15w).
+    NotFound,
+    /// A stored destination that is not safe to send anyone to, or that
+    /// would send the request back to itself; why, for the log.
+    Refused(&'static str),
+}
+
+/// Where `redirect` sends this request, in `language`.
+///
+/// A redirect whose target is an item is resolved here, per request, never
+/// cached: the item's alias may change and its access may differ per visitor.
+/// It answers the item's current alias in `language` (or `/item/{id}` when it
+/// has none) when the visitor may view the item, by the item page's own check
+/// (`ItemService::check_access`), and [`Location::NotFound`] otherwise. Only
+/// such a redirect reads the session; a redirect to a destination runs no
+/// statement here, and borrows its destination.
+async fn location_of<'a>(
+    state: &AppState,
+    session: Option<&tower_sessions::Session>,
+    redirect: &'a crate::services::redirect::Redirect,
+    language: &str,
+) -> Location<'a> {
+    let Some(item_id) = redirect.target_item_id else {
+        return if !validate_redirect_destination(&redirect.destination) {
+            Location::Refused("refusing redirect with unsafe destination")
+        } else if sends_to_itself(&redirect.source, &redirect.destination) {
+            Location::Refused("refusing redirect to its own source")
+        } else {
+            Location::To(std::borrow::Cow::Borrowed(&redirect.destination))
+        };
+    };
+    let viewer = match session {
+        Some(session) => crate::routes::helpers::get_user_context(session, state).await,
+        None => crate::routes::helpers::anonymous_user_context(state).await,
+    };
+    let item = match state.items().load(item_id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return Location::NotFound,
+        Err(e) => {
+            tracing::warn!(item_id = %item_id, error = %e, "a redirect's target item could not be read");
+            return Location::NotFound;
+        }
+    };
+    match state.items().check_access(&item, "view", &viewer).await {
+        Ok(true) => Location::To(std::borrow::Cow::Owned(
+            crate::routes::helpers::item_path_in(state, item_id, language).await,
+        )),
+        Ok(false) => Location::NotFound,
+        Err(e) => {
+            tracing::warn!(item_id = %item_id, error = %e, "a redirect's target item could not be checked");
+            Location::NotFound
+        }
+    }
+}
+
+/// The answer of `redirect`, sent to `location`. A redirect to an item is
+/// decided per request (the item's alias, and whether this visitor may view
+/// it), so its answer tells every cache, a browser's and a shared one, to ask
+/// again before reusing it, whatever its status: a stored 301 would keep
+/// sending to an alias the item no longer has.
+fn answer(redirect: &crate::services::redirect::Redirect, location: &str) -> Response {
+    let mut response = redirect_to(status_of(redirect.status_code), location);
+    if redirect.target_item_id.is_some() {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    response
+}
+
+/// The site's 404, for a redirect to an item the visitor may not view.
+fn not_found() -> Response {
+    crate::error::AppError::with_status(StatusCode::NOT_FOUND, "Item not found").into_response()
+}
+
 /// Middleware to check for URL redirects.
 ///
 /// Runs before path alias resolution. If the incoming path matches
@@ -188,13 +269,24 @@ pub async fn check_redirect(
         if !skips_redirects(&old_path)
             && !is_language_prefixed_account_route(&old_path, &state.known_languages())
             && let Some(cache) = state.redirect_cache()
-            && let Ok(Some(redirect)) = cache.find(state.db(), &old_path, language).await
-            && validate_redirect_destination(&redirect.destination)
+            && let Ok(Some(redirect)) = cache
+                .find(
+                    state.db(),
+                    crate::services::redirect::without_trailing_slash(&old_path),
+                    language,
+                )
+                .await
         {
-            return redirect_to(
-                status_of(redirect.status_code),
-                &with_query(&redirect.destination, rest.as_deref()),
-            );
+            let session = request.extensions().get::<tower_sessions::Session>();
+            match location_of(&state, session, &redirect, language).await {
+                Location::To(location) => {
+                    return answer(&redirect, &with_query(&location, rest.as_deref()));
+                }
+                Location::NotFound => return not_found(),
+                Location::Refused(why) => {
+                    tracing::warn!(source = %redirect.source, destination = %redirect.destination, "{why}");
+                }
+            }
         }
         return redirect_to(
             StatusCode::MOVED_PERMANENTLY,
@@ -249,15 +341,21 @@ pub async fn check_redirect(
     );
 
     // Defense-in-depth: validate destination even though it's checked at write time.
-    // Protects against direct DB manipulation or migration bugs.
-    if !validate_redirect_destination(&redirect.destination) {
-        tracing::warn!(
-            source = %redirect.source,
-            destination = %redirect.destination,
-            "refusing redirect with unsafe destination"
-        );
-        return next.run(request).await;
-    }
+    // Protects against direct DB manipulation or migration bugs. A target
+    // item is resolved here, for this visitor (BG15w).
+    let session = request.extensions().get::<tower_sessions::Session>();
+    let location = match location_of(&state, session, &redirect, language).await {
+        Location::To(location) => location,
+        Location::NotFound => return not_found(),
+        Location::Refused(why) => {
+            tracing::warn!(
+                source = %redirect.source,
+                destination = %redirect.destination,
+                "{why}"
+            );
+            return next.run(request).await;
+        }
+    };
 
     // A path-only redirect's destination gets the request's query appended,
     // unchanged (B160). A redirect whose own source named a query already
@@ -268,10 +366,7 @@ pub async fn check_redirect(
     } else {
         query
     };
-    redirect_to(
-        status_of(redirect.status_code),
-        &with_query(&redirect.destination, forwarded_query),
-    )
+    answer(&redirect, &with_query(&location, forwarded_query))
 }
 
 #[cfg(test)]

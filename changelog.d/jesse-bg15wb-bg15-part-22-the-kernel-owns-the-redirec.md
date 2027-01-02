@@ -1,0 +1,1 @@
+The kernel owns the `redirect` table, and a redirect may send to an item at its current alias (**behavior change**: redirect sources are stored without a trailing slash, existing ones rewritten, and `trovato import` stores redirects on a site without `trovato_redirects`, warning that none is served).
