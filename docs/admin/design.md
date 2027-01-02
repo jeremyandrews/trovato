@@ -208,7 +208,8 @@ preferences so the page renders in the right state with no flash: each
 button posts that one group and whether it is now open
 (`POST /admin/preferences/nav`, `Preferences::toggle_group`, one statement).
 Closing the current page's group lasts until the next page; its state is
-never saved. With
+never saved. A `collapsed` list in stored preferences is ignored, and dropped the
+next time a group is opened or closed by hand. With
 JavaScript off every group is open and the button is not rendered.
 
 Focus on a sidebar link or group button shows the hover surface as well as

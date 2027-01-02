@@ -55,8 +55,10 @@ browser refuses an inline style that reaches a page some other way.
 
 ### Dependency advisories
 
-No advisory is suppressed: the ignore list in `.cargo/audit.toml` is empty, so the
-audit fails on any vulnerable crate in `Cargo.lock`. The plugin runtime is wasmtime
+No advisory is suppressed: the ignore list in `.cargo/audit.toml` is empty, so an
+audit fails on every vulnerable crate its copy of the advisory database knows. A pull
+request reads a pinned copy, which moves daily, and `main` is audited against the live
+database every day. The plugin runtime is wasmtime
 51.0.2. The kernel serves MCP over HTTP at `/mcp` on rmcp 3.10, with an `Origin`
 check of its own against DNS rebinding. A new advisory is answered by upgrading the
 crate, or by a suppression with a reason and a review date;
@@ -169,8 +171,9 @@ These are not 1.0 blockers. A site can be built and run without them.
 ### An approximate vector index
 
 An ivfflat or hnsw index on `item_embeddings` would speed up one thing: the
-`SemanticSimilarity` Gather filter, the only reader of that table, which compares
-vectors exactly. It would not speed up site search, which is Pagefind plus
+`SemanticSimilarity` Gather filter, which compares vectors exactly. Nothing else
+ranks items by the vectors in that table; a `ranked` filter that names
+`trovato_semantic` is the same search under another name. It would not speed up site search, which is Pagefind plus
 PostgreSQL full text plus AI expansion. It is done only when a real site needs it.
 
 ### Production template reloading
@@ -186,9 +189,11 @@ planned: the way back is restoring a backup taken before the upgrade, so take on
 before every upgrade. A down migration could not bring back data that an upgrade
 dropped or rewrote, and a backup does.
 
-A release whose migrations all leave the previous release working can also be rolled
-back without touching the schema, by redeploying the previous image, which runs on
-the newer schema. [UPGRADING.md](UPGRADING.md#rolling-back) says when that is allowed.
+The previous image can be redeployed on the newer schema, without touching it, only
+when both of these hold: every migration of the release leaves the previous release
+working, and the release is not a security release with a rollback floor. An image
+older than that floor does not become ready, whatever the migrations allow.
+[UPGRADING.md](UPGRADING.md#rolling-back) says which case a release is.
 
 ## How the version number moves
 

@@ -619,7 +619,7 @@ user's roles. It is set on a role by an administrator only (the role form, confi
 import, the CLI), and a change that would leave no active holder is refused
 (`models::role::AdminGuard`). On a site's host a network role with it grants
 nothing. It is separate from the permission string `administer site`, which is an
-ordinary permission (BL-33, fixed at `7ef8c15`).
+ordinary permission (BL-33).
 
 **Admin routes still gated on `is_admin`.** This is the list a reviewer should
 have, because `docs/admin-permissions.md` claims at line 160 that exactly two
