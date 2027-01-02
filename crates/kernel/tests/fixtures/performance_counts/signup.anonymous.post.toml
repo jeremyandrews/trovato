@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["signup.anonymous.post".statements."insert:mail_outbox:1ff65cab"]
+["signup.anonymous.post".statements."insert:mail_outbox:d94026d5"]
 count = 1
-sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, subject, text_body, html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts) values ($?) on conflict (tenant_id, dedupe_key) where dedupe_key is not null do nothing returning id"
+sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, subject, text_body, html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts, reply_to) values ($?) on conflict (tenant_id, dedupe_key) where dedupe_key is not null do nothing returning id"
 
 ["signup.anonymous.post".statements."insert:security_audit_log:7b944fcd"]
 count = 1
