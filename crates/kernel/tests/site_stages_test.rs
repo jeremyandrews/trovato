@@ -1562,8 +1562,6 @@ fn configuration_files_carry_each_sites_own_stages() {
             .make("incoming", &[("description", "Of A"), ("is_default", "1")])
             .await;
         b.make("incoming", &[("description", "Of B")]).await;
-        let main = Place::main().await;
-        let mains = main.stages().await;
 
         let files = export(&a).await;
         let read = |dir: &std::path::Path| -> String {
@@ -1606,7 +1604,16 @@ fn configuration_files_carry_each_sites_own_stages() {
                 .contains("Of A")
         );
         assert_eq!(a.stages().await, before);
-        assert_eq!(main.stages().await, mains);
+        // The main site, where other tests make stages meanwhile, got none of them.
+        let on_main: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM category_tag \
+             WHERE category_id = 'stages' AND tenant_id = $1 AND description = 'Of A'",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(on_main, 0);
     });
 }
 
