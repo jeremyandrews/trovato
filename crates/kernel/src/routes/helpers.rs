@@ -285,7 +285,7 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 
 /// Inject site-wide context variables into a Tera context.
 ///
-/// Adds: `site_name`, `site_slogan`, `venue` (when the site sets one), `menus`, `user_authenticated`, `user_name`
+/// Adds: `site_name`, `site_slogan`, `venue` (when the site sets one), `privacy_notice_href` (when it has a notice), `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
 /// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
@@ -445,6 +445,14 @@ async fn inject_site_context_with_sections_boxed(
         "language_prefix",
         &state.languages().prefix(&active_language),
     );
+
+    // Where the site's privacy notice is, from the settings read above:
+    // `base.html` links it in the footer, and the forms that collect
+    // personal data read it back (`services::privacy_notice`).
+    if let Some(href) = crate::services::privacy_notice::href(state, &all_config, &active_language)
+    {
+        context.insert(crate::services::privacy_notice::CONTEXT_KEY, &href);
+    }
 
     // A venue theme's details (`theme::venue`), from the settings read above.
     if let Some(venue) = all_config.get("venue").and_then(|value| {

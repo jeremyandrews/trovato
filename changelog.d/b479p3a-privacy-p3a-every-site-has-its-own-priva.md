@@ -1,0 +1,1 @@
+A site can link its own privacy notice: its owner sets the address on the site's settings page, and the footer of every page, the registration form and the comment forms then link it, while a site with none looks as it did and never shows another's.

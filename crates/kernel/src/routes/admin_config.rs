@@ -18,8 +18,10 @@ use crate::form::{FormElement, ValidationError};
 use crate::gather::page_size;
 use crate::i18n::{UiMessage, data_html};
 use crate::models::SiteConfig;
+use crate::models::site_config::{PRIVACY_NOTICE_KEY, PRIVACY_NOTICE_VERSION_KEY};
 use crate::routes::admin_nav::AdminText;
 use crate::routes::sitemap::{AI_CRAWLERS, ROBOTS_TXT_CUSTOM_KEY};
+use crate::services::privacy_notice;
 use crate::services::site_settings::{self, llms_txt_to_store};
 use crate::state::AppState;
 
@@ -32,6 +34,9 @@ const DEFAULT_ITEMS_PER_PAGE: &str = "10";
 /// The longest accepted `robots_txt_custom`, after line endings are
 /// normalised to `\n`: 8 KiB.
 const ROBOTS_TXT_CUSTOM_MAX_BYTES: usize = 8192;
+
+/// The privacy notice's settings, each a field of the form by its own name.
+const NOTICE_KEYS: [&str; 2] = [PRIVACY_NOTICE_KEY, PRIVACY_NOTICE_VERSION_KEY];
 
 /// The page's address, where the settings form posts.
 pub(super) const PATH: &str = "/admin/config/site";
@@ -55,6 +60,8 @@ struct SiteValues {
     site_mail: String,
     front_page: String,
     llms_txt: String,
+    privacy_notice: String,
+    privacy_notice_version: String,
     items_per_page: String,
     show_all_cap: String,
     registration_mode: String,
@@ -80,6 +87,12 @@ impl SiteValues {
             .chain(AI_CRAWLERS.iter().map(|(_, key)| *key))
             .collect();
         let robots = SiteConfig::get_many(pool, &robots_keys).await?;
+        // An empty field would read as no notice, and saving it would remove one.
+        let notice = SiteConfig::get_many(pool, &NOTICE_KEYS).await?;
+        let notice = |key: &str| {
+            let held = notice.get(key).and_then(|v| v.as_str());
+            held.unwrap_or_default().to_string()
+        };
         Ok(Self {
             site_name: SiteConfig::site_name(pool)
                 .await
@@ -97,6 +110,8 @@ impl SiteValues {
                 .flatten()
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default(),
+            privacy_notice: notice(PRIVACY_NOTICE_KEY),
+            privacy_notice_version: notice(PRIVACY_NOTICE_VERSION_KEY),
             items_per_page: SiteConfig::get(pool, "items_per_page")
                 .await
                 .ok()
@@ -149,6 +164,8 @@ impl SiteValues {
             site_mail: text("site_mail"),
             front_page: text("front_page"),
             llms_txt: text("llms_txt"),
+            privacy_notice: text(PRIVACY_NOTICE_KEY),
+            privacy_notice_version: text(PRIVACY_NOTICE_VERSION_KEY),
             items_per_page: text("items_per_page"),
             show_all_cap: text(page_size::CAP_SETTING),
             registration_mode: text("registration_mode"),
@@ -467,6 +484,15 @@ fn site_form(
                 ),
         )
         .element(
+            "privacy",
+            super::admin_site_settings::notice_fieldset(
+                "A path on this site (for example /privacy) or an address beginning with https://. Every page, the registration form and the comment form link it. On a hosted install it is the main site's alone: each other site sets its own. Leave empty for no link.",
+                &values.privacy_notice,
+                &values.privacy_notice_version,
+            )
+            .weight(1),
+        )
+        .element(
             "llms",
             FormElement::fieldset().title("For language models").weight(1).child(
                 "llms_txt",
@@ -572,7 +598,7 @@ fn site_form(
                 r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
                 text.html("What this changes:", &[]),
                 text.html(
-                    "the site name, slogan, email address, front page, registration rule, notifications and robots.txt, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
+                    "the site name, slogan, email address, front page, privacy notice, registration rule, notifications and robots.txt, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
                     &[]
                 )
             ))
@@ -758,6 +784,19 @@ async fn validate_site(
         ));
     }
 
+    let notice = values.privacy_notice.trim();
+    if !notice.is_empty()
+        && let Some(message) = privacy_notice::problem(state, None, notice).await
+    {
+        errors.push(ValidationError::field(
+            PRIVACY_NOTICE_KEY,
+            message.text(state.locale().map(|l| &**l), &text.lang),
+        ));
+    }
+    if let Some(message) = privacy_notice::version_problem(values.privacy_notice_version.trim()) {
+        errors.push(ValidationError::field(PRIVACY_NOTICE_VERSION_KEY, message));
+    }
+
     let items_per_page = values.items_per_page.trim();
     if !items_per_page.is_empty() {
         match items_per_page.parse::<u32>() {
@@ -893,6 +932,28 @@ async fn site_config_submit(
     if let Err(e) = saved {
         tracing::error!(error = %e, "failed to save llms_txt");
         return render_server_error("Failed to save site settings.");
+    }
+
+    // As with the text above: emptied is none, and a form without the field
+    // leaves what is stored alone.
+    for (key, value) in [
+        (PRIVACY_NOTICE_KEY, values.privacy_notice.trim()),
+        (
+            PRIVACY_NOTICE_VERSION_KEY,
+            values.privacy_notice_version.trim(),
+        ),
+    ] {
+        let saved = if !posted.contains(key) {
+            Ok(())
+        } else if value.is_empty() {
+            SiteConfig::delete(pool, key).await.map(|_| ())
+        } else {
+            SiteConfig::set(pool, key, serde_json::json!(value)).await
+        };
+        if let Err(e) = saved {
+            tracing::error!(error = %e, key, "failed to save the privacy notice");
+            return render_server_error("Failed to save site settings.");
+        }
     }
 
     let ipp = if items_per_page.is_empty() {

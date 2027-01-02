@@ -60,6 +60,7 @@ pub use plugin_config::{ConfigPluginStatus, PluginConfigSet, PluginRow};
 /// - `queue_runner`: whether this deployment runs the resident queue runner.
 /// - `main_menu_seeded`: whether the main site was given its first menu.
 /// - `file_store`: the store this site's servers keep files in.
+/// - `privacy_notice_changed`: when the privacy notice's label last changed here.
 pub const RUNTIME_STATE_KEYS: &[&str] = &[
     "installed",
     crate::update_status::UPDATE_STATUS_KEY,
@@ -67,6 +68,7 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
     "queue_runner",
     crate::services::site_menu::MAIN_SITE_KEY,
     crate::file::FILE_STORE_KEY,
+    crate::models::site_config::PRIVACY_NOTICE_CHANGED_KEY,
 ];
 
 /// `site_config` keys that hold a secret and that no plugin manifest declares. Export writes

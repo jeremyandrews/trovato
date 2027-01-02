@@ -156,6 +156,12 @@
             <label><input type="radio" name="trovato-scheme" value="device"> {{ t(s="Device") }}</label>
         </fieldset>
         {%- endif %}
+        {#- The site's own privacy notice (services::privacy_notice): here,
+            outside the footer block, so a theme that writes its own footer
+            still links it. #}
+        {%- if privacy_notice_href is defined %}
+        <p class="privacy-notice"><a href="{{ privacy_notice_href }}">{{ t(s="Privacy notice") }}</a></p>
+        {%- endif %}
     </footer>
 
     {% endblock %}

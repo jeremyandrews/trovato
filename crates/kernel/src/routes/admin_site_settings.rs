@@ -4,10 +4,10 @@
 //! The address is the network's settings page everywhere else
 //! ([`super::admin_config`], which sends a request on a site's own host
 //! here). This one is for holders of `administer site settings`, which the
-//! seeded `owner` role has, and shows the five settings that are the site's:
-//! name, slogan, email address, front page and `llms.txt` text. Nothing of
-//! the network's settings is on it, and a posted field it does not have is
-//! ignored.
+//! seeded `owner` role has, and shows the settings that are the site's: name,
+//! slogan, email address, front page, privacy notice and `llms.txt` text.
+//! Nothing of the network's settings is on it, and a posted field it does not
+//! have is ignored.
 //!
 //! It saves through the tool `site_settings_save`. Only the fields the owner
 //! changed are sent: the values a form was drawn with wait in its saved
@@ -49,6 +49,11 @@ struct Values {
     site_mail: String,
     front_page: String,
     llms_txt: String,
+    // A form drawn before these fields existed kept no value for them.
+    #[serde(default)]
+    privacy_notice: String,
+    #[serde(default)]
+    privacy_notice_version: String,
 }
 
 impl Values {
@@ -59,6 +64,8 @@ impl Values {
             site_mail: settings.site_mail.value.clone(),
             front_page: settings.front_page.clone(),
             llms_txt: settings.llms_txt.clone(),
+            privacy_notice: settings.privacy_notice.clone(),
+            privacy_notice_version: settings.privacy_notice_version.clone(),
         }
     }
 
@@ -71,6 +78,8 @@ impl Values {
             site_mail: text("site_mail", &shown.site_mail),
             front_page: text("front_page", &shown.front_page),
             llms_txt: text("llms_txt", &shown.llms_txt),
+            privacy_notice: text("privacy_notice", &shown.privacy_notice),
+            privacy_notice_version: text("privacy_notice_version", &shown.privacy_notice_version),
         }
     }
 
@@ -87,6 +96,11 @@ impl Values {
             site_mail: changed(&self.site_mail, &shown.site_mail),
             front_page: changed(&self.front_page, &shown.front_page),
             llms_txt: changed(&self.llms_txt, &shown.llms_txt),
+            privacy_notice: changed(&self.privacy_notice, &shown.privacy_notice),
+            privacy_notice_version: changed(
+                &self.privacy_notice_version,
+                &shown.privacy_notice_version,
+            ),
         }
     }
 }
@@ -163,10 +177,23 @@ fn form(settings: &SiteSettings, values: &Values) -> Form {
                 ),
         )
         .element(
+            "privacy",
+            notice_fieldset(
+                described(
+                    settings.privacy_notice.is_empty(),
+                    "This site has no privacy notice. A site that takes registrations, comments or messages should have one. Write it as a page here and give its path (for example /privacy), or give the address of one elsewhere, beginning with https://. Every page then links it.",
+                    "A path on this site (for example /privacy) or an address beginning with https://. Every page, the registration form and the comment form link it. Leave empty for no link.",
+                ),
+                &values.privacy_notice,
+                &values.privacy_notice_version,
+            )
+            .weight(2),
+        )
+        .element(
             "ai",
             FormElement::fieldset()
                 .title("Text for AI assistants")
-                .weight(2)
+                .weight(3)
                 .child(
                     "llms_txt",
                     FormElement::textarea(8)
@@ -180,6 +207,33 @@ fn form(settings: &SiteSettings, values: &Values) -> Form {
                 ),
         )
         .element("op", FormElement::submit("Save settings").weight(10))
+}
+
+/// The "Privacy" fieldset, on this form and on the network's: where the
+/// site's notice is, as `described`, and the label of its present text.
+pub(super) fn notice_fieldset(described: &'static str, notice: &str, version: &str) -> FormElement {
+    FormElement::fieldset()
+        .title("Privacy")
+        .child(
+            "privacy_notice",
+            FormElement::textfield()
+                .title("Privacy notice")
+                .description(described)
+                .default_value(notice)
+                .placeholder("/privacy")
+                .attribute("spellcheck", "false")
+                .weight(0),
+        )
+        .child(
+            "privacy_notice_version",
+            FormElement::textfield()
+                .title("Label of the notice's text")
+                .description(
+                    "A short name for the text as it is now, such as January 2027. Change it each time you change what the notice says, so the time of the change is kept. At most 64 characters. Visitors do not see it.",
+                )
+                .default_value(version)
+                .weight(1),
+        )
 }
 
 /// Draw the page with `values` in the fields. `shown` is what the next

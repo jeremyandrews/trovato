@@ -1411,6 +1411,9 @@ pub(crate) struct Thread {
 /// `elements/comments.html` existed before this and was rendered by nothing —
 /// the only comment template any route used was the admin one. It is resolved
 /// through the theme engine, so a theme can override it.
+///
+/// `notice` is the line naming the site's privacy notice
+/// ([`crate::services::privacy_notice::form_line`]), which the form shows.
 pub(crate) async fn render_thread(
     state: &AppState,
     session: &Session,
@@ -1419,6 +1422,7 @@ pub(crate) async fn render_thread(
     current_path: &str,
     outcome: Option<&str>,
     place: ThreadPlace<'_>,
+    notice: Option<crate::form::FormElement>,
 ) -> Thread {
     use crate::content::comment_settings::CommentMode;
 
@@ -1565,6 +1569,7 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
+        let form = crate::services::privacy_notice::with_line(form, notice, 98);
         let fields = FieldForm::of_new(state, viewer, &comment_type, None).await;
         let form = fields.add_to(state, session, viewer, form, None).await;
         let saved = fields.state();
@@ -1824,17 +1829,36 @@ async fn render_comment_page(
     status: StatusCode,
     mut context: tera::Context,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
+    comment_page_context(state, session, path, &mut context).await;
+    draw_comment_page(state, status, &context)
+}
+
+/// Fill `context`, which names the page already, in with the site's values.
+async fn comment_page_context(
+    state: &AppState,
+    session: &Session,
+    path: &str,
+    context: &mut tera::Context,
+) {
     // The page's own heading is its <title> too.
     if let Some(title) = context.get("page_title").cloned() {
         context.insert("title", &title);
     }
-    crate::routes::helpers::inject_site_context(state, session, &mut context, path).await;
+    crate::routes::helpers::inject_site_context(state, session, context, path).await;
+}
+
+/// The page [`comment_page_context`] filled `context` in for.
+fn draw_comment_page(
+    state: &AppState,
+    status: StatusCode,
+    context: &tera::Context,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let template = state
         .theme()
         .resolve_template(&["comment-page"])
         .unwrap_or_else(|| "comment-page.html".to_string());
-    match state.theme().tera().render(&template, &context) {
+    match state.theme().tera().render(&template, context) {
         Ok(html) => (status, axum::response::Html(html)).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to render a comment page");
@@ -1924,7 +1948,11 @@ async fn reply_page(
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
     let (posted, fields) = (values.posted, values.fields.take());
+    // Before the form, which says where the site's privacy notice is.
+    comment_page_context(state, session, &path, &mut context).await;
     let form = build_comment_form(item_id, parent_id, values, false, &target.item_path);
+    let notice = crate::services::privacy_notice::form_line(&context);
+    let form = crate::services::privacy_notice::with_line(form, notice, 98);
     let fields = match fields {
         Some(fields) => fields,
         None => FieldForm::of_new(state, &viewer, &comment_type, None).await,
@@ -1940,7 +1968,7 @@ async fn reply_page(
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     };
-    render_comment_page(state, session, &path, status, context).await
+    draw_comment_page(state, status, &context)
 }
 
 async fn reply_to_item(

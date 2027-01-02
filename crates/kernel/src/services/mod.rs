@@ -51,6 +51,7 @@ pub mod operator;
 pub mod pathauto;
 pub mod people;
 pub mod permission_grid;
+pub mod privacy_notice;
 pub mod recovery_builtins;
 pub mod recovery_flow;
 pub mod redirect;

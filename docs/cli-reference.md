@@ -998,7 +998,7 @@ site runs no plugin migrations and resolves no `env:` value.
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a site.
 - A site's own settings are `site_name`, `site_slogan`, `site_mail`,
-  `site_front_page`, `llms_txt`, its theme choice and theme settings, and every `plugin.<plugin>.<key>`
+  `site_front_page`, `llms_txt`, `privacy_notice`, `privacy_notice_version`, its theme choice and theme settings, and every `plugin.<plugin>.<key>`
   variable of a plugin the site runs (enabled on the network and on the
   site). A variable of a plugin the site does not run is skipped with a
   warning naming the plugin; enable the plugin on the site first. A

@@ -1,7 +1,7 @@
 //! A site's own settings as tools (BG146).
 //!
 //! * `site_settings_get`: what the site has and what it inherits.
-//! * `site_settings_save`: change any of the five settings.
+//! * `site_settings_save`: change any of the settings.
 //!
 //! Both take `administer site settings` and act on the site whose own host
 //! the request is on. Neither has an input that names a site, and off a
@@ -70,8 +70,8 @@ fn get() -> Tool {
         SITE_SETTINGS_GET,
         "Read the site's settings",
         "Read this site's own settings: its name, slogan, email address (where replies to the \
-         site's mail go, not the From address), front page path and llms.txt text. The name, \
-         slogan and email address say whether they are inherited from the hosting network, whose \
+         site's mail go, not the From address), front page path, llms.txt text and privacy \
+         notice with its label. The name, slogan and email address say whether they are inherited from the hosting network, whose \
          value the site follows until it is given its own.",
         Effect::Read,
         ADMINISTER_SITE_SETTINGS,
@@ -98,10 +98,11 @@ fn save() -> Tool {
         SITE_SETTINGS_SAVE,
         "Change the site's settings",
         "Change this site's own settings: any of its name, slogan, email address (where replies \
-         to the site's mail go, not the From address), front page path and llms.txt text. A field \
-         left out is left as it is. null gives a name, slogan or email address back to the \
-         hosting network, and clears a front page or llms.txt text. The front page must be a path \
-         that exists on this site. A value equal to the inherited one is not stored. The change \
+         to the site's mail go, not the From address), front page path, llms.txt text, privacy \
+         notice and the label of the notice's text. A field left out is left as it is. null gives \
+         a name, slogan or email address back to the hosting network, and clears any other. The \
+         front page must be a path that exists on this site; the privacy notice one too, or an \
+         https address. A value equal to the inherited one is not stored. The change \
          shows on the site at once and reaches no other site.",
         Effect::Write,
         ADMINISTER_SITE_SETTINGS,

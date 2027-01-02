@@ -2805,6 +2805,11 @@ impl AdminText {
         crate::i18n::ui_text(self.locale.as_deref(), &self.lang, source, args)
     }
 
+    /// `message`'s text in this language, not escaped.
+    pub fn message(&self, message: &crate::i18n::UiMessage) -> String {
+        message.text(self.locale.as_deref(), &self.lang)
+    }
+
     /// `source` translated and escaped, placeholders filled from `args`.
     pub fn html(&self, source: &str, args: &[(&str, &str)]) -> String {
         crate::i18n::ui_html(self.locale.as_deref(), &self.lang, source, args)

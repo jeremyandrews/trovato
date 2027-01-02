@@ -94,6 +94,22 @@ const SEARCH_SETTINGS: &str = "/admin/config/search";
 const RECOVERY: &str = "/admin/recovery";
 const PREFERENCES: &str = "/admin/preferences";
 
+/// The privacy notice's fields, on a hosted site's form and the network's.
+const NOTICE: Setting = setting(
+    SITE,
+    "privacy_notice",
+    "Privacy notice",
+    "",
+    "privacy policy data protection gdpr footer link",
+);
+const NOTICE_LABEL: Setting = setting(
+    SITE,
+    "privacy_notice_version",
+    "Label of the notice's text",
+    "",
+    "privacy policy version date",
+);
+
 /// The fields of a hosted site's own settings form.
 const OWN_SETTINGS: &[Setting] = &[
     setting(SITE, "site_name", "Site name", "", "title name of the site"),
@@ -113,6 +129,8 @@ const OWN_SETTINGS: &[Setting] = &[
         "home page homepage start",
     ),
     setting(SITE, "llms_txt", "llms.txt", "", "ai assistants text"),
+    NOTICE,
+    NOTICE_LABEL,
 ];
 
 /// The setting fields of the settings forms. A test opens each page and
@@ -134,6 +152,8 @@ pub const SETTINGS: &[Setting] = &[
         "",
         "home page homepage start",
     ),
+    NOTICE,
+    NOTICE_LABEL,
     setting(
         SITE,
         "items_per_page",
