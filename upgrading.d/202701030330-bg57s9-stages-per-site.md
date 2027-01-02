@@ -41,16 +41,23 @@ the migration is done, a save of the release before from a form that was opened 
 names a network stage is refused.
 
 **What earlier releases left** goes through as it is. Two pages of a site at one address, one
-on Live and one staged, keep it both, and the stage's review reports the conflict as it does
-today. A menu link under one of another stage stays there, and a publish holds it back until
+on Live and one staged, keep it both. The stage's review does not count that as a conflict, and
+publishing it fails and changes nothing, as in the release before: give one of the two another
+address first. A menu link under one of another stage stays there, and a publish holds it back until
 you give it another parent. A `workflow.editorial` that cannot be read is no workflow, as it is
 for the kernel. A tag that somebody made a stage of by hand on one site becomes the main site's,
 and a copy of a stage that is public while Live is not is internal.
 
-**If it waits:** the first and the last step need every table of content for a moment. Behind a
-long transaction, such as an import or a session somebody left open, they wait and keep no save
-waiting, and the log says every half minute which process holds what. End that process or wait
-for it.
+**If it waits:** the first and the last step need every table of content for a moment, and the
+third the publish records. Each tries for some seconds, keeps saves waiting for two seconds of
+them at most, lets go, and starts again, twenty times in all, which takes two to four minutes. So it gets past
+writers that are always at work and a vacuum, and not past one transaction that lasts longer, such
+as an import or a session somebody left open. The log says at each try which process holds what.
+After the last try `trovato migrate` fails, with nothing of that step done and the steps before it
+kept: end that process or wait for it, and run `trovato migrate` again, which goes on from there.
+
+An index that is being built with `CREATE INDEX CONCURRENTLY` at that moment may be ended by the
+database and left `INVALID`. Drop it and make it again. Trovato makes its own again by itself.
 
 **Going back to the release before** needs no step. It lists the stages of every site
 together on the main site, a site's own under a generated name (`s_` and 32 letters and

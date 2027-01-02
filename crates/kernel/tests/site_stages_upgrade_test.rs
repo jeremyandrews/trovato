@@ -1868,16 +1868,25 @@ async fn filled(pool: &PgPool) -> Filled {
         .await
         .unwrap();
     }
-    sqlx::query(
-        "WITH made AS (INSERT INTO category_tag (id, category_id, label, created, changed, slug, \
-             tenant_id) VALUES ($1, 'stages', 'Of a', 1, 1, 'same', $2) RETURNING id) \
-         INSERT INTO stage_config (tag_id, machine_name) SELECT id, 'of_a' FROM made",
-    )
-    .bind(Uuid::now_v7())
-    .bind(b.tenant)
-    .execute(pool)
-    .await
-    .unwrap();
+    for (tenant, slug, name) in [
+        (b.tenant, "same", "of_a"),
+        // And two with one slug nothing on the main site has.
+        (a.tenant, "by-hand", "by_hand_a"),
+        (b.tenant, "by-hand", "by_hand_b"),
+    ] {
+        sqlx::query(
+            "WITH made AS (INSERT INTO category_tag (id, category_id, label, created, changed, slug, \
+                 tenant_id) VALUES ($1, 'stages', 'Of a', 1, 1, $3, $2) RETURNING id) \
+             INSERT INTO stage_config (tag_id, machine_name) SELECT id, $4 FROM made",
+        )
+        .bind(Uuid::now_v7())
+        .bind(tenant)
+        .bind(slug)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     // Publish records whose parts are no lists, and one that is.
     for odd in [
         json!(null),
@@ -1943,7 +1952,16 @@ async fn side_by_side<const N: usize>(tasks: [tokio::task::JoinHandle<()>; N]) {
     }
     for end in ended {
         if let Err(e) = end {
-            std::panic::resume_unwind(e.into_panic());
+            // Said again here: what a worker thread prints is shown with another test.
+            let why = e.into_panic();
+            let words = why.downcast_ref::<String>().cloned();
+            panic!(
+                "{}",
+                words.unwrap_or_else(|| why
+                    .downcast_ref::<&str>()
+                    .map_or("no message", |w| w)
+                    .to_string())
+            );
         }
     }
 }
@@ -2047,7 +2065,41 @@ async fn gets_through(pool: &PgPool, rows: &Filled, way: Way) {
     );
     assert_eq!(left_behind(pool).await, Vec::<String>::new(), "{way:?}");
 
+    let by_hand: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.machine_name, t.slug FROM stage_config c JOIN category_tag t ON t.id = c.tag_id \
+         WHERE c.machine_name IN ('of_a', 'by_hand_a', 'by_hand_b') AND t.tenant_id = $1 ORDER BY 1",
+    )
+    .bind(MAIN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        by_hand,
+        [
+            ("by_hand_a".to_string(), Some("by-hand".to_string())),
+            ("by_hand_b".to_string(), None),
+            ("of_a".to_string(), None),
+        ],
+        "{way:?}: the first of one slug keeps it"
+    );
+
     // The rules are in force for what is written from now on.
+    let to_another_site = sqlx::query(
+        "UPDATE item SET tenant_id = s.tenant_id, stage_id = s.tag_id FROM site_stage s \
+         WHERE item.id = $1 AND s.tenant_id = $2 AND s.copied_from = item.stage_id",
+    )
+    .bind(old[0].hanging)
+    .bind(a.tenant)
+    .execute(pool)
+    .await
+    .expect_err("a link that changes its site keeps no parent there");
+    assert_eq!(
+        to_another_site
+            .as_database_error()
+            .and_then(|e| e.constraint()),
+        Some("menu_link_parent_stage"),
+        "{way:?}: {to_another_site}"
+    );
     for (was, old) in [main, a, b].into_iter().zip(old) {
         let again = sqlx::query(
             "INSERT INTO url_alias (id, source, alias, language, stage_id, created, tenant_id) \
@@ -2311,12 +2363,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Listen {
     }
 }
 
-/// Behind a long transaction, or a vacuum, the files that take every table wait without
-/// standing in the way of saves, and say what they wait for.
+/// Behind a long transaction, a vacuum or an index being built, the files that take every
+/// table let saves go on, say what they wait for, and start again in a new transaction.
 ///
 /// A save waits only behind a request for its table, so the requests are counted, not the
-/// time: one for all the tables, before the upgrade knows who is in the way, and for a
-/// vacuum one more, for the table it is on alone.
+/// time: none behind a transaction that writes, and for a vacuum one a try, for the table it
+/// is on.
 #[test]
 fn the_upgrade_waits_for_a_long_transaction_and_stalls_no_save() {
     run_test(async {
@@ -2330,14 +2382,15 @@ fn the_upgrade_waits_for_a_long_transaction_and_stalls_no_save() {
                 "site_stages_done",
                 1,
             )),
+            tokio::spawn(an_index_is_built_meanwhile()),
         ])
         .await;
     });
 }
 
 /// The file `waiting` of the upgrade behind a transaction that holds `item_revision` in
-/// `mode`: it asks for all the tables once, and for that one alone `alone` times at most.
-async fn waits_without_asking(mode: &'static str, waiting: &'static str, alone: usize) {
+/// `mode`: it asks for that one `first` times before it says so, and never with others in its hands.
+async fn waits_without_asking(mode: &'static str, waiting: &'static str, first: usize) {
     let db = scratch_db_migrated_before("s9_wait", BEFORE).await;
     let pool = db.pool().clone();
     let a = site(&pool, "a").await;
@@ -2385,7 +2438,7 @@ async fn waits_without_asking(mode: &'static str, waiting: &'static str, alone: 
         }
     };
     // Each request by the moment it began to wait, so one seen twice counts once. Only the
-    // upgrade asks for a table in this mode, and it asks for `item` before this one.
+    // upgrade asks for a table in this mode. Asked for after `item`, every save waits.
     let mut asked = std::collections::BTreeSet::<(bool, String)>::new();
     let watch = async {
         loop {
@@ -2404,8 +2457,8 @@ async fn waits_without_asking(mode: &'static str, waiting: &'static str, alone: 
             asked.extend(now);
             let whole = asked.iter().filter(|(all, _)| *all).count();
             assert!(
-                whole <= 1 && asked.len() - whole <= alone,
-                "{mode}: it asked again, and every save waited behind it: {asked:#?}"
+                whole == 0 && asked.len() <= first,
+                "{mode}: it asked, and every save waited behind it: {asked:#?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2415,6 +2468,169 @@ async fn waits_without_asking(mode: &'static str, waiting: &'static str, alone: 
     })
     .await
     .unwrap_or_else(|_| panic!("{mode}: saves go on, and it says what it waits for"));
+    // The start of another session's transaction is only shown to some roles.
+    assert!(
+        !SAID.lock().unwrap().iter().any(|s| s.contains("since )")),
+        "{mode}: a time it may not read is left out"
+    );
     long.rollback().await.unwrap();
-    moving.await.expect("the upgrade goes on once it ends");
+    moving
+        .await
+        .expect("the next try gets through once it ends");
+}
+
+async fn save_again(conn: &mut sqlx::PgConnection, page: Uuid) {
+    sqlx::query("UPDATE item SET changed = changed + 1 WHERE id = $1")
+        .bind(page)
+        .execute(conn)
+        .await
+        .expect("a save waits its turn at most");
+}
+
+/// An index built concurrently waits for every older transaction to end, and the upgrade for
+/// the index: one of its tries ends, and both get through.
+async fn an_index_is_built_meanwhile() {
+    let db = scratch_db_migrated_before("s9_index", BEFORE).await;
+    let pool = db.pool().clone();
+    let a = site(&pool, "a").await;
+    let (page, _) = item(&pool, &a, LIVE, "page").await;
+    let mut long = pool.begin().await.unwrap();
+    save_again(&mut long, page).await;
+    let building = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            sqlx::query("CREATE INDEX CONCURRENTLY built_meanwhile ON item (title)")
+                .execute(&pool)
+                .await
+        }
+    });
+    let eventually = |what: &'static str, sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !sqlx::query_scalar::<_, bool>(sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    eventually(
+        "the index waits for the change",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE NOT l.granted AND l.locktype = 'virtualxid' \
+             AND l.pid IN (SELECT pid FROM pg_locks WHERE relation = 'item'::regclass \
+                           AND mode = 'ShareUpdateExclusiveLock' \
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())))",
+    )
+    .await;
+    let moving = tokio::spawn({
+        let pool = pool.clone();
+        async move { upgrade(&pool).await }
+    });
+    // It makes its functions first, in the transaction that then waits: the only one that has
+    // written something and holds nothing of `item`.
+    eventually(
+        "the upgrade is in its first file",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.locktype = 'transactionid' AND l.granted AND a.datname = current_database() \
+               AND NOT EXISTS (SELECT 1 FROM pg_locks i WHERE i.pid = l.pid \
+                               AND i.relation = 'item'::regclass))",
+    )
+    .await;
+    long.rollback().await.unwrap();
+    let both = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        building.await.unwrap().expect("the index is built");
+        moving.await.expect("the upgrade gets through");
+    });
+    both.await
+        .expect("the upgrade and the index wait for each other");
+}
+
+/// Writers that overlap never leave the tables alone, and saves of one staged page never leave
+/// it alone: the upgrade gets its turn all the same.
+#[test]
+fn the_upgrade_gets_its_turn_among_steady_writers() {
+    run_test(async {
+        let db = scratch_db_migrated_before("s9_steady", BEFORE).await;
+        let pool = db.pool().clone();
+        let curated = stage(&pool, "curated", "internal", 0).await;
+        let a = site(&pool, "a").await;
+        let mut pages = vec![];
+        for n in 0..4 {
+            pages.push(item(&pool, &a, curated, &format!("page {n}")).await.0);
+        }
+        let (moved, in_its_turn) = (
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        let done =
+            |flag: &std::sync::atomic::AtomicBool| flag.load(std::sync::atomic::Ordering::Relaxed);
+        // Four writers of 0.8 s each, 0.2 s apart, each on its own page, until the first file
+        // is through.
+        let writer = |n: usize| {
+            let (pool, page, in_its_turn) = (pool.clone(), pages[n], &in_its_turn);
+            async move {
+                let pace = std::time::Duration::from_millis(200);
+                tokio::time::sleep(pace * u32::try_from(n).unwrap()).await;
+                while !done(in_its_turn) {
+                    let mut save = pool.begin().await.unwrap();
+                    save_again(&mut save, page).await;
+                    tokio::time::sleep(pace * 4).await;
+                    save.commit().await.expect("no save is given up");
+                }
+            }
+        };
+        // Then one save after another of the first page, each asked for before the last ends.
+        let chain = async {
+            tokio::join!(writer(0), writer(1), writer(2), writer(3));
+            let mut last = pool.begin().await.unwrap();
+            save_again(&mut last, pages[0]).await;
+            while !done(&moved) {
+                let mut next = pool.begin().await.unwrap();
+                let (_, ()) = tokio::join!(
+                    async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        last.commit().await.expect("no save is given up");
+                    },
+                    save_again(&mut next, pages[0])
+                );
+                last = next;
+            }
+            last.commit().await.unwrap();
+        };
+        let upgrade = async {
+            // The writers are at work.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let pool = pool.clone();
+            let moving = tokio::spawn(async move { upgrade(&pool).await });
+            (moving,)
+        };
+        let watch = async {
+            for (sql, flag) in [
+                ("SELECT to_regclass('site_stage') IS NOT NULL", &in_its_turn),
+                (
+                    "SELECT NOT EXISTS (SELECT 1 FROM item i JOIN site_stage s ON s.copied_from = i.stage_id)",
+                    &moved,
+                ),
+            ] {
+                while !sqlx::query_scalar::<_, bool>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let (_, (moving,), ()) = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            tokio::join!(chain, upgrade, watch)
+        })
+        .await
+        .expect("the upgrade gets its turn");
+        moving.await.expect("the upgrade gets through");
+    });
 }

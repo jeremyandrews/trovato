@@ -191,6 +191,7 @@ DROP FUNCTION editorial_stages();
 DROP FUNCTION json_list(JSONB);
 DROP FUNCTION stage_move_waits(INT, TIMESTAMPTZ, TIMESTAMPTZ, TEXT);
 DROP FUNCTION stage_tables_lock(TEXT[], TEXT[]);
-DROP FUNCTION stage_waits_for(TEXT, TIMESTAMPTZ, INT[]);
+DROP FUNCTION stage_tables_ask(TEXT[], TEXT[], TEXT, INT);
+DROP FUNCTION stage_processes(INT[]);
 DROP FUNCTION stage_lock_holders(TEXT[], TEXT[]);
 DROP TABLE stage_version_late;

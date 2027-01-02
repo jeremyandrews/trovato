@@ -53,94 +53,112 @@ RETURNS TABLE (holder TEXT, pid INT, tables TEXT[], vacuum BOOLEAN) LANGUAGE sql
     GROUP BY l.virtualtransaction
 $$;
 
--- Says in the log what the upgrade waits for. What a session does is only shown to a role
--- that may read it: its process id always is.
-CREATE FUNCTION stage_waits_for(p_what TEXT, p_since TIMESTAMPTZ, p_pids INT[]) RETURNS VOID
-LANGUAGE plpgsql AS $$
+-- Names `p_pids` for the log. What a session does is only shown to a role that may read it:
+-- its process id always is.
+CREATE FUNCTION stage_processes(p_pids INT[]) RETURNS TEXT LANGUAGE sql VOLATILE AS $$
+    SELECT COALESCE(string_agg(
+        CASE WHEN p.pid IS NULL THEN 'a prepared transaction'
+             ELSE concat('process ', p.pid,
+                 ' (' || NULLIF(concat_ws(', ', COALESCE(NULLIF(a.application_name, ''), a.backend_type),
+                     'its transaction open since ' || to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS')), '') || ')')
+        END, ', '), 'short transactions, one after another')
+    FROM unnest(p_pids) AS p(pid) LEFT JOIN pg_stat_activity a ON a.pid = p.pid
+$$;
+
+-- Asks once for `p_tables` against writers and `p_alone` against everybody, `p_first` before
+-- the others, and lets go of all when it does not get them.
+--
+-- A save that waits for a table this has, and has one this waits for, is ended by the
+-- database when it has waited for `deadlock_timeout`. So all of it takes half of that at
+-- most. With `p_wait` it waits that long for the first table, with nothing in its hands, and
+-- goes on only when no transaction in the queue behind it holds anything.
+CREATE FUNCTION stage_tables_ask(p_tables TEXT[], p_alone TEXT[], p_first TEXT, p_wait INT DEFAULT NULL)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
 DECLARE
-    who TEXT;
+    half CONSTANT INT := (SELECT LEAST(500, GREATEST(setting::int / 2, 1)) FROM pg_settings
+                          WHERE name = 'deadlock_timeout');
+    before CONSTANT TEXT := current_setting('lock_timeout');
+    began TIMESTAMPTZ := clock_timestamp();
+    t TEXT;
 BEGIN
-    SELECT string_agg(format('process %s%s', p.pid,
-               COALESCE(format(' (%s, its transaction open since %s)',
-                               COALESCE(NULLIF(a.application_name, ''), a.backend_type, 'no name'),
-                               to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS')), '')), ', ')
-      INTO who
-    FROM unnest(p_pids) AS p(pid) LEFT JOIN pg_stat_activity a ON a.pid = p.pid;
-    RAISE WARNING 'the upgrade has waited % s for %, held by %. It goes on as soon as that ends. Nothing is lost by stopping the upgrade and starting it again',
-        round(extract(epoch FROM clock_timestamp() - p_since)), p_what,
-        COALESCE(who, 'short transactions, one after another');
+    FOREACH t IN ARRAY p_first || array_remove(p_tables || p_alone, p_first) LOOP
+        PERFORM set_config('lock_timeout', CASE WHEN t = p_first AND p_wait IS NOT NULL THEN p_wait
+            ELSE GREATEST(half - (extract(epoch FROM clock_timestamp() - began) * 1000)::int, 1) END || 'ms', true);
+        EXECUTE format('LOCK TABLE %s IN %s MODE', t::regclass,
+            CASE WHEN t = ANY (p_alone) THEN 'ACCESS EXCLUSIVE' ELSE 'SHARE ROW EXCLUSIVE' END);
+        IF t = p_first AND p_wait IS NOT NULL THEN
+            began := clock_timestamp();
+            IF EXISTS (SELECT 1 FROM pg_locks w WHERE w.relation = t::regclass AND NOT w.granted
+                         AND w.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND (EXISTS (SELECT 1 FROM pg_locks x WHERE x.granted AND x.locktype = 'transactionid'
+                                        AND x.virtualtransaction = w.virtualtransaction)
+                              OR w.virtualtransaction IN (SELECT holder FROM stage_lock_holders(p_tables, p_alone)))) THEN
+                RAISE EXCEPTION USING ERRCODE = 'lock_not_available';
+            END IF;
+        END IF;
+    END LOOP;
+    PERFORM set_config('lock_timeout', before, true);
+    RETURN TRUE;
+EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+    RETURN FALSE;
 END;
 $$;
 
 -- Takes `p_tables` against writers and `p_alone` against everybody, all together, until the
--- transaction ends. A save that holds one and waits for the next would otherwise wait for
--- this, and this for the save.
+-- transaction ends, or gives up with `lock_not_available` after some seconds. `migrate` then
+-- starts the file again, twenty times in all. It has to be a new transaction: an index built
+-- concurrently waits for every older one to end, and neither would see the other wait.
 --
--- So it asks for all of them for half the time after which the database looks for a
--- deadlock, and lets go of all when it does not get them. That long a save may wait, and
--- it asks again only when every transaction that was in the way has ended: behind a long
--- one it waits without asking, and keeps no save waiting. A vacuum the database started by
--- itself gives way, but only to somebody who waits longer than that: for it, each once, it
--- waits for that one table, with nothing in its hands.
+-- It asks only when every transaction that was in the way at its last look has ended, so
+-- behind a long one it keeps no save waiting. With writers that overlap one is always there.
+-- So after five seconds it asks anyway, for longer than an ordinary transaction takes, and
+-- than a vacuum the database started by itself goes on before it gives way. It does not when
+-- one that writes was there all the time: that one would not end either.
 CREATE FUNCTION stage_tables_lock(p_tables TEXT[], p_alone TEXT[]) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
-    deadlock CONSTANT INT := (SELECT setting::int FROM pg_settings WHERE name = 'deadlock_timeout');
-    before CONSTANT TEXT := current_setting('lock_timeout');
     began CONSTANT TIMESTAMPTZ := clock_timestamp();
-    told TIMESTAMPTZ := began - interval '25 seconds';
-    seen TEXT[] := '{}';
-    asked TEXT[] := '{}';
+    stayed TEXT[];
+    seen TEXT[];
     holders TEXT[];
     pids INT[];
     held TEXT[];
-    v RECORD;
-    t TEXT;
+    first TEXT;
+    may BOOLEAN;
+    what TEXT;
 BEGIN
     LOOP
-        SELECT array_agg(h.holder), array_agg(h.pid) FILTER (WHERE h.holder = ANY (seen))
-          INTO holders, pids FROM stage_lock_holders(p_tables, p_alone) h;
-        IF pids IS NULL THEN
-            BEGIN
-                PERFORM set_config('lock_timeout', LEAST(500, GREATEST(deadlock / 2, 1)) || 'ms', true);
-                FOREACH t IN ARRAY p_tables LOOP
-                    EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', t::regclass);
-                END LOOP;
-                FOREACH t IN ARRAY p_alone LOOP
-                    EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', t::regclass);
-                END LOOP;
-                PERFORM set_config('lock_timeout', before, true);
-                RETURN;
-            EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
-                NULL;
-            END;
-        ELSE
-            FOR v IN SELECT h.holder, h.tables FROM stage_lock_holders(p_tables, p_alone) h
-                     WHERE h.vacuum AND h.holder <> ALL (asked) LOOP
-                asked := asked || v.holder;
-                FOREACH t IN ARRAY v.tables LOOP
-                    BEGIN
-                        PERFORM set_config('lock_timeout', (deadlock + 500) || 'ms', true);
-                        EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', t::regclass);
-                        -- And lets go of it again.
-                        RAISE EXCEPTION USING ERRCODE = 'TS901';
-                    EXCEPTION WHEN lock_not_available OR deadlock_detected OR SQLSTATE 'TS901' THEN
-                        NULL;
-                    END;
-                END LOOP;
-            END LOOP;
+        SELECT COALESCE(array_agg(h.holder), '{}') INTO holders FROM stage_lock_holders(p_tables, p_alone) h;
+        stayed := CASE WHEN seen IS NULL THEN holders
+                       ELSE ARRAY(SELECT unnest(stayed) INTERSECT SELECT unnest(holders)) END;
+        IF NOT holders && COALESCE(seen, holders)
+           AND stage_tables_ask(p_tables, p_alone, p_tables[1]) THEN
+            RETURN;
         END IF;
-        seen := COALESCE(holders, '{}');
-        IF clock_timestamp() - told > interval '30 seconds' THEN
-            SELECT array_agg(DISTINCT x.t ORDER BY x.t) INTO held
-            FROM stage_lock_holders(p_tables, p_alone) h, unnest(h.tables) AS x(t)
-            WHERE h.holder = ANY (seen);
-            PERFORM stage_waits_for('the tables ' || array_to_string(
-                COALESCE(held, p_tables || p_alone), ', '), began, pids);
-            told := clock_timestamp();
-        END IF;
+        seen := holders;
+        EXIT WHEN clock_timestamp() - began > interval '5 seconds';
         PERFORM pg_sleep(0.2);
     END LOOP;
+
+    -- The first table to ask for: one a vacuum is on, else the first somebody holds.
+    SELECT COALESCE((array_agg(x.t ORDER BY h.vacuum DESC, array_position(p_tables || p_alone, x.t)))[1], p_tables[1]),
+           COALESCE(bool_and(h.vacuum) FILTER (WHERE h.holder = ANY (stayed)), TRUE)
+      INTO first, may
+    FROM stage_lock_holders(p_tables, p_alone) h, unnest(h.tables) AS x(t);
+    IF may AND stage_tables_ask(p_tables, p_alone, first,
+           (SELECT LEAST(setting::int + 1000, 5000) FROM pg_settings WHERE name = 'deadlock_timeout')) THEN
+        RETURN;
+    END IF;
+
+    SELECT array_agg(DISTINCT h.pid), array_agg(DISTINCT x.t ORDER BY x.t) INTO pids, held
+    FROM stage_lock_holders(p_tables, p_alone) h, unnest(h.tables) AS x(t)
+    WHERE h.holder = ANY (stayed);
+    what := format('the upgrade waited %s s to lock %s, held by %s',
+        round(extract(epoch FROM clock_timestamp() - began)),
+        array_to_string(COALESCE(held, p_tables || p_alone), ', '), stage_processes(pids));
+    RAISE WARNING '%. Nothing of this file is done. It is tried again until the last try has failed', what;
+    RAISE EXCEPTION '%', what USING ERRCODE = 'lock_not_available',
+        HINT = 'Nothing of this file is done, and what the files before it did stays. End that process or wait for it, and run the upgrade again.';
 END;
 $$;
 
@@ -153,13 +171,17 @@ SELECT stage_tables_lock(
 
 -- A stage was always the network's. One whose row names a site, as a tag somebody made on
 -- that site and gave a stage's settings by hand, is the main site's from now on.
+-- Of several with one slug the first keeps it.
 UPDATE category_tag t SET tenant_id = '0193a5a0-0001-7000-8000-000000000001',
-    slug = CASE WHEN EXISTS (SELECT 1 FROM category_tag o
-                             WHERE o.tenant_id = '0193a5a0-0001-7000-8000-000000000001'
-                               AND o.category_id = t.category_id AND o.slug = t.slug)
-                THEN NULL ELSE t.slug END
-FROM stage_config c
-WHERE c.tag_id = t.id AND t.tenant_id <> '0193a5a0-0001-7000-8000-000000000001';
+    slug = CASE WHEN m.n = 1 AND NOT EXISTS (
+                    SELECT 1 FROM category_tag o
+                    WHERE o.tenant_id = '0193a5a0-0001-7000-8000-000000000001'
+                      AND o.category_id = t.category_id AND o.slug = t.slug)
+                THEN t.slug END
+FROM (SELECT x.id, row_number() OVER (PARTITION BY x.category_id, x.slug ORDER BY x.id) AS n
+      FROM category_tag x JOIN stage_config c ON c.tag_id = x.id
+      WHERE x.tenant_id <> '0193a5a0-0001-7000-8000-000000000001') m
+WHERE m.id = t.id;
 
 -- ---------------------------------------------------------------------------
 -- A site's own stages
@@ -902,7 +924,7 @@ DECLARE
 BEGIN
     above := menu_link_above(NEW.fields);
     IF TG_OP = 'UPDATE' THEN
-        IF above IS NOT DISTINCT FROM menu_link_above(OLD.fields)
+        IF above IS NOT DISTINCT FROM menu_link_above(OLD.fields) AND NEW.tenant_id = OLD.tenant_id
            AND (NEW.stage_id = OLD.stage_id OR stage_became_its_copy(OLD.stage_id, NEW.stage_id)) THEN
             RETURN NULL;
         END IF;
@@ -1092,7 +1114,8 @@ BEGIN
     PERFORM pg_sleep(LEAST(0.05 * 2 ^ LEAST(p_waits - 1, 6), 3));
     IF clock_timestamp() - p_since > interval '5 seconds'
        AND clock_timestamp() - GREATEST(p_told, p_since - interval '30 seconds') > interval '30 seconds' THEN
-        PERFORM stage_waits_for(p_what, p_since,
+        RAISE WARNING 'the upgrade has waited % s for %, held by %. It goes on as soon as that ends. Nothing is lost by stopping the upgrade and starting it again',
+            round(extract(epoch FROM clock_timestamp() - p_since)), p_what, stage_processes(
             (SELECT array_agg(DISTINCT l.pid) FROM pg_locks l
              WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_backend_pid()
                AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
@@ -1135,7 +1158,24 @@ BEGIN
                 BEGIN
                     ids := NULL;
                     moved := 0;
-                    IF step = 'items' THEN
+                    IF waits >= 5 AND step IN ('items', 'changes') THEN
+                        -- Saves of one item that follow each other always hold it: this one
+                        -- waits for its turn, with nothing else in its hands.
+                        PERFORM set_config('lock_timeout', '2s', false);
+                        SELECT array_agg(id) INTO ids FROM (
+                            SELECT o.id FROM item o WHERE (step <> 'items' OR o.stage_id = c.shared) AND o.id = (
+                                SELECT i.id FROM item i
+                                WHERE step = 'items' AND i.stage_id = c.shared AND i.tenant_id = c.site
+                                  AND i.kind NOT IN (7, 8)
+                                UNION ALL
+                                SELECT i.id FROM stage_item_revision p JOIN item i ON i.id = p.item_id
+                                WHERE step = 'changes' AND p.stage_id = c.shared AND i.tenant_id = c.site
+                                LIMIT 1) FOR UPDATE) i;
+                        PERFORM set_config('lock_timeout', '500ms', false);
+                    END IF;
+                    IF ids IS NOT NULL THEN
+                        NULL;
+                    ELSIF step = 'items' THEN
                         SELECT array_agg(id) INTO ids FROM (
                             SELECT id FROM item
                             WHERE stage_id = c.shared AND tenant_id = c.site AND kind NOT IN (7, 8)
