@@ -99,6 +99,7 @@ refuses the call with a documented error rather than truncating it.
 | **Field kinds** | `tap_field_kinds` | - | `Vec<FieldKind>`: the kinds this plugin declares, read once at load |
 | **Field kinds** | `tap_field_validate` | `FieldKindRequest {values: [{field, delta, kind, settings, value}]}`: every value of this plugin's kinds the write changes, once per write | `{"values": [...]}` (normalised, same order) or `{"errors": [{field, delta, part, message}]}` (optional) |
 | **Field kinds** | `tap_field_render` | the same request, once per item render | `{"html": [...]}`, one fragment per value, sanitised by the kernel, at most 64 KiB each (optional) |
+| **Page builder** | `tap_component` | `LiveBlockRequest {path, language, item_id?, user_id, authenticated, blocks: [{key, component, fields, variant_classes}]}`: every live block of this plugin on the page, one call per page view ([Live blocks](plugin-development.md#live-blocks)) | `LiveBlockAnswer {blocks: {<key>: {body, form?}}}`; `body` is sanitised, `form` is built and checked by the kernel |
 | **CRUD** | `tap_item_delete` | the item being deleted | ignored (notification; cannot abort) |
 | **Groups** | `tap_group_relationship` | `{event, kind, group_id, group_type, target_type, target_id, state?, roles?}`: an item or user joined, left, or changed state or individual roles in a group ([groups.md](groups.md)) | ignored (notification) |
 | **Access** | `tap_item_access` | `ItemAccessInput` | `AccessResult` |

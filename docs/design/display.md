@@ -432,7 +432,7 @@ look implements them:
 | A place: a plugin kind with `lat` and `lon` parts, or a Float latitude beside a Float longitude | `open_in_maps`, `map` | A disclosure button (the place name, or a number from the row) opening plain links to the place in Apple Maps and Google Maps (each can be switched off) and optionally OpenStreetMap, each with driving directions from an optional start (`origin_latitude`, `origin_longitude`, `origin_label`); `latitude_field`, `longitude_field` and `label_field` name the fields. B547. `map` draws the places on a movable map whose markers open the same menu, with `height`, `zoom`, `menu` and `numbered` ("Maps", B627). |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |
 | CategoryReference | `category_label`, `category_link`, `category_chip`, `category_trail` | Label, linked label, chip, the hierarchy trail from the root. |
-| Compound, Blocks, PageBuilder | `compound`, `blocks`, `page_builder` | Today's renderers (in `render_item_fields` and `render_page_builder_field`, `crates/kernel/src/routes/helpers.rs:1697`), wrapped as looks with no settings in 1.0. |
+| Compound, Blocks, PageBuilder | `compound`, `blocks`, `page_builder` | Today's renderers (in `render_item_fields` and `draw_page_builder_field`, `crates/kernel/src/routes/helpers.rs`), wrapped as looks with no settings in 1.0. |
 
 **Behaviours.** A look or a lens group that needs script (the image lightbox,
 `tabs` and `accordion` groups, `image_carousel`) names a kernel behaviour, one

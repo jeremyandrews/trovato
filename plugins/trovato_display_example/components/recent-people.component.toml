@@ -1,0 +1,23 @@
+# A live block: the plugin's `tap_component` (src/lib.rs) draws it each time a
+# page holding it is viewed, so it is always up to date and has no template.
+type = "RecentPeople"
+label = "Recent people"
+category = "data"
+description = "The people added or changed last, up to date on every visit."
+live = true
+
+[[fields]]
+name = "heading"
+type = "text"
+label = "Heading"
+max_length = 120
+default = "New faces"
+
+[[fields]]
+name = "count"
+type = "number"
+label = "How many people"
+integer = true
+min = 1
+max = 10
+default = 3

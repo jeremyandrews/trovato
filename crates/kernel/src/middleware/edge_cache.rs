@@ -147,6 +147,49 @@ fn is_valid_header_token(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheControlIfSetsCookie(pub &'static str);
 
+/// A response extension: the page holds a live page builder block (B651), which
+/// a plugin draws anew for every view, so nothing may keep the page. Set by
+/// [`scope_live_page`], and read into [`DecisionInput::live`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LivePage(());
+
+tokio::task_local! {
+    /// Set while a response is drawn: whether its page holds a live block.
+    static LIVE_PAGE: std::sync::atomic::AtomicBool;
+}
+
+/// Run `fut`, a response being drawn, and mark the response [`LivePage`] when
+/// its page held a live block ([`record_live_page`]).
+async fn scope_live_page<F>(fut: F) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    // Boxed for the reason `security_headers::scope_map_page` is.
+    let fut = Box::pin(fut);
+    let (mut response, live) = LIVE_PAGE
+        .scope(std::sync::atomic::AtomicBool::new(false), async {
+            let response = fut.await;
+            let live = LIVE_PAGE.with(|l| l.load(std::sync::atomic::Ordering::Relaxed));
+            (response, live)
+        })
+        .await;
+    if live {
+        mark_live(&mut response);
+    }
+    response
+}
+
+/// Mark a response as one whose page holds a live block.
+pub(crate) fn mark_live(response: &mut Response) {
+    response.extensions_mut().insert(LivePage(()));
+}
+
+/// Record that the page being drawn holds a live block. Outside a drawn
+/// response it does nothing.
+pub(crate) fn record_live_page() {
+    let _ = LIVE_PAGE.try_with(|l| l.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// What [`decide`] decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -178,6 +221,9 @@ pub(crate) struct DecisionInput {
     /// URL (a URL prefix, or the default language on a single-language site).
     pub language_publicly_cacheable: bool,
     pub handler_set_cache_control: bool,
+    /// The page holds a live block ([`LivePage`]): no cache keeps it, whoever
+    /// looks.
+    pub live: bool,
 }
 
 impl DecisionInput {
@@ -192,7 +238,11 @@ impl DecisionInput {
 
     /// The part decidable from the finished response.
     pub(crate) fn response_part(&self) -> bool {
-        self.status_is_200 && self.is_html && !self.sets_cookie && self.language_publicly_cacheable
+        self.status_is_200
+            && self.is_html
+            && !self.sets_cookie
+            && self.language_publicly_cacheable
+            && !self.live
     }
 
     /// The one shareability rule: both parts. The edge headers and the page
@@ -252,6 +302,7 @@ pub(crate) fn decide(input: &DecisionInput) -> Decision {
         || input.has_authorization
         || !input.method_is_get_or_head
         || input.sets_cookie
+        || input.live
     {
         return Decision::PrivateNoStore;
     }
@@ -592,6 +643,8 @@ pub(crate) struct LayerFacts {
     pub plugin_body: bool,
     /// The handler's [`CacheControlIfSetsCookie`], if it set one.
     pub cache_control_if_sets_cookie: Option<&'static str>,
+    /// The page holds a live block ([`LivePage`]).
+    pub live: bool,
 }
 
 /// The first half of the layer, before the page cache stores anything:
@@ -601,7 +654,7 @@ pub(crate) struct LayerFacts {
 /// A plugin's lines become one tightened header, or none when nothing on the
 /// allowlist parses or when the request or response is private (a session
 /// cookie, `Authorization`, a method other than `GET` or `HEAD`, a response
-/// that sets a cookie), which leaves `private, no-store` to [`decide`]. A
+/// that sets a cookie, a page with a live block), which leaves `private, no-store` to [`decide`]. A
 /// plugin header a shared cache may store gains `Vary: Cookie`.
 pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> DecisionInput {
     if headers.contains_key(header::SET_COOKIE)
@@ -615,7 +668,8 @@ pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> De
         let private = facts.has_session_cookie
             || facts.has_authorization
             || !facts.method_is_get_or_head
-            || sets_cookie;
+            || sets_cookie
+            || facts.live;
         // Private: nothing of the plugin's is kept, so nothing is parsed.
         let merged = if private {
             CacheControl::default()
@@ -651,6 +705,7 @@ pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> De
         sets_cookie,
         language_publicly_cacheable: facts.language_publicly_cacheable,
         handler_set_cache_control: headers.contains_key(header::CACHE_CONTROL),
+        live: facts.live,
     }
 }
 
@@ -733,6 +788,7 @@ pub(crate) fn layer_facts(
             .extensions()
             .get::<CacheControlIfSetsCookie>()
             .map(|c| c.0),
+        live: response.extensions().get::<LivePage>().is_some(),
     }
 }
 
@@ -842,7 +898,9 @@ pub async fn set_cache_headers(
     // store below and the security headers outside.
     let mut response = crate::edge_cache::tags::scope(
         collected.clone(),
-        crate::middleware::security_headers::scope_map_page(next.run(request)),
+        scope_live_page(crate::middleware::security_headers::scope_map_page(
+            next.run(request),
+        )),
     )
     .await;
 
@@ -905,7 +963,21 @@ mod tests {
             sets_cookie: false,
             language_publicly_cacheable: true,
             handler_set_cache_control: false,
+            live: false,
         }
+    }
+
+    /// B651: one fact, read by both caches' rule.
+    #[test]
+    fn a_page_with_a_live_block_is_kept_by_no_cache() {
+        let mut input = base();
+        assert!(input.page_cacheable());
+        input.live = true;
+        assert!(!input.could_be_shared() && !input.page_cacheable());
+        assert_eq!(decide(&input), Decision::PrivateNoStore);
+        // With the edge cache off too: a browser keeps it no more than a CDN.
+        input.s_maxage = 0;
+        assert_eq!(decide(&input), Decision::PrivateNoStore);
     }
 
     #[test]

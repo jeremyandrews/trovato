@@ -45,6 +45,8 @@ s-maxage=<EDGE_CACHE_S_MAXAGE>` (plus `Vary: Cookie`, merged with any existing
 - the `Content-Type` is `text/html`;
 - the request carries no session cookie and no `Authorization` header;
 - the response sets no cookie;
+- the page holds no live block (a page builder component a plugin's code
+  draws on every view, B651);
 - the page's language was decided by the URL alone (a language prefix like
   `/fr/...`, or the site's default language when the site has only one
   language), never by the visitor's session or an `Accept-Language` header.
@@ -58,7 +60,8 @@ prefix (`/fr/about`) is, because that address means the same thing to every
 visitor.
 
 Anything that fails one of these, but was a request carrying a session
-cookie or an `Authorization` header, was not `GET`/`HEAD`, or set a cookie,
+cookie or an `Authorization` header, was not `GET`/`HEAD`, set a cookie, or
+holds a live block,
 gets `Cache-Control: private, no-store` instead, whatever
 `EDGE_CACHE_S_MAXAGE` is set to. This half needs no setting: it is on by
 default, because a signed-in page, an API response authenticated by a
@@ -89,7 +92,8 @@ only tightens:
   not a `public`. Every value the plugin gave under any casing of the name is
   read.
 - A request carrying the session cookie or `Authorization`, a method other
-  than `GET` or `HEAD`, or a response that sets a cookie gets exactly
+  than `GET` or `HEAD`, or a response that sets a cookie or holds a live
+  block gets exactly
   `private, no-store`, whatever the plugin said.
 - Otherwise `no-store` beats `private`, which beats `public`: `public, private`
   becomes `private`, and `public` or `s-maxage` beside `no-store` is dropped.
@@ -106,7 +110,8 @@ holds the Rust to the model. Theorems 1 to 5 are about responses whose
 `Cache-Control` no kernel handler set; a kernel handler's header is theorem 6's.
 
 1. Privacy: a session cookie, `Authorization`, a method other than `GET` or
-   `HEAD`, or a response that sets a cookie means `private, no-store`, with no
+   `HEAD`, or a response that sets a cookie or holds a live block means
+   `private, no-store`, with no
    `public`, `s-maxage`, `stale-while-revalidate` or `stale-if-error`.
 2. Only tighten: the output is at least as strict as the plugin's header, and
    no `max-age` or `s-maxage` is larger than the plugin's.

@@ -1498,6 +1498,7 @@ impl ItemService {
         let may_edit = super::page_builder::may_edit_layout(user);
         let registry = self.page_builder_components();
         let mut refused = Vec::new();
+        let mut changed = Vec::new();
         for def in definitions
             .iter()
             .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
@@ -1539,6 +1540,7 @@ impl ItemService {
             for error in errors {
                 refused.push((name.clone(), error));
             }
+            changed.push(name.as_str());
             // A valid page's gather arguments, against the gathers the
             // writer may run and this type's fields.
             if valid && let Some(declared) = self.inner.gather_arguments.get() {
@@ -1554,6 +1556,17 @@ impl ItemService {
                     refused.push((name.clone(), error));
                 }
             }
+        }
+        // One page shows all of them.
+        let pages = definitions
+            .iter()
+            .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
+            .filter_map(|d| {
+                let name = d.field_name.as_str();
+                Some((name, fields.get(name)?, changed.contains(&name)))
+            });
+        if let Some((name, error)) = registry.live_limit_across(pages) {
+            refused.push((name.to_string(), error));
         }
         if refused.is_empty() {
             Ok(())

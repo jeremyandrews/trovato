@@ -38,7 +38,8 @@ def inputFromJson (j : Json) : Except String Input := do
     plugin_body := ← bool "plugin_body"
     cache_control := ← linesFromJson j "cache_control"
     cache_control_if_sets_cookie := swap.map String.toList
-    vary := ← linesFromJson j "vary" }
+    vary := ← linesFromJson j "vary"
+    live := ← bool "live" }
 
 /-- Encode an `Output`. -/
 def outputToJson (o : Output) : Json :=

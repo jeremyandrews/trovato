@@ -90,6 +90,7 @@ pub mod item_media;
 pub mod item_tasks;
 pub(crate) mod linked_accounts;
 pub mod live;
+pub mod live_blocks;
 pub mod lock;
 pub mod mail_preference;
 pub mod mail_webhook;
