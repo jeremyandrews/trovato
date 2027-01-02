@@ -54,8 +54,9 @@ hand.
 ### The pipeline
 
 1. **Build.** When an item page loads, `ItemService::load_for_view` checks
-   access, drops fields the viewer may not see, and dispatches `tap_item_view`
-   to every plugin that exports it. Each plugin's output is collected.
+   access, puts the translation into the page's language over the item, drops
+   fields the viewer may not see, and dispatches `tap_item_view` to every plugin
+   that exports it. Each plugin's output is collected.
 2. **Draw.** `ThemeEngine::render_plugin_output` takes one plugin's output. A
    JSON object with a `#type` is parsed as a render element and drawn through
    `RenderTreeConsumer`. Anything else is returned as the plugin gave it. A tree

@@ -254,10 +254,6 @@ async fn rendered_profile(
             return None;
         }
     };
-    if language != state.default_language() {
-        super::helpers::apply_translation_overlay(state.items(), &mut item, language).await;
-    }
-    // The overlay brings the words of every field there is one of.
     let names: Vec<String> = definitions.iter().map(|f| f.field_name.clone()).collect();
     let allowed = state
         .items()

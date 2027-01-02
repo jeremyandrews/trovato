@@ -774,7 +774,7 @@ See [Live blocks](#live-blocks).
 
 | Tap | Input | Output | Description |
 |-----|-------|--------|-------------|
-| `tap_item_view` | `Item` | `String` of HTML, or a `RenderElement` | Add to an item's page; the kernel draws a returned render tree with the theme |
+| `tap_item_view` | `Item`, in the page's language | `String` of HTML, or a `RenderElement` | Add to an item's page; the kernel draws a returned render tree with the theme |
 | `tap_item_view_alter` | | | Declared in the WIT, not called by the kernel yet |
 | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}` or `{}` | Before a create or update is written: the one tap that can change a write. Returned fields are merged into the item, last plugin wins per field |
 | `tap_item_insert` | the created item | ignored | Notification after the row exists. It cannot refuse the write, and what it returns, an error included, is logged at most and never read |
@@ -1496,9 +1496,13 @@ host::variables_set("my_plugin_setting", "new_value")?;
 
 ### Request Context
 
-The WIT declares a `request-context` interface (get and set a value for the
-rest of one request), but the SDK has no binding for it yet, so a plugin
-cannot call it through `trovato_sdk::host`.
+`host::request_language()` says which language the page is in: see
+[Which Language Is This Page In](#which-language-is-this-page-in). It needs
+`request-context` in `host_interfaces`.
+
+The WIT's `request-context` interface also declares `get` and `set` (a value
+for the rest of one request), but the SDK has no binding for them yet, so a
+plugin cannot call them through `trovato_sdk::host`.
 
 ### Current User
 
@@ -2822,6 +2826,51 @@ in 0.108.0 (B397), for a plugin whose manifest declares `api_version =
 "0.108"` or later. A plugin built for an earlier API keeps working and has
 its titles shown as written: it had no way to mark a title made of the
 site's data.
+
+### Which Language Is This Page In
+
+Your own HTML, a date you format or a query for the visitor's words may have to
+know the language. The kernel has already chosen it, from the address, the
+visitor's session and the browser's languages; never read it back out of the path
+or a header. There are two ways in, and they always agree:
+
+- **`request.language` on your routes**: the code (`Some("it")`) of the language
+  the request is served in.
+- **`host::request_language()` in any tap**, with `request-context` in
+  `host_interfaces`: the `language`, the `prefix` a local link in it starts with
+  (`/it`, or nothing for a language served without one), the site's `default`
+  and its `languages` in the order the site lists them.
+
+```toml
+[capabilities]
+host_interfaces = ["request-context"]
+```
+
+```rust
+#[plugin_tap]
+fn tap_item_view(item: Item) -> String {
+    let page = host::request_language();
+    let label = if page.language == "it" { "Prenota" } else { "Book" };
+    format!(
+        "<a href=\"{}/booking/{}\">{label}: {}</a>",
+        page.prefix,
+        item.id,
+        escape_html(&item.title),
+    )
+}
+```
+
+Both are the page's `<html lang>`. Outside a request (a timer, a queue worker,
+cron) there is no page: `language` is the site's default and `prefix` is empty.
+Addresses under `/api/` are in the default language too.
+
+`tap_item_view` receives the item as its reader sees it: on a page under `/it/`
+an item with an Italian translation arrives with the Italian title and fields,
+without the fields that reader may not see. `item.language` is still the
+language the item was first written in. `host::get_item` and the other item
+calls give the stored item, and `host::list_translations` its translations.
+
+Added in 0.108.0 (B525).
 
 ### Showing a Status Message
 

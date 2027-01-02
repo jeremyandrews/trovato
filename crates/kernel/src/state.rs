@@ -239,7 +239,7 @@ struct AppStateInner {
     /// ([`LanguageSet`]). Replaced whole by [`AppState::reload_languages`]
     /// when the languages page changes anything, so a language added there
     /// is served at once (B161); before, the set was frozen at startup.
-    languages: parking_lot::RwLock<Arc<LanguageSet>>,
+    languages: crate::middleware::language::SharedLanguages,
 
     /// Held through a whole [`AppState::reload_languages`], so two reloads
     /// never interleave: without it a reload that read the table before a
@@ -1934,11 +1934,12 @@ impl AppState {
                 .flatten()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-        let language_set = Arc::new(LanguageSet::new(
+        let languages = Arc::new(parking_lot::RwLock::new(Arc::new(LanguageSet::new(
             known_languages.clone(),
             default_language.clone(),
             prefix_default,
-        ));
+        ))));
+        items.set_languages(languages.clone());
 
         // The kernel-internal security audit stream. Always present: an audit
         // trail that is only sometimes written is not an audit trail.
@@ -2247,7 +2248,7 @@ impl AppState {
                 batch_executor,
                 gather_export,
                 stage,
-                languages: parking_lot::RwLock::new(language_set),
+                languages,
                 languages_reload: tokio::sync::Mutex::new(()),
                 users,
                 roles,

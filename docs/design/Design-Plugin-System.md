@@ -147,7 +147,7 @@ The dispatcher gives each call its own copy. A plugin to plugin call receives a 
 
 Plugins are stage transparent. The kernel decides which stages a read uses, and `get-item`, `query-items` and `query` apply them without the plugin naming one.
 
-The `request-context` keys are namespaced by plugin name, so a plugin reads back only what it set itself during the same request. The `cache-api` keys are namespaced the same way and stored in the shared Redis cache with a five minute default lifetime. Tags are prefixed with the plugin name too.
+The `request-context` keys are namespaced by plugin name, so a plugin reads back only what it set itself during the same request; its `language` call answers the same facts to every plugin. The `cache-api` keys are namespaced the same way and stored in the shared Redis cache with a five minute default lifetime. Tags are prefixed with the plugin name too.
 
 ## Limits on a call
 

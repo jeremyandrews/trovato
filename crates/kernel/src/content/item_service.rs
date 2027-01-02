@@ -225,6 +225,9 @@ pub(super) struct ItemServiceInner {
     /// set (B531). Set once by `AppState`; a service built without it knows no
     /// limit.
     pub(super) content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
+    /// The site's languages ([`ItemService::languages`]). Set once by
+    /// `AppState`; a service built without it shows every item as stored.
+    languages: std::sync::OnceLock<crate::middleware::language::SharedLanguages>,
     /// Whether a path is open to a viewer ([`ItemService::set_path_gate`]).
     path_gate: std::sync::OnceLock<PathGate>,
     /// The file store, which a media item's source reads an image's
@@ -1230,6 +1233,7 @@ impl ItemService {
                 audit: std::sync::OnceLock::new(),
                 field_kinds: std::sync::OnceLock::new(),
                 content_types: std::sync::OnceLock::new(),
+                languages: std::sync::OnceLock::new(),
                 path_gate: std::sync::OnceLock::new(),
                 file_storage: std::sync::OnceLock::new(),
                 theme: std::sync::OnceLock::new(),
@@ -1292,6 +1296,17 @@ impl ItemService {
     /// Read media from `storage` (an image's dimensions). Set once, at startup.
     pub fn set_file_storage(&self, storage: Arc<dyn crate::file::FileStorage>) {
         let _ = self.inner.file_storage.set(storage);
+    }
+
+    /// Share the site's languages with this service. Set once, at startup.
+    pub fn set_languages(&self, languages: crate::middleware::language::SharedLanguages) {
+        let _ = self.inner.languages.set(languages);
+    }
+
+    /// The site's languages as this server last read them; `None` until they
+    /// are set. Plugin host calls read them here too.
+    pub(crate) fn languages(&self) -> Option<Arc<crate::middleware::language::LanguageSet>> {
+        self.inner.languages.get().map(|l| l.read().clone())
     }
 
     /// Ask `gate` whether a path is open to a viewer, as far as the kernel can
@@ -4864,12 +4879,14 @@ impl ItemService {
         .context("failed to load item types and translated fields")
     }
 
-    /// Load an item and invoke tap_item_view for rendering.
+    /// Load an item and invoke tap_item_view for rendering, in the language of
+    /// the request in progress.
     ///
-    /// Enforces item-level access, then **drops the fields this viewer may not
-    /// see** (FR-8 Story 3.6) before the item reaches `tap_item_view` or the SSR
-    /// render tree — so restricted fields never render and are never handed to a
-    /// view-transform plugin.
+    /// Enforces item-level access, puts the translation's words over the item's,
+    /// then **drops the fields this viewer may not see** (FR-8 Story 3.6) before
+    /// the item reaches `tap_item_view` or the SSR render tree — so restricted
+    /// fields never render and are never handed to a view-transform plugin,
+    /// whether the item or only its translation carries them.
     pub async fn load_for_view(
         &self,
         id: Uuid,
@@ -4893,8 +4910,8 @@ impl ItemService {
     }
 
     /// The rest of [`Self::load_for_view_in`] for an item the caller has just
-    /// read: the access check, the field filter and `tap_item_view`. `None`
-    /// when `user` may not see it.
+    /// read: the access check, the translation, the field filter and
+    /// `tap_item_view`. `None` when `user` may not see it.
     pub(crate) async fn view_loaded(
         &self,
         mut item: Item,
@@ -4904,6 +4921,10 @@ impl ItemService {
         if !self.check_access(&item, "view", user).await? {
             return Ok(None); // Return None for access denied (shows as 404)
         }
+
+        // Before the field filter: a translation can hold a field the item does
+        // not, and one this viewer may not see.
+        self.translate_for_request(&mut item).await;
 
         // Field-level access: drop non-accessible fields before render/tap.
         self.filter_item_fields(&mut item, user, "view").await;
@@ -4934,6 +4955,34 @@ impl ItemService {
             .collect();
 
         Ok(Some((item, render_outputs)))
+    }
+
+    /// Put the words of `item`'s translation into the language of the request in
+    /// progress over its own, unless that is the site's default. A translation
+    /// that cannot be read is logged, and the item stays as stored.
+    async fn translate_for_request(&self, item: &mut Item) {
+        let Some(language) = crate::i18n::request_language() else {
+            return;
+        };
+        if self
+            .languages()
+            .is_none_or(|languages| languages.default_language() == language)
+        {
+            return;
+        }
+        match self.load_translation(item.id, &language).await {
+            Ok(Some(translation)) => {
+                let definitions = self.field_definitions(&item.item_type);
+                super::translation::overlay(item, &translation, &definitions);
+            }
+            Ok(None) => {}
+            Err(e) => warn!(
+                item_id = %item.id,
+                language = %language,
+                error = %e,
+                "failed to load item translation, falling back to default"
+            ),
+        }
     }
 
     /// Update an item with tap_item_update invocation.
@@ -10011,6 +10060,11 @@ impl ItemService {
     /// `get_item`, MCP `get_item`, and SSR `view_item` paths route through
     /// (Stories 3.3 / 3.6). One item ⇒ one item-access decision + one per-type
     /// field decision; N+1-free.
+    ///
+    /// The item is the stored one whatever the request's language, unlike
+    /// [`Self::load_for_view`]'s: its callers describe a change to it, or hand
+    /// it to a client that may write it back, and a translation written back
+    /// would replace the original's words.
     pub async fn load_for_view_filtered(
         &self,
         id: Uuid,

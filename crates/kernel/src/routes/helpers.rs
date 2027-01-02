@@ -2143,33 +2143,6 @@ pub async fn available_translations(
     links
 }
 
-/// Apply a translation overlay to an item's title and fields.
-///
-/// If a translation exists for `language`, its words are put over the item's
-/// ([`crate::content::translation::overlay`]). Errors are logged and ignored,
-/// so the caller falls back to the default language.
-pub async fn apply_translation_overlay(
-    items: &crate::content::ItemService,
-    item: &mut crate::models::Item,
-    language: &str,
-) {
-    match items.load_translation(item.id, language).await {
-        Ok(Some(translation)) => {
-            let definitions = items.field_definitions(&item.item_type);
-            crate::content::translation::overlay(item, &translation, &definitions);
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(
-                item_id = %item.id,
-                language = %language,
-                error = %e,
-                "failed to load item translation, falling back to default"
-            );
-        }
-    }
-}
-
 /// The item a page builder field belongs to, as the viewer sees it: what a
 /// gather reference's `{ "from": "item.<field>" }` arguments read. Its fields
 /// are already cut by the item's field access filter, so a field the viewer
