@@ -185,6 +185,8 @@ impl Place {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "publish: {done}");
+        // This server too drops what it holds on its watcher's next turn.
+        common::settle_cache_generations().await;
         serde_json::from_value(done["publish_id"].clone()).expect("a publish record")
     }
 
@@ -202,6 +204,7 @@ impl Place {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "undo: {done}");
+        common::settle_cache_generations().await;
         serde_json::from_value(done["publish_id"].clone()).expect("a publish record")
     }
 

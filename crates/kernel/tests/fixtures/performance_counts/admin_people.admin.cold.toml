@@ -12,9 +12,9 @@ renders = 1
 count = 2
 sql = "select prefs from admin_preference where user_id = $?"
 
-["admin_people.admin.cold".statements."select:category_tag:66719876"]
+["admin_people.admin.cold".statements."select:category_tag:57fab8e0"]
 count = 1
-sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, sc.machine_name, sc.visibility, sc.is_default from category_tag ct join stage_config sc on ct.id = sc.tag_id where ct.category_id = ? order by ct.weight asc, ct.label asc"
+sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, coalesce(s.local_name, sc.machine_name)::text as machine_name, sc.visibility, ct.id = default_stage_of($?) as is_default from category_tag ct join stage_config sc on sc.tag_id = ct.id left join site_stage s on s.tag_id = ct.id where ct.category_id = ? and (ct.tenant_id = $? or ct.id = ?) order by ct.weight asc, ct.label asc"
 
 ["admin_people.admin.cold".statements."select:role_permissions:2e8fbc1c"]
 count = 1

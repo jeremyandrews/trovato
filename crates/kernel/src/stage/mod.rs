@@ -651,37 +651,25 @@ impl StageService {
     /// What every committed publish must do after its commit: drop what the
     /// caches hold of the stage and of Live.
     ///
-    /// On a site that is what saving each of `steps` by itself drops, so that a site's
-    /// publish never empties every site's caches.
+    /// On a site that is what is the site's, so that its publish never empties every
+    /// site's caches; the menus, which no cache holds by site, only when `steps` changed
+    /// what one may show.
     async fn after_publish_commit(&self, source: Uuid, steps: &[plan::PublishStep]) {
         self.cache.invalidate_stage(source).await;
         if let Some(site) = crate::tenant_scope::site_host_tenant() {
-            use crate::edge_cache::tags;
             use plan::PublishStep as Step;
             crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, site);
-            let mut changed = vec![tags::ITEMS.to_string()];
-            let mut addresses = false;
-            for step in steps {
-                match step {
-                    Step::MoveItem { id } | Step::PublishRevision { item: id, .. } => {
-                        changed.push(tags::item_tag(*id));
-                    }
-                    // Its addresses and menu links go with it.
-                    Step::DeleteItem { id } => {
-                        changed.push(tags::item_tag(*id));
-                        addresses = true;
-                    }
-                    Step::DeleteAlias { .. }
-                    | Step::MoveAlias { .. }
-                    | Step::DeleteMenuLink { .. }
-                    | Step::MoveMenuLink { .. }
-                    | Step::PublishConfig { .. }
-                    | Step::PublishCategory { .. } => addresses = true,
-                    Step::DiscardDeletion { .. } => {}
-                }
-            }
-            crate::edge_cache::purge(changed);
-            if addresses {
+            crate::edge_cache::purge_of_site(site);
+            // A menu shows nothing of a publish that only moved items and their versions.
+            let menus = steps.iter().any(|step| {
+                !matches!(
+                    step,
+                    Step::MoveItem { .. }
+                        | Step::PublishRevision { .. }
+                        | Step::DiscardDeletion { .. }
+                )
+            });
+            if menus {
                 crate::menu::invalidate_config_menus();
             }
             return;
