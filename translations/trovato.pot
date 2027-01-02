@@ -4812,6 +4812,10 @@ msgstr ""
 msgid "Keep this person's posts and comments on the site, without their name"
 msgstr ""
 
+#: crates/kernel/src/routes/auth.rs:254
+msgid "Keeps you signed in on this device for 24 hours after your last visit, using a cookie, even if you close the browser."
+msgstr ""
+
 #: crates/kernel/src/routes/admin_ai_provider.rs:284
 msgid "Kept encrypted, and never shown again after you save. Leave it blank for a provider that needs no key."
 msgstr ""

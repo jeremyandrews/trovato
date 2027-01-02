@@ -68,7 +68,9 @@ pub const SESSION_LOGIN_NOTICE: &str = "login_notice";
 /// Session key for storing the active stage.
 pub const SESSION_ACTIVE_STAGE: &str = "active_stage";
 
-/// Session key for remember_me flag.
+/// Session key for the "Remember me" box of the sign in form: whether the
+/// browser keeps the session cookie after it is closed
+/// (`session::end_cookie_with_browser`).
 pub const SESSION_REMEMBER_ME: &str = "remember_me";
 
 /// Login request body.
@@ -247,7 +249,13 @@ pub fn build_login_form(destination: Option<&str>) -> crate::form::Form {
         )
         .element(
             "remember_me",
-            FormElement::checkbox().title("Remember me").weight(2),
+            FormElement::checkbox()
+                .title("Remember me")
+                .description(
+                    "Keeps you signed in on this device for 24 hours after your last visit, \
+                     using a cookie, even if you close the browser.",
+                )
+                .weight(2),
         )
         .element(
             "forgot",
