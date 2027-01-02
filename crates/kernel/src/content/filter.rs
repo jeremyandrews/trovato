@@ -848,6 +848,12 @@ pub enum Policy {
 /// purpose); see [`Policy::Spread`].
 pub const SPREAD_SLOT_MARK: char = '\u{E000}';
 
+/// The character that marks where the kernel's drawn markup (a referenced
+/// listing, an item drawn as a card) goes in a page builder component while
+/// it is cleaned; see [`crate::content::page_builder`]. [`Policy::PageBuilder`]
+/// drops an attribute holding it, so it survives cleaning only as text.
+pub const PAGE_BUILDER_SLOT_MARK: char = '\u{E001}';
+
 impl Policy {
     fn builder(self) -> &'static ammonia::Builder<'static> {
         match self {
@@ -949,9 +955,16 @@ static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
         // Every `id` is prefixed (a component cannot avoid it), and whatever
         // names one is too, so a control and its panel, or a link and its
-        // heading, still match after cleaning.
+        // heading, still match after cleaning. An attribute holding
+        // [`PAGE_BUILDER_SLOT_MARK`] is dropped, so a marker a template printed
+        // inside a tag never becomes drawn markup there.
         builder.id_prefix(Some(PAGE_BUILDER_ID_PREFIX));
         builder.attribute_filter(|_element, attribute, value| match attribute {
+            _ if value.contains(PAGE_BUILDER_SLOT_MARK)
+                || attribute.contains(PAGE_BUILDER_SLOT_MARK) =>
+            {
+                None
+            }
             "aria-controls" | "aria-labelledby" | "aria-describedby" => Some(
                 value
                     .split_whitespace()

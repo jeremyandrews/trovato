@@ -29,6 +29,16 @@
 //! assembly, and the allowlist carries no `style` attribute: a component
 //! expresses a variant as a declared class, never as inline CSS. The page
 //! wrapper template is kernel-controlled and trusted.
+//!
+//! The markup the kernel drew for a reference (a gather listing's `html`, an
+//! item's `rendered`) is its own, drawn and cleaned by the display layer, and
+//! is not cleaned again, which would strip the `data-` attributes and
+//! buttons its behaviours need. A template receives a marker in its place
+//! ([`Drawn`]): random for each render, made of a private use character
+//! [`Policy::PageBuilder`](crate::content::Policy::PageBuilder) keeps only as
+//! text. Once the page is assembled, a marker standing as a text node of its
+//! own is replaced with the markup, its ids prefixed `pb-`; any other marker,
+//! one an editor typed included, is removed.
 
 /// Permission to compose page layouts.
 pub const USE_PAGE_BUILDER: &str = "use page builder";
@@ -804,6 +814,7 @@ fn render_page(
         zone_slots,
         heading_claimed: std::cell::Cell::new(false),
         drawn: std::cell::Cell::new(0),
+        slots: Drawn::new(),
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
     let mut stylesheets = vec![STANDARD_STYLESHEET.to_string()];
@@ -812,7 +823,9 @@ fn render_page(
         let html = renderer.render_component(component, 0, &mut stylesheets)?;
         parts.push(html);
     }
-    let rendered = parts.join("\n");
+    // Every component is drawn and cleaned, at every depth: the kernel.s
+    // drawn markup goes where its markers stand.
+    let rendered = renderer.slots.place(&parts.join("\n"));
 
     // Post-render heading hierarchy validation (warnings, not errors)
     let hierarchy_warnings = validate_heading_hierarchy(&rendered);
@@ -867,7 +880,7 @@ pub fn page_root_values(
         }
     }
     let effective = serde_json::Value::Object(effective);
-    let mut out = match normalize_props(fields, &effective, references, None) {
+    let mut out = match normalize_props(fields, &effective, references, None, None) {
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
@@ -945,6 +958,201 @@ fn html_has_h1(html: &str) -> bool {
         .any(|(i, _)| matches!(html.as_bytes().get(i + 3), Some(b'>' | b' ' | b'/' | b'\n')))
 }
 
+/// The markup the kernel drew for one page's references, kept out of the
+/// page builder's cleaning: see the module docs.
+///
+/// A template receives [`Drawn::slot`]'s marker in place of each drawn
+/// value, and [`Drawn::place`] puts the markup back once the page is
+/// assembled and every component cleaned, at whatever depth of zones.
+struct Drawn {
+    /// This render's own token, so no value or template can name a slot.
+    nonce: String,
+    /// The markup of each slot, by number.
+    html: std::cell::RefCell<Vec<String>>,
+}
+
+/// The mark a [`Drawn`] marker begins and ends with.
+const MARK: char = crate::content::PAGE_BUILDER_SLOT_MARK;
+
+/// Elements whose content the serializer writes as raw text: a marker there
+/// is not content of its own, so it is removed.
+const RAW_TEXT: &[&str] = &[
+    "iframe",
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "noscript",
+    "xmp",
+    "noembed",
+    "noframes",
+    "plaintext",
+];
+
+impl Drawn {
+    fn new() -> Self {
+        Self {
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            html: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Keep `html` and return the marker that stands for it.
+    fn slot(&self, html: String) -> String {
+        let mut slots = self.html.borrow_mut();
+        let marker = format!("{MARK}{}-{}{MARK}", self.nonce, slots.len());
+        slots.push(html);
+        marker
+    }
+
+    /// The slot whose marker starts `text`, and the marker's length.
+    fn marker_at(&self, text: &str, slots: usize) -> Option<(usize, usize)> {
+        let rest = text.strip_prefix(MARK)?.strip_prefix(self.nonce.as_str())?;
+        let rest = rest.strip_prefix('-')?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let n: usize = rest[..digits].parse().ok()?;
+        rest[digits..].starts_with(MARK).then_some(())?;
+        let len = text.len() - rest.len() + digits + MARK.len_utf8();
+        (n < slots).then_some((n, len))
+    }
+
+    /// `html`, the assembled and cleaned page, with each marker that stands
+    /// as a text node of its own (whitespace and other such markers beside
+    /// it allowed) replaced by the markup it stands for, and every other
+    /// [`MARK`] removed: one in a text node beside other text, a partial or
+    /// forged one, one in raw text (an `iframe`'s, say). The cleaning drops
+    /// an attribute holding one and every comment, so no marker is left in a
+    /// tag. The ids of each placement are prefixed `pb-`, a second placement
+    /// of the same markup `pb-2-`, and so on, so each keeps ids of its own.
+    ///
+    /// `html` comes from the sanitizer's serializer: text holds no raw `<`,
+    /// and every attribute value is quoted.
+    fn place(&self, html: &str) -> String {
+        if !html.contains(MARK) {
+            return html.to_string();
+        }
+        let slots = self.html.borrow();
+        let mut out =
+            String::with_capacity(html.len() + slots.iter().map(String::len).sum::<usize>());
+        let mut placed: HashMap<&str, usize> = HashMap::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            // Text, up to the next tag.
+            let text_end = rest.find('<').unwrap_or(rest.len());
+            self.text(&rest[..text_end], &slots, &mut placed, &mut out);
+            rest = &rest[text_end..];
+            if rest.is_empty() {
+                break;
+            }
+            // The tag, to its `>` outside quotes.
+            let mut quote: Option<u8> = None;
+            let mut tag_end = rest.len();
+            for (i, b) in rest.bytes().enumerate().skip(1) {
+                match (quote, b) {
+                    (Some(q), _) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(b),
+                    (None, b'>') => {
+                        tag_end = i + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let tag = &rest[..tag_end];
+            out.extend(tag.chars().filter(|c| *c != MARK));
+            rest = &rest[tag_end..];
+            // A raw text element's content, to its end tag: never placed.
+            let name: String = tag[1..]
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if RAW_TEXT.contains(&name.as_str()) && !tag.ends_with("/>") {
+                let close = format!("</{name}");
+                let end = rest
+                    .char_indices()
+                    .find(|(i, _)| {
+                        rest[*i..]
+                            .get(..close.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&close))
+                    })
+                    .map_or(rest.len(), |(i, _)| i);
+                out.extend(rest[..end].chars().filter(|c| *c != MARK));
+                rest = &rest[end..];
+            }
+        }
+        out
+    }
+
+    /// One text node of the page, onto `out`: its markers placed when it
+    /// holds nothing else but whitespace, else every marker removed.
+    fn text<'s>(
+        &self,
+        text: &str,
+        slots: &'s [String],
+        placed: &mut HashMap<&'s str, usize>,
+        out: &mut String,
+    ) {
+        if !text.contains(MARK) {
+            out.push_str(text);
+            return;
+        }
+        // Whitespace and whole markers only: each placed.
+        let mut parts: Vec<Result<usize, &str>> = Vec::new();
+        let mut rest = text;
+        let alone = loop {
+            let ws = rest.len()
+                - rest
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                    .len();
+            if ws > 0 {
+                parts.push(Err(&rest[..ws]));
+                rest = &rest[ws..];
+            }
+            if rest.is_empty() {
+                break true;
+            }
+            match self.marker_at(rest, slots.len()) {
+                Some((n, len)) => {
+                    parts.push(Ok(n));
+                    rest = &rest[len..];
+                }
+                None => break false,
+            }
+        };
+        if alone {
+            for part in parts {
+                match part {
+                    Err(ws) => out.push_str(ws),
+                    Ok(n) => {
+                        let html = slots[n].as_str();
+                        let times = placed.entry(html).or_insert(0);
+                        *times += 1;
+                        let prefix = if *times == 1 {
+                            crate::content::filter::PAGE_BUILDER_ID_PREFIX.to_string()
+                        } else {
+                            format!("{}{times}-", crate::content::filter::PAGE_BUILDER_ID_PREFIX)
+                        };
+                        out.push_str(&crate::content::headings::prefix_ids(html, &prefix));
+                    }
+                }
+            }
+            return;
+        }
+        // Beside other text: every marker, whole or not, is removed.
+        let mut rest = text;
+        while let Some(at) = rest.find(MARK) {
+            out.push_str(&rest[..at]);
+            let skip = self
+                .marker_at(&rest[at..], slots.len())
+                .map_or(MARK.len_utf8(), |(_, len)| len);
+            rest = &rest[at + skip..];
+        }
+        out.push_str(rest);
+    }
+}
+
 /// One page's rendering inputs.
 struct Renderer<'a> {
     tera: &'a tera::Tera,
@@ -960,6 +1168,8 @@ struct Renderer<'a> {
     heading_claimed: std::cell::Cell<bool>,
     /// How many components have been drawn: each one's `component_uid`.
     drawn: std::cell::Cell<usize>,
+    /// The kernel.s drawn markup the components hold, by marker.
+    slots: Drawn,
 }
 
 impl Renderer<'_> {
@@ -1079,6 +1289,7 @@ impl Renderer<'_> {
             &component.props,
             self.references,
             component_lens(&def.fields, &component.props),
+            Some(&self.slots),
         )
         .as_object()
         {
@@ -1198,12 +1409,15 @@ fn is_zone_slot_name(zone: &str) -> bool {
 }
 
 /// The template's view of `props`: each declared field, normalized to its
-/// type, and nothing else. A rich text field adds `<name>_html`.
+/// type, and nothing else. A rich text field adds `<name>_html`. With
+/// `slots`, the markup a reference resolved to (a gather's `html`, an item's
+/// `rendered`) is kept there and the template receives its marker.
 fn normalize_props(
     fields: &[FieldDefinition],
     props: &serde_json::Value,
     references: &ResolvedReferences,
     lens: Option<&str>,
+    slots: Option<&Drawn>,
 ) -> serde_json::Value {
     use serde_json::Value;
     let mut out = serde_json::Map::new();
@@ -1280,13 +1494,15 @@ fn normalize_props(
                     items
                         .iter()
                         .filter(|i| i.is_object())
-                        .map(|i| normalize_props(fields, i, references, lens))
+                        .map(|i| normalize_props(fields, i, references, lens, slots))
                         .collect(),
                 )
             }),
             // An item of another type than the field names is left out,
             // as one the viewer may not see is.
-            FieldKind::Reference { item_type, .. } => {
+            FieldKind::Reference {
+                item_type, target, ..
+            } => {
                 let key = reference_key(&field.kind, value, lens);
                 let resolved = key
                     .as_ref()
@@ -1297,7 +1513,22 @@ fn normalize_props(
                         }
                         None => true,
                     })
-                    .cloned();
+                    .cloned()
+                    .map(|mut resolved| {
+                        // The kernel's drawing, cleaned where it was drawn: the
+                        // template gets a marker, the page the markup.
+                        let drawn = match target {
+                            ReferenceTarget::Gather => "html",
+                            ReferenceTarget::Item => "rendered",
+                        };
+                        if let Some(slots) = slots
+                            && let Some(Value::String(html)) = resolved.get_mut(drawn)
+                            && !html.is_empty()
+                        {
+                            *html = slots.slot(std::mem::take(html));
+                        }
+                        resolved
+                    });
                 // Named, but gone or not for this viewer: a template can
                 // leave out the whole entry rather than draw its fallback.
                 if resolved.is_none() && key.is_some() {
@@ -2629,7 +2860,7 @@ limit = 3
                         .map(ToString::to_string)
                         .collect();
                     runs.push(json!({
-                        "normalised": normalize_props(&def.fields, &props, &references, component_lens(&def.fields, &props)),
+                        "normalised": normalize_props(&def.fields, &props, &references, component_lens(&def.fields, &props), None),
                         "classes": variant_classes(def, &props),
                         "errors": errors,
                     }));
@@ -2902,5 +3133,33 @@ type = "text"
         fixture.2 = ResolvedReferences::default();
         let html = draw(&drawn_page(json!({})), &fixture);
         assert_eq!(html, r#"<div class="pb-drawn"><p>gone</p></div>"#);
+    }
+
+    /// Each render's markers are its own: another render's marker, or one
+    /// with a slot number past the last, is not one of them.
+    #[test]
+    fn a_marker_names_only_a_slot_of_its_own_render() {
+        let (one, two) = (Drawn::new(), Drawn::new());
+        let marker = one.slot("<b>one</b>".into());
+        let theirs = two.slot("<b>two</b>".into());
+        assert_ne!(marker, theirs);
+        assert_eq!(one.place(&format!("<p>{marker}</p>")), "<p><b>one</b></p>");
+        assert_eq!(
+            one.place(&format!("<p>{theirs}</p>")),
+            format!("<p>{}</p>", theirs.replace(MARK, ""))
+        );
+        let past = marker.replace("-0\u{E001}", "-1\u{E001}");
+        assert_eq!(
+            one.place(&format!("<p>{past}</p>")),
+            format!("<p>{}</p>", past.replace(MARK, ""))
+        );
+        // Placed twice, the markup keeps ids of its own each time.
+        let ids = Drawn::new();
+        let list = ids.slot(r##"<ol id="rows"><li><a href="#rows">x</a></li></ol>"##.into());
+        assert_eq!(
+            ids.place(&format!("<div>{list}</div>\n<div> {list} </div>")),
+            r##"<div><ol id="pb-rows"><li><a href="#pb-rows">x</a></li></ol></div>
+<div> <ol id="pb-2-rows"><li><a href="#pb-2-rows">x</a></li></ol> </div>"##
+        );
     }
 }

@@ -3848,10 +3848,24 @@ field's `lens`, else `summary`. Every item reference of a page is loaded in
 one statement, checked for the viewer in one batch, its address read in one
 query and drawn in one batch whatever lenses they use, so the page's statements
 do not grow with its references. The page links the stylesheets and modules
-the lenses need. `rendered` is markup the plan produced and the
-component is sanitised again after it is drawn: print it with
-`{{ ref.rendered | safe }}` and a `{# SAFE: … #}` comment. A template that
-reads only `id`, `title`, `type` and `url` renders as before.
+the lenses need. A template that reads only `id`, `title`, `type` and `url`
+renders as before.
+
+**Drawn markup.** An item reference's `rendered` and a gather reference's
+`html` are markup the kernel drew and cleaned already, with the `data-`
+attributes and buttons a map, a gallery or a carousel needs, which the page
+builder's own cleaning would remove. So the template receives a marker in
+their place, random for each render, and once every component is drawn and
+cleaned the kernel puts the markup where the marker stands. Print it as the
+whole content of an element, with whitespace around it if you like:
+`<div class="my-listing">{{ ref.html | safe }}</div>`, with a
+`{# SAFE: … #}` comment. A marker printed anywhere else (in an attribute,
+in a comment, beside other text, inside an `iframe`, cut by a filter) is
+removed and draws nothing; one an editor types is removed too. The markup
+keeps its own ids with the `pb-` prefix; the same reference drawn twice on a
+page gets `pb-2-` the second time, and so on, with the links and
+`aria-controls` inside it following. Nothing else a template writes is kept
+out of the cleaning.
 
 **Gather arguments.** A gather reference may give its gather arguments: the
 names its filters and its relationships' conditions read as a URL argument

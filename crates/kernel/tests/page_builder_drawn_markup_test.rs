@@ -687,15 +687,18 @@ fn what_an_editor_types_never_reaches_the_page_as_markup() {
         let page = poisoned_page(&gather);
         let rendered = trovato_kernel::routes::helpers::render_page_builder_field(
             &app().state,
-            &UserContext::anonymous(),
+            &UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]),
             &page,
             trovato_kernel::routes::helpers::PageItem::default(),
         )
         .await
         .expect("the page renders");
         let html = rendered.html;
+        // What an editor typed may show as text; none of it is markup.
+        let in_a_tag =
+            |attribute: &str| regex::Regex::new(&format!(r"<[A-Za-z][^<>]*\s{attribute}")).unwrap();
         assert!(!html.contains("<script"), "{html}");
-        assert!(!html.contains("onclick"), "{html}");
+        assert!(!in_a_tag("onclick").is_match(&html), "{html}");
         assert!(!html.contains("alert('bg194')</script>"), "{html}");
         assert!(!html.contains(MARK), "no marker reaches the page: {html}");
         assert!(!html.contains('\u{E000}'), "{html}");
@@ -706,11 +709,15 @@ fn what_an_editor_types_never_reaches_the_page_as_markup() {
             "the listing is drawn at the top and in a zone: {html}"
         );
         assert_eq!(
-            html.matches("data-behaviour=\"map\"").count(),
+            in_a_tag("data-behaviour=\"map\"").find_iter(&html).count(),
             grids,
             "{html}"
         );
-        assert_eq!(html.matches("data-lat=").count(), grids, "{html}");
+        assert_eq!(
+            in_a_tag("data-lat=").find_iter(&html).count(),
+            grids,
+            "{html}"
+        );
     });
 }
 
