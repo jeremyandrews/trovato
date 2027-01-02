@@ -29,7 +29,10 @@ pub use super::sitemap_items::{
     SITEMAP_CHECK_CHUNK, SITEMAP_CHUNK, sitemap_item_rows, sitemap_item_rows_in_chunks,
 };
 #[doc(hidden)]
-pub use super::{sitemap_index::index_xml, sitemap_items::chunk_xml, sitemap_pages::pages_xml};
+pub use super::{
+    sitemap_index::index_xml, sitemap_items::ChunkStart, sitemap_items::chunk_xml,
+    sitemap_items::plain_statements, sitemap_pages::pages_xml,
+};
 
 use crate::routes::routing::get;
 use axum::Router;

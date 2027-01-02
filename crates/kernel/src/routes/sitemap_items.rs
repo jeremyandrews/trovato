@@ -203,6 +203,21 @@ fn chunk_sql(
     query.to_string(PostgresQueryBuilder)
 }
 
+/// The walk and one chunk's read of a site that leaves no type out, as a request
+/// runs them: what `content_listing_plan_test` explains.
+#[doc(hidden)]
+pub fn plain_statements(
+    start: Option<&ChunkStart>,
+    next: Option<&ChunkStart>,
+    size: usize,
+) -> (String, String) {
+    let every_type = Exclusions::default();
+    (
+        boundary_sql(&every_type, size),
+        chunk_sql(&every_type, None, start, next, size),
+    )
+}
+
 /// The cache entry of the boundary list for chunks of `size`.
 fn boundary_key(exclusions: &Exclusions, size: usize) -> String {
     crate::cache::CacheLayer::tenant_stage_key(
