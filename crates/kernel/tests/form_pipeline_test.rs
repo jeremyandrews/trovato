@@ -3056,9 +3056,10 @@ fn b83c_a_gathers_exposed_filters_are_a_get_pipeline_form() {
             .expect("register gather");
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = 'b83c_exposed_probe'")
-                .execute(&pool)
-                .await;
+            let _ =
+                sqlx::query("DELETE FROM site_gather_query WHERE query_id = 'b83c_exposed_probe'")
+                    .execute(&pool)
+                    .await;
         });
 
         let (_, html) = visit(

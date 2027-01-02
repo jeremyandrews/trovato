@@ -336,8 +336,8 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
     for name in &theirs {
         assert!(own.contains_key(name), "{name} is not in the site's export");
     }
-    // Beside them only what a new site is given: its copy of the main site's type,
-    // with the lens and the search weight of it.
+    // Beside them only what a new site is given: its copy of the main site's gather
+    // and of its type, with the lens and the search weight of it.
     let given: Vec<String> = marked(&own, "main")
         .iter()
         .map(|file| match file.strip_prefix("search_field_config.") {
@@ -348,13 +348,14 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
     assert_eq!(
         given,
         [
+            "gather_query.w2_main.yml",
             "item_type.w2_main.yml",
             "lens.w2_main.card.yml",
             "search_field_config"
         ]
     );
 
-    // What the other site then makes of that weight and that lens stays its own: the
+    // What the other site then makes of that gather, weight and lens stays its own: the
     // main site's export is as before, and that set, loaded again without a site,
     // changes nothing there.
     let edited: BTreeMap<String, Vec<u8>> = own
@@ -363,7 +364,8 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
         .map(|(file, bytes)| {
             let text = String::from_utf8_lossy(bytes)
                 .replace("weight: A", "weight: D")
-                .replace("field: field_note", "field: field_topic");
+                .replace("field: field_note", "field: field_topic")
+                .replace("label: of main", "label: its own");
             assert_ne!(text.as_bytes(), &bytes[..], "{file} is edited");
             (file.clone(), text.into_bytes())
         })
@@ -423,12 +425,8 @@ async fn an_export_without_a_site_is_the_main_sites_and_loads_into_an_empty_inst
 #[tokio::test(flavor = "multi_thread")]
 async fn a_single_site_exports_everything_and_says_nothing_of_others() {
     let (install, names) = main_with_content("w2_one").await;
-    // A gather and a redirect the network made for every site are the main site's
-    // to export.
-    for sql in [
-        "UPDATE gather_query SET tenant_id = NULL WHERE query_id = 'w2_main'",
-        "UPDATE redirect SET tenant_id = NULL WHERE source = '/old-w2_main'",
-    ] {
+    // A redirect the network made for every site is the main site's to export.
+    for sql in ["UPDATE redirect SET tenant_id = NULL WHERE source = '/old-w2_main'"] {
         let done = sqlx::query(sql).execute(install.pool()).await;
         if let Err(e) = done {
             assert!(e.to_string().contains("null value"), "{sql}: {e}");

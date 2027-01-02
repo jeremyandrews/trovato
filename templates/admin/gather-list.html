@@ -32,14 +32,14 @@
                 {% for query in queries %}
                 {% if query.query_id is matching("^[a-z0-9_-]+$") %}{% set key = query.query_id %}{% else %}{% set key = "pos." ~ loop.index %}{% endif %}
                 <tr>
-                    <th scope="row"><a id="row-{{ key }}" href="/admin/gather/{{ query.query_id }}/edit">{{ query.label }}</a></th>
+                    <th scope="row"><a id="row-{{ key }}" href="/admin/gather/{{ query.query_id }}/edit">{{ query.label }}</a>{% if query.query_id in changed %} <span class="badge">{{ t(s="Changed on this site") }}</span>{% endif %}</th>
                     <td><code>{{ query.query_id }}</code></td>
                     <td>{{ query.definition.base_table }}</td>
                     <td>{{ query.plugin }}</td>
                     <td class="operations">
                         {{ list::row_action(href="/admin/gather/" ~ query.query_id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
                         {{ list::row_button(form=clone_form_id, formaction="/admin/gather/" ~ query.query_id ~ "/clone", text=t(s="Clone", ctx="row action"), id="act-clone-" ~ key, row_id="row-" ~ key) }}
-                        {{ list::delete_link(href="/admin/gather/" ~ query.query_id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}
+                        {% if query.query_id in own %}{{ list::delete_link(href="/admin/gather/" ~ query.query_id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}{% elif query.query_id in changed %}{{ list::row_action(href="/admin/gather/" ~ query.query_id ~ "/restore", text=t(s="Put back", ctx="row action"), id="act-restore-" ~ key, row_id="row-" ~ key) }}{% endif %}
                     </td>
                 </tr>
                 {% endfor %}

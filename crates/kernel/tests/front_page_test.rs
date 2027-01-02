@@ -232,7 +232,7 @@ async fn paged_gather(app: &TestApp, marker: &str, permission: Option<&str>) -> 
     let pool = app.db.clone();
     let id = query_id.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+        let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
             .bind(&id)
             .execute(&pool)
             .await;

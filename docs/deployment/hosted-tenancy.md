@@ -63,18 +63,15 @@ address, and its sitemap lists only its own items under its own aliases.
 See "Site addresses" below. A gather saved on a site's host (at
 `/admin/gather`, or through the API) is that site's own: its routes, its
 feed and its `/gather/{id}` page serve on that site only, and another site
-can neither see, overwrite nor delete it. A gather saved on `NETWORK_HOST`,
-from the CLI or by a plugin is shared, as every gather was before: it serves
-on every site, each listing its own content. Gather routes, feeds, plugin
-API routes and owned vocabulary routes are rebuilt when a gather is saved
+can neither see, overwrite nor delete it. A gather saved on `NETWORK_HOST`
+or by an import without `--site` is the main site's own in the same way. What
+the kernel and the plugins ship serves on every site, each listing its own
+content, until the site changes it ("A site's gathers", below). Gather
+routes, feeds, plugin API routes and owned vocabulary routes are rebuilt when a gather is saved
 or deleted on any server, so a new route or feed serves without a restart:
 at once on the server that saved it, within one cache poll (250 ms) on the
 others, and within one gather reload (`CACHE_TTL_GATHER_QUERIES`) for a row
-written straight to the table. A server still running the previous release
-does not know which site owns a gather and serves every gather on every site
-(each listing its own content): during a rolling deploy, or after rolling
-back, do not save gathers on a site's host until every server runs this
-release, or keep `host` mode off until then.
+written straight to the table.
 
 Part 6 makes search per site. A search on a site (the `/search` page, the
 JSON search at `/api/v1/search`, the search the AI chat and the search tool
@@ -132,8 +129,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Field access cache | per site, keyed `(site, decision key)` |
 | Category and tag list caches | per site, keyed `(site, category)` |
 | Gather alias and distinct value caches | per site, keyed `(site, key)` |
-| Gather definitions cache | network wide, holding each site's own gathers beside the shared ones; a site's own is served only on it (part 5) |
-| Gather routes, feeds, plugin API and owned vocabulary routes (`routes::live`) | one router for the shared gathers, and one per site that owns gathers; rebuilt on a gather change (part 5) |
+| Gather definitions | the shipped ones once and each site's own, all in memory; a change on a site replaces that site's |
+| Gather routes, feeds, plugin API and owned vocabulary routes (`routes::live`) | one router of the shipped gathers, and one per site that has gathers of its own; rebuilt on a gather change (part 5) |
 | Redirect cache, navigation menu cache | per site (part 3) |
 | User cache, locale strings | network wide (accounts and translations are the network's) |
 | Content type registry, text formats | the network's types and formats, plus each site's own on its host |
@@ -142,7 +139,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every site |
 | Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's), plus each site's own request and write budget (`rate:site:<site>`, `rate:site_writes:<site>`) |
 | Redirect cache, exact alias cache | one cap each for the install, of which a site holds at most a fifth; the network host and a single site may use all of it |
-| Gather routers | one per site that owns gathers; a save rebuilds that site's router only |
+| Gather routers | one per site that has gathers of its own; a save rebuilds that site's router only |
 | Search settings | network wide (the network's settings apply to every site) |
 | AI query expansion cache | per site, keyed `(query, site name, slogan, site)` on a site (part 6) |
 | Search results, totals and pagers (`search::SearchService`) | per site (part 6) |
@@ -283,9 +280,8 @@ What to do with a site on the report:
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated
-user` roles hold that no site role may, the network's text formats, shared
-gathers and workflow stages (every site reads
-them), the network's group types, search settings, languages and
+user` roles hold that no site role may, the network's text formats and
+workflow stages (every site reads them), the network's group types, search settings, languages and
 translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
 makes every site self contained so it can move to another install; until
@@ -341,10 +337,12 @@ its plugins read their own settings (a field access plugin's field rules,
 say). Enable the site's plugins before the import, or their variables are
 skipped too, each with a warning naming the plugin. Every other setting
 (registration, cron, AI and the rest) stays the network's and is skipped
-with a warning. A file whose id the network holds, or whose key
-is a machine name another site holds (a gather, a tile), stops
-the import with nothing written. A category is the site's own whatever other sites
-have, but for `stages`, which is skipped with a warning when the file changes it.
+with a warning. A file whose id the network holds stops
+the import with nothing written. A category, a gather and a tile's machine name are
+the site's own whatever other sites have, but for the category `stages`, which is
+skipped with a warning when the file changes it. A gather with a feed path another
+gather of the site has stops the import, naming both. A route is not compared: two
+gathers of a site with one route are both stored, and one of them answers there.
 A tag file whose slug another tag of the site's category has stops the import too,
 naming the file and the slug, and `--dry-run` says so.
 
@@ -426,10 +424,9 @@ plugin is disabled again. The script refuses a checkout that is not at the SHA
 it pins (`PINNED_REV`), or whose config or static files have changed, and a site of the same
 name that the owner given does not own.
 
-Config files that rewrite a definition the network owns cannot be loaded, since
-a site import refuses the whole directory over them. An item type of the
-network's name is left out, and the site inherits the network's; a gather is
-loaded under a name of the site's own. What a standalone site gets from its
+The config files left out or renamed some definitions when the network's could not
+be changed on a site: an item type of the network's name is left out, and a gather is
+loaded under a name of the site's own. A site may now have its own of both. What a standalone site gets from its
 installer or a plugin's migration, and so has no config file for (its name and
 slogan, an alias), is in `config/` beside the script.
 `deploy/hosted/sites/trovato-rs/STATUS.md` lists, row by row, what the site
@@ -715,7 +712,8 @@ label, or its machine name when another role of the site has that label, or
 its machine name and a number when that is taken too.
 
 It also gets its own copy of each item type the main site wrote (below, "A
-site's item types") and of the categories `tags`, `topics` and `stages` (below,
+site's item types"), of each gather marked "Copy to new sites" there (below, "A
+site's gathers") and of the categories `tags`, `topics` and `stages` (below,
 "A site's categories").
 
 A site created before a role existed, or before this release, does not get
@@ -730,7 +728,7 @@ The first prints the permissions the copy holds; run again, it says nothing
 changed and leaves the site's role as it is. With `--replace` the site's role
 of that name is given the network role's permissions as they are now, and the
 command prints what it added and what it took away. The kinds are `role`,
-`item_type` and `category`; any other kind, an unknown site or an unknown name is refused
+`item_type`, `category` and `gather`; any other kind, an unknown site or an unknown name is refused
 and nothing changes. Each copy records what it came from and a hash of
 what it held, so a later release can tell a copy from what the site wrote.
 
@@ -1003,20 +1001,58 @@ one on every site that has it, and each is the site's alone.
 - **Deleting a site** takes its categories along. It is refused, as before, while
   the site has an item, and a tag is one.
 
-Search field weights and display settings (lenses) are still kept by the type's
-name for the whole install and changed on the main site.
+### A site's gathers
 
-## A site's own text formats, gathers and group types
+Every site has its own gathers, the lists its pages, feeds and tiles show. It starts
+with the ones the kernel and its plugins ship and a copy of each gather the main site
+marked "Copy to new sites".
 
-Every site inherits the network's text formats, shared gathers and group types.
+- **An owner changes any of them.** The `owner` role holds `administer site gathers`
+  and uses `/admin/gather` on the site's host. The first change to a shipped gather
+  gives the site a copy of its own, marked "Changed on this site" in the list. No other
+  site sees the change, and what the main site changes reaches no other site.
+- **The site's copy replaces the shipped gather whole** on that site: its page, its
+  addresses, its feeds, the tiles that name it and its API answers. An address the copy
+  does not have stops answering there.
+- **A changed gather can be put back.** Its edit page and the list offer **Put back as
+  shipped**. When another gather of the site has taken one of its addresses, the page
+  names that gather and changes nothing: give it another address first. A gather the site
+  made itself is deleted instead. A shipped one cannot be deleted: change it, or turn its
+  plugin off.
+- **A plugin's update** changes the shipped gather, so it does not reach a site that
+  changed it. Put the gather back to get the plugin's own. A plugin turned off on a site
+  hides its gathers there, the changed ones too, and they return with it.
+- **Copy to new sites** is a choice on the gather form of the main site. It is on for a
+  new gather, and off for a shipped one the main site changes, which a new site then
+  starts with as shipped. A gather of the main site reaches no site that exists. Give it
+  to one:
+
+  ```sh
+  trovato site adopt-template jibnotes gather newest_recipes
+  trovato site adopt-template jibnotes gather newest_recipes --replace
+  ```
+
+  The first changes nothing when the site has one of that id. The second makes the site's
+  as the main site's is now. Either stops and names the other gather when another gather
+  of the site has one of its addresses.
+- Two sites may have a gather of one id, and each may have any address.
+- A gather with `"network_wide": true` lists every site's rows, answers on the main site
+  alone and is copied to no site.
+- `trovato config export --site` writes the gathers the site has of its own, and
+  `trovato config import --site` gives it what the files say, a changed shipped gather
+  too.
+
+## A site's own text formats and group types
+
+Every site inherits the network's text formats and group types.
 A site may also own some of its own, which only that site sees and uses:
 
-- The `owner` role holds `administer site gathers`, `administer site text
+- The `owner` role holds `administer site text
   formats` and `administer site group types`. With them the owner uses
-  `/admin/gather`, `/admin/config/formats` and,
+  `/admin/config/formats` and,
   where the `trovato_groups` plugin runs, `/admin/structure/group-types` on
   the site's host to add and edit the site's own definitions. A network
-  gather, format or group type shows as not found there and is never
+  format or group type shows as not found there and is never
   edited from a site: it is changed on the main site with `administer site`
   (formats: `administer text formats`, group types: `administer group
   types`). A group type the site adds gets the site's own item type.
@@ -1030,9 +1066,6 @@ A site may also own some of its own, which only that site sees and uses:
   --permission "use <format>"`.
 - Deleting a site deletes its own types, formats and gathers with it.
 - A single site install is unchanged.
-
-Not yet per site: two sites owning a gather with one machine name, the display
-lens settings of a type, and an import record for types.
 
 ## Plugins per site
 

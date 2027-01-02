@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
@@ -23,7 +22,8 @@ use crate::content::translation::{
 use crate::content::translation_drafts::Asked;
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
-use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
+use crate::gather::store;
+use crate::gather::types::GatherQuery;
 use crate::models::menu_link_store::{self, Checks, follows_page, links};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::Tile;
@@ -406,13 +406,6 @@ impl DirectConfigStorage {
     pub fn with_plugins(mut self, plugins: PluginConfigSet) -> Self {
         self.plugins = Some(Arc::new(plugins));
         self
-    }
-
-    /// The site a gather this storage writes for the first time belongs to:
-    /// the `--site` site, `None` (shared) otherwise. A stored gather keeps
-    /// its owner. Config import checks feed paths by the same owner.
-    pub fn new_gather_owner() -> Option<Uuid> {
-        crate::tenant_scope::site_host_tenant()
     }
 
     /// Whether `entity_type` is a table a plugin on disk declares.
@@ -1198,19 +1191,19 @@ impl DirectConfigStorage {
 
     // ---- GatherQuery helpers ----
 
+    /// The gather `id` as the current site is served it: its own, else the
+    /// catalogue's.
     async fn load_gather_query(&self, id: &str) -> Result<Option<ConfigEntity>> {
-        let row = sqlx::query_as::<_, GatherQueryRow>(
-            "SELECT query_id, label, description, definition, display, plugin, created, changed \
-             FROM gather_query WHERE query_id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to fetch gather query")?;
-
-        row.map(|r| r.into_config_entity()).transpose()
+        let site = crate::tenant_scope::write_tenant();
+        let query = match store::find_own(&self.pool, site, id).await? {
+            Some(own) => Some(own.query),
+            None => store::find_shipped(&self.pool, id).await?,
+        };
+        Ok(query.map(|query| ConfigEntity::GatherQuery(Box::new(query))))
     }
 
+    /// Write `query` as the current site's own, unless the site is served just that
+    /// from the catalogue.
     async fn save_gather_query(&self, query: &GatherQuery) -> Result<()> {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
@@ -1234,85 +1227,42 @@ impl DirectConfigStorage {
             );
         }
 
-        let now = Utc::now().timestamp();
-        let definition_json =
-            serde_json::to_value(&query.definition).context("failed to serialize definition")?;
-        let display_json =
-            serde_json::to_value(&query.display).context("failed to serialize display")?;
-
-        // Under `--site`, a row another site or the network holds is never
-        // updated here or below (the import checks first; this holds against
-        // a concurrent import too). Outside a site each upsert is as it was.
-        let saved = sqlx::query(
-            r#"
-            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (query_id) DO UPDATE SET
-                label = EXCLUDED.label,
-                description = EXCLUDED.description,
-                definition = EXCLUDED.definition,
-                display = EXCLUDED.display,
-                plugin = EXCLUDED.plugin,
-                changed = EXCLUDED.changed
-            WHERE NOT $10 OR gather_query.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
-            "#,
-        )
-        .bind(&query.query_id)
-        .bind(&query.label)
-        .bind(&query.description)
-        .bind(&definition_json)
-        .bind(&display_json)
-        .bind(&query.plugin)
-        .bind(now)
-        .bind(now)
-        // A site's own gather under `--site`; shared (`NULL`) otherwise.
-        .bind(Self::new_gather_owner())
-        .bind(Self::new_gather_owner().is_some())
-        .execute(&self.pool)
-        .await
-        .context("failed to save gather query")?;
-        held_elsewhere(saved, "gather query", &query.query_id)
+        let site = crate::tenant_scope::write_tenant();
+        let mut tx = self.pool.begin().await.context("failed to begin")?;
+        if store::find_own(&mut *tx, site, &query.query_id)
+            .await?
+            .is_none()
+            && store::find_shipped(&mut *tx, &query.query_id)
+                .await?
+                .is_some_and(|shipped| {
+                    store::definition_of(&shipped) == store::definition_of(query)
+                })
+        {
+            return Ok(());
+        }
+        store::save_own_in(&mut tx, site, query, None, true).await?;
+        tx.commit().await.context("failed to save gather query")
     }
 
+    /// Delete the current site's own gather `id`; the catalogue's stays.
     async fn delete_gather_query(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete gather query")?;
-
-        Ok(result.rows_affected() > 0)
+        store::delete_own(&self.pool, crate::tenant_scope::write_tenant(), id).await
     }
 
+    /// The gathers the current site is served, its own in place of the catalogue's.
     async fn list_gather_queries(
         &self,
         filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let rows = if let Some(f) = filter
-            && f.field.as_deref() == Some("plugin")
-            && let Some(ref plugin) = f.value
-        {
-            sqlx::query_as::<_, GatherQueryRow>(
-                "SELECT query_id, label, description, definition, display, plugin, created, changed \
-                 FROM gather_query WHERE plugin = $1 ORDER BY query_id",
-            )
-            .bind(plugin)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list gather queries by plugin")?
-        } else {
-            sqlx::query_as::<_, GatherQueryRow>(
-                "SELECT query_id, label, description, definition, display, plugin, created, changed \
-                 FROM gather_query ORDER BY query_id",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to list all gather queries")?
-        };
-
+        let plugin = filter
+            .filter(|f| f.field.as_deref() == Some("plugin"))
+            .and_then(|f| f.value.as_deref());
+        let rows =
+            store::served_to(&self.pool, crate::tenant_scope::write_tenant(), plugin).await?;
         let mut entities: Vec<ConfigEntity> = rows
             .into_iter()
-            .filter_map(|r| r.into_config_entity().ok())
+            .filter_map(|r| r.parse().ok())
+            .map(|query| ConfigEntity::GatherQuery(Box::new(query)))
             .collect();
 
         if let Some(f) = filter {
@@ -3136,41 +3086,6 @@ impl TranslationRow {
 struct VariableRow {
     key: String,
     value: serde_json::Value,
-}
-
-/// Row type for gather_query queries.
-#[derive(sqlx::FromRow)]
-struct GatherQueryRow {
-    query_id: String,
-    label: String,
-    description: Option<String>,
-    definition: serde_json::Value,
-    display: serde_json::Value,
-    plugin: String,
-    created: i64,
-    changed: i64,
-}
-
-impl GatherQueryRow {
-    /// Convert a database row into a [`ConfigEntity::GatherQuery`].
-    fn into_config_entity(self) -> Result<ConfigEntity> {
-        let definition: QueryDefinition = serde_json::from_value(self.definition).context(
-            format!("failed to parse definition for '{}'", self.query_id),
-        )?;
-        let display: QueryDisplay = serde_json::from_value(self.display)
-            .context(format!("failed to parse display for '{}'", self.query_id))?;
-
-        Ok(ConfigEntity::GatherQuery(Box::new(GatherQuery {
-            query_id: self.query_id,
-            label: self.label,
-            description: self.description,
-            definition,
-            display,
-            plugin: self.plugin,
-            created: self.created,
-            changed: self.changed,
-        })))
-    }
 }
 
 #[cfg(test)]

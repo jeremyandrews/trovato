@@ -968,7 +968,7 @@ fn the_tag_page_pages_by_cursor_with_no_total() {
             .expect("register the gather");
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            let _ = sqlx::query("DELETE FROM site_gather_query WHERE query_id = $1")
                 .bind(&query_id)
                 .execute(&pool)
                 .await;
