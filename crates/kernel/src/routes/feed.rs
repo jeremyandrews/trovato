@@ -85,7 +85,7 @@
 //!
 //! # Polling
 //!
-//! Every response carries an `ETag` and a `Last-Modified`. The `ETag` hashes
+//! Every response carries an `ETag`, and one of content a `Last-Modified`. The `ETag` hashes
 //! the entries' ids, their `changed` timestamps, links and author names, a
 //! stamp for the taxonomy terms the entries carry (B172), the resolved
 //! channel link, and the feed's config. `Last-Modified` is the latest of the
@@ -110,6 +110,15 @@
 //! install, so no feed would ever see two polls with the same `ETag` while
 //! anyone edits tags; the labels themselves move only the feeds that print
 //! them.
+//!
+//! Who is shown a field is no time of an entry either: its visibility, the roles it is
+//! limited to and what those roles may do. So the names of the fields this viewer is
+//! shown of each entry go into the `ETag`, from the rows, which hold no others: of a
+//! profile or a comment none its type has no more either, of content also a value
+//! whose field was deleted. None of that has a time, so `Last-Modified` cannot tell of it.
+//! Where the entries are of a kind whose fields are somebody's own to close, as of
+//! profiles and comments (any but content), the answer has no `Last-Modified`, and
+//! `If-Modified-Since` alone is always answered with the document.
 //!
 //! A change to what a feed carries that no stored row records, as when the
 //! full text became the default (B664), moves every feed by its gather's
@@ -1183,6 +1192,8 @@ async fn serve_feed(
     // The gather's own item type, for rows that do not carry theirs: what
     // the `feed` lens is resolved for, and what its version is read for.
     let item_type = stored.definition.item_type.clone();
+    let of_content =
+        (stored.definition.kinds.iter()).all(|k| k == crate::content::kind::CONTENT_KIND);
     let params = ExecuteParams::new(1, LIVE_STAGE_ID.to_string(), url_args);
     let mut result = match crate::routes::gather::execute_gather_only(
         &state,
@@ -1271,7 +1282,8 @@ async fn serve_feed(
         &meta,
         &terms,
     )
-    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows));
+    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows))
+    .with_shown_fields(&shown_fields(&rows), of_content);
     let cache_headers = validators.headers(&cache_control);
     if validators.matches(&headers) {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
@@ -1692,6 +1704,18 @@ fn feed_lens_versions(item_type: Option<&str>, rows: &[&serde_json::Value]) -> V
         .collect()
 }
 
+/// The fields of each entry that `rows`, read for the viewer, hold, a line each.
+fn shown_fields(rows: &[&serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let fields = row.get("fields").and_then(|fields| fields.as_object());
+            let mut names: Vec<&String> = fields.into_iter().flat_map(|f| f.keys()).collect();
+            names.sort();
+            format!("{}={names:?}", row_id(row).unwrap_or_default())
+        })
+        .collect()
+}
+
 /// The validators for one feed response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Validators {
@@ -1704,6 +1728,9 @@ struct Validators {
     /// `config.query_changed` is always a real timestamp, so a feed with no
     /// entries still has a `Last-Modified`.
     last_modified: Option<i64>,
+    /// Whether `last_modified` tells of every change of the document, so that it is sent
+    /// and asked by; see "Polling" above.
+    dated: bool,
 }
 
 impl Validators {
@@ -1792,6 +1819,7 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: Some(newest),
+            dated: true,
         }
     }
 
@@ -1813,6 +1841,24 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: newest,
+            dated: self.dated,
+        }
+    }
+
+    /// These validators moved by the fields the viewer is shown of each entry, and with
+    /// a time only when `dated`.
+    fn with_shown_fields(self, shown: &[String], dated: bool) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(self.etag.as_bytes());
+        for entry in shown {
+            hasher.update(format!("\nshown:{entry}").as_bytes());
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Validators {
+            etag: format!("\"{hex}\""),
+            last_modified: self.last_modified,
+            dated,
         }
     }
 
@@ -1825,6 +1871,7 @@ impl Validators {
         }
         if let Some(v) = self
             .last_modified
+            .filter(|_| self.dated)
             .and_then(http_date)
             .and_then(|d| HeaderValue::from_str(&d).ok())
         {
@@ -1849,6 +1896,9 @@ impl Validators {
         else {
             return false;
         };
+        if !self.dated {
+            return false;
+        }
         ims.to_str()
             .ok()
             .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
@@ -2950,6 +3000,7 @@ mod tests {
         let v = Validators {
             etag: "\"abc\"".to_string(),
             last_modified: Some(1_700_000_000),
+            dated: true,
         };
         let with = |name: header::HeaderName, value: &str| {
             let mut h = HeaderMap::new();

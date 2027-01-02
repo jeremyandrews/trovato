@@ -137,8 +137,7 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
         if orders[0] != orders[1] {
             told.push(format!("the order: {orders:?}"));
         }
-        // The values a filter offers: to an administrator, who alone is offered
-        // a comment's.
+        // The values a filter offers, to an administrator and to a visitor.
         let id = gather(
             app,
             json!({ "base_table": "item", "kinds": ["comment"], "item_type": s.comments,
@@ -148,11 +147,13 @@ fn a_gather_of_comments_gives_no_link_to_an_item_its_viewer_may_not_open() {
             }),
         )
         .await;
-        let html = page(app, &boss, &format!("/gather/{id}")).await;
-        // The rows below the form show it to who may open the item.
-        let form = html.split("</form>").next().unwrap();
-        if form.contains("zzzz") {
-            told.push(format!("the choices: {form}"));
+        for cookies in [boss.as_str(), ""] {
+            let html = page(app, cookies, &format!("/gather/{id}")).await;
+            // The rows below the form show it to who may open the item.
+            let form = html.split("</form>").next().unwrap();
+            if form.contains("zzzz") {
+                told.push(format!("the choices: {form}"));
+            }
         }
         assert!(told.is_empty(), "told: {told:#?}");
     });
